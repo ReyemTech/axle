@@ -102,11 +102,13 @@ The server runs with a metrics listener on another free port, which the harness 
 the start and end of each step and every minute. From the differences in
 `axl_store_query_seconds` each report lists the 15 `Store` methods that took the most time
 (calls, total seconds, share of store time, mean, and a p95 interpolated inside the
-histogram bucket), the top methods per minute, and the pool, pool-wait, table-size and
-SQLite WAL gauges at the end and per minute (see [Metrics](docs/configuration.md#metrics)).
+histogram bucket), the top methods per scrape interval, and the pool, pool-wait, table-size and
+SQLite WAL gauges at the end and per interval (see [Metrics](docs/configuration.md#metrics)).
 `--scrape-secs 5` scrapes more often, so the point-in-time pool gauge catches short bursts.
-For a step of six minutes or more, it also compares the first third of the minutes with the
-last third and lists the methods whose store time per minute grew most.
+For a step of six minutes or more, it also compares the first third of the measured time
+with the last third and lists the methods whose store time per minute grew most. Every rate
+is divided by the time its scrapes cover, so a missed scrape or another `--scrape-secs`
+leaves it unchanged.
 On SQLite the WAL file size is also sampled every 5 s with RSS, and on every backend the
 server's CPU use as `ps` reports it.
 

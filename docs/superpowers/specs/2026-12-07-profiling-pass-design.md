@@ -47,7 +47,8 @@ get:
 - the pool, acquire-wait, row-count and WAL gauges at the step's end and per minute;
 - the WAL file size every 5 s with the resource samples (SQLite), to line a stall up with it;
 - for steps of six minutes or more, the methods whose store time per minute grew most
-  (first third of the minutes against the last third);
+  (first third of the measured time against the last third, as rates over the time the
+  scrapes cover);
 - the server's CPU (`ps`), and `--scrape-secs` for a finer pool reading than once a minute.
 
 ## Findings

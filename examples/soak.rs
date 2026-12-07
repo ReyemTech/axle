@@ -108,7 +108,7 @@ struct Args {
     #[arg(long, default_value_t = 5.0)]
     target_rss_slope_pct: f64,
     /// Seconds between `/metrics` scrapes during a step (besides its start and end). The
-    /// per-"minute" store tables are per scrape interval.
+    /// per-interval store tables report rates per minute of each interval.
     #[arg(long, default_value_t = 60)]
     scrape_secs: u64,
     /// Judge RSS growth only for windows at least this long (shorter ones are warm-up).
@@ -1528,12 +1528,12 @@ async fn drive(
         result.json["store_profile"] = store_profile(first, last, TOP_METHODS);
         result.json["db_gauges"] = db_gauges(first, last);
     }
-    result.json["store_minutes"] = scrapes
+    result.json["store_intervals"] = scrapes
         .windows(2)
         .enumerate()
         .map(|(i, w)| {
             json!({
-                "minute": i,
+                "interval": i,
                 "from_s": round(w[0].t_s),
                 "to_s": round(w[1].t_s),
                 "profile": store_profile(&w[0], &w[1], TOP_METHODS_PER_MINUTE),
@@ -1543,7 +1543,7 @@ async fn drive(
         })
         .collect::<Vec<_>>()
         .into();
-    result.json["store_drift"] = store_drift(&result.json["store_minutes"]);
+    result.json["store_drift"] = store_drift(&result.json["store_intervals"]);
     Ok(result)
 }
 
@@ -1788,54 +1788,110 @@ fn method_totals(a: &Scrape, b: &Scrape) -> Value {
     out.into()
 }
 
-/// Which methods' store time grew over a long step: per method, calls, store seconds per
-/// minute and mean ms in the first third of the minutes against the last third, the 10 with
-/// the largest growth in seconds per minute first. `null` for fewer than 6 minutes.
-fn store_drift(minutes: &Value) -> Value {
-    let Some(mins) = minutes.as_array().filter(|m| m.len() >= 6) else {
+/// One scrape interval of a step: its bounds (seconds since the measurement started) and
+/// every method's calls and store seconds in it.
+struct Interval {
+    from_s: f64,
+    to_s: f64,
+    methods: HashMap<String, (f64, f64)>,
+}
+
+impl Interval {
+    fn from_json(v: &Value) -> Option<Interval> {
+        let methods = v["methods"]
+            .as_object()?
+            .iter()
+            .map(|(name, m)| {
+                (
+                    name.clone(),
+                    (m[0].as_f64().unwrap_or(0.0), m[1].as_f64().unwrap_or(0.0)),
+                )
+            })
+            .collect();
+        Some(Interval {
+            from_s: v["from_s"].as_f64()?,
+            to_s: v["to_s"].as_f64()?,
+            methods,
+        })
+    }
+}
+
+/// Per method, calls per minute and store seconds per minute over the intervals whose
+/// midpoint lies in `[lo, hi)`, divided by the time those intervals cover (not by how many
+/// there are, so a missed scrape or a `--scrape-secs` other than 60 does not skew them).
+/// `None` when no interval falls in the window.
+fn window_rates(intervals: &[Interval], lo: f64, hi: f64) -> Option<HashMap<String, (f64, f64)>> {
+    let inside: Vec<&Interval> = intervals
+        .iter()
+        .filter(|i| {
+            let mid = (i.from_s + i.to_s) / 2.0;
+            lo <= mid && mid < hi
+        })
+        .collect();
+    let minutes: f64 = inside.iter().map(|i| (i.to_s - i.from_s) / 60.0).sum();
+    if minutes <= 0.0 {
+        return None;
+    }
+    let mut acc: HashMap<String, (f64, f64)> = HashMap::new();
+    for i in inside {
+        for (name, (calls, secs)) in &i.methods {
+            let e = acc.entry(name.clone()).or_default();
+            e.0 += calls;
+            e.1 += secs;
+        }
+    }
+    for v in acc.values_mut() {
+        *v = (v.0 / minutes, v.1 / minutes);
+    }
+    Some(acc)
+}
+
+/// Which methods' store time grew over a long step: per method, calls and store seconds per
+/// minute and mean ms in the first third of the measured time against the last third, the
+/// 10 with the largest growth in seconds per minute first. `null` for a step shorter than
+/// 6 minutes.
+fn store_drift(intervals: &Value) -> Value {
+    let intervals: Vec<Interval> = intervals
+        .as_array()
+        .map(|a| a.iter().filter_map(Interval::from_json).collect())
+        .unwrap_or_default();
+    let (Some(first), Some(last)) = (intervals.first(), intervals.last()) else {
         return Value::Null;
     };
-    // The last minute is usually a part minute (the step's end): leave it out.
-    let full = &mins[..mins.len() - 1];
-    let third = (full.len() / 3).max(1);
-    let sum = |part: &[Value]| {
-        let mut acc: HashMap<String, (f64, f64)> = HashMap::new();
-        for m in part {
-            if let Some(o) = m["methods"].as_object() {
-                for (name, v) in o {
-                    let e = acc.entry(name.clone()).or_default();
-                    e.0 += v[0].as_f64().unwrap_or(0.0);
-                    e.1 += v[1].as_f64().unwrap_or(0.0);
-                }
-            }
-        }
-        acc
+    let (t0, t1) = (first.from_s, last.to_s);
+    if t1 - t0 < 360.0 {
+        return Value::Null;
+    }
+    let third = (t1 - t0) / 3.0;
+    let (Some(early), Some(late)) = (
+        window_rates(&intervals, t0, t0 + third),
+        // The end bound is inclusive in spirit: nudge it past the last midpoint.
+        window_rates(&intervals, t1 - third, t1 + 1.0),
+    ) else {
+        return Value::Null;
     };
-    let (early, late) = (sum(&full[..third]), sum(&full[full.len() - third..]));
-    let n = third as f64;
-    let mut rows: Vec<(String, f64, Value)> = late
+    let mean = |s: f64, c: f64| (c > 0.0).then(|| round3(s / c * 1000.0));
+    let mut rows: Vec<(f64, Value)> = late
         .iter()
         .map(|(name, (calls, secs))| {
             let (c0, s0) = early.get(name).copied().unwrap_or_default();
-            let mean = |s: f64, c: f64| (c > 0.0).then(|| round3(s / c * 1000.0));
-            let growth = secs / n - s0 / n;
             let row = json!({
                 "method": name,
-                "early_calls_per_min": round(c0 / n),
-                "late_calls_per_min": round(calls / n),
-                "early_s_per_min": round3(s0 / n),
-                "late_s_per_min": round3(secs / n),
+                "early_calls_per_min": round(c0),
+                "late_calls_per_min": round(*calls),
+                "early_s_per_min": round3(s0),
+                "late_s_per_min": round3(*secs),
                 "early_mean_ms": mean(s0, c0),
                 "late_mean_ms": mean(*secs, *calls),
             });
-            (name.clone(), growth, row)
+            (secs - s0, row)
         })
         .collect();
-    rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
     json!({
-        "early_minutes": format!("0-{}", third - 1),
-        "late_minutes": format!("{}-{}", full.len() - third, full.len() - 1),
-        "top": rows.into_iter().take(10).map(|r| r.2).collect::<Vec<_>>(),
+        "early_window_s": [round(t0), round(t0 + third)],
+        "late_window_s": [round(t1 - third), round(t1)],
+        "top": rows.into_iter().take(10).map(|r| r.1).collect::<Vec<_>>(),
     })
 }
 
@@ -2185,10 +2241,12 @@ fn profile_markdown(j: &Value) -> String {
     }
     if let Some(top) = j["store_drift"]["top"].as_array() {
         s.push_str(&format!(
-            "\n## Store time growth\n\nMinutes {} against minutes {}, the methods whose store \
-             time per minute grew most.\n\n",
-            j["store_drift"]["early_minutes"].as_str().unwrap_or(""),
-            j["store_drift"]["late_minutes"].as_str().unwrap_or(""),
+            "\n## Store time growth\n\nSeconds {}–{} against seconds {}–{}, the methods whose \
+             store time per minute grew most (rates over the time the scrapes cover).\n\n",
+            f(&j["store_drift"]["early_window_s"][0]),
+            f(&j["store_drift"]["early_window_s"][1]),
+            f(&j["store_drift"]["late_window_s"][0]),
+            f(&j["store_drift"]["late_window_s"][1]),
         ));
         s.push_str("| Method | Calls/min early → late | Store s/min early → late | Mean ms early → late |\n");
         s.push_str("|---|---:|---:|---:|\n");
@@ -2205,9 +2263,11 @@ fn profile_markdown(j: &Value) -> String {
             ));
         }
     }
-    if let Some(mins) = j["store_minutes"].as_array().filter(|m| m.len() > 2) {
-        s.push_str("\n## Store time per minute\n\n");
-        s.push_str("| Minute | Store s | Calls | Top methods (share) |\n|---:|---:|---:|---|\n");
+    if let Some(mins) = j["store_intervals"].as_array().filter(|m| m.len() > 2) {
+        s.push_str("\n## Store time per scrape interval\n\nRates are per minute of the interval, so a missed scrape (a longer interval) reads the same.\n\n");
+        s.push_str(
+            "| Seconds | Store s/min | Calls/min | Top methods (share) |\n|---|---:|---:|---|\n",
+        );
         for m in mins {
             let top = m["profile"]["top"]
                 .as_array()
@@ -2224,21 +2284,30 @@ fn profile_markdown(j: &Value) -> String {
                         .join(", ")
                 })
                 .unwrap_or_default();
+            let minutes =
+                (m["to_s"].as_f64().unwrap_or(0.0) - m["from_s"].as_f64().unwrap_or(0.0)) / 60.0;
+            let per_min = |v: &Value, digits: fn(f64) -> f64| {
+                v.as_f64()
+                    .filter(|_| minutes > 0.0)
+                    .map_or("–".to_string(), |x| digits(x / minutes).to_string())
+            };
             s.push_str(&format!(
-                "| {} | {} | {} | {} |\n",
-                f(&m["minute"]),
-                f(&m["profile"]["store_total_s"]),
-                f(&m["profile"]["store_calls"]),
+                "| {}–{} | {} | {} | {} |\n",
+                f(&m["from_s"]),
+                f(&m["to_s"]),
+                per_min(&m["profile"]["store_total_s"], round3),
+                per_min(&m["profile"]["store_calls"], f64::round),
                 top,
             ));
         }
-        s.push_str("\n| Minute | Pool in use | Idle | Waits | Wait ~p95 ms | Wait ~p99 ms | WAL bytes | Rows |\n");
-        s.push_str("|---:|---:|---:|---:|---:|---:|---:|---|\n");
+        s.push_str("\n| Seconds | Pool in use | Idle | Waits | Wait ~p95 ms | Wait ~p99 ms | WAL bytes | Rows |\n");
+        s.push_str("|---|---:|---:|---:|---:|---:|---:|---|\n");
         for m in mins {
             let g = &m["gauges"];
             s.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
-                f(&m["minute"]),
+                "| {}–{} | {} | {} | {} | {} | {} | {} | {} |\n",
+                f(&m["from_s"]),
+                f(&m["to_s"]),
                 f(&g["pool_in_use"]),
                 f(&g["pool_idle"]),
                 f(&g["pool_acquire"]["count"]),
@@ -2361,7 +2430,7 @@ fn write_summary(args: &Args, steps: &[Value]) -> Result<(), String> {
                 o.remove("samples");
                 o.remove("ops");
                 o.remove("autonomy");
-                o.remove("store_minutes");
+                o.remove("store_intervals");
                 o.remove("store_drift");
             }
             s
@@ -2483,4 +2552,75 @@ fn main() -> ExitCode {
     }
     rt.shutdown_timeout(Duration::from_secs(2));
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn interval(from_s: f64, to_s: f64, calls: f64, secs: f64) -> Value {
+        json!({
+            "from_s": from_s,
+            "to_s": to_s,
+            "methods": { "m": [calls, secs] },
+        })
+    }
+
+    #[test]
+    fn window_rates_divide_by_covered_time_not_by_interval_count() {
+        // 5 s intervals: 10 calls and 0.5 s each is 120 calls and 6 s per minute.
+        let five: Vec<Interval> = (0..12)
+            .map(|i| {
+                let t = f64::from(i) * 5.0;
+                Interval::from_json(&interval(t, t + 5.0, 10.0, 0.5)).unwrap()
+            })
+            .collect();
+        let r = window_rates(&five, 0.0, 60.0).unwrap();
+        assert_eq!(r["m"], (120.0, 6.0));
+        // A missed scrape: one 120 s interval holding two minutes' worth reads the same
+        // rate as two 60 s intervals.
+        let uneven: Vec<Interval> = [
+            interval(0.0, 60.0, 60.0, 3.0),
+            interval(60.0, 180.0, 120.0, 6.0),
+        ]
+        .iter()
+        .map(|v| Interval::from_json(v).unwrap())
+        .collect();
+        let r = window_rates(&uneven, 0.0, 200.0).unwrap();
+        assert_eq!(r["m"], (60.0, 3.0));
+        assert!(window_rates(&uneven, 500.0, 600.0).is_none());
+    }
+
+    #[test]
+    fn drift_compares_thirds_of_the_time_with_uneven_intervals() {
+        // 9 minutes at 60 calls/min. The early third (0-180 s) runs at 0.06 s/min of store
+        // time; the late third (360-540 s) at 0.6 s/min, and its scrapes are uneven (one
+        // missed: a 120 s interval) and part of it at 5 s spacing.
+        let mut v = vec![
+            interval(0.0, 60.0, 60.0, 0.06),
+            interval(60.0, 180.0, 120.0, 0.12),
+            interval(180.0, 360.0, 180.0, 1.0),
+            interval(360.0, 480.0, 120.0, 1.2),
+        ];
+        for i in 0..12 {
+            let t = 480.0 + f64::from(i) * 5.0;
+            v.push(interval(t, t + 5.0, 5.0, 0.05));
+        }
+        let d = store_drift(&Value::Array(v));
+        let top = &d["top"][0];
+        assert_eq!(top["method"], "m");
+        assert_eq!(top["early_calls_per_min"], json!(60.0));
+        assert_eq!(top["late_calls_per_min"], json!(60.0));
+        assert_eq!(top["early_s_per_min"], json!(0.06));
+        assert_eq!(top["late_s_per_min"], json!(0.6));
+        assert_eq!(top["early_mean_ms"], json!(1.0));
+        assert_eq!(top["late_mean_ms"], json!(10.0));
+        assert_eq!(d["early_window_s"], json!([0.0, 180.0]));
+        assert_eq!(d["late_window_s"], json!([360.0, 540.0]));
+        // Under 6 minutes there is no drift.
+        assert_eq!(
+            store_drift(&Value::Array(vec![interval(0.0, 300.0, 1.0, 1.0)])),
+            Value::Null
+        );
+    }
 }
