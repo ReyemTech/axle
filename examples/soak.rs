@@ -1047,14 +1047,79 @@ async fn heartbeat_loop(sh: Arc<Shared>, a: Arc<Agent>) {
     }
 }
 
-async fn handle_wake(sh: Arc<Shared>, a: Arc<Agent>, data: Value, at: Instant) {
+/// Asks the server whether an autonomy wake still owns a live reservation
+/// (`POST /v1/wake/validate`), as the bridge does before delivering one. Anything but a
+/// clear `valid: true` counts as invalid: autonomy wakes fail closed.
+async fn validate_wake(sh: &Shared, a: &Agent, wake_id: Option<&str>) -> bool {
+    let Some(wake_id) = wake_id else {
+        return false;
+    };
+    let Some(_inflight) = sh.start_call() else {
+        return false;
+    };
+    let t = Instant::now();
+    let r = sh
+        .http
+        .post(format!("{}/v1/wake/validate", sh.base))
+        .bearer_auth(&sh.token)
+        .json(&json!({"session_id": a.session, "wake_id": wake_id}))
+        .timeout(CALL_TIMEOUT)
+        .send()
+        .await;
+    let took = t.elapsed();
+    let op = "http:wake_validate";
+    match r {
+        Ok(r) if r.status().is_success() => {
+            let valid = r
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v["valid"].as_bool());
+            match valid {
+                Some(true) => sh.stats.record(op, took, Outcome::Ok, None),
+                // A reservation that lapsed or moved on: the bridge drops the wake.
+                Some(false) => sh
+                    .stats
+                    .record(op, took, Outcome::Refused, Some("valid: false")),
+                None => sh
+                    .stats
+                    .record(op, took, Outcome::Error, Some("response omitted `valid`")),
+            }
+            valid == Some(true)
+        }
+        Ok(r) => {
+            let detail = format!("{}", r.status());
+            sh.stats.record(op, took, Outcome::Error, Some(&detail));
+            false
+        }
+        Err(e) if e.is_timeout() => {
+            sh.stats.record(op, took, Outcome::Timeout, Some("timeout"));
+            false
+        }
+        Err(e) => {
+            sh.stats
+                .record(op, took, Outcome::Error, Some(&e.to_string()));
+            false
+        }
+    }
+}
+
+/// A `WakeRequested` or (with `autonomy`) `AutonomyWakeRequested` frame for this agent.
+async fn handle_wake(sh: Arc<Shared>, a: Arc<Agent>, data: Value, at: Instant, autonomy: bool) {
     let task = data["task"].as_str().map(str::to_string);
-    *sh.wake_triggers
-        .lock()
-        .unwrap()
-        .entry(data["trigger"].as_str().unwrap_or("?").to_string())
-        .or_default() += 1;
-    if let Some(id) = &task {
+    let trigger = data["trigger"].as_str().unwrap_or("?");
+    let key = if autonomy {
+        format!("autonomy:{trigger}")
+    } else {
+        trigger.to_string()
+    };
+    *sh.wake_triggers.lock().unwrap().entry(key).or_default() += 1;
+    if autonomy && !validate_wake(&sh, &a, data["id"].as_str()).await {
+        return;
+    }
+    // An autonomy wake offers a task that waited on purpose (the idle time), so its delay
+    // is not delivery lag; only the router's own wakes are timed.
+    if let Some(id) = task.as_ref().filter(|_| !autonomy) {
         // The history before this wake, to judge whether the router could send it at once.
         let hist = a.wakes.lock().unwrap().clone();
         sh.lags.lock().unwrap().arrive(
@@ -1144,8 +1209,11 @@ async fn events_loop(sh: Arc<Shared>, a: Arc<Agent>) {
                                 .arrive(id, at, Box::new(|_| LagKind::Event));
                         }
                     }
-                    "WakeRequested" if data["session"].as_str() == Some(&a.session) => {
-                        tokio::spawn(handle_wake(sh.clone(), a.clone(), data, at));
+                    "WakeRequested" | "AutonomyWakeRequested"
+                        if data["session"].as_str() == Some(&a.session) =>
+                    {
+                        let autonomy = event == "AutonomyWakeRequested";
+                        tokio::spawn(handle_wake(sh.clone(), a.clone(), data, at, autonomy));
                     }
                     _ => {}
                 }
