@@ -8,7 +8,7 @@ use crate::domain::{
     Actor, Address, Importance, Message, MessageId, MessageKind, Task, TaskEventKind, TaskId,
     TaskStatus, TokenId, WakeTrigger,
 };
-use crate::events::{Event, EventBus};
+use crate::events::{Event, EventBus, TaskAudience};
 use crate::service::wake::WakeService;
 use crate::store::{Store, TaskFilter};
 
@@ -61,11 +61,24 @@ impl Notifier {
             );
         }
         if let Some(bus) = &self.events {
+            // Capture participating projects once for every subscriber of this change.
+            let extra_projects = match self.store.task_projects(task.id).await {
+                Ok(projects) => projects,
+                Err(e) => {
+                    eprintln!("axl: failed to read projects of task {}: {e}", task.id);
+                    Vec::new()
+                }
+            };
             bus.emit(Event::TaskChanged {
                 id: task.id,
                 project_id: task.project_id,
                 status: task.status,
                 kind,
+                audience: Some(TaskAudience {
+                    owner_agent_id: task.owner_agent_id,
+                    creator_agent_id: task.created_by.ids().0,
+                    extra_projects,
+                }),
             })
             .await;
         }

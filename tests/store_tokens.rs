@@ -98,6 +98,7 @@ store_matrix!(ping_and_outbox, |store: Arc<dyn Store>| async move {
         project_id: project.id,
         status: TaskStatus::Open,
         kind: TaskEventKind::Created,
+        audience: None,
     };
     bus.publish(event.clone()).await.unwrap();
     assert_eq!(rx.recv().await.unwrap(), event);
@@ -119,6 +120,7 @@ store_matrix!(ping_and_outbox, |store: Arc<dyn Store>| async move {
             project_id: ProjectId::new(),
             status: TaskStatus::Open,
             kind: TaskEventKind::Created,
+            audience: None,
         })
         .await
         .is_err()
