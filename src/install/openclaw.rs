@@ -178,18 +178,42 @@ pub fn plan_install(
     plan_install_at(&config_path(home, &OpenclawEnv::current()), axl, manifest)
 }
 
-/// `plan_install` for the config an earlier install recorded in `dir` (`recorded_dirs`).
+/// `plan_install` for every config an earlier install recorded in `dir` (`recorded_dirs`),
+/// merged into one plan: two `$OPENCLAW_CONFIG_PATH` files can share a folder.
 pub fn plan_install_in(
     dir: &Path,
     axl: &Path,
     manifest: &Manifest,
 ) -> Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError> {
-    let file = manifest
+    let mut files: Vec<PathBuf> = Vec::new();
+    for e in manifest
         .entries
         .iter()
-        .find(|e| e.harness == Harness::Openclaw && e.key == KEY && e.file.parent() == Some(dir))
-        .map_or_else(|| dir.join(FILE_NAME), |e| e.file.clone());
-    plan_install_at(&file, axl, manifest)
+        .filter(|e| e.harness == Harness::Openclaw && e.key == KEY && e.file.parent() == Some(dir))
+    {
+        if !files.contains(&e.file) {
+            files.push(e.file.clone());
+        }
+    }
+    if files.is_empty() {
+        files.push(dir.join(FILE_NAME));
+    }
+    let mut plan = Plan::default();
+    let mut entries = Vec::new();
+    let mut adopted = Vec::new();
+    for file in &files {
+        let (p, e, a) = plan_install_at(file, axl, manifest)?;
+        plan.edits.extend(p.edits);
+        plan.links.extend(p.links);
+        for n in p.notes {
+            if !plan.notes.contains(&n) {
+                plan.notes.push(n);
+            }
+        }
+        entries.extend(e);
+        adopted.extend(a);
+    }
+    Ok((plan, entries, adopted))
 }
 
 /// Plans `mcp.servers.axle` = `axl bridge --harness openclaw` in `file`.

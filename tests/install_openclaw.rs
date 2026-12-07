@@ -218,6 +218,59 @@ fn openclaw_refresh_finds_the_recorded_config() {
 }
 
 #[test]
+fn openclaw_refresh_repairs_every_recorded_config_in_a_folder() {
+    let home = Temp::new();
+    let dir = home.path().join("cfg");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.json5");
+    let b = dir.join("b.json5");
+    let mut manifest = Manifest::default();
+    for file in [&a, &b] {
+        std::fs::write(file, "{}\n").unwrap();
+        let (plan, entries, _) =
+            installer::plan_install_at(file, Path::new(AXL), &manifest).unwrap();
+        apply(&plan, datetime!(2026-12-06 12:00:00 UTC)).unwrap();
+        for e in entries {
+            manifest.record(e);
+        }
+    }
+    assert_eq!(installer::recorded_dirs(&manifest), vec![dir.clone()]);
+
+    // Both entries go stale (another axl path); a refresh of the folder repairs both.
+    for file in [&a, &b] {
+        let text = std::fs::read_to_string(file)
+            .unwrap()
+            .replace(AXL, "/old/axl");
+        std::fs::write(file, text).unwrap();
+    }
+    let (plan, entries, _) = installer::plan_install_in(&dir, Path::new(AXL), &manifest).unwrap();
+    let mut paths: Vec<_> = plan.edits.iter().map(|e| e.path.clone()).collect();
+    paths.sort();
+    assert_eq!(paths, vec![a.clone(), b.clone()]);
+    assert_eq!(
+        plan.notes
+            .iter()
+            .filter(|n| *n == installer::PULL_ONLY_NOTE)
+            .count(),
+        1
+    );
+    apply(&plan, datetime!(2026-12-06 12:10:00 UTC)).unwrap();
+    for e in entries {
+        manifest.record(e);
+    }
+    for file in [&a, &b] {
+        let text = std::fs::read_to_string(file).unwrap();
+        assert_eq!(json5(&text)["mcp"]["servers"]["axle"], axle(), "{file:?}");
+    }
+
+    // Uninstall takes Axle out of both.
+    uninstall(&home, &manifest);
+    for file in [&a, &b] {
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "{}\n", "{file:?}");
+    }
+}
+
+#[test]
 fn openclaw_is_detected_named_and_pull_only() {
     let home = Temp::new();
     assert!(!Harness::Openclaw.detect(home.path(), None));
