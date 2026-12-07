@@ -684,6 +684,14 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn board_project_ids(&self, done_visibility: &TaskFilter) -> StoreResult<Vec<ProjectId>> {
+        self.timed(
+            "board_project_ids",
+            self.inner.board_project_ids(done_visibility),
+        )
+        .await
+    }
+
     async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
         self.timed("list_tasks", self.inner.list_tasks(filter))
             .await

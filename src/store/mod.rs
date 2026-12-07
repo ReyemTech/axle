@@ -1018,6 +1018,10 @@ pub trait Store: Send + Sync {
 
     /// The extra participating projects listed for `id` (not its home project).
     async fn task_projects(&self, id: TaskId) -> StoreResult<Vec<ProjectId>>;
+    /// Project ids represented by the unfiltered board work sets. `done_visibility` carries
+    /// the owner's and per-project done cutoffs from `done_filter(false, now)`; top-level
+    /// unseen Done cards and auto-acked-unseen Done summaries use those cutoffs.
+    async fn board_project_ids(&self, done_visibility: &TaskFilter) -> StoreResult<Vec<ProjectId>>;
     /// Tasks matching every set filter field, in `filter.order` (oldest first by default). `project` also matches tasks
     /// that list it as an extra participating project.
     async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>>;

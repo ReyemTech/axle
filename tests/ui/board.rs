@@ -1272,8 +1272,18 @@ mod priority {
             hrefs.contains(&format!("/ui/board?project={project}")),
             "{hrefs:?}"
         );
-        let all_projects = attr_of(&page, "nav.lines a", "href");
-        assert_eq!(all_projects, "/ui/board?priority=high");
+        let selected_project = attr_of(
+            &page,
+            "#board-project-switcher select[name=project] option[selected]",
+            "value",
+        );
+        assert_eq!(selected_project, project.to_string());
+        let selected_priority = attr_of(
+            &page,
+            "#board-project-switcher input[type=hidden][name=priority]",
+            "value",
+        );
+        assert_eq!(selected_priority, "high");
     }
 
     #[tokio::test]

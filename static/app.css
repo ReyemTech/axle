@@ -560,6 +560,9 @@ body.bare { display: grid; min-height: 100vh; align-content: center; }
 .lines a:hover { color: var(--text); background: var(--band); }
 .lines a[aria-current="page"] { color: var(--text); font-weight: 600; background: var(--card); border-color: var(--card-border); }
 .lines a[aria-current="page"] .line-swatch { height: 6px; }
+.board-project-switcher { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.board-project-switcher select { width: clamp(130px, 22vw, 250px); }
+.board-project-switcher button { height: 30px; padding: 0 9px; white-space: nowrap; }
 .key { margin-left: auto; position: relative; }
 .density { margin-left: auto; }
 .density + .key { margin-left: 0; }
@@ -1314,6 +1317,8 @@ a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
   .topbar .search { order: 5; flex-basis: 100%; max-width: none; margin-bottom: 8px; }
   .pulse { gap: 10px; }
   .board-bar { flex-wrap: nowrap; }
+  .board-project-switcher { flex: 1 1 0; }
+  .board-project-switcher select { flex: 1 1 auto; width: 100%; min-width: 0; }
   .density a { padding: 0 8px; }
   .priority-filter .segmented a { padding: 0 8px; }
   .board-bar:has(.new-task[open]) { flex-wrap: wrap; }

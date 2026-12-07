@@ -749,6 +749,45 @@ impl SqliteStore {
         .collect()
     }
 
+    pub(super) async fn board_project_ids(
+        &self,
+        done_visibility: &TaskFilter,
+    ) -> StoreResult<Vec<ProjectId>> {
+        let in_scope = self.db.scope();
+        let (_, cutoffs) = done_visibility.done_parts(ts::enc);
+        let cutoffs = cutoffs.expect("board done visibility has auto-ack cutoffs");
+        sqlx::query_scalar::<_, String>(
+            "WITH visible AS (
+                 SELECT id, parent_id, project_id FROM tasks
+                 WHERE scope_id = ?1 AND (
+                     (status IN ('open', 'requested', 'claimed', 'planning') AND parent_id IS NULL)
+                     OR status IN ('blocked', 'review', 'delivering')
+                     OR (status = 'done' AND parent_id IS NULL AND acked_at IS NULL
+                         AND done_at >= COALESCE(
+                             json_extract(?2, '$.\"' || project_id || '\"'),
+                             json_extract(?2, '$.\"*\"')))
+                     OR (status = 'done' AND acked_at IS NULL
+                         AND done_at < COALESCE(
+                             json_extract(?2, '$.\"' || project_id || '\"'),
+                             json_extract(?2, '$.\"*\"')))
+                 )
+             )
+             SELECT project_id FROM visible
+             UNION
+             SELECT tp.project_id FROM visible v
+             JOIN task_projects tp ON tp.scope_id = ?1
+                 AND tp.task_id = COALESCE(v.parent_id, v.id)
+             ORDER BY project_id",
+        )
+        .bind(in_scope)
+        .bind(cutoffs)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|project| uuid_of(project))
+        .collect()
+    }
+
     pub(super) async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
         let (mode, cutoffs) = filter.done_parts(ts::enc);
         let sql = list_tasks_sql(filter);

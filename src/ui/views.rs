@@ -1047,6 +1047,11 @@ struct BoardPage {
     /// The top bar's counts (`None` when signed out).
     pulse: Option<Pulse>,
     nav: &'static str,
+    /// Projects represented by unacknowledged board work, plus the selected empty project.
+    board_projects: Vec<ProjectOption>,
+    /// Whether htmx should replace the existing switcher out of band.
+    project_switcher_oob: bool,
+    /// Every project remains available when creating a task.
     projects: Vec<ProjectOption>,
     /// The filtered project's id (for the autonomy chip's re-fetch URL).
     filter: Option<String>,
@@ -1116,11 +1121,15 @@ pub async fn board_autonomy(
 }
 
 #[derive(Template)]
-#[template(path = "_columns.html")]
+#[template(path = "board_columns.html")]
 struct ColumnsFragment {
     csrf: Option<String>,
     columns: Vec<ColumnView>,
     ack_back: String,
+    board_projects: Vec<ProjectOption>,
+    filter: Option<String>,
+    priority: Option<&'static str>,
+    project_switcher_oob: bool,
 }
 
 #[derive(Deserialize)]
@@ -1209,6 +1218,39 @@ pub(super) fn project_options(
         .collect();
     projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
     projects
+}
+
+/// Board filter options come from the same work sets as the columns, before priority and
+/// card caps. The store returns their lead and participating projects in one aggregate query.
+async fn board_project_options(
+    state: &AppState,
+    labels: &Labels<'_>,
+    selected: Option<ProjectId>,
+) -> StoreResult<Vec<ProjectOption>> {
+    let all_settings = settings::all_effective(&*state.store).await?;
+    let now = state.clock.now();
+    let mut done_visibility = TaskFilter {
+        status: Some(TaskStatus::Done),
+        top_level: true,
+        ..TaskFilter::default()
+    };
+    all_settings.done_filter(&mut done_visibility, false, now);
+    let represented: HashSet<ProjectId> = state
+        .store
+        .board_project_ids(&done_visibility)
+        .await?
+        .into_iter()
+        .collect();
+    Ok(project_options(labels, selected)
+        .into_iter()
+        .filter(|option| {
+            let id = option
+                .id
+                .parse::<ProjectId>()
+                .expect("project options contain valid project ids");
+            represented.contains(&id) || selected == Some(id)
+        })
+        .collect())
 }
 
 /// The project named by `?project=` (its id or its key); `None` when absent or blank.
@@ -1850,6 +1892,7 @@ pub async fn board(
         let sep = if base.contains('?') { '&' } else { '?' };
         format!("{base}{sep}set={set}")
     };
+    let board_projects = board_project_options(&state, &labels, filter_id).await?;
     let projects = project_options(&labels, filter_id);
     let needs = Needs::load(&state, &mut labels).await?;
     html(&BoardPage {
@@ -1858,6 +1901,8 @@ pub async fn board(
         csrf: Some(session.csrf),
         pulse: Some(pulse_counts(&state).await?),
         nav: "board",
+        board_projects,
+        project_switcher_oob: false,
         projects,
         filter: filter.map(|p| p.id.to_string()),
         priority: scope.priority.map(|p| p.as_str()),
@@ -1888,10 +1933,15 @@ pub async fn board_columns(
     let expand = Expand::parse(q.expand.as_deref());
     let compact = compact(&state, &headers).await;
     let columns = columns(&state, &mut labels, scope, &expand, compact).await?;
+    let board_projects = board_project_options(&state, &labels, scope.project).await?;
     html(&ColumnsFragment {
         csrf: Some(session.csrf),
         columns,
         ack_back: board_href(scope, &[]),
+        board_projects,
+        filter: scope.project.map(|p| p.to_string()),
+        priority: scope.priority.map(|p| p.as_str()),
+        project_switcher_oob: true,
     })
 }
 

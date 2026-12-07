@@ -1,0 +1,9 @@
+<form id="board-project-switcher" class="board-project-switcher" action="/ui/board" method="get"{% if project_switcher_oob %} hx-swap-oob="outerHTML"{% endif %}>
+  <label class="visually-hidden" for="board-project">Project</label>
+  <select id="board-project" name="project" data-board-project>
+    <option value=""{% if filter.is_none() %} selected{% endif %}>All projects</option>
+    {% for p in board_projects %}<option value="{{ p.id }}" title="{{ p.key }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>{% endfor %}
+  </select>
+  {% if let Some(pr) = priority %}<input type="hidden" name="priority" value="{{ pr }}">{% endif %}
+  <button class="secondary" type="submit">Go</button>
+</form>

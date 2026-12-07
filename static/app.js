@@ -9,6 +9,13 @@
     return meta ? meta.getAttribute("content") : null;
   }
 
+  // Keep the board's native project selector fast to use; the submit button remains a
+  // no-script fallback and the GET form keeps the selected scope in the address bar.
+  document.addEventListener("change", function (e) {
+    var select = e.target instanceof Element ? e.target.closest("select[data-board-project]") : null;
+    if (select && select.form) select.form.requestSubmit();
+  });
+
   // Every htmx request carries the session's CSRF token (required on POSTs).
   document.addEventListener("htmx:configRequest", function (e) {
     var token = csrfToken();

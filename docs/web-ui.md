@@ -58,8 +58,14 @@ session, so its card sits in **Claimed** with both subtasks as its stops, and th
 task's page shows "Subtask of" the new parent and a "moved under new parent" event. Once its
 last subtask closes, that parent moves to **Done** by itself (or **Shipping** while a PR of
 its own delivers), and its thread gets a "subtasks finished" note from Axle listing each
-subtask's outcome. Filter by
-project with the chips above the columns. Every card also shows its short id (`axl-…`) and,
+subtask's outcome. Use the single-line **Project** selector above the columns to switch scope. It lists **All
+projects** and projects represented by visible board work: Open (including Requested),
+Claimed and Planning, Blocked, Review, Shipping or delivery stages, and unacknowledged Done
+work. Auto-acked unseen Done work also keeps its project in the selector. Membership is based
+on the full board work set, so priority ordering and column caps do not hide a project. A
+project with no board work stays available while selected, so you can see its empty board.
+Spanning parent tasks make each participating project available. The **New task** form still
+lists every project for its lead and **Also involves** choices. Every card also shows its short id (`axl-…`) and,
 once a pull request is linked, a `PR #123` link. With the [GitHub source](delivery.md#github)
 on, the card adds, as labelled chips: `CI passing`, `CI failing`, `CI pending` or `no CI`
 (while the task is in PR or earlier, each linking to the PR's checks), `merged 2h ago`

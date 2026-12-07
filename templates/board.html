@@ -3,10 +3,7 @@
 {% block content %}
 {% include "_needs_you.html" %}
 <div class="board-bar">
-  <nav class="lines" aria-label="Projects">
-    <a href="/ui/board{% if let Some(pr) = priority %}?priority={{ pr }}{% endif %}"{% if filter.is_none() %} aria-current="page"{% endif %}><span class="line-swatch" data-line="all" aria-hidden="true"></span>All projects</a>
-    {% for p in projects %}<a href="/ui/board?project={{ p.id }}{% if let Some(pr) = priority %}&amp;priority={{ pr }}{% endif %}" title="{{ p.key }}"{% if p.selected %} aria-current="page"{% endif %}><span class="line-swatch" data-line="{{ p.line }}" aria-hidden="true"></span>{{ p.name }}</a>{% endfor %}
-  </nav>
+  {% include "_board_project_switcher.html" %}
   <span id="autonomy-chip" hx-get="/ui/board/autonomy{% if let Some(f) = filter %}?project={{ f }}{% endif %}" hx-trigger="sse:overview delay:300ms, every 30s" hx-swap="innerHTML">{% include "_autonomy_chip.html" %}</span>
   <nav class="segmented density" aria-label="Card view">
     <a href="{{ detailed_href }}" data-density-link{% if !compact %} aria-current="true"{% endif %}>Detailed</a>
