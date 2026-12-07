@@ -105,9 +105,31 @@ pub struct Config {
     /// The harness's id for the conversation this bridge serves, when its environment
     /// names one (Antigravity or OpenHands); written to the session file for the hooks.
     pub harness_session: Option<String>,
+    /// The canonical folder this bridge serves, recorded in the session file for hooks that
+    /// pair with their bridge by workspace (OpenHands); `None` for every other harness.
+    pub workspace: Option<String>,
+}
+
+/// The pid that names this bridge's files under `~/.axl/sessions` (`<pid>.json`, its turn,
+/// pins and other companions). For every harness whose hooks find their bridge by walking up
+/// the process tree it is the harness process (the bridge's parent). OpenHands' hooks pair
+/// by workspace instead, and one parent may start the bridges of several conversations, so
+/// each OpenHands bridge keys its files by its own pid: they never overwrite each other, and
+/// one bridge's exit removes only its own.
+pub fn state_pid(harness: &str) -> u32 {
+    if harness == "openhands" {
+        std::process::id()
+    } else {
+        std::os::unix::process::parent_id()
+    }
 }
 
 impl Config {
+    /// `state_pid` for this bridge's harness.
+    pub fn state_pid(&self) -> u32 {
+        state_pid(&self.harness)
+    }
+
     pub fn resolve(harness: &str, cwd: &Path, env: &Env) -> Self {
         let harness_label = sanitize_label(harness);
         if harness_label != harness {
@@ -164,6 +186,9 @@ impl Config {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+            workspace: (harness_label == "openhands")
+                .then(|| crate::hook::canonical_dir(cwd))
+                .flatten(),
             harness: harness_label,
         }
     }
@@ -193,6 +218,7 @@ impl Config {
             server: Some(self.server.clone()),
             scope: self.scope.clone(),
             harness_session: self.harness_session.clone(),
+            workspace: self.workspace.clone(),
         }
     }
 }
@@ -395,7 +421,7 @@ impl Bridge {
         let config = &self.inner.config;
         drivers::locate(
             config.home.as_deref(),
-            std::os::unix::process::parent_id(),
+            config.state_pid(),
             config.pane.clone(),
         )
     }
@@ -408,7 +434,7 @@ impl Bridge {
     }
 
     pub fn new(config: Config) -> Self {
-        let harness_pid = std::os::unix::process::parent_id();
+        let harness_pid = config.state_pid();
         let turn_file = config
             .home
             .as_deref()
@@ -1280,7 +1306,7 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
         Some(home) => {
             // Files of harnesses killed before their bridge could clean up; never a live pid.
             session_file::sweep_dead(home);
-            let path = session_file::path(home, std::os::unix::process::parent_id());
+            let path = session_file::path(home, config.state_pid());
             match SessionFile::write(path, &config.session_info()) {
                 Ok(f) => Some(f),
                 Err(e) => {
@@ -1290,11 +1316,8 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
             }
         }
     };
-    let adapter: Arc<dyn wake::WakeAdapter> = Arc::from(wake::select_adapter(
-        &config,
-        &env,
-        std::os::unix::process::parent_id(),
-    ));
+    let adapter: Arc<dyn wake::WakeAdapter> =
+        Arc::from(wake::select_adapter(&config, &env, config.state_pid()));
     let bridge = Bridge::new(config);
     let presence = tokio::spawn(bridge.clone().presence_loop());
     let wakes = if bridge.inner.config.harness == "opencode" {
@@ -1398,6 +1421,28 @@ mod tests {
         let env = Env::from_pairs([("HOME", home_str)]);
         let cfg = Config::resolve("antigravity", &home.0, &env);
         assert_eq!(cfg.session_info().harness_session, None);
+    }
+
+    #[test]
+    fn openhands_bridge_records_its_canonical_workspace() {
+        let home = TempHome::new();
+        let home_str = home.0.to_str().unwrap();
+        let env = Env::from_pairs([("HOME", home_str)]);
+        let ws = home.0.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let link = home.0.join("ws-link");
+        std::os::unix::fs::symlink(&ws, &link).unwrap();
+        let want = std::fs::canonicalize(&ws)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let cfg = Config::resolve("openhands", &link, &env);
+        assert_eq!(cfg.session_info().workspace.as_deref(), Some(want.as_str()));
+        // No conversation id in the MCP server's environment: the hooks pin one later.
+        assert_eq!(cfg.session_info().harness_session, None);
+        // Only the OpenHands bridge records it.
+        let cfg = Config::resolve("claude-code", &ws, &env);
+        assert_eq!(cfg.session_info().workspace, None);
     }
 
     #[test]

@@ -2275,3 +2275,49 @@ async fn bridge_resets_when_the_pane_locator_arrives_later() {
     );
     looped.abort();
 }
+
+/// One parent may start the bridges of several OpenHands conversations, so each OpenHands
+/// bridge keys its session file by its own pid: both are found, and one exiting leaves the
+/// other's file alone.
+#[tokio::test]
+async fn openhands_bridges_of_one_parent_keep_their_own_session_files() {
+    let home = TempDir::new();
+    let work = TempDir::new();
+    let env = [
+        ("HOME", home.0.to_str().unwrap()),
+        ("AXL_SERVER_URL", "http://127.0.0.1:9"),
+    ];
+    let first_seen = std::time::SystemTime::now() - Duration::from_secs(5);
+    let a = spawn_bridge_as("openhands", &work.0, &env).await;
+    let b = spawn_bridge_as("openhands", &work.0, &env).await;
+    let file_of = |pid: u32| axle::bridge::session_file::path(&home.0, pid);
+    let (pa, pb) = (a.child.id().unwrap(), b.child.id().unwrap());
+    let ws = std::fs::canonicalize(&work.0)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    for pid in [pa, pb] {
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(file_of(pid)).unwrap()).unwrap();
+        assert_eq!(saved["harness"], "openhands");
+        assert_eq!(saved["workspace"], ws.as_str());
+    }
+    assert!(!session_file(&home.0).exists(), "keyed by the parent's pid");
+    let keys = axle::hook::OpenhandsKeys {
+        conversation: "conv-1".into(),
+        workspaces: vec![ws.clone()],
+        first_seen,
+    };
+    // Both are seen: two free bridges are ambiguous.
+    assert!(axle::hook::openhands_session(&home.0, &keys, |_| true).is_none());
+
+    let (ok, _) = a.close().await;
+    assert!(ok);
+    assert!(!file_of(pa).exists(), "its own file removed on exit");
+    assert!(file_of(pb).exists(), "the other bridge's file stays");
+    let (pid, _) =
+        axle::hook::openhands_session(&home.0, &keys, axle::bridge::session_file::pid_alive)
+            .expect("the remaining bridge pairs");
+    assert_eq!(pid, pb);
+    let _ = b.close().await;
+}

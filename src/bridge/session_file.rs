@@ -29,6 +29,10 @@ pub struct SessionInfo {
     /// their bridge by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_session: Option<String>,
+    /// The folder the bridge serves, canonicalized, for a harness whose hooks are not its
+    /// descendants and pair with it by workspace (OpenHands: `hook::openhands_session`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 impl SessionInfo {
@@ -122,6 +126,13 @@ pub fn nudged_path(session_file: &Path, session: SessionId) -> PathBuf {
 /// `axl watch`; cleared once a watcher holds the receiver lease.
 pub fn watch_nudged_path(session_file: &Path, session: SessionId) -> PathBuf {
     session_file.with_extension(format!("{session}.watch-nudged"))
+}
+
+/// `<pid>.<session>.openhands-pin`: the OpenHands conversation id whose hooks this session
+/// serves. The first hook that pairs the bridge by workspace creates it (exclusively, so
+/// one conversation wins); later hooks of that conversation match it by id.
+pub fn openhands_pin_path(session_file: &Path, session: SessionId) -> PathBuf {
+    session_file.with_extension(format!("{session}.openhands-pin"))
 }
 
 /// `<pid>.<session>.leases`: written when this session was seen holding a lease (or its
@@ -578,6 +589,7 @@ impl SessionFile {
             nudged_path(&self.path, self.session_id),
             watch_nudged_path(&self.path, self.session_id),
             lease_cache_path(&self.path, self.session_id),
+            openhands_pin_path(&self.path, self.session_id),
             self.path.with_extension("turn"),
             // `axl statusline`'s rate-limit reading for this harness.
             self.path.with_extension("limits"),

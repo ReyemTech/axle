@@ -145,6 +145,17 @@ fn uninstall_harness(
         }
     }
 
+    if h == Harness::Openhands {
+        // The emptied plugin folders; a folder still holding the user's own files stays.
+        for e in &plan.edits {
+            if e.after.is_none()
+                && let Some(root) = openhands::plugin_root_of(&e.path)
+            {
+                prune_empty_dirs(&root);
+            }
+        }
+    }
+
     if h == Harness::Codex {
         let bin = crate::bridge::adapters::codex::find_codex(
             env.path_env.as_deref().and_then(|p| p.to_str()),
@@ -177,7 +188,8 @@ fn uninstall_harness(
 
 /// Applies a plan. Files Axle wrote under `~/.axl/integrations` are deleted outright
 /// (they are Axle's own, and a backup of them would only keep the directory alive);
-/// everything else goes through `apply`, which backs up before changing.
+/// everything else goes through `apply`, which backs up before changing (an OpenHands
+/// plugin file only when it was changed, and outside the plugin folder).
 fn apply_removal(plan: &Plan, dir: &AxlDir, now: OffsetDateTime) -> io::Result<()> {
     let integrations = dir.integrations_dir();
     let (own, rest): (Vec<_>, Vec<_>) = plan

@@ -1,37 +1,41 @@
-//! OpenHands (Agent Canvas and its Agent Server): an `axle` MCP server that points at
-//! Axle's HTTP `/mcp`, with no bridge and no hooks. OpenHands is pull only: mail is read
-//! with `fetch_inbox` inside a turn. Every conversation of one Agent Server shares one Axle
-//! session over HTTP (live-tested on Agent Server 1.66.0), so mail, claims and turn state
-//! are shared across them.
+//! OpenHands (Agent Canvas and its Agent Server, or the OpenHands SDK): a local plugin at
+//! `~/.openhands/plugins/axle/` (`$OH_PERSISTENCE_DIR/plugins/axle/` when set), which the
+//! SDK loads into every conversation (`openhands.sdk.plugin.discovery`):
+//! - `.plugin/plugin.json`: the manifest;
+//! - `.mcp.json`: a stdio `axle` server running `axl bridge --harness openhands`. The SDK
+//!   starts it once per conversation, in the conversation's workspace, so every conversation
+//!   gets its own Axle session;
+//! - `hooks/hooks.json`: SessionStart, UserPromptSubmit and Stop running
+//!   `axl hook <event> --harness openhands`. The hooks run under the Agent Server, not under
+//!   the bridge, so they pair with it by workspace (`hook::openhands_session`);
+//! - `skills/axle/SKILL.md`: Axle's instructions.
 //!
-//! axl never writes OpenHands' settings; it checks them and prints the entry to add.
+//! Every file is recorded in the manifest; uninstall deletes them and the folder, backing a
+//! file up outside the plugins folder first when it no longer holds what axl wrote.
+//!
+//! The HTTP fallback, for an Agent Server where `axl` cannot run (remote, or in Docker), is an
+//! `axle` entry in `agent_settings.mcp_config` of `settings.json`. axl never writes that file;
+//! the functions under "HTTP fallback" check it and print the entry to add.
 //! What the Agent Server source says (OpenHands/software-agent-sdk, checked 2026-12-06):
-//! - MCP servers live in `agent_settings.mcp_config.<name>` of `settings.json` in
-//!   `$OH_PERSISTENCE_DIR`, else `~/.openhands`. The file belongs to the Agent Server's
-//!   `FileSettingsStore`: it carries a `schema_version` (7, with the nested agent settings
-//!   at 10) that the server migrates, the server rewrites it whole on every settings save
-//!   under its own `.settings.lock`, and it encrypts every MCP `headers` / `env` value
-//!   with Fernet under `OH_SECRET_KEY` when it saves. An entry axl wrote would come back
-//!   encrypted after the next save from the Canvas, so axl could not tell it from a
-//!   hand-made one, and a file written beside a running server can be lost to its next
-//!   save. The supported ways in are the Canvas MCP page and
-//!   `POST /api/settings/mcp/<name>`, so this is a manual step (`EditError::NeedsManual`).
+//! - The file belongs to the Agent Server's `FileSettingsStore`: it carries a
+//!   `schema_version` that the server migrates, the server rewrites it whole on every
+//!   settings save under its own `.settings.lock`, and it encrypts every MCP `headers` /
+//!   `env` value with Fernet under `OH_SECRET_KEY` when it saves. The supported ways in are
+//!   the Canvas MCP page and `POST /api/settings/mcp/<name>`.
 //! - Remote servers are `{transport, url, headers}`. At conversation start the server
 //!   expands `${VAR}` in them from the conversation's secrets, then from its own
 //!   environment, so the token is referenced as `${AXL_TOKEN}` and never written anywhere
 //!   by axl.
-//!
-//! Reading the file is safe: names, URLs and header keys stay plain; only values may be
-//! encrypted. When an `axle` entry already points at this server, the plan is empty and
-//! status reports it as configured, pull only.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::claude_code::read;
-use super::{EditError, Manifest, ManifestEntry, Plan};
+use super::claude_code::{read, shell_word};
+use super::jsonc::{self, number, object, string, strings};
+use super::{EditError, EntryKind, FileEdit, Harness, INSTRUCTIONS, Manifest, ManifestEntry, Plan};
 use crate::client::{AxlDir, load_config, process_selection, resolve_target, target_or_default};
+use jsonc_parser::cst::CstInputValue;
 
 /// The server's name in `mcp_config`.
 pub const SERVER_NAME: &str = "axle";
@@ -42,9 +46,6 @@ const FILE_NAME: &str = "settings.json";
 const DOCKER_HOST: &str = "host.docker.internal";
 /// What every Fernet token starts with: a value OpenHands encrypted.
 const FERNET_PREFIX: &str = "gAAAAA";
-
-/// The note an install plan for a configured OpenHands carries.
-pub const PULL_ONLY_NOTE: &str = "OpenHands is pull only: Axle has no hooks or wake for it yet, so mail is read with fetch_inbox inside a turn.";
 
 /// Why axl prints the entry instead of writing it.
 const OWNED: &str = "OpenHands' Agent Server owns settings.json (versioned, header values encrypted on save), so axl does not edit it";
@@ -280,21 +281,10 @@ fn scope_check(entry: &Value, ep: &Endpoint) -> Result<Option<String>, String> {
     }
 }
 
-/// Checks `~/.openhands/settings.json` (or `$OH_PERSISTENCE_DIR`'s) for the `axle` entry.
-pub fn plan_install(
-    home: &Path,
-    _axl: &Path,
-    _manifest: &Manifest,
-) -> Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError> {
-    plan_install_at(&settings_path(home), &Endpoint::for_home(home))
-}
-
-/// An empty plan (with the pull-only note) when `file` already has an `axle` entry that
-/// reaches `ep` as OpenHands; otherwise a manual step with the entry to add. Never edits.
-pub fn plan_install_at(
-    file: &Path,
-    ep: &Endpoint,
-) -> Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError> {
+/// The HTTP fallback: an empty plan (with the pull-only note) when `file` already has an
+/// `axle` entry that reaches `ep` as OpenHands; otherwise a manual step with the entry to
+/// add. Never edits.
+pub fn http_check_at(file: &Path, ep: &Endpoint) -> Result<Plan, EditError> {
     let Some(text) = read(file)? else {
         return Err(manual(file, "no `axle` MCP server yet", ep));
     };
@@ -309,29 +299,315 @@ pub fn plan_install_at(
     let scope_note = scope_check(entry, ep).map_err(|reason| manual(file, &reason, ep))?;
     // No edits: nothing is written, backed up or recorded.
     let mut plan = Plan::default();
-    plan.notes.push(PULL_ONLY_NOTE.into());
+    plan.notes.push(HTTP_PULL_ONLY_NOTE.into());
     plan.notes.extend(scope_note);
-    Ok((plan, Vec::new(), Vec::new()))
+    Ok(plan)
+}
+
+/// The note the HTTP fallback check carries for a configured entry.
+pub const HTTP_PULL_ONLY_NOTE: &str = "Over HTTP OpenHands is pull only: every conversation shares one Axle session, no hooks deliver mail, and mail is read with fetch_inbox inside a turn.";
+
+/// Whether `settings.json` in `dir` has an `axle` MCP server (the HTTP fallback), whatever
+/// it points at.
+pub fn http_entry_present_in(dir: &Path) -> bool {
+    read(&dir.join(FILE_NAME))
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|settings| axle_entry(&settings).is_some())
 }
 
 /// The note uninstall prints while settings.json still has an `axle` server.
-pub const UNINSTALL_NOTE: &str = "axl did not write the `axle` MCP server in OpenHands' settings.json, so it leaves it; delete it in Agent Canvas (Customize > MCP Servers) or with DELETE /api/settings/mcp/axle on the Agent Server.";
+pub const UNINSTALL_NOTE: &str = "axl did not write the HTTP `axle` MCP server in OpenHands' settings.json, so it leaves it; delete it in Agent Canvas (Customize > MCP Servers) or with DELETE /api/settings/mcp/axle on the Agent Server.";
 
-/// axl wrote nothing, so there is nothing to undo; an `axle` entry the user added is named
-/// in a note rather than left silently.
-pub fn plan_uninstall(home: &Path, _manifest: &Manifest) -> Result<Plan, EditError> {
-    plan_uninstall_at(&settings_path(home))
+// ---- The plugin ----
+
+/// The plugin's name and folder name.
+pub const PLUGIN_NAME: &str = "axle";
+
+/// The plugin's manifest, relative to its folder.
+pub const MANIFEST_FILE: &str = ".plugin/plugin.json";
+/// The plugin's hooks, relative to its folder.
+pub const HOOKS_FILE: &str = "hooks/hooks.json";
+/// The plugin's MCP config, relative to its folder.
+pub const MCP_FILE: &str = ".mcp.json";
+
+/// What axl last wrote to each plugin file: `{"<file>": "<sha256 hex>"}`, relative to the
+/// plugin folder. A file whose content hashes to its entry is axl's own and is replaced or
+/// removed without a backup; any other content is the user's and is backed up first. It is
+/// written after, and removed after, the files it describes, so during a run it still
+/// describes what is on disk. OpenHands reads only `plugin.json` in `.plugin/`.
+pub const WRITTEN_FILE: &str = ".plugin/axl-written.json";
+
+/// The plugin's files, relative to its folder.
+pub const PLUGIN_FILES: [&str; 4] = [MANIFEST_FILE, "skills/axle/SKILL.md", HOOKS_FILE, MCP_FILE];
+
+/// The hook events the plugin registers, with `axl hook`'s argument and the timeout (s).
+const EVENTS: [(&str, &str); 3] = [
+    ("SessionStart", "session-start"),
+    ("UserPromptSubmit", "user-prompt-submit"),
+    ("Stop", "stop"),
+];
+const HOOK_TIMEOUT: u32 = 10;
+
+/// `<dir>/plugins/axle`, for an OpenHands persistence directory `dir`.
+pub fn plugin_dir_in(dir: &Path) -> PathBuf {
+    dir.join("plugins").join(PLUGIN_NAME)
 }
 
-pub fn plan_uninstall_at(file: &Path) -> Result<Plan, EditError> {
+/// The plugin folder for the current environment.
+pub fn plugin_dir(home: &Path) -> PathBuf {
+    plugin_dir_in(&home_dir(home))
+}
+
+/// Whether the Axle plugin's manifest is in the persistence directory `env_dir` (the value
+/// of `OH_PERSISTENCE_DIR`) names, else in `~/.openhands`.
+pub fn plugin_installed(home: &Path, env_dir: Option<&str>) -> bool {
+    plugin_dir_in(&persistence_dir(home, env_dir))
+        .join(MANIFEST_FILE)
+        .is_file()
+}
+
+fn hook_command(axl: &str, arg: &str) -> String {
+    format!("{} hook {arg} --harness openhands", shell_word(axl))
+}
+
+/// The plugin's files and their contents, for the `axl` at `axl`.
+pub fn plugin_files(axl: &str) -> Vec<(&'static str, String)> {
+    let manifest = jsonc::render(object(vec![
+        ("name", string(PLUGIN_NAME)),
+        ("version", string(crate::version::VERSION)),
+        (
+            "description",
+            string("Axle: message other coding agents and claim tasks under leases"),
+        ),
+    ]));
+    let mcp = jsonc::render(object(vec![(
+        "mcpServers",
+        object(vec![(
+            SERVER_NAME,
+            object(vec![
+                ("command", string(axl)),
+                ("args", strings(&["bridge", "--harness", "openhands"])),
+            ]),
+        )]),
+    )]));
+    let hooks = jsonc::render(object(
+        EVENTS
+            .iter()
+            .map(|(event, arg)| {
+                (
+                    *event,
+                    CstInputValue::Array(vec![object(vec![
+                        ("matcher", string("*")),
+                        (
+                            "hooks",
+                            CstInputValue::Array(vec![object(vec![
+                                ("type", string("command")),
+                                ("command", string(&hook_command(axl, arg))),
+                                ("timeout", number(HOOK_TIMEOUT)),
+                            ])]),
+                        ),
+                    ])]),
+                )
+            })
+            .collect(),
+    ));
+    let skill = format!(
+        "---\nname: axle\ndescription: How to coordinate with other agents through the axle MCP tools\n---\n\n{INSTRUCTIONS}"
+    );
+    vec![
+        (MANIFEST_FILE, manifest),
+        (PLUGIN_FILES[1], skill),
+        (HOOKS_FILE, hooks),
+        (MCP_FILE, mcp),
+    ]
+}
+
+/// Writes the plugin under `~/.openhands` (or `$OH_PERSISTENCE_DIR`).
+pub fn plan_install(
+    home: &Path,
+    axl: &Path,
+    manifest: &Manifest,
+) -> Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError> {
+    plan_install_in(&home_dir(home), axl, manifest)
+}
+
+/// `plan_install` in the persistence directory `dir`: the plugin's four files and the record
+/// of what axl wrote to them (`WRITTEN_FILE`), each
+/// recorded in the manifest. A note names an HTTP `axle` entry still in `settings.json`.
+pub fn plan_install_in(
+    dir: &Path,
+    axl: &Path,
+    _manifest: &Manifest,
+) -> Result<(Plan, Vec<ManifestEntry>, Vec<String>), EditError> {
+    let axl = axl.to_string_lossy();
+    let plugin = plugin_dir_in(dir);
     let mut plan = Plan::default();
-    let present = read(file)?
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .is_some_and(|settings| axle_entry(&settings).is_some());
-    if present {
+    let mut entries = Vec::new();
+    let files = plugin_files(&axl);
+    let written: serde_json::Map<String, Value> = files
+        .iter()
+        .map(|(rel, content)| (rel.to_string(), Value::String(sha256_hex(content))))
+        .collect();
+    let written = serde_json::to_string_pretty(&Value::Object(written)).unwrap() + "\n";
+    for (rel, content) in files.into_iter().chain([(WRITTEN_FILE, written)]) {
+        let path = plugin.join(rel);
+        plan.edits.push(FileEdit {
+            before: read(&path)?,
+            path: path.clone(),
+            after: Some(content),
+        });
+        entries.push(ManifestEntry {
+            harness: Harness::Openhands,
+            file: path,
+            kind: EntryKind::CreatedFile,
+            key: "file".into(),
+            original: None,
+        });
+    }
+    if http_entry_present_in(dir) {
+        plan.notes.push(HTTP_ALSO_NOTE.into());
+    }
+    Ok((plan, entries, Vec::new()))
+}
+
+/// The note install and status give while the HTTP fallback entry is also configured.
+pub const HTTP_ALSO_NOTE: &str = "OpenHands' settings.json also has an HTTP `axle` MCP server: conversations then see two Axle servers, the plugin's own session and one session shared over HTTP. Remove the HTTP entry unless this Agent Server is remote.";
+
+/// The persistence directories earlier installs wrote the plugin to (`$OH_PERSISTENCE_DIR`
+/// may have changed since), so a refresh goes back there.
+pub fn recorded_dirs(manifest: &Manifest) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for e in manifest
+        .entries
+        .iter()
+        .filter(|e| e.harness == Harness::Openhands && e.kind == EntryKind::CreatedFile)
+    {
+        // <dir>/plugins/axle/.plugin/plugin.json
+        if e.file.ends_with(MANIFEST_FILE)
+            && let Some(dir) = e.file.ancestors().nth(4)
+            && plugin_dir_in(dir).join(MANIFEST_FILE) == e.file
+            && !dirs.iter().any(|d| d == dir)
+        {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    dirs
+}
+
+/// Whether `path` is a file of an Axle OpenHands plugin folder (`<dir>/plugins/axle/…`).
+pub fn is_plugin_file(path: &Path) -> bool {
+    path.ancestors().any(|a| {
+        a.file_name().is_some_and(|n| n == PLUGIN_NAME)
+            && a.parent()
+                .and_then(Path::file_name)
+                .is_some_and(|n| n == "plugins")
+    })
+}
+
+/// The plugin folder a recorded plugin file belongs to.
+pub fn plugin_root_of(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|a| {
+            a.file_name().is_some_and(|n| n == PLUGIN_NAME)
+                && a.parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|n| n == "plugins")
+        })
+        .map(Path::to_path_buf)
+}
+
+/// Removes the recorded plugin files; `cli::uninstall` then removes the emptied folder. A
+/// file that no longer holds what axl wrote is backed up outside `plugins/` first
+/// (`plugin_backup`). An HTTP `axle` entry in settings.json is named in a note.
+pub fn plan_uninstall(home: &Path, manifest: &Manifest) -> Result<Plan, EditError> {
+    let mut plan = Plan::default();
+    let mut files: Vec<&PathBuf> = manifest
+        .entries
+        .iter()
+        .filter(|e| {
+            e.harness == Harness::Openhands
+                && e.kind == EntryKind::CreatedFile
+                && is_plugin_file(&e.file)
+        })
+        .map(|e| &e.file)
+        .collect();
+    // The record of what axl wrote goes last: until then it tells the user's edits apart.
+    files.sort_by_key(|f| f.ends_with(WRITTEN_FILE));
+    for file in files {
+        let Some(current) = read(file)? else {
+            continue;
+        };
+        if !pristine(file, &current) {
+            plan.notes.push(format!(
+                "{} was changed after install; a copy is kept in an `axle-plugin.axl-backup-<time>` folder beside `plugins`",
+                file.display()
+            ));
+        }
+        plan.edits.push(FileEdit {
+            path: file.clone(),
+            before: Some(current),
+            after: None,
+        });
+    }
+    if http_entry_present_in(&home_dir(home)) {
         plan.notes.push(UNINSTALL_NOTE.into());
     }
     Ok(plan)
+}
+
+/// Whether the plugin file at `path` still holds what axl last wrote to it, by the hash in
+/// the plugin's `WRITTEN_FILE`. The record itself always counts as axl's.
+fn pristine(path: &Path, current: &str) -> bool {
+    let Some(root) = plugin_root_of(path) else {
+        return false;
+    };
+    let Ok(rel) = path.strip_prefix(&root) else {
+        return false;
+    };
+    if rel == Path::new(WRITTEN_FILE) {
+        return true;
+    }
+    let Some(rel) = rel.to_str() else {
+        return false;
+    };
+    std::fs::read_to_string(root.join(WRITTEN_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get(rel).and_then(Value::as_str).map(str::to_string))
+        .is_some_and(|hash| hash == sha256_hex(current))
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Where `fsutil::apply` backs up `path` before changing it, when `path` is a file of an
+/// Axle OpenHands plugin folder: `None` for any other file (the usual backup beside it);
+/// `Some(None)` when it still holds what axl wrote (no backup); else
+/// `Some(Some(<dir>/axle-plugin.axl-backup-<stamp>/<file>))`, outside `plugins/`, since
+/// OpenHands loads every folder there and a backup beside the file would keep the plugin
+/// folder alive after uninstall.
+pub fn plugin_backup(path: &Path, stamp: &str) -> Option<Option<PathBuf>> {
+    let root = plugin_root_of(path)?;
+    if !root.join(".plugin").is_dir() {
+        return None;
+    }
+    let current = std::fs::read_to_string(path).ok();
+    if current.as_deref().is_some_and(|c| pristine(path, c)) {
+        return Some(None);
+    }
+    let dir = root.parent()?.parent()?;
+    let rel = path.strip_prefix(&root).ok()?;
+    Some(Some(
+        dir.join(format!("axle-plugin.axl-backup-{stamp}"))
+            .join(rel),
+    ))
 }
 
 #[cfg(test)]

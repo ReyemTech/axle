@@ -974,8 +974,8 @@ async fn full_home(srv: &Server) -> TempHome {
     home
 }
 
-/// OpenHands' `settings.json` with the `axle` server added by hand (axl never writes it),
-/// its header values encrypted as the Agent Server saves them.
+/// OpenHands' `settings.json` with the HTTP fallback `axle` server added by hand (axl never
+/// writes it), its header values encrypted as the Agent Server saves them.
 fn openhands_settings(base: &str) -> String {
     serde_json::json!({
         "schema_version": 7,
@@ -991,14 +991,9 @@ fn openhands_settings(base: &str) -> String {
     .to_string()
 }
 
-/// What install reports for `h` on a home where every harness is set up: OpenHands is
-/// never written by axl, so a hand-made entry is already configured.
-fn configured(h: Harness) -> Outcome {
-    if h == Harness::Openhands {
-        Outcome::AlreadyConfigured
-    } else {
-        Outcome::Configured
-    }
+/// What install reports for `h` on a home where every harness is set up.
+fn configured(_h: Harness) -> Outcome {
+    Outcome::Configured
 }
 
 #[tokio::test]
@@ -1101,74 +1096,76 @@ async fn rerun_rewrites_moved_binary() {
             .unwrap()
             .is_dir()
     });
+    // OpenHands plugin files still as the old axl wrote them are rewritten without a backup
+    // (one beside them would be loaded, and would keep the folder after uninstall).
+    changed.retain(|c| !c.starts_with(".openhands/plugins/axle/"));
     changed.sort();
     assert_eq!(new_backups, changed, "one backup per changed file");
 }
 
-/// OpenHands' settings belong to its Agent Server, so install prints the `axle` entry
-/// (with a `${AXL_TOKEN}` reference, never the token) and leaves the file alone.
+/// OpenHands gets a plugin in `~/.openhands/plugins/axle`; its settings.json, which the
+/// Agent Server owns, is never written.
 #[tokio::test]
-async fn openhands_prints_the_entry_without_the_token() {
+async fn openhands_installs_the_plugin_and_leaves_settings_alone() {
     let srv = server().await;
     let home = TempHome::new();
     let settings = "{\"schema_version\": 7, \"agent_settings\": {\"mcp_config\": {}}}\n";
     home.write(".openhands/settings.json", settings);
     connect(&home, &srv).await;
     let token = std::fs::read_to_string(AxlDir::new(home.path()).token_path()).unwrap();
-    let before = snapshot(&home.path().join(".openhands"));
     let mut a = args();
     a.harness = vec![Harness::Openhands];
     let (report, out) = run(&home, a, &NoPrompt, false, &FakeService::default(), T1).await;
     let report = report.unwrap();
-    assert!(
-        matches!(
-            row(&report, Harness::Openhands).outcome,
-            Outcome::NeedsManual(_)
-        ),
+    assert_eq!(
+        row(&report, Harness::Openhands).outcome,
+        Outcome::Configured,
         "{out}"
     );
-    assert_eq!(report.exit_code(), ExitCode::FAILURE);
-    for want in [
-        format!("\"url\": \"{}/mcp\"", srv.base),
-        "\"Authorization\": \"Bearer ${AXL_TOKEN}\"".to_string(),
-        "\"X-Axl-Harness\": \"openhands\"".to_string(),
-        "Authorization=Bearer ${AXL_TOKEN}".to_string(),
-        "as the OpenHands secret AXL_TOKEN".to_string(),
-        "host.docker.internal".to_string(),
-    ] {
-        assert!(out.contains(&want), "missing {want}: {out}");
+    assert_eq!(report.exit_code(), ExitCode::SUCCESS);
+    let plugin = home.path().join(".openhands/plugins/axle");
+    for f in axle::install::openhands::PLUGIN_FILES {
+        let text = std::fs::read_to_string(plugin.join(f)).unwrap();
+        assert!(!text.contains(token.trim()), "token in {f}");
     }
-    assert!(!out.contains(token.trim()), "token leaked: {out}");
     assert_eq!(
-        snapshot(&home.path().join(".openhands")),
-        before,
-        "install wrote to OpenHands' settings"
+        std::fs::read_to_string(home.path().join(".openhands/settings.json")).unwrap(),
+        settings
     );
 
+    let (status, text) = run_status(&home, &FakeService::default(), home.exe("bin/axl")).await;
+    assert_eq!(
+        value_of(&status, "OpenHands").value,
+        "configured, mail through its hooks (never woken when idle)",
+        "{text}"
+    );
+
+    // A re-run is clean and writes nothing.
+    let tree = snapshot(home.path());
+    let mut a = args();
+    a.harness = vec![Harness::Openhands];
+    let (report, out) = run(&home, a, &NoPrompt, false, &FakeService::default(), T2).await;
+    assert_eq!(
+        row(&report.unwrap(), Harness::Openhands).outcome,
+        Outcome::AlreadyConfigured,
+        "{out}"
+    );
+    assert_eq!(snapshot(home.path()), tree);
+    assert!(backups(home.path()).is_empty());
+
+    // The HTTP fallback entry beside the plugin is pointed out.
+    home.write(".openhands/settings.json", &openhands_settings(&srv.base));
     let (status, text) = run_status(&home, &FakeService::default(), home.exe("bin/axl")).await;
     assert!(
         value_of(&status, "OpenHands")
             .value
-            .starts_with("not configured (needs a manual step: no `axle` MCP server yet"),
+            .ends_with("; an HTTP `axle` entry is also in settings.json"),
         "{text}"
     );
-    assert!(!text.contains(token.trim()), "token leaked: {text}");
 
-    // Once the entry is there, a re-run is clean and writes nothing.
-    home.write(".openhands/settings.json", &openhands_settings(&srv.base));
-    let mut a = args();
-    a.harness = vec![Harness::Openhands];
-    let (report, out) = run(&home, a, &NoPrompt, false, &FakeService::default(), T2).await;
-    let report = report.unwrap();
-    assert_eq!(
-        row(&report, Harness::Openhands).outcome,
-        Outcome::AlreadyConfigured,
-        "{out}"
-    );
-    assert_eq!(report.exit_code(), ExitCode::SUCCESS);
-    assert!(backups(home.path()).is_empty());
-
-    // Uninstall leaves it, and says so.
+    // Uninstall removes the plugin folder; a file the user changed is kept outside it.
+    let skill = plugin.join("skills/axle/SKILL.md");
+    std::fs::write(&skill, "my notes\n").unwrap();
     let (result, out) = run_uninstall(
         &home,
         UninstallArgs {
@@ -1180,14 +1177,47 @@ async fn openhands_prints_the_entry_without_the_token() {
     )
     .await;
     result.unwrap();
-    assert!(out.contains("OpenHands: nothing to remove"), "{out}");
+    assert!(out.contains("OpenHands: removed"), "{out}");
     assert!(
-        out.contains("note: axl did not write the `axle` MCP server"),
+        out.contains("note: axl did not write the HTTP `axle` MCP server"),
         "{out}"
     );
+    assert!(!plugin.exists(), "plugin folder left behind");
+    assert!(home.path().join(".openhands/plugins").is_dir());
+    let kept = home
+        .path()
+        .join(".openhands/axle-plugin.axl-backup-20261127T110000Z/skills/axle/SKILL.md");
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "my notes\n");
+    let copies: Vec<String> = snapshot(home.path())
+        .into_keys()
+        .filter(|k| k.contains("axle-plugin.axl-backup-") && home.path().join(k).is_file())
+        .collect();
+    assert_eq!(copies.len(), 1, "only the changed file is kept: {copies:?}");
     assert_eq!(
         std::fs::read_to_string(home.path().join(".openhands/settings.json")).unwrap(),
         openhands_settings(&srv.base)
+    );
+}
+
+/// A machine with only `~/.openhands` gets the plugin, so a plain `axl install` succeeds.
+#[tokio::test]
+async fn plain_install_with_only_openhands_exits_0() {
+    let srv = server().await;
+    let home = TempHome::new();
+    home.mkdir(".openhands");
+    connect(&home, &srv).await;
+    let (report, out) = run(&home, args(), &NoPrompt, false, &FakeService::default(), T1).await;
+    let report = report.unwrap();
+    assert_eq!(
+        row(&report, Harness::Openhands).outcome,
+        Outcome::Configured,
+        "{out}"
+    );
+    assert_eq!(report.exit_code(), ExitCode::SUCCESS, "{out}");
+    assert!(
+        home.path()
+            .join(".openhands/plugins/axle/.plugin/plugin.json")
+            .is_file()
     );
 }
 
@@ -2122,7 +2152,8 @@ async fn status_all_good() {
     }
     assert_eq!(
         value_of(&report, "OpenHands").value,
-        "configured, pull only (read mail with fetch_inbox; never woken)",
+        "configured, mail through its hooks (never woken when idle); an HTTP `axle` entry is \
+         also in settings.json",
         "{text}"
     );
     assert!(!text.contains("fix:"), "{text}");

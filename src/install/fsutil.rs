@@ -89,9 +89,21 @@ pub fn apply(plan: &Plan, now: OffsetDateTime) -> io::Result<()> {
     let mut backed_up: HashSet<PathBuf> = HashSet::new();
     let mut back_up = |path: &Path| -> io::Result<()> {
         if backed_up.insert(path.to_path_buf()) {
-            let mut name = path.as_os_str().to_owned();
-            name.push(format!(".axl-backup-{stamp}"));
-            let backup = PathBuf::from(name);
+            let backup = match super::openhands::plugin_backup(path, &stamp) {
+                // An OpenHands plugin file still as axl wrote it: nothing to keep.
+                Some(None) => return Ok(()),
+                Some(Some(elsewhere)) => {
+                    if let Some(parent) = elsewhere.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    elsewhere
+                }
+                None => {
+                    let mut name = path.as_os_str().to_owned();
+                    name.push(format!(".axl-backup-{stamp}"));
+                    PathBuf::from(name)
+                }
+            };
             if backup.symlink_metadata().is_err() {
                 std::fs::copy(path, &backup)?;
             }

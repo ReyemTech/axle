@@ -105,22 +105,18 @@ impl Harness {
     /// True for harnesses axl installs and identifies but never wakes: no hooks, and mail
     /// is read with `fetch_inbox` inside a turn. DeepSeek shares one MCP process across
     /// its chats; OpenClaw gives the MCP server no session or per-request id; Qwen and
-    /// Goose have no receiver; OpenHands has no hooks or wake yet (it connects over HTTP).
+    /// Goose have no receiver.
     pub fn pull_only(self) -> bool {
         matches!(
             self,
-            Harness::Qwen
-                | Harness::Goose
-                | Harness::Deepseek
-                | Harness::Openclaw
-                | Harness::Openhands
+            Harness::Qwen | Harness::Goose | Harness::Deepseek | Harness::Openclaw
         )
     }
 
     /// True for harnesses whose hooks deliver mail (during a turn, or with the user's next
     /// prompt) but that axl cannot wake when idle (no receiver, no monitor).
     pub fn never_woken(self) -> bool {
-        matches!(self, Harness::Kiro | Harness::Devin)
+        matches!(self, Harness::Kiro | Harness::Devin | Harness::Openhands)
     }
 
     /// True when the harness's config directory exists under `home`, or its binary is an
@@ -150,7 +146,13 @@ impl Harness {
             Harness::Kiro => (kiro::home_dir(home), "kiro-cli"),
             Harness::Devin => (devin::home_dir(home), "devin"),
             Harness::Openclaw => (openclaw::home_dir(home), "openclaw"),
-            Harness::Openhands => (openhands::home_dir(home), "openhands"),
+            // Agent Canvas (`agent-canvas`), the CLI (`openhands`) or the persistence folder.
+            Harness::Openhands => {
+                if on_path(path_env, "agent-canvas") {
+                    return true;
+                }
+                (openhands::home_dir(home), "openhands")
+            }
             // `~/.gemini` alone is Gemini CLI's: Antigravity's own app data
             // (`~/.gemini/antigravity*`), its global config files, the App, or `agy`.
             Harness::Antigravity => {
@@ -160,17 +162,19 @@ impl Harness {
                 (antigravity::app_data_dir(home), "agy")
             }
         };
-        if dir.is_dir() {
-            return true;
-        }
-        path_env.is_some_and(|p| {
-            std::env::split_paths(p).any(|d| {
-                std::fs::metadata(d.join(bin))
-                    .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                    .unwrap_or(false)
-            })
-        })
+        dir.is_dir() || on_path(path_env, bin)
     }
+}
+
+/// Whether `bin` is an executable file in a `path_env` directory.
+fn on_path(path_env: Option<&OsStr>, bin: &str) -> bool {
+    path_env.is_some_and(|p| {
+        std::env::split_paths(p).any(|d| {
+            std::fs::metadata(d.join(bin))
+                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        })
+    })
 }
 
 /// Whether the Antigravity App is installed in `/Applications`, checked only for the real
