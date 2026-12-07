@@ -420,7 +420,7 @@ async fn insert(store: &Arc<dyn Store>, task: &Task) {
     };
     assert!(matches!(
         store
-            .insert_task(task, &[], None, None, &event, &first)
+            .insert_task(task, &[], None, None, &event, &first, &[])
             .await
             .unwrap(),
         TaskInsert::Inserted { .. }

@@ -137,7 +137,7 @@ async fn insert(store: &Arc<dyn Store>, project: ProjectId, title: &str, sanctio
     };
     assert_eq!(
         store
-            .insert_task(&task, &[], None, None, &event, &first)
+            .insert_task(&task, &[], None, None, &event, &first, &[])
             .await
             .unwrap(),
         TaskInsert::Inserted {
@@ -939,7 +939,7 @@ store_matrix!(reserve_unsanctioned_only_when_allowed, |store: Arc<
         options: Vec::new(),
     };
     store
-        .insert_task(&requested, &[], None, None, &ev, &first)
+        .insert_task(&requested, &[], None, None, &ev, &first, &[])
         .await
         .unwrap();
     assert!(

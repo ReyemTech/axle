@@ -1,12 +1,40 @@
 //! Related links between tasks.
 
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 
-use crate::domain::{TaskId, TaskLink, TaskStatus};
-use crate::store::{RelateRequest, Related, StoreError, StoreResult, related_payload};
+use crate::domain::{LinkKind, TaskId, TaskLink, TaskStatus};
+use crate::store::{
+    BLOCKER_DEPTH, RelateRequest, Related, StoreError, StoreResult, related_payload,
+};
 
 use super::SqliteStore;
 use super::common::{insert_event, task_from, transition_in, ts, uuid_of};
+
+/// Whether `blocker` is blocked by `task`, directly or through other tasks (`blocked-by`
+/// links, at most `BLOCKER_DEPTH` deep): a link `task blocked-by blocker` would close a cycle.
+async fn blocks_through(
+    conn: &mut SqliteConnection,
+    in_scope: &str,
+    blocker: TaskId,
+    task: TaskId,
+) -> StoreResult<bool> {
+    Ok(sqlx::query_scalar(
+        "WITH RECURSIVE chain(id, depth) AS (
+             SELECT ?2, 0
+             UNION
+             SELECT l.target_id, chain.depth + 1 FROM chain
+               JOIN task_links l ON l.scope_id = ?1 AND l.task_id = chain.id
+                                AND l.kind = 'blocked-by'
+              WHERE chain.depth < ?4)
+         SELECT EXISTS (SELECT 1 FROM chain WHERE id = ?3)",
+    )
+    .bind(in_scope)
+    .bind(blocker.to_string())
+    .bind(task.to_string())
+    .bind(i64::from(BLOCKER_DEPTH))
+    .fetch_one(&mut *conn)
+    .await?)
+}
 
 impl SqliteStore {
     pub(super) async fn relate_tasks(&self, req: &RelateRequest<'_>) -> StoreResult<Related> {
@@ -60,7 +88,7 @@ impl SqliteStore {
             }
         }
         let mut added = Vec::new();
-        for (target, kind) in req.add {
+        for (target, asked) in req.add {
             let target_s = target.to_string();
             let exists: Option<i64> =
                 sqlx::query_scalar("SELECT 1 FROM tasks WHERE scope_id = ?1 AND id = ?2")
@@ -71,13 +99,20 @@ impl SqliteStore {
             if exists.is_none() {
                 return Ok(Related::UnknownTarget(*target));
             }
+            // `blocks` is stored as the target's `blocked-by` link.
+            let (kind, reversed) = asked.stored();
+            let (from, to) = if reversed {
+                (*target, req.task)
+            } else {
+                (req.task, *target)
+            };
             let same: Option<i64> = sqlx::query_scalar(
                 "SELECT 1 FROM task_links WHERE scope_id = ?1 AND task_id = ?2 AND target_id = ?3
                  AND kind = ?4",
             )
             .bind(in_scope)
-            .bind(&id)
-            .bind(&target_s)
+            .bind(from.to_string())
+            .bind(to.to_string())
             .bind(kind.as_str())
             .fetch_optional(&mut *tx)
             .await?;
@@ -90,21 +125,24 @@ impl SqliteStore {
                 .bind(&target_s)
                 .execute(&mut *tx)
                 .await?;
+            if kind == LinkKind::BlockedBy && blocks_through(&mut tx, in_scope, to, from).await? {
+                return Ok(Related::Cycle(to));
+            }
             sqlx::query(
                 "INSERT INTO task_links (scope_id, task_id, target_id, kind,
                                          created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             )
             .bind(in_scope)
-            .bind(&id)
-            .bind(&target_s)
+            .bind(from.to_string())
+            .bind(to.to_string())
             .bind(kind.as_str())
             .bind(ts::enc(req.event.at))
             .execute(&mut *tx)
             .await?;
             added.push(TaskLink {
-                task_id: req.task,
-                target_id: *target,
-                kind: *kind,
+                task_id: from,
+                target_id: to,
+                kind,
                 created_at: req.event.at,
             });
         }
@@ -117,7 +155,7 @@ impl SqliteStore {
                 cancelled: None,
             });
         }
-        let touched = std::iter::once(req.task).chain(added.iter().map(|l| l.target_id));
+        let touched = std::iter::once(req.task).chain(added.iter().map(|l| l.other(req.task)));
         for t in touched {
             let n: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM task_links WHERE scope_id = ?1 AND (task_id = ?2
@@ -146,7 +184,7 @@ impl SqliteStore {
             .map_err(StoreError::from)
             .and_then(|row| task_from(&row))?;
             let mut event = req.event.clone();
-            event.payload = Some(related_payload(&added, &removed));
+            event.payload = Some(related_payload(req.task, &added, &removed));
             insert_event(&mut tx, in_scope, &event, req.token).await?;
         }
         let cancelled = match &req.cancel {

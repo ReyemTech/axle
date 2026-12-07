@@ -1072,6 +1072,14 @@ impl WakeService {
                     self.store.drop_pending_wake(session, Some(task_id)).await?;
                     continue;
                 };
+                // A blocker added since the announcement gates the task again: the wake is
+                // dropped, and the task is announced afresh once its blockers are satisfied.
+                if row.trigger == WakeTrigger::NewTask
+                    && !self.store.unsatisfied_blockers(task.id).await?.is_empty()
+                {
+                    self.store.drop_pending_wake(session, Some(task_id)).await?;
+                    continue;
+                }
                 // The subscription gate again: the account may have reached its limit since
                 // the announcement was deferred. Held, the wake is dropped, as fan-out would
                 // have left the session out.

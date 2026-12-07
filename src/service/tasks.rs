@@ -15,6 +15,7 @@ use crate::domain::{
     Actor, Address, AgentId, Eligibility, Importance, LinkKind, Message, MessageId, MessageKind,
     PlanState, PrLinkedBy, PrState, Priority, ProjectId, RequestState, SessionId, Task, TaskEvent,
     TaskEventKind, TaskId, TaskLink, TaskStatus, TokenId, WaitingOn, WakeTrigger, Workspace,
+    short_id,
 };
 use crate::events::{Event, EventBus};
 use crate::service::announce::Notifier;
@@ -207,6 +208,10 @@ pub struct NewTask {
     /// How soon it should be worked on; `None` is `normal`. A subtask does not inherit its
     /// parent's. Only the human may ask for `urgent`.
     pub priority: Option<Priority>,
+    /// Tasks this one is blocked by: a `blocked-by` link to each is written with the task, so
+    /// it is never claimable before they are satisfied (done, cancelled or merged). Validated
+    /// like `related`: existing tasks, at most `MAX_LINKS`; a repeated id counts once.
+    pub blocked_by: Vec<TaskId>,
 }
 
 /// A work request: a task another agent asks for in `project_id` (see `TaskService::request`).
@@ -434,6 +439,23 @@ impl RelatedTask {
     }
 }
 
+/// One `blocked-by` link as `task_get` shows it: the task at the other end and whether the
+/// link's blocker is satisfied (done, cancelled, or its own stage `merged` or later).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dependency {
+    pub other: Task,
+    pub satisfied: bool,
+}
+
+/// A task's `blocked-by` links in both directions (see `TaskService::dependencies`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Dependencies {
+    /// The tasks this one is blocked by.
+    pub blocked_by: Vec<Dependency>,
+    /// The tasks this one blocks; `satisfied` is this task's own state.
+    pub blocks: Vec<Dependency>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskDetail {
     pub task: Task,
@@ -510,6 +532,17 @@ pub enum TaskError {
     UnknownProject,
     #[error("a task cannot be linked to itself")]
     SelfLink,
+    /// A `blocked-by` link (or `blocks`) would close a cycle. Names the blocker.
+    #[error(
+        "blocked-by {} would make a cycle: it is already blocked (directly or through other \
+         tasks) by this one",
+        short_id(*.0)
+    )]
+    BlockCycle(TaskId),
+    /// A claim of a task whose `blocked-by` blockers are not all satisfied (done, cancelled
+    /// or merged): `(short id, title)` of each unsatisfied blocker.
+    #[error("{}", blocked_words(by))]
+    Blocked { by: Vec<(String, String)> },
     #[error("linked task {0} not found")]
     UnknownLinkTarget(TaskId),
     #[error("task {0} already has the most links allowed ({MAX_LINKS})")]
@@ -577,6 +610,18 @@ const DECLINED_NOTE: &str = "The human declined this request.";
 
 /// A guarded write that agents retry only when a re-read says the guard should now pass.
 const MAX_GUARD_RETRIES: usize = 3;
+
+/// `blocked by axl-… (title), axl-… (title)`: why a claim was refused.
+fn blocked_words(by: &[(String, String)]) -> String {
+    let list: Vec<String> = by
+        .iter()
+        .map(|(id, title)| format!("{id} ({title})"))
+        .collect();
+    format!(
+        "blocked by {}: it can be claimed once each is done, cancelled or merged",
+        list.join(", ")
+    )
+}
 
 /// What an agent should do next when the plan gate refuses something.
 fn plan_hint(state: PlanState) -> &'static str {
@@ -1041,6 +1086,27 @@ impl TaskService {
         check_body(&new.body)?;
         check_subject("title", &new.title)?;
         check_eligibility(&new.eligibility)?;
+        let mut blockers: Vec<TaskId> = Vec::with_capacity(new.blocked_by.len());
+        for b in &new.blocked_by {
+            if !blockers.contains(b) {
+                blockers.push(*b);
+            }
+        }
+        if blockers.len() > MAX_LINKS as usize {
+            return Err(TaskError::InvalidField {
+                field: "blocked_by",
+                reason: "at most 20 tasks",
+            });
+        }
+        for b in &blockers {
+            let Some(blocker) = self.store.get_task(*b).await? else {
+                return Err(TaskError::UnknownLinkTarget(*b));
+            };
+            if self.store.task_links(blocker.id).await?.len() >= MAX_LINKS as usize {
+                return Err(TaskError::TooManyLinks(blocker.id));
+            }
+        }
+        new.blocked_by = blockers;
         // The plan gate the caller asked for, else the project's default. A step subtask its
         // parent's holder creates under the covering rule needs no plan of its own (decided
         // below, once the parent is read); this is the value it falls back to when the store
@@ -1169,6 +1235,7 @@ impl TaskService {
                         by.token(),
                         &event,
                         &first,
+                        &new.blocked_by,
                     )
                     .await?
                 {
@@ -1269,9 +1336,12 @@ impl TaskService {
                 return Err(TaskError::PlanNotApproved(state));
             }
             self.changed(&task, kind).await;
-            if let Some(trigger) = trigger {
+            // A task its blockers gate is neither routed nor announced: it is announced when
+            // its last blocker is satisfied.
+            let gated = self.gated(&task, &new.blocked_by).await;
+            if let Some(trigger) = trigger.filter(|_| !gated) {
                 self.route(&task, trigger, by.actor().ids().0).await;
-            } else if request.is_none() {
+            } else if request.is_none() && !gated {
                 self.announce(&task, by).await;
             }
             return Ok(Inserted::New(Created { task, placement }));
@@ -1512,6 +1582,7 @@ impl TaskService {
             parent_event: &parent_event,
             parent_claimed: &parent_claimed,
             child_event: &child_event,
+            child_blocked_by: &new.blocked_by,
             moved_event: &moved_event,
             parent_first: &parent_first,
             child_first: &child_first,
@@ -1538,11 +1609,13 @@ impl TaskService {
             }
         }
         self.message_created(&note).await;
+        let gated = self.gated(&child, &new.blocked_by).await;
         if child.sanctioned
+            && !gated
             && let Some(trigger) = how.trigger
         {
             self.route(&child, trigger, actor.ids().0).await;
-        } else {
+        } else if !gated {
             self.announce(&child, by).await;
         }
         Ok(Some(Created {
@@ -1570,6 +1643,21 @@ impl TaskService {
                 (s @ (TaskStatus::Done | TaskStatus::Cancelled), _) => ClaimOutcome::Closed(s),
                 (TaskStatus::Requested, _) => ClaimOutcome::AwaitingApproval,
                 _ if !attempt.eligible => ClaimOutcome::NotEligible,
+                // Open work, or a lapsed claim, that its blockers gate (read under the lock).
+                (status, _)
+                    if !attempt.blocked_by.is_empty()
+                        && (status == TaskStatus::Open
+                            || (matches!(status, TaskStatus::Claimed | TaskStatus::Planning)
+                                && previous.lease_expires_at.is_some_and(|t| t < req.now))) =>
+                {
+                    return Err(TaskError::Blocked {
+                        by: attempt
+                            .blocked_by
+                            .iter()
+                            .map(|b| (short_id(b.id), b.title.clone()))
+                            .collect(),
+                    });
+                }
                 (_, Some(by)) => ClaimOutcome::AlreadyOwned {
                     by,
                     until: previous.lease_expires_at,
@@ -2483,12 +2571,13 @@ impl TaskService {
             }
             Related::UnknownTarget(t) => return Err(TaskError::UnknownLinkTarget(t)),
             Related::TooMany(t) => return Err(TaskError::TooManyLinks(t)),
+            Related::Cycle(t) => return Err(TaskError::BlockCycle(t)),
         };
         if !added.is_empty() || !removed.is_empty() {
             self.changed(&task, TaskEventKind::Related).await;
             for other in added
                 .iter()
-                .map(|l| l.target_id)
+                .map(|l| l.other(id))
                 .chain(removed.iter().copied())
             {
                 match self.store.get_task(other).await {
@@ -2734,6 +2823,33 @@ impl TaskService {
                     link,
                     outgoing,
                     other,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Task `id`'s `blocked-by` links, oldest first, split by direction, each with whether
+    /// its blocker is satisfied (the store's rule, `Store::unsatisfied_blockers`).
+    pub async fn dependencies(&self, id: TaskId) -> Result<Dependencies, TaskError> {
+        let mut out = Dependencies::default();
+        let mine = self.store.unsatisfied_blockers(id).await?;
+        for r in self.related(id).await? {
+            if r.link.kind != LinkKind::BlockedBy {
+                continue;
+            }
+            if r.outgoing {
+                let satisfied = !mine.iter().any(|b| b.id == r.other.id);
+                out.blocked_by.push(Dependency {
+                    other: r.other,
+                    satisfied,
+                });
+            } else {
+                let theirs = self.store.unsatisfied_blockers(r.other.id).await?;
+                let satisfied = !theirs.iter().any(|b| b.id == id);
+                out.blocks.push(Dependency {
+                    other: r.other,
+                    satisfied,
                 });
             }
         }
@@ -3421,6 +3537,21 @@ impl TaskService {
         }
     }
 
+    /// Whether the new `task`, created with `blockers`, has an unsatisfied one (a read
+    /// failure counts as gated: the task is announced when its blockers are satisfied).
+    async fn gated(&self, task: &Task, blockers: &[TaskId]) -> bool {
+        if blockers.is_empty() {
+            return false;
+        }
+        match self.store.unsatisfied_blockers(task.id).await {
+            Ok(b) => !b.is_empty(),
+            Err(e) => {
+                eprintln!("axl: failed to read the blockers of task {}: {e}", task.id);
+                true
+            }
+        }
+    }
+
     /// A new pull-only task (not routed, not a work request) wakes the sessions that may
     /// claim it, except the creator's own (`WakeService::announce_new_task`). Runs after the
     /// commit: a failure is logged, never returned.
@@ -3530,11 +3661,9 @@ impl TaskService {
         event: &TaskEvent,
         token: Option<TokenId>,
     ) {
-        // Wake-up (later) wakes the owner of an unblocked task from these events.
-        for u in &done.unblocked {
-            self.changed(&u.task, TaskEventKind::Unblocked).await;
-            self.notifier().message_created(&u.note).await;
-        }
+        // Wake-up (later) wakes the owner of an unblocked task from these events; a task
+        // released from its blockers is announced as new work.
+        self.notifier().unblocked(&done.unblocked).await;
         self.notifier()
             .announce(
                 &done.task,

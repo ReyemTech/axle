@@ -202,7 +202,7 @@ impl Env {
         };
         assert_eq!(
             self.store
-                .insert_task(&task, &[], None, None, &event, &first)
+                .insert_task(&task, &[], None, None, &event, &first, &[])
                 .await
                 .unwrap(),
             TaskInsert::Inserted {

@@ -9,6 +9,8 @@ use super::{TransitionRequest, Transitioned};
 pub struct RelateRequest<'a> {
     pub task: TaskId,
     /// Links to add, written from `task` to each target. Targets are distinct and not `task`.
+    /// A `Blocks` kind is written reversed, as the target's `BlockedBy` link (see
+    /// `LinkKind::stored`).
     pub add: &'a [(TaskId, LinkKind)],
     /// Tasks whose link with `task` (either way) is removed.
     pub remove: &'a [TaskId],
@@ -38,6 +40,9 @@ pub enum Related {
     TooMany(TaskId),
     /// `cancel` was set and the task is `done` (read under the lock).
     DuplicateOfDone,
+    /// A `blocked-by` link (either way) would close a cycle: the blocker is already blocked,
+    /// directly or through other tasks, by the task it would block. Names the blocker.
+    Cycle(TaskId),
     Applied {
         task: Task,
         /// The links written (empty when every addition was already there).
@@ -49,12 +54,31 @@ pub enum Related {
     },
 }
 
-/// The event payload for changed links.
-pub fn related_payload(added: &[TaskLink], removed: &[TaskId]) -> serde_json::Value {
+/// How far a cycle check walks a blocker chain (`blocked-by` links) before it stops.
+pub const BLOCKER_DEPTH: u32 = 64;
+
+/// A task that keeps another from being claimed: an unsatisfied blocker (see
+/// `Store::unsatisfied_blockers`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blocker {
+    pub id: TaskId,
+    pub title: String,
+}
+
+/// The event payload for changed links of `task`, each as seen from it: the other task and
+/// the kind (`blocks` for a `blocked-by` link written from the other task).
+pub fn related_payload(task: TaskId, added: &[TaskLink], removed: &[TaskId]) -> serde_json::Value {
     serde_json::json!({
         "added": added
             .iter()
-            .map(|l| serde_json::json!({ "id": l.target_id.to_string(), "kind": l.kind.as_str() }))
+            .map(|l| {
+                let kind = if l.kind == LinkKind::BlockedBy && l.task_id != task {
+                    LinkKind::Blocks
+                } else {
+                    l.kind
+                };
+                serde_json::json!({ "id": l.other(task).to_string(), "kind": kind.as_str() })
+            })
             .collect::<Vec<_>>(),
         "removed": removed.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
     })

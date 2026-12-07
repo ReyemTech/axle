@@ -10,7 +10,7 @@ use crate::domain::{
 };
 use crate::events::{Event, EventBus, TaskAudience};
 use crate::service::wake::WakeService;
-use crate::store::{Store, TaskFilter};
+use crate::store::{Store, TaskFilter, Unblocked};
 
 /// Publishes events and posts the automatic parent-thread messages. Every failure is logged:
 /// the change being announced has already committed.
@@ -81,6 +81,23 @@ impl Notifier {
                 }),
             })
             .await;
+        }
+    }
+
+    /// Publishes the tasks a committed write unblocked: each change and its thread note. A
+    /// task released from its `blocked-by` blockers (`Unblocked::dependencies`) is new work
+    /// again, so it is announced as a new task (`WakeService::announce_new_task`, under
+    /// `work.wake_on_new_task`). The store wrote each release once, so this runs once.
+    pub(crate) async fn unblocked(&self, unblocked: &[Unblocked]) {
+        for u in unblocked {
+            self.changed(&u.task, TaskEventKind::Unblocked).await;
+            self.message_created(&u.note).await;
+            if u.dependencies
+                && let Some(wake) = &self.wake
+                && let Err(e) = wake.announce_new_task(&u.task, None).await
+            {
+                eprintln!("axl: failed to announce unblocked task {}: {e}", u.task.id);
+            }
         }
     }
 

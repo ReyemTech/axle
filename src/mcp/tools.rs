@@ -215,6 +215,9 @@ pub struct TaskCreateParams {
     pub requires_plan: Option<bool>,
     #[schemars(description = PRIORITY_DESCRIPTION)]
     pub priority: Option<PriorityParam>,
+    /// Task ids this task is blocked by: it cannot be claimed (and is not offered or
+    /// announced) until each is done, cancelled or merged. At most 20.
+    pub blocked_by: Option<Vec<String>>,
 }
 
 /// A work request: a task you ask another project's agents to take.
@@ -325,7 +328,7 @@ pub enum UpdateStatusParam {
 pub struct WaitingOnParam {
     /// `true`: waits on the human (shown to them as "Blocked on you").
     pub human: Option<bool>,
-    /// Waits on this task (id); when it is done, yours is unblocked automatically.
+    /// Waits on this task (id); when it is done or merged, yours is unblocked automatically.
     pub task: Option<String>,
     /// Waits on something outside Axle, in words (at most 500 characters).
     pub external: Option<String>,
@@ -355,6 +358,8 @@ pub struct TaskUpdateParams {
     pub add_projects: Option<Vec<String>>,
     /// Links from this task to other tasks (creator or owner only; at most 20 per task). Both
     /// tasks show the link. `duplicate` cancels this task as a duplicate of the target.
+    /// `blocked-by` keeps this task from being claimed until the target is done, cancelled or
+    /// merged; `blocks` is the same link the other way round.
     pub related: Option<Vec<RelatedParam>>,
     /// Task ids whose link with this task to remove, whichever task added it (creator or
     /// owner only).
@@ -408,6 +413,11 @@ pub enum LinkKindParam {
     FollowUp,
     /// This task duplicates the other: it is cancelled (refused once it is done).
     Duplicate,
+    /// This task is blocked by the other: it cannot be claimed until the other is done,
+    /// cancelled or merged.
+    BlockedBy,
+    /// This task blocks the other (stored as the other's `blocked-by`).
+    Blocks,
 }
 
 impl From<LinkKindParam> for LinkKind {
@@ -416,6 +426,8 @@ impl From<LinkKindParam> for LinkKind {
             LinkKindParam::Relates => LinkKind::Relates,
             LinkKindParam::FollowUp => LinkKind::FollowUp,
             LinkKindParam::Duplicate => LinkKind::Duplicate,
+            LinkKindParam::BlockedBy => LinkKind::BlockedBy,
+            LinkKindParam::Blocks => LinkKind::Blocks,
         }
     }
 }
@@ -639,7 +651,8 @@ impl AxleMcp {
              that has work of its own goes beside it under a new parent (`added_under`, \
              `placement`); a task whose plan was approved takes its steps directly unless it has \
              a PR of its own. Steps you create under a sanctioned task you hold need no plan of \
-             their own unless you pass `requires_plan: true`."
+             their own unless you pass `requires_plan: true`. `blocked_by` (task ids) keeps it \
+             from being claimed until each is done, cancelled or merged."
         ),
         annotations(
             read_only_hint = false,
@@ -842,13 +855,14 @@ impl AxleMcp {
              `unblock`: what it waits on and what would unblock it) or `review`, edit its title or \
              body (creator or owner), add participating projects to a top-level task \
              (`add_projects`; creator or owner), and/or link it to other tasks (`related`: \
-             `relates`, `follow-up` or `duplicate`, which cancels this task; `unrelate` removes \
-             links; creator or owner), and/or move a top-level task under a parent (`parent`; \
-             creator or owner). `blocked` on a task you hold blocked updates its reason, \
-             `waiting_on` or `unblock`. A task waiting on another task is unblocked when that task \
-             is done. Report the pull request you opened for it with `pr` (its URL; creator \
-             or owner). Declare the files it touches with `paths` (globs, replacing the declared \
-             set; holder only): overlaps with other live work are reported, never blocked. Set \
+             `relates`, `follow-up`, `duplicate`, which cancels this task, `blocked-by` or \
+             `blocks`, which gate claiming until the blocker is done, cancelled or merged; \
+             `unrelate` removes links; creator or owner), and/or move a top-level task under a \
+             parent (`parent`; creator or owner). `blocked` on a task you hold blocked updates its \
+             reason, `waiting_on` or `unblock`. A task waiting on another task is unblocked when \
+             that task is done or merged. Report the pull request you opened for it with `pr` \
+             (its URL; creator or owner). Declare the files it touches with `paths` (globs, \
+             replacing the declared set; holder only): overlaps with other live work are reported, never blocked. Set \
              its `priority` (low, normal or high; creator or holder); only the human sets or \
              clears urgent."
         ),
@@ -1323,6 +1337,10 @@ impl AxleMcp {
                 extra_projects.push(id);
             }
         }
+        let mut blocked_by = Vec::new();
+        for id in p.blocked_by.unwrap_or_default() {
+            blocked_by.push(parse_id::<TaskId>("blocked_by task", &id)?);
+        }
         let eligibility = p.eligibility.unwrap_or_default();
         let new = NewTask {
             project_id,
@@ -1339,6 +1357,7 @@ impl AxleMcp {
             // `task_create` never wakes anyone by itself.
             start_now: false,
             priority: p.priority.map(Into::into),
+            blocked_by,
         };
         let created = match p.from_message {
             Some(m) => {
@@ -1490,6 +1509,25 @@ impl AxleMcp {
                 "status": r.other.status,
             }));
         }
+        let deps = self.state.tasks.dependencies(id).await?;
+        let mut blocked_by = vec![];
+        for d in &deps.blocked_by {
+            blocked_by.push(json!({
+                "id": d.other.id,
+                "short_id": short_id(d.other.id),
+                "title": labels.task_title(&d.other).await?,
+                "satisfied": d.satisfied,
+            }));
+        }
+        let mut blocks = vec![];
+        for d in &deps.blocks {
+            blocks.push(json!({
+                "id": d.other.id,
+                "short_id": short_id(d.other.id),
+                "title": labels.task_title(&d.other).await?,
+                "satisfied": d.satisfied,
+            }));
+        }
         // Agent-reported text: the path and branch are framed as their recorder's words.
         let workspace = match self.state.tasks.workspace(id).await? {
             None => Value::Null,
@@ -1520,6 +1558,8 @@ impl AxleMcp {
             "progress": { "done": detail.progress.done, "total": detail.progress.total },
             "children": children,
             "related": related,
+            "blocked_by": blocked_by,
+            "blocks": blocks,
             "events": events,
             "thread": messages,
         }))

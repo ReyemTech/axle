@@ -169,11 +169,7 @@ impl DeliveryService {
 
     /// Publishes the tasks a committed write unblocked, as `TaskService` does after a `done`.
     async fn publish_unblocked(&self, unblocked: &[Unblocked]) {
-        let notifier = self.notifier();
-        for u in unblocked {
-            notifier.changed(&u.task, TaskEventKind::Unblocked).await;
-            notifier.message_created(&u.note).await;
-        }
+        self.notifier().unblocked(unblocked).await;
     }
 
     /// Publishes `TaskChanged` on `bus` after every change this service makes.

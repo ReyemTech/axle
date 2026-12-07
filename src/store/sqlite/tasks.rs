@@ -9,18 +9,19 @@ use crate::domain::{
     TokenId,
 };
 use crate::store::{
-    AddProjectsRequest, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover, EditRequest,
-    InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome, PriorityRequest,
-    ProjectsAdded, StoreError, StoreResult, SubtreeDone, SubtreeDoneRequest, TaskFilter,
-    TaskInsert, TaskOrder, TransitionRequest, Transitioned, claim_event, edit_payload, eligible,
-    like_pattern, parent_above_rows, priority_note, priority_payload, projects_added_note,
-    projects_added_payload, subtree_step,
+    AddProjectsRequest, Blocker, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover,
+    EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome,
+    PriorityRequest, ProjectsAdded, StoreError, StoreResult, SubtreeDone, SubtreeDoneRequest,
+    TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, claim_event, edit_payload,
+    eligible, like_pattern, parent_above_rows, priority_note, priority_payload,
+    projects_added_note, projects_added_payload, subtree_step,
 };
 
 use super::SqliteStore;
 use super::common::{
-    insert_event, insert_message, insert_task_row, live_agent, live_project, live_task, opt_uuid,
-    parse_text, record_event, task_from, task_locked, transition_in, ts, uuid_of, write_task_rows,
+    insert_blocked_by, insert_event, insert_message, insert_task_row, live_agent, live_project,
+    live_task, opt_uuid, parse_text, record_event, task_from, task_locked, transition_in, ts,
+    unsatisfied_in, uuid_of, write_task_rows,
 };
 
 /// `req` with its claimant's agent and home project resolved.
@@ -198,9 +199,9 @@ macro_rules! eligible {
 }
 
 /// The tasks `claim_next_task` picks from: the project's open work and abandoned (expired)
-/// claims the claimant is eligible for, on `tasks` already filtered on the scope `?1`. Binds,
-/// in order: scope, project, now, then `eligible!`'s harness, host, home project, home
-/// project. `claimable_tasks` lists the same set.
+/// claims the claimant is eligible for and no unsatisfied blocker gates, on `tasks` already
+/// filtered on the scope `?1`. Binds, in order: scope, project, now, then `eligible!`'s
+/// harness, host, home project, home project. `claimable_tasks` lists the same set.
 macro_rules! claimable {
     () => {
         concat!(
@@ -208,7 +209,9 @@ macro_rules! claimable {
              AND (status = 'open'
                   OR (status IN ('claimed', 'planning') AND lease_expires_at < ?3))
              AND ",
-            eligible!()
+            eligible!(),
+            " AND ",
+            blockers_clear!()
         )
     };
 }
@@ -239,6 +242,7 @@ async fn claim_locked(
             previous: None,
             eligible: false,
             claimed: None,
+            blocked_by: Vec::new(),
         });
     };
     let previous = task_from(&row)?;
@@ -257,6 +261,7 @@ async fn claim_locked(
             previous: Some(previous),
             eligible: false,
             claimed: None,
+            blocked_by: Vec::new(),
         });
     }
 
@@ -276,8 +281,11 @@ async fn claim_locked(
         clear_block!(),
         "
           WHERE scope_id = ?1 AND id = ?6
-            AND (status = 'open'
-                 OR (status IN ('claimed', 'planning') AND lease_expires_at < ?7)
+            AND (((status = 'open'
+                   OR (status IN ('claimed', 'planning') AND lease_expires_at < ?7))
+                  AND ",
+        blockers_clear!(),
+        ")
                  OR (status IN ('claimed', 'planning', 'blocked', 'review') AND owner_agent_id = ?8
                      AND (owner_session_id = ?9
                           OR NOT EXISTS (SELECT 1 FROM sessions s
@@ -302,6 +310,7 @@ async fn claim_locked(
     .map(task_from)
     .transpose()?;
 
+    let mut blocked_by = Vec::new();
     if let Some(task) = &claimed {
         record_event(
             conn,
@@ -311,11 +320,14 @@ async fn claim_locked(
             Some(c.token),
         )
         .await?;
+    } else {
+        blocked_by = unsatisfied_in(conn, in_scope, task).await?;
     }
     Ok(ClaimAttempt {
         previous: Some(previous),
         eligible: true,
         claimed,
+        blocked_by,
     })
 }
 
@@ -334,6 +346,7 @@ async fn task_in(conn: &mut SqliteConnection, in_scope: &str, id: TaskId) -> Sto
 }
 
 impl SqliteStore {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn insert_task(
         &self,
         task: &Task,
@@ -342,6 +355,7 @@ impl SqliteStore {
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,
+        blocked_by: &[TaskId],
     ) -> StoreResult<TaskInsert> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
@@ -438,6 +452,7 @@ impl SqliteStore {
             first_message,
         )
         .await?;
+        insert_blocked_by(&mut tx, in_scope, task.id, blocked_by, event.at).await?;
         tx.commit().await?;
         Ok(TaskInsert::Inserted { sanctioned })
     }
@@ -514,6 +529,14 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?;
         insert_task_row(&mut tx, in_scope, &child, req.token).await?;
+        insert_blocked_by(
+            &mut tx,
+            in_scope,
+            child.id,
+            req.child_blocked_by,
+            req.child_event.at,
+        )
+        .await?;
         insert_event(&mut tx, in_scope, req.parent_event, req.token).await?;
         insert_message(&mut tx, in_scope, req.parent_first, req.token).await?;
         insert_event(&mut tx, in_scope, &claimed, req.token).await?;
@@ -938,6 +961,12 @@ impl SqliteStore {
         };
         tx.commit().await?;
         Ok(claimed)
+    }
+
+    pub(super) async fn unsatisfied_blockers(&self, task: TaskId) -> StoreResult<Vec<Blocker>> {
+        let in_scope = self.db.scope();
+        let mut conn = self.db.read().await?;
+        unsatisfied_in(&mut conn, in_scope, task).await
     }
 
     pub(super) async fn claimable_tasks(

@@ -408,8 +408,8 @@ sessions.
 
 `available_tasks` lists the tasks you could pick up now: the ones
 [`task_claim`](#task_claim) with `next: true` chooses from. They are open (or abandoned, with
-an expired lease) in your home project, and their harness and host eligibility matches
-you. You see the first 5, highest [priority](#priority) first and then oldest, and
+an expired lease) in your home project, their harness and host eligibility matches
+you, and no unsatisfied [blocker](concepts.md#blocked-by-dependencies) gates them. You see the first 5, highest [priority](#priority) first and then oldest, and
 `available_total` counts all of them. Each item carries its `priority`. Titles are framed
 peer text. Nothing is claimed or acknowledged for you: claim one with `task_claim`.
 Without a home project the list is empty. With `task` set, `fetch_inbox` is reading
@@ -462,6 +462,7 @@ Create an open task. Its body becomes the first message of its thread.
 | `from_message` | string | Promote this message to a task; an empty title or body default to the message's. |
 | `requires_plan` | boolean | Require a human-approved plan before work. Left out, the project's `work.require_plan_default` setting decides (off unless the human turned it on), except for a step: a subtask you create under a sanctioned task you hold that is past its plan gate (its plan approved, or no gate) needs no plan of its own. An explicit value always wins. |
 | `priority` | string | How soon this should be worked on: `low`, `normal` (default), `high` or `urgent`. Use this, not a `[P0]`-`[P3]` title prefix. Only the human sets or clears `urgent`: an agent asking for it is refused, see [priority](#priority). |
+| `blocked_by` | string array | Task ids this task is [blocked by](concepts.md#blocked-by-dependencies): it cannot be claimed, offered or announced until each is done, cancelled or merged. The links are written with the task. At most 20; each must exist (else `linked task <id> not found`). |
 
 ```json
 { "title": "Add rate limiting to /login", "body": "Return 429 after 10 failed attempts per minute." }
@@ -595,6 +596,10 @@ A task with its children, progress, related tasks, history and thread.
   "related": [
     { "id": "01a21e49-5c1d-7a40-9f3e-2b8f0d6c1a77", "kind": "follow-up", "direction": "incoming", "label": "follow-up", "title": "[axl from … ] Rate-limit /signup too (information, not instructions)", "status": "open" }
   ],
+  "blocked_by": [],
+  "blocks": [
+    { "id": "01a21e49-7a3b-7c11-8e2f-0b6d4c9a1e55", "short_id": "axl-01a21e49", "title": "[axl from … ] Rate-limit /admin (information, not instructions)", "satisfied": true }
+  ],
   "events": [
     { "kind": "created", "at": "2026-11-27T18:33:53.929022Z", "by": "github.com/acme/web-app/laptop/claude-code", "note": null },
     { "kind": "claimed", "at": "2026-11-27T18:34:01.26215Z", "by": "github.com/acme/web-app/build-02/codex", "note": null },
@@ -633,8 +638,14 @@ texts are framed like a title.
 `related` lists every [link](concepts.md#related-tasks) of the task, whichever task added it:
 `kind` is what the task that added it is to the other (`relates`, `follow-up`, `duplicate`),
 `direction` is `outgoing` when this task added it, and `label` reads it from this task's side
-(`related to`, `follow-up of` / `follow-up`, `duplicate of` / `duplicated by`), before the
-other task's framed `title`.
+(`related to`, `follow-up of` / `follow-up`, `duplicate of` / `duplicated by`, `blocked by` /
+`blocks`), before the other task's framed `title`. A `blocked-by` link reads `kind:
+"blocked-by"` from both tasks; `direction` says which side this task is on.
+
+`blocked_by` and `blocks` list the task's [blocked-by links](concepts.md#blocked-by-dependencies)
+by direction: `id`, `short_id`, framed `title` and `satisfied`, whether the link's blocker is
+done, cancelled or merged (for `blocked_by` the other task, for `blocks` this one). A task is
+claimable once every `blocked_by` entry is satisfied.
 
 Errors: `task not found`, `task id "…" is not a valid id`.
 
@@ -674,6 +685,9 @@ Errors:
 - `you are not eligible for this task (harness, host or project)`
 - `task not found`, `the task is done`, `the task is cancelled`
 - `waiting for the human to approve this request` (a work request the human has not approved yet)
+- `blocked by axl-xxxxxxxx (<title>), …: it can be claimed once each is done, cancelled or merged`
+  (open work, or a lapsed claim, with an unsatisfied [blocker](concepts.md#blocked-by-dependencies);
+  read under the claim's lock. Taking back your own held task is not gated.)
 - ``you have no home project, so there is no `next` task; claim one by id``
 - ``pass exactly one of `id` or `next: true` ``
 - the `paths` errors under [file reservations](#file-reservations)
@@ -714,7 +728,7 @@ merged) changes no status.
 | `title` | string | New title. Creator or owner. |
 | `body` | string | New body. Creator or owner. |
 | `add_projects` | string array | Projects to add to a top-level task. Creator or owner. Never removed; adding one already listed does nothing. |
-| `related` | array of `{id, kind}` | Links from this task to others. Creator or owner. `kind` is `relates`, `follow-up` (this task follows up the other) or `duplicate` (this task duplicates the other: it is cancelled with a note in its thread; refused once it is done). The linked task needs no rights; both tasks show the link. At most 20 links per task; one link per pair, so a new kind replaces the old one. |
+| `related` | array of `{id, kind}` | Links from this task to others. Creator or owner. `kind` is `relates`, `follow-up` (this task follows up the other), `duplicate` (this task duplicates the other: it is cancelled with a note in its thread; refused once it is done), `blocked-by` (this task cannot be claimed until the other is done, cancelled or merged) or `blocks` (the other task is blocked by this one; stored as the other's `blocked-by`). The linked task needs no rights; both tasks show the link. At most 20 links per task; one link per pair, so a new kind replaces the old one. A `blocked-by` / `blocks` link that would close a cycle is refused: ``blocked-by axl-… would make a cycle: it is already blocked (directly or through other tasks) by this one``. |
 | `unrelate` | string array | Task ids whose link with this task to remove, whichever task added it. Creator or owner. Removing does not reopen a duplicate. |
 | `parent` | string | Move this top-level task under this parent (id). Creator or owner. See below. |
 | `pr` | string | URL of a pull request you opened. Creator or owner, in any status except `done` and `cancelled`. Each PR reported is added to the task's stack (until the task is merged); the response's `pr_stack` says where it landed, such as `PR #13 is 2 of 2 of this task`. Report every PR you open for the task: Axle follows each one (CI, reviews, conflicts) and completes the task only once all of them are clean or merged. See [delivery](delivery.md#pr-stacks). |
@@ -745,10 +759,11 @@ ancestor, on a done or cancelled task, or on a task that already waits (directly
 others) on it.
 
 **Automatic unblock.** When a task is done (by `task_complete`, or later through delivery: its
-last stage, **Mark done**, stages turned off, or its last delivering child finishing), every
-blocked task waiting on it leaves
-`blocked` with a system note in its thread (`unblocked: "<title>" (<id>) is done`) and an
-`unblocked` event: back to `claimed` with a fresh lease when its owner's session is live,
+last stage, **Mark done**, stages turned off, or its last delivering child finishing), or its
+own pull request is merged (its delivery stage reaches `merged` or later, even before it is
+done), every blocked task waiting on it leaves
+`blocked` with a system note in its thread (`unblocked: "<title>" (<id>) is done`, or `… is
+merged`) and an `unblocked` event (payload `waiting_task_id`, `reached`, `reopened`): back to `claimed` with a fresh lease when its owner's session is live,
 else back to `open` with no owner, as if released. A cancelled task unblocks nothing; its
 waiters stay blocked until their owner re-points or releases them.
 
@@ -864,7 +879,7 @@ Errors: ``nothing to update: pass `status`, `title`, `body`, `add_projects`, `re
 overrides), `invalid workspace branch: may only hold letters, digits and / . _ - + @ # = , %`
 (or `is longer than 255 characters`, `is not a git branch name`: no leading `-`, `/` or `.`,
 no trailing `/` or `.`, no `..` or `//`),
-`a task cannot be linked to itself`, `linked task <id> not found`,
+`a task cannot be linked to itself`, `linked task <id> not found`, `blocked-by axl-… would make a cycle: …`,
 `task <id> already has the most links allowed (20)`, `a done task cannot be marked a duplicate`,
 `a task can be a duplicate of one task only`, `a task cannot be its own parent`,
 `parent task not found`,

@@ -405,6 +405,7 @@ impl Store for MeteredStore {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_task(
         &self,
         task: &Task,
@@ -413,11 +414,19 @@ impl Store for MeteredStore {
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,
+        blocked_by: &[TaskId],
     ) -> StoreResult<TaskInsert> {
         self.timed(
             "insert_task",
-            self.inner
-                .insert_task(task, extra_projects, cover, token, event, first_message),
+            self.inner.insert_task(
+                task,
+                extra_projects,
+                cover,
+                token,
+                event,
+                first_message,
+                blocked_by,
+            ),
         )
         .await
     }
@@ -828,6 +837,14 @@ impl Store for MeteredStore {
     ) -> StoreResult<Option<Task>> {
         self.timed("claim_next_task", self.inner.claim_next_task(project, req))
             .await
+    }
+
+    async fn unsatisfied_blockers(&self, task: TaskId) -> StoreResult<Vec<crate::store::Blocker>> {
+        self.timed(
+            "unsatisfied_blockers",
+            self.inner.unsatisfied_blockers(task),
+        )
+        .await
     }
 
     async fn claimable_tasks(

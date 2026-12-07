@@ -106,7 +106,7 @@ store_matrix!(delivering_round_trips, |store: Arc<dyn Store>| async move {
     };
     assert_eq!(
         store
-            .insert_task(&task, &[], None, None, &event, &first)
+            .insert_task(&task, &[], None, None, &event, &first, &[])
             .await
             .unwrap(),
         TaskInsert::Inserted { sanctioned: false }
@@ -511,7 +511,7 @@ async fn delivering_task(
     };
     assert_eq!(
         store
-            .insert_task(&task, &[], None, None, &event, &first)
+            .insert_task(&task, &[], None, None, &event, &first, &[])
             .await
             .unwrap(),
         TaskInsert::Inserted { sanctioned: false }

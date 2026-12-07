@@ -743,6 +743,11 @@ pub trait Store: Send + Sync {
     /// it is refused (`ProjectMismatch`, nothing written) when, under the same lock, its
     /// project is neither the parent's nor one of the parent's participating projects. On
     /// Postgres a child insert takes `MERGE_LOCK` shared, `TASK_LOCK`, then the parent's row.
+    ///
+    /// `blocked_by` (validated by the caller: distinct, existing tasks) is written in the same
+    /// transaction as `blocked-by` links from the task, so it is never claimable without them
+    /// (on Postgres under `TASK_LOCK`).
+    #[allow(clippy::too_many_arguments)]
     async fn insert_task(
         &self,
         task: &Task,
@@ -751,6 +756,7 @@ pub trait Store: Send + Sync {
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,
+        blocked_by: &[TaskId],
     ) -> StoreResult<TaskInsert>;
     /// Puts a new parent above a running task and adds a subtask beside it, in one transaction
     /// (on Postgres: `MERGE_LOCK` shared, `TASK_LOCK`, then the task's row). Applies only if,
@@ -795,7 +801,11 @@ pub trait Store: Send + Sync {
     /// drop the pair's link whichever way it points; an addition replaces the pair's link
     /// unless it is the same one. Afterwards no task touched may have more than
     /// `req.max_links` links, or nothing is written. When anything changed it bumps `version` /
-    /// `updated_at` and appends `req.event` (payload from `related_payload`).
+    /// `updated_at` and appends `req.event` (payload from `related_payload`). A `Blocks`
+    /// addition is written as the target's `blocked-by` link (on Postgres locking the target's
+    /// row, so a claim of it in flight is serialised with the link), and a `blocked-by` link
+    /// whose blocker is already blocked by the task (through at most `BLOCKER_DEPTH` links) is
+    /// `Related::Cycle`, with nothing written.
     async fn relate_tasks(&self, req: &RelateRequest<'_>) -> StoreResult<Related>;
     /// Moves the top-level task `req.task` under `req.parent`, in one transaction that locks
     /// both: applies only if the task still has no parent and no extra participating projects,
@@ -1063,6 +1073,10 @@ pub trait Store: Send + Sync {
         project: ProjectId,
         req: &ClaimRequest,
     ) -> StoreResult<Option<Task>>;
+    /// The unsatisfied blockers of `task` (its `blocked-by` links whose target is neither
+    /// `done` nor `cancelled` and whose own delivery stage is before `merged`), oldest first:
+    /// what keeps it out of `claim_task`, `claim_next_task` and `claimable_tasks`.
+    async fn unsatisfied_blockers(&self, task: TaskId) -> StoreResult<Vec<Blocker>>;
     /// The tasks `claim_next_task` picks from (same `WHERE`, same order), read only: the
     /// first `limit` (highest priority first, then oldest) and the total. Claims and locks
     /// nothing.

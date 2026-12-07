@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
-use axle::domain::{DeliveryStage, TaskEventKind, TaskId};
+use axle::domain::{DeliveryStage, TaskEventKind, TaskId, short_id};
 use axle::http::{AppState, router};
 use axle::store::Store;
 use axum::http::{HeaderName, HeaderValue};
@@ -1369,6 +1369,99 @@ store_matrix!(
     }
 );
 
+store_matrix!(blocked_by_via_mcp, |store: Arc<dyn Store>| async move {
+    let server = start(store).await;
+    let creator = server.agent("mac", "claude-code").await;
+    let taker = server.agent("linux", "codex").await;
+    let a = ok(
+        &creator,
+        "task_create",
+        json!({"title": "Schema", "body": ""}),
+    )
+    .await;
+    let a = a["id"].as_str().unwrap().to_string();
+    let a_id: TaskId = a.parse().unwrap();
+
+    // An unknown blocker is refused and nothing is created.
+    let missing = uuid::Uuid::now_v7().to_string();
+    let (is_error, text) = call(
+        &creator,
+        "task_create",
+        json!({"title": "Reader", "body": "", "blocked_by": [missing]}),
+    )
+    .await;
+    assert!(is_error && text.contains("not found"), "{text}");
+
+    let b = ok(
+        &creator,
+        "task_create",
+        json!({"title": "Reader", "body": "", "blocked_by": [a]}),
+    )
+    .await;
+    let b = b["id"].as_str().unwrap().to_string();
+
+    // task_get shows both directions with the satisfied flag; `related` keeps working.
+    let detail = ok(&creator, "task_get", json!({"id": b})).await;
+    let blocked_by = detail["blocked_by"].as_array().unwrap();
+    assert_eq!(blocked_by.len(), 1, "{detail}");
+    assert_eq!(blocked_by[0]["id"], a);
+    assert_eq!(blocked_by[0]["short_id"], short_id(a_id));
+    assert_eq!(blocked_by[0]["satisfied"], false);
+    assert!(blocked_by[0]["title"].as_str().unwrap().contains("Schema"));
+    assert_eq!(detail["blocks"], json!([]));
+    assert_eq!(detail["related"][0]["kind"], "blocked-by");
+    assert_eq!(detail["related"][0]["label"], "blocked by");
+    let detail = ok(&creator, "task_get", json!({"id": a})).await;
+    assert_eq!(detail["blocks"][0]["id"], b);
+    assert_eq!(detail["blocks"][0]["satisfied"], false);
+    assert_eq!(detail["related"][0]["label"], "blocks");
+
+    // Claiming it is refused with the blocker named; available_tasks leaves it out.
+    let (is_error, text) = call(&taker, "task_claim", json!({"id": b})).await;
+    assert!(is_error, "{text}");
+    assert!(
+        text.contains(&format!("blocked by {} (", short_id(a_id))),
+        "{text}"
+    );
+    let inbox = ok(&taker, "fetch_inbox", json!({})).await;
+    let available: Vec<&str> = inbox["available_tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(available, [a.as_str()], "{inbox}");
+
+    // The alias from the blocker's side, a cycle refused, and unrelate.
+    let c = ok(
+        &creator,
+        "task_create",
+        json!({"title": "Docs", "body": ""}),
+    )
+    .await;
+    let c = c["id"].as_str().unwrap().to_string();
+    ok(
+        &creator,
+        "task_update",
+        json!({"id": b, "related": [{"id": c, "kind": "blocks"}]}),
+    )
+    .await;
+    let detail = ok(&creator, "task_get", json!({"id": c})).await;
+    assert_eq!(detail["blocked_by"][0]["id"], b, "{detail}");
+    let (is_error, text) = call(
+        &creator,
+        "task_update",
+        json!({"id": a, "related": [{"id": c, "kind": "blocked-by"}]}),
+    )
+    .await;
+    assert!(is_error && text.contains("would make a cycle"), "{text}");
+    ok(&creator, "task_update", json!({"id": b, "unrelate": [a]})).await;
+    let claimed = ok(&taker, "task_claim", json!({"id": b})).await;
+    assert_eq!(claimed["status"], "claimed", "{claimed}");
+    creator.cancel().await.unwrap();
+    taker.cancel().await.unwrap();
+});
+
 store_matrix!(related_links_via_mcp, |store: Arc<dyn Store>| async move {
     let server = start(store).await;
     let creator = server.agent("mac", "claude-code").await;
@@ -1415,7 +1508,7 @@ store_matrix!(related_links_via_mcp, |store: Arc<dyn Store>| async move {
     let (is_error, _) = call(
         &creator,
         "task_update",
-        json!({"id": a, "related": [{"id": b, "kind": "blocks"}]}),
+        json!({"id": a, "related": [{"id": b, "kind": "depends-on"}]}),
     )
     .await;
     assert!(is_error, "unknown kinds are refused");

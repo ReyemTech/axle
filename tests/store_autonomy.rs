@@ -97,7 +97,7 @@ async fn insert(store: &Arc<dyn Store>, task: &Task) {
     let first = message(task, Actor::Human, MessageKind::Message, task.created_at);
     assert!(matches!(
         store
-            .insert_task(task, &[], None, None, &event, &first)
+            .insert_task(task, &[], None, None, &event, &first, &[])
             .await
             .unwrap(),
         TaskInsert::Inserted { .. }

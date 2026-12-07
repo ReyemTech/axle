@@ -158,9 +158,17 @@ async fn cross_scope_reference_refused() {
                 ),
             ] {
                 let err =
-                    w.b.insert_task(&task, &[], None, None, &event_for(&task), &first_for(&task))
-                        .await
-                        .unwrap_err();
+                    w.b.insert_task(
+                        &task,
+                        &[],
+                        None,
+                        None,
+                        &event_for(&task),
+                        &first_for(&task),
+                        &[],
+                    )
+                    .await
+                    .unwrap_err();
                 assert!(fk_refused(&err), "insert_task {what}: {err}");
                 assert!(w.b.get_task(task.id).await.unwrap().is_none(), "{what}");
             }
@@ -178,6 +186,7 @@ async fn cross_scope_reference_refused() {
                     None,
                     &event_for(&child),
                     &first_for(&child),
+                    &[],
                 )
                 .await
                 .unwrap();

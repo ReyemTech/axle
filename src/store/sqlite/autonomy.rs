@@ -90,6 +90,9 @@ impl SqliteStore {
                  AND NOT EXISTS (SELECT 1 FROM sessions s
                                   WHERE s.scope_id = ?1 AND s.wake_task_id = tasks.id
                                     AND s.wake_until > ?3)
+                 AND ",
+            blockers_clear!(),
+            "
                ORDER BY ",
             priority_rank!(),
             " DESC, created_at, id
