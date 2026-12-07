@@ -4499,17 +4499,116 @@ mod openhands_pairing {
     #[test]
     fn first_seen_is_fixed_at_the_first_hook() {
         let home = TempDir::new();
-        let first = openhands_first_seen(&home.0, "c0ffee-1").unwrap();
+        let ws = vec!["/ws/a".to_string(), "/ws/b".to_string()];
+        let first = openhands_first_seen(&home.0, "c0ffee-1", &ws, false).unwrap();
         std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(openhands_first_seen(&home.0, "c0ffee-1"), Some(first));
-        assert!(
-            home.0
-                .join(".axl/sessions/openhands/c0ffee-1.first")
-                .is_file()
+        assert_eq!(
+            openhands_first_seen(&home.0, "c0ffee-1", &ws, false),
+            Some(first)
         );
+        let marker = home.0.join(".axl/sessions/openhands/c0ffee-1.first");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "/ws/a\n/ws/b");
+        // A SessionStart with no bridge bound (a resumed conversation) restarts it.
+        let again = openhands_first_seen(&home.0, "c0ffee-1", &ws, true).unwrap();
+        assert!(again > first);
         // Not a plain name: no marker.
-        assert_eq!(openhands_first_seen(&home.0, "../x"), None);
-        assert_eq!(openhands_first_seen(&home.0, ""), None);
+        assert_eq!(openhands_first_seen(&home.0, "../x", &ws, false), None);
+        assert_eq!(openhands_first_seen(&home.0, "", &ws, false), None);
+    }
+
+    fn set_mtime(path: &Path, at: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    /// Conversation `id`'s marker in `/ws/a`, written at `at`.
+    fn marker(home: &Path, id: &str, at: SystemTime) -> OpenhandsKeys {
+        openhands_first_seen(home, id, &["/ws/a".to_string()], false).unwrap();
+        set_mtime(
+            &home.join(format!(".axl/sessions/openhands/{id}.first")),
+            at,
+        );
+        keys(id, at)
+    }
+
+    /// An OpenHands bridge for `pid` in `/ws/a`, started at `at`.
+    fn bridge_at(home: &Path, pid: u32, recorded: Option<&str>, at: SystemTime) -> SessionId {
+        let sid = bridge(home, pid, "/ws/a", recorded);
+        set_mtime(&axle::bridge::session_file::path(home, pid), at);
+        sid
+    }
+
+    fn pins(home: &Path) -> usize {
+        std::fs::read_dir(home.join(".axl/sessions"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".openhands-pin"))
+            .count()
+    }
+
+    #[test]
+    fn a_bridge_two_conversations_could_own_is_given_to_neither() {
+        let home = TempDir::new();
+        let t0 = SystemTime::now() - Duration::from_secs(120);
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // A and B begin in the same workspace; A's bridge comes up; B's hook runs before
+        // B's own bridge exists.
+        let a = marker(&home.0, "conv-a", at(0));
+        let b = marker(&home.0, "conv-b", at(1));
+        let x = bridge_at(&home.0, 501, None, at(2));
+        assert_eq!(pick(&home.0, &b), None, "B must not take A's bridge");
+        assert_eq!(pick(&home.0, &a), None, "A cannot tell either");
+        assert_eq!(pins(&home.0), 0);
+        // Resolved once B is bound to its own bridge: A then gets X.
+        bridge_at(&home.0, 502, Some("conv-b"), at(3));
+        assert_eq!(pick(&home.0, &a), Some(x));
+        assert_eq!(pins(&home.0), 1);
+    }
+
+    #[test]
+    fn sequential_conversations_each_pin_their_own_bridge() {
+        let home = TempDir::new();
+        let t0 = SystemTime::now() - Duration::from_secs(120);
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let a = marker(&home.0, "conv-a", at(0));
+        let x = bridge_at(&home.0, 601, None, at(1));
+        assert_eq!(pick(&home.0, &a), Some(x));
+        // B begins after A is bound: A's marker no longer counts.
+        let b = marker(&home.0, "conv-b", at(10));
+        let y = bridge_at(&home.0, 602, None, at(11));
+        assert_eq!(pick(&home.0, &b), Some(y));
+        // A pin is final.
+        assert_eq!(pick(&home.0, &a), Some(x));
+        assert_eq!(pick(&home.0, &b), Some(y));
+    }
+
+    #[test]
+    fn bound_or_stale_other_conversations_do_not_block() {
+        let home = TempDir::new();
+        let now = SystemTime::now();
+        // C is bound to its own bridge (recorded from its environment).
+        marker(&home.0, "conv-c", now - Duration::from_secs(30));
+        bridge_at(&home.0, 701, Some("conv-c"), now - Duration::from_secs(29));
+        // D began long before any bridge here and never got one.
+        marker(&home.0, "conv-d", now - Duration::from_secs(3600));
+        let b = marker(&home.0, "conv-b", now - Duration::from_secs(10));
+        let y = bridge_at(&home.0, 702, None, now - Duration::from_secs(9));
+        assert_eq!(pick(&home.0, &b), Some(y));
+        // A marker of another workspace never counts.
+        let home = TempDir::new();
+        openhands_first_seen(&home.0, "conv-e", &["/ws/other".to_string()], false).unwrap();
+        let b = marker(&home.0, "conv-b", now - Duration::from_secs(10));
+        let y = bridge_at(&home.0, 703, None, now - Duration::from_secs(9));
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(home.0.join(".axl/sessions/openhands/conv-e.first"))
+            .unwrap()
+            .set_modified(now - Duration::from_secs(20));
+        assert_eq!(pick(&home.0, &b), Some(y));
     }
 }
 

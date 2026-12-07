@@ -64,9 +64,12 @@ workspace.
 - **The bridge** (`--harness openhands`) records its canonical working folder in its
   session file (`~/.axl/sessions/<pid>.json`, field `workspace`).
 - **The first hook of a conversation** (its SessionStart) leaves a marker,
-  `~/.axl/sessions/openhands/<conversation id>.first`. Its time is when the conversation
-  began. OpenHands runs SessionStart while it loads plugins, before the agent and its MCP
-  server start. So the conversation's own bridge always starts after the marker.
+  `~/.axl/sessions/openhands/<conversation id>.first`, listing the conversation's
+  workspaces. Its time is when the conversation began. OpenHands runs SessionStart while it
+  loads plugins, before the agent and its MCP server start, so the conversation's own bridge
+  always starts after the marker. A SessionStart of a conversation that no live bridge is
+  bound to (a conversation resumed after its bridge went away) writes the marker again.
+  Markers are pruned after 30 days.
 - **Each hook** then looks at the live `openhands` session files, in this order:
   1. **Already pinned.** A bridge pinned to this conversation id is used. A bridge pins to
      a conversation in one of two ways: an earlier hook pinned it, or the bridge recorded the
@@ -75,9 +78,12 @@ workspace.
   2. **One free bridge.** The hook looks for bridges that are pinned to nothing, are in this
      conversation's workspace (`OPENHANDS_PROJECT_DIR` or the hook's own working folder,
      canonicalized), and started at or after the conversation's marker. If there is exactly
-     one, the hook pins it to this conversation and uses it. The pin is the file
+     one, and no other conversation could own it, the hook pins it to this conversation and
+     uses it. Another conversation could own the bridge when its marker lists the bridge's
+     workspace, it is bound to no live bridge, and its marker was written at or before the
+     bridge started and less than 15 minutes before. The pin is the file
      `<pid>.<session>.openhands-pin`, created exclusively, so only one conversation can win
-     it.
+     it, and it is final.
   3. **Otherwise nothing.** If no bridge matches, or more than one does, the hook prints
      nothing and exits 0. That conversation reads mail with `fetch_inbox` instead.
 
@@ -88,9 +94,12 @@ In practice:
 - A second conversation opened later in the same workspace pairs with its own bridge. The
   first conversation's bridge is already pinned, and it started before the second
   conversation's marker.
-- Two conversations opened in the same workspace at the same moment, before either one's
-  first turn ends, both see two free bridges. Both stay silent. Each still has its own
-  session and reads mail with `fetch_inbox`.
+- Two conversations opened in the same workspace close together (the second begins before
+  the first's bridge is up) could each own the first bridge. Neither takes it, so both stay
+  silent while those bridges run (a new conversation pairs normally). Each still has its
+  own session and reads mail with `fetch_inbox`.
+- A conversation that ended before its bridge came up does not block bridges that start
+  more than 15 minutes after it began.
 - The hook never takes identity from a tool argument. It only reads the files above and its
   own environment.
 

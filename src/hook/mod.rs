@@ -583,7 +583,7 @@ pub async fn run(
     if harness == Harness::OpenHands {
         // A hook that cannot tell its bridge says nothing: the conversation falls back to
         // fetch_inbox.
-        let Some(keys) = openhands_keys(home, env) else {
+        let Some(keys) = openhands_keys(event, home, env) else {
             return Output::default();
         };
         let keys = OPENHANDS_KEYS.get_or_init(|| keys);
@@ -2550,7 +2550,10 @@ pub fn canonical_dir(dir: &Path) -> Option<String> {
 }
 
 /// The keys of this OpenHands hook run; `None` without a conversation id (no pairing then).
+/// A SessionStart of a conversation no live bridge is bound to (a new conversation, or one
+/// resumed after its bridge went away) restarts its marker: its bridge starts after it.
 fn openhands_keys(
+    event: Event,
     home: Option<&Path>,
     env: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Option<OpenhandsKeys> {
@@ -2570,7 +2573,13 @@ fn openhands_keys(
         }
     }
     let first_seen = home
-        .and_then(|h| openhands_first_seen(h, &conversation))
+        .and_then(|h| {
+            let restart = event == Event::SessionStart
+                && !live_openhands(h, session_file::pid_alive)
+                    .iter()
+                    .any(|b| b.bound.as_deref() == Some(conversation.as_str()));
+            openhands_first_seen(h, &conversation, &workspaces, restart)
+        })
         .unwrap_or_else(std::time::SystemTime::now);
     Some(OpenhandsKeys {
         conversation,
@@ -2582,22 +2591,44 @@ fn openhands_keys(
 /// How long a conversation's first-seen marker is kept.
 const OPENHANDS_MARKER_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
 
-/// When a hook of `conversation` first ran on this machine: the mtime of
-/// `~/.axl/sessions/openhands/<conversation>.first`, created on the first call. Markers older
-/// than `OPENHANDS_MARKER_TTL` are pruned when a new one is made. `None` when the id is not a
-/// plain file name or the marker cannot be written.
-pub fn openhands_first_seen(home: &Path, conversation: &str) -> Option<std::time::SystemTime> {
-    let plain = !conversation.is_empty()
+/// How long after a conversation's marker its bridge may still start: the agent (and with it
+/// the MCP server) starts right after SessionStart, give or take a slow ACP package install.
+/// An unbound conversation whose marker is older than this before a bridge started is not
+/// that bridge's owner (it ended before its bridge came up, or never had one).
+pub const OPENHANDS_START_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// `~/.axl/sessions/openhands`, where the conversation markers live.
+fn openhands_marker_dir(home: &Path) -> PathBuf {
+    home.join(".axl").join("sessions").join("openhands")
+}
+
+/// Whether `conversation` can name a marker file.
+fn plain_conversation(conversation: &str) -> bool {
+    !conversation.is_empty()
         && conversation.len() <= 128
         && conversation
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if !plain {
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// When `conversation` began on this machine, as far as its bridge is concerned: the mtime of
+/// `~/.axl/sessions/openhands/<conversation>.first`, which lists its workspaces one per line.
+/// It is created by the conversation's first hook, and rewritten when `restart` (a
+/// SessionStart with no bridge bound to the conversation). Markers older than
+/// `OPENHANDS_MARKER_TTL` are pruned when one is written. `None` when the id is not a plain
+/// file name or the marker cannot be written.
+pub fn openhands_first_seen(
+    home: &Path,
+    conversation: &str,
+    workspaces: &[String],
+    restart: bool,
+) -> Option<std::time::SystemTime> {
+    if !plain_conversation(conversation) {
         return None;
     }
-    let dir = home.join(".axl").join("sessions").join("openhands");
+    let dir = openhands_marker_dir(home);
     let marker = dir.join(format!("{conversation}.first"));
-    if let Ok(meta) = std::fs::metadata(&marker) {
+    if !restart && let Ok(meta) = std::fs::metadata(&marker) {
         return meta.modified().ok();
     }
     use std::os::unix::fs::DirBuilderExt;
@@ -2606,13 +2637,17 @@ pub fn openhands_first_seen(home: &Path, conversation: &str) -> Option<std::time
         .mode(0o700)
         .create(&dir)
         .ok()?;
-    let created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&marker);
-    if created.is_ok()
-        && let Ok(entries) = std::fs::read_dir(&dir)
-    {
+    // Atomically, so a reader never sees a marker without its workspaces.
+    let tmp = dir.join(format!(".{conversation}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, workspaces.join("\n")).ok()?;
+    let renamed = if restart {
+        std::fs::rename(&tmp, &marker).is_ok()
+    } else {
+        // The first hook wins; a racing one keeps its marker.
+        std::fs::hard_link(&tmp, &marker).is_ok()
+    };
+    let _ = std::fs::remove_file(&tmp);
+    if renamed && let Ok(entries) = std::fs::read_dir(&dir) {
         let now = std::time::SystemTime::now();
         for e in entries.flatten() {
             let old = e
@@ -2629,33 +2664,54 @@ pub fn openhands_first_seen(home: &Path, conversation: &str) -> Option<std::time
     std::fs::metadata(&marker).ok()?.modified().ok()
 }
 
-/// Which bridge an OpenHands hook belongs to. The hooks run under the Agent Server, not
-/// under the conversation's MCP server, so the process tree cannot tell; the bridge records
-/// its workspace instead (`SessionInfo::workspace`). Among the live `openhands` session
-/// files in `home`:
-/// 1. one bound to this conversation (its bridge recorded the id from its environment, or
-///    an earlier hook pinned it, `openhands_pin_path`) is used; two are ambiguous;
-/// 2. else the unbound bridges in one of `keys.workspaces` that started at or after
-///    `keys.first_seen`: exactly one is pinned to this conversation (exclusively, so of two
-///    racing conversations one wins) and used;
-/// 3. else nothing: the hook stays silent and the conversation reads mail with
-///    `fetch_inbox`.
-///
-/// A bridge that started before the conversation's first hook belongs to an older
-/// conversation, so a new conversation's SessionStart never takes it.
-pub fn openhands_session(
-    home: &Path,
-    keys: &OpenhandsKeys,
-    alive: impl Fn(u32) -> bool,
-) -> Option<(u32, SessionInfo)> {
-    let dir = home.join(".axl").join("sessions");
-    let live: Vec<(
-        u32,
-        SessionInfo,
-        Option<String>,
-        Option<std::time::SystemTime>,
-    )> = std::fs::read_dir(dir)
-        .ok()?
+/// One conversation's marker: its id, workspaces and time.
+struct OpenhandsMarker {
+    conversation: String,
+    workspaces: Vec<String>,
+    at: std::time::SystemTime,
+}
+
+fn openhands_markers(home: &Path) -> Vec<OpenhandsMarker> {
+    std::fs::read_dir(openhands_marker_dir(home))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let conversation = name.strip_suffix(".first")?.to_string();
+            if !plain_conversation(&conversation) {
+                return None;
+            }
+            let at = e.metadata().and_then(|m| m.modified()).ok()?;
+            let text = std::fs::read_to_string(e.path()).ok()?;
+            Some(OpenhandsMarker {
+                conversation,
+                workspaces: text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                at,
+            })
+        })
+        .collect()
+}
+
+/// A live OpenHands bridge, as the hooks see it.
+struct OpenhandsBridge {
+    pid: u32,
+    info: SessionInfo,
+    /// The conversation it is bound to: recorded by the bridge, or pinned by a hook.
+    bound: Option<String>,
+    /// When it started (its session file's mtime).
+    started: Option<std::time::SystemTime>,
+}
+
+fn live_openhands(home: &Path, alive: impl Fn(u32) -> bool) -> Vec<OpenhandsBridge> {
+    std::fs::read_dir(home.join(".axl").join("sessions"))
+        .into_iter()
+        .flatten()
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
@@ -2673,33 +2729,82 @@ pub fn openhands_session(
                     .filter(|s| !s.is_empty())
             });
             let started = entry.metadata().and_then(|m| m.modified()).ok();
-            Some((pid, info, bound, started))
+            Some(OpenhandsBridge {
+                pid,
+                info,
+                bound,
+                started,
+            })
         })
-        .collect();
-    let ours: Vec<_> = live
+        .collect()
+}
+
+/// Which bridge an OpenHands hook belongs to. The hooks run under the Agent Server, not
+/// under the conversation's MCP server, so the process tree cannot tell; the bridge records
+/// its workspace instead (`SessionInfo::workspace`), and each conversation's first hook
+/// leaves a marker with its workspaces (`openhands_first_seen`). Among the live `openhands`
+/// session files in `home`:
+/// 1. one bound to this conversation (its bridge recorded the id from its environment, or
+///    an earlier hook pinned it, `openhands_pin_path`) is used; two are ambiguous;
+/// 2. else the unbound bridges in one of `keys.workspaces` that started at or after
+///    `keys.first_seen`. Exactly one, and this conversation the only one that could own it,
+///    is pinned to this conversation (exclusively; a pin is final) and used. Another
+///    conversation could own it when its marker shares a workspace with the bridge, it is
+///    bound to no live bridge, and its marker was written at or before the bridge started
+///    and within `OPENHANDS_START_WINDOW` of it;
+/// 3. else nothing: the hook stays silent and the conversation reads mail with
+///    `fetch_inbox`.
+///
+/// A bridge that started before the conversation's first hook belongs to an older
+/// conversation, so a new conversation's SessionStart never takes it; and a bridge that
+/// started after two unbound conversations began in its workspace is given to neither.
+pub fn openhands_session(
+    home: &Path,
+    keys: &OpenhandsKeys,
+    alive: impl Fn(u32) -> bool,
+) -> Option<(u32, SessionInfo)> {
+    let live = live_openhands(home, alive);
+    let ours: Vec<&OpenhandsBridge> = live
         .iter()
-        .filter(|(_, _, bound, _)| bound.as_deref() == Some(keys.conversation.as_str()))
+        .filter(|b| b.bound.as_deref() == Some(keys.conversation.as_str()))
         .collect();
     match ours.as_slice() {
-        [(pid, info, _, _)] => return Some((*pid, info.clone())),
+        [b] => return Some((b.pid, b.info.clone())),
         [] => {}
         _ => return None,
     }
-    let free: Vec<_> = live
+    let free: Vec<&OpenhandsBridge> = live
         .iter()
-        .filter(|(_, info, bound, started)| {
-            bound.is_none()
-                && info
+        .filter(|b| {
+            b.bound.is_none()
+                && b.info
                     .workspace
                     .as_ref()
                     .is_some_and(|w| keys.workspaces.contains(w))
-                && started.is_some_and(|t| t >= keys.first_seen)
+                && b.started.is_some_and(|t| t >= keys.first_seen)
         })
         .collect();
-    let [(pid, info, _, _)] = free.as_slice() else {
+    let [b] = free.as_slice() else {
         return None;
     };
-    let pin = session_file::openhands_pin_path(&session_file::path(home, *pid), info.session_id);
+    let (Some(started), Some(workspace)) = (b.started, b.info.workspace.as_ref()) else {
+        return None;
+    };
+    let bound: std::collections::HashSet<&str> =
+        live.iter().filter_map(|b| b.bound.as_deref()).collect();
+    let rival = openhands_markers(home).into_iter().any(|m| {
+        m.conversation != keys.conversation
+            && !bound.contains(m.conversation.as_str())
+            && m.workspaces.contains(workspace)
+            && m.at <= started
+            && started
+                .duration_since(m.at)
+                .is_ok_and(|gap| gap <= OPENHANDS_START_WINDOW)
+    });
+    if rival {
+        return None;
+    }
+    let pin = session_file::openhands_pin_path(&session_file::path(home, b.pid), b.info.session_id);
     let won = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -2709,8 +2814,8 @@ pub fn openhands_session(
             f.write_all(keys.conversation.as_bytes())
         })
         .is_ok();
-    let bound = won || std::fs::read_to_string(&pin).is_ok_and(|s| s.trim() == keys.conversation);
-    bound.then(|| (*pid, info.clone()))
+    let mine = won || std::fs::read_to_string(&pin).is_ok_and(|s| s.trim() == keys.conversation);
+    mine.then(|| (b.pid, b.info.clone()))
 }
 
 /// The conversation keys of this Antigravity hook run (`conversationId`, then
