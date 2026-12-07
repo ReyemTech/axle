@@ -240,6 +240,8 @@ and the merge queue like any other, and the owner merges it.
 - **Majors**, including a 0.x minor such as `rmcp` 0.9 to 0.10, open nothing until someone
   ticks them on the **Dependency Dashboard** issue; each then gets its own PR, labelled
   `major`.
+- **Action pinning:** Renovate pins every workflow `uses:` to a commit digest and bumps the
+  digests in the Actions group; dist's generated `release.yml` is left out and stays tag-pinned.
 - **Commit types:** Cargo bumps are `chore(deps):`, Actions bumps `ci(deps):`, Docker bumps
   `chore(docker):`. None of these start a release (see `release_commits` in
   `release-plz.toml`); they appear in the next release's changelog.
