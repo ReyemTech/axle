@@ -42,7 +42,8 @@ by this one`.
 In the claim it is part of the `UPDATE`'s `WHERE` for the pickup branches (open work and an
 expired lease); the same agent taking back its own held task is not gated, since that is a
 resume, not a pickup. A gated direct claim returns `TaskError::Blocked { by }` with
-`blocked by axl-xxxxxxxx (title)` (comma-separated when several), read under the claim's
+`blocked by axl-xxxxxxxx` (comma-separated when several; ids only, since a title is
+peer-written and the error reaches agents unframed), read under the claim's
 lock. `fetch_inbox`'s `available_tasks` reads `claimable_tasks`, so it follows.
 
 Race: on Postgres a claim locks the task row `FOR UPDATE`, and a link write locks the blocked
@@ -53,8 +54,8 @@ or the link commits first and the claim's guard sees it. SQLite has a single wri
 **Unblock notice.** When a blocker becomes satisfied, each task it blocks that is `open` and
 has no unsatisfied blocker left gets, in the same transaction, an `unblocked` event (payload
 `blocked_by`, `reached`) and a system note in its thread (to the task's thread, so its creator
-reads it, as the `waiting_on` notice does): `unblocked: "<title>" (<id>) is merged; nothing
-blocks this task any more, so it is open to claim.` After the commit the service fires the
+reads it, as the `waiting_on` notice does): `unblocked: blocker axl-xxxxxxxx (<id>) is merged;
+nothing blocks this task any more, so it is open to claim.` (the blocker by id only). After the commit the service fires the
 new-task wake (`WakeService::announce_new_task`, which honours `work.wake_on_new_task`).
 
 The hook is the store's `unblock_done`, which every write that finishes a task already calls,

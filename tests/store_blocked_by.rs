@@ -247,7 +247,7 @@ impl Env {
 
 fn blocked_ids(e: &TaskError) -> Vec<String> {
     match e {
-        TaskError::Blocked { by } => by.iter().map(|(id, _)| id.clone()).collect(),
+        TaskError::Blocked { by } => by.clone(),
         other => panic!("expected Blocked, got {other:?}"),
     }
 }
@@ -266,12 +266,10 @@ store_matrix!(
         assert_eq!(blocked_ids(&err), [short_id(a.id)]);
         let text = err.to_string();
         assert!(
-            text.starts_with(&format!(
-                "blocked by {} (migrate the orders table)",
-                short_id(a.id)
-            )),
+            text.starts_with(&format!("blocked by {}: ", short_id(a.id))),
             "{text}"
         );
+        assert!(!text.contains("orders table"), "no peer title: {text}");
         let still = env.store.get_task(b.id).await.unwrap().unwrap();
         assert_eq!(still.status, TaskStatus::Open);
         assert_eq!(still.owner_session_id, None);
@@ -538,7 +536,7 @@ store_matrix!(a_link_added_during_a_claim_has_one_winner, |store: Arc<
             }
             // The link committed first, and the claim's guard saw it.
             Err(TaskError::Blocked { by }) => {
-                assert_eq!(by, [(short_id(a.id), a.title.clone())]);
+                assert_eq!(by, [short_id(a.id)]);
                 let t = env.store.get_task(b.id).await.unwrap().unwrap();
                 assert_eq!(t.status, TaskStatus::Open);
                 refused += 1;
@@ -583,7 +581,16 @@ store_matrix!(the_unblock_notice_and_wake_fire_once, |store: Arc<
         "{}",
         note.body
     );
-    assert!(note.body.contains("\"schema\""), "{}", note.body);
+    assert!(
+        note.body.contains(&format!("blocker {} ", short_id(a.id))),
+        "{}",
+        note.body
+    );
+    assert!(
+        !note.body.contains("schema"),
+        "no peer title: {}",
+        note.body
+    );
     // The new-task wake reached the idle session.
     assert_eq!(env.new_task_wakes(b.id, WakeOutcome::Sent).await, 1);
 

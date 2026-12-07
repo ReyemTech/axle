@@ -540,9 +540,10 @@ pub enum TaskError {
     )]
     BlockCycle(TaskId),
     /// A claim of a task whose `blocked-by` blockers are not all satisfied (done, cancelled
-    /// or merged): `(short id, title)` of each unsatisfied blocker.
+    /// or merged): the short id of each unsatisfied blocker. Ids only: a title is peer-written
+    /// text, and this message reaches agents unframed (`task_get` shows the titles, framed).
     #[error("{}", blocked_words(by))]
-    Blocked { by: Vec<(String, String)> },
+    Blocked { by: Vec<String> },
     #[error("linked task {0} not found")]
     UnknownLinkTarget(TaskId),
     #[error("task {0} already has the most links allowed ({MAX_LINKS})")]
@@ -611,15 +612,12 @@ const DECLINED_NOTE: &str = "The human declined this request.";
 /// A guarded write that agents retry only when a re-read says the guard should now pass.
 const MAX_GUARD_RETRIES: usize = 3;
 
-/// `blocked by axl-… (title), axl-… (title)`: why a claim was refused.
-fn blocked_words(by: &[(String, String)]) -> String {
-    let list: Vec<String> = by
-        .iter()
-        .map(|(id, title)| format!("{id} ({title})"))
-        .collect();
+/// `blocked by axl-…, axl-…`: why a claim was refused.
+fn blocked_words(by: &[String]) -> String {
     format!(
-        "blocked by {}: it can be claimed once each is done, cancelled or merged",
-        list.join(", ")
+        "blocked by {}: it can be claimed once each is done, cancelled or merged (task_get \
+         lists them under blocked_by)",
+        by.join(", ")
     )
 }
 
@@ -1651,11 +1649,7 @@ impl TaskService {
                                 && previous.lease_expires_at.is_some_and(|t| t < req.now))) =>
                 {
                     return Err(TaskError::Blocked {
-                        by: attempt
-                            .blocked_by
-                            .iter()
-                            .map(|b| (short_id(b.id), b.title.clone()))
-                            .collect(),
+                        by: attempt.blocked_by.iter().map(|b| short_id(b.id)).collect(),
                     });
                 }
                 (_, Some(by)) => ClaimOutcome::AlreadyOwned {

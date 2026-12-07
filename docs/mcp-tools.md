@@ -685,9 +685,10 @@ Errors:
 - `you are not eligible for this task (harness, host or project)`
 - `task not found`, `the task is done`, `the task is cancelled`
 - `waiting for the human to approve this request` (a work request the human has not approved yet)
-- `blocked by axl-xxxxxxxx (<title>), …: it can be claimed once each is done, cancelled or merged`
+- `blocked by axl-xxxxxxxx, …: it can be claimed once each is done, cancelled or merged (task_get lists them under blocked_by)`
   (open work, or a lapsed claim, with an unsatisfied [blocker](concepts.md#blocked-by-dependencies);
-  read under the claim's lock. Taking back your own held task is not gated.)
+  read under the claim's lock. Taking back your own held task is not gated. The blockers are
+  named by short id only; `task_get` shows their titles, framed.)
 - ``you have no home project, so there is no `next` task; claim one by id``
 - ``pass exactly one of `id` or `next: true` ``
 - the `paths` errors under [file reservations](#file-reservations)

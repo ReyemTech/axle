@@ -315,10 +315,13 @@ pub fn unblocked_records(
 }
 
 /// The note an open task gets when its last unsatisfied blocker (`blocked-by`) is satisfied.
+/// It names the blocker by id only: the note is Axle's own text, and a title is peer-written
+/// (`task_get` shows it, framed).
 pub fn released_note(blocker: &Task, reached: Reached) -> String {
     format!(
-        "unblocked: \"{}\" ({}) {}; nothing blocks this task any more, so it is open to claim.",
-        blocker.title,
+        "unblocked: blocker {} ({}) {}; nothing blocks this task any more, so it is open to \
+         claim.",
+        crate::domain::short_id(blocker.id),
         blocker.id,
         reached.words()
     )
