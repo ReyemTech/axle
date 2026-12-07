@@ -110,7 +110,26 @@ pub struct Config {
     pub workspace: Option<String>,
 }
 
+/// The pid that names this bridge's files under `~/.axl/sessions` (`<pid>.json`, its turn,
+/// pins and other companions). For every harness whose hooks find their bridge by walking up
+/// the process tree it is the harness process (the bridge's parent). OpenHands' hooks pair
+/// by workspace instead, and one parent may start the bridges of several conversations, so
+/// each OpenHands bridge keys its files by its own pid: they never overwrite each other, and
+/// one bridge's exit removes only its own.
+pub fn state_pid(harness: &str) -> u32 {
+    if harness == "openhands" {
+        std::process::id()
+    } else {
+        std::os::unix::process::parent_id()
+    }
+}
+
 impl Config {
+    /// `state_pid` for this bridge's harness.
+    pub fn state_pid(&self) -> u32 {
+        state_pid(&self.harness)
+    }
+
     pub fn resolve(harness: &str, cwd: &Path, env: &Env) -> Self {
         let harness_label = sanitize_label(harness);
         if harness_label != harness {
@@ -402,7 +421,7 @@ impl Bridge {
         let config = &self.inner.config;
         drivers::locate(
             config.home.as_deref(),
-            std::os::unix::process::parent_id(),
+            config.state_pid(),
             config.pane.clone(),
         )
     }
@@ -415,7 +434,7 @@ impl Bridge {
     }
 
     pub fn new(config: Config) -> Self {
-        let harness_pid = std::os::unix::process::parent_id();
+        let harness_pid = config.state_pid();
         let turn_file = config
             .home
             .as_deref()
@@ -1287,7 +1306,7 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
         Some(home) => {
             // Files of harnesses killed before their bridge could clean up; never a live pid.
             session_file::sweep_dead(home);
-            let path = session_file::path(home, std::os::unix::process::parent_id());
+            let path = session_file::path(home, config.state_pid());
             match SessionFile::write(path, &config.session_info()) {
                 Ok(f) => Some(f),
                 Err(e) => {
@@ -1297,11 +1316,8 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
             }
         }
     };
-    let adapter: Arc<dyn wake::WakeAdapter> = Arc::from(wake::select_adapter(
-        &config,
-        &env,
-        std::os::unix::process::parent_id(),
-    ));
+    let adapter: Arc<dyn wake::WakeAdapter> =
+        Arc::from(wake::select_adapter(&config, &env, config.state_pid()));
     let bridge = Bridge::new(config);
     let presence = tokio::spawn(bridge.clone().presence_loop());
     let wakes = if bridge.inner.config.harness == "opencode" {

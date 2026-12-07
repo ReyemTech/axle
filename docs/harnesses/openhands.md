@@ -62,7 +62,9 @@ workspace.
 ### The pairing rule
 
 - **The bridge** (`--harness openhands`) records its canonical working folder in its
-  session file (`~/.axl/sessions/<pid>.json`, field `workspace`).
+  session file (`~/.axl/sessions/<pid>.json`, field `workspace`). Unlike other harnesses,
+  `<pid>` is the bridge's own pid, not its parent's: one parent may start the bridges of
+  several conversations, and each keeps its own file and companions.
 - **The first hook of a conversation** (its SessionStart) leaves a marker,
   `~/.axl/sessions/openhands/<conversation id>.first`, listing the conversation's
   workspaces. Its time is when the conversation began. OpenHands runs SessionStart while it
