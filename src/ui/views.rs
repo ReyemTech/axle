@@ -1047,6 +1047,9 @@ struct BoardPage {
     /// The top bar's counts (`None` when signed out).
     pulse: Option<Pulse>,
     nav: &'static str,
+    /// Projects represented by unacknowledged board work, plus the selected empty project.
+    board_projects: Vec<ProjectOption>,
+    /// Every project remains available when creating a task.
     projects: Vec<ProjectOption>,
     /// The filtered project's id (for the autonomy chip's re-fetch URL).
     filter: Option<String>,
@@ -1209,6 +1212,91 @@ pub(super) fn project_options(
         .collect();
     projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
     projects
+}
+
+/// Board filter options are projects represented in any board work set, independent of
+/// card priority, expansion or per-column caps. Project-scoped counts also match participating
+/// projects, so a spanning parent makes each project line available without loading history.
+async fn board_project_options(
+    state: &AppState,
+    labels: &Labels<'_>,
+    selected: Option<ProjectId>,
+) -> StoreResult<Vec<ProjectOption>> {
+    let all_settings = settings::all_effective(&*state.store).await?;
+    let now = state.clock.now();
+    let mut options = Vec::new();
+    for mut option in project_options(labels, selected) {
+        let id = option
+            .id
+            .parse::<ProjectId>()
+            .expect("project options contain valid project ids");
+        let mut represented = selected == Some(id);
+        // Open and Requested are top-level lanes. Claimed includes Planning, also top-level.
+        for status in [
+            TaskStatus::Open,
+            TaskStatus::Requested,
+            TaskStatus::Claimed,
+            TaskStatus::Planning,
+        ] {
+            if !represented {
+                represented = state
+                    .store
+                    .count_tasks(&TaskFilter {
+                        project: Some(id),
+                        status: Some(status),
+                        top_level: true,
+                        ..TaskFilter::default()
+                    })
+                    .await?
+                    > 0;
+            }
+        }
+        // Blocked and Review show subtasks as cards. Delivering work appears in Shipping or
+        // the enabled stage columns; claimed work with an open PR is counted above.
+        for status in [
+            TaskStatus::Blocked,
+            TaskStatus::Review,
+            TaskStatus::Delivering,
+        ] {
+            if !represented {
+                represented = state
+                    .store
+                    .count_tasks(&TaskFilter {
+                        project: Some(id),
+                        status: Some(status),
+                        ..TaskFilter::default()
+                    })
+                    .await?
+                    > 0;
+            }
+        }
+        // Done shows unacked top-level tasks and a summary of auto-acked unseen tasks,
+        // including subtasks. These filters use each task project's auto-ack cutoff.
+        if !represented {
+            let mut unseen = TaskFilter {
+                project: Some(id),
+                status: Some(TaskStatus::Done),
+                top_level: true,
+                ..TaskFilter::default()
+            };
+            all_settings.done_filter(&mut unseen, false, now);
+            represented = state.store.count_tasks(&unseen).await? > 0;
+        }
+        if !represented {
+            let mut auto_unseen = TaskFilter {
+                project: Some(id),
+                status: Some(TaskStatus::Done),
+                ..TaskFilter::default()
+            };
+            all_settings.done_filter(&mut auto_unseen, true, now);
+            represented = state.store.count_tasks(&auto_unseen).await? > 0;
+        }
+        if represented {
+            option.selected = selected == Some(id);
+            options.push(option);
+        }
+    }
+    Ok(options)
 }
 
 /// The project named by `?project=` (its id or its key); `None` when absent or blank.
@@ -1850,6 +1938,7 @@ pub async fn board(
         let sep = if base.contains('?') { '&' } else { '?' };
         format!("{base}{sep}set={set}")
     };
+    let board_projects = board_project_options(&state, &labels, filter_id).await?;
     let projects = project_options(&labels, filter_id);
     let needs = Needs::load(&state, &mut labels).await?;
     html(&BoardPage {
@@ -1858,6 +1947,7 @@ pub async fn board(
         csrf: Some(session.csrf),
         pulse: Some(pulse_counts(&state).await?),
         nav: "board",
+        board_projects,
         projects,
         filter: filter.map(|p| p.id.to_string()),
         priority: scope.priority.map(|p| p.as_str()),
