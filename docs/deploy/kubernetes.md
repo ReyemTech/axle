@@ -5,6 +5,10 @@ replica with SQLite on a PVC or an external Postgres. Every value is documented 
 [chart README](../../deploy/helm/axle/README.md), [values.yaml](../../deploy/helm/axle/values.yaml)
 and [values.schema.json](../../deploy/helm/axle/values.schema.json).
 
+The server runs as one replica, so scale it up, not out: [supported
+scale](../configuration.md#supported-scale) has the measured agent counts per database and
+what to tune.
+
 ## Install
 
 ```sh

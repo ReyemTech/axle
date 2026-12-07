@@ -46,6 +46,53 @@ cargo deny check       # dependencies: advisories, licenses, sources (needs carg
 CI runs `cargo deny check` (`deny.toml`) when a pull request changes `Cargo.toml`,
 `Cargo.lock` or `deny.toml`. Add an exception to `deny.toml` only with a reason next to it.
 
+### Load and soak test
+
+`examples/soak.rs` measures how many agents one server carries. It is not part of `axl` and
+CI only compiles it. Run it on a quiet machine after a change that could move the numbers in
+[Supported scale](docs/configuration.md#supported-scale) (the wake router, the store, the
+event bus), and update that section with what it prints.
+
+```sh
+cargo build --release --bin axl          # the harness runs this tree's axl
+# Smoke test: two short steps on SQLite
+cargo run --release --example soak -- --backend sqlite --ladder 5,20 --step-secs 30
+# The ladder, then a soak at the highest N that met the target
+cargo run --release --example soak -- --backend sqlite \
+  --ladder 10,50,100,250,500 --step-secs 120 --soak-secs 3600 --out soak-out/sqlite
+cargo run --release --example soak -- --backend postgres \
+  --pg-url postgres://postgres:x@localhost:5432/postgres \
+  --ladder 10,50,100,250 --step-secs 120 --out soak-out/postgres
+# A soak at a chosen N, without a ladder
+cargo run --release --example soak -- --soak-secs 900 --agents 100
+```
+
+Each step starts its own `axl serve` on a free loopback port, with a temp SQLite file or a
+new database on the given Postgres (which must be on loopback; the database is dropped
+afterwards). The harness never contacts another server and refuses port 7420 and a
+non-loopback `--pg-url`. It kills its server when the step ends, on Ctrl-C, on a panic, and
+through a watchdog process if the harness itself is killed. The server's token limit is
+lifted, since one token stands in for every simulated machine.
+
+Each simulated agent registers and heartbeats like a bridge (wake channel
+`claude-socket`, idle), reports a low rate-limit reading, holds an MCP session and a
+`/v1/events` stream, and loops with jitter (`--think-ms`, 2 s by default: busier than a real
+agent) over `whoami`, `fetch_inbox`, `ack_messages`, `send_message` to a random peer and
+`task_create` → `task_claim` → `task_renew` → `task_complete`. On a `WakeRequested` frame it
+does what a bridge and harness do: reports the wake, goes busy, claims the task, goes idle.
+Every `--burst-every-secs` one agent creates `--burst-size` tasks it leaves open, so the
+new-task fan-out wakes its project's agents. `work.wake_on_new_task` is on and
+`work.autonomy` is `pickup`, set through the web UI's settings form.
+
+`--out` gets `<step>.json` and `<step>.md` per step (latency per operation, refusals such as
+`already owned`, errors, timeouts, wake and event lag, RSS, fds and sockets every 5 s,
+Postgres connections, and busy, locked or internal errors from `<step>-server.log`), plus
+`summary.json` and `summary.md`. A step meets the target when overall p95 is under 200 ms,
+there are no errors or timeouts, the new-task wake lag p95 is under 2 s, and (for windows of
+10 minutes or more, `--rss-judge-secs`) RSS grew under 5% after the warm-up. Wake lag counts
+only wakes the router should have sent at once; wakes the per-session caps held back are
+reported apart. The load generator uses at most half the cores (`--workers`).
+
 ## Merging
 
 `main` only takes changes through the **merge queue** (once the ruleset under "Maintainers"

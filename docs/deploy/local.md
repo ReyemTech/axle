@@ -3,6 +3,9 @@
 The simplest deployment: one `axl serve` on your workstation with SQLite, used by the
 harnesses on the same machine. It needs no sign-in, no TLS and no container.
 
+How many agents one server carries, per database, and what to tune: [supported
+scale](../configuration.md#supported-scale).
+
 ## Start
 
 ```sh
