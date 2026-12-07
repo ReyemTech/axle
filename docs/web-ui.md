@@ -145,8 +145,11 @@ one of its subtasks), in review (likewise), a lease expired or under a fifth lef
 priority (urgent, high, normal, low), so an urgent task is never hidden behind the cap by
 normal work; then the column's usual order. The Requested lane lists higher priority first,
 then oldest. The done column ignores priority (newest first). The header always counts every task in the column. **Show N more**
-under a capped column shows the rest, and **Show top 12** caps it again. Your expanded
-columns are kept in the page address (`/ui/board?expand=claimed`; Shipping is `delivering`), so they survive live
+under a capped column shows the rest, and **Show top 12** caps it again. The open column's
+**Blocked by other tasks** lane has the same cap and its own **Show N more** and **Show top
+12**; its count is every gated task. Your expanded
+columns are kept in the page address (`/ui/board?expand=claimed`; Shipping is `delivering`,
+the Blocked by other tasks lane `blocked-by`), so they survive live
 updates and reloads, and a link to that address opens the board the same way. While you type
 in **Filter this page**, the board fetches every card first, so the filter searches all of
 them, not only the 12 shown.

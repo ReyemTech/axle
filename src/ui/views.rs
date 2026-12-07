@@ -959,8 +959,15 @@ pub struct ColumnView {
     /// elsewhere).
     pub requested: Vec<CardView>,
     /// Open tasks with an unsatisfied `blocked-by` blocker: the Blocked lane below the
-    /// claimable cards of the Open column (empty elsewhere).
+    /// claimable cards of the Open column (empty elsewhere), capped like the column.
     pub gated: Vec<CardView>,
+    /// Every task in the lane, shown or not (its count).
+    pub gated_total: usize,
+    /// The lane's "Show N more" and "Show top N" links (`?expand=blocked-by`).
+    pub gated_more: Option<MoreLink>,
+    pub gated_fewer: Option<MoreLink>,
+    /// The viewer expanded the lane (it renders uncapped, with "Show top N").
+    pub gated_expanded: bool,
     /// `Some` only for the Done column.
     pub done: Option<DoneHead>,
 }
@@ -981,8 +988,19 @@ pub(super) struct Expand {
     all: bool,
 }
 
-/// The columns `?expand=` may name, in board order (`delivering` is the Shipping column).
-const EXPANDABLE: [&str; 5] = ["open", "claimed", "blocked", "review", "delivering"];
+/// The columns `?expand=` may name, in board order (`delivering` is the Shipping column;
+/// `blocked-by` is the Open column's Blocked by other tasks lane).
+const EXPANDABLE: [&str; 6] = [
+    "open",
+    "blocked-by",
+    "claimed",
+    "blocked",
+    "review",
+    "delivering",
+];
+
+/// The `?expand=` key of the Open column's Blocked by other tasks lane.
+const GATED_LANE: &str = "blocked-by";
 
 fn expand_order(status: &str) -> Option<usize> {
     EXPANDABLE.iter().position(|c| *c == status)
@@ -1491,6 +1509,8 @@ async fn columns(
         let key = status.as_str();
         let (mut more, mut fewer, mut expanded) = (None, None, false);
         let mut gated = Vec::new();
+        let (mut gated_total, mut gated_more, mut gated_fewer, mut gated_expanded) =
+            (0, None, None, false);
         if let Some(d) = done.as_mut() {
             d.ack_all_label = if d.unseen > cards.len() as u64 {
                 format!("Ack {} shown", cards.len())
@@ -1508,6 +1528,9 @@ async fn columns(
             cards = ranked.into_iter().map(|(_, c)| c).collect();
             // Open work its blockers gate sits apart, below what can be claimed now.
             (gated, cards) = cards.into_iter().partition(|c| !c.blocked_by.is_empty());
+            gated_total = gated.len();
+            (gated_more, gated_fewer, gated_expanded) =
+                cap_cards(&mut gated, GATED_LANE, cap, expand, scope);
             (more, fewer, expanded) = cap_cards(&mut cards, key, cap, expand, scope);
         }
         let mut requested = Vec::new();
@@ -1549,6 +1572,10 @@ async fn columns(
             fewer,
             requested,
             gated,
+            gated_total,
+            gated_more,
+            gated_fewer,
+            gated_expanded,
             done,
         });
     }
@@ -1860,6 +1887,10 @@ impl StageBoard {
             fewer,
             requested: Vec::new(),
             gated: Vec::new(),
+            gated_total: 0,
+            gated_more: None,
+            gated_fewer: None,
+            gated_expanded: false,
             done: None,
         }))
     }
@@ -1908,6 +1939,10 @@ impl StageBoard {
                 done: None,
                 requested: Vec::new(),
                 gated: Vec::new(),
+                gated_total: 0,
+                gated_more: None,
+                gated_fewer: None,
+                gated_expanded: false,
             });
         }
         Ok(out)

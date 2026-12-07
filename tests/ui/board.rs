@@ -1681,3 +1681,90 @@ async fn a_merged_blocker_clears_the_badge_and_the_key_explains_it() {
     assert!(select_texts(&board, &chip).is_empty(), "{}", board.body);
     assert!(select_texts(&board, "[data-lane=blocked-by]").is_empty());
 }
+
+#[tokio::test]
+async fn the_blocked_by_lane_is_capped_like_its_column() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    app.state
+        .store
+        .put_setting(
+            axle::settings::SettingScope::User,
+            "ui.board_column_cap",
+            Some(&serde_json::json!(5)),
+            "human",
+            axle::clock::Clock::now(&*app.clock),
+        )
+        .await
+        .unwrap();
+    let blocker = app.task(&infra, "Ship the api", None).await;
+    for i in 1..=8 {
+        app.state
+            .tasks
+            .create(
+                Caller::Agent(&infra),
+                NewTask {
+                    project_id: infra.agent.project_id.unwrap(),
+                    title: format!("Gated {i:02}"),
+                    body: "body".into(),
+                    blocked_by: vec![blocker.id],
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let lane = ".column[data-status=open] [data-lane=blocked-by]";
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(select_texts(&page, &format!("{lane} .card")).len(), 5);
+    assert_eq!(
+        select_texts(&page, &format!("{lane} .lane-head .count")),
+        ["8"]
+    );
+    assert_eq!(
+        select_texts(&page, ".column[data-status=open] > header .count"),
+        ["9"]
+    );
+    let more = format!("{lane} .show-more");
+    assert_eq!(select_texts(&page, &more), ["Show 3 more"]);
+    // The column's own cards are not capped by the lane, and have no Show more of their own.
+    assert_eq!(
+        select_texts(&page, ".column[data-status=open] > .cards > .show-more"),
+        Vec::<String>::new()
+    );
+    let sel = Selector::parse(&more).unwrap();
+    let html = page.html();
+    let link = html.select(&sel).next().unwrap().value();
+    assert_eq!(link.attr("href"), Some("/ui/board?expand=blocked-by"));
+    assert_eq!(
+        link.attr("hx-get"),
+        Some("/ui/board/columns?expand=blocked-by")
+    );
+
+    // Expanded: all 8, marked for the live re-fetch, with Show top 5 back.
+    for path in [
+        "/ui/board?expand=blocked-by",
+        "/ui/board/columns?expand=blocked-by",
+    ] {
+        let all = app.get(path, Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&all, &format!("{lane} .card")).len(),
+            8,
+            "{path}"
+        );
+        assert_eq!(
+            select_texts(&all, &format!("{lane} .show-fewer")),
+            ["Show top 5"]
+        );
+        assert!(select_texts(&all, &more).is_empty());
+        assert_eq!(
+            select_texts(
+                &all,
+                &format!("{lane}[data-expanded][data-expand-key=blocked-by]")
+            )
+            .len(),
+            1
+        );
+    }
+}
