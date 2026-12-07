@@ -154,7 +154,7 @@ pub struct TransitionRequest {
 /// `blocked` the stored values are already empty). `blocked_at` is set on entering `blocked`.
 ///
 /// A `WaitingOn::Task(t)` is guarded in the store: the write applies only while `t` exists,
-/// is not `done` / `cancelled`, is not the task itself or one of its ancestors, and does not
+/// is not `done` / `cancelled`, has no own delivery stage `merged` or later, is not the task itself or one of its ancestors, and does not
 /// (through the tasks it waits on) wait on this task. A guard miss writes nothing.
 #[derive(Debug, Clone, Default)]
 pub struct BlockWrite {

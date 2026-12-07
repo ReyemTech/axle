@@ -257,19 +257,27 @@ macro_rules! priority_rank {
 }
 
 /// `SET` assignments that empty a task's block detail (a literal, so queries stay static).
-/// The claim gate: no unsatisfied `blocked-by` blocker of the `tasks` row. A blocker is
+/// The claim gate: no unsatisfied `blocked-by` blocker of the `tasks` row (or the row aliased
+/// `$t`). A blocker is
 /// satisfied when it is `done` or `cancelled`, or its own delivery stage (its `task_stages`)
 /// is `merged` or later. Every reader of the rule uses this fragment (or `UNSATISFIED_SQL`,
 /// its list form).
 macro_rules! blockers_clear {
     () => {
-        "NOT EXISTS (SELECT 1 FROM task_links bl
-                       JOIN tasks bt ON bt.id = bl.target_id
-                      WHERE bl.task_id = tasks.id AND bl.kind = 'blocked-by'
-                        AND bt.status NOT IN ('done', 'cancelled')
-                        AND NOT EXISTS (SELECT 1 FROM task_stages bs
-                                         WHERE bs.task_id = bt.id
-                                           AND bs.stage IN ('merged', 'released', 'deployed')))"
+        blockers_clear!("tasks")
+    };
+    ($t:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM task_links bl
+                           JOIN tasks bt ON bt.id = bl.target_id
+                          WHERE bl.task_id = ",
+            $t,
+            ".id AND bl.kind = 'blocked-by'
+                            AND bt.status NOT IN ('done', 'cancelled')
+                            AND NOT EXISTS (SELECT 1 FROM task_stages bs
+                                             WHERE bs.task_id = bt.id
+                                               AND bs.stage IN ('merged', 'released', 'deployed')))"
+        )
     };
 }
 
@@ -418,7 +426,8 @@ pub(super) async fn is_subtask(conn: &mut PgConnection, task: TaskId) -> StoreRe
 }
 
 /// Whether `task` may wait on `target` (see `BlockWrite`): the target exists and is not
-/// closed, is neither the task nor one of its ancestors, and the chain of tasks the target
+/// closed or merged (its own stage `merged` or later: the wait would never be cleared), is
+/// neither the task nor one of its ancestors, and the chain of tasks the target
 /// waits on never reaches `task`.
 pub(super) async fn wait_allowed(
     conn: &mut PgConnection,
@@ -428,6 +437,8 @@ pub(super) async fn wait_allowed(
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = $1
                                               AND status NOT IN ('done', 'cancelled'))
+            AND NOT EXISTS (SELECT 1 FROM task_stages WHERE task_id = $1
+                                AND stage IN ('merged', 'released', 'deployed'))
             AND $1 <> $2
             AND $1 NOT IN (WITH RECURSIVE anc(id) AS (
                                SELECT parent_id FROM tasks WHERE id = $2 AND parent_id IS NOT NULL

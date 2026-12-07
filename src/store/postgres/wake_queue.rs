@@ -68,13 +68,14 @@ impl PostgresStore {
         // The guarded UPDATE is the lock: a concurrent reserver waits on the row lock, then
         // re-checks the guard against the committed row and finds it reserved. A new job's
         // task must also still be routable by `list_queued`'s rule (sanctioned; open, or a
-        // lapsed claim; no other live reservation): under `TASK_LOCK`, its row is locked and
+        // lapsed claim; no other live reservation; no unsatisfied blocker, read under
+        // `TASK_LOCK`, which link writes hold too): under `TASK_LOCK`, its row is locked and
         // re-read first, so a claim or cancel either commits before (and the task is not
         // routable) or waits until this reservation commits (and then clears it).
         let mut tx = begin(&self.db).await?;
         if let (Some(task), true) = (r.task, r.new_job) {
             task_lock(&mut tx).await?;
-            let routable = sqlx::query_scalar::<_, i32>(
+            let routable = sqlx::query_scalar::<_, i32>(concat!(
                 "SELECT 1 FROM tasks t
                   WHERE t.id = $1
                     AND (t.sanctioned OR $4)
@@ -83,8 +84,11 @@ impl PostgresStore {
                     AND NOT EXISTS (SELECT 1 FROM sessions o
                                      WHERE o.wake_task_id = t.id AND o.wake_until > $2
                                        AND o.id <> $3)
-                  FOR UPDATE OF t",
-            )
+                    AND ",
+                blockers_clear!("t"),
+                "
+                  FOR UPDATE OF t"
+            ))
             .bind(task.as_uuid())
             .bind(r.now)
             .bind(r.session.as_uuid())
@@ -251,6 +255,9 @@ impl PostgresStore {
                       OR (status IN ('claimed', 'planning') AND lease_expires_at <= $1))
                  AND NOT EXISTS (SELECT 1 FROM sessions s
                                   WHERE s.wake_task_id = tasks.id AND s.wake_until > $1)
+                 AND ",
+            blockers_clear!(),
+            "
                ORDER BY ",
             priority_rank!(),
             " DESC,

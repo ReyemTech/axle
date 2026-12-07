@@ -76,6 +76,7 @@ fn task_error(e: TaskError) -> UiError {
         | TaskError::WaitOnSelf
         | TaskError::WaitTargetNotFound
         | TaskError::WaitOnClosed(_)
+        | TaskError::WaitOnMerged(_)
         | TaskError::WaitOnAncestor
         | TaskError::WaitCycle(_)
         | TaskError::EmptyPlan

@@ -756,8 +756,9 @@ then reads `…, edited by <agent>]` when someone other than the creator changed
 outside Axle. `status: blocked` on a task you already hold blocked updates it instead: pass
 any of `reason`, `waiting_on` and `unblock` (the rest are kept) and the history records
 `block_updated` with the previous values. A task can't wait on itself, on its own parent or
-ancestor, on a done or cancelled task, or on a task that already waits (directly or through
-others) on it.
+ancestor, on a done or cancelled task, on a task whose own pull request has already merged
+(`axl-… has already merged; nothing to wait for`: the wait would be over before it began),
+or on a task that already waits (directly or through others) on it.
 
 **Automatic unblock.** When a task is done (by `task_complete`, or later through delivery: its
 last stage, **Mark done**, stages turned off, or its last delivering child finishing), or its
@@ -892,7 +893,7 @@ no trailing `/` or `.`, no `..` or `//`),
 `` `reason` goes with `status`; pass `status: blocked` or `status: review` ``,
 `` `waiting_on` and `unblock` go with `status: blocked` ``,
 `` `waiting_on` takes exactly one of … ``, `a task cannot wait on itself`,
-`cannot wait on a <done|cancelled> task: …`, `a subtask cannot wait on its own parent or
+`cannot wait on a <done|cancelled> task: …`, `axl-… has already merged; nothing to wait for`, `a subtask cannot wait on its own parent or
 ancestor: …`, `waiting on task <id> would make a cycle: …`,
 `the task to wait on does not exist`,
 `not the owner of this task`, `cannot move a <from> task to <to>`,

@@ -12,10 +12,10 @@ use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::delivery::links::{PrUrl, parse_pr_url};
 use crate::domain::{
-    Actor, Address, AgentId, Eligibility, Importance, LinkKind, Message, MessageId, MessageKind,
-    PlanState, PrLinkedBy, PrState, Priority, ProjectId, RequestState, SessionId, Task, TaskEvent,
-    TaskEventKind, TaskId, TaskLink, TaskStatus, TokenId, WaitingOn, WakeTrigger, Workspace,
-    short_id,
+    Actor, Address, AgentId, DeliveryStage, Eligibility, Importance, LinkKind, Message, MessageId,
+    MessageKind, PlanState, PrLinkedBy, PrState, Priority, ProjectId, RequestState, SessionId,
+    Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskStatus, TokenId, WaitingOn, WakeTrigger,
+    Workspace, short_id,
 };
 use crate::events::{Event, EventBus};
 use crate::service::announce::Notifier;
@@ -490,6 +490,10 @@ pub enum TaskError {
     WaitTargetNotFound,
     #[error("cannot wait on a {0} task: it will never unblock this one")]
     WaitOnClosed(TaskStatus),
+    /// The awaited task's own delivery stage is already `merged` or later: what the wait
+    /// would wait for has happened.
+    #[error("{} has already merged; nothing to wait for", short_id(*.0))]
+    WaitOnMerged(TaskId),
     #[error(
         "a subtask cannot wait on its own parent or ancestor: the parent finishes after its \
          subtasks, so neither would ever move"
@@ -2159,6 +2163,17 @@ impl TaskService {
             .ok_or(TaskError::WaitTargetNotFound)?;
         if matches!(waited.status, TaskStatus::Done | TaskStatus::Cancelled) {
             return Err(TaskError::WaitOnClosed(waited.status));
+        }
+        // Option C: a wait clears when its target merges, so a merged target is waited for
+        // already (refused like a done one; the store re-checks under the wait lock).
+        if self
+            .store
+            .task_stages(target)
+            .await?
+            .iter()
+            .any(|s| s.stage >= DeliveryStage::Merged)
+        {
+            return Err(TaskError::WaitOnMerged(target));
         }
         // Ancestors of `task`: a child waiting on its parent would never be unblocked.
         let mut cursor = self.store.get_task(task).await?.and_then(|t| t.parent_id);

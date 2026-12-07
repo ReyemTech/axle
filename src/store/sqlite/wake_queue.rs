@@ -77,10 +77,11 @@ impl SqliteStore {
         // concurrent reservers are serialised and exactly one sees the session free. The
         // same write lock orders it against claims and cancels: a new job's task must still
         // be routable by `list_queued`'s rule (sanctioned; open, or a lapsed claim; no other
-        // live reservation), so a stale snapshot cannot reserve for a taken task.
+        // live reservation; no unsatisfied blocker), so a stale snapshot cannot reserve for a
+        // taken or gated task.
         let task = r.task.map(|t| t.to_string());
         let mut tx = self.db.write().await?;
-        let done = sqlx::query(
+        let done = sqlx::query(concat!(
             "UPDATE sessions
                 SET wake_task_id = ?2, wake_until = ?3, last_woken_at = ?4
               WHERE scope_id = ?1 AND id = ?5
@@ -102,8 +103,11 @@ impl SqliteStore {
                            AND NOT EXISTS (SELECT 1 FROM sessions o
                                             WHERE o.scope_id = ?1 AND o.wake_task_id = t.id
                                               AND o.wake_until > ?15
-                                              AND o.id <> sessions.id)))",
-        )
+                                              AND o.id <> sessions.id)
+                           AND ",
+            blockers_clear!("t"),
+            "))"
+        ))
         .bind(in_scope)
         .bind(&task)
         .bind(ts::enc(r.until))
@@ -265,6 +269,9 @@ impl SqliteStore {
                  AND NOT EXISTS (SELECT 1 FROM sessions s
                                   WHERE s.scope_id = ?1 AND s.wake_task_id = tasks.id
                                     AND s.wake_until > ?3)
+                 AND ",
+            blockers_clear!(),
+            "
                ORDER BY ",
             priority_rank!(),
             " DESC,

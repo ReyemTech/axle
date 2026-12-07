@@ -332,19 +332,27 @@ macro_rules! priority_rank {
     };
 }
 
-/// The claim gate: no unsatisfied `blocked-by` blocker of the `tasks` row in scope `?1`. A
+/// The claim gate: no unsatisfied `blocked-by` blocker of the `tasks` row (or the row aliased
+/// `$t`) in scope `?1`. A
 /// blocker is satisfied when it is `done` or `cancelled`, or its own delivery stage (its
 /// `task_stages`) is `merged` or later. Every reader of the rule uses this fragment (or
 /// `UNSATISFIED_SQL`, its list form).
 macro_rules! blockers_clear {
     () => {
-        "NOT EXISTS (SELECT 1 FROM task_links bl
-                       JOIN tasks bt ON bt.scope_id = ?1 AND bt.id = bl.target_id
-                      WHERE bl.scope_id = ?1 AND bl.task_id = tasks.id AND bl.kind = 'blocked-by'
-                        AND bt.status NOT IN ('done', 'cancelled')
-                        AND NOT EXISTS (SELECT 1 FROM task_stages bs
-                                         WHERE bs.scope_id = ?1 AND bs.task_id = bt.id
-                                           AND bs.stage IN ('merged', 'released', 'deployed')))"
+        blockers_clear!("tasks")
+    };
+    ($t:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM task_links bl
+                           JOIN tasks bt ON bt.scope_id = ?1 AND bt.id = bl.target_id
+                          WHERE bl.scope_id = ?1 AND bl.task_id = ",
+            $t,
+            ".id AND bl.kind = 'blocked-by'
+                            AND bt.status NOT IN ('done', 'cancelled')
+                            AND NOT EXISTS (SELECT 1 FROM task_stages bs
+                                             WHERE bs.scope_id = ?1 AND bs.task_id = bt.id
+                                               AND bs.stage IN ('merged', 'released', 'deployed')))"
+        )
     };
 }
 
@@ -936,7 +944,8 @@ pub(super) async fn materialize_for(
 }
 
 /// Whether `task` may wait on `target` (see `BlockWrite`): the target exists and is not
-/// closed, is neither the task nor one of its ancestors, and the chain of tasks the target
+/// closed or merged (its own stage `merged` or later: the wait would never be cleared), is
+/// neither the task nor one of its ancestors, and the chain of tasks the target
 /// waits on never reaches `task`.
 pub(super) async fn wait_allowed(
     conn: &mut SqliteConnection,
@@ -947,6 +956,8 @@ pub(super) async fn wait_allowed(
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM tasks WHERE scope_id = ?1 AND id = ?2
                                               AND status NOT IN ('done', 'cancelled'))
+            AND NOT EXISTS (SELECT 1 FROM task_stages WHERE scope_id = ?1 AND task_id = ?2
+                                AND stage IN ('merged', 'released', 'deployed'))
             AND ?2 <> ?3
             AND ?2 NOT IN (WITH RECURSIVE anc(id) AS (
                                SELECT parent_id FROM tasks WHERE scope_id = ?1 AND id = ?3

@@ -1007,7 +1007,8 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
     ) -> StoreResult<Vec<(Agent, Session)>>;
     /// Sanctioned tasks waiting for a session: `open`, or `claimed` / `planning` with a lease
-    /// expired at `now`, and no unexpired reservation pointing at them. Highest priority first,
+    /// expired at `now`, no unexpired reservation pointing at them and no unsatisfied
+    /// `blocked-by` blocker (the claim gate). Highest priority first,
     /// then FIFO by the latest `queued` event (else the lease expiry, else creation), then id.
     async fn list_queued(&self, now: OffsetDateTime) -> StoreResult<Vec<Task>>;
     /// Records a wake deferred because its session was busy: inserts the `(session, task)`

@@ -18,7 +18,8 @@ use axle::service::tasks::{
     BlockInput, Caller, ClaimOutcome, Completion, NewTask, TaskError, TaskService,
 };
 use axle::service::wake::WakeService;
-use axle::store::{AttemptQuery, StageMove, Store, UnblockRule};
+use axle::store::{AttemptQuery, Reservation, StageMove, Store, UnblockRule};
+use common::pausing_store::PausingStore;
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -712,5 +713,159 @@ store_matrix!(
         assert_eq!(a_after.version, a_before.version);
         assert!(env.unsatisfied(a.id).await.is_empty());
         assert_eq!(env.unsatisfied(b.id).await, [c.id]);
+    }
+);
+
+store_matrix!(
+    a_gated_sanctioned_task_is_neither_queued_nor_reservable,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let idle = env.session("idle").await;
+        let a = env.task("blocker", &[]).await;
+        env.clock.advance(Duration::seconds(1));
+        let project_id = env.project().await;
+        // The human's Start now: sanctioned, so it would be routed and queued.
+        let b = env
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id,
+                    title: "start now, but gated".into(),
+                    body: "details".into(),
+                    start_now: true,
+                    blocked_by: vec![a.id],
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(b.sanctioned);
+        env.idle(&idle).await;
+        let reservation = |now: OffsetDateTime| Reservation {
+            session: idle.session.id,
+            task: Some(b.id),
+            now,
+            until: now + Duration::minutes(2),
+            live_since: now - Duration::seconds(90),
+            idle_before: now - Duration::seconds(5),
+            new_job: true,
+            allow_unsanctioned: false,
+        };
+
+        let queued: Vec<TaskId> = env
+            .store
+            .list_queued(env.now())
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert!(!queued.contains(&b.id), "gated: not queued");
+        assert!(
+            !env.store
+                .reserve_session(&reservation(env.now()))
+                .await
+                .unwrap(),
+            "gated: not reservable"
+        );
+
+        env.merged(a.id).await;
+        env.idle(&idle).await;
+        let queued: Vec<TaskId> = env
+            .store
+            .list_queued(env.now())
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert!(queued.contains(&b.id), "free: queued {queued:?}");
+        assert!(
+            env.store
+                .reserve_session(&reservation(env.now()))
+                .await
+                .unwrap(),
+            "free: reservable"
+        );
+    }
+);
+
+store_matrix!(a_wait_on_a_merged_task_is_refused, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let owner = env.session("mac").await;
+    let target = env.task("landed already", &[]).await;
+    let waiter = env.task("wants it", &[]).await;
+    assert!(matches!(
+        env.claim(&owner, waiter.id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    env.merged(target.id).await;
+    let err = env
+        .tasks
+        .block_with(
+            &owner,
+            waiter.id,
+            BlockInput {
+                reason: Some("needs it".into()),
+                waiting_on: Some(WaitingOn::Task(target.id)),
+                ..BlockInput::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, TaskError::WaitOnMerged(t) if t == target.id),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "{} has already merged; nothing to wait for",
+            short_id(target.id)
+        )
+    );
+    let t = env.store.get_task(waiter.id).await.unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Claimed, "nothing written");
+});
+
+store_matrix!(
+    a_target_merging_while_the_wait_is_set_refuses_it,
+    |store: Arc<dyn Store>| async move {
+        let paused = PausingStore::new(store);
+        let env = Env::new(paused.clone());
+        let owner = env.session("mac").await;
+        let target = env.task("merging now", &[]).await;
+        let waiter = env.task("wants it", &[]).await;
+        assert!(matches!(
+            env.claim(&owner, waiter.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        // The service's check passes; the target merges before the store writes the wait.
+        let mut hold = paused.pause_at("transition_task");
+        let block = env.tasks.block_with(
+            &owner,
+            waiter.id,
+            BlockInput {
+                reason: Some("needs it".into()),
+                waiting_on: Some(WaitingOn::Task(target.id)),
+                ..BlockInput::default()
+            },
+        );
+        let merge = async {
+            hold.reached().await;
+            env.merged(target.id).await;
+            hold.resume();
+        };
+        let (result, ()) = tokio::join!(block, merge);
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, TaskError::WaitOnMerged(t) if t == target.id),
+            "{err:?}"
+        );
+        let t = env.store.get_task(waiter.id).await.unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Claimed, "the wait was not written");
     }
 );
