@@ -468,7 +468,21 @@ default settings, 120 s per step on a fresh server and database.
 | Postgres | 500 | 49 | 2,827 | 30,002 | 30,003 | 6,889 timeouts | 24,355 | 496 | 176 | 2,093 | no |
 
 No step logged a SQLite busy or locked error, an internal error or a pool timeout, and
-Postgres never went above the pool's 10 connections. SOAK_PLACEHOLDER
+Postgres never went above the pool's 10 connections.
+
+**Over time it slows down.** The table shows fresh servers. Under the same constant traffic,
+latency climbs as history accumulates:
+
+| Soak (SQLite) | Calls/s | p95 ms | Errors + timeouts | Wake lag p95 ms | RSS | Open fds |
+|---|---|---|---:|---:|---|---|
+| 100 agents, 15 minutes | 68, steady | 22 in minute 1, 238 in minute 11, 810 in minute 15 | 0 | 569 | 57 → 111 MB, +2.8% once warm | 277 at most |
+| 150 agents, 1 hour | 101 at first, 42 over the hour | 30,002 (calls time out at 30 s) | 9,920 timeouts | 11,952 | 66 → 116 MB (peak 142), −8.8% once warm | 590 at most |
+
+Memory does not leak (RSS levels off after the first minutes) and file descriptors stay
+flat. The time it takes to route a wake grows with the wake log: the per-session cap checks
+count rows in `wake_attempts` with a query SQLite answers by scanning the whole table, under
+the router's lock. So no agent count meets the target for an hour yet; the counts above are
+what a server meets while its wake history is short.
 
 **What breaks first: the wake router.** Every wake decision (a new task's fan-out, a direct
 message's wake, a heartbeat or turn report that places queued work, a wake result) takes one
@@ -483,9 +497,11 @@ file descriptors are not the limit (about 4 fds per agent: the MCP session, its 
 the event stream).
 
 In real terms: agents call tools far less often than this harness, so a server carries more
-real agents than the table's numbers, but the router's cost grows with the number of live
-sessions, not only with traffic. Plan for about **150 busy agents on SQLite** and **50 on
-Postgres** per server on hardware like this.
+real agents than the table's numbers. But the router's cost grows with the number of live
+sessions and with the wake history, not only with traffic. On hardware like this, treat
+**100 busy agents on SQLite** and **50 on Postgres** as the ceiling until the router's
+queries stop growing with history, and expect a long-running, busy server to slow down
+before it reaches them.
 
 **Knobs:**
 
