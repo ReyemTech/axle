@@ -104,9 +104,11 @@ the start and end of each step and every minute. From the differences in
 (calls, total seconds, share of store time, mean, and a p95 interpolated inside the
 histogram bucket), the top methods per minute, and the pool, pool-wait, table-size and
 SQLite WAL gauges at the end and per minute (see [Metrics](docs/configuration.md#metrics)).
+`--scrape-secs 5` scrapes more often, so the point-in-time pool gauge catches short bursts.
 For a step of six minutes or more, it also compares the first third of the minutes with the
 last third and lists the methods whose store time per minute grew most.
-On SQLite the WAL file size is also sampled every 5 s with RSS.
+On SQLite the WAL file size is also sampled every 5 s with RSS, and on every backend the
+server's CPU use as `ps` reports it.
 
 ## Merging
 

@@ -107,6 +107,10 @@ struct Args {
     /// Target: RSS growth over the step, in percent.
     #[arg(long, default_value_t = 5.0)]
     target_rss_slope_pct: f64,
+    /// Seconds between `/metrics` scrapes during a step (besides its start and end). The
+    /// per-"minute" store tables are per scrape interval.
+    #[arg(long, default_value_t = 60)]
+    scrape_secs: u64,
     /// Judge RSS growth only for windows at least this long (shorter ones are warm-up).
     #[arg(long, default_value_t = 600)]
     rss_judge_secs: u64,
@@ -604,6 +608,8 @@ async fn pg_admin(url: &str) -> Result<sqlx::PgPool, String> {
 struct Sample {
     t_s: f64,
     rss_kb: u64,
+    /// The server's CPU use as `ps` reports it (100 = one core).
+    cpu_pct: Option<f64>,
     fds: u64,
     sockets: u64,
     pg_conns: Option<i64>,
@@ -634,11 +640,11 @@ async fn sample(
         }
     };
     let pid_s = pid.to_string();
-    if let Some(o) = run("ps", &["-o", "rss=", "-p", &pid_s]).await {
-        s.rss_kb = String::from_utf8_lossy(&o.stdout)
-            .trim()
-            .parse()
-            .unwrap_or(0);
+    if let Some(o) = run("ps", &["-o", "rss=,%cpu=", "-p", &pid_s]).await {
+        let text = String::from_utf8_lossy(&o.stdout);
+        let mut cols = text.split_whitespace();
+        s.rss_kb = cols.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        s.cpu_pct = cols.next().and_then(|v| v.replace(',', ".").parse().ok());
     }
     if let Some(o) = run("lsof", &["-nP", "-p", &pid_s]).await {
         let text = String::from_utf8_lossy(&o.stdout);
@@ -1459,12 +1465,13 @@ async fn drive(
         }
     };
     take_scrape(&mut scrapes, &mut scrape_failures).await;
-    let mut next_scrape = t0 + SCRAPE_EVERY;
+    let scrape_every = Duration::from_secs(args.scrape_secs.max(1));
+    let mut next_scrape = t0 + scrape_every;
     while Instant::now() < deadline {
         samples.push(sample(server.pid, t0, pg.as_ref(), wal).await);
         if Instant::now() >= next_scrape {
             take_scrape(&mut scrapes, &mut scrape_failures).await;
-            next_scrape += SCRAPE_EVERY;
+            next_scrape += scrape_every;
         }
         let left = deadline
             .min(next_scrape)
@@ -1542,8 +1549,6 @@ async fn drive(
 
 // ------------------------------------------------------------------ store profile
 
-/// How often `/metrics` is scraped during a step (besides its start and end).
-const SCRAPE_EVERY: Duration = Duration::from_secs(60);
 /// Store methods listed per step, and per minute.
 const TOP_METHODS: usize = 15;
 const TOP_METHODS_PER_MINUTE: usize = 5;
@@ -1915,6 +1920,8 @@ fn summarize(
     let rss = rss_trend(&samples);
     let max = |f: fn(&Sample) -> u64| samples.iter().map(f).max().unwrap_or(0);
     let pg_max = samples.iter().filter_map(|s| s.pg_conns).max();
+    let cpu: Vec<f64> = samples.iter().filter_map(|s| s.cpu_pct).collect();
+    let cpu_mean = (!cpu.is_empty()).then(|| round(cpu.iter().sum::<f64>() / cpu.len() as f64));
 
     let mut fail = Vec::new();
     let p95 = overall["p95_ms"].as_f64().unwrap_or(0.0);
@@ -1978,6 +1985,7 @@ fn summarize(
         "rss": rss,
         "rss_judged": rss_judged,
         "max_fds": max(|s| s.fds),
+        "cpu_pct_mean": cpu_mean,
         "max_sockets": max(|s| s.sockets),
         "max_pg_connections": pg_max,
         "samples": samples,
