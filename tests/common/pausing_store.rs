@@ -805,6 +805,14 @@ impl Store for PausingStore {
         self.inner.claim_next_task(project, req).await
     }
 
+    async fn unsatisfied_blockers_of(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, axle::store::Blocker)>> {
+        self.before("unsatisfied_blockers_of").await;
+        self.inner.unsatisfied_blockers_of(tasks).await
+    }
+
     async fn unsatisfied_blockers(&self, task: TaskId) -> StoreResult<Vec<axle::store::Blocker>> {
         self.before("unsatisfied_blockers").await;
         self.inner.unsatisfied_blockers(task).await

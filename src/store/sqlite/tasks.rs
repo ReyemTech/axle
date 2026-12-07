@@ -969,6 +969,46 @@ impl SqliteStore {
         unsatisfied_in(&mut conn, in_scope, task).await
     }
 
+    pub(super) async fn unsatisfied_blockers_of(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, Blocker)>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let in_scope = self.db.scope();
+        let listed =
+            serde_json::to_string(&tasks.iter().map(|i| i.to_string()).collect::<Vec<_>>())
+                .expect("strings serialize");
+        // The same rule as `UNSATISFIED_SQL` (`blockers_clear!`), for many blocked tasks.
+        sqlx::query(
+            "SELECT bl.task_id AS blocked, bt.id, bt.title FROM task_links bl
+               JOIN tasks bt ON bt.scope_id = ?1 AND bt.id = bl.target_id
+              WHERE bl.scope_id = ?1 AND bl.kind = 'blocked-by'
+                AND bl.task_id IN (SELECT value FROM json_each(?2))
+                AND bt.status NOT IN ('done', 'cancelled')
+                AND NOT EXISTS (SELECT 1 FROM task_stages bs
+                                 WHERE bs.scope_id = ?1 AND bs.task_id = bt.id
+                                   AND bs.stage IN ('merged', 'released', 'deployed'))
+              ORDER BY bl.task_id, bt.created_at, bt.id",
+        )
+        .bind(in_scope)
+        .bind(listed)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                uuid_of(&row.try_get::<String, _>("blocked")?)?,
+                Blocker {
+                    id: uuid_of(&row.try_get::<String, _>("id")?)?,
+                    title: row.try_get("title")?,
+                },
+            ))
+        })
+        .collect()
+    }
+
     pub(super) async fn claimable_tasks(
         &self,
         project: ProjectId,

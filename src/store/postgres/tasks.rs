@@ -890,6 +890,41 @@ impl PostgresStore {
         unsatisfied_in(&mut conn, task).await
     }
 
+    pub(super) async fn unsatisfied_blockers_of(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, Blocker)>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = tasks.iter().map(|t| t.as_uuid()).collect();
+        // The same rule as `UNSATISFIED_SQL` (`blockers_clear!`), for many blocked tasks.
+        sqlx::query(
+            "SELECT bl.task_id AS blocked, bt.id, bt.title FROM task_links bl
+               JOIN tasks bt ON bt.id = bl.target_id
+              WHERE bl.task_id = ANY($1) AND bl.kind = 'blocked-by'
+                AND bt.status NOT IN ('done', 'cancelled')
+                AND NOT EXISTS (SELECT 1 FROM task_stages bs
+                                 WHERE bs.task_id = bt.id
+                                   AND bs.stage IN ('merged', 'released', 'deployed'))
+              ORDER BY bl.task_id, bt.created_at, bt.id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<Uuid, _>("blocked")?.into(),
+                Blocker {
+                    id: row.try_get::<Uuid, _>("id")?.into(),
+                    title: row.try_get("title")?,
+                },
+            ))
+        })
+        .collect()
+    }
+
     pub(super) async fn claimable_tasks(
         &self,
         project: ProjectId,

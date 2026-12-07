@@ -380,6 +380,79 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    unsatisfied_blockers_of_reads_many_tasks_at_once,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let agent = env.session("mac").await;
+        let a = env.task("schema", &[]).await;
+        let b = env.task("api", &[]).await;
+        let c = env.task("client", &[a.id, b.id]).await;
+        let d = env.task("docs", &[b.id]).await;
+        let free = env.task("unrelated", &[]).await;
+        let pairs = |rows: Vec<(TaskId, axle::store::Blocker)>| {
+            rows.into_iter()
+                .map(|(t, b)| (t, b.id, b.title))
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            env.store
+                .unsatisfied_blockers_of(&[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let rows = pairs(
+            env.store
+                .unsatisfied_blockers_of(&[c.id, d.id, free.id, a.id])
+                .await
+                .unwrap(),
+        );
+        // Grouped by blocked task; each task's blockers oldest first, as the single read.
+        let mut want = vec![
+            (c.id, a.id, "schema".to_string()),
+            (c.id, b.id, "api".to_string()),
+            (d.id, b.id, "api".to_string()),
+        ];
+        want.sort_by_key(|(t, _, _)| t.to_string());
+        let mut got = rows.clone();
+        got.sort_by_key(|(t, _, _)| t.to_string());
+        assert_eq!(got, want);
+        for t in [c.id, d.id] {
+            let mine: Vec<TaskId> = rows.iter().filter(|r| r.0 == t).map(|r| r.1).collect();
+            assert_eq!(mine, env.unsatisfied(t).await);
+        }
+
+        // A merged blocker and a done one no longer count; nor does a cancelled one.
+        env.merged(a.id).await;
+        let rows = pairs(
+            env.store
+                .unsatisfied_blockers_of(&[c.id, d.id])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().all(|r| r.1 == b.id));
+        env.done(&agent, b.id).await;
+        assert!(
+            env.store
+                .unsatisfied_blockers_of(&[c.id, d.id])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let e = env.task("later", &[free.id]).await;
+        env.cancel(free.id).await;
+        assert!(
+            env.store
+                .unsatisfied_blockers_of(&[e.id])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
 store_matrix!(the_blocks_alias_normalises_to_one_row, |store: Arc<
     dyn Store,
 >| async move {
