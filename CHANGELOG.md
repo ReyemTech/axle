@@ -7,6 +7,58 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.13](https://github.com/ReyemTech/axle/compare/v0.1.12...v0.1.13) - 2026-12-07
+
+### Added
+
+- *(mcp)* declare tool annotation hints
+- *(config)* configure runtime database pools
+- *(server)* prune the wake log past a retention
+- compact board project switcher
+- *(install)* OpenHands plugin with a bridge per conversation
+- add OpenHands hook adapter
+- *(ui)* usage heatmap for the last 12 months
+- *(install)* Antigravity harness support (CLI and App)
+- *(install)* OpenHands harness support (pull-only over HTTP)
+- *(install)* OpenClaw harness support (pull-only)
+- *(install)* Devin CLI harness support
+- *(install)* Kiro harness support
+- *(install)* Grok harness support
+
+### Fixed
+
+- *(mcp)* mark task_propose_plan as destructive
+- *(mcp)* mark task_renew as not idempotent
+- *(mcp)* mark fetch_inbox as not read-only
+- *(store)* keep the literal scope binding the SQLite lint checks
+- preserve settings scope tab styles
+- convert postgres project query ids
+- refresh board project options live
+- *(install)* back up OpenHands plugin files the user edited
+- *(bridge)* key OpenHands session files by the bridge's own pid
+- *(hook)* never pin an OpenHands bridge another conversation could own
+- handle OpenHands usage fallbacks
+- *(install)* require the scope header on a scoped OpenHands entry
+- *(install)* build the OpenHands entry from the machine's server, not the folder's binding
+- *(install)* refresh every recorded OpenClaw config file
+- *(status)* report Devin as never woken when idle
+- *(install)* split hook commands on character boundaries
+- *(install)* recognise axl hook commands that name a harness
+
+### Other
+
+- shard wake routing by project
+- *(store)* bind the scope in every wake log read
+- *(store)* index the wake log by age for the retention sweep
+- *(store)* count wake attempts through scoped indexes
+- batch board project membership query
+- *(ui)* say why the heatmap counts whole UTC days
+- Merge pull request #214 from ReyemTech/ci/axl-6720dfb7-scorecard
+- declare the minimum supported Rust version and check it in CI
+- add the OpenSSF Scorecard workflow
+- OpenHands conversations share one Axle session over HTTP
+- Merge pull request #202 from ReyemTech/fix/axl-5dd5b97e-codex-hook-matcher
+
 ## [0.1.12](https://github.com/ReyemTech/axle/compare/v0.1.11...v0.1.12) - 2026-12-06
 
 ### Added
