@@ -34,11 +34,12 @@ when that variable is set:
 | `.mcp.json` | the stdio server `axle`: the `axl` path, `bridge --harness openhands` |
 | `hooks/hooks.json` | SessionStart, UserPromptSubmit and Stop, each `axl hook <event> --harness openhands` |
 | `skills/axle/SKILL.md` | Axle's instructions |
+| `.plugin/axl-written.json` | a hash of what axl last wrote to each file above, so axl can tell your edits from its own |
 
-All four files are recorded in the install manifest. `axl upgrade`, or
+All five files are recorded in the install manifest. `axl upgrade`, or
 `axl install --refresh`, rewrites them in the folder they were installed to, even if
-`$OH_PERSISTENCE_DIR` has changed since. A file that still holds what axl wrote is rewritten
-without a backup. A file you changed is first copied to
+`$OH_PERSISTENCE_DIR` has changed since. A file whose content still matches the hash axl recorded is
+rewritten without a backup. A file you changed is first copied to
 `axle-plugin.axl-backup-<time>/`, beside `plugins/`. OpenHands loads every folder under
 `plugins/`, so axl never leaves a backup there.
 
@@ -221,7 +222,7 @@ allowlist (every request carries a token), so the different host name is not ref
 
 ## Uninstall
 
-`axl uninstall` deletes the plugin's four files and then its folder. If you changed a file,
+`axl uninstall` deletes the plugin's files and then its folder. If you changed a file,
 it is first copied to `axle-plugin.axl-backup-<time>/` beside `plugins/`. A folder that still
 holds files of your own stays.
 

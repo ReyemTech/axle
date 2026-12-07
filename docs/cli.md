@@ -70,7 +70,7 @@ What it changes, per harness:
 | DeepSeek Harness | yes | none; pull only | `$DSH_HOME/cordis.patch.yml` and `$DSH_HOME/AGENTS.md` (default `~/.dsh/`) |
 | OpenClaw | yes | none; pull only | `mcp.servers.axle` in `$OPENCLAW_CONFIG_PATH`, else `openclaw.json` in the state directory (default `~/.openclaw/`) |
 | Antigravity (agy CLI and App) | yes | yes: SessionStart, PreInvocation, Stop | `~/.gemini/config/mcp_config.json`, the `axle` entry of `~/.gemini/config/hooks.json` and the rule `~/.gemini/config/rules/axle.md` |
-| OpenHands | yes, one per conversation | yes: SessionStart, UserPromptSubmit, Stop | An Axle-owned plugin in `plugins/axle/` of `$OH_PERSISTENCE_DIR` (default `~/.openhands/`): `.plugin/plugin.json`, `.mcp.json`, `hooks/hooks.json` and `skills/axle/SKILL.md`. `settings.json` is never written |
+| OpenHands | yes, one per conversation | yes: SessionStart, UserPromptSubmit, Stop | An Axle-owned plugin in `plugins/axle/` of `$OH_PERSISTENCE_DIR` (default `~/.openhands/`): `.plugin/plugin.json`, `.mcp.json`, `hooks/hooks.json`, `skills/axle/SKILL.md` and `.plugin/axl-written.json` (hashes of what axl wrote, so edits are backed up). `settings.json` is never written |
 
 Each harness also gets a short block of instructions telling the agent how to use the Axle
 tools, between `# >>> axle >>>` and `# <<< axle <<<` markers: `~/.claude/CLAUDE.md` for

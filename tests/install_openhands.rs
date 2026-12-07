@@ -383,7 +383,7 @@ fn plugin_round_trip_in_a_custom_persistence_dir() {
     // The quoted path survives the shell OpenHands runs the hook through.
     let hooks = std::fs::read_to_string(plugin.join("hooks/hooks.json")).unwrap();
     assert!(hooks.contains("'/opt/axl tools/axl' hook stop"), "{hooks}");
-    assert_eq!(entries.len(), 4);
+    assert_eq!(entries.len(), 5);
     for e in entries {
         assert_eq!(e.harness, Harness::Openhands);
         assert_eq!(e.kind, EntryKind::CreatedFile);
@@ -420,7 +420,14 @@ fn plugin_round_trip_in_a_custom_persistence_dir() {
 
     // Uninstall: an unchanged plan deletes the four files, backing up nothing.
     let plan = installer::plan_uninstall(&home.0, &manifest).unwrap();
-    assert_eq!(plan.edits.len(), 4);
+    assert_eq!(plan.edits.len(), 5);
+    assert!(
+        plan.edits
+            .last()
+            .unwrap()
+            .path
+            .ends_with(installer::WRITTEN_FILE)
+    );
     assert!(plan.edits.iter().all(|e| e.after.is_none()));
     assert!(plan.notes.is_empty(), "{:?}", plan.notes);
     // A changed file is copied outside `plugins/` before it goes.
@@ -506,4 +513,49 @@ fn detected_by_folder_or_agent_canvas_and_delivered_by_hooks() {
     assert!(h.detect_with(&home.0, Some(bin.as_os_str()), None));
     assert!(!h.pull_only());
     assert!(h.never_woken());
+}
+
+/// A user's own `axl` wrapper in `.mcp.json` is the user's change, even though it looks like
+/// what axl would write for that path: refresh and uninstall back it up.
+#[test]
+fn a_user_edited_command_is_backed_up_on_refresh_and_uninstall() {
+    let home = Temp::new();
+    let dir = home.0.join(".openhands");
+    let plugin = dir.join("plugins/axle");
+    let axl = Path::new("/usr/local/bin/axl");
+    let mut manifest = Manifest::default();
+    let (plan, entries, _) = installer::plan_install_in(&dir, axl, &manifest).unwrap();
+    apply(&plan, now()).unwrap();
+    for e in entries {
+        manifest.record(e);
+    }
+    let mcp = plugin.join(".mcp.json");
+    let wrapped = std::fs::read_to_string(&mcp)
+        .unwrap()
+        .replace("/usr/local/bin/axl", "/home/u/bin/axl-wrapper");
+    std::fs::write(&mcp, &wrapped).unwrap();
+
+    // Refresh: the wrapper is replaced, and kept outside the plugin folder first.
+    let (plan, _, _) = installer::plan_install_in(&dir, axl, &manifest).unwrap();
+    apply(&plan, now()).unwrap();
+    let backup = dir.join("axle-plugin.axl-backup-20261206T100000Z");
+    assert_eq!(walk(&backup), vec![".mcp.json".to_string()]);
+    assert_eq!(
+        std::fs::read_to_string(backup.join(".mcp.json")).unwrap(),
+        wrapped
+    );
+    assert_plugin_shape(&plugin, "/usr/local/bin/axl");
+
+    // Uninstall after the same edit: kept again; the untouched files are not.
+    std::fs::remove_dir_all(&backup).unwrap();
+    std::fs::write(&mcp, &wrapped).unwrap();
+    let plan = installer::plan_uninstall(&home.0, &manifest).unwrap();
+    assert_eq!(plan.notes.len(), 1, "{:?}", plan.notes);
+    apply(&plan, now()).unwrap();
+    assert_eq!(walk(&backup), vec![".mcp.json".to_string()]);
+    assert_eq!(
+        std::fs::read_to_string(backup.join(".mcp.json")).unwrap(),
+        wrapped
+    );
+    assert!(walk(&plugin).is_empty(), "{:?}", walk(&plugin));
 }

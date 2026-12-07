@@ -332,9 +332,14 @@ pub const HOOKS_FILE: &str = "hooks/hooks.json";
 /// The plugin's MCP config, relative to its folder.
 pub const MCP_FILE: &str = ".mcp.json";
 
-/// The plugin's files, relative to its folder, in the order they are written and removed.
-/// The hooks and the MCP config name the `axl` the plugin runs, which tells whether a file
-/// is still as axl wrote it (`pristine`), so they come last.
+/// What axl last wrote to each plugin file: `{"<file>": "<sha256 hex>"}`, relative to the
+/// plugin folder. A file whose content hashes to its entry is axl's own and is replaced or
+/// removed without a backup; any other content is the user's and is backed up first. It is
+/// written after, and removed after, the files it describes, so during a run it still
+/// describes what is on disk. OpenHands reads only `plugin.json` in `.plugin/`.
+pub const WRITTEN_FILE: &str = ".plugin/axl-written.json";
+
+/// The plugin's files, relative to its folder.
 pub const PLUGIN_FILES: [&str; 4] = [MANIFEST_FILE, "skills/axle/SKILL.md", HOOKS_FILE, MCP_FILE];
 
 /// The hook events the plugin registers, with `axl hook`'s argument and the timeout (s).
@@ -428,7 +433,8 @@ pub fn plan_install(
     plan_install_in(&home_dir(home), axl, manifest)
 }
 
-/// `plan_install` in the persistence directory `dir`: the plugin's four files, each
+/// `plan_install` in the persistence directory `dir`: the plugin's four files and the record
+/// of what axl wrote to them (`WRITTEN_FILE`), each
 /// recorded in the manifest. A note names an HTTP `axle` entry still in `settings.json`.
 pub fn plan_install_in(
     dir: &Path,
@@ -439,7 +445,13 @@ pub fn plan_install_in(
     let plugin = plugin_dir_in(dir);
     let mut plan = Plan::default();
     let mut entries = Vec::new();
-    for (rel, content) in plugin_files(&axl) {
+    let files = plugin_files(&axl);
+    let written: serde_json::Map<String, Value> = files
+        .iter()
+        .map(|(rel, content)| (rel.to_string(), Value::String(sha256_hex(content))))
+        .collect();
+    let written = serde_json::to_string_pretty(&Value::Object(written)).unwrap() + "\n";
+    for (rel, content) in files.into_iter().chain([(WRITTEN_FILE, written)]) {
         let path = plugin.join(rel);
         plan.edits.push(FileEdit {
             before: read(&path)?,
@@ -521,8 +533,8 @@ pub fn plan_uninstall(home: &Path, manifest: &Manifest) -> Result<Plan, EditErro
         })
         .map(|e| &e.file)
         .collect();
-    // In `PLUGIN_FILES` order: the others are checked against the `axl` the last two name.
-    files.sort_by_key(|f| PLUGIN_FILES.iter().position(|rel| f.ends_with(rel)));
+    // The record of what axl wrote goes last: until then it tells the user's edits apart.
+    files.sort_by_key(|f| f.ends_with(WRITTEN_FILE));
     for file in files {
         let Some(current) = read(file)? else {
             continue;
@@ -545,9 +557,8 @@ pub fn plan_uninstall(home: &Path, manifest: &Manifest) -> Result<Plan, EditErro
     Ok(plan)
 }
 
-/// Whether the plugin file at `path` still holds what axl wrote: the content this axl
-/// writes for the `axl` the plugin's `.mcp.json` names, with `plugin.json`'s version
-/// ignored (an older axl wrote its own).
+/// Whether the plugin file at `path` still holds what axl last wrote to it, by the hash in
+/// the plugin's `WRITTEN_FILE`. The record itself always counts as axl's.
 fn pristine(path: &Path, current: &str) -> bool {
     let Some(root) = plugin_root_of(path) else {
         return false;
@@ -555,26 +566,25 @@ fn pristine(path: &Path, current: &str) -> bool {
     let Ok(rel) = path.strip_prefix(&root) else {
         return false;
     };
-    let same = |expected: &str| {
-        if rel != Path::new(MANIFEST_FILE) {
-            return current == expected;
-        }
-        let strip = |t: &str| {
-            serde_json::from_str::<Value>(t).ok().map(|mut v| {
-                if let Some(o) = v.as_object_mut() {
-                    o.remove("version");
-                }
-                v
-            })
-        };
-        strip(current).is_some() && strip(current) == strip(expected)
+    if rel == Path::new(WRITTEN_FILE) {
+        return true;
+    }
+    let Some(rel) = rel.to_str() else {
+        return false;
     };
-    written_axls(&root).into_iter().any(|axl| {
-        plugin_files(&axl)
-            .into_iter()
-            .find(|(r, _)| Path::new(r) == rel)
-            .is_some_and(|(_, c)| same(&c))
-    })
+    std::fs::read_to_string(root.join(WRITTEN_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get(rel).and_then(Value::as_str).map(str::to_string))
+        .is_some_and(|hash| hash == sha256_hex(current))
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Where `fsutil::apply` backs up `path` before changing it, when `path` is a file of an
@@ -600,42 +610,6 @@ pub fn plugin_backup(path: &Path, stamp: &str) -> Option<Option<PathBuf>> {
     ))
 }
 
-/// The `axl` paths the plugin at `root` names: its `.mcp.json` command, and the program of
-/// its first hook command (so a user's edit to one file does not make the others look
-/// changed too).
-fn written_axls(root: &Path) -> Vec<String> {
-    let json = |rel: &str| -> Option<Value> {
-        serde_json::from_str(&std::fs::read_to_string(root.join(rel)).ok()?).ok()
-    };
-    let mut out = Vec::new();
-    if let Some(cmd) = json(MCP_FILE).and_then(|v| {
-        v.pointer(&format!("/mcpServers/{SERVER_NAME}/command"))?
-            .as_str()
-            .map(str::to_string)
-    }) {
-        out.push(cmd);
-    }
-    if let Some(prog) = json(HOOKS_FILE).and_then(|v| {
-        let cmd = v
-            .pointer(&format!("/{}/0/hooks/0/command", EVENTS[0].0))?
-            .as_str()?;
-        let word = cmd.strip_suffix(&format!(" hook {} --harness openhands", EVENTS[0].1))?;
-        Some(unshell_word(word))
-    }) && !out.contains(&prog)
-    {
-        out.push(prog);
-    }
-    out
-}
-
-/// `shell_word` undone: a single-quoted word with `'\''` escapes, or a bare one.
-fn unshell_word(word: &str) -> String {
-    match word.strip_prefix('\'').and_then(|w| w.strip_suffix('\'')) {
-        Some(inner) => inner.replace("'\\''", "'"),
-        None => word.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,13 +620,6 @@ mod tests {
             host: Some("mac".into()),
             scope: None,
             token_path: PathBuf::from("/home/u/.axl/token"),
-        }
-    }
-
-    #[test]
-    fn unshell_word_undoes_shell_word() {
-        for p in ["/usr/bin/axl", "/opt/my tools/axl", "/o'dd/axl"] {
-            assert_eq!(unshell_word(&shell_word(p)), p);
         }
     }
 
