@@ -521,6 +521,11 @@ impl Store for PausingStore {
         self.inner.count_wake_attempts(q).await
     }
 
+    async fn prune_wake_attempts(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
+        self.before("prune_wake_attempts").await;
+        self.inner.prune_wake_attempts(before, batch).await
+    }
+
     async fn claim_receiver(&self, c: ClaimReceiver) -> StoreResult<ReceiverClaim> {
         self.before("claim_receiver").await;
         self.inner.claim_receiver(c).await

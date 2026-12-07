@@ -866,6 +866,9 @@ pub trait Store: Send + Sync {
     async fn last_wake_sent(&self, session: SessionId) -> StoreResult<Option<WakeAttempt>>;
     /// How many wake-log rows match `q`.
     async fn count_wake_attempts(&self, q: &AttemptQuery) -> StoreResult<u32>;
+    /// Deletes this scope's wake-log rows created before `before`, at most `batch` per
+    /// statement (each its own short write), until none is left; returns how many it deleted.
+    async fn prune_wake_attempts(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64>;
     /// Claims `c.session`'s receiver lease for `c.receiver` until `c.until`, in one guarded
     /// write: it wins when no lease is stored, the stored one ended at or before `c.now`, the
     /// holder is `c.receiver` (a renewal), or with `c.replace`. Otherwise `Taken` names the

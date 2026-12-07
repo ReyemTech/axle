@@ -468,6 +468,14 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn prune_wake_attempts(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
+        self.timed(
+            "prune_wake_attempts",
+            self.inner.prune_wake_attempts(before, batch),
+        )
+        .await
+    }
+
     async fn claim_receiver(&self, c: ClaimReceiver) -> StoreResult<ReceiverClaim> {
         self.timed("claim_receiver", self.inner.claim_receiver(c))
             .await

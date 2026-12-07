@@ -337,8 +337,9 @@ decision, **Start now**, approved request, or direct message) bypass both limits
 mail can reach the agent immediately. A peer or task wake held back by a limit is not dropped:
 it is deferred like a busy session's wake (below), logged `deferred` with the limit that held
 it (for example "task gap: 1 wake per task per 5 minutes"), and sent at the next tick once the
-limit allows. Every attempt is kept in the wake log. The wake prompt is a pointer (the task id
-and its framed, shortened title), never the task's body.
+limit allows. Every attempt is kept in the wake log (for 30 days by default,
+`AXL_WAKE_LOG_RETENTION_DAYS`). The wake prompt is a pointer (the task id and its framed,
+shortened title), never the task's body.
 
 **Busy sessions get the wake later.** A wake for the session holding a task (every row of the
 table below that wakes "the owner session") is not dropped when that session is busy:

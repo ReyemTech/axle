@@ -1394,3 +1394,688 @@ store_matrix!(
         );
     }
 );
+
+/// An agent on its own `host` (so each call is a distinct agent) with one session.
+async fn agent_on(store: &Arc<dyn Store>, clock: &TestClock, host: &str) -> Resolved {
+    IdentityService::resolve(
+        &**store,
+        clock,
+        IdentityInput {
+            project_key: Some(PROJECT.into()),
+            host: host.into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&**store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// A timestamp as both backends store and compare it (SQLite compares the text).
+fn ts_lit(t: OffsetDateTime) -> String {
+    t.format(time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]Z"
+    ))
+    .unwrap()
+}
+
+/// One fixture row of the count-parity test, as stored (sender already resolved).
+struct Row {
+    kind: WakeKind,
+    outcome: WakeOutcome,
+    session: SessionId,
+    task: Option<TaskId>,
+    from: Option<AgentId>,
+    trigger: WakeTrigger,
+    detail: Option<&'static str>,
+    at: OffsetDateTime,
+}
+
+store_matrix_raw!(
+    attempt_counts_match_every_filter_combination,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = TestClock::new(T0);
+        let a = agent_on(&store, &clock, "host-a").await;
+        let b = agent_on(&store, &clock, "host-b").await;
+        let c = agent_on(&store, &clock, "host-c").await;
+        let (agent_a, agent_b, agent_c) = (a.agent.id, b.agent.id, c.agent.id);
+        let (s1, s2) = (a.session.id, c.session.id);
+        let project = a.project.as_ref().unwrap().id;
+        let t1 = task_in(project, "one", T0);
+        let t2 = task_in(project, "two", T0);
+        insert(&store, &t1).await;
+        insert(&store, &t2).await;
+        let (t1, t2) = (t1.id, t2.id);
+        let m = |n: i64| T0 + Duration::minutes(n);
+        let sent = WakeOutcome::Sent;
+        let wake = WakeKind::Wake;
+        use WakeTrigger::{AutonomyPickup, HumanPost, PeerPost};
+        // Logged while `a` is its own agent: rows from `a` keep `a`.
+        let before = [
+            Row {
+                kind: wake,
+                outcome: sent,
+                session: s1,
+                task: Some(t1),
+                from: Some(agent_a),
+                trigger: PeerPost,
+                detail: None,
+                at: m(0),
+            },
+            Row {
+                kind: wake,
+                outcome: sent,
+                session: s1,
+                task: Some(t1),
+                from: Some(agent_b),
+                trigger: PeerPost,
+                detail: None,
+                at: m(10),
+            },
+            Row {
+                kind: wake,
+                outcome: sent,
+                session: s1,
+                task: Some(t2),
+                from: Some(agent_c),
+                trigger: AutonomyPickup,
+                detail: None,
+                at: m(20),
+            },
+            Row {
+                kind: wake,
+                outcome: sent,
+                session: s1,
+                task: None,
+                from: None,
+                trigger: HumanPost,
+                detail: Some("coalesced"),
+                at: m(30),
+            },
+            Row {
+                kind: wake,
+                outcome: sent,
+                session: s1,
+                task: Some(t1),
+                from: None,
+                trigger: HumanPost,
+                detail: Some("busy"),
+                at: m(40),
+            },
+            Row {
+                kind: WakeKind::Headless,
+                outcome: sent,
+                session: s1,
+                task: Some(t1),
+                from: None,
+                trigger: HumanPost,
+                detail: None,
+                at: m(45),
+            },
+            Row {
+                kind: wake,
+                outcome: sent,
+                session: s2,
+                task: Some(t1),
+                from: Some(agent_a),
+                trigger: PeerPost,
+                detail: None,
+                at: m(50),
+            },
+            Row {
+                kind: wake,
+                outcome: WakeOutcome::Failed,
+                session: s1,
+                task: Some(t1),
+                from: Some(agent_a),
+                trigger: PeerPost,
+                detail: None,
+                at: m(55),
+            },
+        ];
+        let log = |r: &Row| {
+            let mut w = attempt(r.session, r.trigger, r.outcome, r.at);
+            w.kind = r.kind;
+            w.task_id = r.task;
+            w.from_agent_id = r.from;
+            w.detail = r.detail.map(str::to_string);
+            w
+        };
+        for r in &before {
+            store.insert_wake_attempt(&log(r)).await.unwrap();
+        }
+        // `a` is merged into `b`: older rows still name `a`, a row logged from `a` from now on
+        // names `b` (the insert resolves the sender).
+        raw.execute(&format!(
+            "UPDATE agents SET merged_into = '{agent_b}' WHERE id = '{agent_a}'"
+        ))
+        .await;
+        let after = Row {
+            kind: wake,
+            outcome: sent,
+            session: s1,
+            task: Some(t2),
+            from: Some(agent_a),
+            trigger: PeerPost,
+            detail: Some("coalesced"),
+            at: m(60),
+        };
+        store.insert_wake_attempt(&log(&after)).await.unwrap();
+        let stored: Vec<Row> = before
+            .into_iter()
+            .chain([Row {
+                from: Some(agent_b),
+                ..after
+            }])
+            .collect();
+        let canon = |x: AgentId| if x == agent_a { agent_b } else { x };
+
+        let q = |session,
+                 task,
+                 from_agent,
+                 triggers: Option<Vec<WakeTrigger>>,
+                 per_prompt,
+                 since,
+                 outcome| AttemptQuery {
+            kind: wake,
+            outcome,
+            session,
+            task,
+            from_agent,
+            triggers,
+            since,
+            per_prompt,
+        };
+        // A few answers worked out by hand.
+        let s1_sent = |from, triggers| q(Some(s1), None, from, triggers, false, T0, sent);
+        assert_eq!(
+            store
+                .count_wake_attempts(&s1_sent(None, None))
+                .await
+                .unwrap(),
+            6
+        );
+        // `a` resolves to `b`: the row from `a`, the row from `b`, the row logged from `a` after.
+        assert_eq!(
+            store
+                .count_wake_attempts(&s1_sent(Some(agent_a), None))
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            store
+                .count_wake_attempts(&s1_sent(Some(agent_b), None))
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            store
+                .count_wake_attempts(&s1_sent(Some(agent_c), None))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .count_wake_attempts(&s1_sent(Some(AgentId::new()), None))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .count_wake_attempts(&q(Some(s1), Some(t1), None, None, false, m(10), sent))
+                .await
+                .unwrap(),
+            2,
+            "`since` is inclusive"
+        );
+        assert_eq!(
+            store
+                .count_wake_attempts(&q(Some(s1), None, None, None, true, T0, sent))
+                .await
+                .unwrap(),
+            4,
+            "per prompt skips the two coalesced rows"
+        );
+
+        // Every combination, against a model of the rule and against the statement the store
+        // ran before it built its SQL per filter (the correlated `COALESCE` comparison).
+        let sessions = [None, Some(s1), Some(s2)];
+        let tasks = [None, Some(t1), Some(t2)];
+        let froms = [
+            None,
+            Some(agent_a),
+            Some(agent_b),
+            Some(agent_c),
+            Some(AgentId::new()),
+        ];
+        let trigger_sets = [
+            None,
+            Some(vec![PeerPost]),
+            Some(vec![HumanPost, AutonomyPickup]),
+            Some(vec![]),
+        ];
+        let sinces = [T0, m(10), m(11), m(60), m(61)];
+        let mut checked = 0;
+        for session in sessions {
+            for task in tasks {
+                for from in froms {
+                    for triggers in &trigger_sets {
+                        for per_prompt in [false, true] {
+                            for since in sinces {
+                                for outcome in [sent, WakeOutcome::Failed] {
+                                    let query = q(
+                                        session,
+                                        task,
+                                        from,
+                                        triggers.clone(),
+                                        per_prompt,
+                                        since,
+                                        outcome,
+                                    );
+                                    let want = stored
+                                        .iter()
+                                        .filter(|r| {
+                                            r.kind == wake
+                                                && r.outcome == outcome
+                                                && r.at >= since
+                                                && session.is_none_or(|s| r.session == s)
+                                                && task.is_none_or(|t| r.task == Some(t))
+                                                && from.is_none_or(|f| {
+                                                    r.from.map(canon) == Some(canon(f))
+                                                })
+                                                && triggers
+                                                    .as_ref()
+                                                    .is_none_or(|ts| ts.contains(&r.trigger))
+                                                && !(per_prompt && r.detail == Some("coalesced"))
+                                        })
+                                        .count()
+                                        as u32;
+                                    let got = store.count_wake_attempts(&query).await.unwrap();
+                                    assert_eq!(got, want, "{query:?}");
+                                    let listed = store.wake_attempts(&query, 100).await.unwrap();
+                                    assert_eq!(listed.len() as u32, want, "listed {query:?}");
+                                    let opt = |v: Option<String>| {
+                                        v.map_or("NULL".to_string(), |v| format!("'{v}'"))
+                                    };
+                                    let trig = triggers.as_ref().map(|ts| {
+                                        ts.iter()
+                                            .map(|t| format!("'{}'", t.as_str()))
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    });
+                                    let old = format!(
+                                        "SELECT COUNT(*) FROM wake_attempts
+                                      WHERE kind = 'wake' AND outcome = '{outcome}'
+                                        AND created_at >= '{since}'
+                                        AND ({session} IS NULL OR session_id = {session})
+                                        AND ({task} IS NULL OR task_id = {task})
+                                        AND ({from} IS NULL
+                                             OR COALESCE((SELECT merged_into FROM agents
+                                                           WHERE id = from_agent_id),
+                                                         from_agent_id)
+                                                = COALESCE((SELECT merged_into FROM agents
+                                                             WHERE id = {from}), {from}))
+                                        AND {trig}
+                                        AND ({not_per_prompt} OR detail IS NULL
+                                             OR detail <> 'coalesced')",
+                                        outcome = outcome.as_str(),
+                                        since = ts_lit(since),
+                                        session = opt(session.map(|s| s.to_string())),
+                                        task = opt(task.map(|t| t.to_string())),
+                                        from = opt(from.map(|f| f.to_string())),
+                                        trig = match trig {
+                                            None => "1 = 1".to_string(),
+                                            Some(list) if list.is_empty() => "1 = 0".to_string(),
+                                            Some(list) => format!("trigger IN ({list})"),
+                                        },
+                                        not_per_prompt = if per_prompt { "1 = 0" } else { "1 = 1" },
+                                    );
+                                    // Postgres needs the NULL literals typed to compare them.
+                                    let old = if raw.is_sqlite() {
+                                        old
+                                    } else {
+                                        old.replace("(NULL IS NULL", "(NULL::uuid IS NULL")
+                                    };
+                                    assert_eq!(
+                                        raw.count(&old).await,
+                                        i64::from(want),
+                                        "old rule {query:?}"
+                                    );
+                                    checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 3 * 3 * 5 * 4 * 2 * 5 * 2);
+    }
+);
+
+// The session-filtered counts (the caps every routed call reads) are index ranges, not
+// scans of the whole log. The statements here have the shape the store builds for those
+// reads (`push_attempt_filter`): session only, and session + sender + triggers.
+store_matrix_raw!(
+    session_attempt_counts_use_an_index,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = TestClock::new(T0);
+        let a = agent(&store, &clock).await;
+        let session = a.session.id;
+        let from = a.agent.id;
+        for n in 0..50 {
+            let mut w = attempt(
+                if n % 5 == 0 {
+                    session
+                } else {
+                    agent(&store, &clock).await.session.id
+                },
+                WakeTrigger::PeerPost,
+                WakeOutcome::Sent,
+                T0 + Duration::minutes(n),
+            );
+            w.from_agent_id = Some(from);
+            store.insert_wake_attempt(&w).await.unwrap();
+        }
+        let since = ts_lit(T0 + Duration::minutes(10));
+        match &raw {
+            common::RawDb::Sqlite(pool) => {
+                let scope: String = sqlx::query_scalar("SELECT id FROM scopes")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                let sender = format!(
+                    "from_agent_id IN (
+                    WITH c(id) AS (SELECT COALESCE(
+                        (SELECT merged_into FROM agents WHERE scope_id = '{scope}'
+                            AND id = '{from}'), '{from}'))
+                    SELECT a.id FROM agents a, c WHERE a.scope_id = '{scope}'
+                       AND (a.merged_into = c.id OR (a.merged_into IS NULL AND a.id = c.id))
+                    UNION ALL
+                    SELECT c.id FROM c WHERE NOT EXISTS
+                        (SELECT 1 FROM agents WHERE scope_id = '{scope}' AND id = c.id))"
+                );
+                for extra in [
+                    String::new(),
+                    format!(" AND {sender} AND trigger IN ('peer_post', 'human_post')"),
+                ] {
+                    let sql = format!(
+                        "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM wake_attempts
+                      WHERE scope_id = '{scope}' AND kind = 'wake' AND outcome = 'sent'
+                        AND created_at >= '{since}' AND session_id = '{session}'{extra}"
+                    );
+                    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .fetch_all(pool)
+                        .await
+                        .unwrap();
+                    let plan: Vec<String> = rows
+                        .iter()
+                        .map(|r| sqlx::Row::get::<String, _>(r, "detail"))
+                        .collect();
+                    let plan = plan.join(" | ");
+                    assert!(!plan.contains("SCAN wake_attempts"), "{plan}");
+                    assert!(
+                        plan.contains("wake_attempts USING INDEX wake_attempts_scope_session")
+                            || plan.contains("wake_attempts USING INDEX wake_attempts_from_agent"),
+                        "{plan}"
+                    );
+                }
+            }
+            #[cfg(feature = "pg-tests")]
+            common::RawDb::Postgres(pool) => {
+                let mut conn = pool.acquire().await.unwrap();
+                sqlx::query("ANALYZE wake_attempts")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                sqlx::query("SET enable_seqscan = off")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN SELECT COUNT(*) FROM wake_attempts
+                  WHERE scope_id = axl_current_scope() AND kind = 'wake' AND outcome = 'sent'
+                    AND created_at >= '{since}' AND session_id = '{session}'"
+                )))
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+                sqlx::query("RESET enable_seqscan")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                let plan = plan.join("\n");
+                assert!(plan.contains("wake_attempts_scope_session"), "{plan}");
+                assert!(!plan.contains("Seq Scan"), "{plan}");
+            }
+        }
+    }
+);
+
+store_matrix!(prune_deletes_only_rows_before_the_cutoff, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = TestClock::new(T0);
+    let a = agent(&store, &clock).await;
+    let session = a.session.id;
+    let cutoff = T0 - Duration::days(30);
+    let at = [
+        cutoff - Duration::days(10),
+        cutoff - Duration::days(1),
+        cutoff - Duration::seconds(1),
+        cutoff - Duration::microseconds(1),
+        cutoff - Duration::days(2),
+        cutoff,
+        cutoff + Duration::seconds(1),
+        T0,
+    ];
+    for t in at {
+        store
+            .insert_wake_attempt(&attempt(
+                session,
+                WakeTrigger::HumanPost,
+                WakeOutcome::Sent,
+                t,
+            ))
+            .await
+            .unwrap();
+    }
+    let all = AttemptQuery {
+        kind: WakeKind::Wake,
+        outcome: WakeOutcome::Sent,
+        session: Some(session),
+        task: None,
+        from_agent: None,
+        triggers: None,
+        since: OffsetDateTime::UNIX_EPOCH,
+        per_prompt: false,
+    };
+    // Five rows are older; batches of two take three statements.
+    assert_eq!(store.prune_wake_attempts(cutoff, 2).await.unwrap(), 5);
+    let left = store.wake_attempts(&all, 100).await.unwrap();
+    let mut left: Vec<OffsetDateTime> = left.into_iter().map(|w| w.at).collect();
+    left.sort();
+    assert_eq!(left, vec![cutoff, cutoff + Duration::seconds(1), T0]);
+    // Nothing left to prune: zero, and a batch exactly the size of what is left ends too.
+    assert_eq!(store.prune_wake_attempts(cutoff, 2).await.unwrap(), 0);
+    assert_eq!(
+        store
+            .prune_wake_attempts(T0 + Duration::seconds(1), 3)
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(store.count_wake_attempts(&all).await.unwrap(), 0);
+});
+
+// The retention sweep's batch delete finds the oldest rows through the
+// `(scope_id, created_at)` index, not a scan of the log. The statements have the shape
+// `prune_wake_attempts` runs.
+store_matrix_raw!(
+    prune_batches_use_the_age_index,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = TestClock::new(T0);
+        let a = agent(&store, &clock).await;
+        for n in 0..50 {
+            store
+                .insert_wake_attempt(&attempt(
+                    a.session.id,
+                    WakeTrigger::HumanPost,
+                    WakeOutcome::Sent,
+                    T0 + Duration::minutes(n),
+                ))
+                .await
+                .unwrap();
+        }
+        let cutoff = ts_lit(T0 + Duration::minutes(10));
+        match &raw {
+            common::RawDb::Sqlite(pool) => {
+                let scope: String = sqlx::query_scalar("SELECT id FROM scopes")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN QUERY PLAN DELETE FROM wake_attempts WHERE rowid IN (
+                     SELECT rowid FROM wake_attempts
+                      WHERE scope_id = '{scope}' AND created_at < '{cutoff}' LIMIT 5000)"
+                )))
+                .fetch_all(pool)
+                .await
+                .unwrap();
+                let plan = rows
+                    .iter()
+                    .map(|r| sqlx::Row::get::<String, _>(r, "detail"))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                assert!(
+                plan.contains(
+                    "USING COVERING INDEX wake_attempts_scope_created (scope_id=? AND created_at<?)"
+                ) || plan.contains("USING INDEX wake_attempts_scope_created (scope_id=? AND created_at<?)"),
+                "{plan}"
+            );
+            }
+            #[cfg(feature = "pg-tests")]
+            common::RawDb::Postgres(pool) => {
+                let mut conn = pool.acquire().await.unwrap();
+                sqlx::query("ANALYZE wake_attempts")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                sqlx::query("SET enable_seqscan = off")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN DELETE FROM wake_attempts WHERE ctid IN (
+                     SELECT ctid FROM wake_attempts
+                      WHERE scope_id = axl_current_scope() AND created_at < '{cutoff}'
+                      LIMIT 5000)"
+                )))
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+                sqlx::query("RESET enable_seqscan")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                let plan = plan.join("\n");
+                assert!(plan.contains("wake_attempts_scope_created"), "{plan}");
+            }
+        }
+    }
+);
+
+// `last_wake_sent` (read under the routing lock) is a range of the scoped session index,
+// even on a connection that bypasses row-level security (the raw test pool): the store binds
+// the scope itself. The statements have the shape `last_wake_sent` runs.
+store_matrix_raw!(
+    last_wake_sent_uses_the_scoped_index,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = TestClock::new(T0);
+        let a = agent(&store, &clock).await;
+        let session = a.session.id;
+        for n in 0..50 {
+            let s = if n % 5 == 0 {
+                session
+            } else {
+                agent(&store, &clock).await.session.id
+            };
+            store
+                .insert_wake_attempt(&attempt(
+                    s,
+                    WakeTrigger::HumanPost,
+                    WakeOutcome::Sent,
+                    T0 + Duration::minutes(n),
+                ))
+                .await
+                .unwrap();
+        }
+        match &raw {
+            common::RawDb::Sqlite(pool) => {
+                let scope: String = sqlx::query_scalar("SELECT id FROM scopes")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN QUERY PLAN SELECT id FROM wake_attempts
+                  WHERE scope_id = '{scope}' AND session_id = '{session}' AND kind = 'wake'
+                    AND outcome = 'sent'
+                  ORDER BY created_at DESC, id DESC LIMIT 1"
+                )))
+                .fetch_all(pool)
+                .await
+                .unwrap();
+                let plan = rows
+                    .iter()
+                    .map(|r| sqlx::Row::get::<String, _>(r, "detail"))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                assert!(
+                    plan.contains(
+                        "USING INDEX wake_attempts_scope_session (scope_id=? AND session_id=?)"
+                    ),
+                    "{plan}"
+                );
+            }
+            #[cfg(feature = "pg-tests")]
+            common::RawDb::Postgres(pool) => {
+                let mut conn = pool.acquire().await.unwrap();
+                sqlx::query("ANALYZE wake_attempts")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                sqlx::query("SET enable_seqscan = off")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN SELECT id FROM wake_attempts
+                  WHERE scope_id = axl_current_scope() AND session_id = '{session}'
+                    AND kind = 'wake' AND outcome = 'sent'
+                  ORDER BY created_at DESC, id DESC LIMIT 1"
+                )))
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+                sqlx::query("RESET enable_seqscan")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                let plan = plan.join("\n");
+                assert!(plan.contains("wake_attempts_scope_session"), "{plan}");
+                assert!(
+                    plan.contains(
+                        "Index Cond: ((scope_id = axl_current_scope()) AND (session_id ="
+                    ),
+                    "{plan}"
+                );
+            }
+        }
+    }
+);

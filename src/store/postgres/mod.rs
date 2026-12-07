@@ -829,6 +829,10 @@ impl Store for PostgresStore {
         PostgresStore::count_wake_attempts(self, q).await
     }
 
+    async fn prune_wake_attempts(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
+        PostgresStore::prune_wake_attempts(self, before, batch).await
+    }
+
     async fn claim_receiver(&self, c: ClaimReceiver) -> StoreResult<ReceiverClaim> {
         PostgresStore::claim_receiver(self, c).await
     }

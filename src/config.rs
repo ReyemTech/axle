@@ -325,6 +325,9 @@ pub struct ServerConfig {
     pub done_auto_ack_days: Option<u32>,
     /// Longest chain of work requests (`AXL_WAKE_MAX_DEPTH`, default 2).
     pub wake_max_depth: u32,
+    /// Days of wake log kept (`AXL_WAKE_LOG_RETENTION_DAYS`, default 30); an hourly sweep
+    /// deletes older rows. 0 keeps the log forever.
+    pub wake_log_retention_days: u32,
     /// Mark the UI session cookie `Secure` (`AXL_COOKIE_SECURE`, default false). Set it
     /// whenever the UI is reached over https, e.g. behind a TLS ingress.
     pub cookie_secure: bool,
@@ -402,6 +405,21 @@ fn positive(
             Ok(n) if n > 0 => Ok(n),
             _ => Err(ConfigError::BadNumber(name, raw)),
         },
+    }
+}
+
+/// An optional integer variable, 0 or more, `default` when unset.
+fn non_negative(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+    default: u32,
+) -> Result<u32, ConfigError> {
+    match get(name) {
+        None => Ok(default),
+        Some(raw) => raw
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| ConfigError::BadNumber(name, raw)),
     }
 }
 
@@ -505,6 +523,7 @@ impl ServerConfig {
                 Some(_) => Some(positive(&get, "AXL_DONE_AUTO_ACK_DAYS", 7)?.min(90)),
             },
             wake_max_depth: positive(&get, "AXL_WAKE_MAX_DEPTH", 2)?,
+            wake_log_retention_days: non_negative(&get, "AXL_WAKE_LOG_RETENTION_DAYS", 30)?,
             cookie_secure: boolean(&get, "AXL_COOKIE_SECURE", false)?,
             public_url,
             trusted_proxy_header,
@@ -702,8 +721,32 @@ mod tests {
         assert_eq!(c.rate_limit_per_sec, 20);
         assert_eq!(c.rate_limit_burst, 100);
         assert_eq!(c.done_auto_ack_days, None);
+        assert_eq!(c.wake_log_retention_days, 30);
         assert!(!c.cookie_secure);
         assert_eq!(c.ui_auth, UiAuth::Secret("s3cret-s3cret-s3cret".into()));
+    }
+
+    #[test]
+    fn wake_log_retention_days() {
+        let base = [
+            ("DATABASE_URL", "sqlite://./axl.db"),
+            ("AXL_ADMIN_SECRET", "s3cret-s3cret-s3cret"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let vars: Vec<(&str, &str)> = base.iter().chain(extra).copied().collect();
+            ServerConfig::from_lookup(lookup(&vars))
+        };
+        for (raw, days) in [("7", 7), ("0", 0), (" 90 ", 90)] {
+            let c = with(&[("AXL_WAKE_LOG_RETENTION_DAYS", raw)]).unwrap();
+            assert_eq!(c.wake_log_retention_days, days, "{raw:?}");
+        }
+        for bad in ["-1", "month", "1.5", ""] {
+            let e = with(&[("AXL_WAKE_LOG_RETENTION_DAYS", bad)]).unwrap_err();
+            assert!(
+                matches!(e, ConfigError::BadNumber("AXL_WAKE_LOG_RETENTION_DAYS", _)),
+                "{bad:?}: {e}"
+            );
+        }
     }
 
     #[test]
