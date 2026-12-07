@@ -573,10 +573,13 @@ pub(super) async fn unsatisfied_in(
 }
 
 /// `blocker` is satisfied (`reached`): every open task it blocks that has no unsatisfied
-/// blocker left, and was not already released for this blocker (its `unblocked` event names
-/// it, so a blocker merged and then done releases once), gets an `unblocked` event and a note
-/// in its thread. The caller holds `TASK_LOCK` (every write that can satisfy a blocker
-/// does), so two blockers satisfied at once are serialised and exactly one sees the task free.
+/// blocker left gets an `unblocked` event and a note in its thread, once per gating: a task
+/// already released since its newest `blocked-by` link was added (a dependencies `unblocked`
+/// event at or after that link's `created_at`) is skipped, so a blocker merged and then done,
+/// or a second blocker finishing after the release, releases nothing more. A blocker added
+/// later gates it again, and its satisfaction releases it again. The caller holds
+/// `TASK_LOCK` (every write that can satisfy a blocker does, and so do link writes), so two
+/// blockers satisfied at once are serialised and exactly one sees the task free.
 async fn release_dependents(
     conn: &mut PgConnection,
     blocker: &Task,
@@ -595,7 +598,10 @@ async fn release_dependents(
                           AND l.kind = 'blocked-by')
            AND NOT EXISTS (SELECT 1 FROM task_events e
                             WHERE e.task_id = tasks.id AND e.kind = 'unblocked'
-                              AND e.payload ->> 'blocked_by' = $1::text)
+                              AND e.payload ? 'blocked_by'
+                              AND e.created_at >= (SELECT MAX(g.created_at) FROM task_links g
+                                                    WHERE g.task_id = tasks.id
+                                                      AND g.kind = 'blocked-by'))
            AND ",
         blockers_clear!(),
         " ORDER BY created_at, id"

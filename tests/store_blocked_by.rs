@@ -869,3 +869,38 @@ store_matrix!(
         assert_eq!(t.status, TaskStatus::Claimed, "the wait was not written");
     }
 );
+
+store_matrix!(a_dependent_is_released_once_per_gating, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let worker = env.session("worker").await;
+    let a = env.task("a", &[]).await;
+    let c = env.task("c", &[]).await;
+    let b = env.task("b", &[a.id, c.id]).await;
+
+    // A merges: C still gates B, nothing is released.
+    env.merged(a.id).await;
+    assert!(env.unblocked_events(b.id).await.is_empty());
+    // C is done: B is free, released once (naming C).
+    env.done(&worker, c.id).await;
+    let events = env.unblocked_events(b.id).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["blocked_by"], c.id.to_string());
+    // A is done later: B was never gated again, so nothing more.
+    env.done(&worker, a.id).await;
+    assert_eq!(env.unblocked_events(b.id).await.len(), 1);
+
+    // A new blocker gates B again; its satisfaction releases B once more.
+    let d = env.task("d", &[]).await;
+    env.relate(b.id, &[(d.id, LinkKind::BlockedBy)], &[])
+        .await
+        .unwrap();
+    assert_eq!(env.unsatisfied(b.id).await, [d.id]);
+    env.clock.advance(Duration::seconds(1));
+    env.cancel(d.id).await;
+    let events = env.unblocked_events(b.id).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[1]["blocked_by"], d.id.to_string());
+    assert_eq!(events[1]["reached"], "cancelled");
+});

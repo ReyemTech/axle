@@ -327,10 +327,10 @@ pub fn released_note(blocker: &Task, reached: Reached) -> String {
     )
 }
 
-/// The `unblocked` event (payload `blocked_by`, `reached`: the dedupe key of the release,
-/// one per dependent and blocker) and thread note for `dependent`, an open task whose last
-/// blocker `blocker` was just satisfied. The note goes to the task's thread, so its creator
-/// reads it.
+/// The `unblocked` event (payload `blocked_by`, `reached`; its time is the dedupe key of the
+/// release: one per gating of the dependent, see `release_dependents`) and thread note for
+/// `dependent`, an open task whose last blocker `blocker` was just satisfied. The note goes to
+/// the task's thread, so its creator reads it.
 pub fn released_records(
     dependent: &Task,
     blocker: &Task,
