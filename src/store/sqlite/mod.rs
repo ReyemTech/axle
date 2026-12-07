@@ -879,6 +879,10 @@ impl Store for SqliteStore {
         SqliteStore::task_projects(self, id).await
     }
 
+    async fn board_project_ids(&self, done_visibility: &TaskFilter) -> StoreResult<Vec<ProjectId>> {
+        SqliteStore::board_project_ids(self, done_visibility).await
+    }
+
     async fn report_turn_at(
         &self,
         session: SessionId,

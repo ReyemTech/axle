@@ -1220,9 +1220,8 @@ pub(super) fn project_options(
     projects
 }
 
-/// Board filter options are projects represented in any board work set, independent of
-/// card priority, expansion or per-column caps. Project-scoped counts also match participating
-/// projects, so a spanning parent makes each project line available without loading history.
+/// Board filter options come from the same work sets as the columns, before priority and
+/// card caps. The store returns their lead and participating projects in one aggregate query.
 async fn board_project_options(
     state: &AppState,
     labels: &Labels<'_>,
@@ -1230,79 +1229,28 @@ async fn board_project_options(
 ) -> StoreResult<Vec<ProjectOption>> {
     let all_settings = settings::all_effective(&*state.store).await?;
     let now = state.clock.now();
-    let mut options = Vec::new();
-    for mut option in project_options(labels, selected) {
-        let id = option
-            .id
-            .parse::<ProjectId>()
-            .expect("project options contain valid project ids");
-        let mut represented = selected == Some(id);
-        // Open and Requested are top-level lanes. Claimed includes Planning, also top-level.
-        for status in [
-            TaskStatus::Open,
-            TaskStatus::Requested,
-            TaskStatus::Claimed,
-            TaskStatus::Planning,
-        ] {
-            if !represented {
-                represented = state
-                    .store
-                    .count_tasks(&TaskFilter {
-                        project: Some(id),
-                        status: Some(status),
-                        top_level: true,
-                        ..TaskFilter::default()
-                    })
-                    .await?
-                    > 0;
-            }
-        }
-        // Blocked and Review show subtasks as cards. Delivering work appears in Shipping or
-        // the enabled stage columns; claimed work with an open PR is counted above.
-        for status in [
-            TaskStatus::Blocked,
-            TaskStatus::Review,
-            TaskStatus::Delivering,
-        ] {
-            if !represented {
-                represented = state
-                    .store
-                    .count_tasks(&TaskFilter {
-                        project: Some(id),
-                        status: Some(status),
-                        ..TaskFilter::default()
-                    })
-                    .await?
-                    > 0;
-            }
-        }
-        // Done shows unacked top-level tasks and a summary of auto-acked unseen tasks,
-        // including subtasks. These filters use each task project's auto-ack cutoff.
-        if !represented {
-            let mut unseen = TaskFilter {
-                project: Some(id),
-                status: Some(TaskStatus::Done),
-                top_level: true,
-                ..TaskFilter::default()
-            };
-            all_settings.done_filter(&mut unseen, false, now);
-            represented = state.store.count_tasks(&unseen).await? > 0;
-        }
-        if !represented {
-            let mut auto_unseen = TaskFilter {
-                project: Some(id),
-                status: Some(TaskStatus::Done),
-                ..TaskFilter::default()
-            };
-            all_settings.done_filter(&mut auto_unseen, true, now);
-            represented = state.store.count_tasks(&auto_unseen).await? > 0;
-        }
-        if represented {
-            option.selected = selected == Some(id);
-            options.push(option);
-        }
-    }
-    Ok(options)
+    let mut done_visibility = TaskFilter {
+        status: Some(TaskStatus::Done),
+        top_level: true,
+        ..TaskFilter::default()
+    };
+    all_settings.done_filter(&mut done_visibility, false, now);
+    let represented: HashSet<ProjectId> = state
+        .store
+        .board_project_ids(&done_visibility)
+        .await?
+        .into_iter()
+        .collect();
+    Ok(project_options(labels, selected)
+        .into_iter()
+        .filter(|option| {
+            let id = option
+                .id
+                .parse::<ProjectId>()
+                .expect("project options contain valid project ids");
+            represented.contains(&id) || selected == Some(id)
+        })
+        .collect())
 }
 
 /// The project named by `?project=` (its id or its key); `None` when absent or blank.

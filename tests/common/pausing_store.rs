@@ -693,6 +693,11 @@ impl Store for PausingStore {
         self.inner.task_projects(id).await
     }
 
+    async fn board_project_ids(&self, done_visibility: &TaskFilter) -> StoreResult<Vec<ProjectId>> {
+        self.before("board_project_ids").await;
+        self.inner.board_project_ids(done_visibility).await
+    }
+
     async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
         self.before("list_tasks").await;
         self.inner.list_tasks(filter).await

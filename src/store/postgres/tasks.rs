@@ -646,6 +646,38 @@ impl PostgresStore {
         .collect())
     }
 
+    pub(super) async fn board_project_ids(
+        &self,
+        done_visibility: &TaskFilter,
+    ) -> StoreResult<Vec<ProjectId>> {
+        let (_, cutoffs) = done_visibility.done_parts(rfc3339);
+        let cutoffs = cutoffs.expect("board done visibility has auto-ack cutoffs");
+        sqlx::query_scalar::<_, Uuid>(
+            "WITH visible AS (
+                 SELECT id, parent_id, project_id FROM tasks WHERE
+                     (status IN ('open', 'requested', 'claimed', 'planning') AND parent_id IS NULL)
+                     OR status IN ('blocked', 'review', 'delivering')
+                     OR (status = 'done' AND parent_id IS NULL AND acked_at IS NULL
+                         AND done_at >= COALESCE(
+                             $1::jsonb ->> project_id::text, $1::jsonb ->> '*')::timestamptz)
+                     OR (status = 'done' AND acked_at IS NULL
+                         AND done_at < COALESCE(
+                             $1::jsonb ->> project_id::text, $1::jsonb ->> '*')::timestamptz)
+             )
+             SELECT project_id FROM visible
+             UNION
+             SELECT tp.project_id FROM visible v
+             JOIN task_projects tp ON tp.task_id = COALESCE(v.parent_id, v.id)
+             ORDER BY project_id",
+        )
+        .bind(cutoffs)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect()
+    }
+
     pub(super) async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
         let (mode, cutoffs) = filter.done_parts(rfc3339);
         // A literal `status = 'done'` lets the planner use the partial index `tasks_done`;
