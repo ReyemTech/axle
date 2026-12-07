@@ -729,7 +729,7 @@ merged) changes no status.
 | `title` | string | New title. Creator or owner. |
 | `body` | string | New body. Creator or owner. |
 | `add_projects` | string array | Projects to add to a top-level task. Creator or owner. Never removed; adding one already listed does nothing. |
-| `related` | array of `{id, kind}` | Links from this task to others. Creator or owner. `kind` is `relates`, `follow-up` (this task follows up the other), `duplicate` (this task duplicates the other: it is cancelled with a note in its thread; refused once it is done), `blocked-by` (this task cannot be claimed until the other is done, cancelled or merged) or `blocks` (the other task is blocked by this one; stored as the other's `blocked-by`). The linked task needs no rights; both tasks show the link. At most 20 links per task; one link per pair, so a new kind replaces the old one. A `blocked-by` / `blocks` link that would close a cycle is refused: ``blocked-by axl-… would make a cycle: it is already blocked (directly or through other tasks) by this one``. |
+| `related` | array of `{id, kind}` | Links from this task to others. Creator or owner. `kind` is `relates`, `follow-up` (this task follows up the other), `duplicate` (this task duplicates the other: it is cancelled with a note in its thread; refused once it is done), `blocked-by` (this task cannot be claimed until the other is done, cancelled or merged) or `blocks` (the other task is blocked by this one; stored as the other's `blocked-by`). The linked task needs no rights; both tasks show the link. At most 20 links per task; one link per pair, so a new kind replaces the old one. A `blocked-by` / `blocks` link that would close a cycle is refused: ``blocked-by axl-… would make a cycle: it is already blocked by or waits on this one (directly or through other tasks)``; the walk follows both `blocked-by` links and the task a blocked task waits on (`waiting_on`). |
 | `unrelate` | string array | Task ids whose link with this task to remove, whichever task added it. Creator or owner. Removing does not reopen a duplicate. |
 | `parent` | string | Move this top-level task under this parent (id). Creator or owner. See below. |
 | `pr` | string | URL of a pull request you opened. Creator or owner, in any status except `done` and `cancelled`. Each PR reported is added to the task's stack (until the task is merged); the response's `pr_stack` says where it landed, such as `PR #13 is 2 of 2 of this task`. Report every PR you open for the task: Axle follows each one (CI, reviews, conflicts) and completes the task only once all of them are clean or merged. See [delivery](delivery.md#pr-stacks). |
@@ -758,7 +758,8 @@ any of `reason`, `waiting_on` and `unblock` (the rest are kept) and the history 
 `block_updated` with the previous values. A task can't wait on itself, on its own parent or
 ancestor, on a done or cancelled task, on a task whose own pull request has already merged
 (`axl-… has already merged; nothing to wait for`: the wait would be over before it began),
-or on a task that already waits (directly or through others) on it.
+or on a task that already waits on it or is blocked by it (directly or through others,
+following both waits and `blocked-by` links).
 
 **Automatic unblock.** When a task is done (by `task_complete`, or later through delivery: its
 last stage, **Mark done**, stages turned off, or its last delivering child finishing), or its

@@ -17,10 +17,10 @@ use crate::domain::{
     WaitingOn,
 };
 use crate::store::{
-    AutoFinish, Blocker, LeaseUpdate, ParentMove, ParentState, ParentStep, Reached, ScopeKeyKind,
-    StoreError, StoreResult, TransitionRequest, Transitioned, UnblockRule, Unblocked, auto_finish,
-    auto_finish_event, block_previous_payload, child_event, children_complete_event, closes_child,
-    options_to, parent_move_event, push_moved, recompute_parent, released_records,
+    AutoFinish, Blocker, LeaseUpdate, MAX_LINKS, ParentMove, ParentState, ParentStep, Reached,
+    ScopeKeyKind, StoreError, StoreResult, TransitionRequest, Transitioned, UnblockRule, Unblocked,
+    auto_finish, auto_finish_event, block_previous_payload, child_event, children_complete_event,
+    closes_child, options_to, parent_move_event, push_moved, recompute_parent, released_records,
     send_time_recipient, stages_from_json, stages_to_json, unblocked_records,
 };
 
@@ -427,8 +427,9 @@ pub(super) async fn is_subtask(conn: &mut PgConnection, task: TaskId) -> StoreRe
 
 /// Whether `task` may wait on `target` (see `BlockWrite`): the target exists and is not
 /// closed or merged (its own stage `merged` or later: the wait would never be cleared), is
-/// neither the task nor one of its ancestors, and the chain of tasks the target
-/// waits on never reaches `task`.
+/// neither the task nor one of its ancestors, and the chain of tasks the target depends on
+/// (the tasks blocked tasks wait on and `blocked-by` blockers, transitively) never reaches
+/// `task`: either kind of edge closing a cycle would deadlock both.
 pub(super) async fn wait_allowed(
     conn: &mut PgConnection,
     task: TaskId,
@@ -446,12 +447,17 @@ pub(super) async fn wait_allowed(
                                SELECT t.parent_id FROM tasks t JOIN anc ON t.id = anc.id
                                 WHERE t.parent_id IS NOT NULL)
                            SELECT id FROM anc)
-            AND $2 NOT IN (WITH RECURSIVE chain(id) AS (
+            AND $2 NOT IN (WITH RECURSIVE edges(src, dst) AS (
+                               SELECT id, waiting_task_id FROM tasks
+                                WHERE status = 'blocked' AND waiting_kind = 'task'
+                                  AND waiting_task_id IS NOT NULL
+                               UNION ALL
+                               SELECT task_id, target_id FROM task_links
+                                WHERE kind = 'blocked-by'),
+                           chain(id) AS (
                                SELECT $1::uuid
                                UNION
-                               SELECT t.waiting_task_id FROM tasks t JOIN chain ON t.id = chain.id
-                                WHERE t.status = 'blocked' AND t.waiting_kind = 'task'
-                                  AND t.waiting_task_id IS NOT NULL)
+                               SELECT edges.dst FROM chain JOIN edges ON edges.src = chain.id)
                            SELECT id FROM chain)",
     )
     .bind(target.as_uuid())
@@ -1402,7 +1408,8 @@ pub(super) async fn insert_task_row(
 }
 
 /// Writes `blocked-by` links from the new task `task` to each of `blockers` (validated by the
-/// caller: distinct, existing, not `task`), created at `at`. The caller holds `TASK_LOCK`
+/// caller: distinct, existing, not `task`), created at `at`; `TooManyLinks` when a blocker
+/// would have more than `MAX_LINKS` links. The caller holds `TASK_LOCK`
 /// (the links' foreign keys lock the blockers' rows).
 pub(super) async fn insert_blocked_by(
     tx: &mut PgConnection,
@@ -1420,6 +1427,17 @@ pub(super) async fn insert_blocked_by(
         .bind(at)
         .execute(&mut *tx)
         .await?;
+        // The link limit, counted under `TASK_LOCK` (as `relate_tasks` counts it): the
+        // caller's check ran without it. The error drops (rolls back) the transaction.
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM task_links WHERE task_id = $1 OR target_id = $1",
+        )
+        .bind(blocker.as_uuid())
+        .fetch_one(&mut *tx)
+        .await?;
+        if n > i64::from(MAX_LINKS) {
+            return Err(StoreError::TooManyLinks(*blocker));
+        }
     }
     Ok(())
 }

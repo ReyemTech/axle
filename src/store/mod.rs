@@ -100,6 +100,10 @@ pub enum StoreError {
     /// `Store::revoke_token_scope` on a token's only grant.
     #[error("this is the token's last scope; revoke the token instead")]
     LastGrant,
+    /// A new task's `blocked-by` link would give this blocker more than `MAX_LINKS` links:
+    /// the insert was rolled back.
+    #[error("task {0} already has the most links allowed ({max})", max = MAX_LINKS)]
+    TooManyLinks(crate::domain::TaskId),
     /// Several scopes under a PostgreSQL role that bypasses row-level security: refused by
     /// `create_scope`, and by `open_storage` when the database already holds them.
     #[error(
@@ -746,7 +750,9 @@ pub trait Store: Send + Sync {
     ///
     /// `blocked_by` (validated by the caller: distinct, existing tasks) is written in the same
     /// transaction as `blocked-by` links from the task, so it is never claimable without them
-    /// (on Postgres under `TASK_LOCK`).
+    /// (on Postgres under `TASK_LOCK`). A blocker left with more than `MAX_LINKS` links fails
+    /// the insert with `StoreError::TooManyLinks` (nothing written); so does
+    /// `insert_parent_above` for its subtask's blockers.
     #[allow(clippy::too_many_arguments)]
     async fn insert_task(
         &self,

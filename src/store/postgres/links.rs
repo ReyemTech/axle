@@ -11,8 +11,9 @@ use crate::store::{
 use super::PostgresStore;
 use super::common::{begin, insert_event, parse_text, task_from, task_lock, transition_in};
 
-/// Whether `blocker` is blocked by `task`, directly or through other tasks (`blocked-by`
-/// links, at most `BLOCKER_DEPTH` deep): a link `task blocked-by blocker` would close a cycle.
+/// Whether `blocker` depends on `task`, directly or through other tasks, at most
+/// `BLOCKER_DEPTH` deep: following `blocked-by` links and the `waiting_on` task of blocked
+/// tasks. Then a link `task blocked-by blocker` would close a cycle that nothing could break.
 /// The pair's own link `blocker blocked-by task` is not followed: the new link replaces it.
 /// Under `TASK_LOCK`, so it sees every committed link and none is being written.
 async fn blocks_through(
@@ -21,12 +22,19 @@ async fn blocks_through(
     task: TaskId,
 ) -> StoreResult<bool> {
     Ok(sqlx::query_scalar(
-        "WITH RECURSIVE chain(id, depth) AS (
+        "WITH RECURSIVE edges(src, dst) AS (
+             SELECT task_id, target_id FROM task_links
+              WHERE kind = 'blocked-by' AND NOT (task_id = $1 AND target_id = $2)
+             UNION ALL
+             SELECT id, waiting_task_id FROM tasks
+              WHERE status = 'blocked' AND waiting_kind = 'task'
+                AND waiting_task_id IS NOT NULL),
+         chain(id, depth) AS (
              SELECT $1::uuid, 0
              UNION
-             SELECT l.target_id, chain.depth + 1 FROM chain
-               JOIN task_links l ON l.task_id = chain.id AND l.kind = 'blocked-by'
-              WHERE chain.depth < $3 AND NOT (l.task_id = $1 AND l.target_id = $2))
+             SELECT edges.dst, chain.depth + 1 FROM chain
+               JOIN edges ON edges.src = chain.id
+              WHERE chain.depth < $3)
          SELECT EXISTS (SELECT 1 FROM chain WHERE id = $2)",
     )
     .bind(blocker.as_uuid())

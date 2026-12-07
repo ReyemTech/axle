@@ -54,6 +54,10 @@ pub enum Related {
     },
 }
 
+/// The most links one task may have (both directions count). `relate_tasks` takes its limit
+/// from the request; a new task's `blocked-by` links (`insert_task`) are held to this.
+pub const MAX_LINKS: u32 = 20;
+
 /// How far a cycle check walks a blocker chain (`blocked-by` links) before it stops.
 pub const BLOCKER_DEPTH: u32 = 64;
 

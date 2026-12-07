@@ -32,10 +32,12 @@ read) is `merged` or later. Code that lands is enough to build on; a release is 
 for. One SQL fragment states this rule in each backend and every reader uses it.
 
 **Refusals.** A self-link is refused (`a task cannot be linked to itself`). A cycle is refused
-under the link write's lock: before writing `B blocked-by A`, the store walks A's blocker
-chain (recursive CTE, at most 64 levels) and refuses when it reaches B:
-`blocked-by axl-… would make a cycle: it is already blocked (directly or through other tasks)
-by this one`.
+under the link write's lock: before writing `B blocked-by A`, the store walks what A depends
+on (recursive CTE, at most 64 levels) over both kinds of edge, `blocked-by` links and the
+`waiting_on` task of blocked tasks, and refuses when it reaches B: `blocked-by axl-… would
+make a cycle: …`. A wait is refused the same way when the target depends on the waiting task
+through either kind of edge (`waiting on task … would make a cycle`), in the service check
+and in the store's `wait_allowed` under the wait lock.
 
 **The claim gate lives in the guarded SQL.** `claim_task`, `claim_next_task`,
 `claimable_tasks` and `autonomy_open_tasks` all add `NOT EXISTS` over unsatisfied blockers.

@@ -904,3 +904,167 @@ store_matrix!(a_dependent_is_released_once_per_gating, |store: Arc<
     assert_eq!(events[1]["blocked_by"], d.id.to_string());
     assert_eq!(events[1]["reached"], "cancelled");
 });
+
+/// `owner` claims `id` and blocks it waiting on `on`.
+async fn wait_on(env: &Env, owner: &Resolved, id: TaskId, on: TaskId) -> Result<Task, TaskError> {
+    assert!(matches!(
+        env.claim(owner, id).await.unwrap(),
+        ClaimOutcome::Claimed(_)
+    ));
+    env.tasks
+        .block_with(
+            owner,
+            id,
+            BlockInput {
+                reason: Some("waiting".into()),
+                waiting_on: Some(WaitingOn::Task(on)),
+                ..BlockInput::default()
+            },
+        )
+        .await
+}
+
+store_matrix!(
+    a_link_closing_a_cycle_through_a_wait_is_refused,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session("mac").await;
+        let a = env.task("a", &[]).await;
+        let b = env.task("b", &[]).await;
+        // A waits on B; "B blocked-by A" would deadlock both.
+        wait_on(&env, &owner, a.id, b.id).await.unwrap();
+        let err = env
+            .relate(b.id, &[(a.id, LinkKind::BlockedBy)], &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TaskError::BlockCycle(t) if t == a.id),
+            "{err:?}"
+        );
+        // The alias from A's side: "A blocks B".
+        let err = env
+            .relate(a.id, &[(b.id, LinkKind::Blocks)], &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TaskError::BlockCycle(t) if t == a.id),
+            "{err:?}"
+        );
+        assert!(env.store.task_links(b.id).await.unwrap().is_empty());
+    }
+);
+
+store_matrix!(
+    a_wait_closing_a_cycle_through_a_link_is_refused,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session("mac").await;
+        let a = env.task("a", &[]).await;
+        let b = env.task("b", &[a.id]).await;
+        // B is blocked by A; A waiting on B would deadlock both.
+        let err = wait_on(&env, &owner, a.id, b.id).await.unwrap_err();
+        assert!(
+            matches!(err, TaskError::WaitCycle(t) if t == b.id),
+            "{err:?}"
+        );
+        let t = env.store.get_task(a.id).await.unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Claimed, "the wait was not written");
+    }
+);
+
+store_matrix!(a_longer_mixed_chain_is_a_cycle_either_way, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let owner = env.session("mac").await;
+    // A waits on B; B is blocked by C; C waits on D.
+    let a = env.task("a", &[]).await;
+    let c = env.task("c", &[]).await;
+    let d = env.task("d", &[]).await;
+    let b = env.task("b", &[c.id]).await;
+    wait_on(&env, &owner, a.id, b.id).await.unwrap();
+    wait_on(&env, &owner, c.id, d.id).await.unwrap();
+    // D blocked-by A closes D -> A -> B -> C -> D.
+    let err = env
+        .relate(d.id, &[(a.id, LinkKind::BlockedBy)], &[])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, TaskError::BlockCycle(t) if t == a.id),
+        "{err:?}"
+    );
+    // A wait closing a mixed chain: E is blocked by F, F waits on G; G waiting on E
+    // closes G -> E -> F -> G.
+    let f = env.task("f", &[]).await;
+    let g = env.task("g", &[]).await;
+    let e = env.task("e", &[f.id]).await;
+    wait_on(&env, &owner, f.id, g.id).await.unwrap();
+    let err = wait_on(&env, &owner, g.id, e.id).await.unwrap_err();
+    assert!(
+        matches!(err, TaskError::WaitCycle(t) if t == e.id),
+        "{err:?}"
+    );
+    // An unrelated wait is still fine.
+    let h = env.task("h", &[]).await;
+    wait_on(&env, &owner, g.id, h.id).await.unwrap();
+});
+
+store_matrix!(the_link_cap_holds_for_a_new_tasks_blockers, |store: Arc<
+    dyn Store,
+>| async move {
+    let paused = PausingStore::new(store);
+    let env = Env::new(paused.clone());
+    let x = env.task("busy blocker", &[]).await;
+    for i in 0..19 {
+        env.task(&format!("dependent {i}"), &[x.id]).await;
+    }
+    assert_eq!(env.store.task_links(x.id).await.unwrap().len(), 19);
+    let project_id = env.project().await;
+    let new = |title: &str| NewTask {
+        project_id,
+        title: title.into(),
+        body: "details".into(),
+        blocked_by: vec![x.id],
+        ..NewTask::default()
+    };
+
+    // The first create passes the service's check and is held before its insert; the
+    // second takes the 20th link meanwhile. Under the insert's lock the first is refused.
+    let mut hold = paused.pause_at("insert_task");
+    let first = env.tasks.create(Caller::Human, new("first"));
+    let second = async {
+        hold.reached().await;
+        let t = env.tasks.create(Caller::Human, new("second")).await;
+        hold.resume();
+        t
+    };
+    let (first, second) = tokio::join!(first, second);
+    second.unwrap();
+    let err = first.unwrap_err();
+    assert!(
+        matches!(err, TaskError::TooManyLinks(t) if t == x.id),
+        "{err:?}"
+    );
+    assert_eq!(env.store.task_links(x.id).await.unwrap().len(), 20);
+    // Nothing of the refused task was written.
+    let titles: Vec<String> = env
+        .store
+        .list_tasks(&axle::store::TaskFilter::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.title)
+        .collect();
+    assert!(!titles.iter().any(|t| t == "first"), "{titles:?}");
+
+    // In sequence, the service refuses the next one before writing.
+    let err = env
+        .tasks
+        .create(Caller::Human, new("third"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, TaskError::TooManyLinks(t) if t == x.id),
+        "{err:?}"
+    );
+});

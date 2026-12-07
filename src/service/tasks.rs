@@ -57,8 +57,8 @@ pub struct FilesCheck {
     pub overlaps: Vec<Overlap>,
 }
 
-/// The most links one task may have (both directions count).
-pub const MAX_LINKS: u32 = 20;
+/// The most links one task may have (both directions count); the store enforces it.
+pub const MAX_LINKS: u32 = crate::store::MAX_LINKS;
 
 /// Most characters in a workspace path and in a branch name.
 pub const WORKSPACE_PATH_MAX: usize = 1024;
@@ -500,8 +500,8 @@ pub enum TaskError {
     )]
     WaitOnAncestor,
     #[error(
-        "waiting on task {0} would make a cycle: it already waits (directly or through other \
-         tasks) on this one"
+        "waiting on task {0} would make a cycle: it already waits on or is blocked by this one \
+         (directly or through other tasks)"
     )]
     WaitCycle(TaskId),
     #[error("a task lease TTL must be at least one second")]
@@ -538,8 +538,8 @@ pub enum TaskError {
     SelfLink,
     /// A `blocked-by` link (or `blocks`) would close a cycle. Names the blocker.
     #[error(
-        "blocked-by {} would make a cycle: it is already blocked (directly or through other \
-         tasks) by this one",
+        "blocked-by {} would make a cycle: it is already blocked by or waits on this one \
+         (directly or through other tasks)",
         short_id(*.0)
     )]
     BlockCycle(TaskId),
@@ -615,6 +615,14 @@ const DECLINED_NOTE: &str = "The human declined this request.";
 
 /// A guarded write that agents retry only when a re-read says the guard should now pass.
 const MAX_GUARD_RETRIES: usize = 3;
+
+/// The store's link cap on a new task's blockers, as the service's error.
+fn link_cap(e: StoreError) -> TaskError {
+    match e {
+        StoreError::TooManyLinks(t) => TaskError::TooManyLinks(t),
+        e => e.into(),
+    }
+}
 
 /// `blocked by axl-…, axl-…`: why a claim was refused.
 fn blocked_words(by: &[String]) -> String {
@@ -1239,7 +1247,8 @@ impl TaskService {
                         &first,
                         &new.blocked_by,
                     )
-                    .await?
+                    .await
+                    .map_err(link_cap)?
                 {
                     TaskInsert::Inserted { sanctioned } => {
                         if let Some(c) = cover
@@ -1595,7 +1604,11 @@ impl TaskService {
             moved,
             child,
             note,
-        }) = self.store.insert_parent_above(&req).await?
+        }) = self
+            .store
+            .insert_parent_above(&req)
+            .await
+            .map_err(link_cap)?
         else {
             return Ok(None);
         };
@@ -2184,23 +2197,46 @@ impl TaskService {
             }
             cursor = self.store.get_task(p).await?.and_then(|t| t.parent_id);
         }
-        // The tasks `target` waits on, transitively.
-        let mut next = Some(waited);
+        // The tasks `target` depends on, transitively: the task a blocked task waits on, and
+        // its `blocked-by` blockers. Reaching `task` would deadlock both.
+        let mut seen = vec![target];
+        let mut frontier = vec![waited];
         for _ in 0..MAX_CHAIN {
-            let Some(t) = next else { break };
-            let Some(on) = t
-                .block
-                .as_ref()
-                .filter(|_| t.status == TaskStatus::Blocked)
-                .and_then(|b| b.waiting_on.as_ref())
-                .and_then(WaitingOn::task)
-            else {
-                break;
-            };
-            if on == task {
-                return Err(TaskError::WaitCycle(target));
+            let mut next = Vec::new();
+            for t in frontier {
+                let mut on: Vec<TaskId> = self
+                    .store
+                    .task_links(t.id)
+                    .await?
+                    .iter()
+                    .filter(|l| l.kind == LinkKind::BlockedBy && l.task_id == t.id)
+                    .map(|l| l.target_id)
+                    .collect();
+                if let Some(w) = t
+                    .block
+                    .as_ref()
+                    .filter(|_| t.status == TaskStatus::Blocked)
+                    .and_then(|b| b.waiting_on.as_ref())
+                    .and_then(WaitingOn::task)
+                {
+                    on.push(w);
+                }
+                for o in on {
+                    if o == task {
+                        return Err(TaskError::WaitCycle(target));
+                    }
+                    if !seen.contains(&o) {
+                        seen.push(o);
+                        if let Some(t) = self.store.get_task(o).await? {
+                            next.push(t);
+                        }
+                    }
+                }
             }
-            next = self.store.get_task(on).await?;
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
         }
         Ok(())
     }
