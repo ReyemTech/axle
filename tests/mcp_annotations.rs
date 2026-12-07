@@ -18,7 +18,9 @@ const EXPECTED: &[(&str, Hints)] = &[
     ("project_list", (true, false, true, false)),
     ("agent_list", (true, false, true, false)),
     ("send_message", (false, false, false, false)),
-    ("fetch_inbox", (true, false, true, false)),
+    // Records read receipts (`read_at`), which the UI's unread counts show; a repeat
+    // changes nothing (the receipt is set only while unset).
+    ("fetch_inbox", (false, false, true, false)),
     ("ack_messages", (false, false, true, false)),
     ("search_messages", (true, false, true, false)),
     ("task_create", (false, false, false, false)),
@@ -43,7 +45,6 @@ const READ_ONLY: &[&str] = &[
     "agent_list",
     "delegation_get",
     "delegation_list",
-    "fetch_inbox",
     "project_list",
     "search_messages",
     "settings_get",

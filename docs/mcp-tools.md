@@ -57,8 +57,9 @@ Every tool declares the four MCP annotation hints as explicit booleans, so a cli
 decide what to run without asking (for example, auto-approve read-only tools):
 
 - `readOnlyHint`: the tool changes no tasks, messages or settings. Every call still records
-  bookkeeping (a heartbeat, lease renewal, and for `fetch_inbox` the read receipt of the
-  messages it returns); none of that changes what any tool returns afterwards.
+  a heartbeat and renews the caller's leases. `fetch_inbox` is not read-only: it records
+  the read receipt of the messages it returns, which the UI's unread counts show. A repeat
+  changes nothing, so it is idempotent.
 - `destructiveHint`: the tool can do more than add. Only `task_update` is: `related` with
   kind `duplicate` cancels the task, `unrelate` removes links, and an edit replaces the
   title, body or declared paths (the previous values stay in the task's history).
@@ -72,7 +73,7 @@ decide what to run without asking (for example, auto-approve read-only tools):
 | `project_list` | yes | no | yes | no |
 | `agent_list` | yes | no | yes | no |
 | `send_message` | no | no | no | no |
-| `fetch_inbox` | yes | no | yes | no |
+| `fetch_inbox` | no | no | yes | no |
 | `ack_messages` | no | no | yes | no |
 | `search_messages` | yes | no | yes | no |
 | `task_create` | no | no | no | no |

@@ -578,7 +578,7 @@ impl AxleMcp {
              `task` is set."
         ),
         annotations(
-            read_only_hint = true,
+            read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = true,
             open_world_hint = false
