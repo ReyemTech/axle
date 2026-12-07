@@ -12,7 +12,9 @@ pub mod git_guard;
 pub mod goose;
 pub mod grok;
 pub mod jsonc;
+pub mod kiro;
 pub mod manifest;
+pub mod mcp_json;
 pub mod mcp_only;
 pub mod opencode;
 pub mod paths;
@@ -50,10 +52,11 @@ pub enum Harness {
     Gemini,
     Cursor,
     Grok,
+    Kiro,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 10] = [
+    pub const ALL: [Harness; 11] = [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Copilot,
@@ -64,6 +67,7 @@ impl Harness {
         Harness::Gemini,
         Harness::Cursor,
         Harness::Grok,
+        Harness::Kiro,
     ];
 
     pub fn name(self) -> &'static str {
@@ -78,6 +82,7 @@ impl Harness {
             Harness::Gemini => "gemini",
             Harness::Cursor => "cursor",
             Harness::Grok => "grok",
+            Harness::Kiro => "kiro",
         }
     }
 
@@ -86,6 +91,12 @@ impl Harness {
     /// its chats; Qwen and Goose have no receiver.
     pub fn pull_only(self) -> bool {
         matches!(self, Harness::Qwen | Harness::Goose | Harness::Deepseek)
+    }
+
+    /// True for harnesses whose hooks deliver mail with the user's next prompt but that axl
+    /// cannot wake when idle (no receiver, no monitor).
+    pub fn next_prompt_only(self) -> bool {
+        matches!(self, Harness::Kiro)
     }
 
     /// True when the harness's config directory exists under `home`, or its binary is an
@@ -112,6 +123,7 @@ impl Harness {
             Harness::Gemini => (home.join(".gemini"), "gemini"),
             Harness::Cursor => (home.join(".cursor"), "cursor"),
             Harness::Grok => (grok::home_dir(home), "grok"),
+            Harness::Kiro => (kiro::home_dir(home), "kiro-cli"),
         };
         if dir.is_dir() {
             return true;

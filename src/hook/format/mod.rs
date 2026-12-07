@@ -6,3 +6,4 @@ pub mod copilot;
 pub mod cursor;
 pub mod gemini;
 pub mod grok;
+pub mod kiro;

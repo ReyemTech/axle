@@ -198,6 +198,9 @@ pub enum Harness {
     Cursor,
     /// Grok Build: camelCase payloads translated by `format::grok`; outputs are Claude Code's.
     Grok,
+    /// Kiro CLI: Claude Code's payload fields; context goes back as plain stdout
+    /// (`format::kiro`).
+    Kiro,
 }
 
 impl Harness {
@@ -210,6 +213,7 @@ impl Harness {
             Harness::Gemini => "gemini",
             Harness::Cursor => "cursor",
             Harness::Grok => "grok",
+            Harness::Kiro => "kiro",
         }
     }
 
@@ -229,6 +233,7 @@ impl Harness {
                 Some("gemini") => return Harness::Gemini,
                 Some("cursor") => return Harness::Cursor,
                 Some("grok") => return Harness::Grok,
+                Some("kiro") => return Harness::Kiro,
                 _ => {}
             }
         }
@@ -246,10 +251,12 @@ impl Harness {
                     && name != "gemini"
                     && name != "cursor"
                     && name != "grok"
+                    && name != "kiro"
             }
             Harness::Gemini => name == "gemini",
             Harness::Cursor => name == "cursor",
             Harness::Grok => name == "grok",
+            Harness::Kiro => name == "kiro",
         }
     }
 }
@@ -603,6 +610,9 @@ pub async fn run(
     if harness == Harness::Copilot {
         out.stdout = out.stdout.and_then(|s| format::copilot::output(&s));
     }
+    if harness == Harness::Kiro {
+        out.stdout = format::kiro::output(out.stdout.as_deref());
+    }
     out
 }
 
@@ -667,6 +677,12 @@ async fn handle(
             stdout: None,
             stderr: usage(harness, stdin, home, env, true, session_end_budget()).await,
         },
+        // Kiro has no way to hand a turn-end hook's output to the model in that turn: its
+        // Stop only marks the turn idle, and mail waits for the next prompt.
+        Event::Stop if harness == Harness::Kiro => {
+            report_idle(harness, home, env_token).await;
+            Output::default()
+        }
         Event::Stop => {
             // A slow usage report delays the urgent-mail block by at most the shared budget.
             // Usage is collected even when the loop guard (inside `run_mail`) stays silent.
@@ -1080,7 +1096,10 @@ async fn usage(
     limit: Duration,
 ) -> Option<String> {
     // Neither Copilot nor Gemini currently has a token usage parser.
-    if matches!(harness, Harness::Copilot | Harness::Gemini | Harness::Grok) {
+    if matches!(
+        harness,
+        Harness::Copilot | Harness::Gemini | Harness::Grok | Harness::Kiro
+    ) {
         return None;
     }
     let home = home?;

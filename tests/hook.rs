@@ -4019,3 +4019,65 @@ async fn grok_session_start_prints_nothing_and_other_harness_hooks_stay_silent()
         );
     }
 }
+
+// ---- Kiro CLI.
+
+/// A Kiro payload: snake_case, `session_id` and `cwd` on every event.
+fn kiro_payload(event: &str) -> String {
+    json!({"hook_event_name": event, "cwd": "/w", "session_id": "k-1"}).to_string()
+}
+
+#[tokio::test]
+async fn kiro_prompt_submit_prints_mail_as_plain_text() {
+    let (server, reports) = turn_server(urgent_item(), TurnAnswer::Ok).await;
+    let home = TempDir::new();
+    let session = SessionId::new();
+    write_session_for(&home.0, session, &server, "p", "kiro");
+    let o = hook_async(
+        &home.0,
+        &["user-prompt-submit", "--harness", "kiro"],
+        &kiro_payload("UserPromptSubmit"),
+    )
+    .await;
+    assert_eq!(o.code, 0, "{o:?}");
+    // Kiro adds stdout to the context as it is: the mail, not Claude Code's JSON.
+    assert!(o.stdout.contains("prod down"), "{o:?}");
+    assert!(serde_json::from_str::<Value>(&o.stdout).is_err(), "{o:?}");
+    assert_eq!(states(&reports, session), ["busy"]);
+}
+
+#[tokio::test]
+async fn kiro_stop_marks_the_turn_idle_and_prints_nothing() {
+    let (server, reports) = turn_server(urgent_item(), TurnAnswer::Ok).await;
+    let home = TempDir::new();
+    let session = SessionId::new();
+    write_session_for(&home.0, session, &server, "p", "kiro");
+    let o = hook_async(
+        &home.0,
+        &["stop", "--harness", "kiro"],
+        &kiro_payload("Stop"),
+    )
+    .await;
+    // Urgent mail waits for the next prompt: a turn-end hook cannot hand it to the model.
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+    assert_eq!(states(&reports, session), ["idle"]);
+}
+
+#[tokio::test]
+async fn kiro_hooks_ignore_another_harness_session() {
+    let (server, _reports) = turn_server(urgent_item(), TurnAnswer::Ok).await;
+    let home = TempDir::new();
+    write_session_for(&home.0, SessionId::new(), &server, "p", "claude-code");
+    let o = hook_async(
+        &home.0,
+        &["user-prompt-submit", "--harness", "kiro"],
+        &kiro_payload("UserPromptSubmit"),
+    )
+    .await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+    // And Claude Code's hook does not take a Kiro bridge's session for its own.
+    let home = TempDir::new();
+    write_session_for(&home.0, SessionId::new(), &server, "p", "kiro");
+    let o = hook_async(&home.0, &["user-prompt-submit"], "{}").await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+}
