@@ -9,7 +9,7 @@ members = ["cargo:."]
 # installer, `steps.cargo-cyclonedx.outputs.paths` (dist 0.34.0 writes `.output.`, which
 # silently drops the SBOMs from the release), and in publish-homebrew-formula the checkout of
 # scripts/release plus the brew-post-install.sh call that adds `post_install` and `caveats`
-# to the formula.
+# to the formula, and the `# vX.Y.Z` comments on the pinned `uses:` lines.
 allow-dirty = ["ci"]
 cargo-dist-version = "0.34.0"
 # The same installer `cargo-dist-version` picks, with curl retries in front of it: dist
@@ -50,3 +50,14 @@ publish-jobs = ["homebrew"]
 [dist.github-custom-runners]
 # 22.04 keeps glibc at 2.35, so the binary also runs in the distroless (Debian 12) image.
 aarch64-unknown-linux-gnu = "ubuntu-22.04-arm"
+
+# The commit each action in release.yml is pinned to, so a moved tag can't change a release.
+# Must match the `uses:` lines in release.yml, which is pinned by hand (allow-dirty above);
+# this table makes the next `dist generate` emit the same refs. Bump both together and keep
+# the `# vX.Y.Z` comment on each `uses:` line (dist writes the bare SHA). See
+# docs/releasing.md.
+[dist.github-action-commits]
+"actions/attest" = "1e69f48acb82d1966a394da916b4c1698aa569d6"            # v4.2.2
+"actions/checkout" = "d23441a48e516b6c34aea4fa41551a30e30af803"          # v6.1.0
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333" # v8.0.2
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"   # v7.0.2

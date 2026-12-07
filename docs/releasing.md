@@ -92,6 +92,17 @@ file):
   fails `brew install`) and `caveats` to the formula, which dist 0.34 cannot. The script is
   idempotent and leaves a formula that already defines either alone; `tests/brew_formula.rs`
   runs it on `tests/fixtures/homebrew/axle.rb` (and `ruby -c` when Ruby is installed).
+- the `# vX.Y.Z` comment after each pinned `uses:` SHA (dist writes the bare SHA from
+  `[dist.github-action-commits]`; see below).
+
+**Pinned actions.** Every `uses:` in `release.yml` is pinned by hand to a full commit SHA with
+its version as a comment (`uses: actions/checkout@<sha> # v6.1.0`), so a moved tag can't change
+a release. Renovate leaves `release.yml` alone (see CONTRIBUTING.md, "Dependency updates"), so
+nothing bumps these for you. `[dist.github-action-commits]` in `dist-workspace.toml` holds the
+same SHAs, so a regenerate emits the same refs. To bump an action, resolve the new tag to its
+commit (`gh api repos/actions/checkout/commits/v6.2.0 --jq .sha`), then update both the
+`uses:` lines in `release.yml` and the entry in `dist-workspace.toml`, in the same commit. An
+action dist starts using after a dist upgrade comes out tag-pinned; add it to both.
 
 The shell installer is not patched: changing dist's generated script would break its
 published checksum. `install-success-msg` in `dist-workspace.toml` tells the user to run
