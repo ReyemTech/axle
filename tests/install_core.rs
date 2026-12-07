@@ -288,6 +288,20 @@ fn hook_command_matching() {
     assert!(is_axl_hook_command("axl hook bogus").is_none());
     assert!(is_axl_hook_command("axl serve").is_none());
     assert!(is_axl_hook_command("/x/notaxl hook stop").is_none());
+    assert!(is_axl_hook_command("axl hook stop --harness codex").is_some());
+    assert!(is_axl_hook_command("\"/Users/x y/bin/axl\" hook stop --harness codex").is_some());
+    assert!(is_axl_hook_command("axl hook stop --harness bogus").is_none());
+    assert!(is_axl_hook_command("axl hook stop --harness").is_none());
+    assert!(is_axl_hook_command("axl hook stop extra --harness codex").is_none());
+    assert!(is_axl_hook_command("axl hook stop --harness codex extra").is_none());
+    assert!(is_axl_hook_command("--harness codex").is_none());
+    // Multibyte whitespace (U+00A0, U+2003, U+3000) must not panic.
+    assert!(is_axl_hook_command("echo\u{a0}hi").is_none());
+    assert!(is_axl_hook_command("echo caf\u{e9}\u{a0}\u{2003}").is_none());
+    assert!(is_axl_hook_command("\u{3000}").is_none());
+    assert!(is_axl_hook_command("axl\u{a0}hook\u{2003}stop").is_some());
+    assert!(is_axl_hook_command("axl hook\u{3000}stop\u{a0}--harness\u{2003}codex").is_some());
+    assert!(is_axl_hook_command("axl hook stop\u{a0}--harness\u{a0}bogus").is_none());
 }
 
 #[test]

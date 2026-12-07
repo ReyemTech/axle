@@ -706,3 +706,44 @@ fn delegation_hooks_need_a_new_enough_codex() {
         assert_eq!(delegation_hooks(Some(&path)), want, "{version}");
     }
 }
+
+#[test]
+fn handwritten_harness_flag_hook_adopted_without_duplicate() {
+    let home = Temp::new();
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    std::fs::write(
+        home.path().join(".codex/config.toml"),
+        "[[hooks.Stop]]\n\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = '\"/x/axl\" hook stop --harness codex'\n",
+    )
+    .unwrap();
+    let mut m = Manifest::default();
+    let (_, adopted) = install(home.path(), &mut m).unwrap();
+    assert!(
+        adopted.iter().any(|a| a.contains("hooks.Stop")),
+        "{adopted:?}"
+    );
+    let after = config(home.path());
+    assert!(!after.contains("/x/axl"), "{after}");
+    assert_eq!(
+        after.matches("hook stop --harness codex").count(),
+        1,
+        "{after}"
+    );
+    let hook = m
+        .entries
+        .iter()
+        .find(|e| e.key == "hooks.Stop")
+        .and_then(|e| e.original.clone())
+        .unwrap();
+    assert_eq!(hook[0]["command"], "\"/x/axl\" hook stop --harness codex");
+
+    // A second install leaves one Stop handler.
+    install(home.path(), &mut m).unwrap();
+    let again = config(home.path());
+    assert_eq!(
+        again.matches("hook stop --harness codex").count(),
+        1,
+        "{again}"
+    );
+    assert_eq!(again, after);
+}

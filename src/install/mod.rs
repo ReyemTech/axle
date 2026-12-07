@@ -126,17 +126,29 @@ impl Harness {
     }
 }
 
-/// Matches `axl hook <event>` and `<any path>/axl hook <event>` (path may be quoted).
+/// Matches `axl hook <event>` and `<any path>/axl hook <event>` (path may be quoted),
+/// optionally followed by `--harness <name>` where `<name>` is a known harness (the shape
+/// `axl install` writes for Codex).
 pub fn is_axl_hook_command(cmd: &str) -> Option<crate::hook::Event> {
-    let mut parts = cmd.split_whitespace().rev();
-    let event = parts.next()?;
-    if parts.next()? != "hook" {
+    // Splits off the last whitespace-separated word: `(rest, word)`.
+    fn pop(s: &str) -> Option<(&str, &str)> {
+        let s = s.trim_end();
+        let (i, ws) = s.char_indices().rev().find(|(_, c)| c.is_whitespace())?;
+        Some((&s[..i], &s[i + ws.len_utf8()..]))
+    }
+    let (mut rest, mut event) = pop(cmd)?;
+    // The only argument allowed after the event: `--harness <known harness>`.
+    if let Some((before, flag)) = pop(rest)
+        && flag == "--harness"
+    {
+        Harness::from_str(event, false).ok()?;
+        (rest, event) = pop(before)?;
+    }
+    let (prog, hook) = pop(rest)?;
+    if hook != "hook" {
         return None;
     }
-    let rest = cmd.trim_end();
-    let rest = rest[..rest.len() - event.len()].trim_end();
-    let rest = rest[..rest.len() - "hook".len()].trim();
-    let prog = rest.trim_matches(['"', '\'']);
+    let prog = prog.trim().trim_matches(['"', '\'']);
     let base = prog.rsplit('/').next()?;
     if base != "axl" {
         return None;
