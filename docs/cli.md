@@ -39,7 +39,7 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 |---|---|
 | `--server URL` | Connect to this server, logging in first if the machine has no token for it. |
 | `--code CODE` | A one-time code from the web UI (`XXXXX-XXXXX`), used with `--server`. Skips the browser. |
-| `--harness NAME` | Only configure this harness: `claude-code`, `codex`, `copilot`, `opencode`, `qwen`, `goose`, `deepseek`, `gemini`, `cursor`, `grok` or `kiro`. Repeat for several. |
+| `--harness NAME` | Only configure this harness: `claude-code`, `codex`, `copilot`, `opencode`, `qwen`, `goose`, `deepseek`, `gemini`, `cursor`, `grok`, `kiro` or `devin`. Repeat for several. |
 | `--local` | Run the server on this machine as a [background service](#axl-service). |
 | `--port PORT` | Port for the local service (implies `--local`; default 7420). |
 | `--force` | With `--server`: switch even if this machine is connected to another server. A `--code` counts as consent already. Without a code, a saved token the new server already accepts is kept (see [`axl login`](#axl-login)). |
@@ -396,6 +396,9 @@ For Grok Build's MCP server, hooks, rules file and persistent `axl watch` monito
 For the Kiro CLI's MCP server, hooks and steering file (mail at the next prompt, no idle
 wake), see the [Kiro CLI guide](harnesses/kiro.md).
 
+For the Devin CLI's MCP server, hooks and `AGENTS.md` block (mail during a turn and at the
+next prompt, no idle wake), see the [Devin CLI guide](harnesses/devin.md).
+
 ## `axl upgrade`
 
 ```sh
@@ -595,7 +598,8 @@ When the rewake is off there, the line says why, for example
 `wake: none (asyncRewake off in T3 Code: Claude Code 2.1.104 is older than 2.1.105)`. Qwen
 Code, Goose and DeepSeek sessions show `none` (`axl status` lists them as "pull only").
 Kiro CLI sessions show `none` too; `axl status` lists Kiro as "mail at the next prompt (never
-woken when idle)".
+woken when idle)". Devin CLI sessions show `none`: their hooks deliver mail during a turn,
+but nothing wakes an idle one.
 Copilot CLI sessions also show `none` for now, even when started with `axl copilot`: the
 `copilot-ui` channel is reported once the server can store it (see
 [GitHub Copilot CLI](harnesses/copilot-cli.md#waking-an-idle-session)).

@@ -23,7 +23,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::daemon::{DEFAULT_PORT, NoServiceManager, ServiceControl, UnitSpec, install_unit};
 use crate::install::{
     EditError, Harness, Manifest, ManifestEntry, Plan, apply, axl_path, claude_code, codex,
-    copilot, cursor, deepseek, gemini, goose, grok, kiro, opencode, qwen, render_diff,
+    copilot, cursor, deepseek, devin, gemini, goose, grok, kiro, opencode, qwen, render_diff,
 };
 use crate::service::auth::AuthService;
 use crate::store::Store;
@@ -180,6 +180,7 @@ pub(super) fn display_name(h: Harness) -> &'static str {
         Harness::Cursor => "Cursor",
         Harness::Grok => "Grok Build",
         Harness::Kiro => "Kiro CLI",
+        Harness::Devin => "Devin CLI",
     }
 }
 
@@ -196,6 +197,7 @@ fn next_step(h: Harness) -> &'static str {
         Harness::Cursor => "restart Cursor",
         Harness::Grok => "restart Grok",
         Harness::Kiro => "restart kiro-cli",
+        Harness::Devin => "restart devin",
     }
 }
 
@@ -670,6 +672,7 @@ fn plan_for(
         Harness::Cursor => cursor::plan_install(home, axl, manifest),
         Harness::Grok => grok::plan_install(home, axl, manifest),
         Harness::Kiro => kiro::plan_install(home, axl, manifest),
+        Harness::Devin => devin::plan_install(home, axl, manifest),
     }
 }
 

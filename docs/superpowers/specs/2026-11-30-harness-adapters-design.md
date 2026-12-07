@@ -614,6 +614,13 @@ The step is split, by owner decision (see "Store changes").
     installed, but it only reports the turn idle and prints nothing.
   - *Devin:* `.devin/mcp_config.json` and `.devin/hooks.v1.json` (SessionStart,
     UserPromptSubmit `additionalContext`, SessionEnd).
+    As built (axl-51d4dc57): user-level files (`~/.config/devin/mcp_config.json`, the
+    `hooks` key of `~/.config/devin/config.json`, `~/.config/devin/AGENTS.md`). Devin's
+    hooks take Claude Code's shapes, including PostToolUse `additionalContext` and Stop
+    `decision: block`, so Axle installs SessionStart, UserPromptSubmit, PostToolUse and
+    Stop (no SessionEnd: there is no usage parser). Identity comes from process ancestry,
+    as for Kiro. Axle's Claude Code hook stays silent under Devin (`DEVIN_PROJECT_DIR`),
+    because Devin loads Claude Code's hook files.
   - *Hermes:* `$HERMES_HOME/config.yaml` with `mcp_servers.axle` only.
     - Its MCP process serves every session and gives no per-request id, so by owner
       decision it is **pull only**: the bridge sets `pull_only`, and mail is read with
