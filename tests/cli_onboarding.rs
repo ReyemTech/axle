@@ -964,9 +964,37 @@ async fn full_home(srv: &Server) -> TempHome {
         .write(
             ".openclaw/openclaw.json",
             "// openclaw\n{\n  gateway: { port: 18789 },\n}\n",
-        );
+        )
+        .write(".openhands/settings.json", &openhands_settings(&srv.base));
     connect(&home, srv).await;
     home
+}
+
+/// OpenHands' `settings.json` with the `axle` server added by hand (axl never writes it),
+/// its header values encrypted as the Agent Server saves them.
+fn openhands_settings(base: &str) -> String {
+    serde_json::json!({
+        "schema_version": 7,
+        "agent_settings": {"mcp_config": {"axle": {
+            "transport": "streamable-http",
+            "url": format!("{base}/mcp"),
+            "auth": {"strategy": "header", "headers": {
+                "Authorization": "gAAAAABfake-ciphertext",
+                "X-Axl-Harness": "gAAAAABfake-ciphertext",
+            }},
+        }}},
+    })
+    .to_string()
+}
+
+/// What install reports for `h` on a home where every harness is set up: OpenHands is
+/// never written by axl, so a hand-made entry is already configured.
+fn configured(h: Harness) -> Outcome {
+    if h == Harness::Openhands {
+        Outcome::AlreadyConfigured
+    } else {
+        Outcome::Configured
+    }
 }
 
 #[tokio::test]
@@ -977,7 +1005,7 @@ async fn rerun_is_noop() {
     let (first, _) = run(&home, args(), &NoPrompt, false, &service, T1).await;
     let first = first.unwrap();
     for h in Harness::ALL {
-        assert_eq!(row(&first, h).outcome, Outcome::Configured, "{h:?}");
+        assert_eq!(row(&first, h).outcome, configured(h), "{h:?}");
     }
     let tree = snapshot(home.path());
     let backups_before = backups(home.path());
@@ -1033,7 +1061,7 @@ async fn rerun_rewrites_moved_binary() {
     .await;
     let second = second.unwrap();
     for h in Harness::ALL {
-        assert_eq!(row(&second, h).outcome, Outcome::Configured, "{h:?}");
+        assert_eq!(row(&second, h).outcome, configured(h), "{h:?}");
     }
     let tree2 = snapshot(home.path());
     let old_s = old.display().to_string();
@@ -1071,6 +1099,92 @@ async fn rerun_rewrites_moved_binary() {
     });
     changed.sort();
     assert_eq!(new_backups, changed, "one backup per changed file");
+}
+
+/// OpenHands' settings belong to its Agent Server, so install prints the `axle` entry
+/// (with a `${AXL_TOKEN}` reference, never the token) and leaves the file alone.
+#[tokio::test]
+async fn openhands_prints_the_entry_without_the_token() {
+    let srv = server().await;
+    let home = TempHome::new();
+    let settings = "{\"schema_version\": 7, \"agent_settings\": {\"mcp_config\": {}}}\n";
+    home.write(".openhands/settings.json", settings);
+    connect(&home, &srv).await;
+    let token = std::fs::read_to_string(AxlDir::new(home.path()).token_path()).unwrap();
+    let before = snapshot(&home.path().join(".openhands"));
+    let mut a = args();
+    a.harness = vec![Harness::Openhands];
+    let (report, out) = run(&home, a, &NoPrompt, false, &FakeService::default(), T1).await;
+    let report = report.unwrap();
+    assert!(
+        matches!(
+            row(&report, Harness::Openhands).outcome,
+            Outcome::NeedsManual(_)
+        ),
+        "{out}"
+    );
+    assert_eq!(report.exit_code(), ExitCode::FAILURE);
+    for want in [
+        format!("\"url\": \"{}/mcp\"", srv.base),
+        "\"Authorization\": \"Bearer ${AXL_TOKEN}\"".to_string(),
+        "\"X-Axl-Harness\": \"openhands\"".to_string(),
+        "Authorization=Bearer ${AXL_TOKEN}".to_string(),
+        "as the OpenHands secret AXL_TOKEN".to_string(),
+        "host.docker.internal".to_string(),
+    ] {
+        assert!(out.contains(&want), "missing {want}: {out}");
+    }
+    assert!(!out.contains(token.trim()), "token leaked: {out}");
+    assert_eq!(
+        snapshot(&home.path().join(".openhands")),
+        before,
+        "install wrote to OpenHands' settings"
+    );
+
+    let (status, text) = run_status(&home, &FakeService::default(), home.exe("bin/axl")).await;
+    assert!(
+        value_of(&status, "OpenHands")
+            .value
+            .starts_with("not configured (needs a manual step: no `axle` MCP server yet"),
+        "{text}"
+    );
+    assert!(!text.contains(token.trim()), "token leaked: {text}");
+
+    // Once the entry is there, a re-run is clean and writes nothing.
+    home.write(".openhands/settings.json", &openhands_settings(&srv.base));
+    let mut a = args();
+    a.harness = vec![Harness::Openhands];
+    let (report, out) = run(&home, a, &NoPrompt, false, &FakeService::default(), T2).await;
+    let report = report.unwrap();
+    assert_eq!(
+        row(&report, Harness::Openhands).outcome,
+        Outcome::AlreadyConfigured,
+        "{out}"
+    );
+    assert_eq!(report.exit_code(), ExitCode::SUCCESS);
+    assert!(backups(home.path()).is_empty());
+
+    // Uninstall leaves it, and says so.
+    let (result, out) = run_uninstall(
+        &home,
+        UninstallArgs {
+            harness: vec![Harness::Openhands],
+            ..uninstall_args()
+        },
+        &FakeService::default(),
+        T2,
+    )
+    .await;
+    result.unwrap();
+    assert!(out.contains("OpenHands: nothing to remove"), "{out}");
+    assert!(
+        out.contains("note: axl did not write the `axle` MCP server"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.path().join(".openhands/settings.json")).unwrap(),
+        openhands_settings(&srv.base)
+    );
 }
 
 #[tokio::test]
@@ -2002,6 +2116,11 @@ async fn status_all_good() {
     for name in ["Claude Code", "Codex", "OpenCode"] {
         assert_eq!(value_of(&report, name).value, "configured", "{text}");
     }
+    assert_eq!(
+        value_of(&report, "OpenHands").value,
+        "configured, pull only (read mail with fetch_inbox; never woken)",
+        "{text}"
+    );
     assert!(!text.contains("fix:"), "{text}");
     assert!(!text.contains(token.trim()), "token leaked: {text}");
 

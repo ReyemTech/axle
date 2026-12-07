@@ -1,0 +1,122 @@
+# OpenHands
+
+OpenHands (Agent Canvas, with its Agent Server, or the OpenHands SDK) connects to Axle's
+HTTP [`/mcp`](../http-api.md#mcp) endpoint directly: no bridge, no local `axl` process, no
+image changes. It gets all [21 tools](../mcp-tools.md). It is **pull only** for now: no
+hooks, no wake-up. The agent reads mail with `fetch_inbox` or `whoami` during a turn.
+
+Each OpenHands conversation opens its own MCP client, so each conversation gets its own
+`Mcp-Session-Id` and Axle gives it its own session.
+
+## Set up
+
+```sh
+axl install --harness openhands
+```
+
+axl does **not** write OpenHands' settings. It checks them and, until an `axle` server is
+there, prints the entry to add (and exits 1, as for any manual step). Once the entry is
+there, `axl install` reports OpenHands as already configured and `axl status` lists it as
+"configured, pull only".
+
+Why axl does not edit the file: OpenHands keeps MCP servers in
+`agent_settings.mcp_config` of `settings.json` in `$OH_PERSISTENCE_DIR` (default
+`~/.openhands/`), and that file belongs to the Agent Server. It carries a schema version the
+server migrates, the server rewrites it whole on every settings save under its own lock, and
+it encrypts every MCP header and env value under `OH_SECRET_KEY` when it saves. An entry axl
+wrote could be lost to the next save from a running server, and would come back encrypted,
+so axl could not recognise it as its own. The supported ways in are the Canvas and the
+Agent Server's API, below.
+
+### In Agent Canvas
+
+1. **Customize → MCP Servers → add a custom server.** Name it `axle`.
+2. Server type **SHTTP**, URL `<your Axle server>/mcp`, for example
+   `http://127.0.0.1:7420/mcp`.
+3. Auth **Header**, with these headers (one `Name=value` per line):
+
+   ```text
+   Authorization=Bearer ${AXL_TOKEN}
+   X-Axl-Harness=openhands
+   X-Axl-Host=<this machine's name>
+   ```
+
+4. Save this machine's Axle token as an OpenHands **secret** named `AXL_TOKEN`. The token is
+   the contents of `~/.axl/token` (`~/.axl/tokens/<server>` for a named server); copy it from
+   the file yourself, axl never prints it.
+
+At the start of each conversation the Agent Server replaces `${AXL_TOKEN}` with the
+conversation's secret of that name, else with `AXL_TOKEN` from its own environment. So
+setting `AXL_TOKEN` in the Agent Server's environment works too, and the token never sits in
+the MCP entry itself.
+
+`axl install --harness openhands` prints these values filled in for the server this machine
+is connected to, including `X-Axl-Scope` when you chose a scope.
+
+Optional headers: `X-Axl-Project: <project key>` (such as `github.com/acme/web`) pins
+OpenHands to one project, as `AXL_PROJECT` does for the bridge. See the
+[identity headers](../http-api.md#identity-headers).
+
+### Through the Agent Server API
+
+```sh
+curl -X POST "$AGENT_SERVER/api/settings/mcp/axle" \
+  -H 'Content-Type: application/json' \
+  -H "X-Session-API-Key: $OH_SESSION_API_KEY" \
+  -d '{"transport": "streamable-http",
+       "url": "http://127.0.0.1:7420/mcp",
+       "headers": {"Authorization": "Bearer ${AXL_TOKEN}",
+                   "X-Axl-Harness": "openhands",
+                   "X-Axl-Host": "my-mac"}}'
+```
+
+Leave out `X-Session-API-Key` when the Agent Server has no session keys. The single quotes
+keep `${AXL_TOKEN}` literal for OpenHands to expand. Add the secret the same way
+(`PUT /api/settings/secrets`) or in the Canvas.
+
+### With the SDK
+
+```python
+mcp_config = {"mcpServers": {"axle": {
+    "transport": "streamable-http",
+    "url": "http://127.0.0.1:7420/mcp",
+    "headers": {"Authorization": "Bearer ${AXL_TOKEN}", "X-Axl-Harness": "openhands"},
+}}}
+```
+
+## Docker networking
+
+When OpenHands runs in Docker and Axle runs on the host's loopback (`127.0.0.1:7420`, the
+default), `127.0.0.1` inside the container is the container itself. Use
+`http://host.docker.internal:7420/mcp` as the URL. On Linux, start the container with
+`--add-host host.docker.internal:host-gateway`, and bind Axle to an address the container
+can reach (`AXL_BIND`, see [configuration](../configuration.md)); Docker Desktop on macOS
+and Windows forwards `host.docker.internal` to the host already. `axl install` and
+`axl status` accept either URL. `/mcp` has no `Host` allowlist (every request carries a
+token), so the different host name is not refused.
+
+## Uninstall
+
+`axl uninstall` leaves OpenHands' settings alone, since axl never wrote them. While an
+`axle` server is still there, it says so: delete it in the Canvas (Customize → MCP Servers)
+or with `DELETE /api/settings/mcp/axle`. To cut OpenHands off at once, revoke the token it
+uses.
+
+## Why pull only
+
+Axle has no hooks and no wake path for OpenHands yet. Mail is read with `fetch_inbox` inside
+a turn, and nothing reserves or wakes an idle conversation. Hooks (mail during a turn) and a
+wake through the Agent Server's conversation API are a follow-up.
+
+## Support
+
+| Install | Hooks | Wake | Delivery | Minimum version |
+|---|---|---|---|---|
+| `axle` server in the Canvas or `mcp_config`, over HTTP `/mcp` (added by hand) | none (follow-up) | none (pull only) | `fetch_inbox` inside a turn | Agent Server / SDK 1.63 |
+
+## Not verified
+
+The settings format, the `${AXL_TOKEN}` expansion and the API routes come from the
+OpenHands source (Agent Canvas and `software-agent-sdk`, read 2026-12-06), not from a live
+Canvas. Not yet checked against a real OpenHands: that a Canvas secret reaches the
+expansion for every conversation, and a live turn reading mail with `fetch_inbox`.
