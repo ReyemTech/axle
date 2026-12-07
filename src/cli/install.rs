@@ -23,7 +23,8 @@ use crate::clock::{Clock, SystemClock};
 use crate::daemon::{DEFAULT_PORT, NoServiceManager, ServiceControl, UnitSpec, install_unit};
 use crate::install::{
     EditError, Harness, Manifest, ManifestEntry, Plan, apply, axl_path, claude_code, codex,
-    copilot, cursor, deepseek, devin, gemini, goose, grok, kiro, opencode, qwen, render_diff,
+    copilot, cursor, deepseek, devin, gemini, goose, grok, kiro, openclaw, opencode, qwen,
+    render_diff,
 };
 use crate::service::auth::AuthService;
 use crate::store::Store;
@@ -181,6 +182,7 @@ pub(super) fn display_name(h: Harness) -> &'static str {
         Harness::Grok => "Grok Build",
         Harness::Kiro => "Kiro CLI",
         Harness::Devin => "Devin CLI",
+        Harness::Openclaw => "OpenClaw",
     }
 }
 
@@ -198,6 +200,7 @@ fn next_step(h: Harness) -> &'static str {
         Harness::Grok => "restart Grok",
         Harness::Kiro => "restart kiro-cli",
         Harness::Devin => "restart devin",
+        Harness::Openclaw => "start a new OpenClaw session (the gateway reloads openclaw.json)",
     }
 }
 
@@ -673,16 +676,18 @@ fn plan_for(
         Harness::Grok => grok::plan_install(home, axl, manifest),
         Harness::Kiro => kiro::plan_install(home, axl, manifest),
         Harness::Devin => devin::plan_install(home, axl, manifest),
+        Harness::Openclaw => openclaw::plan_install(home, axl, manifest),
     }
 }
 
 /// The config directories earlier installs of `h` wrote to, for the harnesses whose
-/// directory the environment decides (`$COPILOT_HOME`, `$DSH_HOME`), so possibly several;
+/// directory the environment decides (`$COPILOT_HOME`, `$DSH_HOME`, `$OPENCLAW_*`), so possibly several;
 /// empty for the rest, whose paths depend only on the home directory.
 fn recorded_dirs(h: Harness, manifest: &Manifest) -> Vec<PathBuf> {
     match h {
         Harness::Copilot => copilot::recorded_dirs(manifest),
         Harness::Deepseek => deepseek::recorded_dirs(manifest),
+        Harness::Openclaw => openclaw::recorded_dirs(manifest),
         _ => Vec::new(),
     }
 }
@@ -726,6 +731,7 @@ fn plan_in(
     match h {
         Harness::Copilot => copilot::plan_install_in(dir, axl, manifest),
         Harness::Deepseek => deepseek::plan_install_in(dir, axl, manifest),
+        Harness::Openclaw => openclaw::plan_install_in(dir, axl, manifest),
         other => unreachable!("{other:?} has no recorded directory"),
     }
 }
@@ -756,7 +762,7 @@ fn configure_harnesses(
             continue;
         }
         // A refresh goes to the directory the manifest recorded for a harness whose
-        // directory comes from the environment (`$COPILOT_HOME`, `$DSH_HOME`), never to
+        // directory comes from the environment (`$COPILOT_HOME`, `$DSH_HOME`, `$OPENCLAW_*`), never to
         // wherever the current environment points.
         let recorded = if refresh {
             recorded_dirs(h, manifest)

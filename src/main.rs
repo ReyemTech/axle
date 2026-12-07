@@ -41,7 +41,7 @@ enum Command {
     /// Stdio MCP bridge a harness spawns per session (reads AXL_TOKEN or ~/.axl/token,
     /// AXL_SERVER_URL, AXL_PROJECT)
     Bridge {
-        /// The harness this session runs in, e.g. claude-code, codex, copilot, opencode, gemini, cursor, grok, kiro, devin, qwen, goose, deepseek
+        /// The harness this session runs in, e.g. claude-code, codex, copilot, opencode, gemini, cursor, grok, kiro, devin, qwen, goose, deepseek, openclaw
         #[arg(long)]
         harness: String,
     },
