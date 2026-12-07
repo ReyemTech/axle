@@ -25,6 +25,12 @@ contributions, which is required because ReyemTech alone offers Axle as a hosted
 
 ## Checks
 
+Axle builds on stable Rust. The minimum supported Rust version (MSRV) is **1.94**, set as
+`rust-version` in `Cargo.toml`; the `msrv` CI job runs `cargo check --all-targets --locked`
+on exactly that toolchain. Raise it only when a dependency or a language feature needs a
+newer one, and then change `rust-version` and the `dtolnay/rust-toolchain@<version>` line
+of the `msrv` job in `.github/workflows/ci.yml` together (the job fails when they differ).
+
 ```sh
 cargo fmt --check
 cargo clippy --all-targets --features pg-tests -- -D warnings
@@ -250,7 +256,8 @@ and the merge queue like any other, and the owner merges it.
 - **Security fixes** (from GitHub's vulnerability alerts) skip the schedule and the groups,
   are labelled `security`, and are `fix(deps):`, so merging one starts a release PR.
 - Not tracked: the Helm chart's image tag (the release sets it), `dtolnay/rust-toolchain@stable`
-  (a channel), and the cargo-dist version in `dist-workspace.toml` (bumping it means
+  (a channel), the `msrv` job's `dtolnay/rust-toolchain@<version>` (it follows `rust-version`; see
+  [Checks](#checks)), and the cargo-dist version in `dist-workspace.toml` (bumping it means
   re-running `dist init`; do it by hand).
 
 When a grouped PR breaks on one crate, exclude that crate with a temporary `packageRules`

@@ -28,6 +28,9 @@ cd axle
 cargo build --release          # the binary is ./target/release/axl
 ```
 
+`cargo install` and building from source need Rust **1.94** or newer (the `rust-version` in
+`Cargo.toml`); `rustup update stable` gets you there.
+
 Check the install:
 
 ```sh

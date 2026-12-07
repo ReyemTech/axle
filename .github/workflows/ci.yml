@@ -101,6 +101,27 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --features pg-tests -- -D warnings
 
+  # The minimum supported Rust version (`rust-version` in Cargo.toml) still compiles every
+  # target. Bump the toolchain here and `rust-version` together; the first step fails when
+  # they differ.
+  msrv:
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94
+      - name: Match rust-version in Cargo.toml
+        run: |
+          declared=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          actual=$(rustc --version | cut -d' ' -f2)
+          echo "rust-version: $declared, toolchain: $actual"
+          [[ $actual == "$declared" || $actual == "$declared".* ]]
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check --all-targets --locked
+
   # One compile of every test binary (with pg-tests, so store_matrix! tests cover both
   # backends), archived for the shards. A PR that runs a subset still builds everything:
   # the compile is the cost, and the merge queue needs every binary anyway.
@@ -246,7 +267,7 @@ jobs:
   # when any failed or was cancelled. Add new jobs to `needs`, never to the branch rules.
   ci-ok:
     if: ${{ always() }}
-    needs: [changes, lint, build-tests, test, helm, smoke, supply-chain]
+    needs: [changes, lint, msrv, build-tests, test, helm, smoke, supply-chain]
     runs-on: ubuntu-latest
     steps:
       - name: Check every job
