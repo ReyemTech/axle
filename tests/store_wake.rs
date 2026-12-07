@@ -1913,3 +1913,80 @@ store_matrix!(prune_deletes_only_rows_before_the_cutoff, |store: Arc<
     );
     assert_eq!(store.count_wake_attempts(&all).await.unwrap(), 0);
 });
+
+// The retention sweep's batch delete finds the oldest rows through the
+// `(scope_id, created_at)` index, not a scan of the log. The statements have the shape
+// `prune_wake_attempts` runs.
+store_matrix_raw!(
+    prune_batches_use_the_age_index,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = TestClock::new(T0);
+        let a = agent(&store, &clock).await;
+        for n in 0..50 {
+            store
+                .insert_wake_attempt(&attempt(
+                    a.session.id,
+                    WakeTrigger::HumanPost,
+                    WakeOutcome::Sent,
+                    T0 + Duration::minutes(n),
+                ))
+                .await
+                .unwrap();
+        }
+        let cutoff = ts_lit(T0 + Duration::minutes(10));
+        match &raw {
+            common::RawDb::Sqlite(pool) => {
+                let scope: String = sqlx::query_scalar("SELECT id FROM scopes")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN QUERY PLAN DELETE FROM wake_attempts WHERE rowid IN (
+                     SELECT rowid FROM wake_attempts
+                      WHERE scope_id = '{scope}' AND created_at < '{cutoff}' LIMIT 5000)"
+                )))
+                .fetch_all(pool)
+                .await
+                .unwrap();
+                let plan = rows
+                    .iter()
+                    .map(|r| sqlx::Row::get::<String, _>(r, "detail"))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                assert!(
+                plan.contains(
+                    "USING COVERING INDEX wake_attempts_scope_created (scope_id=? AND created_at<?)"
+                ) || plan.contains("USING INDEX wake_attempts_scope_created (scope_id=? AND created_at<?)"),
+                "{plan}"
+            );
+            }
+            #[cfg(feature = "pg-tests")]
+            common::RawDb::Postgres(pool) => {
+                let mut conn = pool.acquire().await.unwrap();
+                sqlx::query("ANALYZE wake_attempts")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                sqlx::query("SET enable_seqscan = off")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN DELETE FROM wake_attempts WHERE ctid IN (
+                     SELECT ctid FROM wake_attempts
+                      WHERE scope_id = axl_current_scope() AND created_at < '{cutoff}'
+                      LIMIT 5000)"
+                )))
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+                sqlx::query("RESET enable_seqscan")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                let plan = plan.join("\n");
+                assert!(plan.contains("wake_attempts_scope_created"), "{plan}");
+            }
+        }
+    }
+);
