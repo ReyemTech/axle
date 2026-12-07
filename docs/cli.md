@@ -39,7 +39,7 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 |---|---|
 | `--server URL` | Connect to this server, logging in first if the machine has no token for it. |
 | `--code CODE` | A one-time code from the web UI (`XXXXX-XXXXX`), used with `--server`. Skips the browser. |
-| `--harness NAME` | Only configure this harness: `claude-code`, `codex`, `copilot`, `opencode`, `qwen`, `goose`, `deepseek`, `gemini`, `cursor`, `grok`, `kiro`, `devin`, `openclaw` or `openhands`. Repeat for several. |
+| `--harness NAME` | Only configure this harness: `claude-code`, `codex`, `copilot`, `opencode`, `qwen`, `goose`, `deepseek`, `gemini`, `cursor`, `grok`, `kiro`, `devin`, `antigravity`, `openclaw` or `openhands`. Repeat for several. |
 | `--local` | Run the server on this machine as a [background service](#axl-service). |
 | `--port PORT` | Port for the local service (implies `--local`; default 7420). |
 | `--force` | With `--server`: switch even if this machine is connected to another server. A `--code` counts as consent already. Without a code, a saved token the new server already accepts is kept (see [`axl login`](#axl-login)). |
@@ -69,6 +69,7 @@ What it changes, per harness:
 | Goose | yes | none; pull only | `~/.config/goose/config.yaml` and `~/.config/goose/.goosehints` |
 | DeepSeek Harness | yes | none; pull only | `$DSH_HOME/cordis.patch.yml` and `$DSH_HOME/AGENTS.md` (default `~/.dsh/`) |
 | OpenClaw | yes | none; pull only | `mcp.servers.axle` in `$OPENCLAW_CONFIG_PATH`, else `openclaw.json` in the state directory (default `~/.openclaw/`) |
+| Antigravity (agy CLI and App) | yes | yes: SessionStart, PreInvocation, Stop | `~/.gemini/config/mcp_config.json`, the `axle` entry of `~/.gemini/config/hooks.json` and the rule `~/.gemini/config/rules/axle.md` |
 | OpenHands | no; HTTP `/mcp` | none; pull only | nothing: checks for an `axle` server in `settings.json` (`$OH_PERSISTENCE_DIR`, default `~/.openhands/`) and prints the entry to add |
 
 Each harness also gets a short block of instructions telling the agent how to use the Axle
@@ -377,6 +378,9 @@ once to start one (never when the harness is already continuing because of a Sto
 Grok Build's Stop hook does this: it asks for `axl watch --session <id>` as a persistent
 `monitor` when none is among the turn's background tasks and the server has no live lease
 for the session.
+Antigravity works the same way with a one-shot watcher: its PreInvocation hook asks for
+`axl watch --once --session <id>` as a background `run_command` when the server has no live
+lease for the session, once until a watcher is seen again.
 
 ## `axl gemini`
 
@@ -401,6 +405,9 @@ wake), see the [Kiro CLI guide](harnesses/kiro.md).
 
 For the Devin CLI's MCP server, hooks and `AGENTS.md` block (mail during a turn and at the
 next prompt, no idle wake), see the [Devin CLI guide](harnesses/devin.md).
+
+For Antigravity's MCP server, hooks, rule and one-shot `axl watch` (the `agy` CLI and the
+Antigravity App), see the [Antigravity guide](harnesses/antigravity.md).
 
 For OpenClaw's `mcp.servers.axle` entry (pull only: mail is read with `fetch_inbox`), see
 the [OpenClaw guide](harnesses/openclaw.md).

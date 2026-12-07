@@ -22,9 +22,9 @@ use crate::client::{
 use crate::clock::{Clock, SystemClock};
 use crate::daemon::{DEFAULT_PORT, NoServiceManager, ServiceControl, UnitSpec, install_unit};
 use crate::install::{
-    EditError, Harness, Manifest, ManifestEntry, Plan, apply, axl_path, claude_code, codex,
-    copilot, cursor, deepseek, devin, gemini, goose, grok, kiro, openclaw, opencode, openhands,
-    qwen, render_diff,
+    EditError, Harness, Manifest, ManifestEntry, Plan, antigravity, apply, axl_path, claude_code,
+    codex, copilot, cursor, deepseek, devin, gemini, goose, grok, kiro, openclaw, opencode,
+    openhands, qwen, render_diff,
 };
 use crate::service::auth::AuthService;
 use crate::store::Store;
@@ -184,6 +184,7 @@ pub(super) fn display_name(h: Harness) -> &'static str {
         Harness::Devin => "Devin CLI",
         Harness::Openclaw => "OpenClaw",
         Harness::Openhands => "OpenHands",
+        Harness::Antigravity => "Antigravity",
     }
 }
 
@@ -203,6 +204,7 @@ fn next_step(h: Harness) -> &'static str {
         Harness::Devin => "restart devin",
         Harness::Openclaw => "start a new OpenClaw session (the gateway reloads openclaw.json)",
         Harness::Openhands => "start a new OpenHands conversation",
+        Harness::Antigravity => "restart Antigravity (agy or the App)",
     }
 }
 
@@ -680,6 +682,7 @@ fn plan_for(
         Harness::Devin => devin::plan_install(home, axl, manifest),
         Harness::Openclaw => openclaw::plan_install(home, axl, manifest),
         Harness::Openhands => openhands::plan_install(home, axl, manifest),
+        Harness::Antigravity => antigravity::plan_install(home, axl, manifest),
     }
 }
 

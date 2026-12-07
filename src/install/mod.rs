@@ -1,6 +1,7 @@
 //! Shared foundation for the harness editors: which harnesses exist, the `axl` path to
 //! write, planned edits with diffs and backups, marker blocks, and the manifest.
 
+pub mod antigravity;
 pub mod claude_code;
 pub mod codex;
 pub mod copilot;
@@ -59,10 +60,11 @@ pub enum Harness {
     Devin,
     Openclaw,
     Openhands,
+    Antigravity,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 14] = [
+    pub const ALL: [Harness; 15] = [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Copilot,
@@ -77,6 +79,7 @@ impl Harness {
         Harness::Devin,
         Harness::Openclaw,
         Harness::Openhands,
+        Harness::Antigravity,
     ];
 
     pub fn name(self) -> &'static str {
@@ -95,6 +98,7 @@ impl Harness {
             Harness::Devin => "devin",
             Harness::Openclaw => "openclaw",
             Harness::Openhands => "openhands",
+            Harness::Antigravity => "antigravity",
         }
     }
 
@@ -147,6 +151,14 @@ impl Harness {
             Harness::Devin => (devin::home_dir(home), "devin"),
             Harness::Openclaw => (openclaw::home_dir(home), "openclaw"),
             Harness::Openhands => (openhands::home_dir(home), "openhands"),
+            // `~/.gemini` alone is Gemini CLI's: Antigravity's own app data
+            // (`~/.gemini/antigravity*`), its global config files, the App, or `agy`.
+            Harness::Antigravity => {
+                if antigravity::present_in(home) || antigravity_app_installed(home) {
+                    return true;
+                }
+                (antigravity::app_data_dir(home), "agy")
+            }
         };
         if dir.is_dir() {
             return true;
@@ -159,6 +171,13 @@ impl Harness {
             })
         })
     }
+}
+
+/// Whether the Antigravity App is installed in `/Applications`, checked only for the real
+/// home (`$HOME`), so a test's temporary home never sees the machine's apps.
+fn antigravity_app_installed(home: &Path) -> bool {
+    std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == home)
+        && Path::new(antigravity::APP_BUNDLE).is_dir()
 }
 
 /// Matches `axl hook <event>` and `<any path>/axl hook <event>` (path may be quoted),
