@@ -15,6 +15,7 @@ use crate::store::{
 
 use super::PostgresStore;
 use super::common::{begin, live_task, opt_id, parse_text, task_from, task_lock, write_task_rows};
+use sqlx::{Postgres, QueryBuilder};
 
 fn attempt_from(row: &PgRow) -> StoreResult<WakeAttempt> {
     Ok(WakeAttempt {
@@ -262,32 +263,12 @@ impl PostgresStore {
     }
 
     pub(super) async fn count_wake_attempts(&self, q: &AttemptQuery) -> StoreResult<u32> {
-        let triggers: Option<Vec<&str>> = q
-            .triggers
-            .as_ref()
-            .map(|list| list.iter().map(|t| t.as_str()).collect());
-        let n: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM wake_attempts
-              WHERE kind = $1 AND outcome = $2 AND created_at >= $3
-                AND ($4::uuid IS NULL OR session_id = $4)
-                AND ($5::uuid IS NULL OR task_id = $5)
-                AND ($6::uuid IS NULL
-                     OR COALESCE((SELECT merged_into FROM agents WHERE id = from_agent_id),
-                                 from_agent_id)
-                        = COALESCE((SELECT merged_into FROM agents WHERE id = $6), $6))
-                AND ($7::text[] IS NULL OR trigger = ANY($7::text[]))
-                AND (NOT $8 OR detail IS DISTINCT FROM 'coalesced')",
-        )
-        .bind(q.kind.as_str())
-        .bind(q.outcome.as_str())
-        .bind(q.since)
-        .bind(q.session.map(|s| s.as_uuid()))
-        .bind(q.task.map(|t| t.as_uuid()))
-        .bind(q.from_agent.map(|a| a.as_uuid()))
-        .bind(&triggers)
-        .bind(q.per_prompt)
-        .fetch_one(&mut *self.db.read().await?)
-        .await?;
+        let mut b = QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM wake_attempts");
+        push_attempt_filter(&mut b, q);
+        let n: i64 = b
+            .build_query_scalar()
+            .fetch_one(&mut *self.db.read().await?)
+            .await?;
         to_u32(n)
     }
 
@@ -296,38 +277,16 @@ impl PostgresStore {
         q: &AttemptQuery,
         limit: u32,
     ) -> StoreResult<Vec<WakeAttempt>> {
-        let triggers: Option<Vec<&str>> = q
-            .triggers
-            .as_ref()
-            .map(|list| list.iter().map(|t| t.as_str()).collect());
         // The same rows `count_wake_attempts` counts, newest first.
-        let rows = sqlx::query(
+        let mut b = QueryBuilder::<Postgres>::new(
             "SELECT id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
                     outcome, detail, pr_url, created_at
-               FROM wake_attempts
-              WHERE kind = $1 AND outcome = $2 AND created_at >= $3
-                AND ($4::uuid IS NULL OR session_id = $4)
-                AND ($5::uuid IS NULL OR task_id = $5)
-                AND ($6::uuid IS NULL
-                     OR COALESCE((SELECT merged_into FROM agents WHERE id = from_agent_id),
-                                 from_agent_id)
-                        = COALESCE((SELECT merged_into FROM agents WHERE id = $6), $6))
-                AND ($7::text[] IS NULL OR trigger = ANY($7::text[]))
-                AND (NOT $8 OR detail IS DISTINCT FROM 'coalesced')
-              ORDER BY created_at DESC, id DESC
-              LIMIT $9",
-        )
-        .bind(q.kind.as_str())
-        .bind(q.outcome.as_str())
-        .bind(q.since)
-        .bind(q.session.map(|s| s.as_uuid()))
-        .bind(q.task.map(|t| t.as_uuid()))
-        .bind(q.from_agent.map(|a| a.as_uuid()))
-        .bind(&triggers)
-        .bind(q.per_prompt)
-        .bind(i64::from(limit))
-        .fetch_all(&mut *self.db.read().await?)
-        .await?;
+               FROM wake_attempts",
+        );
+        push_attempt_filter(&mut b, q);
+        b.push(" ORDER BY created_at DESC, id DESC LIMIT ")
+            .push_bind(i64::from(limit));
+        let rows = b.build().fetch_all(&mut *self.db.read().await?).await?;
         rows.iter().map(attempt_from).collect()
     }
 
@@ -573,5 +532,56 @@ impl PostgresStore {
         tx.commit().await?;
         ids.sort_by_key(|s| s.as_uuid());
         Ok(ids)
+    }
+}
+
+/// Appends the `WHERE` clause of an [`AttemptQuery`]: only the predicates of the filters
+/// that are set, so each read is a range of the `(scope_id, session_id, created_at)` or
+/// `(scope_id, task_id, created_at)` index rather than a scan of the whole log. The scope is
+/// named explicitly as well as by the row-level security policy, so the index's leading
+/// column is bound even for a role that bypasses the policy.
+fn push_attempt_filter(b: &mut QueryBuilder<Postgres>, q: &AttemptQuery) {
+    b.push(" WHERE scope_id = axl_current_scope() AND kind = ")
+        .push_bind(q.kind.as_str())
+        .push(" AND outcome = ")
+        .push_bind(q.outcome.as_str())
+        .push(" AND created_at >= ")
+        .push_bind(q.since);
+    if let Some(session) = q.session {
+        b.push(" AND session_id = ").push_bind(session.as_uuid());
+    }
+    if let Some(task) = q.task {
+        b.push(" AND task_id = ").push_bind(task.as_uuid());
+    }
+    if let Some(agent) = q.from_agent {
+        // A row matches when its sender, resolved through a merge, is the filter agent
+        // resolved the same way: `COALESCE(merged_into, id)` of both sides is equal. The
+        // senders that resolve to canonical `c` are `c` itself while it is not merged away,
+        // every agent merged into `c`, and `c` when it has no agent row at all (a row with no
+        // agent resolves to itself). The list is computed once, not per row.
+        b.push(
+            " AND from_agent_id IN (
+                WITH c(id) AS (SELECT COALESCE(
+                    (SELECT merged_into FROM agents WHERE id = ",
+        )
+        .push_bind(agent.as_uuid())
+        .push("), ")
+        .push_bind(agent.as_uuid())
+        .push(
+            "::uuid))
+                SELECT a.id FROM agents a, c
+                 WHERE a.merged_into = c.id OR (a.merged_into IS NULL AND a.id = c.id)
+                UNION ALL
+                SELECT c.id FROM c WHERE NOT EXISTS (SELECT 1 FROM agents WHERE id = c.id))",
+        );
+    }
+    if let Some(triggers) = &q.triggers {
+        let list: Vec<&str> = triggers.iter().map(|t| t.as_str()).collect();
+        b.push(" AND trigger = ANY(")
+            .push_bind(list)
+            .push("::text[])");
+    }
+    if q.per_prompt {
+        b.push(" AND detail IS DISTINCT FROM 'coalesced'");
     }
 }

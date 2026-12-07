@@ -15,6 +15,7 @@ use crate::store::{
 
 use super::SqliteStore;
 use super::common::{live_task, opt_uuid, parse_text, task_from, ts, uuid_of, write_task_rows};
+use sqlx::{QueryBuilder, Sqlite};
 
 fn attempt_from(row: &SqliteRow) -> StoreResult<WakeAttempt> {
     Ok(WakeAttempt {
@@ -293,49 +294,12 @@ impl SqliteStore {
     }
 
     pub(super) async fn count_wake_attempts(&self, q: &AttemptQuery) -> StoreResult<u32> {
-        let in_scope = self.db.scope();
-        let triggers = q.triggers.as_ref().map(|list| {
-            format!(
-                ",{},",
-                list.iter()
-                    .map(|t| t.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        });
-        let session = q.session.map(|s| s.to_string());
-        let task = q.task.map(|t| t.to_string());
-        let from_agent = q.from_agent.map(|a| a.to_string());
-        let n: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM wake_attempts
-              WHERE scope_id = ?1 AND kind = ?2 AND outcome = ?3 AND created_at >= ?4
-                AND (?5 IS NULL OR session_id = ?6)
-                AND (?7 IS NULL OR task_id = ?8)
-                AND (?9 IS NULL
-                     OR COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1
-                       AND id = from_agent_id),
-                                 from_agent_id)
-                        = COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1
-                          AND id = ?10), ?11))
-                AND (?12 IS NULL OR instr(?13, ',' || trigger || ',') > 0)
-                AND (NOT ?14 OR detail IS NULL OR detail <> 'coalesced')",
-        )
-        .bind(in_scope)
-        .bind(q.kind.as_str())
-        .bind(q.outcome.as_str())
-        .bind(ts::enc(q.since))
-        .bind(&session)
-        .bind(&session)
-        .bind(&task)
-        .bind(&task)
-        .bind(&from_agent)
-        .bind(&from_agent)
-        .bind(&from_agent)
-        .bind(&triggers)
-        .bind(&triggers)
-        .bind(q.per_prompt)
-        .fetch_one(&mut *self.db.read().await?)
-        .await?;
+        let mut b = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM wake_attempts");
+        push_attempt_filter(&mut b, self.db.scope(), q);
+        let n: i64 = b
+            .build_query_scalar()
+            .fetch_one(&mut *self.db.read().await?)
+            .await?;
         to_u32(n)
     }
 
@@ -344,55 +308,16 @@ impl SqliteStore {
         q: &AttemptQuery,
         limit: u32,
     ) -> StoreResult<Vec<WakeAttempt>> {
-        let in_scope = self.db.scope();
-        let triggers = q.triggers.as_ref().map(|list| {
-            format!(
-                ",{},",
-                list.iter()
-                    .map(|t| t.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        });
-        let session = q.session.map(|s| s.to_string());
-        let task = q.task.map(|t| t.to_string());
-        let from_agent = q.from_agent.map(|a| a.to_string());
         // The same rows `count_wake_attempts` counts, newest first.
-        let rows = sqlx::query(
+        let mut b = QueryBuilder::<Sqlite>::new(
             "SELECT id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
                     outcome, detail, pr_url, created_at
-               FROM wake_attempts
-              WHERE scope_id = ?1 AND kind = ?2 AND outcome = ?3 AND created_at >= ?4
-                AND (?5 IS NULL OR session_id = ?6)
-                AND (?7 IS NULL OR task_id = ?8)
-                AND (?9 IS NULL
-                     OR COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1
-                       AND id = from_agent_id),
-                                 from_agent_id)
-                        = COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1
-                          AND id = ?10), ?11))
-                AND (?12 IS NULL OR instr(?13, ',' || trigger || ',') > 0)
-                AND (NOT ?14 OR detail IS NULL OR detail <> 'coalesced')
-              ORDER BY created_at DESC, id DESC
-              LIMIT ?15",
-        )
-        .bind(in_scope)
-        .bind(q.kind.as_str())
-        .bind(q.outcome.as_str())
-        .bind(ts::enc(q.since))
-        .bind(&session)
-        .bind(&session)
-        .bind(&task)
-        .bind(&task)
-        .bind(&from_agent)
-        .bind(&from_agent)
-        .bind(&from_agent)
-        .bind(&triggers)
-        .bind(&triggers)
-        .bind(q.per_prompt)
-        .bind(i64::from(limit))
-        .fetch_all(&mut *self.db.read().await?)
-        .await?;
+               FROM wake_attempts",
+        );
+        push_attempt_filter(&mut b, self.db.scope(), q);
+        b.push(" ORDER BY created_at DESC, id DESC LIMIT ")
+            .push_bind(i64::from(limit));
+        let rows = b.build().fetch_all(&mut *self.db.read().await?).await?;
         rows.iter().map(attempt_from).collect()
     }
 
@@ -674,5 +599,71 @@ impl SqliteStore {
         tx.commit().await?;
         ids.sort_by_key(|s| s.as_uuid());
         Ok(ids)
+    }
+}
+
+/// Appends the `WHERE` clause of an [`AttemptQuery`]: only the predicates of the filters
+/// that are set, so each read is a range of the `(scope_id, session_id, created_at)` or
+/// `(scope_id, task_id, created_at)` index rather than a scan of the whole log.
+fn push_attempt_filter(b: &mut QueryBuilder<Sqlite>, scope: &str, q: &AttemptQuery) {
+    b.push(" WHERE scope_id = ")
+        .push_bind(scope.to_owned())
+        .push(" AND kind = ")
+        .push_bind(q.kind.as_str())
+        .push(" AND outcome = ")
+        .push_bind(q.outcome.as_str())
+        .push(" AND created_at >= ")
+        .push_bind(ts::enc(q.since));
+    if let Some(session) = q.session {
+        b.push(" AND session_id = ").push_bind(session.to_string());
+    }
+    if let Some(task) = q.task {
+        b.push(" AND task_id = ").push_bind(task.to_string());
+    }
+    if let Some(agent) = q.from_agent {
+        // A row matches when its sender, resolved through a merge, is the filter agent
+        // resolved the same way: `COALESCE(merged_into, id)` of both sides is equal. The
+        // senders that resolve to canonical `c` are `c` itself while it is not merged away,
+        // every agent merged into `c`, and `c` when it has no agent row at all (a row with no
+        // agent resolves to itself). The list is computed once, not per row.
+        let agent = agent.to_string();
+        b.push(
+            " AND from_agent_id IN (
+                WITH c(id) AS (SELECT COALESCE(
+                    (SELECT merged_into FROM agents WHERE scope_id = ",
+        )
+        .push_bind(scope.to_owned())
+        .push(" AND id = ")
+        .push_bind(agent.clone())
+        .push("), ")
+        .push_bind(agent)
+        .push(
+            "))
+                SELECT a.id FROM agents a, c WHERE a.scope_id = ",
+        )
+        .push_bind(scope.to_owned())
+        .push(
+            " AND (a.merged_into = c.id OR (a.merged_into IS NULL AND a.id = c.id))
+                UNION ALL
+                SELECT c.id FROM c WHERE NOT EXISTS
+                    (SELECT 1 FROM agents WHERE scope_id = ",
+        )
+        .push_bind(scope.to_owned())
+        .push(" AND id = c.id))");
+    }
+    if let Some(triggers) = &q.triggers {
+        if triggers.is_empty() {
+            b.push(" AND 0");
+        } else {
+            b.push(" AND trigger IN (");
+            let mut list = b.separated(", ");
+            for t in triggers {
+                list.push_bind(t.as_str());
+            }
+            b.push(")");
+        }
+    }
+    if q.per_prompt {
+        b.push(" AND (detail IS NULL OR detail <> 'coalesced')");
     }
 }
