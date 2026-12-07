@@ -9,3 +9,4 @@ pub mod devin;
 pub mod gemini;
 pub mod grok;
 pub mod kiro;
+pub mod openhands;

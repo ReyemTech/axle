@@ -24,8 +24,9 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     /// The harness's own id for the conversation this bridge serves, when its environment
-    /// names one (Antigravity's `ANTIGRAVITY_CONVERSATION_ID`). Hooks of a process that
-    /// serves several conversations pick their bridge by it.
+    /// names one (Antigravity's `ANTIGRAVITY_CONVERSATION_ID` or OpenHands'
+    /// `OPENHANDS_SESSION_ID`). Hooks of a process that serves several conversations pick
+    /// their bridge by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_session: Option<String>,
 }

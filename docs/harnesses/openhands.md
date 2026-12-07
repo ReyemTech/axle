@@ -2,8 +2,9 @@
 
 OpenHands (Agent Canvas, with its Agent Server, or the OpenHands SDK) connects to Axle's
 HTTP [`/mcp`](../http-api.md#mcp) endpoint directly: no bridge, no local `axl` process, no
-image changes. It gets all [21 tools](../mcp-tools.md). It is **pull only** for now: no
-hooks, no wake-up. The agent reads mail with `fetch_inbox` or `whoami` during a turn.
+image changes. It gets all [21 tools](../mcp-tools.md). The agent reads mail with
+`fetch_inbox` or `whoami` during a turn. Project hooks can also surface Axle context during
+a turn when they can identify a matching bridge session; see [Hooks](#hooks).
 
 Every conversation of one Canvas / Agent Server shares **one** Axle session over HTTP
 (live-tested with Agent Server 1.66.0 and Agent Canvas 1.48.0: two conversations showed up
@@ -11,6 +12,8 @@ as the same session, not one session per conversation). So mail, task claims and
 are shared across those conversations: what one conversation reads with `fetch_inbox` is
 read for all of them, and a task one claims is held by all of them. Where that matters, use
 one conversation per agent.
+Each hook process still receives a distinct `OPENHANDS_SESSION_ID` for its conversation.
+Axle does not treat that hook id as the shared HTTP MCP session id.
 
 ## Set up
 
@@ -110,21 +113,38 @@ token), so the different host name is not refused.
 or with `DELETE /api/settings/mcp/axle`. To cut OpenHands off at once, revoke the token it
 uses.
 
-## Why pull only
+## Hooks
 
-Axle has no hooks and no wake path for OpenHands yet. Mail is read with `fetch_inbox` inside
-a turn, and nothing reserves or wakes an idle conversation. Hooks (mail during a turn) and a
-wake through the Agent Server's conversation API are a follow-up.
+OpenHands project hooks can run `axl hook <event> --harness openhands` for `session-start`,
+`user-prompt-submit`, `post-tool-use` and `stop`. The adapter translates OpenHands' snake_case
+payload and returns `additionalContext` and `decision` in the top-level fields OpenHands
+reads. The hooks are configured in the project's `.openhands/hooks.json`; `axl install`
+does not edit that file.
+
+In the live Agent Canvas check, SessionStart, PostToolUse and Stop fired. UserPromptSubmit
+fired only for follow-up prompts, not the first prompt. Stop supplied
+`metadata.reason: "agent_finished"`. PostToolUse fired for `finish`, but not for the MCP
+`whoami` call, so it does not provide a reliable signal for MCP tool activity.
+
+The hook selects a bridge session by the exact `OPENHANDS_SESSION_ID`, never by the shared
+Agent Server process id. Canvas's HTTP MCP connection currently reuses one Axle session
+across conversations, so Axle cannot safely associate that MCP session's activity or mail
+with the per-conversation hook id. The hook will not guess or bind to whichever conversation
+ran most recently. **With the recommended HTTP-only setup, hooks cannot surface session mail:**
+there is no matching local per-conversation bridge session. Hooks can surface mail only when
+such a bridge session exists. A per-conversation stdio bridge may provide that mapping, but
+the bridge path has not been tested and is not currently documented as working. OpenHands
+has no wake path, so idle conversations are not woken; use `fetch_inbox` during a turn.
 
 ## Support
 
 | Install | Hooks | Wake | Delivery | Minimum version |
 |---|---|---|---|---|
-| `axle` server in the Canvas or `mcp_config`, over HTTP `/mcp` (added by hand) | none (follow-up) | none (pull only) | `fetch_inbox` inside a turn | Agent Server / SDK 1.63 |
+| `axle` server in the Canvas or `mcp_config`, over HTTP `/mcp` (added by hand) | project hooks run, but HTTP-only hooks cannot surface mail | none | `fetch_inbox` inside a turn | Agent Server / SDK 1.63 |
 
 ## Not verified
 
-The settings format, the `${AXL_TOKEN}` expansion and the API routes come from the
-OpenHands source (Agent Canvas and `software-agent-sdk`, read 2026-12-06), not from a live
-Canvas. Not yet checked against a real OpenHands: that a Canvas secret reaches the
-expansion for every conversation, and a live turn reading mail with `fetch_inbox`.
+The hook events and payload fields above were checked in Agent Canvas 1.48.0 with
+Agent Server / SDK 1.66.0. The stdio bridge path and per-conversation hook-to-MCP session
+mapping remain unverified. The settings format, `${AXL_TOKEN}` expansion and API routes
+come from the OpenHands source (Agent Canvas and `software-agent-sdk`, read 2026-12-06).
