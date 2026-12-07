@@ -606,6 +606,12 @@ The step is split, by owner decision (see "Store changes").
   - *Kiro:* `.kiro/settings/mcp.json`, `.kiro/steering/axle.md` (`inclusion: always`), and
     `.kiro/hooks/axle.json` with `SessionStart` and `UserPromptSubmit` (stdout becomes
     context). There is **no Stop hook**, because its output would never reach the model.
+    As built (axl-aa78eade): user-level files (`~/.kiro/settings/mcp.json`,
+    `~/.kiro/hooks/axle.json` in the V3 `version: "v1"` array form,
+    `~/.kiro/steering/axle.md`). Identity needs no model-passed id: the bridge and hooks
+    are children of the same `kiro-cli` process, so hooks find the bridge's session file by
+    process ancestry. Stdout is plain text, not `hookSpecificOutput`. A `Stop` hook is
+    installed, but it only reports the turn idle and prints nothing.
   - *Devin:* `.devin/mcp_config.json` and `.devin/hooks.v1.json` (SessionStart,
     UserPromptSubmit `additionalContext`, SessionEnd).
   - *Hermes:* `$HERMES_HOME/config.yaml` with `mcp_servers.axle` only.

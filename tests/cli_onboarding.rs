@@ -952,7 +952,11 @@ async fn full_home(srv: &Server) -> TempHome {
             ".cursor/mcp.json",
             "{\n  \"mcpServers\": {\n    \"docs\": {\n      \"command\": \"docs-mcp\"\n    }\n  }\n}\n",
         )
-        .write(".grok/config.toml", "# grok\nmodel = \"grok-4\"\n");
+        .write(".grok/config.toml", "# grok\nmodel = \"grok-4\"\n")
+        .write(
+            ".kiro/settings/mcp.json",
+            "{\n  \"mcpServers\": {}\n}\n",
+        );
     connect(&home, srv).await;
     home
 }
