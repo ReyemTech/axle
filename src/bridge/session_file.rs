@@ -23,6 +23,11 @@ pub struct SessionInfo {
     /// The scope the hooks send in `X-Axl-Scope`, as the bridge does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// The harness's own id for the conversation this bridge serves, when its environment
+    /// names one (Antigravity's `ANTIGRAVITY_CONVERSATION_ID`). Hooks of a process that
+    /// serves several conversations pick their bridge by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_session: Option<String>,
 }
 
 impl SessionInfo {
@@ -110,6 +115,12 @@ pub fn seen_path(session_file: &Path) -> PathBuf {
 /// `<pid>.<session>.nudged`: the hooks gave this session its one-time "no task" reminder.
 pub fn nudged_path(session_file: &Path, session: SessionId) -> PathBuf {
     session_file.with_extension(format!("{session}.nudged"))
+}
+
+/// `<pid>.<session>.watch-nudged`: an Antigravity hook asked this session to start its
+/// `axl watch`; cleared once a watcher holds the receiver lease.
+pub fn watch_nudged_path(session_file: &Path, session: SessionId) -> PathBuf {
+    session_file.with_extension(format!("{session}.watch-nudged"))
 }
 
 /// `<pid>.<session>.leases`: written when this session was seen holding a lease (or its
@@ -564,6 +575,7 @@ impl SessionFile {
         for companion in [
             seen_path(&self.path),
             nudged_path(&self.path, self.session_id),
+            watch_nudged_path(&self.path, self.session_id),
             lease_cache_path(&self.path, self.session_id),
             self.path.with_extension("turn"),
             // `axl statusline`'s rate-limit reading for this harness.

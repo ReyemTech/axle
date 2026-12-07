@@ -2,6 +2,7 @@
 //! The hook's own logic reads and writes Claude Code's shapes; a format module translates a
 //! harness's payload into them on the way in and the output back on the way out.
 
+pub mod antigravity;
 pub mod copilot;
 pub mod cursor;
 pub mod devin;

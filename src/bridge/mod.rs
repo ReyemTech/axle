@@ -102,6 +102,9 @@ pub struct Config {
     /// The pane this process runs in, from its own environment (`HERDR_PANE_ID`,
     /// `TMUX_PANE`); the hook's `pane.json` wins over it.
     pub pane: Option<drivers::Locator>,
+    /// The harness's id for the conversation this bridge serves, when its environment
+    /// names one (Antigravity); written to the session file for the hooks.
+    pub harness_session: Option<String>,
 }
 
 impl Config {
@@ -153,6 +156,12 @@ impl Config {
                 .filter(|&ms| ms > 0)
                 .map_or(NATIVE_IDLE, Duration::from_millis),
             pane: drivers::Locator::from_env(&|k| env.get(k).map(str::to_string)),
+            harness_session: (harness_label == "antigravity")
+                .then(|| env.get(crate::hook::format::antigravity::CONVERSATION_ENV))
+                .flatten()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             harness: harness_label,
         }
     }
@@ -181,6 +190,7 @@ impl Config {
             harness: self.harness.clone(),
             server: Some(self.server.clone()),
             scope: self.scope.clone(),
+            harness_session: self.harness_session.clone(),
         }
     }
 }
@@ -1365,6 +1375,27 @@ mod tests {
             cfg.session_source,
             SessionSource::RequestMeta(natives::OPENCODE_SESSION_META)
         );
+    }
+
+    #[test]
+    fn antigravity_bridge_records_its_conversation() {
+        let home = TempHome::new();
+        let home_str = home.0.to_str().unwrap();
+        let env = Env::from_pairs([
+            ("HOME", home_str),
+            ("ANTIGRAVITY_CONVERSATION_ID", "conv-9"),
+        ]);
+        let cfg = Config::resolve("antigravity", &home.0, &env);
+        assert_eq!(
+            cfg.session_info().harness_session.as_deref(),
+            Some("conv-9")
+        );
+        // Only Antigravity's bridge reads it.
+        let cfg = Config::resolve("claude-code", &home.0, &env);
+        assert_eq!(cfg.session_info().harness_session, None);
+        let env = Env::from_pairs([("HOME", home_str)]);
+        let cfg = Config::resolve("antigravity", &home.0, &env);
+        assert_eq!(cfg.session_info().harness_session, None);
     }
 
     #[test]

@@ -691,6 +691,7 @@ mod tests {
             harness: "gemini".into(),
             server: None,
             scope: None,
+            harness_session: None,
         };
         let live = session_file::path(&home, std::process::id());
         std::fs::create_dir_all(live.parent().unwrap()).unwrap();

@@ -203,6 +203,9 @@ pub enum Harness {
     Kiro,
     /// Devin CLI: Claude Code's schema; `format::devin` fills `cwd` and maps tool names.
     Devin,
+    /// Antigravity (the `agy` CLI and the App): camelCase payloads and `injectSteps` /
+    /// `decision: continue` outputs, translated by `format::antigravity`.
+    Antigravity,
 }
 
 impl Harness {
@@ -217,6 +220,7 @@ impl Harness {
             Harness::Grok => "grok",
             Harness::Kiro => "kiro",
             Harness::Devin => "devin",
+            Harness::Antigravity => "antigravity",
         }
     }
 
@@ -238,6 +242,7 @@ impl Harness {
                 Some("grok") => return Harness::Grok,
                 Some("kiro") => return Harness::Kiro,
                 Some("devin") => return Harness::Devin,
+                Some("antigravity") => return Harness::Antigravity,
                 _ => {}
             }
         }
@@ -257,12 +262,14 @@ impl Harness {
                     && name != "grok"
                     && name != "kiro"
                     && name != "devin"
+                    && name != "antigravity"
             }
             Harness::Gemini => name == "gemini",
             Harness::Cursor => name == "cursor",
             Harness::Grok => name == "grok",
             Harness::Kiro => name == "kiro",
             Harness::Devin => name == "devin",
+            Harness::Antigravity => name == "antigravity",
         }
     }
 }
@@ -545,6 +552,17 @@ pub async fn run(
     if harness == Harness::ClaudeCode && format::devin::inside_devin(env) {
         return Output::default();
     }
+    // Antigravity sets its conversation id for every hook; the Claude Code and Gemini CLI
+    // hooks stay silent there, so an Antigravity conversation is never registered as them.
+    if matches!(harness, Harness::ClaudeCode | Harness::Gemini)
+        && format::antigravity::inside_antigravity(env)
+    {
+        return Output::default();
+    }
+    if harness == Harness::Antigravity {
+        let env_conversation = env(format::antigravity::CONVERSATION_ENV);
+        remember_conversation(stdin, env_conversation.as_deref());
+    }
     // Grok's extra Stop at session end: its output is ignored, so nothing is surfaced there.
     if harness == Harness::Grok && event == Event::Stop && format::grok::session_end_stop(stdin) {
         return Output::default();
@@ -570,6 +588,11 @@ pub async fn run(
             adapted_stdin = format::devin::stdin(stdin, project.as_deref());
             adapted_stdin.as_str()
         }
+        Harness::Antigravity => {
+            let conversation = env(format::antigravity::CONVERSATION_ENV);
+            adapted_stdin = format::antigravity::stdin(stdin, conversation.as_deref());
+            adapted_stdin.as_str()
+        }
         _ => stdin,
     };
     let env_token = env("AXL_TOKEN");
@@ -593,11 +616,31 @@ pub async fn run(
             CodexBinding::NotApplicable
         }
     };
-    let (mut out, (), binding) = tokio::join!(
+    // Antigravity's idle wake is a background `axl watch --once` the agent starts: the
+    // model call after the watcher is gone is told to start it, once per gap.
+    let watch = async {
+        if harness == Harness::Antigravity && event == Event::UserPromptSubmit {
+            antigravity_watch_nudge(home, env_token).await
+        } else {
+            None
+        }
+    };
+    let (mut out, (), binding, watch) = tokio::join!(
         handle(event, harness, stdin, home, env, env_token),
         report_activity(harness, stdin, home, env_token, report),
         codex,
+        watch,
     );
+    if let Some(line) = watch {
+        out.stdout = Some(match out.stdout.take() {
+            Some(s) => add_context(&s, &line),
+            None => json!({"hookSpecificOutput": {
+                "hookEventName": event.name(),
+                "additionalContext": line,
+            }})
+            .to_string(),
+        });
+    }
     if event == Event::SessionStart && binding == CodexBinding::Ambiguous {
         out.stdout = out.stdout.map(|s| add_context(&s, CODEX_WHOAMI_FIRST));
     }
@@ -628,6 +671,9 @@ pub async fn run(
     }
     if harness == Harness::Kiro {
         out.stdout = format::kiro::output(out.stdout.as_deref());
+    }
+    if harness == Harness::Antigravity {
+        out.stdout = format::antigravity::output(event, out.stdout.as_deref());
     }
     out
 }
@@ -675,6 +721,10 @@ async fn handle(
         // Grok never shows SessionStart output to the model: the hook only registers the
         // session (`report_activity`), so no mail, handoff or notice is spent on it.
         Event::SessionStart if harness == Harness::Grok => Output::default(),
+        // Antigravity keeps every injected step in the conversation and already loads the
+        // rules file (`trigger: always_on`): SessionStart only registers the session, and
+        // mail comes with the PreInvocation just after it.
+        Event::SessionStart if harness == Harness::Antigravity => Output::default(),
         Event::SessionStart => session_start(harness, stdin, home, env, env_token).await,
         Event::PreCompact => Output {
             stdout: None,
@@ -1114,7 +1164,12 @@ async fn usage(
     // Neither Copilot nor Gemini currently has a token usage parser.
     if matches!(
         harness,
-        Harness::Copilot | Harness::Gemini | Harness::Grok | Harness::Kiro | Harness::Devin
+        Harness::Copilot
+            | Harness::Gemini
+            | Harness::Grok
+            | Harness::Kiro
+            | Harness::Devin
+            | Harness::Antigravity
     ) {
         return None;
     }
@@ -2416,8 +2471,130 @@ async fn get_or_missing<T: serde::de::DeserializeOwned>(
 }
 
 /// The session file of this hook's harness: the hook's parent, or (when a shell sits in
-/// between) the nearest ancestor that has one.
+/// between) the nearest ancestor that has one. For Antigravity, the conversation decides
+/// between them (`antigravity_session`).
 fn find_session(home: &Path, harness: Harness) -> Option<(u32, SessionInfo)> {
+    let found = find_by_ancestry(home, harness);
+    if harness != Harness::Antigravity {
+        return found;
+    }
+    let keys = ANTIGRAVITY_CONVERSATION
+        .get()
+        .map_or(&[][..], Vec::as_slice);
+    antigravity_session(home, found, keys)
+}
+
+/// The conversation keys of this Antigravity hook run (`conversationId`, then
+/// `rootConversationId`, else `ANTIGRAVITY_CONVERSATION_ID`), set once by `run`.
+static ANTIGRAVITY_CONVERSATION: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+fn remember_conversation(raw: &str, env_conversation: Option<&str>) {
+    let mut keys: Vec<String> = format::antigravity::conversation(raw, env_conversation)
+        .into_iter()
+        .collect();
+    if let Some(root) = serde_json::from_str::<Value>(raw).ok().and_then(|v| {
+        v.get("rootConversationId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }) && !keys.contains(&root)
+    {
+        keys.push(root);
+    }
+    let _ = ANTIGRAVITY_CONVERSATION.set(keys);
+}
+
+/// Which bridge an Antigravity hook belongs to. The process tree (`found`) is the first
+/// answer, as for every harness. A bridge started with `ANTIGRAVITY_CONVERSATION_ID` in its
+/// environment records it (`SessionInfo::harness_session`), so:
+/// - the tree's bridge is kept when it recorded no conversation, or one of `keys`;
+/// - otherwise (no bridge up the tree, or one serving another conversation of a shared
+///   process) the live Antigravity bridge that recorded one of `keys` is used;
+/// - with neither, nothing: a hook that cannot tell its session stays silent.
+pub fn antigravity_session(
+    home: &Path,
+    found: Option<(u32, SessionInfo)>,
+    keys: &[String],
+) -> Option<(u32, SessionInfo)> {
+    let matches = |info: &SessionInfo| {
+        info.harness_session
+            .as_ref()
+            .is_some_and(|h| keys.iter().any(|k| k == h))
+    };
+    if let Some((pid, info)) = &found
+        && (info.harness_session.is_none() || keys.is_empty() || matches(info))
+    {
+        return Some((*pid, info.clone()));
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    let dir = home.join(".axl").join("sessions");
+    let mut entries: Vec<(u32, SessionInfo)> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let pid: u32 = name.strip_suffix(".json")?.parse().ok()?;
+            let info: SessionInfo =
+                serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
+            (Harness::Antigravity.owns(&info.harness) && matches(&info)).then_some((pid, info))
+        })
+        .filter(|(pid, _)| session_file::pid_alive(*pid))
+        .collect();
+    // The conversation's own id before its root's.
+    entries.sort_by_key(|(_, info)| {
+        keys.iter()
+            .position(|k| info.harness_session.as_deref() == Some(k))
+    });
+    entries.into_iter().next()
+}
+
+/// The PreInvocation line asking an Antigravity agent to start its watcher: when the server
+/// has no watcher holding the session's receiver lease, once per gap. A marker file
+/// (`<pid>.<session>.watch-nudged`) records the nudge and is cleared once a watcher is
+/// seen, so the model call after a `--once` watcher has completed is asked again. Fails
+/// open: no session, no token or no server answer is no line.
+async fn antigravity_watch_nudge(home: Option<&Path>, env_token: Option<&str>) -> Option<String> {
+    let home = home?;
+    let (pid, info) = find_session(home, Harness::Antigravity)?;
+    let token = token(home, env_token, &info).ok()?;
+    let client = client(&info).ok()?;
+    let path = format!("session?session={}", info.session_id);
+    let state = budget(get::<SessionChannel>(
+        &client,
+        &info,
+        &token,
+        &path,
+        "session state",
+    ))
+    .await
+    .ok()?
+    .ok()?;
+    let marker = session_file::watch_nudged_path(&session_file::path(home, pid), info.session_id);
+    if state.wake_channel == WakeChannel::Monitor {
+        let _ = std::fs::remove_file(&marker);
+        return None;
+    }
+    // Claimed exclusively, so of two concurrent hooks only one asks.
+    mark(&marker, &info, false).ok()?;
+    let command = nudge::watch_command(info.session_id, nudge::WatchMode::Once);
+    Some(antigravity_watch_text(&command))
+}
+
+/// The watcher request an Antigravity agent gets, with the exact command.
+pub fn antigravity_watch_text(command: &str) -> String {
+    format!(
+        "{} Start it now with run_command as a background command (not a daemon, so its \
+         completion wakes you): `{command}`. When it completes, Axle has something for this \
+         session: read it with fetch_inbox, then start the watcher again. Starting a second \
+         watcher does nothing: only one serves a session.",
+        nudge::NUDGE_LEAD
+    )
+}
+
+fn find_by_ancestry(home: &Path, harness: Harness) -> Option<(u32, SessionInfo)> {
     // SAFETY: getppid has no preconditions and cannot fail.
     let mut pid = unsafe { libc::getppid() } as u32;
     for _ in 0..ANCESTOR_DEPTH {

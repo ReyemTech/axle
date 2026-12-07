@@ -95,6 +95,7 @@ fn session_at(url: &str, mtime: SystemTime) -> Option<(SessionInfo, SystemTime)>
             harness: "claude-code".into(),
             server: None,
             scope: None,
+            harness_session: None,
         },
         mtime,
     ))
@@ -875,6 +876,7 @@ async fn end_to_end_against_the_server() {
             harness: "claude-code".into(),
             server: None,
             scope: None,
+            harness_session: None,
         },
         SystemTime::UNIX_EPOCH,
     ));

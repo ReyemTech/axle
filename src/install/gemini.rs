@@ -382,6 +382,8 @@ pub fn plan_install(
         before,
         after: Some(root.to_string()),
     });
+    // Antigravity (agy and the App) reads `~/.gemini/GEMINI.md` too, so this block is the
+    // shared, harness-neutral instructions only: nothing Gemini-CLI-specific goes in it.
     plan_instructions(
         Harness::Gemini,
         &home.join(".gemini/GEMINI.md"),

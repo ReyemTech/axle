@@ -1505,6 +1505,7 @@ fn bridge_session_file_removal_takes_the_hook_files_with_it() {
         harness: "claude-code".into(),
         server: None,
         scope: None,
+        harness_session: None,
     };
     let file = SessionFile::write(path.clone(), &info).unwrap();
     let dir = path.parent().unwrap().to_path_buf();
@@ -4173,4 +4174,208 @@ async fn claude_code_hooks_stay_silent_under_devin() {
             "{args:?}"
         );
     }
+}
+
+// ---- Antigravity (agy and the App).
+
+/// Runs `axl hook <args>` the way Antigravity does: `ANTIGRAVITY_CONVERSATION_ID` set, a
+/// generous budget.
+async fn agy_hook(home: &Path, args: &[&str], stdin: &str) -> Out {
+    let h = home.to_path_buf();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let stdin = stdin.to_string();
+    tokio::task::spawn_blocking(move || {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        hook_envs(
+            &h,
+            &args,
+            &stdin,
+            Some("tok"),
+            &[
+                ("ANTIGRAVITY_CONVERSATION_ID", "conv-1"),
+                ("AXL_HOOK_BUDGET_MS", "20000"),
+            ],
+        )
+    })
+    .await
+    .unwrap()
+}
+
+/// An Antigravity payload for `event`, with `extra` fields.
+fn agy_payload(event: &str, extra: Value) -> String {
+    let mut v = json!({"hookEventName": event, "conversationId": "conv-1",
+        "rootConversationId": "conv-1", "cwd": "/w", "workspacePaths": ["/w"],
+        "transcriptPath": "/nonexistent/transcript.jsonl", "modelName": "m",
+        "lastUserInput": "hi"});
+    for (k, x) in extra.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    v.to_string()
+}
+
+fn agy_stop(extra: Value) -> String {
+    let mut base = json!({"executionNum": 0, "terminationReason": "NO_TOOL_CALL",
+        "error": "", "fullyIdle": true, "continuationActive": false});
+    for (k, x) in extra.as_object().unwrap() {
+        base[k] = x.clone();
+    }
+    agy_payload("Stop", base)
+}
+
+/// The text of the one system message an Antigravity hook injected, in the nested shape.
+fn injected(o: &Out) -> String {
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|_| panic!("{o:?}"));
+    let steps = v["injectSteps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "{v}");
+    assert!(v.get("systemMessage").is_none(), "flat shape: {v}");
+    steps[0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn antigravity_pre_invocation_injects_new_mail_once() {
+    let home = TempDir::new();
+    let session = SessionId::new();
+    let server = grok_server(urgent_item(), session, "monitor").await;
+    write_session_for(&home.0, session, &server, "p", "antigravity");
+    let args = ["user-prompt-submit", "--harness", "antigravity"];
+    let pre = agy_payload(
+        "PreInvocation",
+        json!({"invocationNum": 0, "initialNumSteps": 1}),
+    );
+
+    let o = agy_hook(&home.0, &args, &pre).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(injected(&o).contains("prod down"), "{o:?}");
+    // Injected steps stay in the conversation: the same mail is never injected again.
+    let o = agy_hook(&home.0, &args, &pre).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+}
+
+#[tokio::test]
+async fn antigravity_stop_continues_on_urgent_mail_unless_continuing() {
+    let home = TempDir::new();
+    let session = SessionId::new();
+    let server = grok_server(urgent_item(), session, "monitor").await;
+    write_session_for(&home.0, session, &server, "p", "antigravity");
+    let args = ["stop", "--harness", "antigravity"];
+
+    // A continuation an earlier Stop hook asked for never continues again.
+    let snake = {
+        let mut v: Value = serde_json::from_str(&agy_stop(json!({}))).unwrap();
+        v.as_object_mut().unwrap().remove("continuationActive");
+        v["continuation_active"] = json!(true);
+        v.to_string()
+    };
+    for payload in [agy_stop(json!({"continuationActive": true})), snake] {
+        let o = agy_hook(&home.0, &args, &payload).await;
+        assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{payload}");
+    }
+
+    let o = agy_hook(&home.0, &args, &agy_stop(json!({}))).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["decision"], "continue", "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("prod down"), "{v}");
+}
+
+#[tokio::test]
+async fn antigravity_asks_for_the_watcher_once_per_gap() {
+    let home = TempDir::new();
+    let session = SessionId::new();
+    let down = grok_server(json!([]), session, "none").await;
+    let path = write_session_for(&home.0, session, &down, "p", "antigravity");
+    let args = ["user-prompt-submit", "--harness", "antigravity"];
+    let pre = agy_payload("PreInvocation", json!({"invocationNum": 0}));
+
+    let o = agy_hook(&home.0, &args, &pre).await;
+    let text = injected(&o);
+    assert!(
+        text.contains(&format!("axl watch --once --session {session}")),
+        "{text}"
+    );
+    assert!(text.contains("run_command"), "{text}");
+    // Asked once: the next model call of the same gap is not.
+    let o = agy_hook(&home.0, &args, &pre).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+
+    // A watcher came up: nothing, and the gap is over.
+    let up = grok_server(json!([]), session, "monitor").await;
+    write_session_for(&home.0, session, &up, "p", "antigravity");
+    let o = agy_hook(&home.0, &args, &pre).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+    // Its `--once` run completed (the watcher is gone): asked again.
+    std::fs::write(
+        &path,
+        std::fs::read_to_string(&path).unwrap().replace(&up, &down),
+    )
+    .unwrap();
+    let o = agy_hook(&home.0, &args, &pre).await;
+    assert!(injected(&o).contains("axl watch --once"), "{o:?}");
+}
+
+#[tokio::test]
+async fn antigravity_session_start_prints_nothing_and_other_harness_hooks_stay_silent() {
+    let home = TempDir::new();
+    let session = SessionId::new();
+    let server = grok_server(urgent_item(), session, "none").await;
+    write_session_for(&home.0, session, &server, "p", "antigravity");
+    let start = agy_payload("SessionStart", json!({}));
+    let o = agy_hook(
+        &home.0,
+        &["session-start", "--harness", "antigravity"],
+        &start,
+    )
+    .await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+    // Claude Code's and Gemini CLI's hooks, should Antigravity run them: silent.
+    write_session_for(&home.0, session, &server, "p", "claude-code");
+    for args in [
+        vec!["session-start"],
+        vec!["stop"],
+        vec!["user-prompt-submit", "--harness", "gemini"],
+    ] {
+        let o = agy_hook(&home.0, &args, &agy_stop(json!({}))).await;
+        assert_eq!(
+            (o.code, o.stdout.as_str(), o.stderr.as_str()),
+            (0, "", ""),
+            "{args:?}"
+        );
+    }
+}
+
+/// When no bridge is up the process tree, the hook finds the live Antigravity bridge that
+/// recorded its conversation; a bridge of another conversation is never used.
+#[tokio::test]
+async fn antigravity_falls_back_to_the_conversation() {
+    let home = TempDir::new();
+    let session = SessionId::new();
+    let server = grok_server(urgent_item(), session, "monitor").await;
+    // A live process that is not this hook's ancestor holds the bridge's session file.
+    let mut other = Command::new("sleep").arg("30").spawn().unwrap();
+    let path = axle::bridge::session_file::path(&home.0, other.id());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let write = |conversation: &str| {
+        std::fs::write(
+            &path,
+            json!({"session_id": session, "project_key": "p", "server_url": server,
+                "harness": "antigravity", "harness_session": conversation})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let args = ["user-prompt-submit", "--harness", "antigravity"];
+    let pre = agy_payload("PreInvocation", json!({}));
+
+    write("another-conversation");
+    let o = agy_hook(&home.0, &args, &pre).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+
+    write("conv-1");
+    let o = agy_hook(&home.0, &args, &pre).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(injected(&o).contains("prod down"), "{o:?}");
 }

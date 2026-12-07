@@ -588,6 +588,14 @@ The step is split, by owner decision (see "Store changes").
     Cursor), and instructions in `~/.grok/rules/axle.md` (Grok drops SessionStart output).
   - *Antigravity:* `.agents/hooks.json` (SessionStart, PreInvocation, Stop), plus
     `~/.gemini/config/*` kept apart from Gemini CLI, and a one-shot background command.
+    As built (axl-8dda2b43): global hooks as the named `axle` entry of
+    `~/.gemini/config/hooks.json`, MCP in `~/.gemini/config/mcp_config.json`, the rule in
+    `~/.gemini/config/rules/axle.md` (`trigger: always_on`). PreInvocation injects new mail
+    (`injectSteps`, nested `systemMessage`) and asks for `axl watch --once` when no watcher
+    holds the lease; Stop continues (`decision: continue`) on urgent mail unless
+    `continuationActive`. Identity is the process tree, with the conversation id the bridge
+    records from `ANTIGRAVITY_CONVERSATION_ID` as the tie-breaker and fallback. Live-checked
+    with agy 1.5.25 and the App 2.38.0.
 - **Minimum:** Gemini 0.55.0, Cursor 3.0.0, Grok 1.0.0, Antigravity 1.0.0.
 - **Risks:**
   - The watcher exists only after the agent starts it, so a fresh session is unreachable
