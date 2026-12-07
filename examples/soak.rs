@@ -1852,18 +1852,44 @@ fn write_summary(args: &Args, steps: &[Value]) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+/// The first `key: value` line's value in a `/proc` file such as `/proc/cpuinfo`.
+fn proc_field(path: &str, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        (k.trim() == key).then(|| v.trim().to_string())
+    })
+}
+
 fn machine() -> Value {
     let sysctl = |k: &str| {
         std::process::Command::new("sysctl")
             .args(["-n", k])
             .output()
             .ok()
+            .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let (cpu, mem_bytes) = if cfg!(target_os = "linux") {
+        (
+            proc_field("/proc/cpuinfo", "model name"),
+            // `MemTotal:       14302432 kB`
+            proc_field("/proc/meminfo", "MemTotal").and_then(|v| {
+                let kb = v.trim_end_matches("kB").trim().parse::<u64>().ok()?;
+                Some(kb * 1024)
+            }),
+        )
+    } else {
+        (
+            sysctl("machdep.cpu.brand_string"),
+            sysctl("hw.memsize").and_then(|s| s.parse::<u64>().ok()),
+        )
     };
     json!({
-        "cpu": sysctl("machdep.cpu.brand_string"),
+        "cpu": cpu,
         "cores": std::thread::available_parallelism().map(|n| n.get()).ok(),
-        "mem_bytes": sysctl("hw.memsize").and_then(|s| s.parse::<u64>().ok()),
+        "mem_bytes": mem_bytes,
         "os": std::env::consts::OS,
     })
 }
