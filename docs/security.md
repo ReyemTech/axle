@@ -298,6 +298,9 @@ gh attestation verify axle-mcp-x86_64-unknown-linux-gnu.tar.xz -R ReyemTech/axle
 gh attestation verify oci://ghcr.io/reyemtech/axle:X.Y.Z -R ReyemTech/axle
 ```
 
+- **Helm chart.** The chart is signed keyless with cosign; verify it with
+  `cosign verify ghcr.io/reyemtech/charts/axle:X.Y.Z` as
+  [the Kubernetes guide](deploy/kubernetes.md#verify-the-chart-signature) shows.
 - **SBOM.** Each GitHub Release has a CycloneDX SBOM of the crate's dependencies,
   `axle-mcp.cdx.xml`. The image index also holds BuildKit's SBOM and provenance:
   `docker buildx imagetools inspect ghcr.io/reyemtech/axle:X.Y.Z --format '{{ json .SBOM }}'`.

@@ -1,6 +1,9 @@
 # Run on Kubernetes
 
-The Helm chart is published as an OCI artifact next to the image. It runs Axle as a single
+[![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/axle)](https://artifacthub.io/packages/search?repo=axle)
+
+The Helm chart is published as an OCI artifact next to the image and listed on
+[Artifact Hub](https://artifacthub.io/packages/search?repo=axle). It runs Axle as a single
 replica with SQLite on a PVC or an external Postgres. Every value is documented in the
 [chart README](../../deploy/helm/axle/README.md), [values.yaml](../../deploy/helm/axle/values.yaml)
 and [values.schema.json](../../deploy/helm/axle/values.schema.json).
@@ -28,6 +31,21 @@ kubectl exec -n axle deploy/axle -- axl token create --label laptop
 ```
 
 `deploy/axle` assumes the release name `axle`; the install notes print the exact name.
+
+### Verify the chart signature
+
+Each released chart is signed keyless with [cosign](https://docs.sigstore.dev/cosign/) by the
+release workflow (no key to download: the signature's certificate names the workflow, and
+the signature is recorded in Sigstore's public Rekor log). Check it before you install, with
+cosign v3 or later (the release signs in the Sigstore bundle format cosign v3 uses):
+
+```sh
+cosign verify ghcr.io/reyemtech/charts/axle:X.Y.Z \
+  --certificate-identity-regexp '^https://github\.com/ReyemTech/axle/\.github/workflows/docker\.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Charts published before this signing was added (0.1.13 and earlier) carry no signature.
 
 ## Values summary
 
