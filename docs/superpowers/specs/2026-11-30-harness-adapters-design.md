@@ -668,6 +668,14 @@ The step is split, by owner decision (see "Store changes").
     - The gateway receiver Concord uses (`openclaw gateway call agent`, with a pointer and
       an idempotency key) is recorded in the research for when OpenClaw adds a
       per-request id. It is not built now.
+    - As built (axl-3a031bcf): the config is found through `$OPENCLAW_CONFIG_PATH`, else
+      `openclaw.json` in `$OPENCLAW_STATE_DIR` / `~/.openclaw[-<profile>]`
+      (`$OPENCLAW_HOME` replaces home). The JSON5 file is edited in place on the shared
+      JSONC CST, whose parser (jsonc-parser 0.34) accepts JSON5, so comments survive
+      instead of being lost; a file it rejects is a manual step. Current OpenClaw docs
+      (checked 2026-12-06) say the gateway starts a stdio MCP process per OpenClaw session,
+      not one for every agent, but still pass the process no agent, session or request id
+      and offer no wake path, so it stays pull only.
   - *OpenHands:* each conversation gets its own session from the tool, so it is not
     pull-only. Wake through `POST /api/conversations/<id>/events {run:true}` is an
     **inferred** option. Concord does not use it, so it is checked live before it is built.

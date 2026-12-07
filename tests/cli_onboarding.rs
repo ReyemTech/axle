@@ -960,6 +960,10 @@ async fn full_home(srv: &Server) -> TempHome {
         .write(
             ".config/devin/config.json",
             "{\n  \"permissions\": {}\n}\n",
+        )
+        .write(
+            ".openclaw/openclaw.json",
+            "// openclaw\n{\n  gateway: { port: 18789 },\n}\n",
         );
     connect(&home, srv).await;
     home
