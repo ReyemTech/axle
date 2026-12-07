@@ -1049,6 +1049,8 @@ struct BoardPage {
     nav: &'static str,
     /// Projects represented by unacknowledged board work, plus the selected empty project.
     board_projects: Vec<ProjectOption>,
+    /// Whether htmx should replace the existing switcher out of band.
+    project_switcher_oob: bool,
     /// Every project remains available when creating a task.
     projects: Vec<ProjectOption>,
     /// The filtered project's id (for the autonomy chip's re-fetch URL).
@@ -1119,11 +1121,15 @@ pub async fn board_autonomy(
 }
 
 #[derive(Template)]
-#[template(path = "_columns.html")]
+#[template(path = "board_columns.html")]
 struct ColumnsFragment {
     csrf: Option<String>,
     columns: Vec<ColumnView>,
     ack_back: String,
+    board_projects: Vec<ProjectOption>,
+    filter: Option<String>,
+    priority: Option<&'static str>,
+    project_switcher_oob: bool,
 }
 
 #[derive(Deserialize)]
@@ -1948,6 +1954,7 @@ pub async fn board(
         pulse: Some(pulse_counts(&state).await?),
         nav: "board",
         board_projects,
+        project_switcher_oob: false,
         projects,
         filter: filter.map(|p| p.id.to_string()),
         priority: scope.priority.map(|p| p.as_str()),
@@ -1978,10 +1985,15 @@ pub async fn board_columns(
     let expand = Expand::parse(q.expand.as_deref());
     let compact = compact(&state, &headers).await;
     let columns = columns(&state, &mut labels, scope, &expand, compact).await?;
+    let board_projects = board_project_options(&state, &labels, scope.project).await?;
     html(&ColumnsFragment {
         csrf: Some(session.csrf),
         columns,
         ack_back: board_href(scope, &[]),
+        board_projects,
+        filter: scope.project.map(|p| p.to_string()),
+        priority: scope.priority.map(|p| p.as_str()),
+        project_switcher_oob: true,
     })
 }
 

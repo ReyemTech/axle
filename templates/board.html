@@ -3,15 +3,7 @@
 {% block content %}
 {% include "_needs_you.html" %}
 <div class="board-bar">
-  <form class="board-project-switcher" action="/ui/board" method="get">
-    <label class="visually-hidden" for="board-project">Project</label>
-    <select id="board-project" name="project" data-board-project>
-      <option value=""{% if filter.is_none() %} selected{% endif %}>All projects</option>
-      {% for p in board_projects %}<option value="{{ p.id }}" title="{{ p.key }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>{% endfor %}
-    </select>
-    {% if let Some(pr) = priority %}<input type="hidden" name="priority" value="{{ pr }}">{% endif %}
-    <button class="secondary" type="submit">Go</button>
-  </form>
+  {% include "_board_project_switcher.html" %}
   <span id="autonomy-chip" hx-get="/ui/board/autonomy{% if let Some(f) = filter %}?project={{ f }}{% endif %}" hx-trigger="sse:overview delay:300ms, every 30s" hx-swap="innerHTML">{% include "_autonomy_chip.html" %}</span>
   <nav class="segmented density" aria-label="Card view">
     <a href="{{ detailed_href }}" data-density-link{% if !compact %} aria-current="true"{% endif %}>Detailed</a>
