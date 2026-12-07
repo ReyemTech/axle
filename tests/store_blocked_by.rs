@@ -650,3 +650,60 @@ store_matrix!(
         assert_eq!(env.unblocked_events(waiter.id).await.len(), 1);
     }
 );
+
+store_matrix!(
+    a_refused_cycle_keeps_the_pairs_existing_link,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.task("a", &[]).await;
+        let b = env.task("b", &[]).await;
+        let c = env.task("c", &[a.id]).await;
+        // A and B are related; B is blocked by A through C (B -> C -> A).
+        env.relate(a.id, &[(b.id, LinkKind::Relates)], &[])
+            .await
+            .unwrap();
+        env.relate(b.id, &[(c.id, LinkKind::BlockedBy)], &[])
+            .await
+            .unwrap();
+        let pair = |links: Vec<axle::domain::TaskLink>| {
+            links
+                .into_iter()
+                .find(|l| l.other(a.id) == b.id)
+                .map(|l| (l.task_id, l.target_id, l.kind, l.created_at))
+        };
+        let before = pair(env.store.task_links(a.id).await.unwrap());
+        assert_eq!(
+            before.map(|p| (p.0, p.1, p.2)),
+            Some((a.id, b.id, LinkKind::Relates))
+        );
+        let a_before = env.store.get_task(a.id).await.unwrap().unwrap();
+
+        // "A blocked-by B" would close A -> B -> C -> A: refused, and the relates link
+        // between A and B is still there, unchanged.
+        let err = env
+            .relate(a.id, &[(b.id, LinkKind::BlockedBy)], &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TaskError::BlockCycle(t) if t == b.id),
+            "{err:?}"
+        );
+        assert_eq!(pair(env.store.task_links(a.id).await.unwrap()), before);
+        // The same link through the alias, written from B's side ("B blocks A").
+        let err = env
+            .relate(b.id, &[(a.id, LinkKind::Blocks)], &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TaskError::BlockCycle(t) if t == b.id),
+            "{err:?}"
+        );
+        assert_eq!(pair(env.store.task_links(a.id).await.unwrap()), before);
+        assert_eq!(pair(env.store.task_links(b.id).await.unwrap()), before);
+        // Nothing else moved: no version bump, no event, A still claimable.
+        let a_after = env.store.get_task(a.id).await.unwrap().unwrap();
+        assert_eq!(a_after.version, a_before.version);
+        assert!(env.unsatisfied(a.id).await.is_empty());
+        assert_eq!(env.unsatisfied(b.id).await, [c.id]);
+    }
+);

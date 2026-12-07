@@ -13,6 +13,7 @@ use super::common::{begin, insert_event, parse_text, task_from, task_lock, trans
 
 /// Whether `blocker` is blocked by `task`, directly or through other tasks (`blocked-by`
 /// links, at most `BLOCKER_DEPTH` deep): a link `task blocked-by blocker` would close a cycle.
+/// The pair's own link `blocker blocked-by task` is not followed: the new link replaces it.
 /// Under `TASK_LOCK`, so it sees every committed link and none is being written.
 async fn blocks_through(
     conn: &mut PgConnection,
@@ -25,7 +26,7 @@ async fn blocks_through(
              UNION
              SELECT l.target_id, chain.depth + 1 FROM chain
                JOIN task_links l ON l.task_id = chain.id AND l.kind = 'blocked-by'
-              WHERE chain.depth < $3)
+              WHERE chain.depth < $3 AND NOT (l.task_id = $1 AND l.target_id = $2))
          SELECT EXISTS (SELECT 1 FROM chain WHERE id = $2)",
     )
     .bind(blocker.as_uuid())
@@ -94,6 +95,8 @@ impl PostgresStore {
                 .fetch_optional(&mut *tx)
                 .await?;
             if exists.is_none() {
+                // Earlier additions and removals may have written: undo them.
+                tx.rollback().await?;
                 return Ok(Related::UnknownTarget(*target));
             }
             // `blocks` is stored as the target's `blocked-by` link.
@@ -123,14 +126,16 @@ impl PostgresStore {
                     .execute(&mut *tx)
                     .await?;
             }
+            // Refused before the pair's old link is touched: a refusal writes nothing.
+            if kind == LinkKind::BlockedBy && blocks_through(&mut tx, to, from).await? {
+                tx.rollback().await?;
+                return Ok(Related::Cycle(to));
+            }
             sqlx::query(UNLINK)
                 .bind(id)
                 .bind(target.as_uuid())
                 .execute(&mut *tx)
                 .await?;
-            if kind == LinkKind::BlockedBy && blocks_through(&mut tx, to, from).await? {
-                return Ok(Related::Cycle(to));
-            }
             sqlx::query(
                 "INSERT INTO task_links (task_id, target_id, kind, created_at)
                  VALUES ($1, $2, $3, $4)",
@@ -166,6 +171,7 @@ impl PostgresStore {
             .fetch_one(&mut *tx)
             .await?;
             if n > i64::from(req.max_links) {
+                tx.rollback().await?;
                 return Ok(Related::TooMany(t));
             }
         }

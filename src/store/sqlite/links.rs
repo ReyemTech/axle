@@ -12,6 +12,7 @@ use super::common::{insert_event, task_from, transition_in, ts, uuid_of};
 
 /// Whether `blocker` is blocked by `task`, directly or through other tasks (`blocked-by`
 /// links, at most `BLOCKER_DEPTH` deep): a link `task blocked-by blocker` would close a cycle.
+/// The pair's own link `blocker blocked-by task` is not followed: the new link replaces it.
 async fn blocks_through(
     conn: &mut SqliteConnection,
     in_scope: &str,
@@ -25,7 +26,7 @@ async fn blocks_through(
              SELECT l.target_id, chain.depth + 1 FROM chain
                JOIN task_links l ON l.scope_id = ?1 AND l.task_id = chain.id
                                 AND l.kind = 'blocked-by'
-              WHERE chain.depth < ?4)
+              WHERE chain.depth < ?4 AND NOT (l.task_id = ?2 AND l.target_id = ?3))
          SELECT EXISTS (SELECT 1 FROM chain WHERE id = ?3)",
     )
     .bind(in_scope)
@@ -97,6 +98,8 @@ impl SqliteStore {
                     .fetch_optional(&mut *tx)
                     .await?;
             if exists.is_none() {
+                // Earlier additions and removals may have written: undo them.
+                tx.rollback().await?;
                 return Ok(Related::UnknownTarget(*target));
             }
             // `blocks` is stored as the target's `blocked-by` link.
@@ -119,15 +122,17 @@ impl SqliteStore {
             if same.is_some() {
                 continue;
             }
+            // Refused before the pair's old link is touched: a refusal writes nothing.
+            if kind == LinkKind::BlockedBy && blocks_through(&mut tx, in_scope, to, from).await? {
+                tx.rollback().await?;
+                return Ok(Related::Cycle(to));
+            }
             sqlx::query(UNLINK)
                 .bind(in_scope)
                 .bind(&id)
                 .bind(&target_s)
                 .execute(&mut *tx)
                 .await?;
-            if kind == LinkKind::BlockedBy && blocks_through(&mut tx, in_scope, to, from).await? {
-                return Ok(Related::Cycle(to));
-            }
             sqlx::query(
                 "INSERT INTO task_links (scope_id, task_id, target_id, kind,
                                          created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -166,6 +171,7 @@ impl SqliteStore {
             .fetch_one(&mut *tx)
             .await?;
             if n > i64::from(req.max_links) {
+                tx.rollback().await?;
                 return Ok(Related::TooMany(t));
             }
         }
