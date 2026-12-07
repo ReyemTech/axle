@@ -759,3 +759,215 @@ async fn task_line_follows_the_usage_display_setting() {
         "{text:?}"
     );
 }
+
+// ---------------------------------------------------------------- year heatmap
+// The test clock is Fri 2026-11-27 09:00 UTC: the grid runs from Mon 2025-11-24 to Sun
+// 2026-11-29, and Sat 28 and Sun 29 are after today.
+
+/// The heatmap cell for `day`: its level class and its `title`.
+fn heat_cell(page: &Page, day: &str) -> (String, String) {
+    let html = page.html();
+    let sel = Selector::parse(&format!(
+        "section.usage-heat a.heat-cell[href*=\"from={day}&to={day}\"]"
+    ))
+    .unwrap();
+    let cell = html
+        .select(&sel)
+        .next()
+        .unwrap_or_else(|| panic!("cell {day}"));
+    let level = cell
+        .value()
+        .classes()
+        .find(|c| c.starts_with("heat-") && *c != "heat-cell")
+        .unwrap()
+        .to_string();
+    let title = cell.value().attr("title").unwrap().to_string();
+    assert_eq!(cell.value().attr("aria-label"), Some(title.as_str()));
+    (level, title)
+}
+
+#[tokio::test]
+async fn heatmap_shape_labels_and_empty_state() {
+    let app = app().await;
+    let page = app.get("/ui/usage").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let html = page.html();
+    assert_eq!(
+        page.texts("section.usage-heat h2.section-title"),
+        ["Last 12 months"]
+    );
+    let grid = Selector::parse("section.usage-heat .heat-grid[role=group][aria-label]").unwrap();
+    assert_eq!(html.select(&grid).count(), 1);
+
+    // 7 weekday rows of 53 week columns, Monday first.
+    let rows = Selector::parse(".heat-grid .heat-row").unwrap();
+    let cells = Selector::parse(".heat-cell").unwrap();
+    let rows: Vec<_> = html.select(&rows).collect();
+    assert_eq!(rows.len(), 7);
+    for r in &rows {
+        assert_eq!(r.select(&cells).count(), 53);
+    }
+    assert_eq!(
+        page.texts(".heat-grid .heat-weekday"),
+        ["Mon", "", "Wed", "", "Fri", "", ""]
+    );
+    let months: Vec<String> = page.texts(".heat-grid .heat-month");
+    assert_eq!(months.len(), 53);
+    let named: Vec<&str> = months
+        .iter()
+        .map(String::as_str)
+        .filter(|m| !m.is_empty())
+        .collect();
+    assert_eq!(
+        named,
+        [
+            "Dec", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov"
+        ]
+    );
+    // Mon 2025-12-01 starts the second week.
+    assert_eq!(months[1], "Dec");
+
+    // Saturday and Sunday of this week are after today: placeholders, not links.
+    let future = Selector::parse(".heat-grid span.heat-cell.heat-future").unwrap();
+    let future: Vec<_> = html.select(&future).collect();
+    assert_eq!(future.len(), 2);
+    assert!(future.iter().all(|c| c.value().attr("href").is_none()));
+    let links = Selector::parse(".heat-grid a.heat-cell").unwrap();
+    assert_eq!(html.select(&links).count(), 7 * 53 - 2);
+
+    // No usage: every day is level 0, and a note says so.
+    let zero = Selector::parse(".heat-grid a.heat-cell.heat-0").unwrap();
+    assert_eq!(html.select(&zero).count(), 7 * 53 - 2);
+    assert_eq!(
+        page.texts("section.usage-heat .heat-summary"),
+        ["No usage in the last 12 months."]
+    );
+    assert_eq!(
+        heat_cell(&page, "2026-11-27"),
+        ("heat-0".into(), "Fri 27 Nov 2026: no usage".into())
+    );
+    let legend: Vec<String> = page
+        .texts("section.usage-heat .heat-legend span")
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect();
+    assert_eq!(legend, ["Less", "More"]);
+}
+
+#[tokio::test]
+async fn heatmap_levels_titles_and_links() {
+    let app = app().await;
+    let a = app
+        .agent("github.com/acme/infra", "mac", "claude-code")
+        .await;
+    // 1M, 2M, 3M and 4M input tokens at $4/M: one day per quartile.
+    for (i, day) in ["2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27"]
+        .iter()
+        .enumerate()
+    {
+        let n = (i as i64 + 1) * 1_000_000;
+        app.report(
+            &a,
+            &format!("k{i}"),
+            "claude-opus-5-5",
+            "api",
+            (n, 0),
+            &format!("{day}T08:00:00Z"),
+        )
+        .await;
+    }
+    let project = a.agent.project_id.unwrap().to_string();
+
+    // The range filter does not narrow the heatmap; the project filter is kept in its links.
+    let page = app
+        .get(&format!("/ui/usage?range=today&project={project}"))
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(
+        heat_cell(&page, "2026-11-24"),
+        (
+            "heat-1".into(),
+            "Tue 24 Nov 2026: 1.00M tokens, $4.00".into()
+        )
+    );
+    assert_eq!(heat_cell(&page, "2026-11-25").0, "heat-2");
+    assert_eq!(heat_cell(&page, "2026-11-26").0, "heat-3");
+    assert_eq!(
+        heat_cell(&page, "2026-11-27"),
+        (
+            "heat-4".into(),
+            "Fri 27 Nov 2026: 4.00M tokens, $16.00".into()
+        )
+    );
+    assert_eq!(heat_cell(&page, "2026-11-23").0, "heat-0");
+    assert_eq!(
+        page.texts("section.usage-heat .heat-summary"),
+        ["10.00M tokens \u{b7} 4 active days \u{b7} busiest Fri 27 Nov 2026 (4.00M tokens)"]
+    );
+    let html = page.html();
+    let link = Selector::parse(&format!(
+        "a.heat-cell[href=\"/ui/usage?range=custom&from=2026-11-27&to=2026-11-27&project={project}\"]"
+    ))
+    .unwrap();
+    assert_eq!(html.select(&link).count(), 1);
+
+    // A day's link shows that day.
+    let day = app
+        .get(&format!(
+            "/ui/usage?range=custom&from=2026-11-25&to=2026-11-25&project={project}"
+        ))
+        .await;
+    assert_eq!(day.table().len(), 1);
+    assert_eq!(day.table()[0][2], "2.00M");
+}
+
+#[tokio::test]
+async fn heatmap_follows_the_project_filter() {
+    let app = app().await;
+    let infra = app
+        .agent("github.com/acme/infra", "mac", "claude-code")
+        .await;
+    let web = app.agent("github.com/acme/web", "mac", "claude-code").await;
+    app.report(
+        &infra,
+        "i1",
+        "claude-opus-5-5",
+        "api",
+        (1_000, 0),
+        "2026-11-26T08:00:00Z",
+    )
+    .await;
+    app.report(
+        &web,
+        "w1",
+        "claude-opus-5-5",
+        "api",
+        (1_000, 0),
+        "2026-11-25T08:00:00Z",
+    )
+    .await;
+
+    let page = app.get("/ui/usage").await;
+    assert_eq!(heat_cell(&page, "2026-11-25").0, "heat-1");
+    assert_eq!(heat_cell(&page, "2026-11-26").0, "heat-1");
+
+    let infra_id = infra.agent.project_id.unwrap();
+    let page = app
+        .get(&format!(
+            "/ui/usage?project={infra_id}&agent={}",
+            infra.agent.id
+        ))
+        .await;
+    assert_eq!(
+        heat_cell(&page, "2026-11-25"),
+        ("heat-0".into(), "Wed 25 Nov 2026: no usage".into())
+    );
+    assert_eq!(heat_cell(&page, "2026-11-26").0, "heat-1");
+    let html = page.html();
+    let link = Selector::parse(&format!(
+        "a.heat-cell[href=\"/ui/usage?range=custom&from=2026-11-26&to=2026-11-26&project={infra_id}&agent={}\"]",
+        infra.agent.id
+    ))
+    .unwrap();
+    assert_eq!(html.select(&link).count(), 1);
+}

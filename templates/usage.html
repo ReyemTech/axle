@@ -82,6 +82,26 @@
   <div class="counter" data-total="cost"><dt class="label">API-equivalent cost</dt><dd class="value" title="{{ totals.cost.exact }}">{{ totals.cost.short }}</dd></div>
   <div class="counter" data-total="subscription"><dt class="label">Of which subscription (est.)</dt><dd class="value" title="{{ totals.subscription.exact }}">{{ totals.subscription.short }}</dd></div>
 </dl>
+<section class="usage-heat" aria-labelledby="usage-heat-title">
+<div class="section-head">
+  <h2 class="section-title" id="usage-heat-title">Last 12 months</h2>
+  <span class="muted">tokens per UTC day, shaded by quartile; ignores the range; select a day to show it</span>
+</div>
+{% if let Some(s) = heat.summary %}
+<p class="heat-summary">{{ s }}</p>
+{% else %}
+<p class="heat-summary empty">No usage in the last 12 months.</p>
+{% endif %}
+<div class="heat-scroll">
+<div class="heat-grid" role="group" aria-label="Tokens per day, last 12 months">
+  <div class="heat-months" aria-hidden="true"><span class="heat-corner"></span>{% for m in heat.months %}<span class="heat-month">{{ m }}</span>{% endfor %}</div>
+  {% for r in heat.rows %}
+  <div class="heat-row"><span class="heat-weekday" aria-hidden="true">{{ r.label }}</span>{% for c in r.cells %}{% if let Some(l) = c.level %}<a class="heat-cell heat-{{ l }}" href="{{ c.href }}" title="{{ c.label }}" aria-label="{{ c.label }}"></a>{% else %}<span class="heat-cell heat-future" aria-hidden="true"></span>{% endif %}{% endfor %}</div>
+  {% endfor %}
+</div>
+</div>
+<p class="heat-legend"><span>Less</span><span class="heat-cell heat-0"></span><span class="heat-cell heat-1"></span><span class="heat-cell heat-2"></span><span class="heat-cell heat-3"></span><span class="heat-cell heat-4"></span><span>More</span></p>
+</section>
 <div class="section-head">
   <h2 class="section-title">By {{ group_label|lower }}</h2>
   <span class="muted">most expensive first; rows with no price last</span>

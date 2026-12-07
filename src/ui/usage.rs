@@ -1,7 +1,7 @@
 //! The Usage page: token use and its API-equivalent cost over a range, with filters, a
-//! breakdown by one dimension and a per-day (per-hour for Today) list. All state is in the
-//! query string, so a view can be bookmarked. A filter value that names nothing gives an empty
-//! table, never an error; only a malformed custom date is a 422.
+//! breakdown by one dimension, a per-day (per-hour for Today) list and a heatmap of the last 12
+//! months. All state is in the query string, so a view can be bookmarked. A filter value that
+//! names nothing gives an empty table, never an error; only a malformed custom date is a 422.
 
 use std::collections::BTreeSet;
 
@@ -350,6 +350,181 @@ pub struct TimeRow {
     pub share: String,
 }
 
+// ---------------------------------------------------------------- year heatmap
+
+/// Weeks the heatmap shows, ending with the current UTC week.
+const HEAT_WEEKS: i64 = 53;
+
+/// One day of the heatmap.
+pub struct HeatCell {
+    /// 0 = no usage, 1..=4 = quartile of the non-zero daily token totals; `None`: after today.
+    pub level: Option<u8>,
+    /// "Tue 3 Dec 2026: 1.20M tokens, $4.10".
+    pub label: String,
+    pub href: String,
+}
+
+/// One weekday row (Monday first): its label (Mon, Wed, Fri, else empty) and one cell a week.
+pub struct HeatRow {
+    pub label: &'static str,
+    pub cells: Vec<HeatCell>,
+}
+
+pub struct Heatmap {
+    /// One label per week column: the month whose 1st falls in that week, else empty.
+    pub months: Vec<String>,
+    pub rows: Vec<HeatRow>,
+    /// "1.24M tokens · 42 active days · busiest Tue 3 Dec 2026 (120k tokens)"; `None`: no usage.
+    pub summary: Option<String>,
+}
+
+/// The first and the last day of the heatmap: Monday 52 weeks before this week's Monday,
+/// and this week's Sunday.
+fn heat_days(today: Date) -> (Date, Date) {
+    let monday = today - Duration::days(i64::from(today.weekday().number_days_from_monday()));
+    (
+        monday - Duration::weeks(HEAT_WEEKS - 1),
+        monday + Duration::days(6),
+    )
+}
+
+fn heat_day_label(d: Date) -> String {
+    d.format(format_description!(
+        "[weekday repr:short] [day padding:none] [month repr:short] [year]"
+    ))
+    .unwrap_or_else(|_| d.to_string())
+}
+
+/// The token totals at the 25th, 50th and 75th percentile (nearest rank) of `nonzero`, sorted.
+fn quartiles(nonzero: &[f64]) -> [f64; 3] {
+    let at = |p: f64| {
+        let n = nonzero.len();
+        let i = ((p * n as f64).ceil() as usize).clamp(1, n) - 1;
+        nonzero[i]
+    };
+    [at(0.25), at(0.5), at(0.75)]
+}
+
+fn level(v: f64, q: &[f64; 3]) -> u8 {
+    if v <= 0.0 {
+        0
+    } else if v <= q[0] {
+        1
+    } else if v <= q[1] {
+        2
+    } else if v <= q[2] {
+        3
+    } else {
+        4
+    }
+}
+
+/// The heatmap from per-day rows (`UsageGroup::Day`) over `heat_days(today)`; `link` is the
+/// query string of the page's other filters, without a range.
+fn heatmap(rows: &[UsageRow], today: Date, link: &[(&str, String)]) -> Heatmap {
+    let by_day: std::collections::HashMap<&str, &UsageRow> = rows
+        .iter()
+        .filter_map(|r| r.key.as_deref().map(|k| (k, r)))
+        .collect();
+    let (first, _) = heat_days(today);
+    let day_at = |week: i64, weekday: i64| first + Duration::days(week * 7 + weekday);
+
+    let mut nonzero: Vec<f64> = rows.iter().map(tokens).filter(|t| *t > 0.0).collect();
+    nonzero.sort_by(f64::total_cmp);
+    let q = if nonzero.is_empty() {
+        [0.0; 3]
+    } else {
+        quartiles(&nonzero)
+    };
+
+    let zero = UsageRow::default();
+    let mut total = 0.0;
+    let mut active = 0;
+    let mut busiest: Option<(Date, f64)> = None;
+    let rows = (0..7)
+        .map(|weekday| HeatRow {
+            label: match weekday {
+                0 => "Mon",
+                2 => "Wed",
+                4 => "Fri",
+                _ => "",
+            },
+            cells: (0..HEAT_WEEKS)
+                .map(|week| {
+                    let d = day_at(week, weekday);
+                    let day = d.to_string();
+                    if d > today {
+                        return HeatCell {
+                            level: None,
+                            label: String::new(),
+                            href: String::new(),
+                        };
+                    }
+                    let r = by_day.get(day.as_str()).copied().unwrap_or(&zero);
+                    let t = tokens(r);
+                    let label = if r.requests == 0 && t <= 0.0 {
+                        format!("{}: no usage", heat_day_label(d))
+                    } else {
+                        format!(
+                            "{}: {} tokens, {}",
+                            heat_day_label(d),
+                            compact(t),
+                            cost_text(r)
+                        )
+                    };
+                    if t > 0.0 {
+                        total += t;
+                        active += 1;
+                        if busiest.is_none_or(|(_, b)| t > b) {
+                            busiest = Some((d, t));
+                        }
+                    }
+                    let mut pairs: Vec<(&str, &str)> = vec![
+                        ("range", "custom"),
+                        ("from", day.as_str()),
+                        ("to", day.as_str()),
+                    ];
+                    pairs.extend(link.iter().map(|(k, v)| (*k, v.as_str())));
+                    HeatCell {
+                        level: Some(level(t, &q)),
+                        label,
+                        href: format!(
+                            "/ui/usage?{}",
+                            serde_urlencoded::to_string(&pairs).unwrap_or_default()
+                        ),
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    let months = (0..HEAT_WEEKS)
+        .map(|week| {
+            (0..7)
+                .map(|weekday| day_at(week, weekday))
+                .find(|d| d.day() == 1)
+                .map(|d| {
+                    d.format(format_description!("[month repr:short]"))
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let summary = busiest.map(|(d, t)| {
+        format!(
+            "{} tokens \u{b7} {active} active {} \u{b7} busiest {} ({} tokens)",
+            compact(total),
+            if active == 1 { "day" } else { "days" },
+            heat_day_label(d),
+            compact(t)
+        )
+    });
+    Heatmap {
+        months,
+        rows,
+        summary,
+    }
+}
+
 #[derive(Template)]
 #[template(path = "usage.html")]
 struct UsagePage {
@@ -379,6 +554,7 @@ struct UsagePage {
     rows: Vec<BreakdownRow>,
     hourly: bool,
     days: Vec<TimeRow>,
+    heat: Heatmap,
 }
 
 async fn name(
@@ -596,6 +772,32 @@ pub async fn usage_page(
     } else {
         (UsageRow::default(), Vec::new(), Vec::new())
     };
+    // The heatmap ignores the range: the last 53 weeks, through today, with the other filters.
+    // Each day is the whole UTC day, as the From/To range its cell links to counts it.
+    let (heat_first, _) = heat_days(now.date());
+    let heat_rows = if matches {
+        let heat_filter = UsageFilter {
+            from: Some(midnight(heat_first)),
+            to: now.date().next_day().map(midnight),
+            ..filter.clone()
+        };
+        state.usage.summary(&heat_filter, UsageGroup::Day).await?
+    } else {
+        Vec::new()
+    };
+    let heat_link: Vec<(&str, String)> = [
+        ("project", &q.project),
+        ("agent", &q.agent),
+        ("harness", &q.harness),
+        ("host", &q.host),
+        ("billing", &q.billing),
+        ("model", &q.model),
+        ("task", &q.task),
+        ("group", &q.group),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| given(v).map(|v| (k, v.to_string())))
+    .collect();
     rows.retain(|r| r.requests > 0);
     sort_rows(&mut rows);
 
@@ -705,5 +907,6 @@ pub async fn usage_page(
         rows: breakdown,
         hourly,
         days: time_rows(&time, hourly.then_some(now), span.first, span.last),
+        heat: heatmap(&heat_rows, now.date(), &heat_link),
     })
 }

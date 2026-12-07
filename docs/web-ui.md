@@ -237,7 +237,17 @@ The page shows, top to bottom:
    subscription (est.)"). Numbers are compact (`1.24M`); hover for the exact value. A cost
    is "no price" when no model in the selection is in the price table, and a lower bound,
    "≥ $X (some models unpriced)", when only some are.
-2. **The breakdown table**: one row per group with requests, the four token kinds, the
+2. **Last 12 months**: a heatmap of tokens per UTC day over the last 53 weeks, ending
+   with the current week (weeks start on Monday; columns are weeks, rows are weekdays, with
+   month labels above and Mon/Wed/Fri beside). It ignores **Range** but follows every other
+   filter. A day's shade is its level: none for no usage, then four steps for the quartiles
+   of the year's non-zero days ("Less … More" legend below). Hover or focus a day for its
+   date, tokens and cost ("Tue 3 Dec 2026: 1.20M tokens, $4.10"); select it to show that
+   day as a From/To range with the same filters. Days after today are empty outlines. A
+   line above sums the year (tokens, active days, the busiest day), or says "No usage in
+   the last 12 months.". On a narrow screen the grid scrolls sideways and opens on the
+   newest week.
+3. **The breakdown table**: one row per group with requests, the four token kinds, the
    API-equivalent cost and its share of the total cost (of the total tokens when nothing
    has a price), as a bar beside the percentage. When some records have no price the column
    is "Share of priced cost", and a row with no priced record shows "no price" there. Projects carry their line colour, tasks
@@ -245,7 +255,7 @@ The page shows, top to bottom:
    was partly or wholly on a subscription or unknown billing; "no price" means the model is
    not in the price table, and "+ N no price" counts the records of a row that had none.
    Rows are sorted by cost, rows with no priced record last.
-3. **Over time**: one line per day of the range (per hour for Today), empty days
+4. **Over time**: one line per day of the range (per hour for Today), empty days
    included, with tokens, cost and a bar against the busiest day.
 
 The page does not refresh live; reload or press **Show** for new numbers.

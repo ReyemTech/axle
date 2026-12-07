@@ -62,6 +62,16 @@ colors:
   line-4-dark: "#d08b4e"
   line-5-dark: "#e07ab9"
   line-6-dark: "#8fa3b6"
+  heat-0: "#e2dfd6"
+  heat-1: "#bdb9ae"
+  heat-2: "#8f8e88"
+  heat-3: "#5a5e63"
+  heat-4: "#1e2124"
+  heat-0-dark: "#353a3f"
+  heat-1-dark: "#5a6066"
+  heat-2-dark: "#868a8e"
+  heat-3-dark: "#b6b7b3"
+  heat-4-dark: "#e6e4dd"
 typography:
   page-title:
     fontFamily: "system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
@@ -226,6 +236,7 @@ A warm neutral field with graphite ink, three signal hues that mean state, and s
 - **Muted** (#5a5e63 / #9da0a4): meta text. **Rule** (#c9c5ba / #33373c) and **Rule Strong** (#9e998c / #50565c): row dividers and control borders.
 - **Bar** (#1e2124 / #0e1011): the top bar stays dark in both themes, with its own text, field and rule tokens.
 - **Focus** (#1f5fd1 / #7aa7ff): focus rings only.
+- **Heat** (`heat-0` to `heat-4`): a five-step ink ramp from Band to Track Ink (light #e2dfd6 → #1e2124, dark #353a3f → #e6e4dd) for the Usage heatmap's levels. It measures amount, like the ink share bars; it never means state or project.
 
 ### Named Rules
 **The Signal Is State Rule.** Red, green and amber appear only to report state. Never use them for decoration, branding, or button fills (the one exception is the danger button's soft red, which marks a destructive act).
@@ -341,6 +352,9 @@ The universal state mark: a 10px glyph followed by its word (`.state`, `.presenc
 
 ### Navigation
 Dark top bar, 44px: wordmark with a track-and-red-square mark, text tabs (active has a 2px bottom rule and 600 weight), a filter field, a live pulse of counts with glyphs, and Log out. On phones the tabs wrap to their own row. Board project filters are a row of "line swatch + project name" links; the current one gets a card fill and a thicker swatch. The Key button opens a popover explaining every glyph in words.
+
+### Usage heatmap
+The Usage page's "Last 12 months" grid: 53 Monday-first week columns by 7 weekday rows of 11px cells (2px radius, 3px gaps) on a card, month labels above and Mon/Wed/Fri beside, in muted 11px. A cell's fill is its level on the Heat ramp (no usage, then the quartiles of the year's non-zero days); days after today are dashed-rule outlines with no fill and no link. Colour never carries the amount alone: every cell's title and accessible name say the day, tokens and cost ("Tue 3 Dec 2026: 1.20M tokens, $4.10"), a text line above sums the year, and a "Less … More" legend sits below. On narrow screens the card scrolls sideways and opens on the newest week.
 
 ### Counters and lists
 **Session handoff** on an agent row (and beside a task's owner): the state as a bold word
