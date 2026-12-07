@@ -2810,13 +2810,7 @@ impl TaskService {
             }
         }
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
-        Err(match task.status {
-            TaskStatus::Done | TaskStatus::Cancelled => TaskError::Closed(task.status),
-            from => TaskError::InvalidTransition {
-                from,
-                to: TaskStatus::Done,
-            },
-        })
+        Err(off_path(task.status, TaskStatus::Done))
     }
 
     /// The open tasks below `id` (not `done` or `cancelled`), parents before their children:
@@ -3763,10 +3757,7 @@ impl TaskService {
             if task.status == TaskStatus::Planning {
                 return Err(TaskError::PlanNotApproved(task.plan_state));
             }
-            return Err(TaskError::InvalidTransition {
-                from: task.status,
-                to: target,
-            });
+            return Err(off_path(task.status, target));
         }
         if task.owner_session_id != Some(session) {
             return Err(if self.store.session_held_task(id, session).await? {
@@ -3801,10 +3792,7 @@ impl TaskService {
         let mut current = task.clone();
         for _ in 0..MAX_GUARD_RETRIES {
             if current.status != TaskStatus::Planning {
-                return Err(TaskError::InvalidTransition {
-                    from: current.status,
-                    to,
-                });
+                return Err(off_path(current.status, to));
             }
             let Some(owner) = current.owner_session_id else {
                 return Err(TaskError::NoPlanToReview(current.plan_state));
@@ -3915,10 +3903,7 @@ impl TaskService {
             }
             None => {
                 let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
-                Err(TaskError::InvalidTransition {
-                    from: task.status,
-                    to,
-                })
+                Err(off_path(task.status, to))
             }
         }
     }
@@ -3961,6 +3946,17 @@ impl TaskService {
             version: None,
             sanctioned: None,
         }
+    }
+}
+
+/// The refusal for a guarded status write whose task, re-read, is at `from`, outside the
+/// statuses the write starts from. A `done` or `cancelled` task is `Closed`, the refusal
+/// callers treat as normal, also when it closed between the caller's read and the write;
+/// any other status is an `InvalidTransition` to `to`.
+fn off_path(from: TaskStatus, to: TaskStatus) -> TaskError {
+    match from {
+        TaskStatus::Done | TaskStatus::Cancelled => TaskError::Closed(from),
+        from => TaskError::InvalidTransition { from, to },
     }
 }
 

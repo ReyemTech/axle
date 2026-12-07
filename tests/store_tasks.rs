@@ -632,6 +632,113 @@ store_matrix!(invalid_transition, |store: Arc<dyn Store>| async move {
     ));
 });
 
+// A lease or status call on a task that is already done or cancelled is refused as closed,
+// the refusal agents treat as normal, never as an invalid transition.
+store_matrix!(
+    closed_task_refuses_lease_and_status_ops_as_closed,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let done = env.task(&a, Eligibility::default()).await;
+        claimed(env.svc.claim(&a, done.id).await.unwrap());
+        env.svc
+            .complete(&a, done.id, Completion::default())
+            .await
+            .unwrap();
+        let closed = |r: Result<Task, TaskError>, status: TaskStatus, op: &str| match r {
+            Err(TaskError::Closed(s)) if s == status => {}
+            other => panic!("{op}: expected Closed({status:?}), got {other:?}"),
+        };
+        closed(env.svc.renew(&a, done.id).await, TaskStatus::Done, "renew");
+        closed(
+            env.svc.complete(&a, done.id, Completion::default()).await,
+            TaskStatus::Done,
+            "complete",
+        );
+        closed(
+            env.svc.release(&a, done.id, None).await,
+            TaskStatus::Done,
+            "release",
+        );
+        closed(
+            env.svc.block(&a, done.id, "waiting").await,
+            TaskStatus::Done,
+            "block",
+        );
+        closed(
+            env.svc.to_review(&a, done.id, None).await,
+            TaskStatus::Done,
+            "to_review",
+        );
+
+        let cancelled = env.task(&a, Eligibility::default()).await;
+        claimed(env.svc.claim(&a, cancelled.id).await.unwrap());
+        env.svc.cancel(Caller::Human, cancelled.id).await.unwrap();
+        closed(
+            env.svc.renew(&a, cancelled.id).await,
+            TaskStatus::Cancelled,
+            "renew",
+        );
+        closed(
+            env.svc
+                .complete(&a, cancelled.id, Completion::default())
+                .await,
+            TaskStatus::Cancelled,
+            "complete",
+        );
+        closed(
+            env.svc.release(&a, cancelled.id, None).await,
+            TaskStatus::Cancelled,
+            "release",
+        );
+        closed(
+            env.svc.cancel(Caller::Human, cancelled.id).await,
+            TaskStatus::Cancelled,
+            "cancel",
+        );
+    }
+);
+
+// The task is completed by someone else between the call's read and its guarded write (the
+// soak race): renew, complete and release are still refused as closed.
+store_matrix!(task_closed_mid_call_is_refused_as_closed, |store: Arc<
+    dyn Store,
+>| async move {
+    let paused = PausingStore::new(store);
+    let env = Env::new(paused.clone());
+    let a = env.session("mac", "claude-code").await;
+    // (the call under test, the store method its guarded write goes through)
+    for (op, method) in [
+        ("renew", "transition_task"),
+        ("complete", "complete_task"),
+        ("release", "transition_task"),
+    ] {
+        let task = env.task(&a, Eligibility::default()).await;
+        claimed(env.svc.claim(&a, task.id).await.unwrap());
+        let mut hold = paused.pause_at(method);
+        let call = {
+            let (svc, a, id) = (env.svc.clone(), a.clone(), task.id);
+            tokio::spawn(async move {
+                match op {
+                    "renew" => svc.renew(&a, id).await,
+                    "complete" => svc.complete(&a, id, Completion::default()).await,
+                    _ => svc.release(&a, id, None).await,
+                }
+            })
+        };
+        hold.reached().await;
+        env.svc
+            .mark_done_by_human(task.id, None, DoneScope::Only)
+            .await
+            .unwrap();
+        hold.resume();
+        match call.await.unwrap() {
+            Err(TaskError::Closed(TaskStatus::Done)) => {}
+            other => panic!("{op}: expected Closed(Done), got {other:?}"),
+        }
+    }
+});
+
 store_matrix!(history_kept, |store: Arc<dyn Store>| async move {
     let env = Env::new(store);
     let a = env.session("mac", "claude-code").await;
@@ -761,10 +868,7 @@ store_matrix!(cancel_force_release_and_children, |store: Arc<
     env.svc.cancel(Caller::Human, child.id).await.unwrap();
     assert!(matches!(
         env.svc.cancel(Caller::Human, child.id).await,
-        Err(TaskError::InvalidTransition {
-            from: TaskStatus::Cancelled,
-            to: TaskStatus::Cancelled
-        })
+        Err(TaskError::Closed(TaskStatus::Cancelled))
     ));
 
     let open = env
