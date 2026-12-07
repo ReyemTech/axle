@@ -10,6 +10,7 @@ human in charge.
 [![Docs](https://img.shields.io/badge/docs-read-informational)](docs/README.md)
 [![License: Elastic-2.0](https://img.shields.io/badge/license-Elastic--2.0-blue)](LICENSE)
 [![GHCR](https://img.shields.io/badge/image-ghcr.io%2Freyemtech%2Faxle-blue?logo=docker&logoColor=white)](https://github.com/ReyemTech/axle/pkgs/container/axle)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/ReyemTech/axle/badge)](https://scorecard.dev/viewer/?uri=github.com/ReyemTech/axle)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/board-dark.webp">
