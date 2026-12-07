@@ -35,7 +35,8 @@ const EXPECTED: &[(&str, Hints)] = &[
     // Can cancel a task (`related` kind `duplicate`), remove links and replace the title,
     // body and declared paths: not only additive.
     ("task_update", (false, true, false, false)),
-    ("task_propose_plan", (false, false, false, false)),
+    // A resubmission archives the plan under review (acks it for the human) and replaces it.
+    ("task_propose_plan", (false, true, false, false)),
     // Each call moves the lease deadline to now + TTL and appends a `Renewed` event.
     ("task_renew", (false, false, false, false)),
     ("task_release", (false, false, false, false)),

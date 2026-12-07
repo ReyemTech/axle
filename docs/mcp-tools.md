@@ -60,9 +60,11 @@ decide what to run without asking (for example, auto-approve read-only tools):
   a heartbeat and renews the caller's leases. `fetch_inbox` is not read-only: it records
   the read receipt of the messages it returns, which the UI's unread counts show. A repeat
   changes nothing, so it is idempotent.
-- `destructiveHint`: the tool can do more than add. Only `task_update` is: `related` with
-  kind `duplicate` cancels the task, `unrelate` removes links, and an edit replaces the
+- `destructiveHint`: the tool can do more than add. Two tools are. `task_update`: `related`
+  with kind `duplicate` cancels the task, `unrelate` removes links, and an edit replaces the
   title, body or declared paths (the previous values stay in the task's history).
+  `task_propose_plan`: a resubmission archives the plan under review (acks it in the human's
+  inbox) and replaces it, so the earlier plan can no longer be approved.
 - `idempotentHint`: repeating the call with the same arguments has no further effect.
   `task_renew` is not: each call moves the lease deadline to now plus the lease time and
   records another `renewed` event.
@@ -85,7 +87,7 @@ decide what to run without asking (for example, auto-approve read-only tools):
 | `task_claim` | no | no | no | no |
 | `task_post` | no | no | no | no |
 | `task_update` | no | yes | no | no |
-| `task_propose_plan` | no | no | no | no |
+| `task_propose_plan` | no | yes | no | no |
 | `task_renew` | no | no | no | no |
 | `task_release` | no | no | no | no |
 | `task_complete` | no | no | no | no |
