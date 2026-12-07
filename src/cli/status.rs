@@ -18,7 +18,7 @@ use crate::daemon::ServiceState;
 use crate::domain::WakeChannel;
 use crate::install::{
     EditError, Harness, Manifest, Plan, axl_path, claude_code, codex, copilot,
-    cursor as cursor_installer, deepseek, gemini, goose, grok, kiro, opencode, qwen,
+    cursor as cursor_installer, deepseek, devin, gemini, goose, grok, kiro, opencode, qwen,
 };
 use crate::usage::cursor;
 
@@ -624,8 +624,8 @@ fn harness_lines(lines: &mut Vec<StatusLine>, env: &InstallEnv<'_>, dir: &AxlDir
         if !edits_differ && !links_differ {
             let value = if h.pull_only() {
                 "configured, pull only (read mail with fetch_inbox; never woken)"
-            } else if h.next_prompt_only() {
-                "configured, mail at the next prompt (never woken when idle)"
+            } else if h.never_woken() {
+                "configured, mail through its hooks (never woken when idle)"
             } else {
                 "configured"
             };
@@ -742,6 +742,7 @@ fn plan_for(
         Harness::Cursor => cursor_installer::plan_install(home, axl, manifest).map(|r| r.0),
         Harness::Grok => grok::plan_install(home, axl, manifest).map(|r| r.0),
         Harness::Kiro => kiro::plan_install(home, axl, manifest).map(|r| r.0),
+        Harness::Devin => devin::plan_install(home, axl, manifest).map(|r| r.0),
     }
 }
 

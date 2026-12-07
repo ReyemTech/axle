@@ -4081,3 +4081,96 @@ async fn kiro_hooks_ignore_another_harness_session() {
     let o = hook_async(&home.0, &["user-prompt-submit"], "{}").await;
     assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
 }
+
+// ---- Devin CLI.
+
+/// Runs `axl hook <args>` the way Devin does: `DEVIN_PROJECT_DIR` set, a generous budget.
+async fn devin_hook(home: &Path, args: &[&str], stdin: &str) -> Out {
+    let h = home.to_path_buf();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let stdin = stdin.to_string();
+    tokio::task::spawn_blocking(move || {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        hook_envs(
+            &h,
+            &args,
+            &stdin,
+            Some("tok"),
+            &[("DEVIN_PROJECT_DIR", "/w"), ("AXL_HOOK_BUDGET_MS", "20000")],
+        )
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn devin_tool_and_prompt_hooks_deliver_mail_as_context() {
+    let (server, reports) = turn_server(urgent_item(), TurnAnswer::Ok).await;
+    let session = SessionId::new();
+    for (arg, payload) in [
+        (
+            "post-tool-use",
+            json!({"hook_event_name": "PostToolUse", "session_id": "d-1", "prompt_id": "p1",
+                "tool_name": "exec", "tool_input": {"command": "ls"},
+                "tool_response": {"success": true, "output": "", "error": null}}),
+        ),
+        (
+            "user-prompt-submit",
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": "d-1",
+                "prompt_id": "p2", "prompt": "go on"}),
+        ),
+    ] {
+        // A fresh home each time: mail surfaced once is not repeated in the same session.
+        let home = TempDir::new();
+        write_session_for(&home.0, session, &server, "p", "devin");
+        let o = devin_hook(&home.0, &[arg, "--harness", "devin"], &payload.to_string()).await;
+        assert_eq!(o.code, 0, "{o:?}");
+        let v: Value = serde_json::from_str(&o.stdout).unwrap();
+        assert!(
+            v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains("prod down"),
+            "{arg}: {v}"
+        );
+    }
+    assert!(states(&reports, session).iter().all(|s| s == "busy"));
+}
+
+#[tokio::test]
+async fn devin_stop_blocks_once_for_urgent_mail() {
+    let (server, _reports) = turn_server(urgent_item(), TurnAnswer::Ok).await;
+    let home = TempDir::new();
+    write_session_for(&home.0, SessionId::new(), &server, "p", "devin");
+    let stop = |active: bool| {
+        json!({"hook_event_name": "Stop", "session_id": "d-1", "prompt_id": "p1",
+            "stop_hook_active": active})
+        .to_string()
+    };
+    let o = devin_hook(&home.0, &["stop", "--harness", "devin"], &stop(false)).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["decision"], "block", "{o:?}");
+    assert!(v["reason"].as_str().unwrap().contains("prod down"), "{v}");
+    // The continued stop never blocks again.
+    let o = devin_hook(&home.0, &["stop", "--harness", "devin"], &stop(true)).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+}
+
+#[tokio::test]
+async fn claude_code_hooks_stay_silent_under_devin() {
+    let (server, _reports) = turn_server(urgent_item(), TurnAnswer::Ok).await;
+    let home = TempDir::new();
+    // Even with a Claude Code session file, Devin's run of Claude Code's hooks says nothing.
+    write_session(&home.0, SessionId::new(), &server, "p");
+    for args in [
+        vec!["user-prompt-submit"],
+        vec!["stop", "--harness", "claude-code"],
+    ] {
+        let o = devin_hook(&home.0, &args, r#"{"session_id":"d-1"}"#).await;
+        assert_eq!(
+            (o.code, o.stdout.as_str(), o.stderr.as_str()),
+            (0, "", ""),
+            "{args:?}"
+        );
+    }
+}

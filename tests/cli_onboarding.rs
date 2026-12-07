@@ -956,6 +956,10 @@ async fn full_home(srv: &Server) -> TempHome {
         .write(
             ".kiro/settings/mcp.json",
             "{\n  \"mcpServers\": {}\n}\n",
+        )
+        .write(
+            ".config/devin/config.json",
+            "{\n  \"permissions\": {}\n}\n",
         );
     connect(&home, srv).await;
     home

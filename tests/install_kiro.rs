@@ -235,7 +235,7 @@ fn kiro_is_detected_and_named() {
     std::fs::create_dir_all(home.path().join(".kiro")).unwrap();
     assert!(Harness::Kiro.detect(home.path(), None));
     assert_eq!(Harness::Kiro.name(), "kiro");
-    assert!(Harness::Kiro.next_prompt_only());
+    assert!(Harness::Kiro.never_woken());
     assert!(!Harness::Kiro.pull_only());
     assert_eq!(
         HookHarness::from_args(&["--harness".into(), "kiro".into()]),

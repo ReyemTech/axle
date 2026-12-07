@@ -201,6 +201,8 @@ pub enum Harness {
     /// Kiro CLI: Claude Code's payload fields; context goes back as plain stdout
     /// (`format::kiro`).
     Kiro,
+    /// Devin CLI: Claude Code's schema; `format::devin` fills `cwd` and maps tool names.
+    Devin,
 }
 
 impl Harness {
@@ -214,6 +216,7 @@ impl Harness {
             Harness::Cursor => "cursor",
             Harness::Grok => "grok",
             Harness::Kiro => "kiro",
+            Harness::Devin => "devin",
         }
     }
 
@@ -234,6 +237,7 @@ impl Harness {
                 Some("cursor") => return Harness::Cursor,
                 Some("grok") => return Harness::Grok,
                 Some("kiro") => return Harness::Kiro,
+                Some("devin") => return Harness::Devin,
                 _ => {}
             }
         }
@@ -252,11 +256,13 @@ impl Harness {
                     && name != "cursor"
                     && name != "grok"
                     && name != "kiro"
+                    && name != "devin"
             }
             Harness::Gemini => name == "gemini",
             Harness::Cursor => name == "cursor",
             Harness::Grok => name == "grok",
             Harness::Kiro => name == "kiro",
+            Harness::Devin => name == "devin",
         }
     }
 }
@@ -534,6 +540,11 @@ pub async fn run(
     if matches!(harness, Harness::ClaudeCode | Harness::Cursor) && format::grok::inside_grok(env) {
         return Output::default();
     }
+    // Devin loads Claude Code's hook files too: there the Claude Code hook stays silent, so
+    // the Devin session is not registered as Claude Code.
+    if harness == Harness::ClaudeCode && format::devin::inside_devin(env) {
+        return Output::default();
+    }
     // Grok's extra Stop at session end: its output is ignored, so nothing is surfaced there.
     if harness == Harness::Grok && event == Event::Stop && format::grok::session_end_stop(stdin) {
         return Output::default();
@@ -552,6 +563,11 @@ pub async fn run(
         }
         Harness::Grok => {
             adapted_stdin = format::grok::stdin(stdin);
+            adapted_stdin.as_str()
+        }
+        Harness::Devin => {
+            let project = env(format::devin::PROJECT_ENV);
+            adapted_stdin = format::devin::stdin(stdin, project.as_deref());
             adapted_stdin.as_str()
         }
         _ => stdin,
@@ -1098,7 +1114,7 @@ async fn usage(
     // Neither Copilot nor Gemini currently has a token usage parser.
     if matches!(
         harness,
-        Harness::Copilot | Harness::Gemini | Harness::Grok | Harness::Kiro
+        Harness::Copilot | Harness::Gemini | Harness::Grok | Harness::Kiro | Harness::Devin
     ) {
         return None;
     }
