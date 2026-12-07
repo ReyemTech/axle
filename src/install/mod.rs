@@ -128,8 +128,8 @@ pub fn is_axl_hook_command(cmd: &str) -> Option<crate::hook::Event> {
     // Splits off the last whitespace-separated word: `(rest, word)`.
     fn pop(s: &str) -> Option<(&str, &str)> {
         let s = s.trim_end();
-        let i = s.rfind(char::is_whitespace)?;
-        Some((&s[..i], &s[i + 1..]))
+        let (i, ws) = s.char_indices().rev().find(|(_, c)| c.is_whitespace())?;
+        Some((&s[..i], &s[i + ws.len_utf8()..]))
     }
     let (mut rest, mut event) = pop(cmd)?;
     // The only argument allowed after the event: `--harness <known harness>`.
