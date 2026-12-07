@@ -1530,11 +1530,13 @@ async fn drive(
                 "from_s": round(w[0].t_s),
                 "to_s": round(w[1].t_s),
                 "profile": store_profile(&w[0], &w[1], TOP_METHODS_PER_MINUTE),
+                "methods": method_totals(&w[0], &w[1]),
                 "gauges": db_gauges(&w[0], &w[1]),
             })
         })
         .collect::<Vec<_>>()
         .into();
+    result.json["store_drift"] = store_drift(&result.json["store_minutes"]);
     Ok(result)
 }
 
@@ -1764,6 +1766,71 @@ fn store_profile(a: &Scrape, b: &Scrape, top: usize) -> Value {
         "store_calls": calls as u64,
         "methods_seen": rows.len(),
         "top": methods,
+    })
+}
+
+/// Every method's calls and total seconds between two scrapes: `{method: [calls, total_s]}`.
+fn method_totals(a: &Scrape, b: &Scrape) -> Value {
+    let mut out = serde_json::Map::new();
+    let mut names: Vec<&String> = b.methods.keys().collect();
+    names.sort();
+    for m in names {
+        let d = b.methods[m].minus(a.methods.get(m));
+        if d.count > 0.0 {
+            out.insert(m.clone(), json!([d.count as u64, round3(d.sum)]));
+        }
+    }
+    out.into()
+}
+
+/// Which methods' store time grew over a long step: per method, calls, store seconds per
+/// minute and mean ms in the first third of the minutes against the last third, the 10 with
+/// the largest growth in seconds per minute first. `null` for fewer than 6 minutes.
+fn store_drift(minutes: &Value) -> Value {
+    let Some(mins) = minutes.as_array().filter(|m| m.len() >= 6) else {
+        return Value::Null;
+    };
+    // The last minute is usually a part minute (the step's end): leave it out.
+    let full = &mins[..mins.len() - 1];
+    let third = (full.len() / 3).max(1);
+    let sum = |part: &[Value]| {
+        let mut acc: HashMap<String, (f64, f64)> = HashMap::new();
+        for m in part {
+            if let Some(o) = m["methods"].as_object() {
+                for (name, v) in o {
+                    let e = acc.entry(name.clone()).or_default();
+                    e.0 += v[0].as_f64().unwrap_or(0.0);
+                    e.1 += v[1].as_f64().unwrap_or(0.0);
+                }
+            }
+        }
+        acc
+    };
+    let (early, late) = (sum(&full[..third]), sum(&full[full.len() - third..]));
+    let n = third as f64;
+    let mut rows: Vec<(String, f64, Value)> = late
+        .iter()
+        .map(|(name, (calls, secs))| {
+            let (c0, s0) = early.get(name).copied().unwrap_or_default();
+            let mean = |s: f64, c: f64| (c > 0.0).then(|| round3(s / c * 1000.0));
+            let growth = secs / n - s0 / n;
+            let row = json!({
+                "method": name,
+                "early_calls_per_min": round(c0 / n),
+                "late_calls_per_min": round(calls / n),
+                "early_s_per_min": round3(s0 / n),
+                "late_s_per_min": round3(secs / n),
+                "early_mean_ms": mean(s0, c0),
+                "late_mean_ms": mean(*secs, *calls),
+            });
+            (name.clone(), growth, row)
+        })
+        .collect();
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    json!({
+        "early_minutes": format!("0-{}", third - 1),
+        "late_minutes": format!("{}-{}", full.len() - third, full.len() - 1),
+        "top": rows.into_iter().take(10).map(|r| r.2).collect::<Vec<_>>(),
     })
 }
 
@@ -2108,6 +2175,28 @@ fn profile_markdown(j: &Value) -> String {
             rows_text(&g["table_rows"]),
         ));
     }
+    if let Some(top) = j["store_drift"]["top"].as_array() {
+        s.push_str(&format!(
+            "\n## Store time growth\n\nMinutes {} against minutes {}, the methods whose store \
+             time per minute grew most.\n\n",
+            j["store_drift"]["early_minutes"].as_str().unwrap_or(""),
+            j["store_drift"]["late_minutes"].as_str().unwrap_or(""),
+        ));
+        s.push_str("| Method | Calls/min early → late | Store s/min early → late | Mean ms early → late |\n");
+        s.push_str("|---|---:|---:|---:|\n");
+        for m in top {
+            s.push_str(&format!(
+                "| `{}` | {} → {} | {} → {} | {} → {} |\n",
+                m["method"].as_str().unwrap_or(""),
+                f(&m["early_calls_per_min"]),
+                f(&m["late_calls_per_min"]),
+                f(&m["early_s_per_min"]),
+                f(&m["late_s_per_min"]),
+                f(&m["early_mean_ms"]),
+                f(&m["late_mean_ms"]),
+            ));
+        }
+    }
     if let Some(mins) = j["store_minutes"].as_array().filter(|m| m.len() > 2) {
         s.push_str("\n## Store time per minute\n\n");
         s.push_str("| Minute | Store s | Calls | Top methods (share) |\n|---:|---:|---:|---|\n");
@@ -2265,6 +2354,7 @@ fn write_summary(args: &Args, steps: &[Value]) -> Result<(), String> {
                 o.remove("ops");
                 o.remove("autonomy");
                 o.remove("store_minutes");
+                o.remove("store_drift");
             }
             s
         })
