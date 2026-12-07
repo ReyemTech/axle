@@ -30,7 +30,7 @@ use serde_json::{Map, Value, json};
 
 use super::claude_code::read;
 use super::{EditError, Manifest, ManifestEntry, Plan};
-use crate::client::{AxlDir, load_config, target_or_default};
+use crate::client::{AxlDir, load_config, process_selection, resolve_target, target_or_default};
 
 /// The server's name in `mcp_config`.
 pub const SERVER_NAME: &str = "axle";
@@ -83,11 +83,20 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// The server `~/.axl` under `home` is connected to.
+    /// The server `~/.axl` under `home` is connected to (`axl --server`/`--scope` pick
+    /// another). Deliberately not the binding of the folder `axl` runs in: the entry is
+    /// machine-wide, OpenHands' conversations do not run in that folder, and `axl status`
+    /// must give the same answer from any folder.
     pub fn for_home(home: &Path) -> Self {
         let dir = AxlDir::new(home);
-        let (target, _) = target_or_default(&dir, None);
-        let host = load_config(&dir).ok().and_then(|c| c.host);
+        let cfg = load_config(&dir).ok();
+        // No repository binding; a config that does not resolve falls back to the default
+        // server, as everywhere else.
+        let target = cfg
+            .as_ref()
+            .and_then(|c| resolve_target(c, &dir, &process_selection(), None).ok())
+            .unwrap_or_else(|| target_or_default(&dir, None).0);
+        let host = cfg.and_then(|c| c.host);
         Self {
             url: target.url.trim_end_matches('/').to_string(),
             host,

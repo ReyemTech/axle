@@ -248,3 +248,20 @@ fn persistence_dir_honours_oh_persistence_dir() {
         Path::new("/home/u/.openhands")
     );
 }
+
+#[test]
+fn endpoint_comes_from_the_machine_config() {
+    let home = Temp::new();
+    std::fs::create_dir_all(home.0.join(".axl")).unwrap();
+    std::fs::write(
+        home.0.join(".axl/config.toml"),
+        "server_url = \"https://axle.example.com/\"\nhost = \"studio\"\n",
+    )
+    .unwrap();
+    let ep = installer::Endpoint::for_home(&home.0);
+    assert_eq!(ep.url, "https://axle.example.com");
+    assert_eq!(ep.mcp_url(), "https://axle.example.com/mcp");
+    assert_eq!(ep.host.as_deref(), Some("studio"));
+    assert_eq!(ep.token_path, home.0.join(".axl/token"));
+    assert_eq!(ep.docker_mcp_url(), None);
+}

@@ -51,7 +51,9 @@ setting `AXL_TOKEN` in the Agent Server's environment works too, and the token n
 the MCP entry itself.
 
 `axl install --harness openhands` prints these values filled in for the server this machine
-is connected to, including `X-Axl-Scope` when you chose a scope.
+is connected to, including `X-Axl-Scope` when you chose a scope. The entry is for the whole
+machine, so a repository's `axl scope bind` does not change it; for another server or scope
+run `axl --server <name> install --harness openhands` (or `axl --scope <name> …`).
 
 Optional headers: `X-Axl-Project: <project key>` (such as `github.com/acme/web`) pins
 OpenHands to one project, as `AXL_PROJECT` does for the bridge. See the
