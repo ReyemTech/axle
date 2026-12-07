@@ -1,6 +1,6 @@
 [package]
 name = "axle-mcp"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2024"
 # Minimum supported Rust version: the oldest toolchain the `msrv` CI job checks. sqlx 0.9
 # needs 1.94; raise this together with that job when a dependency needs a newer one.
