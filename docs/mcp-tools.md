@@ -10,6 +10,7 @@ errors, and an example.
 | Messages | [`send_message`](#send_message), [`fetch_inbox`](#fetch_inbox), [`ack_messages`](#ack_messages), [`search_messages`](#search_messages) |
 | Tasks | [`task_create`](#task_create), [`task_request`](#task_request), [`task_list`](#task_list), [`task_get`](#task_get), [`task_claim`](#task_claim), [`task_post`](#task_post), [`task_update`](#task_update), [`task_propose_plan`](#task_propose_plan), [`task_renew`](#task_renew), [`task_release`](#task_release), [`task_complete`](#task_complete) |
 | Delegations | [`delegation_list`](#delegation_list), [`delegation_get`](#delegation_get) |
+| Session handoff | [`session_handoff`](#session_handoff) |
 
 ## Conventions
 
@@ -49,6 +50,53 @@ errors, and an example.
 Through the bridge, if the server cannot be reached or there is no token, the tools are
 still listed and every call returns `isError: true` with
 `axle unavailable: <reason>`. See [troubleshooting](troubleshooting.md).
+
+### Tool annotations
+
+Every tool declares the four MCP annotation hints as explicit booleans, so a client can
+decide what to run without asking (for example, auto-approve read-only tools):
+
+- `readOnlyHint`: the tool changes no tasks, messages or settings. Every call still records
+  a heartbeat and renews the caller's leases. `fetch_inbox` is not read-only: it records
+  the read receipt of the messages it returns, which the UI's unread counts show. A repeat
+  changes nothing, so it is idempotent.
+- `destructiveHint`: the tool can do more than add. Two tools are. `task_update`: `related`
+  with kind `duplicate` cancels the task, `unrelate` removes links, and an edit replaces the
+  title, body or declared paths (the previous values stay in the task's history).
+  `task_propose_plan`: a resubmission archives the plan under review (acks it in the human's
+  inbox) and replaces it, so the earlier plan can no longer be approved.
+- `idempotentHint`: repeating the call with the same arguments has no further effect.
+  `task_renew` is not: each call moves the lease deadline to now plus the lease time and
+  records another `renewed` event.
+- `openWorldHint`: always `false`. Every tool works only on Axle's own data.
+
+| Tool | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
+|---|---|---|---|---|
+| `whoami` | yes | no | yes | no |
+| `settings_get` | yes | no | yes | no |
+| `project_list` | yes | no | yes | no |
+| `agent_list` | yes | no | yes | no |
+| `send_message` | no | no | no | no |
+| `fetch_inbox` | no | no | yes | no |
+| `ack_messages` | no | no | yes | no |
+| `search_messages` | yes | no | yes | no |
+| `task_create` | no | no | no | no |
+| `task_request` | no | no | no | no |
+| `task_list` | yes | no | yes | no |
+| `task_get` | yes | no | yes | no |
+| `task_claim` | no | no | no | no |
+| `task_post` | no | no | no | no |
+| `task_update` | no | yes | no | no |
+| `task_propose_plan` | no | yes | no | no |
+| `task_renew` | no | no | no | no |
+| `task_release` | no | no | no | no |
+| `task_complete` | no | no | no | no |
+| `delegation_list` | yes | no | yes | no |
+| `delegation_get` | yes | no | yes | no |
+| `session_handoff` | no | no | no | no |
+
+`tests/mcp_annotations.rs` pins this table: a new tool, or a changed hint, fails it until the
+table there is updated.
 
 ### The task object
 
