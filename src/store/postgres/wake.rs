@@ -243,6 +243,9 @@ impl PostgresStore {
         Ok(())
     }
 
+    // Every wake-log read names the scope as well as the row-level security policy: the
+    // log's indexes lead with `scope_id`, and a role that bypasses the policy would
+    // otherwise leave that column unbound and scan the log.
     pub(super) async fn last_wake_sent(
         &self,
         session: SessionId,
@@ -251,7 +254,8 @@ impl PostgresStore {
             "SELECT id, kind, trigger, task_id, session_id, from_agent_id, runner_id, run_id,
                     outcome, detail, pr_url, created_at
                FROM wake_attempts
-              WHERE session_id = $1 AND kind = 'wake' AND outcome = 'sent'
+              WHERE scope_id = axl_current_scope() AND session_id = $1 AND kind = 'wake'
+                AND outcome = 'sent'
               ORDER BY created_at DESC, id DESC LIMIT 1",
         )
         .bind(session.as_uuid())
@@ -329,8 +333,9 @@ impl PostgresStore {
             "SELECT w.id, w.kind, w.trigger, w.task_id, w.session_id, w.from_agent_id,
                     w.runner_id, w.run_id, w.outcome, w.detail, w.pr_url, w.created_at
                FROM wake_attempts w
-               JOIN tasks t ON t.id = w.task_id
-              WHERE w.kind = $1 AND w.outcome = $2 AND t.project_id = $3
+               JOIN tasks t ON t.scope_id = w.scope_id AND t.id = w.task_id
+              WHERE w.scope_id = axl_current_scope() AND w.kind = $1 AND w.outcome = $2
+                AND t.project_id = $3
                 AND w.trigger = ANY($4::text[])
               ORDER BY w.created_at DESC, w.id DESC
               LIMIT $5",

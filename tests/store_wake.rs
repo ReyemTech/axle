@@ -1990,3 +1990,92 @@ store_matrix_raw!(
         }
     }
 );
+
+// `last_wake_sent` (read under the routing lock) is a range of the scoped session index,
+// even on a connection that bypasses row-level security (the raw test pool): the store binds
+// the scope itself. The statements have the shape `last_wake_sent` runs.
+store_matrix_raw!(
+    last_wake_sent_uses_the_scoped_index,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = TestClock::new(T0);
+        let a = agent(&store, &clock).await;
+        let session = a.session.id;
+        for n in 0..50 {
+            let s = if n % 5 == 0 {
+                session
+            } else {
+                agent(&store, &clock).await.session.id
+            };
+            store
+                .insert_wake_attempt(&attempt(
+                    s,
+                    WakeTrigger::HumanPost,
+                    WakeOutcome::Sent,
+                    T0 + Duration::minutes(n),
+                ))
+                .await
+                .unwrap();
+        }
+        match &raw {
+            common::RawDb::Sqlite(pool) => {
+                let scope: String = sqlx::query_scalar("SELECT id FROM scopes")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN QUERY PLAN SELECT id FROM wake_attempts
+                  WHERE scope_id = '{scope}' AND session_id = '{session}' AND kind = 'wake'
+                    AND outcome = 'sent'
+                  ORDER BY created_at DESC, id DESC LIMIT 1"
+                )))
+                .fetch_all(pool)
+                .await
+                .unwrap();
+                let plan = rows
+                    .iter()
+                    .map(|r| sqlx::Row::get::<String, _>(r, "detail"))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                assert!(
+                    plan.contains(
+                        "USING INDEX wake_attempts_scope_session (scope_id=? AND session_id=?)"
+                    ),
+                    "{plan}"
+                );
+            }
+            #[cfg(feature = "pg-tests")]
+            common::RawDb::Postgres(pool) => {
+                let mut conn = pool.acquire().await.unwrap();
+                sqlx::query("ANALYZE wake_attempts")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                sqlx::query("SET enable_seqscan = off")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN SELECT id FROM wake_attempts
+                  WHERE scope_id = axl_current_scope() AND session_id = '{session}'
+                    AND kind = 'wake' AND outcome = 'sent'
+                  ORDER BY created_at DESC, id DESC LIMIT 1"
+                )))
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+                sqlx::query("RESET enable_seqscan")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                let plan = plan.join("\n");
+                assert!(plan.contains("wake_attempts_scope_session"), "{plan}");
+                assert!(
+                    plan.contains(
+                        "Index Cond: ((scope_id = axl_current_scope()) AND (session_id ="
+                    ),
+                    "{plan}"
+                );
+            }
+        }
+    }
+);
