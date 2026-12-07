@@ -48,6 +48,8 @@ const LIVE_PORT: u16 = 7420;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often server RSS, fds and Postgres connections are sampled.
 const SAMPLE_EVERY: Duration = Duration::from_secs(5);
+/// The bound on every call outside the measured ones: setup, settings, samples, diagnostics.
+const DIAG_TIMEOUT: Duration = Duration::from_secs(10);
 /// The bridge's heartbeat interval.
 const HEARTBEAT: Duration = Duration::from_secs(30);
 
@@ -411,12 +413,14 @@ impl Server {
         };
         let mut tc = Command::new(&bin);
         env(&mut tc);
-        let out = tc
-            .args(["token", "create", "--label", "soak"])
+        tc.args(["token", "create", "--label", "soak"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .output()
+            .kill_on_drop(true);
+        // It migrates a new database first, so it gets longer than a diagnostic.
+        let out = tokio::time::timeout(Duration::from_secs(60), tc.output())
             .await
+            .map_err(|_| "axl token create timed out".to_string())?
             .map_err(|e| format!("axl token create: {e}"))?;
         if !out.status.success() {
             return Err("axl token create failed".into());
@@ -466,7 +470,11 @@ impl Server {
         let http = reqwest::Client::new();
         let ready = Instant::now();
         loop {
-            if let Ok(r) = http.get(format!("{}/readyz", server.base)).send().await
+            if let Ok(r) = http
+                .get(format!("{}/readyz", server.base))
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
                 && r.status().is_success()
             {
                 break;
@@ -506,6 +514,7 @@ impl Server {
     async fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .timeout(DIAG_TIMEOUT)
             .build()
             .map_err(|e| e.to_string())?;
         let page = http
@@ -590,21 +599,25 @@ async fn sample(pid: i32, t0: Instant, pg: Option<&(sqlx::PgPool, String)>) -> S
         t_s: t0.elapsed().as_secs_f64(),
         ..Default::default()
     };
-    if let Ok(o) = Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid.to_string()])
-        .output()
-        .await
-    {
+    // Each probe is bounded (a stuck `lsof` is killed), so sampling cannot stall a step.
+    let run = |cmd: &str, args: &[&str]| {
+        let mut c = Command::new(cmd);
+        c.args(args).kill_on_drop(true);
+        async move {
+            tokio::time::timeout(DIAG_TIMEOUT, c.output())
+                .await
+                .ok()?
+                .ok()
+        }
+    };
+    let pid_s = pid.to_string();
+    if let Some(o) = run("ps", &["-o", "rss=", "-p", &pid_s]).await {
         s.rss_kb = String::from_utf8_lossy(&o.stdout)
             .trim()
             .parse()
             .unwrap_or(0);
     }
-    if let Ok(o) = Command::new("lsof")
-        .args(["-nP", "-p", &pid.to_string()])
-        .output()
-        .await
-    {
+    if let Some(o) = run("lsof", &["-nP", "-p", &pid_s]).await {
         let text = String::from_utf8_lossy(&o.stdout);
         let lines: Vec<&str> = text.lines().skip(1).collect();
         s.fds = lines.len() as u64;
@@ -614,13 +627,15 @@ async fn sample(pid: i32, t0: Instant, pg: Option<&(sqlx::PgPool, String)>) -> S
             .count() as u64;
     }
     if let Some((pool, db)) = pg {
-        s.pg_conns = sqlx::query_scalar::<_, i64>(
+        let count = sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM pg_stat_activity WHERE datname = $1",
         )
         .bind(db)
-        .fetch_one(pool)
-        .await
-        .ok();
+        .fetch_one(pool);
+        s.pg_conns = tokio::time::timeout(DIAG_TIMEOUT, count)
+            .await
+            .ok()
+            .and_then(Result::ok);
     }
     s
 }
@@ -875,6 +890,7 @@ async fn connect_agent(sh: &Arc<Shared>, idx: usize, per_project: usize) -> Resu
         .http
         .post(format!("{}/v1/register", sh.base))
         .bearer_auth(&sh.token)
+        .timeout(CALL_TIMEOUT)
         .json(
             &json!({"session_id": session, "host": host, "harness": "claude-code",
                       "project_key": project_key(project)}),
@@ -1390,20 +1406,11 @@ async fn drive(
         let left = deadline.saturating_duration_since(Instant::now());
         tokio::time::sleep(left.min(SAMPLE_EVERY)).await;
     }
-    samples.push(sample(server.pid, t0, pg.as_ref()).await);
-    let autonomy: Value = match sh
-        .http
-        .get(format!("{}/v1/autonomy", sh.base))
-        .bearer_auth(&sh.token)
-        .send()
-        .await
-    {
-        Ok(r) => r.json().await.unwrap_or(Value::Null),
-        Err(_) => Value::Null,
-    };
-    // Stop generating work: no new call starts from here on.
+    // The deadline: stop generating work first, so the latency window ends with the
+    // resource samples; no new call starts from here on.
     sh.stop.store(true, Ordering::SeqCst);
     let measured = t0.elapsed().as_secs_f64();
+    samples.push(sample(server.pid, t0, pg.as_ref()).await);
     // Let the calls in flight finish or time out (each is bounded by CALL_TIMEOUT), so the
     // slowest ones and their timeouts are counted; the event streams stay open meanwhile,
     // so their frames are counted too.
@@ -1414,6 +1421,22 @@ async fn drive(
     }
     let undrained = sh.inflight.load(Ordering::SeqCst);
     let drain_s = drain_from.elapsed().as_secs_f64();
+    // Diagnostics only, after the drain and bounded (the request and its body).
+    let fetch = async {
+        let r = sh
+            .http
+            .get(format!("{}/v1/autonomy", sh.base))
+            .bearer_auth(&sh.token)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        r.json::<Value>().await.map_err(|e| e.to_string())
+    };
+    let autonomy = match tokio::time::timeout(DIAG_TIMEOUT, fetch).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => json!({"error": e}),
+        Err(_) => json!({"error": format!("timed out after {} s", DIAG_TIMEOUT.as_secs())}),
+    };
     // Only now end the streams and the loops still sleeping.
     for t in tasks {
         t.abort();
