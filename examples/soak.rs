@@ -218,11 +218,16 @@ fn round(x: f64) -> f64 {
 #[derive(Default)]
 struct Lags {
     started: HashMap<String, Instant>,
-    early: HashMap<String, Vec<(Instant, LagKind)>>,
+    /// Frames that arrived before their call returned: when, and how to classify them once
+    /// the call's start time is known.
+    early: HashMap<String, Vec<(Instant, Classify)>>,
     wake: Vec<u32>,
     wake_deferred: Vec<u32>,
     event: Vec<u32>,
 }
+
+/// Classifies a frame by its event's start time.
+type Classify = Box<dyn FnOnce(Instant) -> LagKind + Send>;
 
 #[derive(Clone, Copy)]
 enum LagKind {
@@ -246,8 +251,8 @@ impl Lags {
 
     fn start(&mut self, id: &str, at: Instant) {
         if let Some(arrived) = self.early.remove(id) {
-            for (t, kind) in arrived {
-                self.push(kind, t.saturating_duration_since(at));
+            for (t, classify) in arrived {
+                self.push(classify(at), t.saturating_duration_since(at));
             }
         }
         self.started.insert(id.to_string(), at);
@@ -257,18 +262,19 @@ impl Lags {
         }
     }
 
-    fn arrive(&mut self, id: &str, at: Instant, kind: impl FnOnce(Instant) -> LagKind) {
+    fn arrive(&mut self, id: &str, at: Instant, classify: Classify) {
         match self.started.get(id) {
             Some(t0) => {
-                let k = kind(*t0);
+                let k = classify(*t0);
                 self.push(k, at.saturating_duration_since(*t0));
             }
-            // The frame beat the call's response: settle it when the call returns.
+            // The frame beat the call's response: settle it, against the call's start time,
+            // when the call returns.
             None => self
                 .early
                 .entry(id.to_string())
                 .or_default()
-                .push((at, kind(at))),
+                .push((at, classify)),
         }
     }
 }
@@ -622,7 +628,7 @@ struct Agent {
     wakes: Mutex<WakeHistory>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct WakeHistory {
     arrivals: VecDeque<Instant>,
     busy_spans: VecDeque<(Instant, Instant)>,
@@ -1000,14 +1006,19 @@ async fn handle_wake(sh: Arc<Shared>, a: Arc<Agent>, data: Value, at: Instant) {
         .entry(data["trigger"].as_str().unwrap_or("?").to_string())
         .or_default() += 1;
     if let Some(id) = &task {
-        let hist = a.wakes.lock().unwrap();
-        sh.lags.lock().unwrap().arrive(id, at, |t0| {
-            if hist.immediate(t0) {
-                LagKind::Wake
-            } else {
-                LagKind::WakeDeferred
-            }
-        });
+        // The history before this wake, to judge whether the router could send it at once.
+        let hist = a.wakes.lock().unwrap().clone();
+        sh.lags.lock().unwrap().arrive(
+            id,
+            at,
+            Box::new(move |t0| {
+                if hist.immediate(t0) {
+                    LagKind::Wake
+                } else {
+                    LagKind::WakeDeferred
+                }
+            }),
+        );
     }
     {
         let mut h = a.wakes.lock().unwrap();
@@ -1078,7 +1089,10 @@ async fn events_loop(sh: Arc<Shared>, a: Arc<Agent>) {
                 match event.as_str() {
                     "MessageCreated" => {
                         if let Some(id) = data["id"].as_str() {
-                            sh.lags.lock().unwrap().arrive(id, at, |_| LagKind::Event);
+                            sh.lags
+                                .lock()
+                                .unwrap()
+                                .arrive(id, at, Box::new(|_| LagKind::Event));
                         }
                     }
                     "WakeRequested" if data["session"].as_str() == Some(&a.session) => {
