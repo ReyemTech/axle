@@ -1,7 +1,8 @@
 //! OpenHands (Agent Canvas and its Agent Server): an `axle` MCP server that points at
 //! Axle's HTTP `/mcp`, with no bridge and no hooks. OpenHands is pull only: mail is read
-//! with `fetch_inbox` inside a turn. Each conversation opens its own MCP client, so the
-//! server mints one Axle session per conversation from `Mcp-Session-Id`.
+//! with `fetch_inbox` inside a turn. Every conversation of one Agent Server shares one Axle
+//! session over HTTP (live-tested on Agent Server 1.66.0), so mail, claims and turn state
+//! are shared across them.
 //!
 //! axl never writes OpenHands' settings; it checks them and prints the entry to add.
 //! What the Agent Server source says (OpenHands/software-agent-sdk, checked 2026-12-06):

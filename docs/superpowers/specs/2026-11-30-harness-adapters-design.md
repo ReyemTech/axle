@@ -681,8 +681,10 @@ The step is split, by owner decision (see "Store changes").
     **inferred** option. Concord does not use it, so it is checked live before it is built.
     - As built (axl-b662e8fa, owner's option A): pull only over HTTP. An `axle` server in
       OpenHands' MCP settings points at `/mcp` with `Authorization: Bearer ${AXL_TOKEN}`
-      and `X-Axl-Harness: openhands`; each conversation's MCP client gets its own
-      `Mcp-Session-Id`, so its own Axle session. No bridge and no image. `axl install`
+      and `X-Axl-Harness: openhands`. Live-tested on Agent Server 1.66.0 / Agent Canvas
+      1.48.0, every conversation of one Agent Server shares one Axle session over HTTP
+      (not one per conversation, as predicted above), so mail, claims and turn state are
+      shared; one conversation per agent keeps them apart. No bridge and no image. `axl install`
       does not write `settings.json`: the Agent Server owns it (schema-versioned, rewritten
       whole under its own lock, header values Fernet-encrypted on save), so axl only checks
       it and prints the entry as a manual step. The Agent Server expands `${VAR}` in MCP

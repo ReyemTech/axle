@@ -5,8 +5,12 @@ HTTP [`/mcp`](../http-api.md#mcp) endpoint directly: no bridge, no local `axl` p
 image changes. It gets all [21 tools](../mcp-tools.md). It is **pull only** for now: no
 hooks, no wake-up. The agent reads mail with `fetch_inbox` or `whoami` during a turn.
 
-Each OpenHands conversation opens its own MCP client, so each conversation gets its own
-`Mcp-Session-Id` and Axle gives it its own session.
+Every conversation of one Canvas / Agent Server shares **one** Axle session over HTTP
+(live-tested with Agent Server 1.66.0 and Agent Canvas 1.48.0: two conversations showed up
+as the same session, not one session per conversation). So mail, task claims and turn state
+are shared across those conversations: what one conversation reads with `fetch_inbox` is
+read for all of them, and a task one claims is held by all of them. Where that matters, use
+one conversation per agent.
 
 ## Set up
 
