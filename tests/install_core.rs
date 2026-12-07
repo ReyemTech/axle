@@ -288,6 +288,13 @@ fn hook_command_matching() {
     assert!(is_axl_hook_command("axl hook bogus").is_none());
     assert!(is_axl_hook_command("axl serve").is_none());
     assert!(is_axl_hook_command("/x/notaxl hook stop").is_none());
+    assert!(is_axl_hook_command("axl hook stop --harness codex").is_some());
+    assert!(is_axl_hook_command("\"/Users/x y/bin/axl\" hook stop --harness codex").is_some());
+    assert!(is_axl_hook_command("axl hook stop --harness bogus").is_none());
+    assert!(is_axl_hook_command("axl hook stop --harness").is_none());
+    assert!(is_axl_hook_command("axl hook stop extra --harness codex").is_none());
+    assert!(is_axl_hook_command("axl hook stop --harness codex extra").is_none());
+    assert!(is_axl_hook_command("--harness codex").is_none());
 }
 
 #[test]
