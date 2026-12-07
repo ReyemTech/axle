@@ -78,7 +78,18 @@ impl PostgresStore {
     /// role, which then grants the runtime role what it needs (`roles::grant_runtime`);
     /// otherwise the runtime role migrates.
     pub async fn connect(urls: &crate::config::PgUrls) -> StoreResult<Self> {
-        let runtime = PgPoolOptions::new().connect(&urls.url).await?;
+        Self::connect_with_options(urls, super::DatabasePoolOptions::default()).await
+    }
+
+    /// Connects with the configured runtime pool size. The separate migration pool retains
+    /// its fixed size because it is short-lived and used only during startup.
+    pub async fn connect_with_options(
+        urls: &crate::config::PgUrls,
+        options: super::DatabasePoolOptions,
+    ) -> StoreResult<Self> {
+        let runtime = pg_pool_options(options.max_connections)
+            .connect(&urls.url)
+            .await?;
         let Some(migrate_url) = &urls.migrate_url else {
             return Self::from_pool(runtime).await;
         };
@@ -128,6 +139,14 @@ impl PostgresStore {
         Self {
             db: self.db.rebound(scope),
         }
+    }
+}
+
+fn pg_pool_options(max_connections: Option<u32>) -> PgPoolOptions {
+    if let Some(max_connections) = max_connections {
+        PgPoolOptions::new().max_connections(max_connections)
+    } else {
+        PgPoolOptions::new()
     }
 }
 
@@ -1518,5 +1537,16 @@ impl Store for PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<super::Handoff>> {
         PostgresStore::consume_handoff(self, id, to, now).await
+    }
+}
+
+#[cfg(test)]
+mod pool_options_tests {
+    use super::pg_pool_options;
+
+    #[test]
+    fn postgres_pool_size_preserves_default_and_accepts_override() {
+        assert_eq!(pg_pool_options(None).get_max_connections(), 10);
+        assert_eq!(pg_pool_options(Some(6)).get_max_connections(), 6);
     }
 }

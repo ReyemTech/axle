@@ -12,6 +12,7 @@ use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use time::{Duration as TimeDuration, OffsetDateTime};
 
+use super::DatabasePoolOptions;
 use super::scopes::DEFAULT_SCOPE_NAME;
 use super::{
     AddProjectsRequest, AttemptQuery, CiWrite, CiWritten, ClaimAttempt, ClaimRequest, Claimable,
@@ -80,19 +81,24 @@ impl SqliteStore {
     /// Opens (creating if missing) the database at `url` and runs migrations.
     /// In-memory URLs get a single, never-recycled connection so the data survives.
     pub async fn connect(url: &str) -> StoreResult<Self> {
+        Self::connect_with_options(url, DatabasePoolOptions::default()).await
+    }
+
+    /// Opens SQLite with the runtime pool settings. In-memory databases remain pinned to one
+    /// connection; the configured pool size applies to file-backed databases.
+    pub async fn connect_with_options(
+        url: &str,
+        options: DatabasePoolOptions,
+    ) -> StoreResult<Self> {
         let in_memory = url.contains(":memory:") || url.contains("mode=memory");
         let mut opts = SqliteConnectOptions::from_str(url)?
             .create_if_missing(true)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
-        let mut pool = SqlitePoolOptions::new();
-        if in_memory {
-            pool = pool
-                .max_connections(1)
-                .min_connections(1)
-                .idle_timeout(None)
-                .max_lifetime(None);
-        } else {
+            .busy_timeout(Duration::from_secs(u64::from(
+                options.sqlite_busy_timeout_secs,
+            )));
+        let pool = sqlite_pool_options(in_memory, options.max_connections);
+        if !in_memory {
             opts = opts.journal_mode(SqliteJournalMode::Wal);
         }
         Self::from_pool(pool.connect_with(opts).await?).await
@@ -112,6 +118,20 @@ impl SqliteStore {
         Ok(Self {
             db: ScopedPool::new(pool, common::uuid_of(&scope)?),
         })
+    }
+}
+
+fn sqlite_pool_options(in_memory: bool, max_connections: Option<u32>) -> SqlitePoolOptions {
+    if in_memory {
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+    } else if let Some(max_connections) = max_connections {
+        SqlitePoolOptions::new().max_connections(max_connections)
+    } else {
+        SqlitePoolOptions::new()
     }
 }
 
@@ -1502,5 +1522,17 @@ impl Store for SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<super::Handoff>> {
         SqliteStore::consume_handoff(self, id, to, now).await
+    }
+}
+
+#[cfg(test)]
+mod pool_options_tests {
+    use super::sqlite_pool_options;
+
+    #[test]
+    fn sqlite_pool_size_preserves_defaults_and_single_connection_memory() {
+        assert_eq!(sqlite_pool_options(false, None).get_max_connections(), 10);
+        assert_eq!(sqlite_pool_options(false, Some(4)).get_max_connections(), 4);
+        assert_eq!(sqlite_pool_options(true, Some(4)).get_max_connections(), 1);
     }
 }
