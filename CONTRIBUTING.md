@@ -98,6 +98,14 @@ p95 is under 2 s, and (for windows of
 only wakes the router should have sent at once; wakes the per-session caps held back are
 reported apart. The load generator uses at most half the cores (`--workers`).
 
+The server runs with a metrics listener on another free port, which the harness scrapes at
+the start and end of each step and every minute. From the differences in
+`axl_store_query_seconds` each report lists the 15 `Store` methods that took the most time
+(calls, total seconds, share of store time, mean, and a p95 interpolated inside the
+histogram bucket), the top methods per minute, and the pool, pool-wait, table-size and
+SQLite WAL gauges at the end and per minute (see [Metrics](docs/configuration.md#metrics)).
+On SQLite the WAL file size is also sampled every 5 s with RSS.
+
 ## Merging
 
 `main` only takes changes through the **merge queue** (once the ruleset under "Maintainers"

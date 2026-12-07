@@ -19,10 +19,12 @@
 //! (`task_create` → `task_claim` → `task_renew` → `task_complete`). New-task bursts and
 //! `work.autonomy` (set through the web UI's settings form) add background load. Each step
 //! writes `<out>/<label>.json` and `<label>.md`; the run writes `summary.json` and
-//! `summary.md`. See "Load and soak test" in `CONTRIBUTING.md`, and "Supported scale" in
+//! `summary.md`. The server runs with a metrics listener, scraped at the start and end of
+//! each step and every minute: each report breaks the server's store time down by `Store`
+//! method (from `axl_store_query_seconds`) and shows the pool, table-size and WAL gauges. See "Load and soak test" in `CONTRIBUTING.md`, and "Supported scale" in
 //! `docs/configuration.md` for the measured numbers.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -314,6 +316,10 @@ struct Server {
     watchdog: Option<Child>,
     pid: i32,
     base: String,
+    /// `http://127.0.0.1:<port>/metrics` on the server's metrics listener.
+    metrics: String,
+    /// The SQLite write-ahead log file (`None` on Postgres).
+    wal: Option<PathBuf>,
     token: String,
     log: PathBuf,
     home: PathBuf,
@@ -399,12 +405,19 @@ impl Server {
         };
         let port = free_port()?;
         let base = format!("http://127.0.0.1:{port}");
+        let mut metrics_port = free_port()?;
+        while metrics_port == port {
+            metrics_port = free_port()?;
+        }
+        let metrics = format!("http://127.0.0.1:{metrics_port}/metrics");
+        let wal = (args.backend == "sqlite").then(|| home.join("axl.db-wal"));
         let env = |c: &mut Command| {
             c.env_clear()
                 .env("PATH", std::env::var("PATH").unwrap_or_default())
                 .env("HOME", &home)
                 .env("DATABASE_URL", &db_url)
                 .env("AXL_BIND", format!("127.0.0.1:{port}"))
+                .env("AXL_METRICS_BIND", format!("127.0.0.1:{metrics_port}"))
                 .env("AXL_UI_AUTH", "none")
                 // One token stands in for every simulated machine, so the per-token limit
                 // (20/s by default) is lifted; it is not what this test measures.
@@ -461,6 +474,8 @@ impl Server {
             watchdog,
             pid,
             base,
+            metrics,
+            wal,
             token,
             log,
             home,
@@ -592,11 +607,19 @@ struct Sample {
     fds: u64,
     sockets: u64,
     pg_conns: Option<i64>,
+    /// The SQLite WAL file's size (SQLite only).
+    wal_bytes: Option<u64>,
 }
 
-async fn sample(pid: i32, t0: Instant, pg: Option<&(sqlx::PgPool, String)>) -> Sample {
+async fn sample(
+    pid: i32,
+    t0: Instant,
+    pg: Option<&(sqlx::PgPool, String)>,
+    wal: Option<&Path>,
+) -> Sample {
     let mut s = Sample {
         t_s: t0.elapsed().as_secs_f64(),
+        wal_bytes: wal.and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()),
         ..Default::default()
     };
     // Each probe is bounded (a stuck `lsof` is killed), so sampling cannot stall a step.
@@ -1417,17 +1440,43 @@ async fn drive(
     };
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_secs(secs);
+    let wal = server.wal.as_deref();
     let mut samples = Vec::new();
+    // The store histograms and gauges: at the start, every minute, and at the deadline.
+    let mut scrapes = Vec::new();
+    let mut scrape_failures = 0u64;
+    let take_scrape = async |scrapes: &mut Vec<Scrape>, failures: &mut u64| match scrape(
+        &sh.http,
+        &server.metrics,
+        t0,
+    )
+    .await
+    {
+        Ok(s) => scrapes.push(s),
+        Err(e) => {
+            *failures += 1;
+            eprintln!("[{label}] metrics scrape failed: {e}");
+        }
+    };
+    take_scrape(&mut scrapes, &mut scrape_failures).await;
+    let mut next_scrape = t0 + SCRAPE_EVERY;
     while Instant::now() < deadline {
-        samples.push(sample(server.pid, t0, pg.as_ref()).await);
-        let left = deadline.saturating_duration_since(Instant::now());
+        samples.push(sample(server.pid, t0, pg.as_ref(), wal).await);
+        if Instant::now() >= next_scrape {
+            take_scrape(&mut scrapes, &mut scrape_failures).await;
+            next_scrape += SCRAPE_EVERY;
+        }
+        let left = deadline
+            .min(next_scrape)
+            .saturating_duration_since(Instant::now());
         tokio::time::sleep(left.min(SAMPLE_EVERY)).await;
     }
     // The deadline: stop generating work first, so the latency window ends with the
     // resource samples; no new call starts from here on.
     sh.stop.store(true, Ordering::SeqCst);
     let measured = t0.elapsed().as_secs_f64();
-    samples.push(sample(server.pid, t0, pg.as_ref()).await);
+    take_scrape(&mut scrapes, &mut scrape_failures).await;
+    samples.push(sample(server.pid, t0, pg.as_ref(), wal).await);
     // Let the calls in flight finish or time out (each is bounded by CALL_TIMEOUT), so the
     // slowest ones and their timeouts are counted; the event streams stay open meanwhile,
     // so their frames are counted too.
@@ -1466,7 +1515,288 @@ async fn drive(
     let mut result = summarize(args, &sh, n, measured, setup_s, samples, autonomy);
     result.json["drain_s"] = json!(round(drain_s));
     result.json["undrained_calls"] = json!(undrained);
+    result.json["metrics_scrapes"] = json!(scrapes.len());
+    result.json["metrics_scrape_failures"] = json!(scrape_failures);
+    if let (Some(first), Some(last)) = (scrapes.first(), scrapes.last()) {
+        result.json["store_profile"] = store_profile(first, last, TOP_METHODS);
+        result.json["db_gauges"] = db_gauges(first, last);
+    }
+    result.json["store_minutes"] = scrapes
+        .windows(2)
+        .enumerate()
+        .map(|(i, w)| {
+            json!({
+                "minute": i,
+                "from_s": round(w[0].t_s),
+                "to_s": round(w[1].t_s),
+                "profile": store_profile(&w[0], &w[1], TOP_METHODS_PER_MINUTE),
+                "gauges": db_gauges(&w[0], &w[1]),
+            })
+        })
+        .collect::<Vec<_>>()
+        .into();
     Ok(result)
+}
+
+// ------------------------------------------------------------------ store profile
+
+/// How often `/metrics` is scraped during a step (besides its start and end).
+const SCRAPE_EVERY: Duration = Duration::from_secs(60);
+/// Store methods listed per step, and per minute.
+const TOP_METHODS: usize = 15;
+const TOP_METHODS_PER_MINUTE: usize = 5;
+
+/// One histogram as scraped: cumulative counts by upper bound (`f64::INFINITY` for `+Inf`),
+/// the sum of the observations in seconds, and their count.
+#[derive(Clone, Default, Debug)]
+struct Hist {
+    buckets: Vec<(f64, f64)>,
+    sum: f64,
+    count: f64,
+}
+
+impl Hist {
+    /// `self - before` (a counter reset, which a step's one server never has, clamps at 0).
+    fn minus(&self, before: Option<&Hist>) -> Hist {
+        let Some(b) = before else {
+            return self.clone();
+        };
+        let at = |le: f64| {
+            b.buckets
+                .iter()
+                .find(|(l, _)| *l == le)
+                .map_or(0.0, |(_, c)| *c)
+        };
+        Hist {
+            buckets: self
+                .buckets
+                .iter()
+                .map(|(le, c)| (*le, (c - at(*le)).max(0.0)))
+                .collect(),
+            sum: (self.sum - b.sum).max(0.0),
+            count: (self.count - b.count).max(0.0),
+        }
+    }
+
+    /// The `q` quantile in milliseconds, interpolated linearly inside the bucket that crosses
+    /// it (`histogram_quantile`'s rule). Past the last finite bound, that bound.
+    fn quantile_ms(&self, q: f64) -> Option<f64> {
+        if self.count <= 0.0 {
+            return None;
+        }
+        let target = q * self.count;
+        let (mut lo, mut below) = (0.0, 0.0);
+        for (le, c) in &self.buckets {
+            if *c >= target {
+                if le.is_infinite() {
+                    return Some(lo * 1000.0);
+                }
+                let width = c - below;
+                let frac = if width > 0.0 {
+                    (target - below) / width
+                } else {
+                    1.0
+                };
+                return Some((lo + (le - lo) * frac) * 1000.0);
+            }
+            (lo, below) = (*le, *c);
+        }
+        Some(lo * 1000.0)
+    }
+}
+
+/// What the profile reads from one `/metrics` scrape.
+#[derive(Clone, Default, Debug)]
+struct Scrape {
+    /// Seconds since the step's measurement started.
+    t_s: f64,
+    /// `axl_store_query_seconds` by `method`.
+    methods: HashMap<String, Hist>,
+    /// `axl_db_pool_acquire_seconds`.
+    acquire: Option<Hist>,
+    pool_in_use: Option<f64>,
+    pool_idle: Option<f64>,
+    /// `axl_table_rows` by `table`.
+    table_rows: BTreeMap<String, f64>,
+    wal_bytes: Option<f64>,
+}
+
+/// `name{a="1",b="2"} value` → (`name`, labels, value). `None` for comments and blanks.
+/// A sample's labels, as (name, value) pairs.
+type Labels<'a> = Vec<(&'a str, &'a str)>;
+
+fn parse_sample(line: &str) -> Option<(&str, Labels<'_>, f64)> {
+    if line.starts_with('#') || line.is_empty() {
+        return None;
+    }
+    let (series, value) = line.rsplit_once(' ')?;
+    let value = match value {
+        "+Inf" => f64::INFINITY,
+        v => v.parse().ok()?,
+    };
+    let (name, labels) = match series.split_once('{') {
+        Some((name, rest)) => {
+            let inner = rest.strip_suffix('}')?;
+            let labels = inner
+                .split("\",")
+                .filter_map(|kv| {
+                    let (k, v) = kv.split_once('=')?;
+                    Some((k, v.trim_matches('"')))
+                })
+                .collect();
+            (name, labels)
+        }
+        None => (series, Vec::new()),
+    };
+    Some((name, labels, value))
+}
+
+fn parse_scrape(body: &str, t_s: f64) -> Scrape {
+    let mut s = Scrape {
+        t_s,
+        ..Default::default()
+    };
+    let label = |labels: &[(&str, &str)], key: &str| {
+        labels
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.to_string())
+    };
+    let le = |labels: &[(&str, &str)]| match label(labels, "le").as_deref() {
+        Some("+Inf") => Some(f64::INFINITY),
+        Some(v) => v.parse().ok(),
+        None => None,
+    };
+    for line in body.lines() {
+        let Some((name, labels, v)) = parse_sample(line) else {
+            continue;
+        };
+        if let Some(part) = name.strip_prefix("axl_store_query_seconds_") {
+            let Some(method) = label(&labels, "method") else {
+                continue;
+            };
+            let h = s.methods.entry(method).or_default();
+            match part {
+                "sum" => h.sum = v,
+                "count" => h.count = v,
+                "bucket" => {
+                    if let Some(le) = le(&labels) {
+                        h.buckets.push((le, v));
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(part) = name.strip_prefix("axl_db_pool_acquire_seconds_") {
+            let h = s.acquire.get_or_insert_with(Hist::default);
+            match part {
+                "sum" => h.sum = v,
+                "count" => h.count = v,
+                "bucket" => {
+                    if let Some(le) = le(&labels) {
+                        h.buckets.push((le, v));
+                    }
+                }
+                _ => {}
+            }
+        } else if name == "axl_db_pool_connections" {
+            match label(&labels, "state").as_deref() {
+                Some("in_use") => s.pool_in_use = Some(v),
+                Some("idle") => s.pool_idle = Some(v),
+                _ => {}
+            }
+        } else if name == "axl_table_rows" {
+            if let Some(t) = label(&labels, "table") {
+                s.table_rows.insert(t, v);
+            }
+        } else if name == "axl_sqlite_wal_bytes" {
+            s.wal_bytes = Some(v);
+        }
+    }
+    for h in s.methods.values_mut().chain(s.acquire.as_mut()) {
+        h.buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    s
+}
+
+async fn scrape(http: &reqwest::Client, url: &str, t0: Instant) -> Result<Scrape, String> {
+    let fetch = async {
+        let r = http.get(url).send().await.map_err(|e| e.to_string())?;
+        if !r.status().is_success() {
+            return Err(format!("HTTP {}", r.status()));
+        }
+        r.text().await.map_err(|e| e.to_string())
+    };
+    let body = tokio::time::timeout(DIAG_TIMEOUT, fetch)
+        .await
+        .map_err(|_| "timed out".to_string())??;
+    Ok(parse_scrape(&body, t0.elapsed().as_secs_f64()))
+}
+
+/// Store time between two scrapes: the total, and the `top` methods by total time with their
+/// calls, share, mean and approximate p95.
+fn store_profile(a: &Scrape, b: &Scrape, top: usize) -> Value {
+    let mut rows: Vec<(String, Hist)> = b
+        .methods
+        .iter()
+        .map(|(m, h)| (m.clone(), h.minus(a.methods.get(m))))
+        .filter(|(_, h)| h.count > 0.0)
+        .collect();
+    let total_s: f64 = rows.iter().map(|(_, h)| h.sum).sum();
+    let calls: f64 = rows.iter().map(|(_, h)| h.count).sum();
+    rows.sort_by(|x, y| y.1.sum.total_cmp(&x.1.sum));
+    let methods: Vec<Value> = rows
+        .iter()
+        .take(top)
+        .map(|(m, h)| {
+            json!({
+                "method": m,
+                "calls": h.count as u64,
+                "total_s": round3(h.sum),
+                "share_pct": round(if total_s > 0.0 { h.sum / total_s * 100.0 } else { 0.0 }),
+                "mean_ms": round3(h.sum / h.count * 1000.0),
+                "p95_ms": h.quantile_ms(0.95).map(round3),
+            })
+        })
+        .collect();
+    json!({
+        "seconds": round(b.t_s - a.t_s),
+        "store_total_s": round3(total_s),
+        "store_calls": calls as u64,
+        "methods_seen": rows.len(),
+        "top": methods,
+    })
+}
+
+/// The pool, row-count and WAL gauges at `b`, and the pool-acquire waits between `a` and `b`.
+fn db_gauges(a: &Scrape, b: &Scrape) -> Value {
+    let acquire = b.acquire.as_ref().map(|h| {
+        let d = h.minus(a.acquire.as_ref());
+        json!({
+            "count": d.count as u64,
+            "total_s": round3(d.sum),
+            "mean_ms": (d.count > 0.0).then(|| round3(d.sum / d.count * 1000.0)),
+            "p95_ms": d.quantile_ms(0.95).map(round3),
+            "p99_ms": d.quantile_ms(0.99).map(round3),
+        })
+    });
+    // Gauges are whole numbers; scraped as floats, they are reported as integers.
+    let whole = |x: Option<f64>| x.map(|v| v.round() as u64);
+    let rows: BTreeMap<&str, u64> = b
+        .table_rows
+        .iter()
+        .map(|(t, n)| (t.as_str(), n.round() as u64))
+        .collect();
+    json!({
+        "pool_in_use": whole(b.pool_in_use),
+        "pool_idle": whole(b.pool_idle),
+        "pool_acquire": acquire,
+        "table_rows": rows,
+        "wal_bytes": whole(b.wal_bytes),
+    })
+}
+
+fn round3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
 }
 
 fn summarize(
@@ -1731,7 +2061,110 @@ fn step_markdown(j: &Value) -> String {
             ));
         }
     }
+    s.push_str(&profile_markdown(j));
     s
+}
+
+/// The store-time and database-gauge sections of a step's Markdown.
+fn profile_markdown(j: &Value) -> String {
+    let mut s = String::new();
+    let p = &j["store_profile"];
+    if let Some(top) = p["top"].as_array() {
+        s.push_str(&format!(
+            "\n## Store time by method\n\n{} s of store time in {} calls over {} s ({} methods); \
+             p95 is interpolated inside the histogram bucket.\n\n",
+            f(&p["store_total_s"]),
+            f(&p["store_calls"]),
+            f(&p["seconds"]),
+            f(&p["methods_seen"]),
+        ));
+        s.push_str("| Method | Calls | Total s | Share | Mean ms | ~p95 ms |\n");
+        s.push_str("|---|---:|---:|---:|---:|---:|\n");
+        for m in top {
+            s.push_str(&format!(
+                "| `{}` | {} | {} | {}% | {} | {} |\n",
+                m["method"].as_str().unwrap_or(""),
+                f(&m["calls"]),
+                f(&m["total_s"]),
+                f(&m["share_pct"]),
+                f(&m["mean_ms"]),
+                f(&m["p95_ms"]),
+            ));
+        }
+    }
+    let g = &j["db_gauges"];
+    if g.is_object() {
+        s.push_str(&format!(
+            "\nAt the end: pool {} in use, {} idle; pool waits over the step: {} checkouts, \
+             {} s in all, mean {} ms, ~p95 {} ms, ~p99 {} ms; WAL {} bytes; rows {}.\n",
+            f(&g["pool_in_use"]),
+            f(&g["pool_idle"]),
+            f(&g["pool_acquire"]["count"]),
+            f(&g["pool_acquire"]["total_s"]),
+            f(&g["pool_acquire"]["mean_ms"]),
+            f(&g["pool_acquire"]["p95_ms"]),
+            f(&g["pool_acquire"]["p99_ms"]),
+            f(&g["wal_bytes"]),
+            rows_text(&g["table_rows"]),
+        ));
+    }
+    if let Some(mins) = j["store_minutes"].as_array().filter(|m| m.len() > 2) {
+        s.push_str("\n## Store time per minute\n\n");
+        s.push_str("| Minute | Store s | Calls | Top methods (share) |\n|---:|---:|---:|---|\n");
+        for m in mins {
+            let top = m["profile"]["top"]
+                .as_array()
+                .map(|t| {
+                    t.iter()
+                        .map(|x| {
+                            format!(
+                                "`{}` {}%",
+                                x["method"].as_str().unwrap_or(""),
+                                f(&x["share_pct"])
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            s.push_str(&format!(
+                "| {} | {} | {} | {} |\n",
+                f(&m["minute"]),
+                f(&m["profile"]["store_total_s"]),
+                f(&m["profile"]["store_calls"]),
+                top,
+            ));
+        }
+        s.push_str("\n| Minute | Pool in use | Idle | Waits | Wait ~p95 ms | Wait ~p99 ms | WAL bytes | Rows |\n");
+        s.push_str("|---:|---:|---:|---:|---:|---:|---:|---|\n");
+        for m in mins {
+            let g = &m["gauges"];
+            s.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                f(&m["minute"]),
+                f(&g["pool_in_use"]),
+                f(&g["pool_idle"]),
+                f(&g["pool_acquire"]["count"]),
+                f(&g["pool_acquire"]["p95_ms"]),
+                f(&g["pool_acquire"]["p99_ms"]),
+                f(&g["wal_bytes"]),
+                rows_text(&g["table_rows"]),
+            ));
+        }
+    }
+    s
+}
+
+fn rows_text(rows: &Value) -> String {
+    rows.as_object()
+        .map(|o| {
+            o.iter()
+                .map(|(t, n)| format!("{t} {}", f(n)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "–".into())
 }
 
 fn summary_markdown(backend: &str, steps: &[Value]) -> String {
@@ -1831,6 +2264,7 @@ fn write_summary(args: &Args, steps: &[Value]) -> Result<(), String> {
                 o.remove("samples");
                 o.remove("ops");
                 o.remove("autonomy");
+                o.remove("store_minutes");
             }
             s
         })
