@@ -640,6 +640,8 @@ struct Shared {
     stop: AtomicBool,
     sse_reconnects: AtomicU64,
     tasks_done: AtomicU64,
+    /// Calls started and not yet finished (or timed out).
+    inflight: AtomicU64,
     wake_triggers: Mutex<HashMap<String, u64>>,
 }
 
@@ -718,6 +720,8 @@ impl Shared {
 
     /// One MCP tool call, timed and classified. `Some(json)` on success.
     async fn call(&self, a: &Agent, op: &'static str, args: Value) -> Option<Value> {
+        // Once the step ends no new call starts; the ones in flight are drained and counted.
+        let _inflight = self.start_call()?;
         let params = CallToolRequestParams::new(op)
             .with_arguments(args.as_object().cloned().unwrap_or_default());
         let t = Instant::now();
@@ -759,6 +763,9 @@ impl Shared {
 
     /// One `/v1` POST, timed.
     async fn post(&self, op: &'static str, path: &str, body: Value) -> bool {
+        let Some(_inflight) = self.start_call() else {
+            return false;
+        };
         let t = Instant::now();
         let r = self
             .http
@@ -841,6 +848,22 @@ impl Shared {
 
     fn running(&self) -> bool {
         !self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Counts a call in flight until the guard drops; `None` once the step has stopped.
+    fn start_call(&self) -> Option<InFlight<'_>> {
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        let guard = InFlight(&self.inflight);
+        self.running().then_some(guard)
+    }
+}
+
+/// One call in flight (see `Shared::start_call`).
+struct InFlight<'a>(&'a AtomicU64);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1240,6 +1263,7 @@ async fn drive(
         stop: AtomicBool::new(false),
         sse_reconnects: AtomicU64::new(0),
         tasks_done: AtomicU64::new(0),
+        inflight: AtomicU64::new(0),
         wake_triggers: Mutex::new(HashMap::new()),
     });
     // Connect every agent first (at most 32 at a time); the setup is not measured.
@@ -1308,23 +1332,32 @@ async fn drive(
         Ok(r) => r.json().await.unwrap_or(Value::Null),
         Err(_) => Value::Null,
     };
+    // Stop generating work: no new call starts from here on.
     sh.stop.store(true, Ordering::SeqCst);
     let measured = t0.elapsed().as_secs_f64();
-    // Calls in flight finish (or time out) before the numbers are read.
-    let drain = tokio::time::timeout(CALL_TIMEOUT + Duration::from_secs(5), async {
-        for t in tasks {
-            t.abort();
-            let _ = t.await;
-        }
-    });
-    let _ = drain.await;
+    // Let the calls in flight finish or time out (each is bounded by CALL_TIMEOUT), so the
+    // slowest ones and their timeouts are counted; the event streams stay open meanwhile,
+    // so their frames are counted too.
+    let drain_from = Instant::now();
+    let drain_limit = CALL_TIMEOUT + Duration::from_secs(5);
+    while sh.inflight.load(Ordering::SeqCst) > 0 && drain_from.elapsed() < drain_limit {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let undrained = sh.inflight.load(Ordering::SeqCst);
+    let drain_s = drain_from.elapsed().as_secs_f64();
+    // Only now end the streams and the loops still sleeping.
+    for t in tasks {
+        t.abort();
+        let _ = t.await;
+    }
     if let Some((pool, _)) = pg {
         pool.close().await;
     }
     // The MCP sessions are not closed one by one: the server is killed next.
-    Ok(summarize(
-        args, &sh, n, measured, setup_s, samples, autonomy,
-    ))
+    let mut result = summarize(args, &sh, n, measured, setup_s, samples, autonomy);
+    result.json["drain_s"] = json!(round(drain_s));
+    result.json["undrained_calls"] = json!(undrained);
+    Ok(result)
 }
 
 fn summarize(
