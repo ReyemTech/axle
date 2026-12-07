@@ -307,6 +307,11 @@ impl Backend {
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub backend: Backend,
+    /// Maximum runtime database connections (`AXL_DB_POOL_SIZE`), unset to keep SQLx's
+    /// backend default. In-memory SQLite always uses one connection.
+    pub db_pool_size: Option<u32>,
+    /// SQLite lock wait (`AXL_SQLITE_BUSY_TIMEOUT_SECS`, default 5).
+    pub sqlite_busy_timeout_secs: u32,
     pub bind: SocketAddr,
     /// How a human signs in to the web UI (`AXL_UI_AUTH`, see [`resolve_ui_auth`]).
     pub ui_auth: UiAuth,
@@ -508,8 +513,18 @@ impl ServerConfig {
             Some(raw) => trusted_header_name(&raw)?,
             None => None,
         };
+        let db_pool_size = match get("AXL_DB_POOL_SIZE") {
+            None => None,
+            Some(raw) => match raw.trim().parse::<u32>() {
+                Ok(size) if size > 0 => Some(size),
+                _ => return Err(ConfigError::BadNumber("AXL_DB_POOL_SIZE", raw)),
+            },
+        };
+        let sqlite_busy_timeout_secs = positive(&get, "AXL_SQLITE_BUSY_TIMEOUT_SECS", 5)?;
         Ok(Self {
             backend: Backend::from_urls(&url, get("AXL_MIGRATE_DATABASE_URL").as_deref())?,
+            db_pool_size,
+            sqlite_busy_timeout_secs,
             bind,
             ui_auth: resolve_ui_auth(mode, bind, admin_secret, trusted_header)?,
             allowed_hosts: allowed_hosts(bind, get("AXL_ALLOWED_HOSTS").as_deref()),
@@ -722,6 +737,8 @@ mod tests {
         assert_eq!(c.rate_limit_burst, 100);
         assert_eq!(c.done_auto_ack_days, None);
         assert_eq!(c.wake_log_retention_days, 30);
+        assert_eq!(c.db_pool_size, None);
+        assert_eq!(c.sqlite_busy_timeout_secs, 5);
         assert!(!c.cookie_secure);
         assert_eq!(c.ui_auth, UiAuth::Secret("s3cret-s3cret-s3cret".into()));
     }
@@ -746,6 +763,36 @@ mod tests {
                 matches!(e, ConfigError::BadNumber("AXL_WAKE_LOG_RETENTION_DAYS", _)),
                 "{bad:?}: {e}"
             );
+        }
+    }
+
+    #[test]
+    fn database_pool_and_sqlite_busy_timeout() {
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let base = [
+                ("DATABASE_URL", "sqlite://./axl.db"),
+                ("AXL_ADMIN_SECRET", "s3cret-s3cret-s3cret"),
+            ];
+            let vars: Vec<(&str, &str)> = base.iter().chain(extra).copied().collect();
+            ServerConfig::from_lookup(lookup(&vars))
+        };
+
+        let config = with(&[
+            ("AXL_DB_POOL_SIZE", "7"),
+            ("AXL_SQLITE_BUSY_TIMEOUT_SECS", "12"),
+        ])
+        .unwrap();
+        assert_eq!(config.db_pool_size, Some(7));
+        assert_eq!(config.sqlite_busy_timeout_secs, 12);
+
+        for (name, value) in [
+            ("AXL_DB_POOL_SIZE", "0"),
+            ("AXL_SQLITE_BUSY_TIMEOUT_SECS", "0"),
+        ] {
+            assert!(matches!(
+                with(&[(name, value)]),
+                Err(ConfigError::BadNumber(got, _)) if got == name
+            ));
         }
     }
 

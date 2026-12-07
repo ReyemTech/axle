@@ -73,12 +73,22 @@ impl WakeService {
         {
             return Ok(0);
         }
-        let _routing = self.routing.lock().await;
-        let now = self.clock.now();
         let extra = self.store.task_projects(task.id).await?;
+        let mut project_ids = extra.clone();
+        project_ids.push(task.project_id);
+        project_ids.sort_unstable();
+        project_ids.dedup();
+        let _routing = self
+            .lock_projects(project_ids.iter().copied().map(Some))
+            .await;
+        let now = self.clock.now();
         let live_since = now - self.presence_stale;
+        let mut sessions = Vec::new();
+        for project in project_ids {
+            sessions.extend(self.store.list_sessions(Some(project)).await?);
+        }
         let mut woken = 0;
-        for (agent, session) in self.store.list_sessions(None).await? {
+        for (agent, session) in sessions {
             if Some(session.id) == creator
                 || session.last_heartbeat_at < live_since
                 || session.wake_channel == WakeChannel::None
@@ -238,7 +248,16 @@ impl WakeService {
         }
         let origin = held_origin(&*self.store, poster, poster_session).await?;
         let lineage = guards::lineage_of(origin.as_ref());
-        let _routing = self.routing.lock().await;
+        let mut projects = vec![
+            self.store
+                .get_agent(recipient)
+                .await?
+                .and_then(|agent| agent.project_id),
+        ];
+        if let Some(session) = session {
+            projects.push(self.project_for_session(session).await?);
+        }
+        let _routing = self.lock_projects(projects).await;
         let now = self.clock.now();
         let refusal = if lineage.depth > self.max_depth {
             Some(GuardError::DepthLimit(self.max_depth).to_string())
@@ -280,7 +299,8 @@ impl WakeService {
         session: SessionId,
         trigger: WakeTrigger,
     ) -> StoreResult<Option<SessionId>> {
-        let _routing = self.routing.lock().await;
+        let project = self.project_for_session(session).await?;
+        let _routing = self.lock_projects([project]).await;
         self.wake_session_locked(session, trigger, None, self.clock.now())
             .await
     }

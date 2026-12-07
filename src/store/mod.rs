@@ -1584,12 +1584,38 @@ pub trait Storage: Send + Sync {
 /// security and the database holds more than one scope, disabled ones included (with one,
 /// it is served; the caller warns, see `Storage::isolation`).
 pub async fn open_storage(backend: &Backend) -> StoreResult<Arc<dyn Storage>> {
+    open_storage_with_options(backend, DatabasePoolOptions::default()).await
+}
+
+/// Runtime database pool settings. An unset pool size preserves SQLx's defaults; in-memory
+/// SQLite always uses one connection so all operations share the same database.
+#[derive(Debug, Clone, Copy)]
+pub struct DatabasePoolOptions {
+    pub max_connections: Option<u32>,
+    pub sqlite_busy_timeout_secs: u32,
+}
+
+impl Default for DatabasePoolOptions {
+    fn default() -> Self {
+        Self {
+            max_connections: None,
+            sqlite_busy_timeout_secs: 5,
+        }
+    }
+}
+
+/// Connects to `backend` with runtime pool options, runs migrations and returns its storage.
+/// The Postgres migration pool remains separate from the configured runtime pool.
+pub async fn open_storage_with_options(
+    backend: &Backend,
+    options: DatabasePoolOptions,
+) -> StoreResult<Arc<dyn Storage>> {
     let storage: Arc<dyn Storage> = match backend {
         Backend::Sqlite(url) => Arc::new(scopes::TableScopes::new(
-            sqlite::SqliteStore::connect(url).await?,
+            sqlite::SqliteStore::connect_with_options(url, options).await?,
         )),
         Backend::Postgres(urls) => Arc::new(scopes::TableScopes::new(
-            postgres::PostgresStore::connect(urls).await?,
+            postgres::PostgresStore::connect_with_options(urls, options).await?,
         )),
     };
     // Every scope counts, disabled ones too: a disabled scope keeps its rows, and a role

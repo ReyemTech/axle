@@ -10,6 +10,8 @@ variables.
 |---|---|---|
 | `DATABASE_URL` | required | Database to use: `sqlite://…` or `postgres://…` (see [below](#database_url)). Also read by `axl migrate` and `axl token`. |
 | `AXL_MIGRATE_DATABASE_URL` | unset | Postgres only: the schema owner's URL. When set, migrations run as this role, which then grants the `DATABASE_URL` role what serving needs; the server runs as that role. See [Postgres roles](#postgres-roles). |
+| `AXL_DB_POOL_SIZE` | backend default | Maximum connections in the runtime database pool. A positive whole number; in-memory SQLite stays at one connection. |
+| `AXL_SQLITE_BUSY_TIMEOUT_SECS` | `5` | Seconds each SQLite connection waits for a busy database before returning an error. A positive whole number. |
 | `AXL_BIND` | `127.0.0.1:7420` | Listen address: a socket address such as `0.0.0.0:7420` or `[::1]:7420`, or `localhost:<port>`. `--bind` overrides it. |
 | `AXL_UI_AUTH` | `auto` | How the human signs in to the web UI: `auto`, `none`, `secret` or `trusted-header`. See [UI sign-in](#ui-sign-in). |
 | `AXL_ADMIN_SECRET` | unset | The UI sign-in secret (also accepted as `X-Axl-Admin-Secret` by the owner-only `/v1/admin/*` routes `axl move` uses), at least 16 characters (surrounding spaces do not count). Ignored when `AXL_UI_AUTH=none`. |
@@ -335,6 +337,11 @@ client below it is told to run [`axl upgrade`](cli.md#axl-upgrade). See
 
 The schema is migrated on every start, so `axl migrate` is only needed to migrate without
 starting the server.
+
+`AXL_DB_POOL_SIZE` applies to the server's runtime pool for either backend. When unset, Axle
+keeps SQLx's default of 10 connections; in-memory SQLite always uses one connection so every
+operation sees the same database. The Postgres migration pool remains separate. SQLite's
+`AXL_SQLITE_BUSY_TIMEOUT_SECS` is applied to each connection and defaults to five seconds.
 
 Every row belongs to a **scope**. A database starts with one, `default` (its id is a random
 UUIDv7 the first migration writes); `axl` serves that one. SQLite holds only it; Postgres

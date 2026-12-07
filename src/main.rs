@@ -824,7 +824,14 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
             .map(|f| format!(" (+ {})", f.display()))
             .unwrap_or_default()
     );
-    let storage = axle::store::open_storage(&config.backend).await?;
+    let storage = axle::store::open_storage_with_options(
+        &config.backend,
+        axle::store::DatabasePoolOptions {
+            max_connections: config.db_pool_size,
+            sqlite_busy_timeout_secs: config.sqlite_busy_timeout_secs,
+        },
+    )
+    .await?;
     let swept = axle::http::backup::sweep_stale(&config.backend);
     if swept > 0 {
         eprintln!("axl: removed {swept} unfinished backup file(s) next to the database");

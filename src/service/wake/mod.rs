@@ -11,7 +11,8 @@ mod pending;
 
 pub use pending::PendingMail;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
@@ -206,11 +207,12 @@ pub struct WakeService {
     events: Option<EventBus>,
     /// Counts every logged attempt (`axl_wakes_total`).
     metrics: Arc<crate::metrics::Metrics>,
-    /// Serialises routing decisions in this (single-replica) server, so the check that a
-    /// task has no reservation and the reservation itself cannot interleave.
-    routing: Mutex<()>,
+    /// Serializes routing by project; a task that spans projects acquires every participating
+    /// project lock in ID order. The Store remains the guarded authority for reservations.
+    routing: RoutingLocks,
     /// Steer reservations: a busy session with an outstanding steer, until when. In memory
-    /// (single replica), checked and set under `routing`; at most one per session.
+    /// (single replica), checked and set under the session's project lock; at most one per
+    /// session.
     steers: std::sync::Mutex<std::collections::HashMap<SessionId, OffsetDateTime>>,
     /// Signalled when a session reports its turn ended with deferred wakes still pending
     /// (only the settle held them): the ticker sends them once the settle has passed instead
@@ -220,6 +222,37 @@ pub struct WakeService {
     /// flush at or after its `SETTLED_FLUSH` has run: what `next_due` reports. One entry per
     /// session, so a later session's deadline survives the earlier one's flush.
     settled_at: std::sync::Mutex<std::collections::HashMap<SessionId, OffsetDateTime>>,
+}
+
+#[derive(Default)]
+struct RoutingLocks(StdMutex<HashMap<Option<ProjectId>, Arc<Mutex<()>>>>);
+
+impl RoutingLocks {
+    async fn lock_projects(
+        &self,
+        projects: impl IntoIterator<Item = Option<ProjectId>>,
+    ) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        let mut projects: Vec<_> = projects.into_iter().collect();
+        projects.sort_unstable();
+        projects.dedup();
+        let locks = {
+            let mut routing = self.0.lock().expect("routing lock map");
+            projects
+                .into_iter()
+                .map(|project| {
+                    routing
+                        .entry(project)
+                        .or_insert_with(|| Arc::new(Mutex::new(())))
+                        .clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut guards = Vec::with_capacity(locks.len());
+        for lock in locks {
+            guards.push(lock.lock_owned().await);
+        }
+        guards
+    }
 }
 
 impl WakeService {
@@ -233,7 +266,7 @@ impl WakeService {
                 .then(|| Duration::days(i64::from(cfg.wake_log_retention_days))),
             events: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
-            routing: Mutex::new(()),
+            routing: RoutingLocks::default(),
             steers: std::sync::Mutex::new(std::collections::HashMap::new()),
             settled: tokio::sync::Notify::new(),
             settled_at: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -250,6 +283,29 @@ impl WakeService {
     pub fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
         self.metrics = metrics;
         self
+    }
+
+    /// Serializes routing that can contend for sessions in `projects`, without holding a
+    /// server-wide lock while database queries and wake delivery run.
+    pub(super) async fn lock_projects(
+        &self,
+        projects: impl IntoIterator<Item = Option<ProjectId>>,
+    ) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        self.routing.lock_projects(projects).await
+    }
+
+    pub(super) async fn project_for_session(
+        &self,
+        session: SessionId,
+    ) -> StoreResult<Option<ProjectId>> {
+        let Some(session) = self.store.get_session(session).await? else {
+            return Ok(None);
+        };
+        Ok(self
+            .store
+            .get_agent(session.agent_id)
+            .await?
+            .and_then(|agent| agent.project_id))
     }
 
     /// Wakes a free session for `task`, a job it does not hold yet. Candidates come least
@@ -286,7 +342,12 @@ impl WakeService {
             Some(a) => Some(survivor(&*self.store, a).await?),
             None => None,
         };
-        let _routing = self.routing.lock().await;
+        let extra = self.store.task_projects(task.id).await?;
+        let _routing = self
+            .lock_projects(
+                std::iter::once(Some(task.project_id)).chain(extra.iter().copied().map(Some)),
+            )
+            .await;
         let now = self.clock.now();
         if let Some((session, agent)) = self.reserved_for(task.id, now).await? {
             return Ok(RouteOutcome::Routed { session, agent });
@@ -327,7 +388,6 @@ impl WakeService {
             }
             return Ok(RouteOutcome::Quiet);
         }
-        let extra = self.store.task_projects(task.id).await?;
         let idle_before = opts.idle_before.unwrap_or(now - IDLE_SETTLE);
         let candidates = self
             .store
@@ -440,7 +500,8 @@ impl WakeService {
         {
             return Ok(None);
         }
-        let _routing = self.routing.lock().await;
+        let project = self.project_for_session(session).await?;
+        let _routing = self.lock_projects([Some(task.project_id), project]).await;
         self.wake_owner_locked(task, session, trigger, from, self.clock.now(), None)
             .await
     }
@@ -452,7 +513,8 @@ impl WakeService {
         let Some(session) = task.owner_session_id else {
             return Ok(false);
         };
-        let _routing = self.routing.lock().await;
+        let project = self.project_for_session(session).await?;
+        let _routing = self.lock_projects([Some(task.project_id), project]).await;
         let now = self.clock.now();
         let existing = self.store.last_wake_sent(session).await?;
         if existing.is_some_and(|attempt| {
@@ -528,7 +590,8 @@ impl WakeService {
             let key = self.project_key(Some(p)).await?;
             refusal = Some(GuardError::Loop(key).to_string());
         }
-        let _routing = self.routing.lock().await;
+        let project = self.project_for_session(session).await?;
+        let _routing = self.lock_projects([Some(task.project_id), project]).await;
         let now = self.clock.now();
         if refusal.is_none() {
             refusal = self.peer_budget_spent(session, owner, poster, now).await?;
@@ -666,7 +729,8 @@ impl WakeService {
         let Some(session) = task.owner_session_id else {
             return Ok(NudgeOutcome::Held("no owner session"));
         };
-        let _routing = self.routing.lock().await;
+        let project = self.project_for_session(session).await?;
+        let _routing = self.lock_projects([Some(task.project_id), project]).await;
         let now = self.clock.now();
         if self.store.server_settings().await?.wake_paused {
             return Ok(NudgeOutcome::Held("wake-ups paused"));
@@ -974,7 +1038,8 @@ impl WakeService {
     /// task sent gets a `sent` attempt (a peer's counts against the peer budgets) and a
     /// `wake_sent` history event. Returns the session when it was woken.
     pub async fn fire_pending(&self, session: SessionId) -> StoreResult<Option<SessionId>> {
-        let _routing = self.routing.lock().await;
+        let project = self.project_for_session(session).await?;
+        let _routing = self.lock_projects([project]).await;
         self.fire_pending_locked(session, self.clock.now()).await
     }
 
@@ -1294,7 +1359,12 @@ impl WakeService {
         trigger: WakeTrigger,
     ) -> StoreResult<Option<SessionId>> {
         let agent = survivor(&*self.store, agent).await?;
-        let _routing = self.routing.lock().await;
+        let project = self
+            .store
+            .get_agent(agent)
+            .await?
+            .and_then(|a| a.project_id);
+        let _routing = self.lock_projects([project]).await;
         self.wake_agent_locked(agent, trigger, None, self.clock.now(), None)
             .await
     }
@@ -1303,9 +1373,14 @@ impl WakeService {
     /// owners, with a taskless inbox prompt.
     pub async fn wake_restack_agent(&self, agent: AgentId, id: &str) -> StoreResult<bool> {
         let agent = survivor(&*self.store, agent).await?;
-        let _routing = self.routing.lock().await;
+        let project = self
+            .store
+            .get_agent(agent)
+            .await?
+            .and_then(|a| a.project_id);
+        let _routing = self.lock_projects([project]).await;
         let now = self.clock.now();
-        for (owner, session) in self.store.list_sessions(None).await? {
+        for (owner, session) in self.store.list_sessions(project).await? {
             if owner.id != agent
                 || !self
                     .store
@@ -1610,7 +1685,8 @@ impl WakeService {
         trigger: WakeTrigger,
         text: String,
     ) -> StoreResult<Option<SessionId>> {
-        let _routing = self.routing.lock().await;
+        let project = self.project_for_session(session).await?;
+        let _routing = self.lock_projects([project]).await;
         let now = self.clock.now();
         // A continue prompt is retried by the handoff ticker, so nothing that holds it back is
         // logged: its only `skipped` row is `skip_continue`'s, which ends the retries.
@@ -1717,7 +1793,8 @@ impl WakeService {
         reserved: Option<TaskId>,
         task: TaskId,
     ) -> StoreResult<bool> {
-        let _routing = self.routing.lock().await;
+        let project = self.project_for_session(session).await?;
+        let _routing = self.lock_projects([project]).await;
         let same = self
             .store
             .get_session(session)
@@ -1760,7 +1837,8 @@ impl WakeService {
         session: SessionId,
         wake_id: &str,
     ) -> StoreResult<bool> {
-        let _routing = self.routing.lock().await;
+        let project = self.project_for_session(session).await?;
+        let _routing = self.lock_projects([project]).await;
         let Some(wake_id) = wake_id
             .strip_prefix("wake-")
             .and_then(|id| uuid::Uuid::parse_str(id).ok())
@@ -2042,7 +2120,8 @@ impl WakeService {
         outcome: WakeOutcome,
         detail: Option<String>,
     ) -> StoreResult<bool> {
-        let _routing = self.routing.lock().await;
+        let project = self.project_for_session(session).await?;
+        let _routing = self.lock_projects([project]).await;
         let now = self.clock.now();
         // The bridge answered: any outstanding steer for the session is settled.
         self.steers.lock().expect("steer lock").remove(&session);
@@ -2885,6 +2964,28 @@ mod tests {
     const P: &str = "github.com/acme/web";
     const FROM: &str = "human in github.com/acme/web";
     const ID: &str = "01a22ffd-ad27-743a-ab28-420819bc3bff";
+
+    #[tokio::test]
+    async fn routing_locks_serialize_overlapping_projects_only() {
+        let locks = RoutingLocks::default();
+        let project_a = ProjectId::new();
+        let project_b = ProjectId::new();
+        let _a = locks.lock_projects([Some(project_a)]).await;
+        let project_a_lock = locks
+            .0
+            .lock()
+            .unwrap()
+            .get(&Some(project_a))
+            .unwrap()
+            .clone();
+        assert!(project_a_lock.try_lock().is_err());
+        let _b = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            locks.lock_projects([Some(project_b)]),
+        )
+        .await
+        .expect("different projects should not share a routing lock");
+    }
 
     /// Today's texts for a normal task, copied from the output before priorities existed.
     #[test]
