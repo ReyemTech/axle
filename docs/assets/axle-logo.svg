@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 24 24" role="img" aria-labelledby="t">
+  <title id="t">Axle</title>
+  <!-- The web UI's brand mark (.brand-mark in static/app.css): a 22 x 2 axle with an
+       8 x 8 square on it. The axle is a mid grey so the mark reads on light and dark
+       backgrounds; the square is the UI's Occupied Red. Transparent background. -->
+  <rect x="1" y="11" width="22" height="2" fill="#85888b"/>
+  <rect x="8" y="8" width="8" height="8" fill="#d7263d"/>
+</svg>
