@@ -53,7 +53,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::bridge::session_file::{self, SessionInfo};
-use crate::domain::{SessionId, TurnState};
+use crate::domain::{SessionId, TurnState, WakeChannel};
 
 pub mod budget;
 pub mod context;
@@ -196,6 +196,8 @@ pub enum Harness {
     Gemini,
     /// Cursor: conversation ids and hook responses are translated by `format::cursor`.
     Cursor,
+    /// Grok Build: camelCase payloads translated by `format::grok`; outputs are Claude Code's.
+    Grok,
 }
 
 impl Harness {
@@ -207,6 +209,7 @@ impl Harness {
             Harness::Copilot => "copilot",
             Harness::Gemini => "gemini",
             Harness::Cursor => "cursor",
+            Harness::Grok => "grok",
         }
     }
 
@@ -225,6 +228,7 @@ impl Harness {
                 Some("copilot") => return Harness::Copilot,
                 Some("gemini") => return Harness::Gemini,
                 Some("cursor") => return Harness::Cursor,
+                Some("grok") => return Harness::Grok,
                 _ => {}
             }
         }
@@ -237,10 +241,15 @@ impl Harness {
             Harness::Codex => name == "codex",
             Harness::Copilot => name == "copilot",
             Harness::ClaudeCode => {
-                name != "codex" && name != "copilot" && name != "gemini" && name != "cursor"
+                name != "codex"
+                    && name != "copilot"
+                    && name != "gemini"
+                    && name != "cursor"
+                    && name != "grok"
             }
             Harness::Gemini => name == "gemini",
             Harness::Cursor => name == "cursor",
+            Harness::Grok => name == "grok",
         }
     }
 }
@@ -513,6 +522,16 @@ pub async fn run(
     if harness == Harness::ClaudeCode && format::copilot::inside_copilot(env) {
         return Output::default();
     }
+    // Grok runs Claude Code's and Cursor's hook files too: there those hooks stay silent, so
+    // the Grok session is not registered as another harness.
+    if matches!(harness, Harness::ClaudeCode | Harness::Cursor) && format::grok::inside_grok(env) {
+        return Output::default();
+    }
+    // Grok's extra Stop at session end: its output is ignored, so nothing is surfaced there.
+    if harness == Harness::Grok && event == Event::Stop && format::grok::session_end_stop(stdin) {
+        return Output::default();
+    }
+    let raw_stdin = stdin;
     let adapted_stdin;
     let stdin = match harness {
         Harness::Copilot => {
@@ -522,6 +541,10 @@ pub async fn run(
         }
         Harness::Cursor => {
             adapted_stdin = format::cursor::stdin(stdin);
+            adapted_stdin.as_str()
+        }
+        Harness::Grok => {
+            adapted_stdin = format::grok::stdin(stdin);
             adapted_stdin.as_str()
         }
         _ => stdin,
@@ -560,6 +583,11 @@ pub async fn run(
     }
     if harness == Harness::Cursor {
         out.stdout = format::cursor::output(event, out.stdout.as_deref());
+    }
+    // Grok's idle wake is a monitor the agent starts: a turn that ends with nothing else to
+    // say and no watcher running asks for one, once.
+    if harness == Harness::Grok && event == Event::Stop && out.stdout.is_none() {
+        out.stdout = grok_monitor_nudge(raw_stdin, stdin, home, env_token).await;
     }
     // The backstop: nothing over the budget ever reaches the harness (`budget`).
     if let Some(stdout) = out.stdout.take() {
@@ -618,6 +646,9 @@ async fn handle(
         Event::PreToolUse | Event::SubagentStart | Event::SubagentStop | Event::Rewake => {
             Output::default()
         }
+        // Grok never shows SessionStart output to the model: the hook only registers the
+        // session (`report_activity`), so no mail, handoff or notice is spent on it.
+        Event::SessionStart if harness == Harness::Grok => Output::default(),
         Event::SessionStart => session_start(harness, stdin, home, env, env_token).await,
         Event::PreCompact => Output {
             stdout: None,
@@ -1049,7 +1080,7 @@ async fn usage(
     limit: Duration,
 ) -> Option<String> {
     // Neither Copilot nor Gemini currently has a token usage parser.
-    if matches!(harness, Harness::Copilot | Harness::Gemini) {
+    if matches!(harness, Harness::Copilot | Harness::Gemini | Harness::Grok) {
         return None;
     }
     let home = home?;
@@ -1797,6 +1828,47 @@ async fn run_mail(
         }
     }
     result
+}
+
+/// The wake channel the server has for a session (`GET /v1/session`).
+#[derive(Debug, Deserialize)]
+struct SessionChannel {
+    wake_channel: WakeChannel,
+}
+
+/// Grok's Stop nudge (harness adapters design, step 6): when the turn ends with no
+/// `axl watch` monitor among Grok's `backgroundTasks` and the server has no watcher holding
+/// the session's receiver lease, ask the agent once to start the persistent monitor, with
+/// the session baked into the command. Fails open: no session, no server answer, or a
+/// continued stop (`stop_hook_active`) is no nudge.
+async fn grok_monitor_nudge(
+    raw: &str,
+    adapted: &str,
+    home: Option<&Path>,
+    env_token: Option<&str>,
+) -> Option<String> {
+    if format::grok::watch_running(raw) {
+        return None;
+    }
+    let payload: Value = serde_json::from_str(adapted).ok()?;
+    let home = home?;
+    let (_, info) = find_session(home, Harness::Grok)?;
+    let token = token(home, env_token, &info).ok()?;
+    let client = client(&info).ok()?;
+    let path = format!("session?session={}", info.session_id);
+    let state = budget(get::<SessionChannel>(
+        &client,
+        &info,
+        &token,
+        &path,
+        "session state",
+    ))
+    .await
+    .ok()?
+    .ok()?;
+    let live = state.wake_channel == WakeChannel::Monitor;
+    let command = nudge::watch_command(info.session_id, nudge::WatchMode::Stream);
+    nudge::monitor_nudge(&payload, live, &command)?.stdout
 }
 
 /// Whether the event fired inside a subagent: Claude Code sets `agent_id` (and `agent_type`)

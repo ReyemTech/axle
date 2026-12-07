@@ -951,7 +951,8 @@ async fn full_home(srv: &Server) -> TempHome {
         .write(
             ".cursor/mcp.json",
             "{\n  \"mcpServers\": {\n    \"docs\": {\n      \"command\": \"docs-mcp\"\n    }\n  }\n}\n",
-        );
+        )
+        .write(".grok/config.toml", "# grok\nmodel = \"grok-4\"\n");
     connect(&home, srv).await;
     home
 }

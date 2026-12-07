@@ -582,6 +582,10 @@ The step is split, by owner decision (see "Store changes").
     `.cursor/rules/axle.mdc`, and a one-shot background Shell task.
   - *Grok:* `grok plugin install <dir> --trust` (SessionStart, PostToolUse, Stop) and a
     persistent `monitor`. The Stop hook nudges once when no watcher holds the lease.
+    As built (axl-593a4001): the same hooks go in `~/.grok/hooks/axle.json` instead of a
+    plugin (always trusted, no `grok` binary needed, recorded in the manifest), MCP goes in
+    `~/.grok/config.toml` (it outranks the `axle` servers Grok imports from Claude Code and
+    Cursor), and instructions in `~/.grok/rules/axle.md` (Grok drops SessionStart output).
   - *Antigravity:* `.agents/hooks.json` (SessionStart, PreInvocation, Stop), plus
     `~/.gemini/config/*` kept apart from Gemini CLI, and a one-shot background command.
 - **Minimum:** Gemini 0.55.0, Cursor 3.0.0, Grok 1.0.0, Antigravity 1.0.0.

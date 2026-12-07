@@ -3849,3 +3849,173 @@ store_matrix!(
         assert!(list(other).await.is_empty());
     }
 );
+
+/// A stand-in server for Grok's hooks: `turn_server`'s routes plus `GET /v1/session`, which
+/// reports `channel` as the session's wake channel.
+async fn grok_server(inbox: Value, session: SessionId, channel: &'static str) -> String {
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    let lease = json!([{"id": "t1", "title": "x", "status": "claimed",
+        "created_by": "human", "edited_by": null, "project": "p"}]);
+    let app = axum::Router::new()
+        .route(
+            "/v1/inbox/summary",
+            get(move || {
+                let inbox = inbox.clone();
+                async move { axum::Json(inbox) }
+            }),
+        )
+        .route(
+            "/v1/leases",
+            get(move || {
+                let lease = lease.clone();
+                async move { axum::Json(lease) }
+            }),
+        )
+        .route("/v1/turn", post(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/v1/session",
+            get(move || async move {
+                axum::Json(json!({"session_id": session, "wake_channel": channel,
+                    "turn_state": "idle"}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    server
+}
+
+/// Runs `axl hook <args>` the way Grok does: `GROK_HOOK_EVENT` set, a generous budget.
+async fn grok_hook(home: &Path, args: &[&str], stdin: &str) -> Out {
+    let h = home.to_path_buf();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let stdin = stdin.to_string();
+    tokio::task::spawn_blocking(move || {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        hook_envs(
+            &h,
+            &args,
+            &stdin,
+            Some("tok"),
+            &[("GROK_HOOK_EVENT", "stop"), ("AXL_HOOK_BUDGET_MS", "20000")],
+        )
+    })
+    .await
+    .unwrap()
+}
+
+fn grok_stop(extra: Value) -> String {
+    let mut v = json!({"hookEventName": "stop", "sessionId": "g1", "session_id": "g1",
+        "cwd": "/w", "workspaceRoot": "/w", "reason": "end_turn", "stopHookActive": false,
+        "backgroundTasks": []});
+    for (k, x) in extra.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    v.to_string()
+}
+
+#[tokio::test]
+async fn grok_stop_nudges_for_the_monitor_once() {
+    let home = TempDir::new();
+    let session = SessionId::new();
+    let server = grok_server(json!([]), session, "none").await;
+    write_session_for(&home.0, session, &server, "p", "grok");
+    let args = ["stop", "--harness", "grok"];
+
+    let o = grok_hook(&home.0, &args, &grok_stop(json!({}))).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["decision"], "block");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(&format!("axl watch --session {session}")),
+        "{reason}"
+    );
+
+    // The continued stop, a running `axl watch` monitor, or Grok's session-end fire: nothing.
+    for payload in [
+        grok_stop(json!({"stopHookActive": true})),
+        grok_stop(json!({"backgroundTasks": [{"id": "m1", "type": "monitor",
+            "status": "running", "description": "[monitor] axl watch"}]})),
+        grok_stop(json!({"reason": "shutdown"})),
+    ] {
+        let o = grok_hook(&home.0, &args, &payload).await;
+        assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{payload}");
+    }
+}
+
+#[tokio::test]
+async fn grok_stop_is_quiet_while_a_watcher_holds_the_lease() {
+    let home = TempDir::new();
+    let session = SessionId::new();
+    let server = grok_server(json!([]), session, "monitor").await;
+    write_session_for(&home.0, session, &server, "p", "grok");
+    let o = grok_hook(
+        &home.0,
+        &["stop", "--harness", "grok"],
+        &grok_stop(json!({})),
+    )
+    .await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+}
+
+#[tokio::test]
+async fn grok_stop_blocks_with_urgent_mail_first() {
+    let home = TempDir::new();
+    let session = SessionId::new();
+    let server = grok_server(urgent_item(), session, "none").await;
+    write_session_for(&home.0, session, &server, "p", "grok");
+    let o = grok_hook(
+        &home.0,
+        &["stop", "--harness", "grok"],
+        &grok_stop(json!({})),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["decision"], "block");
+    assert!(v["reason"].as_str().unwrap().contains("prod down"), "{v}");
+}
+
+#[tokio::test]
+async fn grok_post_tool_use_reads_grok_payload() {
+    let home = TempDir::new();
+    let session = SessionId::new();
+    let server = grok_server(urgent_item(), session, "none").await;
+    write_session_for(&home.0, session, &server, "p", "grok");
+    let input = json!({"hookEventName": "post_tool_use", "sessionId": "g1", "cwd": "/w",
+        "toolName": "run_terminal_command", "toolInput": {"command": "ls"}, "toolResult": {}})
+    .to_string();
+    let o = grok_hook(&home.0, &["post-tool-use", "--harness", "grok"], &input).await;
+    assert_eq!(o.code, 0, "{o:?}");
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert!(
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("prod down"),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn grok_session_start_prints_nothing_and_other_harness_hooks_stay_silent() {
+    let home = TempDir::new();
+    let session = SessionId::new();
+    let server = grok_server(urgent_item(), session, "none").await;
+    write_session_for(&home.0, session, &server, "p", "grok");
+    let start = json!({"hookEventName": "session_start", "sessionId": "g1", "cwd": "/w",
+        "source": "startup"})
+    .to_string();
+    let o = grok_hook(&home.0, &["session-start", "--harness", "grok"], &start).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+    // Grok also runs Claude Code's and Cursor's hook files: under Grok they say nothing.
+    for args in [vec!["session-start"], vec!["stop", "--harness", "cursor"]] {
+        let o = grok_hook(&home.0, &args, &grok_stop(json!({}))).await;
+        assert_eq!(
+            (o.code, o.stdout.as_str(), o.stderr.as_str()),
+            (0, "", ""),
+            "{args:?}"
+        );
+    }
+}

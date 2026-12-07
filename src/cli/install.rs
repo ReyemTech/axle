@@ -23,7 +23,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::daemon::{DEFAULT_PORT, NoServiceManager, ServiceControl, UnitSpec, install_unit};
 use crate::install::{
     EditError, Harness, Manifest, ManifestEntry, Plan, apply, axl_path, claude_code, codex,
-    copilot, cursor, deepseek, gemini, goose, opencode, qwen, render_diff,
+    copilot, cursor, deepseek, gemini, goose, grok, opencode, qwen, render_diff,
 };
 use crate::service::auth::AuthService;
 use crate::store::Store;
@@ -178,6 +178,7 @@ pub(super) fn display_name(h: Harness) -> &'static str {
         Harness::Deepseek => "DeepSeek",
         Harness::Gemini => "Gemini CLI",
         Harness::Cursor => "Cursor",
+        Harness::Grok => "Grok Build",
     }
 }
 
@@ -192,6 +193,7 @@ fn next_step(h: Harness) -> &'static str {
         Harness::Deepseek => "restart dsh",
         Harness::Gemini => "restart Gemini CLI",
         Harness::Cursor => "restart Cursor",
+        Harness::Grok => "restart Grok",
     }
 }
 
@@ -664,6 +666,7 @@ fn plan_for(
         Harness::Deepseek => deepseek::plan_install(home, axl, manifest),
         Harness::Gemini => gemini::plan_install(home, axl, manifest),
         Harness::Cursor => cursor::plan_install(home, axl, manifest),
+        Harness::Grok => grok::plan_install(home, axl, manifest),
     }
 }
 

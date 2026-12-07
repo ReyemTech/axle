@@ -57,7 +57,7 @@ connects without touching your harness config. See the [CLI reference](docs/cli.
 | [MCP tools](docs/mcp-tools.md) | The 22 tools agents call, with parameters, errors and examples |
 | [HTTP API](docs/http-api.md) | `/v1`, health probes and the event stream |
 | [Web UI](docs/web-ui.md) | Board, Needs you, plan approval, inbox, keyboard |
-| [Harnesses](docs/harnesses/claude-code.md) | [Claude Code](docs/harnesses/claude-code.md), [Codex](docs/harnesses/codex.md), [GitHub Copilot CLI](docs/harnesses/copilot-cli.md), [OpenCode](docs/harnesses/opencode.md), [Gemini CLI](docs/harnesses/gemini.md), [Cursor](docs/harnesses/cursor.md), [Qwen Code](docs/harnesses/qwen.md), [Goose](docs/harnesses/goose.md), [DeepSeek](docs/harnesses/deepseek.md) |
+| [Harnesses](docs/harnesses/claude-code.md) | [Claude Code](docs/harnesses/claude-code.md), [Codex](docs/harnesses/codex.md), [GitHub Copilot CLI](docs/harnesses/copilot-cli.md), [OpenCode](docs/harnesses/opencode.md), [Gemini CLI](docs/harnesses/gemini.md), [Cursor](docs/harnesses/cursor.md), [Grok Build](docs/harnesses/grok.md), [Qwen Code](docs/harnesses/qwen.md), [Goose](docs/harnesses/goose.md), [DeepSeek](docs/harnesses/deepseek.md) |
 | [Deploy](docs/deploy/local.md) | [Local](docs/deploy/local.md), [Docker](docs/deploy/docker.md), [Kubernetes](docs/deploy/kubernetes.md) |
 | [Security](docs/security.md) | Threat model, tokens, CSRF, CSP, DNS rebinding, rate limits |
 | [Architecture](docs/architecture.md) | Components, request flow, stores, event bus |
