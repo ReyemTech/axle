@@ -23,8 +23,8 @@ use crate::clock::{Clock, SystemClock};
 use crate::daemon::{DEFAULT_PORT, NoServiceManager, ServiceControl, UnitSpec, install_unit};
 use crate::install::{
     EditError, Harness, Manifest, ManifestEntry, Plan, apply, axl_path, claude_code, codex,
-    copilot, cursor, deepseek, devin, gemini, goose, grok, kiro, openclaw, opencode, qwen,
-    render_diff,
+    copilot, cursor, deepseek, devin, gemini, goose, grok, kiro, openclaw, opencode, openhands,
+    qwen, render_diff,
 };
 use crate::service::auth::AuthService;
 use crate::store::Store;
@@ -183,6 +183,7 @@ pub(super) fn display_name(h: Harness) -> &'static str {
         Harness::Kiro => "Kiro CLI",
         Harness::Devin => "Devin CLI",
         Harness::Openclaw => "OpenClaw",
+        Harness::Openhands => "OpenHands",
     }
 }
 
@@ -201,6 +202,7 @@ fn next_step(h: Harness) -> &'static str {
         Harness::Kiro => "restart kiro-cli",
         Harness::Devin => "restart devin",
         Harness::Openclaw => "start a new OpenClaw session (the gateway reloads openclaw.json)",
+        Harness::Openhands => "start a new OpenHands conversation",
     }
 }
 
@@ -677,6 +679,7 @@ fn plan_for(
         Harness::Kiro => kiro::plan_install(home, axl, manifest),
         Harness::Devin => devin::plan_install(home, axl, manifest),
         Harness::Openclaw => openclaw::plan_install(home, axl, manifest),
+        Harness::Openhands => openhands::plan_install(home, axl, manifest),
     }
 }
 
@@ -1070,17 +1073,38 @@ fn redact_keys(line: &str) -> String {
             // An object or array: the keys inside get their own turn.
             Some(b'{') | Some(b'[') | None => continue,
             Some(_) => {
-                let mut k = j;
-                while k < b.len()
-                    && !matches!(b[k], b',' | b'}' | b']' | b'\n' | b'\r')
-                    && !is_blank(b[k])
-                {
-                    k += 1;
+                let word_end = |mut k: usize| {
+                    // A `${VAR}` reference is one word, braces included.
+                    if line[k..].starts_with("${")
+                        && let Some(close) = line[k..].find('}')
+                    {
+                        return k + close + 1;
+                    }
+                    while k < b.len()
+                        && !matches!(b[k], b',' | b'}' | b']' | b'\n' | b'\r')
+                        && !is_blank(b[k])
+                    {
+                        k += 1;
+                    }
+                    k
+                };
+                let mut k = word_end(j);
+                // An auth scheme (`Bearer x`): the credential is the next word.
+                if is_auth_scheme(&line[j..k]) {
+                    let mut n = k;
+                    while n < b.len() && is_blank(b[n]) {
+                        n += 1;
+                    }
+                    if n < b.len() && n > k {
+                        k = word_end(n);
+                    }
                 }
                 k
             }
         };
-        if value_end > value_start {
+        // A value that only names a variable (`${AXL_TOKEN}`, `Bearer ${AXL_TOKEN}`) holds
+        // no secret, and the reader needs to see it.
+        if value_end > value_start && !is_var_reference(&line[value_start..value_end]) {
             out.push_str(&line[copied..value_start]);
             out.push_str("\"<redacted>\"");
             copied = value_end.min(b.len());
@@ -1089,6 +1113,32 @@ fn redact_keys(line: &str) -> String {
     }
     out.push_str(&line[copied..]);
     out
+}
+
+fn is_auth_scheme(word: &str) -> bool {
+    ["bearer", "basic", "token"]
+        .iter()
+        .any(|s| word.eq_ignore_ascii_case(s))
+}
+
+/// `${NAME}`, optionally after an auth scheme and optionally quoted: nothing secret in it.
+fn is_var_reference(value: &str) -> bool {
+    let v = value.trim();
+    let v = v
+        .strip_prefix(['"', '\''])
+        .and_then(|v| v.strip_suffix(['"', '\'']))
+        .unwrap_or(v);
+    let v = match v.split_once(char::is_whitespace) {
+        Some((scheme, rest)) if is_auth_scheme(scheme) => rest.trim_start(),
+        _ => v,
+    };
+    v.strip_prefix("${")
+        .and_then(|v| v.strip_suffix('}'))
+        .is_some_and(|name| {
+            !name.is_empty()
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
 }
 
 fn print_summary(out: &mut dyn Write, rows: &[HarnessRow], dry_run: bool, warning: Option<&str>) {
@@ -1156,7 +1206,28 @@ mod tests {
             ),
             (
                 format!("Authorization: Bearer axl_{hex}"),
-                "Authorization: \"<redacted>\" <redacted>",
+                "Authorization: \"<redacted>\"",
+            ),
+            (
+                "Authorization=Bearer s3cret-not-axl\n".to_string(),
+                "Authorization=\"<redacted>\"\n",
+            ),
+            // A variable reference is not a secret, and the reader must see it.
+            (
+                "      \"Authorization\": \"Bearer ${AXL_TOKEN}\",\n".to_string(),
+                "      \"Authorization\": \"Bearer ${AXL_TOKEN}\",\n",
+            ),
+            (
+                "  Authorization=Bearer ${AXL_TOKEN}\n".to_string(),
+                "  Authorization=Bearer ${AXL_TOKEN}\n",
+            ),
+            (
+                "AXL_TOKEN=${AXL_TOKEN}\n".to_string(),
+                "AXL_TOKEN=${AXL_TOKEN}\n",
+            ),
+            (
+                "AXL_TOKEN=\"${AXL_TOKEN:-axlsecret}\"\n".to_string(),
+                "AXL_TOKEN=\"<redacted>\"\n",
             ),
             (format!("see axld_{hex} here"), "see <redacted> here"),
             ("\"tokens\": {\n".to_string(), "\"tokens\": {\n"),

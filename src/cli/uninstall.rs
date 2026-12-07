@@ -12,7 +12,7 @@ use crate::client::{AxlDir, ClientError};
 use crate::daemon::purge_db;
 use crate::install::{
     Harness, Manifest, Plan, apply, claude_code, codex, copilot, cursor, deepseek, devin, gemini,
-    goose, grok, kiro, openclaw, opencode, qwen,
+    goose, grok, kiro, openclaw, opencode, openhands, qwen,
 };
 
 pub struct UninstallArgs {
@@ -120,6 +120,7 @@ fn uninstall_harness(
         Harness::Kiro => kiro::plan_uninstall(&env.home, manifest),
         Harness::Devin => devin::plan_uninstall(&env.home, manifest),
         Harness::Openclaw => openclaw::plan_uninstall(&env.home, manifest),
+        Harness::Openhands => openhands::plan_uninstall(&env.home, manifest),
     }
     .map_err(|e| e.to_string())?;
 
@@ -158,7 +159,7 @@ fn uninstall_harness(
             )
         })?;
     }
-    Ok(format!(
+    let mut line = format!(
         "{}: {}",
         display_name(h),
         if changed {
@@ -166,7 +167,11 @@ fn uninstall_harness(
         } else {
             "nothing to remove"
         }
-    ))
+    );
+    for n in &plan.notes {
+        line.push_str(&format!("\n  note: {n}"));
+    }
+    Ok(line)
 }
 
 /// Applies a plan. Files Axle wrote under `~/.axl/integrations` are deleted outright

@@ -19,6 +19,7 @@ pub mod mcp_json;
 pub mod mcp_only;
 pub mod openclaw;
 pub mod opencode;
+pub mod openhands;
 pub mod paths;
 pub mod qwen;
 pub mod statusline;
@@ -57,10 +58,11 @@ pub enum Harness {
     Kiro,
     Devin,
     Openclaw,
+    Openhands,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 13] = [
+    pub const ALL: [Harness; 14] = [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Copilot,
@@ -74,6 +76,7 @@ impl Harness {
         Harness::Kiro,
         Harness::Devin,
         Harness::Openclaw,
+        Harness::Openhands,
     ];
 
     pub fn name(self) -> &'static str {
@@ -91,17 +94,22 @@ impl Harness {
             Harness::Kiro => "kiro",
             Harness::Devin => "devin",
             Harness::Openclaw => "openclaw",
+            Harness::Openhands => "openhands",
         }
     }
 
     /// True for harnesses axl installs and identifies but never wakes: no hooks, and mail
     /// is read with `fetch_inbox` inside a turn. DeepSeek shares one MCP process across
     /// its chats; OpenClaw gives the MCP server no session or per-request id; Qwen and
-    /// Goose have no receiver.
+    /// Goose have no receiver; OpenHands has no hooks or wake yet (it connects over HTTP).
     pub fn pull_only(self) -> bool {
         matches!(
             self,
-            Harness::Qwen | Harness::Goose | Harness::Deepseek | Harness::Openclaw
+            Harness::Qwen
+                | Harness::Goose
+                | Harness::Deepseek
+                | Harness::Openclaw
+                | Harness::Openhands
         )
     }
 
@@ -138,6 +146,7 @@ impl Harness {
             Harness::Kiro => (kiro::home_dir(home), "kiro-cli"),
             Harness::Devin => (devin::home_dir(home), "devin"),
             Harness::Openclaw => (openclaw::home_dir(home), "openclaw"),
+            Harness::Openhands => (openhands::home_dir(home), "openhands"),
         };
         if dir.is_dir() {
             return true;

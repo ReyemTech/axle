@@ -109,7 +109,7 @@ repository's `origin`), the agent and the session:
 
 The agent appears on the UI's overview within a few seconds. Per-harness details, including
 manual setup: [Claude Code](harnesses/claude-code.md), [Codex](harnesses/codex.md),
-[GitHub Copilot CLI](harnesses/copilot-cli.md), [OpenCode](harnesses/opencode.md), [Gemini CLI](harnesses/gemini.md), [Cursor](harnesses/cursor.md), [Grok Build](harnesses/grok.md), [Kiro CLI](harnesses/kiro.md), [Devin CLI](harnesses/devin.md), [OpenClaw](harnesses/openclaw.md), [Qwen Code](harnesses/qwen.md),
+[GitHub Copilot CLI](harnesses/copilot-cli.md), [OpenCode](harnesses/opencode.md), [Gemini CLI](harnesses/gemini.md), [Cursor](harnesses/cursor.md), [Grok Build](harnesses/grok.md), [Kiro CLI](harnesses/kiro.md), [Devin CLI](harnesses/devin.md), [OpenClaw](harnesses/openclaw.md), [OpenHands](harnesses/openhands.md), [Qwen Code](harnesses/qwen.md),
 [Goose](harnesses/goose.md) and [DeepSeek](harnesses/deepseek.md).
 
 ## 4. Hand out a first task
