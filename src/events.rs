@@ -12,14 +12,22 @@ use tokio::sync::broadcast;
 
 use crate::clock::Clock;
 use crate::domain::{
-    Address, EnrollmentId, EnrollmentStatus, HandoffId, HandoffState, MessageId, PaneDriver,
-    ProjectId, RequestState, SessionId, TaskEventKind, TaskId, TaskStatus, WakeOutcome,
+    Address, AgentId, EnrollmentId, EnrollmentStatus, HandoffId, HandoffState, MessageId,
+    PaneDriver, ProjectId, RequestState, SessionId, TaskEventKind, TaskId, TaskStatus, WakeOutcome,
     WakeTrigger,
 };
 use crate::store::{Store, StoreResult};
 
 /// Events buffered per subscriber before it starts lagging.
 const CAPACITY: usize = 1024;
+
+/// The additional recipients of a task change outside its home project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskAudience {
+    pub owner_agent_id: Option<AgentId>,
+    pub creator_agent_id: Option<AgentId>,
+    pub extra_projects: Vec<ProjectId>,
+}
 
 /// Serialised as the variant's fields only (the variant is the SSE event name).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +43,10 @@ pub enum Event {
         project_id: ProjectId,
         status: TaskStatus,
         kind: TaskEventKind,
+        /// Internal routing data carried in the outbox. Older rows can still route to the
+        /// home project, which is the only audience recorded in their payload.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audience: Option<TaskAudience>,
     },
     /// Messages left the human's inbox (archived, dismissed or answered).
     HumanArchived { archived: Vec<MessageId> },
@@ -143,6 +155,14 @@ impl Event {
         }
     }
 
+    /// Keeps internal routing data out of the public task-change payload.
+    pub(crate) fn into_sse_data(mut self) -> String {
+        if let Event::TaskChanged { audience, .. } = &mut self {
+            *audience = None;
+        }
+        serde_json::to_string(&self).expect("events serialise")
+    }
+
     pub fn project_id(&self) -> Option<ProjectId> {
         match *self {
             Event::MessageCreated { project_id, .. } => project_id,
@@ -203,7 +223,6 @@ impl EventBus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::AgentId;
 
     #[test]
     fn events_serialise_as_their_fields_and_round_trip() {
@@ -220,19 +239,57 @@ mod tests {
         );
         assert_eq!(serde_json::from_value::<Event>(v).unwrap(), e);
 
+        let creator = AgentId::new();
+        let extra = ProjectId::new();
         let t = Event::TaskChanged {
             id: TaskId::new(),
             project_id: ProjectId::new(),
             status: TaskStatus::Review,
             kind: TaskEventKind::ChildrenComplete,
+            audience: Some(TaskAudience {
+                owner_agent_id: Some(agent),
+                creator_agent_id: Some(creator),
+                extra_projects: vec![extra],
+            }),
         };
         let v = serde_json::to_value(&t).unwrap();
         assert_eq!(v["status"], "review");
         assert_eq!(v["kind"], "children_complete");
+        assert_eq!(
+            v["audience"],
+            serde_json::json!({
+                "owner_agent_id": agent,
+                "creator_agent_id": creator,
+                "extra_projects": [extra],
+            })
+        );
         assert_eq!(serde_json::from_value::<Event>(v).unwrap(), t);
+        assert!(matches!(
+            serde_json::from_str::<Event>(&t.into_sse_data()).unwrap(),
+            Event::TaskChanged { audience: None, .. }
+        ));
         assert_eq!(
             serde_json::to_value(Address::Human).unwrap(),
             serde_json::json!({"kind": "human"})
+        );
+    }
+
+    #[test]
+    fn task_changes_from_older_outbox_rows_still_deserialise() {
+        let id = TaskId::new();
+        let project_id = ProjectId::new();
+        let legacy = serde_json::json!({
+            "id": id, "project_id": project_id, "status": "open", "kind": "created",
+        });
+        assert_eq!(
+            serde_json::from_value::<Event>(legacy).unwrap(),
+            Event::TaskChanged {
+                id,
+                project_id,
+                status: TaskStatus::Open,
+                kind: TaskEventKind::Created,
+                audience: None,
+            }
         );
     }
 

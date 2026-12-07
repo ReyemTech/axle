@@ -1801,8 +1801,9 @@ async fn events(
                 match received {
                     Ok(event) => {
                         if w.wants(&event).await {
-                            let data = serde_json::to_string(&event).expect("events serialise");
-                            let sse = SseEvent::default().event(event.name()).data(data);
+                            let sse = SseEvent::default()
+                                .event(event.name())
+                                .data(event.into_sse_data());
                             return Some((Ok(sse), (rx, w, counted)));
                         }
                     }
@@ -1840,7 +1841,18 @@ impl Watcher {
     async fn wants(&mut self, event: &Event) -> bool {
         let result = match *event {
             Event::MessageCreated { id, to, .. } => self.wants_message(id, to).await,
-            Event::TaskChanged { id, project_id, .. } => self.wants_task(id, project_id).await,
+            Event::TaskChanged {
+                project_id,
+                ref audience,
+                ..
+            } => Ok(Some(project_id) == self.project
+                || audience.as_ref().is_some_and(|audience| {
+                    audience.owner_agent_id == Some(self.agent)
+                        || audience.creator_agent_id == Some(self.agent)
+                        || self
+                            .project
+                            .is_some_and(|p| audience.extra_projects.contains(&p))
+                })),
             // A wake prompt, and a pane reset, go to the one session they name.
             Event::WakeRequested { session, .. }
             | Event::AutonomyWakeRequested { session, .. }
@@ -1899,22 +1911,6 @@ impl Watcher {
             Some(Actor::Agent(a, _)) if a == self.agent
         );
         Ok(!from_self)
-    }
-
-    async fn wants_task(&self, id: TaskId, project: ProjectId) -> crate::store::StoreResult<bool> {
-        if Some(project) == self.project {
-            return Ok(true);
-        }
-        let Some(task) = self.store.get_task(id).await? else {
-            return Ok(false);
-        };
-        if self.owns_or_created(&task) {
-            return Ok(true);
-        }
-        Ok(match self.project {
-            Some(p) => self.store.task_projects(id).await?.contains(&p),
-            None => false,
-        })
     }
 
     fn owns_or_created(&self, task: &crate::domain::Task) -> bool {

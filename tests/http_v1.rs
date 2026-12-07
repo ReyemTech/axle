@@ -6,10 +6,10 @@ use std::time::Duration;
 use axle::clock::TestClock;
 use axle::config::ServerConfig;
 use axle::domain::{
-    Actor, Address, AgentId, Importance, Priority, ProjectId, RequestState, SessionId, TaskId,
-    WakeOutcome, WakeTrigger,
+    Actor, Address, AgentId, Importance, Priority, ProjectId, RequestState, SessionId,
+    TaskEventKind, TaskId, TaskStatus, WakeOutcome, WakeTrigger,
 };
-use axle::events::Event;
+use axle::events::{Event, TaskAudience};
 use axle::http::{AppState, router};
 use axle::service::identity::IdentityService;
 use axle::service::messages::NewMessage;
@@ -1335,6 +1335,109 @@ async fn events_report_task_changes_in_project() {
         .await
         .unwrap();
     assert_eq!(outbox, 1, "every published event is written to the outbox");
+}
+
+#[tokio::test]
+async fn task_event_audience_is_filtered_without_a_store_connection() {
+    let app = app().await;
+    let token = app.token().await;
+    let home = "github.com/acme/home";
+    let extra = "github.com/acme/extra";
+    let (home_session, _) = app.register(&token, home).await;
+    let (extra_session, _) = app.register(&token, extra).await;
+    let (creator_session, _) = app.register(&token, "github.com/acme/creator").await;
+    let (owner_session, owner) = app.register(&token, "github.com/acme/owner").await;
+    let (outsider_session, _) = app.register(&token, "github.com/acme/outsider").await;
+    let creator = IdentityService::load(&*app.state.store, creator_session)
+        .await
+        .unwrap()
+        .unwrap();
+    let project_id = app.project_id(home).await;
+    let extra_project = app.project_id(extra).await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Agent(&creator),
+            NewTask {
+                project_id,
+                extra_projects: vec![extra_project],
+                title: "cross-project task".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Give this task an owner in a third project to exercise ownership independently
+    // of project membership.
+    sqlx::query(
+        "UPDATE tasks SET owner_agent_id = ?, owner_session_id = ?, status = 'claimed' WHERE id = ?",
+    )
+    .bind(owner.to_string())
+    .bind(owner_session.to_string())
+    .bind(task.id.to_string())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let mut subscribers = Vec::new();
+    for session in [home_session, extra_session, creator_session, owner_session] {
+        subscribers.push((session, app.events(&token, session).await));
+    }
+    let mut outsider = app.events(&token, outsider_session).await;
+    app.state
+        .tasks
+        .set_priority(Caller::Human, task.id, Priority::High)
+        .await
+        .unwrap();
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload FROM outbox WHERE kind = 'TaskChanged' ORDER BY seq DESC LIMIT 1",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    app.state
+        .bus
+        .publish(Event::WakeCancelled {
+            session: outsider_session,
+            id: "after-task-change".into(),
+        })
+        .await
+        .unwrap();
+
+    // Poll the streams while the test holds the sole SQLite connection. No task
+    // event can make progress if its watcher tries to acquire a connection.
+    let _held = app.pool.acquire().await.unwrap();
+    for (session, stream) in &mut subscribers {
+        let (name, data) = next_event(stream, Duration::from_secs(1))
+            .await
+            .unwrap_or_else(|| panic!("missing task event for session {session}"));
+        assert_eq!(name, "TaskChanged");
+        assert_eq!(
+            data,
+            json!({"id": task.id, "project_id": project_id, "status": "claimed", "kind": "priority_changed"})
+        );
+    }
+    let (name, data) = next_event(&mut outsider, Duration::from_secs(1))
+        .await
+        .expect("the outsider stream reaches its wake without waiting for a connection");
+    assert_eq!(name, "WakeCancelled");
+    assert_eq!(data["id"], "after-task-change");
+    assert_eq!(
+        serde_json::from_str::<Event>(&payload).unwrap(),
+        Event::TaskChanged {
+            id: task.id,
+            project_id,
+            status: TaskStatus::Claimed,
+            kind: TaskEventKind::PriorityChanged,
+            audience: Some(TaskAudience {
+                owner_agent_id: Some(owner),
+                creator_agent_id: Some(creator.agent.id),
+                extra_projects: vec![extra_project],
+            }),
+        }
+    );
 }
 
 #[tokio::test]
