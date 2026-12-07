@@ -241,7 +241,9 @@ and the merge queue like any other, and the owner merges it.
   ticks them on the **Dependency Dashboard** issue; each then gets its own PR, labelled
   `major`.
 - **Action pinning:** Renovate pins every workflow `uses:` to a commit digest and bumps the
-  digests in the Actions group; dist's generated `release.yml` is left out and stays tag-pinned.
+  digests in the Actions group. `release.yml` is left out: its actions are pinned to SHAs by
+  hand, and a bump updates both `release.yml` and `[dist.github-action-commits]` in
+  `dist-workspace.toml` (see [docs/releasing.md](docs/releasing.md)).
 - **Commit types:** Cargo bumps are `chore(deps):`, Actions bumps `ci(deps):`, Docker bumps
   `chore(docker):`. None of these start a release (see `release_commits` in
   `release-plz.toml`); they appear in the next release's changelog.
