@@ -45,8 +45,8 @@ enum Command {
         #[arg(long)]
         harness: String,
     },
-    /// Claude Code, Codex, Copilot CLI, Gemini CLI, Cursor, Grok Build, Kiro CLI, Devin CLI or Antigravity hook: reads hook JSON on stdin and prints hook JSON on stdout.
-    /// Always exits 0 (fail-open); problems are one line on stderr. Codex, Copilot, Gemini, Cursor, Grok, Kiro, Devin and Antigravity commands
+    /// Claude Code, Codex, Copilot CLI, Gemini CLI, Cursor, Grok Build, Kiro CLI, Devin CLI, Antigravity or OpenHands hook: reads hook JSON on stdin and prints hook JSON on stdout.
+    /// Always exits 0 (fail-open); problems are one line on stderr. Codex, Copilot, Gemini, Cursor, Grok, Kiro, Devin, Antigravity and OpenHands commands
     /// add their matching `--harness` value. `rewake` exits 2 when it
     /// wakes an idle Claude Agent SDK session.
     Hook {

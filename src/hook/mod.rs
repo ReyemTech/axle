@@ -206,6 +206,8 @@ pub enum Harness {
     /// Antigravity (the `agy` CLI and the App): camelCase payloads and `injectSteps` /
     /// `decision: continue` outputs, translated by `format::antigravity`.
     Antigravity,
+    /// OpenHands hooks: snake_case payloads and top-level context output.
+    OpenHands,
 }
 
 impl Harness {
@@ -221,6 +223,7 @@ impl Harness {
             Harness::Kiro => "kiro",
             Harness::Devin => "devin",
             Harness::Antigravity => "antigravity",
+            Harness::OpenHands => "openhands",
         }
     }
 
@@ -243,6 +246,7 @@ impl Harness {
                 Some("kiro") => return Harness::Kiro,
                 Some("devin") => return Harness::Devin,
                 Some("antigravity") => return Harness::Antigravity,
+                Some("openhands") => return Harness::OpenHands,
                 _ => {}
             }
         }
@@ -263,6 +267,7 @@ impl Harness {
                     && name != "kiro"
                     && name != "devin"
                     && name != "antigravity"
+                    && name != "openhands"
             }
             Harness::Gemini => name == "gemini",
             Harness::Cursor => name == "cursor",
@@ -270,6 +275,7 @@ impl Harness {
             Harness::Kiro => name == "kiro",
             Harness::Devin => name == "devin",
             Harness::Antigravity => name == "antigravity",
+            Harness::OpenHands => name == "openhands",
         }
     }
 }
@@ -563,6 +569,9 @@ pub async fn run(
         let env_conversation = env(format::antigravity::CONVERSATION_ENV);
         remember_conversation(stdin, env_conversation.as_deref());
     }
+    if harness == Harness::OpenHands {
+        remember_openhands_session(env(format::openhands::SESSION_ENV).as_deref());
+    }
     // Grok's extra Stop at session end: its output is ignored, so nothing is surfaced there.
     if harness == Harness::Grok && event == Event::Stop && format::grok::session_end_stop(stdin) {
         return Output::default();
@@ -591,6 +600,11 @@ pub async fn run(
         Harness::Antigravity => {
             let conversation = env(format::antigravity::CONVERSATION_ENV);
             adapted_stdin = format::antigravity::stdin(stdin, conversation.as_deref());
+            adapted_stdin.as_str()
+        }
+        Harness::OpenHands => {
+            let session = env(format::openhands::SESSION_ENV);
+            adapted_stdin = format::openhands::stdin(stdin, session.as_deref());
             adapted_stdin.as_str()
         }
         _ => stdin,
@@ -674,6 +688,9 @@ pub async fn run(
     }
     if harness == Harness::Antigravity {
         out.stdout = format::antigravity::output(event, out.stdout.as_deref());
+    }
+    if harness == Harness::OpenHands {
+        out.stdout = format::openhands::output(event, out.stdout.as_deref());
     }
     out
 }
@@ -1170,6 +1187,7 @@ async fn usage(
             | Harness::Kiro
             | Harness::Devin
             | Harness::Antigravity
+            | Harness::OpenHands
     ) {
         return None;
     }
@@ -2475,6 +2493,12 @@ async fn get_or_missing<T: serde::de::DeserializeOwned>(
 /// between them (`antigravity_session`).
 fn find_session(home: &Path, harness: Harness) -> Option<(u32, SessionInfo)> {
     let found = find_by_ancestry(home, harness);
+    if harness == Harness::OpenHands {
+        let keys = OPENHANDS_SESSION
+            .get()
+            .map_or(&[][..], |key| std::slice::from_ref(key));
+        return openhands_session(home, found, keys);
+    }
     if harness != Harness::Antigravity {
         return found;
     }
@@ -2482,6 +2506,51 @@ fn find_session(home: &Path, harness: Harness) -> Option<(u32, SessionInfo)> {
         .get()
         .map_or(&[][..], Vec::as_slice);
     antigravity_session(home, found, keys)
+}
+
+/// The OpenHands conversation id for this hook process, sourced only from its environment.
+static OPENHANDS_SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn remember_openhands_session(session: Option<&str>) {
+    if let Some(session) = session.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = OPENHANDS_SESSION.set(session.to_string());
+    }
+}
+
+/// Select only a bridge that recorded the OpenHands conversation id. Canvas currently shares
+/// its HTTP MCP session across conversations, so an ancestry match alone is unsafe.
+pub fn openhands_session(
+    home: &Path,
+    found: Option<(u32, SessionInfo)>,
+    keys: &[String],
+) -> Option<(u32, SessionInfo)> {
+    let matches = |info: &SessionInfo| {
+        Harness::OpenHands.owns(&info.harness)
+            && info
+                .harness_session
+                .as_ref()
+                .is_some_and(|session| keys.iter().any(|key| key == session))
+    };
+    if keys.is_empty() {
+        return None;
+    }
+    if let Some((pid, info)) = found
+        && matches(&info)
+    {
+        return Some((pid, info));
+    }
+    let dir = home.join(".axl").join("sessions");
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let pid: u32 = name.strip_suffix(".json")?.parse().ok()?;
+            let info: SessionInfo =
+                serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
+            (matches(&info) && session_file::pid_alive(pid)).then_some((pid, info))
+        })
+        .next()
 }
 
 /// The conversation keys of this Antigravity hook run (`conversationId`, then

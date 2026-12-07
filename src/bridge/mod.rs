@@ -103,7 +103,7 @@ pub struct Config {
     /// `TMUX_PANE`); the hook's `pane.json` wins over it.
     pub pane: Option<drivers::Locator>,
     /// The harness's id for the conversation this bridge serves, when its environment
-    /// names one (Antigravity); written to the session file for the hooks.
+    /// names one (Antigravity or OpenHands); written to the session file for the hooks.
     pub harness_session: Option<String>,
 }
 
@@ -156,12 +156,14 @@ impl Config {
                 .filter(|&ms| ms > 0)
                 .map_or(NATIVE_IDLE, Duration::from_millis),
             pane: drivers::Locator::from_env(&|k| env.get(k).map(str::to_string)),
-            harness_session: (harness_label == "antigravity")
-                .then(|| env.get(crate::hook::format::antigravity::CONVERSATION_ENV))
-                .flatten()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            harness_session: match harness_label.as_str() {
+                "antigravity" => env.get(crate::hook::format::antigravity::CONVERSATION_ENV),
+                "openhands" => env.get(crate::hook::format::openhands::SESSION_ENV),
+                _ => None,
+            }
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
             harness: harness_label,
         }
     }
