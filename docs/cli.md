@@ -597,9 +597,8 @@ Claude Agent SDK host such as Conductor or T3 Code, Claude Code 2.1.105 or later
 When the rewake is off there, the line says why, for example
 `wake: none (asyncRewake off in T3 Code: Claude Code 2.1.104 is older than 2.1.105)`. Qwen
 Code, Goose and DeepSeek sessions show `none` (`axl status` lists them as "pull only").
-Kiro CLI sessions show `none` too; `axl status` lists Kiro as "mail at the next prompt (never
-woken when idle)". Devin CLI sessions show `none`: their hooks deliver mail during a turn,
-but nothing wakes an idle one.
+Kiro CLI and Devin CLI sessions show `none` too; `axl status` lists them as "mail through
+its hooks (never woken when idle)".
 Copilot CLI sessions also show `none` for now, even when started with `axl copilot`: the
 `copilot-ui` channel is reported once the server can store it (see
 [GitHub Copilot CLI](harnesses/copilot-cli.md#waking-an-idle-session)).

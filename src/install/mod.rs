@@ -97,10 +97,10 @@ impl Harness {
         matches!(self, Harness::Qwen | Harness::Goose | Harness::Deepseek)
     }
 
-    /// True for harnesses whose hooks deliver mail with the user's next prompt but that axl
-    /// cannot wake when idle (no receiver, no monitor).
-    pub fn next_prompt_only(self) -> bool {
-        matches!(self, Harness::Kiro)
+    /// True for harnesses whose hooks deliver mail (during a turn, or with the user's next
+    /// prompt) but that axl cannot wake when idle (no receiver, no monitor).
+    pub fn never_woken(self) -> bool {
+        matches!(self, Harness::Kiro | Harness::Devin)
     }
 
     /// True when the harness's config directory exists under `home`, or its binary is an

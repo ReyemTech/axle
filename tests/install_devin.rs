@@ -246,6 +246,7 @@ fn devin_is_detected_and_named() {
     assert!(Harness::Devin.detect(home.path(), None));
     assert_eq!(Harness::Devin.name(), "devin");
     assert!(!Harness::Devin.pull_only());
+    assert!(Harness::Devin.never_woken());
     assert_eq!(
         HookHarness::from_args(&["--harness".into(), "devin".into()]),
         HookHarness::Devin

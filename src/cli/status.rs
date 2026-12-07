@@ -624,8 +624,8 @@ fn harness_lines(lines: &mut Vec<StatusLine>, env: &InstallEnv<'_>, dir: &AxlDir
         if !edits_differ && !links_differ {
             let value = if h.pull_only() {
                 "configured, pull only (read mail with fetch_inbox; never woken)"
-            } else if h.next_prompt_only() {
-                "configured, mail at the next prompt (never woken when idle)"
+            } else if h.never_woken() {
+                "configured, mail through its hooks (never woken when idle)"
             } else {
                 "configured"
             };
