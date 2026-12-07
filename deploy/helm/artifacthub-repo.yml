@@ -1,0 +1,8 @@
+# Artifact Hub repository metadata for oci://ghcr.io/reyemtech/charts/axle
+# (https://artifacthub.io/docs/topics/repositories/#verified-publisher).
+#
+# The release workflow (.github/workflows/docker.yml) sets repositoryID from the repository
+# variable ARTIFACTHUB_REPOSITORY_ID and pushes this file with oras as
+# ghcr.io/reyemtech/charts/axle:artifacthub.io. With the variable unset it is not pushed.
+owners:
+  - name: ReyemTech

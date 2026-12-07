@@ -14,3 +14,21 @@ keywords:
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
+icon: https://raw.githubusercontent.com/ReyemTech/axle/main/docs/assets/axle-logo.svg
+maintainers:
+  - name: ReyemTech
+    url: https://github.com/ReyemTech
+# Artifact Hub metadata (https://artifacthub.io/docs/topics/annotations/helm/). The release
+# workflow (.github/workflows/docker.yml) adds the per-release artifacthub.io/images and
+# artifacthub.io/changes before it packages the chart.
+annotations:
+  artifacthub.io/license: Elastic-2.0
+  artifacthub.io/category: integration-delivery
+  artifacthub.io/prerelease: "false"
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://github.com/ReyemTech/axle/tree/main/docs
+    - name: Source
+      url: https://github.com/ReyemTech/axle
+    - name: Issues
+      url: https://github.com/ReyemTech/axle/issues
