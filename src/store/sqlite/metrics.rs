@@ -3,7 +3,9 @@
 use sqlx::Row;
 use time::OffsetDateTime;
 
-use crate::store::{HANDOFF_TERMINAL_WINDOW, MetricsCounts, QUIET_AFTER, StoreResult};
+use crate::store::{
+    DbStats, GROWING_TABLES, HANDOFF_TERMINAL_WINDOW, MetricsCounts, QUIET_AFTER, StoreResult,
+};
 
 use super::SqliteStore;
 use super::common::{parse_text, ts};
@@ -90,6 +92,52 @@ impl SqliteStore {
             handoffs,
             delegations,
         })
+    }
+
+    pub(super) async fn db_stats(&self, table_rows: bool) -> StoreResult<DbStats> {
+        // The pool first, before this call checks a connection out itself.
+        let (pool_size, pool_idle) = self.db.pool_counts();
+        let sqlite_wal_bytes = self
+            .db
+            .wal_path()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len());
+        let table_rows = if table_rows {
+            let in_scope = self.db.scope();
+            let mut c = self.db.read().await?;
+            let mut rows = Vec::with_capacity(GROWING_TABLES.len());
+            for table in GROWING_TABLES {
+                // One literal per table, so the scope lint reads each statement.
+                let sql = match table {
+                    "outbox" => "SELECT COUNT(*) FROM outbox WHERE scope_id = ?1",
+                    "messages" => "SELECT COUNT(*) FROM messages WHERE scope_id = ?1",
+                    "message_recipients" => {
+                        "SELECT COUNT(*) FROM message_recipients WHERE scope_id = ?1"
+                    }
+                    "task_events" => "SELECT COUNT(*) FROM task_events WHERE scope_id = ?1",
+                    "wake_attempts" => "SELECT COUNT(*) FROM wake_attempts WHERE scope_id = ?1",
+                    _ => unreachable!("GROWING_TABLES lists {table}"),
+                };
+                let n: i64 = sqlx::query_scalar(sql)
+                    .bind(in_scope)
+                    .fetch_one(&mut *c)
+                    .await?;
+                rows.push((table, u64::try_from(n).unwrap_or(0)));
+            }
+            Some(rows)
+        } else {
+            None
+        };
+        Ok(DbStats {
+            pool_size,
+            pool_idle,
+            table_rows,
+            sqlite_wal_bytes,
+        })
+    }
+
+    pub(super) fn observe_pool_acquire(&self, observer: crate::store::AcquireObserver) {
+        self.db.observe_acquire(observer);
     }
 }
 

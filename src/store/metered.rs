@@ -24,7 +24,11 @@ pub struct MeteredStore {
 }
 
 impl MeteredStore {
+    /// Also installs the inner store's pool-checkout observer, so checkout waits land in
+    /// `axl_db_pool_acquire_seconds`.
     pub fn new(inner: Arc<dyn Store>, metrics: Arc<Metrics>) -> Self {
+        let observer = metrics.clone();
+        inner.observe_pool_acquire(Arc::new(move |waited| observer.pool_acquire(waited)));
         Self { inner, metrics }
     }
 
@@ -1141,6 +1145,15 @@ impl Store for MeteredStore {
     ) -> StoreResult<MetricsCounts> {
         self.timed("metrics_counts", self.inner.metrics_counts(now, live_since))
             .await
+    }
+
+    async fn db_stats(&self, table_rows: bool) -> StoreResult<DbStats> {
+        self.timed("db_stats", self.inner.db_stats(table_rows))
+            .await
+    }
+
+    fn observe_pool_acquire(&self, observer: AcquireObserver) {
+        self.inner.observe_pool_acquire(observer);
     }
 
     async fn archive_schema(&self) -> StoreResult<archive::ArchiveSchema> {

@@ -1,6 +1,7 @@
 //! Prometheus metrics: the `AXL_METRICS_BIND` listener, `GET /metrics` as OpenMetrics text,
 //! and the metrics it reports: wakes, SSE streams, store gauges, autonomy passes, handoff
-//! transitions, the GitHub poller, store query latency and background tick durations.
+//! transitions, the GitHub poller, store query latency, background tick durations, and the
+//! database pool, table-size and WAL gauges.
 
 #[allow(unused_macros)]
 mod common;
@@ -702,4 +703,58 @@ async fn each_background_tick_records_a_duration() {
     }
     app.state.wake.tick().await.unwrap();
     assert_eq!(sample(&app.body().await, &count("wake")), Some(2.0));
+}
+
+#[tokio::test]
+async fn pool_table_and_wal_gauges_appear_in_the_scrape() {
+    let app = app(&[]).await;
+    app.state
+        .store
+        .insert_outbox("TaskChanged", None, &json!({}), app.clock.now())
+        .await
+        .unwrap();
+    let body = app.body().await;
+    let families = parse_openmetrics(&body);
+    for (family, ty) in [
+        ("axl_db_pool_connections", "gauge"),
+        ("axl_db_pool_acquire_seconds", "histogram"),
+        ("axl_table_rows", "gauge"),
+        ("axl_sqlite_wal_bytes", "gauge"),
+    ] {
+        assert!(
+            families.iter().any(|(f, t)| f == family && t == ty),
+            "{family} ({ty}) missing:\n{body}"
+        );
+    }
+    let idle = sample(&body, "axl_db_pool_connections{state=\"idle\"}").unwrap();
+    let in_use = sample(&body, "axl_db_pool_connections{state=\"in_use\"}").unwrap();
+    assert!(idle + in_use >= 1.0, "{body}");
+    // The insert and the scrape's own reads waited for connections.
+    assert!(sample(&body, "axl_db_pool_acquire_seconds_count").unwrap() >= 2.0);
+    assert_eq!(sample(&body, "axl_table_rows{table=\"outbox\"}"), Some(1.0));
+    for table in [
+        "messages",
+        "message_recipients",
+        "task_events",
+        "wake_attempts",
+    ] {
+        assert!(
+            sample(&body, &format!("axl_table_rows{{table=\"{table}\"}}")).is_some(),
+            "{table}"
+        );
+    }
+    assert!(sample(&body, "axl_sqlite_wal_bytes").unwrap() > 0.0);
+
+    // Rows are counted at most every 50 s; the pool is read at every scrape.
+    app.state
+        .store
+        .insert_outbox("TaskChanged", None, &json!({}), app.clock.now())
+        .await
+        .unwrap();
+    app.clock.advance(time::Duration::seconds(49));
+    let body = app.body().await;
+    assert_eq!(sample(&body, "axl_table_rows{table=\"outbox\"}"), Some(1.0));
+    app.clock.advance(time::Duration::seconds(1));
+    let body = app.body().await;
+    assert_eq!(sample(&body, "axl_table_rows{table=\"outbox\"}"), Some(2.0));
 }

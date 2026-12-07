@@ -1432,6 +1432,14 @@ impl Store for PostgresStore {
         PostgresStore::metrics_counts(self, now, live_since).await
     }
 
+    async fn db_stats(&self, table_rows: bool) -> StoreResult<crate::store::DbStats> {
+        PostgresStore::db_stats(self, table_rows).await
+    }
+
+    fn observe_pool_acquire(&self, observer: crate::store::AcquireObserver) {
+        PostgresStore::observe_pool_acquire(self, observer);
+    }
+
     async fn archive_schema(&self) -> StoreResult<super::archive::ArchiveSchema> {
         PostgresStore::archive_schema(self).await
     }

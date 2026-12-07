@@ -206,7 +206,9 @@ number of series stays small. The one exception is `axl_account_limit_used_perce
 The gauges that count stored state (tasks, the wake queue, sessions, handoffs,
 delegations, rate limits, the owner's unread messages) are read from the database when
 Prometheus scrapes, at most once every 15 seconds: a scrape within 15 s of the last read
-answers from that read, so a fast scraper cannot load the database. If one of those reads
+answers from that read, so a fast scraper cannot load the database. The pool and SQLite
+WAL gauges are read at every scrape (no query) and the table sizes at most once every 50
+seconds. If one of those reads
 fails, the scrape still answers `200` with the last values it had, and
 `axl_scrape_errors_total` goes up by one.
 
@@ -233,6 +235,10 @@ fails, the scrape still answers `200` with the last values it had, and
 | `axl_github_rate_limit_remaining` | gauge | | GitHub's `x-ratelimit-remaining` on the poller's last response that carried it. Absent until the first one. |
 | `axl_store_query_seconds` | histogram, buckets 0.5 ms, 1 ms, 2.5 ms, 10 ms, 50 ms, 250 ms, 1 s, 2.5 s | `method` (a `Store` method name, such as `claim_task` or `metrics_counts`) | How long each database operation took, failed ones included. A method appears after its first call. With about 190 methods × 8 buckets (plus `+Inf`, `_sum` and `_count`), this is the largest family: up to about 2,100 series once every method has run. |
 | `axl_tick_seconds` | histogram, buckets 1 ms, 5 ms, 25 ms, 100 ms, 500 ms, 2.5 s, 10 s, 30 s | `loop` (`wake`, `autonomy`, `handoff`, `github_poller`) | How long each pass of a background loop took: the wake ticker (every 15 s), the autonomy pass (every 30 s; a pass skipped because one is still running is not timed), the handoff ticker (every 15 s) and a GitHub poller cycle. A loop appears after its first pass. |
+| `axl_db_pool_connections` | gauge | `state` (`in_use`, `idle`) | Connections the database pool holds at the scrape: checked out by an operation, or idle. Read from the pool at every scrape, with no query. Their sum stays at or below `AXL_DB_POOL_SIZE` (sqlx's default of 10 when unset); `in_use` at the cap with a rising `axl_db_pool_acquire_seconds` means operations queue for a connection. |
+| `axl_db_pool_acquire_seconds` | histogram, buckets 0.1 ms, 0.5 ms, 1 ms, 5 ms, 25 ms, 100 ms, 500 ms, 1 s, 5 s | | How long each database operation waited for a pool connection, before its first statement. It does not include a transaction's `BEGIN`, nor SQLite's wait for its write lock (that shows in `axl_store_query_seconds`). |
+| `axl_table_rows` | gauge | `table` (`outbox`, `messages`, `message_recipients`, `task_events`, `wake_attempts`) | Rows in the tables that grow with use. Counted at scrape time at most once every 50 seconds. SQLite counts them; on PostgreSQL it is the statistics collector's live-row estimate (`pg_stat_user_tables.n_live_tup`, every scope, no table scan), which trails writes by a few seconds. |
+| `axl_sqlite_wal_bytes` | gauge | | SQLite only: the size of the database's write-ahead log file (`<database>-wal`), read at every scrape. SQLite reuses the file after a checkpoint instead of shrinking it, so it shows the high-water mark; steady growth means checkpoints cannot finish (a long-lived reader). Absent on PostgreSQL and for an in-memory database. |
 
 Counters start at zero when the server starts. Example queries:
 

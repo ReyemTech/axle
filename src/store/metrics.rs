@@ -29,3 +29,58 @@ pub struct MetricsCounts {
     /// status with none is left out; `done` never appears.
     pub delegations: Vec<(DelegationStatus, u64)>,
 }
+
+/// The tables `axl_table_rows` reports (`Store::db_stats`): the ones that grow with use and
+/// that nothing prunes on a schedule.
+pub const GROWING_TABLES: [&str; 5] = [
+    "outbox",
+    "messages",
+    "message_recipients",
+    "task_events",
+    "wake_attempts",
+];
+
+/// Database-level readings for `/metrics` (`Store::db_stats`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DbStats {
+    /// Connections the runtime pool holds, checked out or idle.
+    pub pool_size: u32,
+    /// Of `pool_size`, the idle ones.
+    pub pool_idle: u32,
+    /// Rows per [`GROWING_TABLES`] entry, in that order, when asked for. SQLite counts the
+    /// handle's scope exactly; Postgres reports the statistics collector's estimate of live
+    /// rows (`pg_stat_user_tables.n_live_tup`) over every scope, without a scan.
+    pub table_rows: Option<Vec<(&'static str, u64)>>,
+    /// Size of the SQLite write-ahead log file in bytes; `None` on Postgres, for an
+    /// in-memory database, and while the file does not exist.
+    pub sqlite_wal_bytes: Option<u64>,
+}
+
+/// Called with each pool checkout's wait (`Store::observe_pool_acquire`).
+pub type AcquireObserver = std::sync::Arc<dyn Fn(std::time::Duration) + Send + Sync>;
+
+/// The slot a backend's pool reports checkout waits to: empty until an observer is installed,
+/// replaced by a later one.
+#[derive(Default)]
+pub(crate) struct AcquireSlot(std::sync::RwLock<Option<AcquireObserver>>);
+
+impl AcquireSlot {
+    pub(crate) fn set(&self, observer: AcquireObserver) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(observer);
+    }
+
+    /// Reports `waited` to the installed observer, if any.
+    pub(crate) fn observe(&self, waited: std::time::Duration) {
+        if let Some(o) = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            o(waited);
+        }
+    }
+}

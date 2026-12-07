@@ -3,7 +3,9 @@
 use sqlx::Row;
 use time::OffsetDateTime;
 
-use crate::store::{HANDOFF_TERMINAL_WINDOW, MetricsCounts, QUIET_AFTER, StoreResult};
+use crate::store::{
+    DbStats, GROWING_TABLES, HANDOFF_TERMINAL_WINDOW, MetricsCounts, QUIET_AFTER, StoreResult,
+};
 
 use super::PostgresStore;
 use super::common::parse_text;
@@ -76,6 +78,44 @@ impl PostgresStore {
             handoffs,
             delegations,
         })
+    }
+
+    pub(super) async fn db_stats(&self, table_rows: bool) -> StoreResult<DbStats> {
+        // The pool first, before this call checks a connection out itself.
+        let (pool_size, pool_idle) = self.db.pool_counts();
+        let table_rows = if table_rows {
+            // The statistics collector's live-row estimate: no scan, every scope (the
+            // catalogue has no row-level security), current within about a second.
+            let mut c = self.db.read().await?;
+            let found: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT relname::text, n_live_tup FROM pg_stat_user_tables
+                  WHERE schemaname = current_schema() AND relname = ANY($1)",
+            )
+            .bind(&GROWING_TABLES[..])
+            .fetch_all(&mut *c)
+            .await?;
+            Some(
+                GROWING_TABLES
+                    .iter()
+                    .map(|t| {
+                        let n = found.iter().find(|(name, _)| name == t).map_or(0, |f| f.1);
+                        (*t, u64::try_from(n).unwrap_or(0))
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        Ok(DbStats {
+            pool_size,
+            pool_idle,
+            table_rows,
+            sqlite_wal_bytes: None,
+        })
+    }
+
+    pub(super) fn observe_pool_acquire(&self, observer: crate::store::AcquireObserver) {
+        self.db.observe_acquire(observer);
     }
 }
 

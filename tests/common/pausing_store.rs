@@ -1103,6 +1103,15 @@ impl Store for PausingStore {
         self.inner.metrics_counts(now, live_since).await
     }
 
+    async fn db_stats(&self, table_rows: bool) -> StoreResult<DbStats> {
+        self.before("db_stats").await;
+        self.inner.db_stats(table_rows).await
+    }
+
+    fn observe_pool_acquire(&self, observer: AcquireObserver) {
+        self.inner.observe_pool_acquire(observer);
+    }
+
     async fn archive_schema(&self) -> StoreResult<archive::ArchiveSchema> {
         self.before("archive_schema").await;
         self.inner.archive_schema().await

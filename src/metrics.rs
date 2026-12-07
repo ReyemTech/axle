@@ -27,10 +27,14 @@ use time::{Duration, OffsetDateTime};
 
 use crate::domain::{HandoffState, TaskStatus, WakeOutcome, WakeTrigger};
 use crate::service::autonomy::rules::Hold;
-use crate::store::{DelegationStatus, MetricsCounts, Recipient, Store};
+use crate::store::{DbStats, DelegationStatus, MetricsCounts, Recipient, Store};
 
 /// How long scrape-time gauges are reused before the store is read again.
 pub const SCRAPE_CACHE: Duration = Duration::seconds(15);
+
+/// How long `axl_table_rows` is reused before the tables are counted again: under a minute,
+/// so a once-a-minute scraper gets a fresh reading every time.
+pub const TABLE_ROWS_CACHE: Duration = Duration::seconds(50);
 
 /// The open delegation statuses `axl_delegations_open` reports (`done` is not open).
 const OPEN_DELEGATIONS: [DelegationStatus; 3] = [
@@ -268,6 +272,23 @@ struct TickLabels {
     r#loop: TickLoop,
 }
 
+/// The buckets of `axl_db_pool_acquire_seconds`, in seconds: 0.1 ms to 5 s (sqlx gives up
+/// after 30 s by default).
+pub const POOL_ACQUIRE_BUCKETS: [f64; 9] =
+    [0.0001, 0.0005, 0.001, 0.005, 0.025, 0.1, 0.5, 1.0, 5.0];
+
+/// Labels of `axl_db_pool_connections`.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct PoolLabels {
+    state: &'static str,
+}
+
+/// Labels of `axl_table_rows`: a `store::GROWING_TABLES` entry.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct TableLabels {
+    table: &'static str,
+}
+
 /// No labels: a family of one series, so a gauge can stay out of the output until its
 /// first reading (a plain `Gauge` would show a misleading `0`).
 type Unlabelled = [(&'static str, &'static str); 0];
@@ -296,6 +317,12 @@ pub struct Metrics {
     github_rate_remaining: Family<Unlabelled, Gauge>,
     store_queries: Family<StoreLabels, Histogram, fn() -> Histogram>,
     ticks: Family<TickLabels, Histogram, fn() -> Histogram>,
+    db_pool_connections: Family<PoolLabels, Gauge>,
+    db_pool_acquire: Histogram,
+    table_rows: Family<TableLabels, Gauge>,
+    sqlite_wal_bytes: Family<Unlabelled, Gauge>,
+    /// When `axl_table_rows` was last read; only touched under `refreshed_at`'s lock.
+    tables_at: std::sync::Mutex<Option<OffsetDateTime>>,
     /// When the scrape-time gauges were last read from the store; held across the read and
     /// the encode, so concurrent scrapes wait for one read instead of each running their own.
     refreshed_at: tokio::sync::Mutex<Option<OffsetDateTime>>,
@@ -472,6 +499,30 @@ impl Metrics {
             "Time each background loop's pass took, by loop",
             ticks.clone(),
         );
+        let db_pool_connections = Family::<PoolLabels, Gauge>::default();
+        registry.register(
+            "db_pool_connections",
+            "Connections of the database pool, checked out (in_use) or idle, at the scrape",
+            db_pool_connections.clone(),
+        );
+        let db_pool_acquire = Histogram::new(POOL_ACQUIRE_BUCKETS);
+        registry.register(
+            "db_pool_acquire_seconds",
+            "Time each database operation waited for a pool connection",
+            db_pool_acquire.clone(),
+        );
+        let table_rows = Family::<TableLabels, Gauge>::default();
+        registry.register(
+            "table_rows",
+            "Rows in the tables that grow with use (Postgres: the live-row estimate)",
+            table_rows.clone(),
+        );
+        let sqlite_wal_bytes = Family::<Unlabelled, Gauge>::default();
+        registry.register(
+            "sqlite_wal_bytes",
+            "Size of the SQLite write-ahead log file (SQLite only)",
+            sqlite_wal_bytes.clone(),
+        );
         Self {
             registry,
             wakes,
@@ -494,6 +545,11 @@ impl Metrics {
             github_rate_remaining,
             store_queries,
             ticks,
+            db_pool_connections,
+            db_pool_acquire,
+            table_rows,
+            sqlite_wal_bytes,
+            tables_at: std::sync::Mutex::new(None),
             refreshed_at: tokio::sync::Mutex::new(None),
         }
     }
@@ -513,7 +569,55 @@ impl Metrics {
             *refreshed_at = Some(now);
             self.refresh(store, now, presence_stale).await;
         }
+        self.refresh_db(store, now).await;
         self.encode()
+    }
+
+    /// The pool and WAL gauges at every scrape (no query), and the row counts when the last
+    /// ones are [`TABLE_ROWS_CACHE`] old. Called under `refreshed_at`'s lock.
+    async fn refresh_db(&self, store: &dyn Store, now: OffsetDateTime) {
+        let tables_due = {
+            let mut at = self
+                .tables_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let due = !at.is_some_and(|t| now >= t && now - t < TABLE_ROWS_CACHE);
+            if due {
+                *at = Some(now);
+            }
+            due
+        };
+        match store.db_stats(tables_due).await {
+            Ok(stats) => self.set_db_stats(&stats),
+            Err(e) => self.scrape_error("db_stats", &e),
+        }
+    }
+
+    fn set_db_stats(&self, s: &DbStats) {
+        let in_use = s.pool_size.saturating_sub(s.pool_idle);
+        self.db_pool_connections
+            .get_or_create(&PoolLabels { state: "in_use" })
+            .set(i64::from(in_use));
+        self.db_pool_connections
+            .get_or_create(&PoolLabels { state: "idle" })
+            .set(i64::from(s.pool_idle));
+        if let Some(rows) = &s.table_rows {
+            for (table, n) in rows {
+                self.table_rows
+                    .get_or_create(&TableLabels { table })
+                    .set(gauge_value(*n));
+            }
+        }
+        if let Some(bytes) = s.sqlite_wal_bytes {
+            self.sqlite_wal_bytes
+                .get_or_create(&[])
+                .set(gauge_value(bytes));
+        }
+    }
+
+    /// Records one pool checkout's wait.
+    pub fn pool_acquire(&self, waited: std::time::Duration) {
+        self.db_pool_acquire.observe(waited.as_secs_f64());
     }
 
     async fn refresh(&self, store: &dyn Store, now: OffsetDateTime, presence_stale: Duration) {
