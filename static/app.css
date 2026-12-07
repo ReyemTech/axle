@@ -38,6 +38,12 @@
   --bar-field: #2b2f33;
   --bar-rule: #42474c;
   --selection: #c8d6f2;
+  /* Usage heatmap: an ink ramp on paper (it measures, it does not signal). 0 = no usage. */
+  --heat-0: #e2dfd6;
+  --heat-1: #bdb9ae;
+  --heat-2: #8f8e88;
+  --heat-3: #5a5e63;
+  --heat-4: #1e2124;
   --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --radius: 4px;
@@ -82,6 +88,11 @@
     --bar-field: #1c1f22;
     --bar-rule: #33373c;
     --selection: #2f4a7a;
+    --heat-0: #353a3f;
+    --heat-1: #5a6066;
+    --heat-2: #868a8e;
+    --heat-3: #b6b7b3;
+    --heat-4: #e6e4dd;
   }
 }
 
@@ -120,6 +131,11 @@
   --bar-field: #1c1f22;
   --bar-rule: #33373c;
   --selection: #2f4a7a;
+  --heat-0: #353a3f;
+  --heat-1: #5a6066;
+  --heat-2: #868a8e;
+  --heat-3: #b6b7b3;
+  --heat-4: #e6e4dd;
   color-scheme: dark;
 }
 
@@ -1259,6 +1275,26 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .usage-days li:last-child { border-bottom: 0; }
 .usage-days .usage-day-tokens, .usage-days .usage-day-cost { text-align: right; }
 .usage-days .share-bar { width: 100%; max-width: 360px; }
+/* Year heatmap: 53 Monday-first week columns by 7 weekday rows. The scroller is right-to-left
+   so a narrow screen starts on the newest week; the grid inside is left-to-right. Levels are
+   an ink ramp (--heat-0..4) and every cell names its day, tokens and cost in its title. */
+.heat-summary { margin: 0 0 6px; font-size: 13px; }
+.heat-summary.empty { padding: 0; }
+.heat-scroll { overflow-x: auto; direction: rtl; padding: 10px 12px; background: var(--card); border: 1px solid var(--card-border); border-radius: 6px; }
+.heat-grid { direction: ltr; display: grid; grid-template-columns: 28px repeat(53, 11px); grid-template-rows: 14px repeat(7, 11px); gap: 3px; width: max-content; margin-right: auto; font-size: 11px; color: var(--muted); }
+.heat-months, .heat-row { display: contents; }
+.heat-month, .heat-weekday { white-space: nowrap; line-height: 11px; overflow: visible; }
+.heat-cell { display: block; width: 11px; height: 11px; border-radius: 2px; background: var(--heat-0); }
+a.heat-cell:hover { outline: 1px solid var(--text); outline-offset: 1px; }
+a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.heat-1 { background: var(--heat-1); }
+.heat-2 { background: var(--heat-2); }
+.heat-3 { background: var(--heat-3); }
+.heat-4 { background: var(--heat-4); }
+.heat-cell.heat-future { background: transparent; border: 1px dashed var(--rule); }
+.heat-legend { display: flex; gap: 3px; align-items: center; justify-content: flex-end; margin: 6px 0 0; font-size: 12px; color: var(--muted); }
+.heat-legend span:first-child { margin-right: 3px; }
+.heat-legend span:last-child { margin-left: 3px; }
 
 /* ---------------------------------------------------------------- narrow screens */
 @media (max-width: 1100px) {
