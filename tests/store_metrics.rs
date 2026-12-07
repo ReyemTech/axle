@@ -1,5 +1,5 @@
 //! The `metrics` store area: `metrics_counts`, the grouped counts `/metrics` reports as
-//! scrape-time gauges.
+//! scrape-time gauges, and `db_stats`, the pool, table-size and WAL readings.
 
 #[macro_use]
 mod common;
@@ -14,8 +14,8 @@ use axle::domain::{
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskService};
 use axle::store::{
-    Delegation, DelegationDispatch, DelegationStatus, Handoff, HandoffChange, MetricsCounts,
-    NewHandoff, PendingWake, Store,
+    Delegation, DelegationDispatch, DelegationStatus, GROWING_TABLES, Handoff, HandoffChange,
+    MetricsCounts, NewHandoff, PendingWake, Store,
 };
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -245,3 +245,47 @@ store_matrix!(
         assert_eq!(all.live_sessions, 3);
     }
 );
+
+store_matrix!(db_stats_reports_pool_rows_and_wal, |store: Arc<
+    dyn Store,
+>| async move {
+    let waits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seen = waits.clone();
+    store.observe_pool_acquire(Arc::new(move |_| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    for i in 0..3 {
+        store
+            .insert_outbox("TaskChanged", None, &serde_json::json!({ "i": i }), T0)
+            .await
+            .unwrap();
+    }
+    assert!(
+        waits.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+        "every checkout reports its wait"
+    );
+
+    // Without row counts it runs no query: nothing checked out, no rows.
+    let before = waits.load(std::sync::atomic::Ordering::SeqCst);
+    let quick = store.db_stats(false).await.unwrap();
+    assert_eq!(waits.load(std::sync::atomic::Ordering::SeqCst), before);
+    assert_eq!(quick.table_rows, None);
+    assert!(quick.pool_size >= 1, "{quick:?}");
+    assert!(quick.pool_idle <= quick.pool_size, "{quick:?}");
+
+    let full = store.db_stats(true).await.unwrap();
+    let rows = full.table_rows.expect("asked for rows");
+    let names: Vec<&str> = rows.iter().map(|(t, _)| *t).collect();
+    assert_eq!(names, GROWING_TABLES);
+    match full.sqlite_wal_bytes {
+        // SQLite (a file in WAL mode): exact counts in the scope.
+        Some(wal) => {
+            assert!(wal > 0, "the writes went through the WAL");
+            assert_eq!(rows[0], ("outbox", 3));
+            assert_eq!(rows[1], ("messages", 0));
+        }
+        // Postgres: the statistics collector's estimate, which lags the writes by up
+        // to its flush interval, so only its shape is checked.
+        None => assert!(rows.iter().all(|(_, n)| *n < 1_000_000)),
+    }
+});

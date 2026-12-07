@@ -1417,6 +1417,14 @@ impl Store for SqliteStore {
         SqliteStore::metrics_counts(self, now, live_since).await
     }
 
+    async fn db_stats(&self, table_rows: bool) -> StoreResult<crate::store::DbStats> {
+        SqliteStore::db_stats(self, table_rows).await
+    }
+
+    fn observe_pool_acquire(&self, observer: crate::store::AcquireObserver) {
+        SqliteStore::observe_pool_acquire(self, observer);
+    }
+
     async fn archive_schema(&self) -> StoreResult<super::archive::ArchiveSchema> {
         SqliteStore::archive_schema(self).await
     }

@@ -1502,6 +1502,13 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
         live_since: OffsetDateTime,
     ) -> StoreResult<MetricsCounts>;
+    /// The runtime pool's connection counts, the SQLite WAL file's size and, with
+    /// `table_rows`, the row counts of `GROWING_TABLES` (see `DbStats`). Without `table_rows`
+    /// it runs no query.
+    async fn db_stats(&self, table_rows: bool) -> StoreResult<DbStats>;
+    /// From now on, reports how long each pool checkout waited for a connection to
+    /// `observer`, replacing any earlier one. Every handle on the same pool shares it.
+    fn observe_pool_acquire(&self, observer: AcquireObserver);
 
     // ---- archive (`axl move`, see `store::archive`) ----
 

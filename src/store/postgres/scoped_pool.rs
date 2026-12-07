@@ -7,25 +7,53 @@
 //!
 //! The `BEGIN` and the `set_config` go out as one simple-protocol batch, so binding the scope
 //! costs no round trip of its own.
+//!
+//! Being the one place connections are checked out, it also times each checkout's wait for
+//! `axl_db_pool_acquire_seconds` (`Store::observe_pool_acquire`): the timer stops once the
+//! pool hands a connection over, before the `BEGIN` batch goes out.
 
-use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
+use std::sync::Arc;
+use std::time::Instant;
+
+use sqlx::{AssertSqlSafe, PgPool, Postgres, SqlSafeStr, Transaction};
 
 use crate::domain::ScopeId;
-use crate::store::StoreResult;
+use crate::store::{AcquireObserver, AcquireSlot, StoreResult};
 
 pub(super) struct ScopedPool {
     pool: PgPool,
     scope: ScopeId,
+    /// Shared by every handle on this pool (`rebound`).
+    acquire: Arc<AcquireSlot>,
 }
 
 impl ScopedPool {
     pub(super) fn new(pool: PgPool, scope: ScopeId) -> Self {
-        Self { pool, scope }
+        Self {
+            pool,
+            scope,
+            acquire: Arc::default(),
+        }
     }
 
     /// The same pool, bound to `scope`.
     pub(super) fn rebound(&self, scope: ScopeId) -> Self {
-        Self::new(self.pool.clone(), scope)
+        Self {
+            pool: self.pool.clone(),
+            scope,
+            acquire: self.acquire.clone(),
+        }
+    }
+
+    /// Reports each checkout's wait to `observer` from now on.
+    pub(super) fn observe_acquire(&self, observer: AcquireObserver) {
+        self.acquire.set(observer);
+    }
+
+    /// Connections the pool holds, and how many of them are idle.
+    pub(super) fn pool_counts(&self) -> (u32, u32) {
+        let idle = u32::try_from(self.pool.num_idle()).unwrap_or(u32::MAX);
+        (self.pool.size(), idle)
     }
 
     pub(super) fn scope_id(&self) -> ScopeId {
@@ -62,7 +90,11 @@ impl ScopedPool {
             "{begin}; SELECT set_config('axl.scope_id', '{}', true)",
             self.scope.as_uuid().hyphenated()
         );
-        Ok(self.pool.begin_with(AssertSqlSafe(batch)).await?)
+        // `Pool::begin_with`, with the checkout timed on its own.
+        let started = Instant::now();
+        let conn = self.pool.acquire().await;
+        self.acquire.observe(started.elapsed());
+        Ok(Transaction::begin(conn?, Some(AssertSqlSafe(batch).into_sql_str())).await?)
     }
 }
 
