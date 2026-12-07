@@ -66,6 +66,9 @@ secrets): `build-local-artifacts` in `release.yml` has `id-token: write` and
 has `packages: write`, `id-token: write` and `attestations: write`. Users verify the result
 as [security.md](security.md#verifying-a-release) shows.
 
+`scorecard.yml` runs the OpenSSF Scorecard on every push to `main` and weekly, uploads its
+findings to code scanning and publishes the score behind the README badge.
+
 **Test the image pipeline without releasing:** run `docker.yml` by hand (Actions, "docker",
 Run workflow) with an existing tag such as `v0.1.11`. It rebuilds that release's image and
 pushes only `ghcr.io/reyemtech/axle:test-<sha>`, with its SBOM, provenance and attestation;
