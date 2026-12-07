@@ -290,6 +290,34 @@ impl PostgresStore {
         rows.iter().map(attempt_from).collect()
     }
 
+    pub(super) async fn prune_wake_attempts(
+        &self,
+        before: OffsetDateTime,
+        batch: u32,
+    ) -> StoreResult<u64> {
+        let batch = i64::from(batch.max(1));
+        let mut deleted = 0;
+        loop {
+            // One short transaction per batch, so the sweep never holds row locks for long.
+            let mut tx = begin(&self.db).await?;
+            let n = sqlx::query(
+                "DELETE FROM wake_attempts WHERE ctid IN (
+                     SELECT ctid FROM wake_attempts
+                      WHERE scope_id = axl_current_scope() AND created_at < $1 LIMIT $2)",
+            )
+            .bind(before)
+            .bind(batch)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            tx.commit().await?;
+            deleted += n;
+            if n < batch as u64 {
+                return Ok(deleted);
+            }
+        }
+    }
+
     pub(super) async fn project_wake_attempts(
         &self,
         project: ProjectId,

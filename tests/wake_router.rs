@@ -1972,3 +1972,58 @@ async fn route_with_text_and_autonomy_tag() {
         .unwrap();
     assert_eq!(routed.payload.unwrap()["autonomy"], "pickup");
 }
+
+/// The ticker's wake-log prune deletes rows older than `AXL_WAKE_LOG_RETENTION_DAYS` at the
+/// clock's now, and nothing when the retention is 0.
+#[tokio::test]
+async fn prune_log_keeps_the_retention_window() {
+    let env = Env::new().await;
+    let s = env.session("mac").await;
+    for age in [Duration::days(31), Duration::days(30), Duration::days(29)] {
+        env.store
+            .insert_wake_attempt(&axle::domain::WakeAttempt {
+                id: uuid::Uuid::now_v7(),
+                kind: WakeKind::Wake,
+                trigger: WakeTrigger::HumanPost,
+                task_id: None,
+                session_id: Some(s.session.id),
+                from_agent_id: None,
+                runner_id: None,
+                run_id: None,
+                outcome: WakeOutcome::Sent,
+                detail: None,
+                pr_url: None,
+                at: T0 - age,
+            })
+            .await
+            .unwrap();
+    }
+    let all = AttemptQuery {
+        kind: WakeKind::Wake,
+        outcome: WakeOutcome::Sent,
+        session: Some(s.session.id),
+        task: None,
+        from_agent: None,
+        triggers: None,
+        since: OffsetDateTime::UNIX_EPOCH,
+        per_prompt: false,
+    };
+    let with_days = |days: &'static str| {
+        ServerConfig::from_lookup(move |k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+            "AXL_WAKE_LOG_RETENTION_DAYS" => Some(days.into()),
+            _ => None,
+        })
+        .unwrap()
+    };
+    let off = WakeService::new(env.store.clone(), env.clock.clone(), &with_days("0"));
+    assert_eq!(off.prune_log().await.unwrap(), 0);
+    assert_eq!(env.store.count_wake_attempts(&all).await.unwrap(), 3);
+    // The default (30 days): the 31-day-old row goes; exactly 30 days old stays.
+    assert_eq!(env.wake.prune_log().await.unwrap(), 1);
+    assert_eq!(env.store.count_wake_attempts(&all).await.unwrap(), 2);
+    let week = WakeService::new(env.store.clone(), env.clock.clone(), &with_days("7"));
+    assert_eq!(week.prune_log().await.unwrap(), 2);
+    assert_eq!(env.store.count_wake_attempts(&all).await.unwrap(), 0);
+}

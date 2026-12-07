@@ -321,6 +321,37 @@ impl SqliteStore {
         rows.iter().map(attempt_from).collect()
     }
 
+    pub(super) async fn prune_wake_attempts(
+        &self,
+        before: OffsetDateTime,
+        batch: u32,
+    ) -> StoreResult<u64> {
+        let in_scope = self.db.scope();
+        let batch = i64::from(batch.max(1));
+        let mut deleted = 0;
+        loop {
+            // One short write per batch, so routing (which writes the log) waits for at most
+            // one batch, never the whole sweep.
+            let mut tx = self.db.write().await?;
+            let n = sqlx::query(
+                "DELETE FROM wake_attempts WHERE rowid IN (
+                     SELECT rowid FROM wake_attempts
+                      WHERE scope_id = ?1 AND created_at < ?2 LIMIT ?3)",
+            )
+            .bind(in_scope)
+            .bind(ts::enc(before))
+            .bind(batch)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            tx.commit().await?;
+            deleted += n;
+            if n < batch as u64 {
+                return Ok(deleted);
+            }
+        }
+    }
+
     pub(super) async fn project_wake_attempts(
         &self,
         project: ProjectId,

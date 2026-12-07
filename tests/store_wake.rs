@@ -1857,3 +1857,59 @@ store_matrix_raw!(
         }
     }
 );
+
+store_matrix!(prune_deletes_only_rows_before_the_cutoff, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = TestClock::new(T0);
+    let a = agent(&store, &clock).await;
+    let session = a.session.id;
+    let cutoff = T0 - Duration::days(30);
+    let at = [
+        cutoff - Duration::days(10),
+        cutoff - Duration::days(1),
+        cutoff - Duration::seconds(1),
+        cutoff - Duration::microseconds(1),
+        cutoff - Duration::days(2),
+        cutoff,
+        cutoff + Duration::seconds(1),
+        T0,
+    ];
+    for t in at {
+        store
+            .insert_wake_attempt(&attempt(
+                session,
+                WakeTrigger::HumanPost,
+                WakeOutcome::Sent,
+                t,
+            ))
+            .await
+            .unwrap();
+    }
+    let all = AttemptQuery {
+        kind: WakeKind::Wake,
+        outcome: WakeOutcome::Sent,
+        session: Some(session),
+        task: None,
+        from_agent: None,
+        triggers: None,
+        since: OffsetDateTime::UNIX_EPOCH,
+        per_prompt: false,
+    };
+    // Five rows are older; batches of two take three statements.
+    assert_eq!(store.prune_wake_attempts(cutoff, 2).await.unwrap(), 5);
+    let left = store.wake_attempts(&all, 100).await.unwrap();
+    let mut left: Vec<OffsetDateTime> = left.into_iter().map(|w| w.at).collect();
+    left.sort();
+    assert_eq!(left, vec![cutoff, cutoff + Duration::seconds(1), T0]);
+    // Nothing left to prune: zero, and a batch exactly the size of what is left ends too.
+    assert_eq!(store.prune_wake_attempts(cutoff, 2).await.unwrap(), 0);
+    assert_eq!(
+        store
+            .prune_wake_attempts(T0 + Duration::seconds(1), 3)
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(store.count_wake_attempts(&all).await.unwrap(), 0);
+});

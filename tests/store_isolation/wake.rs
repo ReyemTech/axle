@@ -59,6 +59,36 @@ pg_scope_matrix!(
             per_prompt: false,
         };
         assert!(w.b.wake_attempts(&attempts, 10).await.unwrap().is_empty());
+        // Another scope's wake-log prune never deletes this scope's rows.
+        let old = WakeAttempt {
+            id: uuid::Uuid::now_v7(),
+            kind: WakeKind::Wake,
+            trigger: axle::domain::WakeTrigger::HumanPost,
+            task_id: None,
+            session_id: Some(w.me.session.id),
+            from_agent_id: None,
+            runner_id: None,
+            run_id: None,
+            outcome: WakeOutcome::Sent,
+            detail: None,
+            pr_url: None,
+            at: T0 - Duration::hours(1),
+        };
+        w.a.insert_wake_attempt(&old).await.unwrap();
+        assert_eq!(
+            w.b.prune_wake_attempts(T0 + Duration::days(1), 10)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(w.a.count_wake_attempts(&attempts).await.unwrap(), 1);
+        assert_eq!(
+            w.a.prune_wake_attempts(T0 + Duration::days(1), 10)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(w.a.count_wake_attempts(&attempts).await.unwrap(), 0);
         assert!(w.b.last_wake_sent(w.me.session.id).await.unwrap().is_none());
         let settings = w.a.wake_settings(w.project()).await.unwrap();
         assert_eq!(

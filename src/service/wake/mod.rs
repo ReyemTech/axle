@@ -76,6 +76,8 @@ pub const SETTLED_FLUSH: std::time::Duration =
     std::time::Duration::from_secs(IDLE_SETTLE.whole_seconds().unsigned_abs() + 1);
 /// How often the ticker expires reservations and places queued work.
 pub const TICK: std::time::Duration = std::time::Duration::from_secs(15);
+/// How often the ticker deletes wake-log rows older than the retention.
+pub const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 /// Characters of peer-written title a wake prompt shows (an ellipsis included when cut).
 pub(crate) const TITLE_CHARS: usize = 80;
 /// Characters of a label (project key, `<author> in <project>`) a wake prompt shows.
@@ -198,6 +200,9 @@ pub struct WakeService {
     /// Deepest allowed chain of requests (`AXL_WAKE_MAX_DEPTH`); a peer post deeper than
     /// this wakes nobody.
     max_depth: u32,
+    /// How long the wake log is kept (`AXL_WAKE_LOG_RETENTION_DAYS`); `None` keeps it
+    /// forever.
+    log_retention: Option<Duration>,
     events: Option<EventBus>,
     /// Counts every logged attempt (`axl_wakes_total`).
     metrics: Arc<crate::metrics::Metrics>,
@@ -224,6 +229,8 @@ impl WakeService {
             clock,
             presence_stale: cfg.presence_stale,
             max_depth: cfg.wake_max_depth,
+            log_retention: (cfg.wake_log_retention_days > 0)
+                .then(|| Duration::days(i64::from(cfg.wake_log_retention_days))),
             events: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
             routing: Mutex::new(()),
@@ -1950,10 +1957,46 @@ impl WakeService {
         })
     }
 
+    /// Deletes wake-log rows older than the retention (`AXL_WAKE_LOG_RETENTION_DAYS`) at the
+    /// clock's now; returns how many. Nothing when the retention is off.
+    ///
+    /// The session and daily caps read an hour or a day back, well inside any retention.
+    /// Two reads go further and then see only the retention: `gave_up` (`since` the epoch:
+    /// "did a wake of this session for this task ever fail?") and autonomy's resume count
+    /// since a task's last progress. Both are fine with 30 days: a give-up or a nudge count
+    /// that old is stale, and the session may well be worth trying again.
+    pub async fn prune_log(&self) -> StoreResult<u64> {
+        let Some(keep) = self.log_retention else {
+            return Ok(0);
+        };
+        self.store
+            .prune_wake_attempts(self.clock.now() - keep, crate::store::WAKE_LOG_PRUNE_BATCH)
+            .await
+    }
+
     /// Runs `tick` every `TICK` until `shutdown` fires; a failed tick is logged. A turn that
     /// ended with deferred wakes pending also sends them [`SETTLED_FLUSH`] later, so they wait
-    /// only for the settle, not for the next tick.
+    /// only for the settle, not for the next tick. Beside it, every [`PRUNE_EVERY`] (and once
+    /// at start) a task of its own prunes the wake log ([`WakeService::prune_log`]), so a long
+    /// first prune never delays a tick.
     pub fn spawn_ticker(self: Arc<Self>, shutdown: Shutdown) -> tokio::task::JoinHandle<()> {
+        if self.log_retention.is_some() {
+            let (this, shutdown) = (self.clone(), shutdown.clone());
+            tokio::spawn(async move {
+                let mut prune = tokio::time::interval(PRUNE_EVERY);
+                prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = prune.tick() => match this.prune_log().await {
+                            Ok(0) => {}
+                            Ok(n) => eprintln!("axl: deleted {n} wake-log row(s) past retention"),
+                            Err(e) => eprintln!("axl: wake-log prune failed: {e}"),
+                        },
+                        () = shutdown.wait() => break,
+                    }
+                }
+            });
+        }
         tokio::spawn(async move {
             let mut every = tokio::time::interval(TICK);
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2283,7 +2326,9 @@ impl WakeService {
             > 0)
     }
 
-    /// Whether a wake of `session` for `task` ever failed, was held or was refused.
+    /// Whether a wake of `session` for `task` ever failed, was held or was refused: in
+    /// practice within the wake-log retention (`AXL_WAKE_LOG_RETENTION_DAYS`, default 30
+    /// days), since older rows are pruned. That is fine: a give-up that old is stale.
     pub(crate) async fn gave_up(&self, session: SessionId, task: TaskId) -> StoreResult<bool> {
         for outcome in [WakeOutcome::Failed, WakeOutcome::Held, WakeOutcome::Refused] {
             let n = self

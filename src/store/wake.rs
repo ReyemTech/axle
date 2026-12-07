@@ -32,6 +32,9 @@ pub enum RequestInsert {
     ParentPlanning,
 }
 
+/// How many wake-log rows one statement of `Store::prune_wake_attempts` deletes at most.
+pub const WAKE_LOG_PRUNE_BATCH: u32 = 5_000;
+
 /// Which wake-log rows `Store::count_wake_attempts` counts: `kind` and `outcome` always, and
 /// every set field, from `since` (inclusive) on.
 #[derive(Debug, Clone)]

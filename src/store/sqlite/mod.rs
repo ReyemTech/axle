@@ -813,6 +813,10 @@ impl Store for SqliteStore {
         SqliteStore::count_wake_attempts(self, q).await
     }
 
+    async fn prune_wake_attempts(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
+        SqliteStore::prune_wake_attempts(self, before, batch).await
+    }
+
     async fn claim_receiver(&self, c: ClaimReceiver) -> StoreResult<ReceiverClaim> {
         SqliteStore::claim_receiver(self, c).await
     }
