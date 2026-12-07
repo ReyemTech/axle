@@ -1175,9 +1175,13 @@ async fn handle_wake(sh: Arc<Shared>, a: Arc<Agent>, data: Value, at: Instant, a
     }
 }
 
+/// Reads the agent's event stream until the step aborts it. It deliberately ignores the
+/// stop flag (which only halts new work): frames for work started in the window, such as a
+/// late `WakeRequested` for a `task_create` still in flight, keep being measured through the
+/// drain, and `drive` aborts this task only after the drain.
 async fn events_loop(sh: Arc<Shared>, a: Arc<Agent>) {
     let mut first = true;
-    while sh.running() {
+    loop {
         if !first {
             sh.sse_reconnects.fetch_add(1, Ordering::Relaxed);
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1217,9 +1221,6 @@ async fn events_loop(sh: Arc<Shared>, a: Arc<Agent>) {
                     }
                     _ => {}
                 }
-            }
-            if !sh.running() {
-                return;
             }
         }
     }
