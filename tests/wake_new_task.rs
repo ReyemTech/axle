@@ -490,6 +490,35 @@ store_matrix!(new_task_wakes_respect_eligibility, |store: Arc<
     assert!(env.pending(&h2_busy).await.is_empty());
 });
 
+store_matrix!(
+    new_task_fanout_includes_only_participating_projects,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let participant = env.session_of("github.com/acme/participant", "p").await;
+        let unrelated = env.session_of("github.com/acme/unrelated", "u").await;
+        env.idle(&participant).await;
+        env.idle(&unrelated).await;
+        let task = env
+            .create(
+                Caller::Human,
+                PA,
+                NewTask {
+                    title: "spanning task".into(),
+                    extra_projects: vec![participant.agent.project_id.unwrap()],
+                    ..NewTask::default()
+                },
+            )
+            .await;
+
+        assert_eq!(env.woken(&participant, WakeTrigger::NewTask).await, 1);
+        assert_eq!(env.woken(&unrelated, WakeTrigger::NewTask).await, 0);
+        assert_eq!(
+            env.store.task_projects(task.id).await.unwrap(),
+            vec![participant.agent.project_id.unwrap()]
+        );
+    }
+);
+
 store_matrix!(the_setting_turns_new_task_wakes_off, |store: Arc<
     dyn Store,
 >| async move {

@@ -343,6 +343,35 @@ fn routed_to(outcome: RouteOutcome) -> SessionId {
 }
 
 #[tokio::test]
+async fn concurrent_routes_for_one_task_share_one_reservation() {
+    let env = Env::new().await;
+    let first = env.session("first").await;
+    let second = env.session("second").await;
+    env.idle(&first).await;
+    env.idle(&second).await;
+    let task = env.task("one winner").await;
+
+    let (a, b) = tokio::join!(
+        env.wake.route(&task, WakeTrigger::StartNow, None),
+        env.wake.route(&task, WakeTrigger::StartNow, None),
+    );
+    let first_winner = routed_to(a.unwrap());
+    let second_winner = routed_to(b.unwrap());
+
+    assert_eq!(first_winner, second_winner);
+    assert_eq!(env.count_kind(task.id, TaskEventKind::Routed).await, 1);
+    assert_eq!(env.attempts(WakeOutcome::Sent, Some(first_winner)).await, 1);
+    assert_eq!(
+        env.reserved_task(&first).await,
+        (first_winner == first.session.id).then_some(task.id)
+    );
+    assert_eq!(
+        env.reserved_task(&second).await,
+        (first_winner == second.session.id).then_some(task.id)
+    );
+}
+
+#[tokio::test]
 async fn routes_least_recently_woken_first() {
     let mut env = Env::new().await;
     let a = env.session("a").await;
