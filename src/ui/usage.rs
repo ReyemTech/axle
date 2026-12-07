@@ -773,6 +773,7 @@ pub async fn usage_page(
         (UsageRow::default(), Vec::new(), Vec::new())
     };
     // The heatmap ignores the range: the last 53 weeks, through today, with the other filters.
+    // Each day is the whole UTC day, as the From/To range its cell links to counts it.
     let (heat_first, _) = heat_days(now.date());
     let heat_rows = if matches {
         let heat_filter = UsageFilter {
