@@ -162,13 +162,39 @@ enum Outcome {
     Timeout,
 }
 
+/// One minute of the timeline: every call's latency in microseconds, and how many failed.
+type Minute = (Vec<u32>, u64);
+
 #[derive(Default)]
 struct Stats {
     ops: Mutex<HashMap<&'static str, OpStats>>,
+    /// Every call's latency and whether it failed, per minute since `reset`.
+    minutes: Mutex<(Option<Instant>, Vec<Minute>)>,
 }
 
 impl Stats {
+    /// Forgets everything recorded so far and starts the timeline now.
+    fn reset(&self) {
+        *self.ops.lock().unwrap() = HashMap::new();
+        *self.minutes.lock().unwrap() = (Some(Instant::now()), Vec::new());
+    }
+
     fn record(&self, op: &'static str, took: Duration, outcome: Outcome, detail: Option<&str>) {
+        {
+            let mut m = self.minutes.lock().unwrap();
+            if let Some(t0) = m.0 {
+                let i = (t0.elapsed().as_secs() / 60) as usize;
+                if m.1.len() <= i {
+                    m.1.resize_with(i + 1, Default::default);
+                }
+                m.1[i]
+                    .0
+                    .push(took.as_micros().min(u128::from(u32::MAX)) as u32);
+                if matches!(outcome, Outcome::Error | Outcome::Timeout) {
+                    m.1[i].1 += 1;
+                }
+            }
+        }
         let mut ops = self.ops.lock().unwrap();
         let s = ops.entry(op).or_default();
         s.lat_us
@@ -1241,7 +1267,7 @@ async fn drive(
     let setup_s = setup.elapsed().as_secs_f64();
     eprintln!("[{label}] {n} agents connected in {setup_s:.1}s; measuring {secs}s");
     // The setup's own calls are not part of the measurement.
-    *sh.stats.ops.lock().unwrap() = HashMap::new();
+    sh.stats.reset();
     let agents = Arc::new(agents);
     let mut tasks = Vec::new();
     for a in agents.iter() {
@@ -1311,6 +1337,17 @@ fn summarize(
     autonomy: Value,
 ) -> StepResult {
     let ops = std::mem::take(&mut *sh.stats.ops.lock().unwrap());
+    // Calls per minute, p50, p95 and failures: whether the server degrades over the window.
+    let timeline: Vec<Value> = std::mem::take(&mut sh.stats.minutes.lock().unwrap().1)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (lat, failed))| {
+            let mut d = dist(lat);
+            d["minute"] = json!(i);
+            d["failed"] = json!(failed);
+            d
+        })
+        .collect();
     let mut all = Vec::new();
     let mut per_op = serde_json::Map::new();
     let (mut errors, mut timeouts, mut refused, mut total) = (0, 0, 0, 0);
@@ -1395,6 +1432,7 @@ fn summarize(
         "max_sockets": max(|s| s.sockets),
         "max_pg_connections": pg_max,
         "samples": samples,
+        "timeline": timeline,
         "autonomy": autonomy,
         "pass": pass,
         "fail_reasons": fail,
@@ -1525,6 +1563,20 @@ fn step_markdown(j: &Value) -> String {
             f(&d["p99_ms"]),
             f(&d["max_ms"]),
         ));
+    }
+    if let Some(t) = j["timeline"].as_array().filter(|t| t.len() > 1) {
+        s.push_str("\n| Minute | Calls | p50 ms | p95 ms | Errors + timeouts |\n");
+        s.push_str("|---:|---:|---:|---:|---:|\n");
+        for m in t {
+            s.push_str(&format!(
+                "| {} | {} | {} | {} | {} |\n",
+                f(&m["minute"]),
+                f(&m["count"]),
+                f(&m["p50_ms"]),
+                f(&m["p95_ms"]),
+                f(&m["failed"]),
+            ));
+        }
     }
     s
 }
