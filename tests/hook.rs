@@ -1506,6 +1506,7 @@ fn bridge_session_file_removal_takes_the_hook_files_with_it() {
         server: None,
         scope: None,
         harness_session: None,
+        workspace: None,
     };
     let file = SessionFile::write(path.clone(), &info).unwrap();
     let dir = path.parent().unwrap().to_path_buf();
@@ -4378,4 +4379,245 @@ async fn antigravity_falls_back_to_the_conversation() {
     let _ = other.kill();
     let _ = other.wait();
     assert!(injected(&o).contains("prod down"), "{o:?}");
+}
+
+// ---- OpenHands: pairing a hook with its conversation's bridge by workspace ----
+
+mod openhands_pairing {
+    use super::*;
+    use axle::bridge::session_file::SessionInfo;
+    use axle::hook::{OpenhandsKeys, openhands_first_seen, openhands_session};
+    use std::time::{Duration, SystemTime};
+
+    /// Writes an OpenHands bridge's session file for `pid`, serving `workspace`.
+    fn bridge(home: &Path, pid: u32, workspace: &str, recorded: Option<&str>) -> SessionId {
+        let info = SessionInfo {
+            session_id: SessionId::new(),
+            project_key: None,
+            server_url: "http://127.0.0.1:9".into(),
+            harness: "openhands".into(),
+            server: None,
+            scope: None,
+            harness_session: recorded.map(str::to_string),
+            workspace: Some(workspace.into()),
+        };
+        let path = axle::bridge::session_file::path(home, pid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&info).unwrap()).unwrap();
+        info.session_id
+    }
+
+    fn keys(conversation: &str, first_seen: SystemTime) -> OpenhandsKeys {
+        OpenhandsKeys {
+            conversation: conversation.into(),
+            workspaces: vec!["/ws/a".into()],
+            first_seen,
+        }
+    }
+
+    fn earlier() -> SystemTime {
+        SystemTime::now() - Duration::from_secs(60)
+    }
+
+    fn pick(home: &Path, k: &OpenhandsKeys) -> Option<SessionId> {
+        openhands_session(home, k, |_| true).map(|(_, info)| info.session_id)
+    }
+
+    #[test]
+    fn one_bridge_in_the_workspace_is_pinned_to_the_conversation() {
+        let home = TempDir::new();
+        let sid = bridge(&home.0, 101, "/ws/a", None);
+        bridge(&home.0, 102, "/ws/b", None);
+        let a = keys("conv-a", earlier());
+        assert_eq!(pick(&home.0, &a), Some(sid));
+        let pin = axle::bridge::session_file::openhands_pin_path(
+            &axle::bridge::session_file::path(&home.0, 101),
+            sid,
+        );
+        assert_eq!(std::fs::read_to_string(pin).unwrap(), "conv-a");
+
+        // A second conversation opens in the same workspace later: its bridge is the only
+        // unbound one there, so each conversation keeps its own.
+        let sid2 = bridge(&home.0, 103, "/ws/a", None);
+        let b = keys("conv-b", earlier());
+        assert_eq!(pick(&home.0, &b), Some(sid2));
+        assert_eq!(pick(&home.0, &a), Some(sid));
+        assert_eq!(pick(&home.0, &b), Some(sid2));
+    }
+
+    #[test]
+    fn no_bridge_or_two_unbound_bridges_stay_silent() {
+        let home = TempDir::new();
+        let k = keys("conv-a", earlier());
+        // None at all (SessionStart runs before the agent starts its MCP server).
+        assert_eq!(pick(&home.0, &k), None);
+        // Only one in another workspace.
+        bridge(&home.0, 201, "/ws/b", None);
+        assert_eq!(pick(&home.0, &k), None);
+        // Two unbound in this workspace: ambiguous, nothing is pinned.
+        bridge(&home.0, 202, "/ws/a", None);
+        bridge(&home.0, 203, "/ws/a", None);
+        assert_eq!(pick(&home.0, &k), None);
+        let pins = std::fs::read_dir(home.0.join(".axl/sessions"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".openhands-pin"))
+            .count();
+        assert_eq!(pins, 0);
+        // A dead bridge does not count.
+        let alive = |pid: u32| pid != 203;
+        assert!(openhands_session(&home.0, &k, alive).is_some());
+    }
+
+    #[test]
+    fn a_bridge_older_than_the_conversation_is_never_taken() {
+        let home = TempDir::new();
+        // Conversation A's bridge is up but A's hooks have not pinned it yet; B's
+        // SessionStart (before B's own bridge exists) must not take it.
+        bridge(&home.0, 301, "/ws/a", None);
+        let b = keys("conv-b", SystemTime::now() + Duration::from_secs(5));
+        assert_eq!(pick(&home.0, &b), None);
+        // A, whose first hook ran before its bridge started, still gets it.
+        assert!(pick(&home.0, &keys("conv-a", earlier())).is_some());
+    }
+
+    #[test]
+    fn a_conversation_id_recorded_or_pinned_wins_over_the_workspace() {
+        let home = TempDir::new();
+        // A bridge that recorded its conversation from its own environment.
+        let sid = bridge(&home.0, 401, "/ws/elsewhere", Some("conv-a"));
+        bridge(&home.0, 402, "/ws/a", None);
+        assert_eq!(pick(&home.0, &keys("conv-a", earlier())), Some(sid));
+        // Bound to another conversation: not a candidate for this one.
+        let other = keys("conv-z", SystemTime::now() + Duration::from_secs(5));
+        assert_eq!(pick(&home.0, &other), None);
+        // Two bridges bound to the same conversation: ambiguous.
+        bridge(&home.0, 403, "/ws/a", Some("conv-a"));
+        assert_eq!(pick(&home.0, &keys("conv-a", earlier())), None);
+    }
+
+    #[test]
+    fn first_seen_is_fixed_at_the_first_hook() {
+        let home = TempDir::new();
+        let first = openhands_first_seen(&home.0, "c0ffee-1").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(openhands_first_seen(&home.0, "c0ffee-1"), Some(first));
+        assert!(
+            home.0
+                .join(".axl/sessions/openhands/c0ffee-1.first")
+                .is_file()
+        );
+        // Not a plain name: no marker.
+        assert_eq!(openhands_first_seen(&home.0, "../x"), None);
+        assert_eq!(openhands_first_seen(&home.0, ""), None);
+    }
+}
+
+/// Runs `axl hook <args> --harness openhands` the way OpenHands' Agent Server does.
+async fn oh_hook(home: &Path, args: &[&str], stdin: &str, envs: Vec<(String, String)>) -> Out {
+    let h = home.to_path_buf();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let stdin = stdin.to_string();
+    tokio::task::spawn_blocking(move || {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut envs: Vec<(&str, &str)> =
+            envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        envs.push(("AXL_HOOK_BUDGET_MS", "20000"));
+        hook_envs(&h, &args, &stdin, Some("tok"), &envs)
+    })
+    .await
+    .unwrap()
+}
+
+/// End to end: SessionStart (before the bridge is up) is silent and marks the
+/// conversation; the conversation's bridge then starts in the workspace, and Stop pairs with
+/// it and delivers the urgent mail in OpenHands' top-level shape.
+#[tokio::test]
+async fn openhands_hooks_pair_with_the_bridge_by_workspace() {
+    let home = TempDir::new();
+    let ws = home.0.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let session = SessionId::new();
+    let server = grok_server(urgent_item(), session, "none").await;
+    let envs = vec![
+        ("OPENHANDS_SESSION_ID".to_string(), "conv1".to_string()),
+        (
+            "OPENHANDS_PROJECT_DIR".to_string(),
+            ws.display().to_string(),
+        ),
+    ];
+    let start = json!({"event_type": "SessionStart", "session_id": "conv1",
+        "working_dir": ws})
+    .to_string();
+    let args = ["session-start", "--harness", "openhands"];
+    let o = oh_hook(&home.0, &args, &start, envs.clone()).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, ""), "{o:?}");
+
+    // The bridge: a live process that is not the hook's ancestor.
+    let mut other = Command::new("sleep").arg("30").spawn().unwrap();
+    let path = axle::bridge::session_file::path(&home.0, other.id());
+    std::fs::write(
+        &path,
+        json!({"session_id": session, "project_key": "p", "server_url": server,
+            "harness": "openhands", "workspace": ws.canonicalize().unwrap()})
+        .to_string(),
+    )
+    .unwrap();
+    let stop = json!({"event_type": "Stop", "session_id": "conv1", "working_dir": ws,
+        "metadata": {"reason": "agent_finished"}})
+    .to_string();
+    let o = oh_hook(
+        &home.0,
+        &["stop", "--harness", "openhands"],
+        &stop,
+        envs.clone(),
+    )
+    .await;
+    // Another conversation in the same workspace whose first hook came after the bridge
+    // started: silent.
+    let late = vec![
+        ("OPENHANDS_SESSION_ID".to_string(), "conv2".to_string()),
+        envs[1].clone(),
+    ];
+    let o2 = oh_hook(&home.0, &["stop", "--harness", "openhands"], &stop, late).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(o.code, 0, "{o:?}");
+    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|_| panic!("{o:?}"));
+    assert!(v.get("hookSpecificOutput").is_none(), "{v}");
+    let text = v.to_string();
+    assert!(text.contains("prod down"), "{text}");
+    assert_eq!((o2.code, o2.stdout.as_str()), (0, ""), "{o2:?}");
+}
+
+/// Inside an OpenHands Agent Server whose agent is Claude Code, the user's own Claude Code
+/// hook stays silent once the Axle plugin is installed in OpenHands.
+#[tokio::test]
+async fn claude_code_hook_stays_silent_inside_openhands_with_the_plugin() {
+    let inside = vec![(
+        "OH_INTERNAL_SERVER_URL".to_string(),
+        "http://127.0.0.1:8000".to_string(),
+    )];
+    let home = TempDir::new();
+    let session = SessionId::new();
+    let server = grok_server(urgent_item(), session, "none").await;
+    write_session_for(&home.0, session, &server, "p", "claude-code");
+    let manifest = home.0.join(".openhands/plugins/axle/.plugin/plugin.json");
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    std::fs::write(&manifest, "{\"name\": \"axle\"}").unwrap();
+    let o = oh_hook(&home.0, &["user-prompt-submit"], "{}", inside.clone()).await;
+    assert_eq!(
+        (o.code, o.stdout.as_str(), o.stderr.as_str()),
+        (0, "", ""),
+        "{o:?}"
+    );
+    // Outside OpenHands it speaks (the silent run marked nothing as shown).
+    let o = oh_hook(&home.0, &["user-prompt-submit"], "{}", Vec::new()).await;
+    assert!(o.stdout.contains("prod down"), "{o:?}");
+
+    // Without the plugin, the Claude Code hook is the only delivery there, so it speaks.
+    let home = TempDir::new();
+    write_session_for(&home.0, session, &server, "p", "claude-code");
+    let o = oh_hook(&home.0, &["user-prompt-submit"], "{}", inside).await;
+    assert!(o.stdout.contains("prod down"), "{o:?}");
 }

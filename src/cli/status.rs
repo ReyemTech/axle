@@ -623,13 +623,19 @@ fn harness_lines(lines: &mut Vec<StatusLine>, env: &InstallEnv<'_>, dir: &AxlDir
             continue;
         }
         if !edits_differ && !links_differ {
-            let value = if h.pull_only() {
+            let mut value = if h.pull_only() {
                 "configured, pull only (read mail with fetch_inbox; never woken)"
             } else if h.never_woken() {
                 "configured, mail through its hooks (never woken when idle)"
             } else {
                 "configured"
-            };
+            }
+            .to_string();
+            if h == Harness::Openhands
+                && openhands::http_entry_present_in(&openhands::home_dir(&env.home))
+            {
+                value.push_str("; an HTTP `axle` entry is also in settings.json");
+            }
             lines.push(line(label, value, None));
             continue;
         }

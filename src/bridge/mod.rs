@@ -105,6 +105,9 @@ pub struct Config {
     /// The harness's id for the conversation this bridge serves, when its environment
     /// names one (Antigravity or OpenHands); written to the session file for the hooks.
     pub harness_session: Option<String>,
+    /// The canonical folder this bridge serves, recorded in the session file for hooks that
+    /// pair with their bridge by workspace (OpenHands); `None` for every other harness.
+    pub workspace: Option<String>,
 }
 
 impl Config {
@@ -164,6 +167,9 @@ impl Config {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+            workspace: (harness_label == "openhands")
+                .then(|| crate::hook::canonical_dir(cwd))
+                .flatten(),
             harness: harness_label,
         }
     }
@@ -193,6 +199,7 @@ impl Config {
             server: Some(self.server.clone()),
             scope: self.scope.clone(),
             harness_session: self.harness_session.clone(),
+            workspace: self.workspace.clone(),
         }
     }
 }
@@ -1398,6 +1405,28 @@ mod tests {
         let env = Env::from_pairs([("HOME", home_str)]);
         let cfg = Config::resolve("antigravity", &home.0, &env);
         assert_eq!(cfg.session_info().harness_session, None);
+    }
+
+    #[test]
+    fn openhands_bridge_records_its_canonical_workspace() {
+        let home = TempHome::new();
+        let home_str = home.0.to_str().unwrap();
+        let env = Env::from_pairs([("HOME", home_str)]);
+        let ws = home.0.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let link = home.0.join("ws-link");
+        std::os::unix::fs::symlink(&ws, &link).unwrap();
+        let want = std::fs::canonicalize(&ws)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let cfg = Config::resolve("openhands", &link, &env);
+        assert_eq!(cfg.session_info().workspace.as_deref(), Some(want.as_str()));
+        // No conversation id in the MCP server's environment: the hooks pin one later.
+        assert_eq!(cfg.session_info().harness_session, None);
+        // Only the OpenHands bridge records it.
+        let cfg = Config::resolve("claude-code", &ws, &env);
+        assert_eq!(cfg.session_info().workspace, None);
     }
 
     #[test]

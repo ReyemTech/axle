@@ -70,12 +70,12 @@ What it changes, per harness:
 | DeepSeek Harness | yes | none; pull only | `$DSH_HOME/cordis.patch.yml` and `$DSH_HOME/AGENTS.md` (default `~/.dsh/`) |
 | OpenClaw | yes | none; pull only | `mcp.servers.axle` in `$OPENCLAW_CONFIG_PATH`, else `openclaw.json` in the state directory (default `~/.openclaw/`) |
 | Antigravity (agy CLI and App) | yes | yes: SessionStart, PreInvocation, Stop | `~/.gemini/config/mcp_config.json`, the `axle` entry of `~/.gemini/config/hooks.json` and the rule `~/.gemini/config/rules/axle.md` |
-| OpenHands | no; HTTP `/mcp` | none; pull only | nothing: checks for an `axle` server in `settings.json` (`$OH_PERSISTENCE_DIR`, default `~/.openhands/`) and prints the entry to add |
+| OpenHands | yes, one per conversation | yes: SessionStart, UserPromptSubmit, Stop | An Axle-owned plugin in `plugins/axle/` of `$OH_PERSISTENCE_DIR` (default `~/.openhands/`): `.plugin/plugin.json`, `.mcp.json`, `hooks/hooks.json` and `skills/axle/SKILL.md`. `settings.json` is never written |
 
 Each harness also gets a short block of instructions telling the agent how to use the Axle
 tools, between `# >>> axle >>>` and `# <<< axle <<<` markers: `~/.claude/CLAUDE.md` for
 Claude Code (created if missing), `AGENTS.md` for Codex and OpenCode, `copilot-instructions.md` for Copilot CLI, `QWEN.md` for Qwen Code, `.goosehints` for Goose and
-`AGENTS.md` in `$DSH_HOME` for DeepSeek (OpenClaw and OpenHands get none: the agent reads them from the
+`AGENTS.md` in `$DSH_HOME` for DeepSeek, and the plugin's `skills/axle/SKILL.md` for OpenHands (OpenClaw gets none: the agent reads them from the
 MCP server's own instructions). `axl uninstall`
 removes exactly that block. Codex hooks run `axl hook <event> --harness codex`, Copilot
 CLI hooks `axl hook <event> --harness copilot`; `hooks/axle.json` is Axle's own file, and
@@ -412,8 +412,9 @@ Antigravity App), see the [Antigravity guide](harnesses/antigravity.md).
 For OpenClaw's `mcp.servers.axle` entry (pull only: mail is read with `fetch_inbox`), see
 the [OpenClaw guide](harnesses/openclaw.md).
 
-For OpenHands (Agent Canvas), whose `axle` MCP server you add yourself and which reaches
-Axle over HTTP (pull only), see the [OpenHands guide](harnesses/openhands.md).
+For OpenHands (Agent Canvas), whose plugin gives each conversation its own bridge and
+pairs the hooks with it by workspace, and for the HTTP fallback, see the
+[OpenHands guide](harnesses/openhands.md).
 
 ## `axl upgrade`
 
@@ -612,8 +613,8 @@ Claude Agent SDK host such as Conductor or T3 Code, Claude Code 2.1.105 or later
 [Claude Agent SDK hosts](harnesses/claude-code.md#claude-agent-sdk-hosts-conductor-t3-code)).
 When the rewake is off there, the line says why, for example
 `wake: none (asyncRewake off in T3 Code: Claude Code 2.1.104 is older than 2.1.105)`. Qwen
-Code, Goose, DeepSeek, OpenClaw and OpenHands sessions show `none` (`axl status` lists them as "pull only").
-Kiro CLI and Devin CLI sessions show `none` too; `axl status` lists them as "mail through
+Code, Goose, DeepSeek and OpenClaw sessions show `none` (`axl status` lists them as "pull only").
+Kiro CLI, Devin CLI and OpenHands sessions show `none` too; `axl status` lists them as "mail through
 its hooks (never woken when idle)".
 Copilot CLI sessions also show `none` for now, even when started with `axl copilot`: the
 `copilot-ui` channel is reported once the server can store it (see

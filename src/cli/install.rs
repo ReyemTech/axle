@@ -203,7 +203,9 @@ fn next_step(h: Harness) -> &'static str {
         Harness::Kiro => "restart kiro-cli",
         Harness::Devin => "restart devin",
         Harness::Openclaw => "start a new OpenClaw session (the gateway reloads openclaw.json)",
-        Harness::Openhands => "start a new OpenHands conversation",
+        Harness::Openhands => {
+            "start a new OpenHands conversation (the plugin loads per conversation)"
+        }
         Harness::Antigravity => "restart Antigravity (agy or the App)",
     }
 }
@@ -694,6 +696,7 @@ fn recorded_dirs(h: Harness, manifest: &Manifest) -> Vec<PathBuf> {
         Harness::Copilot => copilot::recorded_dirs(manifest),
         Harness::Deepseek => deepseek::recorded_dirs(manifest),
         Harness::Openclaw => openclaw::recorded_dirs(manifest),
+        Harness::Openhands => openhands::recorded_dirs(manifest),
         _ => Vec::new(),
     }
 }
@@ -738,6 +741,7 @@ fn plan_in(
         Harness::Copilot => copilot::plan_install_in(dir, axl, manifest),
         Harness::Deepseek => deepseek::plan_install_in(dir, axl, manifest),
         Harness::Openclaw => openclaw::plan_install_in(dir, axl, manifest),
+        Harness::Openhands => openhands::plan_install_in(dir, axl, manifest),
         other => unreachable!("{other:?} has no recorded directory"),
     }
 }
