@@ -472,6 +472,13 @@ default settings, 120 s per step on a fresh server and database.
 p95 69 ms and p99 595 ms (SQLite 150), and p95 126 ms and p99 449 ms (Postgres 50): the
 difference is run-to-run variance near the knee, and both still meet the target.
 
+These runs did not yet count `Lagged` frames (an event stream that overflowed the server's
+buffer of 1,024 events), so lost frames, if any, are missing from their lag numbers. The
+knee rows, which passed, and the 5-minute soak were measured with event lag p95 under
+30 ms, far from any backlog; the rows past the knee already fail on call latency alone. So
+the conclusions stand, but the lag columns past the knee may understate the worst case. The
+harness now fails a step that loses frames.
+
 No step logged a SQLite busy or locked error, an internal error or a pool timeout, and
 Postgres never went above the pool's 10 connections.
 

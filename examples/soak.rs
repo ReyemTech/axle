@@ -654,6 +654,10 @@ struct Shared {
     think: Duration,
     stop: AtomicBool,
     sse_reconnects: AtomicU64,
+    /// `Lagged` frames (a stream overflowed the server's broadcast buffer) and the events
+    /// they say were dropped: frames the lag numbers never saw.
+    lagged_frames: AtomicU64,
+    lagged_events: AtomicU64,
     tasks_done: AtomicU64,
     /// Calls started and not yet finished (or timed out).
     inflight: AtomicU64,
@@ -1235,6 +1239,17 @@ async fn events_loop(sh: Arc<Shared>, a: Arc<Agent>) {
                         let autonomy = event == "AutonomyWakeRequested";
                         tokio::spawn(handle_wake(sh.clone(), a.clone(), data, at, autonomy));
                     }
+                    "Lagged" => {
+                        // The data is how many events the server dropped for this stream.
+                        sh.lagged_frames.fetch_add(1, Ordering::Relaxed);
+                        let dropped = match &data {
+                            Value::Number(n) => n.as_u64(),
+                            Value::String(t) => t.trim().parse().ok(),
+                            _ => None,
+                        };
+                        sh.lagged_events
+                            .fetch_add(dropped.unwrap_or(0), Ordering::Relaxed);
+                    }
                     _ => {}
                 }
             }
@@ -1347,6 +1362,8 @@ async fn drive(
         think: Duration::from_millis(args.think_ms),
         stop: AtomicBool::new(false),
         sse_reconnects: AtomicU64::new(0),
+        lagged_frames: AtomicU64::new(0),
+        lagged_events: AtomicU64::new(0),
         tasks_done: AtomicU64::new(0),
         inflight: AtomicU64::new(0),
         wake_triggers: Mutex::new(HashMap::new()),
@@ -1524,6 +1541,14 @@ fn summarize(
     // A fresh server's caches (SQLite pages, connection pools, per-session state) still
     // fill for the first minutes, so growth is only judged over a long enough window.
     let rss_judged = measured >= args.rss_judge_secs as f64;
+    let lagged_frames = sh.lagged_frames.load(Ordering::Relaxed);
+    let lagged_events = sh.lagged_events.load(Ordering::Relaxed);
+    if lagged_frames > 0 {
+        // Lost frames are missing from the lag numbers, so they cannot be trusted.
+        fail.push(format!(
+            "event stream overflowed: {lagged_events} frames lost ({lagged_frames} Lagged)"
+        ));
+    }
     if rss_judged && slope >= args.target_rss_slope_pct {
         fail.push(format!(
             "RSS grew {slope}% ≥ {}%",
@@ -1549,6 +1574,8 @@ fn summarize(
         "wake_lag_deferred": wake_deferred,
         "event_lag": event,
         "sse_reconnects": sh.sse_reconnects.load(Ordering::Relaxed),
+        "lagged_frames": lagged_frames,
+        "lagged_events": lagged_events,
         "tasks_completed": sh.tasks_done.load(Ordering::Relaxed),
         "wakes_by_trigger": *sh.wake_triggers.lock().unwrap(),
         "rss": rss,
@@ -1612,7 +1639,7 @@ fn f(v: &Value) -> String {
 
 fn one_line(j: &Value) -> String {
     format!(
-        "{} calls ({}/s), p50 {} p95 {} p99 {} ms, {} errors, {} timeouts, wake p95 {} ms (n={}), event p95 {} ms, RSS {}→{} MB ({}%), fds {}, pg {}",
+        "{} calls ({}/s), p50 {} p95 {} p99 {} ms, {} errors, {} timeouts, wake p95 {} ms (n={}), event p95 {} ms, RSS {}→{} MB ({}%), fds {}, pg {}, lost frames {}",
         f(&j["calls"]),
         f(&j["calls_per_s"]),
         f(&j["latency"]["p50_ms"]),
@@ -1628,6 +1655,7 @@ fn one_line(j: &Value) -> String {
         f(&j["rss"]["slope_pct"]),
         f(&j["max_fds"]),
         f(&j["max_pg_connections"]),
+        f(&j["lagged_events"]),
     )
 }
 
@@ -1708,11 +1736,11 @@ fn step_markdown(j: &Value) -> String {
 
 fn summary_markdown(backend: &str, steps: &[Value]) -> String {
     let mut s = format!("# Soak summary ({backend})\n\n");
-    s.push_str("| Agents | Calls/s | p50 ms | p95 ms | p99 ms | Errors | Timeouts | Wake p95 ms | Event p95 ms | RSS start→end MB | RSS growth | Max fds | Max PG conns | Busy/locked | Result |\n");
-    s.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---|\n");
+    s.push_str("| Agents | Calls/s | p50 ms | p95 ms | p99 ms | Errors | Timeouts | Wake p95 ms | Event p95 ms | RSS start→end MB | RSS growth | Max fds | Max PG conns | Busy/locked | Lost frames | Result |\n");
+    s.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---|\n");
     for j in steps {
         s.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {}→{} | {}% | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {}→{} | {}% | {} | {} | {} | {} | {} |\n",
             f(&j["agents"]),
             f(&j["calls_per_s"]),
             f(&j["latency"]["p50_ms"]),
@@ -1728,6 +1756,7 @@ fn summary_markdown(backend: &str, steps: &[Value]) -> String {
             f(&j["max_fds"]),
             f(&j["max_pg_connections"]),
             f(&j["server_log"]["sqlite_busy_or_locked"]),
+            f(&j["lagged_events"]),
             if j["pass"] == json!(true) {
                 "pass".to_string()
             } else {

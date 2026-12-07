@@ -91,7 +91,9 @@ new-task fan-out wakes its project's agents. `work.wake_on_new_task` is on and
 Postgres connections, and busy, locked or internal errors from `<step>-server.log`), plus
 `summary.json` and `summary.md`. When a step ends, no new call starts; the calls in flight
 finish or time out (at most 35 s) before the numbers are read, so the slowest are counted. A step meets the target when overall p95 is under 200 ms,
-there are no errors or timeouts, the new-task wake lag p95 is under 2 s, and (for windows of
+there are no errors or timeouts, no event stream overflowed (a `Lagged` frame: its lost
+frames are counted, and they would be missing from the lag numbers), the new-task wake lag
+p95 is under 2 s, and (for windows of
 10 minutes or more, `--rss-judge-secs`) RSS grew under 5% after the warm-up. Wake lag counts
 only wakes the router should have sent at once; wakes the per-session caps held back are
 reported apart. The load generator uses at most half the cores (`--workers`).
