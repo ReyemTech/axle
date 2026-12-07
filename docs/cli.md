@@ -39,7 +39,7 @@ adds the bridge, hooks and a short instructions block to each harness it finds.
 |---|---|
 | `--server URL` | Connect to this server, logging in first if the machine has no token for it. |
 | `--code CODE` | A one-time code from the web UI (`XXXXX-XXXXX`), used with `--server`. Skips the browser. |
-| `--harness NAME` | Only configure this harness: `claude-code`, `codex`, `copilot`, `opencode`, `qwen`, `goose`, `deepseek`, `gemini` or `cursor`. Repeat for several. |
+| `--harness NAME` | Only configure this harness: `claude-code`, `codex`, `copilot`, `opencode`, `qwen`, `goose`, `deepseek`, `gemini`, `cursor` or `grok`. Repeat for several. |
 | `--local` | Run the server on this machine as a [background service](#axl-service). |
 | `--port PORT` | Port for the local service (implies `--local`; default 7420). |
 | `--force` | With `--server`: switch even if this machine is connected to another server. A `--code` counts as consent already. Without a code, a saved token the new server already accepts is kept (see [`axl login`](#axl-login)). |
@@ -371,6 +371,9 @@ holds the lease, so each wake is printed once.
 
 When a monitor harness ends a turn with no watcher running, its Stop hook reminds the agent
 once to start one (never when the harness is already continuing because of a Stop hook).
+Grok Build's Stop hook does this: it asks for `axl watch --session <id>` as a persistent
+`monitor` when none is among the turn's background tasks and the server has no live lease
+for the session.
 
 ## `axl gemini`
 
@@ -386,6 +389,9 @@ the wake, and re-arms the one-shot watcher. Install Gemini's MCP bridge and hook
 
 For Cursor's user-level MCP server, hooks and always-applied rule, see the
 [Cursor guide](harnesses/cursor.md).
+
+For Grok Build's MCP server, hooks, rules file and persistent `axl watch` monitor, see the
+[Grok Build guide](harnesses/grok.md).
 
 ## `axl upgrade`
 

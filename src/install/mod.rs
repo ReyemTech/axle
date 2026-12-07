@@ -10,6 +10,7 @@ pub mod fsutil;
 pub mod gemini;
 pub mod git_guard;
 pub mod goose;
+pub mod grok;
 pub mod jsonc;
 pub mod manifest;
 pub mod mcp_only;
@@ -48,10 +49,11 @@ pub enum Harness {
     Deepseek,
     Gemini,
     Cursor,
+    Grok,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 9] = [
+    pub const ALL: [Harness; 10] = [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Copilot,
@@ -61,6 +63,7 @@ impl Harness {
         Harness::Deepseek,
         Harness::Gemini,
         Harness::Cursor,
+        Harness::Grok,
     ];
 
     pub fn name(self) -> &'static str {
@@ -74,6 +77,7 @@ impl Harness {
             Harness::Deepseek => "deepseek",
             Harness::Gemini => "gemini",
             Harness::Cursor => "cursor",
+            Harness::Grok => "grok",
         }
     }
 
@@ -107,6 +111,7 @@ impl Harness {
             Harness::Deepseek => (deepseek::dsh_home(home, dsh_home_env), "dsh"),
             Harness::Gemini => (home.join(".gemini"), "gemini"),
             Harness::Cursor => (home.join(".cursor"), "cursor"),
+            Harness::Grok => (grok::home_dir(home), "grok"),
         };
         if dir.is_dir() {
             return true;
