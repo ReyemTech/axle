@@ -51,7 +51,9 @@ setting `AXL_TOKEN` in the Agent Server's environment works too, and the token n
 the MCP entry itself.
 
 `axl install --harness openhands` prints these values filled in for the server this machine
-is connected to, including `X-Axl-Scope` when you chose a scope. The entry is for the whole
+is connected to, including `X-Axl-Scope` when you chose a scope. With a scope chosen, the
+entry must send that header (a token granted several scopes is refused without it); when the
+Canvas has encrypted its value, axl cannot compare it and says so. The entry is for the whole
 machine, so a repository's `axl scope bind` does not change it; for another server or scope
 run `axl --server <name> install --harness openhands` (or `axl --scope <name> …`).
 

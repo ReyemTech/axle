@@ -47,6 +47,14 @@ fn ep() -> installer::Endpoint {
     }
 }
 
+/// `ep()` without a scope: no `X-Axl-Scope` is needed.
+fn unscoped() -> installer::Endpoint {
+    installer::Endpoint {
+        scope: None,
+        ..ep()
+    }
+}
+
 fn settings(axle: Value) -> Value {
     json!({
         "schema_version": 7,
@@ -132,7 +140,7 @@ fn a_hand_made_entry_is_configured_and_pull_only() {
             "X-Axl-Harness": "gAAAAABfake",
         }},
     })));
-    let (plan, entries, adopted) = installer::plan_install_at(&home.file(), &ep()).unwrap();
+    let (plan, entries, adopted) = installer::plan_install_at(&home.file(), &unscoped()).unwrap();
     assert!(plan.edits.is_empty() && plan.links.is_empty());
     assert!(entries.is_empty() && adopted.is_empty());
     assert_eq!(plan.notes, vec![installer::PULL_ONLY_NOTE.to_string()]);
@@ -142,7 +150,7 @@ fn a_hand_made_entry_is_configured_and_pull_only() {
         "url": "http://host.docker.internal:7420/mcp",
         "headers": {"authorization": "Bearer ${AXL_TOKEN}", "x-axl-harness": "openhands"},
     })));
-    installer::plan_install_at(&home.file(), &ep()).unwrap();
+    installer::plan_install_at(&home.file(), &unscoped()).unwrap();
 
     // A Bearer auth counts as the Authorization header; the legacy mcpServers wrapper too.
     home.write(
@@ -152,13 +160,71 @@ fn a_hand_made_entry_is_configured_and_pull_only() {
             "headers": {"X-Axl-Harness": "openhands"},
         }}}}}),
     );
-    installer::plan_install_at(&home.file(), &ep()).unwrap();
+    installer::plan_install_at(&home.file(), &unscoped()).unwrap();
 
     // Checking never writes.
     std::fs::write(home.file(), &text).unwrap();
-    installer::plan_install_at(&home.file(), &ep()).unwrap();
+    installer::plan_install_at(&home.file(), &unscoped()).unwrap();
     assert_eq!(std::fs::read_to_string(home.file()).unwrap(), text);
     assert_eq!(home.entries(), vec!["settings.json".to_string()]);
+}
+
+#[test]
+fn a_scoped_machine_needs_the_scope_header() {
+    let home = Temp::new();
+    let entry =
+        |headers: Value| settings(json!({"url": "http://127.0.0.1:7420/mcp", "headers": headers}));
+
+    // Missing: a token granted several scopes would be refused.
+    home.write(&entry(
+        json!({"Authorization": "x", "X-Axl-Harness": "openhands"}),
+    ));
+    let (reason, snippet) = manual(&home.file());
+    assert!(
+        reason.starts_with(
+            "the `axle` MCP server sends no X-Axl-Scope header (this machine uses scope `default`)"
+        ),
+        "{reason}"
+    );
+    assert!(
+        snippet.contains("\"X-Axl-Scope\": \"default\""),
+        "{snippet}"
+    );
+    assert!(snippet.contains("  X-Axl-Scope=default\n"), "{snippet}");
+
+    // Another scope, in plain text.
+    home.write(&entry(json!({
+        "Authorization": "x", "X-Axl-Harness": "openhands", "x-axl-scope": "work",
+    })));
+    let (reason, _) = manual(&home.file());
+    assert!(
+        reason.starts_with("the `axle` MCP server sends X-Axl-Scope `work`, not `default`"),
+        "{reason}"
+    );
+
+    // The right scope.
+    home.write(&entry(json!({
+        "Authorization": "x", "X-Axl-Harness": "openhands", "X-Axl-Scope": "default",
+    })));
+    let (plan, _, _) = installer::plan_install_at(&home.file(), &ep()).unwrap();
+    assert_eq!(plan.notes, vec![installer::PULL_ONLY_NOTE.to_string()]);
+
+    // Encrypted by the Canvas: accepted, with a note that it could not be checked.
+    home.write(&settings(json!({
+        "url": "http://127.0.0.1:7420/mcp",
+        "auth": {"strategy": "header", "headers": {
+            "Authorization": "gAAAAABfake",
+            "X-Axl-Harness": "gAAAAABfake",
+            "X-Axl-Scope": "gAAAAABfake",
+        }},
+    })));
+    let (plan, _, _) = installer::plan_install_at(&home.file(), &ep()).unwrap();
+    assert_eq!(plan.notes.len(), 2, "{:?}", plan.notes);
+    assert!(
+        plan.notes[1].contains("cannot check that it names scope `default`"),
+        "{:?}",
+        plan.notes
+    );
 }
 
 #[test]

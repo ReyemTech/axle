@@ -254,6 +254,31 @@ fn entry_problem(entry: &Value, ep: &Endpoint) -> Option<String> {
     }
 }
 
+/// With a scope chosen, the entry must name it in `X-Axl-Scope`: a token granted several
+/// scopes is refused without it. `Ok(Some(note))` when the value is encrypted and so cannot
+/// be compared; `Err(reason)` when the header is missing or names another scope.
+fn scope_check(entry: &Value, ep: &Endpoint) -> Result<Option<String>, String> {
+    let Some(want) = ep.scope.as_deref() else {
+        return Ok(None);
+    };
+    match entry_headers(entry)
+        .into_iter()
+        .find(|(k, _)| k == "x-axl-scope")
+    {
+        None => Err(format!(
+            "the `axle` MCP server sends no X-Axl-Scope header (this machine uses scope `{want}`)"
+        )),
+        Some((_, Some(v))) if v.starts_with(FERNET_PREFIX) => Ok(Some(format!(
+            "OpenHands encrypted the `axle` server's X-Axl-Scope header, so axl cannot check that it names scope `{want}`."
+        ))),
+        Some((_, Some(v))) if v.trim() != want => Err(format!(
+            "the `axle` MCP server sends X-Axl-Scope `{}`, not `{want}`",
+            v.trim()
+        )),
+        Some(_) => Ok(None),
+    }
+}
+
 /// Checks `~/.openhands/settings.json` (or `$OH_PERSISTENCE_DIR`'s) for the `axle` entry.
 pub fn plan_install(
     home: &Path,
@@ -274,16 +299,17 @@ pub fn plan_install_at(
     };
     let settings: Value =
         serde_json::from_str(&text).map_err(|_| manual(file, "the file is not valid JSON", ep))?;
-    let problem = match axle_entry(&settings) {
-        None => Some("no `axle` MCP server yet".to_string()),
-        Some(entry) => entry_problem(entry, ep),
+    let Some(entry) = axle_entry(&settings) else {
+        return Err(manual(file, "no `axle` MCP server yet", ep));
     };
-    if let Some(reason) = problem {
+    if let Some(reason) = entry_problem(entry, ep) {
         return Err(manual(file, &reason, ep));
     }
+    let scope_note = scope_check(entry, ep).map_err(|reason| manual(file, &reason, ep))?;
     // No edits: nothing is written, backed up or recorded.
     let mut plan = Plan::default();
     plan.notes.push(PULL_ONLY_NOTE.into());
+    plan.notes.extend(scope_note);
     Ok((plan, Vec::new(), Vec::new()))
 }
 
