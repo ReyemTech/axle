@@ -3178,17 +3178,24 @@ impl TaskService {
     /// only while the session made a tool call within `idle_renew_cap`. Returns how many
     /// leases were extended.
     pub async fn renew_by_heartbeat(&self, session: SessionId) -> Result<u64, TaskError> {
+        Ok(self.renew_unless_idle(session).await?.unwrap_or(0))
+    }
+
+    /// `renew_by_heartbeat`, saying when nothing was renewed because of the idle cap (or an
+    /// unknown session): `None` then, else how many leases were extended.
+    async fn renew_unless_idle(&self, session: SessionId) -> Result<Option<u64>, TaskError> {
         let Some(s) = self.store.get_session(session).await? else {
-            return Ok(0);
+            return Ok(None);
         };
         let now = self.clock.now();
         if now - s.last_tool_call_at > self.idle_renew_cap {
-            return Ok(0);
+            return Ok(None);
         }
-        Ok(self
-            .store
-            .extend_session_leases(session, now, self.lease_ttl)
-            .await?)
+        Ok(Some(
+            self.store
+                .extend_session_leases(session, now, self.lease_ttl)
+                .await?,
+        ))
     }
 
     /// `renew_by_heartbeat` for the request path (tool calls, hook activity, heartbeats), at
@@ -3196,6 +3203,11 @@ impl TaskService {
     /// its shortest live lease TTL if that is sooner. A session that holds no live lease is
     /// checked with a read and never written. A claim through this service makes the next
     /// renewal due at once (see `changed`), and `renew_for_resume` is never throttled.
+    ///
+    /// A check the idle cap refused (a heartbeat-only session) does not use the slot: the
+    /// session's next request checks again, so activity after a long idle spell renews at
+    /// once instead of waiting out the interval with a lease about to lapse. Heartbeats
+    /// alone still never renew past the cap.
     pub async fn renew_if_due(&self, session: SessionId) -> Result<u64, TaskError> {
         let Some(ticket) = self.throttle.renewal_due(session) else {
             return Ok(0);
@@ -3207,16 +3219,20 @@ impl TaskService {
                 .shortest_live_lease(session, now, self.lease_ttl)
                 .await?;
             let n = match shortest {
-                Some(_) => self.renew_by_heartbeat(session).await?,
-                None => 0,
+                Some(_) => self.renew_unless_idle(session).await?,
+                None => Some(0),
             };
             Ok::<_, TaskError>((n, shortest))
         }
         .await;
         match renewed {
-            Ok((n, shortest)) => {
+            Ok((Some(n), shortest)) => {
                 self.throttle.renewed(session, ticket, shortest);
                 Ok(n)
+            }
+            Ok((None, _)) => {
+                self.throttle.leases_changed(session);
+                Ok(0)
             }
             Err(e) => {
                 self.throttle.leases_changed(session);

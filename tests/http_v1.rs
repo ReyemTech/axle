@@ -3288,3 +3288,43 @@ async fn renewal_skips_a_session_without_leases() {
         app.now() + time::Duration::minutes(15)
     );
 }
+
+/// A heartbeat that the idle cap stops from renewing does not hold back the renewal: the
+/// session's activity 10 s later renews a lease that had 20 s left, while heartbeats alone
+/// still never renew past the cap.
+#[tokio::test]
+async fn activity_renews_right_after_an_idle_capped_heartbeat() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let project = app.project_id("github.com/acme/platform-infra").await;
+    let task = app
+        .claimed(project, session, Some(time::Duration::minutes(2)))
+        .await;
+    let cap = app.state.config.idle_renew_cap;
+    // Bridge heartbeats only, every 30 s, up to the idle cap: they keep the lease.
+    let start = app.now();
+    while app.now() - start <= cap {
+        app.clock.advance(time::Duration::seconds(30));
+        app.heartbeat(&token, session).await;
+    }
+    let until = app.lease(task).await;
+    assert!(until > app.now(), "renewed up to the cap");
+    // Past the cap a heartbeat does not renew, here with 20 s left on the lease.
+    app.clock
+        .advance(until - app.now() - time::Duration::seconds(20));
+    app.heartbeat(&token, session).await;
+    assert_eq!(
+        app.lease(task).await,
+        until,
+        "heartbeats alone stop at the cap"
+    );
+    // The agent works again 10 s later: the lease is renewed at once.
+    app.clock.advance(time::Duration::seconds(10));
+    app.activity(&token, session).await;
+    assert_eq!(
+        app.lease(task).await,
+        app.now() + time::Duration::minutes(2),
+        "activity after an idle spell renews immediately"
+    );
+}
