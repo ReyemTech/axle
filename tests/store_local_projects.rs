@@ -516,6 +516,26 @@ store_matrix!(folded_agents_redirect_to_the_survivor, |store: Arc<
     // The old agent id resolves to the surviving agent and is no longer listed.
     let got = env.store.get_agent(a.agent.id).await.unwrap().unwrap();
     assert_eq!(got.id, twin.agent.id);
+    // A caller still naming the retired project (resolved before the merge) gets the
+    // survivor on the target project, from the read as from the insert.
+    let late = env
+        .store
+        .upsert_agent(Some(local), "mac", "claude-code", env.clock.now())
+        .await
+        .unwrap();
+    assert_eq!(late, twin.agent);
+    assert_eq!(late.project_id, Some(target));
+    // And the session a folded agent already had resolves to the survivor.
+    let kept = env
+        .store
+        .create_session(a.session.id, a.agent.id, env.token, env.clock.now())
+        .await
+        .unwrap();
+    assert_eq!(
+        kept,
+        env.store.get_session(a.session.id).await.unwrap().unwrap()
+    );
+    assert_eq!(kept.agent_id, twin.agent.id);
     let listed: Vec<_> = env
         .store
         .list_agents(100)
