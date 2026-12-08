@@ -1068,3 +1068,39 @@ store_matrix!(the_link_cap_holds_for_a_new_tasks_blockers, |store: Arc<
         "{err:?}"
     );
 });
+
+store_matrix!(
+    a_link_stamped_before_a_release_still_gates_again,
+    |store: Arc<dyn Store>| async move {
+        let paused = PausingStore::new(store);
+        let env = Env::new(paused.clone());
+        let a = env.task("a", &[]).await;
+        let d = env.task("d", &[]).await;
+        let b = env.task("b", &[a.id]).await;
+
+        // The link "B blocked-by D" is stamped, then held before the store writes it; A is
+        // cancelled meanwhile (releasing B, later than the link's stamp); then the link lands.
+        let mut hold = paused.pause_at("relate_tasks");
+        let add = [(d.id, LinkKind::BlockedBy)];
+        let link = env.relate(b.id, &add, &[]);
+        let release = async {
+            hold.reached().await;
+            env.clock.advance(Duration::seconds(5));
+            env.cancel(a.id).await;
+            hold.resume();
+        };
+        let (link, ()) = tokio::join!(link, release);
+        link.unwrap();
+        let events = env.unblocked_events(b.id).await;
+        assert_eq!(events.len(), 1, "released by A: {events:?}");
+        assert_eq!(env.unsatisfied(b.id).await, [d.id], "D gates B again");
+
+        // D's satisfaction releases B again, exactly once.
+        env.cancel(d.id).await;
+        let events = env.unblocked_events(b.id).await;
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[1]["blocked_by"], d.id.to_string());
+        env.cancel(b.id).await;
+        assert_eq!(env.unblocked_events(b.id).await.len(), 2);
+    }
+);

@@ -62,8 +62,9 @@ new-task wake (`WakeService::announce_new_task`, which honours `work.wake_on_new
 
 The hook is the store's `unblock_done`, which every write that finishes a task already calls,
 now also called for a task that was cancelled and for the task whose stage moved
-(`advance_stage`). It fires once per gating of the dependent: it skips a dependent released at or after its
-newest `blocked-by` link was added, so a blocker that is merged and then done, or another
+(`advance_stage`). It fires once per gating of the dependent: the release event records the links it covers
+(`gating`, read under the write lock), and a dependent whose earlier release covers every
+link it has now is skipped, so a blocker that is merged and then done, or another
 blocker finishing after the release, does not announce again; a blocker added later gates it
 again and its satisfaction releases it again. On Postgres every satisfying write holds `TASK_LOCK` (transitions to
 `cancelled` now take it as transitions to `done` do), so two blockers finishing at once are

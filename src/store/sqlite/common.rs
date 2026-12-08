@@ -1108,11 +1108,13 @@ pub(super) async fn unsatisfied_in(
 }
 
 /// `blocker` is satisfied (`reached`): every open task it blocks that has no unsatisfied
-/// blocker left gets an `unblocked` event and a note in its thread, once per gating: a task
-/// already released since its newest `blocked-by` link was added (a dependencies `unblocked`
-/// event at or after that link's `created_at`) is skipped, so a blocker merged and then done,
-/// or a second blocker finishing after the release, releases nothing more. A blocker added
-/// later gates it again, and its satisfaction releases it again.
+/// blocker left gets an `unblocked` event and a note in its thread, once per gating. The
+/// event records the `blocked-by` links the release covers (`gating`: each link's blocker and
+/// `created_at`, read under the write lock); a task with a release that covers every link it
+/// has now is skipped. So a blocker merged and then done, or a second blocker finishing after
+/// the release, releases nothing more, while a link added after the release (in a later
+/// transaction, whatever time its request was stamped with) is not covered: its blocker's
+/// satisfaction releases the task again.
 async fn release_dependents(
     conn: &mut SqliteConnection,
     in_scope: &str,
@@ -1133,11 +1135,15 @@ async fn release_dependents(
            AND NOT EXISTS (SELECT 1 FROM task_events e
                             WHERE e.scope_id = ?1 AND e.task_id = tasks.id
                               AND e.kind = 'unblocked'
-                              AND json_extract(e.payload, '$.blocked_by') IS NOT NULL
-                              AND e.created_at >= (SELECT MAX(g.created_at) FROM task_links g
-                                                    WHERE g.scope_id = ?1
-                                                      AND g.task_id = tasks.id
-                                                      AND g.kind = 'blocked-by'))
+                              AND json_type(e.payload, '$.gating') = 'array'
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM task_links g
+                                   WHERE g.scope_id = ?1 AND g.task_id = tasks.id
+                                     AND g.kind = 'blocked-by'
+                                     AND NOT EXISTS (
+                                         SELECT 1 FROM json_each(e.payload, '$.gating') j
+                                          WHERE json_extract(j.value, '$.id') = g.target_id
+                                            AND json_extract(j.value, '$.at') = g.created_at)))
            AND ",
         blockers_clear!(),
         " ORDER BY created_at, id"
@@ -1151,7 +1157,21 @@ async fn release_dependents(
     .collect::<StoreResult<_>>()?;
     let mut out = Vec::with_capacity(free.len());
     for task in free {
-        let (event, note) = released_records(&task, blocker, reached, actor, now);
+        let (mut event, note) = released_records(&task, blocker, reached, actor, now);
+        // The links this release covers, as they stand under the write lock.
+        let gating: String = sqlx::query_scalar(
+            "SELECT json_group_array(json_object('id', target_id, 'at', created_at))
+               FROM task_links WHERE scope_id = ?1 AND task_id = ?2 AND kind = 'blocked-by'",
+        )
+        .bind(in_scope)
+        .bind(task.id.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
+        let gating: serde_json::Value = serde_json::from_str(&gating)
+            .map_err(|e| StoreError::Corrupt(format!("gating links: {e}")))?;
+        if let Some(p) = event.payload.as_mut() {
+            p["gating"] = gating;
+        }
         insert_event(conn, in_scope, &event, token).await?;
         insert_message(conn, in_scope, &note, token).await?;
         out.push(Unblocked {
