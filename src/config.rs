@@ -333,6 +333,9 @@ pub struct ServerConfig {
     /// Days of wake log kept (`AXL_WAKE_LOG_RETENTION_DAYS`, default 30); an hourly sweep
     /// deletes older rows. 0 keeps the log forever.
     pub wake_log_retention_days: u32,
+    /// Days the event outbox is kept (`AXL_OUTBOX_RETENTION_DAYS`, default 30). 0 disables
+    /// pruning.
+    pub outbox_retention_days: u32,
     /// Mark the UI session cookie `Secure` (`AXL_COOKIE_SECURE`, default false). Set it
     /// whenever the UI is reached over https, e.g. behind a TLS ingress.
     pub cookie_secure: bool,
@@ -539,6 +542,7 @@ impl ServerConfig {
             },
             wake_max_depth: positive(&get, "AXL_WAKE_MAX_DEPTH", 2)?,
             wake_log_retention_days: non_negative(&get, "AXL_WAKE_LOG_RETENTION_DAYS", 30)?,
+            outbox_retention_days: non_negative(&get, "AXL_OUTBOX_RETENTION_DAYS", 30)?,
             cookie_secure: boolean(&get, "AXL_COOKIE_SECURE", false)?,
             public_url,
             trusted_proxy_header,
@@ -737,6 +741,7 @@ mod tests {
         assert_eq!(c.rate_limit_burst, 100);
         assert_eq!(c.done_auto_ack_days, None);
         assert_eq!(c.wake_log_retention_days, 30);
+        assert_eq!(c.outbox_retention_days, 30);
         assert_eq!(c.db_pool_size, None);
         assert_eq!(c.sqlite_busy_timeout_secs, 5);
         assert!(!c.cookie_secure);
@@ -761,6 +766,29 @@ mod tests {
             let e = with(&[("AXL_WAKE_LOG_RETENTION_DAYS", bad)]).unwrap_err();
             assert!(
                 matches!(e, ConfigError::BadNumber("AXL_WAKE_LOG_RETENTION_DAYS", _)),
+                "{bad:?}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn outbox_retention_days_accepts_zero_or_positive_whole_days() {
+        let base = [
+            ("DATABASE_URL", "sqlite://./axl.db"),
+            ("AXL_ADMIN_SECRET", "s3cret-s3cret-s3cret"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let vars: Vec<(&str, &str)> = base.iter().chain(extra).copied().collect();
+            ServerConfig::from_lookup(lookup(&vars))
+        };
+        for (raw, days) in [("7", 7), ("0", 0), (" 90 ", 90)] {
+            let c = with(&[("AXL_OUTBOX_RETENTION_DAYS", raw)]).unwrap();
+            assert_eq!(c.outbox_retention_days, days, "{raw:?}");
+        }
+        for bad in ["-1", "month", "1.5", ""] {
+            let e = with(&[("AXL_OUTBOX_RETENTION_DAYS", bad)]).unwrap_err();
+            assert!(
+                matches!(e, ConfigError::BadNumber("AXL_OUTBOX_RETENTION_DAYS", _)),
                 "{bad:?}: {e}"
             );
         }

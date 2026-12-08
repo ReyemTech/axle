@@ -36,4 +36,31 @@ impl PostgresStore {
         tx.commit().await?;
         Ok(())
     }
+
+    pub(super) async fn prune_outbox(
+        &self,
+        before: OffsetDateTime,
+        batch: u32,
+    ) -> StoreResult<u64> {
+        let batch = i64::from(batch.max(1));
+        let mut deleted = 0;
+        loop {
+            let mut tx = self.db.write().await?;
+            let n = sqlx::query(
+                "DELETE FROM outbox WHERE ctid IN (
+                     SELECT ctid FROM outbox
+                      WHERE scope_id = axl_current_scope() AND created_at < $1 LIMIT $2)",
+            )
+            .bind(before)
+            .bind(batch)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            tx.commit().await?;
+            deleted += n;
+            if n < batch as u64 {
+                return Ok(deleted);
+            }
+        }
+    }
 }

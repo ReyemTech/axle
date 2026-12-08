@@ -141,6 +141,57 @@ pub enum Event {
 }
 
 impl Event {
+    /// Rebuilds an event from an outbox row. The outbox kind is authoritative because the
+    /// field-only payload format is serde-untagged and some variants share the same fields.
+    pub fn from_outbox(kind: &str, payload: serde_json::Value) -> serde_json::Result<Self> {
+        let event = if kind == "AutonomyWakeRequested" {
+            match serde_json::from_value::<Event>(payload)? {
+                Event::WakeRequested {
+                    session,
+                    task,
+                    trigger,
+                    text,
+                    steer_ok,
+                    id,
+                } => Event::AutonomyWakeRequested {
+                    session,
+                    task,
+                    trigger,
+                    text,
+                    steer_ok,
+                    id,
+                },
+                event => event,
+            }
+        } else if kind == "ResetRequested" {
+            #[derive(Deserialize)]
+            struct ResetPayload {
+                session: SessionId,
+                handoff: HandoffId,
+                driver: PaneDriver,
+                expect: Option<String>,
+                id: String,
+            }
+            let payload = serde_json::from_value::<ResetPayload>(payload)?;
+            Event::ResetRequested {
+                session: payload.session,
+                handoff: payload.handoff,
+                driver: payload.driver,
+                expect: payload.expect,
+                id: payload.id,
+            }
+        } else {
+            serde_json::from_value::<Event>(payload)?
+        };
+        if event.name() != kind {
+            return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+                "outbox kind {kind:?} does not match payload variant {}",
+                event.name()
+            )));
+        }
+        Ok(event)
+    }
+
     /// `SettingsChanged` for `key` in `scope`.
     pub fn settings_changed(scope: SettingScope, key: &str) -> Self {
         Event::SettingsChanged {
@@ -310,6 +361,97 @@ mod tests {
                 audience: None,
             }
         );
+    }
+
+    #[test]
+    fn every_outbox_kind_round_trips_to_its_event_variant() {
+        let session = SessionId::new();
+        let task = TaskId::new();
+        let project = ProjectId::new();
+        let events = [
+            Event::MessageCreated {
+                id: MessageId::new(),
+                to: Address::Human,
+                project_id: Some(project),
+            },
+            Event::TaskChanged {
+                id: task,
+                project_id: project,
+                status: TaskStatus::Review,
+                kind: TaskEventKind::ChildrenComplete,
+                audience: None,
+            },
+            Event::HumanArchived {
+                archived: vec![MessageId::new()],
+            },
+            Event::EnrollmentChanged {
+                id: EnrollmentId::new(),
+                status: EnrollmentStatus::Approved,
+            },
+            Event::WakeRequested {
+                session,
+                task: Some(task),
+                trigger: WakeTrigger::HumanPost,
+                text: "wake".into(),
+                steer_ok: true,
+                id: Some("wake-1".into()),
+            },
+            Event::AutonomyWakeRequested {
+                session,
+                task: Some(task),
+                trigger: WakeTrigger::AutonomyPickup,
+                text: "autonomy".into(),
+                steer_ok: false,
+                id: Some("wake-2".into()),
+            },
+            Event::WakeCancelled {
+                session,
+                id: "wake-3".into(),
+            },
+            Event::WakeResult {
+                session,
+                task: Some(task),
+                outcome: WakeOutcome::Delivered,
+            },
+            Event::RequestCreated {
+                request: task,
+                project_id: project,
+                state: RequestState::Queued,
+            },
+            Event::RequestDecided {
+                request: task,
+                project_id: project,
+                approved: true,
+            },
+            Event::ProjectMerged {
+                from: ProjectId::new(),
+                into: project,
+            },
+            Event::DeliveryHealthChanged {
+                scope: "token".into(),
+                state: "ok".into(),
+            },
+            Event::HandoffChanged {
+                session,
+                handoff: HandoffId::new(),
+                project_id: project,
+                state: HandoffState::Requested,
+            },
+            Event::ResetRequested {
+                session,
+                handoff: HandoffId::new(),
+                driver: PaneDriver::Tmux,
+                expect: None,
+                id: "reset-1".into(),
+            },
+            Event::settings_changed(SettingScope::User, "work.autonomy"),
+        ];
+
+        for event in events {
+            let kind = event.name();
+            let payload = serde_json::to_value(&event).unwrap();
+            assert_eq!(Event::from_outbox(kind, payload).unwrap(), event, "{kind}");
+        }
     }
 
     #[test]

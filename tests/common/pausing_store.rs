@@ -273,6 +273,11 @@ impl Store for PausingStore {
         self.inner.insert_outbox(kind, project, payload, now).await
     }
 
+    async fn prune_outbox(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
+        self.before("prune_outbox").await;
+        self.inner.prune_outbox(before, batch).await
+    }
+
     async fn upsert_project(
         &self,
         key: &str,

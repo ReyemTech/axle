@@ -213,3 +213,35 @@ store_matrix!(
         assert_eq!(auth.verify(&plaintext, clock.now()).await.unwrap(), None);
     }
 );
+
+store_matrix_raw!(
+    outbox_pruning_deletes_only_rows_older_than_cutoff_in_batches,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let cutoff = datetime!(2026-11-27 8:00 UTC);
+        for (index, at) in [
+            cutoff - Duration::days(2),
+            cutoff - Duration::days(1),
+            cutoff - Duration::seconds(1),
+            cutoff,
+            cutoff + Duration::seconds(1),
+            cutoff + Duration::days(1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .insert_outbox(
+                    "TaskChanged",
+                    None,
+                    &serde_json::json!({"index": index}),
+                    at,
+                )
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(store.prune_outbox(cutoff, 2).await.unwrap(), 3);
+        assert_eq!(store.prune_outbox(cutoff, 2).await.unwrap(), 0);
+        assert_eq!(raw.count("SELECT COUNT(*) FROM outbox").await, 3);
+    }
+);
