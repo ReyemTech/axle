@@ -467,29 +467,39 @@ a 15-minute soak at that step):
 
 | Machine | SQLite | Postgres | 15-minute soak |
 |---|---|---|---|
-| Apple M4, 10 cores, 24 GB RAM, macOS 27.2 | **150** agents | **50** agents | both pass |
-| Intel N95, 4 cores, 14 GiB RAM, Ubuntu 26.04.1 LTS, NVMe SSD | **below 50** (50 fails) | **50** agents | Postgres passes (no SQLite soak: no step passed) |
+| Apple M4, 10 cores, 24 GB RAM, macOS 27.2 | **250** agents for short bursts, **150** sustained | **50** agents; 100 borderline | SQLite 150 passes, SQLite 250 fails; Postgres 50 passes (before #234) |
+| Intel N95, 4 cores, 14 GiB RAM, Ubuntu 26.04.1 LTS, NVMe SSD (before #234) | **below 50** (50 fails) | **50** agents | Postgres passes (no SQLite soak: no step passed) |
 
-Both machines ran a release build of v0.1.13 (with the per-project wake routing and the
-scoped wake-log indexes), default settings, 120 s per step on a fresh server and database.
-The ladder was 50, 100, 150, 250, 500 and stopped at the first step that missed the target,
-so each real limit lies somewhere between the last passing step and the failing one. No
-step logged a SQLite busy or locked error, an internal error or a pool timeout.
+The M4 numbers are a release build of `main` at `62bc4fb9`, with
+[#234](https://github.com/ReyemTech/axle/pull/234), which filters task changes
+on `/v1/events` without store reads. The N95 numbers, and the M4 Postgres soak, were measured
+before #234 on a release build of v0.1.13 (with the per-project wake routing and the scoped
+wake-log indexes). Every run used default settings and 120 s per step on a fresh server and
+database. The M4 ladder was 150, 250, 400 on SQLite and 50, 100, 150 on Postgres; the N95
+ladder was 50, 100, 150, 250, 500 and stopped at the first step that missed the target. Each
+real limit lies somewhere between the last passing step and the failing one. No step logged a
+SQLite busy or locked error, an internal error or a pool timeout.
 
 **Apple M4** (10 cores, 24 GB RAM, macOS 27.2). The server, the load generator (4 worker
-threads) and Postgres 16.15 (in a Docker VM, OrbStack) share it.
+threads) and Postgres 16.15 (in a Docker VM, OrbStack) share it. After #234:
 
 | Backend | Agents | Calls/s | p50 ms | p95 ms | p99 ms | Errors + timeouts | Wake lag p95 ms | Event lag p95 ms | RSS at end MB | Open fds | Lost frames | Meets target |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| SQLite | 50 | 34 | 6.8 | 23 | 36 | 0 | 29 | 13 | 88 | 146 | 0 | yes |
-| SQLite | 100 | 68 | 6.1 | 21 | 37 | 0 | 33 | 13 | 119 | 246 | 0 | yes |
-| SQLite | **150** | 102 | 6.7 | 25 | 49 | 0 | 87 | 15 | 145 | 355 | 0 | **yes** |
-| SQLite | 250 | 168 | 17 | 137 | 354 | 2 errors | 373 | 73 | 192 | 613 | 0 | no: errors |
-| Postgres | **50** | 34 | 17 | 66 | 104 | 0 | 127 | 26 | 49 | 140 | 0 | **yes** |
-| Postgres | 100 | 66 | 33 | 286 | 911 | 0 | 794 | 87 | 83 | 280 | 0 | no: p95 |
+| SQLite | 150 | 102 | 5.6 | 31 | 77 | 0 | 207 | 19 | 140 | 360 | 0 | yes |
+| SQLite | **250** | 170 | 4.0 | 25 | 74 | 0 | 50 | 16 | 192 | 559 | 0 | **yes** |
+| SQLite | 400 | 267 | 14 | 235 | 642 | 0 | 668 | 111 | 267 | 994 | 0 | no: p95 |
+| Postgres | **50** | 34 | 14 | 54 | 81 | 0 | 75 | 22 | 46 | 139 | 0 | **yes** |
+| Postgres | 100 | 68 | 15 | 76 | 192 | 0 | 289 | 34 | 69 | 259 | 0 | borderline: 1 of 3 runs |
+| Postgres | 150 | 100 | 30 | 279 | 957 | 0 | 1,198 | 99 | 92 | 441 | 0 | no: p95 |
+
+Postgres at 100 agents passed one run of three; the row shows the passing run. The two
+failing runs reached a p95 of 528 ms and 2,445 ms, with the slow calls in bursts at each
+new-task burst. At SQLite 400 the server held all 10 pool connections and ran at about 190%
+CPU; at Postgres 150 it ran at only about 45% CPU, so it waits on the database rather than
+computing.
 
 **Intel N95 mini-PC** (4 cores and threads, 14 GiB RAM, Ubuntu 26.04.1 LTS, kernel 7.0,
-512 GB NVMe SSD):
+512 GB NVMe SSD), measured before #234:
 
 | Backend | Agents | Calls/s | p95 ms | p99 ms | Errors + timeouts | Wake lag p95 ms | RSS MB | Lost frames | Meets target |
 |---|---:|---:|---:|---:|---:|---:|---|---:|---|
@@ -498,62 +508,65 @@ threads) and Postgres 16.15 (in a Docker VM, OrbStack) share it.
 | Postgres | 100 | 57 | 2,237 | 3,890 | 1 error | 1,890 | 44 → 75 | 0 | no |
 
 On a small 4-core box, **Postgres beats SQLite**: it carries 50 busy agents, while SQLite
-misses the target already at 50. SQLite's limit there comes from the calls that route wakes
-(see "What breaks first" below), not from busy or locked errors.
+misses the target already at 50. SQLite's limit there came from the calls that route wakes,
+not from busy or locked errors.
 
-**15-minute soak at each limit:** all pass, with no errors, timeouts or lost frames.
+**15-minute soaks:** no errors, timeouts or lost frames in any of them.
 
-| Soak, 15 minutes | Calls/s | p95 ms | p95 per minute | Wake lag p95 ms | RSS | Open fds |
-|---|---|---:|---|---:|---|---|
-| M4, SQLite, 150 agents | 102, steady | 66 | 25 in minute 1, 37 in minute 5, 65 in minute 10, 116 in minute 14 | 170 (p99 2.0 s) | 65 → 136 MB (peak 149), −12.7% once warm | 410 at most |
-| M4, Postgres, 50 agents | 34, steady | 63 | 61 to 69 in every minute | 104 | 40 → 53 MB (peak 59), −3.0% once warm | 146 at most |
-| N95, Postgres, 50 agents | 33, steady | 197 (p99 295) | not reported | 275 | 37 → 56 MB, +1.9% once warm | not reported |
+| Soak, 15 minutes | Calls/s | p95 ms | p95 per minute | Wake lag p95 ms | RSS | Open fds | Meets target |
+|---|---|---:|---|---:|---|---|---|
+| M4, SQLite, 150 agents | 101, steady | 86 (p99 530) | about 18 in minutes 0 to 4, then spikes of 220 to 430 | 328 | 66 → 136 MB, −3.9% once warm | 401 at most | yes |
+| M4, SQLite, 250 agents (two runs) | 141 and 132, falling | 2,475 and 3,159 | 19 in minute 1, up to 4.5 s by the end | 2,793 and 3,519 | 87 → 189 MB | 951 at most | no: p95 drifts |
+| M4, Postgres, 50 agents (before #234) | 34, steady | 63 | 61 to 69 in every minute | 104 | 40 → 53 MB (peak 59), −3.0% once warm | 146 at most | yes |
+| N95, Postgres, 50 agents (before #234) | 33, steady | 197 (p99 295) | not reported | 275 | 37 → 56 MB, +1.9% once warm | not reported | yes |
 
 Memory does not leak and file descriptors stay flat. Postgres holds flat for the whole soak
 on the M4; on the N95 it passes with little room (p95 197 ms against the 200 ms target).
-SQLite still slows as history accumulates, but far more slowly than before the wake fixes
-(see below): its p95 roughly quadruples over 15 minutes while staying under the target. In
-minute 9 of the SQLite soak one stall of up to 5 s hit every operation at once, including
-`whoami` and `fetch_inbox` (that minute's p95 was 368 ms), without a busy or locked error
-in the log; its cause is not known yet. A SQLite server that stays this busy for hours may
-still drift past the target; that was not measured.
+SQLite still slows as history accumulates. At 150 agents its per-minute p95 stays flat for
+five minutes, then spikes now and then while the whole soak stays under the target. At 250
+agents it drifts in both runs: the pool sits at all 10 connections from minute 6, write
+transactions get 25 to 60 times slower, and p95 climbs from 19 ms to 4.5 s. So 250 holds for
+a two-minute burst, while 150 is the sustained limit. A SQLite server that stays this busy
+for hours may drift further; that was not measured.
 
-**Before and after the wake fixes** (the per-project wake routing and the index-friendly
-wake caps with a wake-log retention sweep), against the previous measurement on the M4:
+**Before and after #234** on the M4 (the "before" column was re-measured on the same machine
+just before the change):
 
-| Run | p95 before | p95 after |
-|---|---:|---:|
-| SQLite, 100 agents | 22 ms | 21 ms |
-| SQLite, 150 agents | 43 ms | 25 ms |
-| Postgres, 50 agents | 80 ms | 66 ms |
-| SQLite, 250 agents | 1,980 ms | 137 ms |
-| Postgres, 100 agents (calls/s 50 → 66) | 6,153 ms | 286 ms |
-| SQLite soak, 15 minutes, last minute | 810 ms (100 agents) | 116 ms (150 agents) |
+| Run | Before | After |
+|---|---|---|
+| SQLite, 150 agents | pass, p95 31.5 ms | pass, p95 31.3 ms |
+| SQLite, 250 agents | fail, p95 214 ms | pass, p95 24.5 ms |
+| SQLite, 400 agents | not run | fail, p95 235 ms |
+| Postgres, 50 agents | pass, p95 65 ms | pass, p95 54 ms |
+| Postgres, 100 agents | fail, p95 498 ms | passes 1 of 3 runs (p95 76 ms when it passes) |
+| Postgres, 150 agents | not run | fail, p95 279 ms |
 
-At and below the old limits a fresh server was not router-bound, so those rows barely move
-and the limits, measured on the same ladder, stay at 150 and 50. The gains are past the knee
-(SQLite at 250 now holds a p95 of 137 ms instead of 2 s; Postgres at 100 holds 286 ms
-instead of 6 s) and over time (the SQLite soak no longer climbs toward a second).
+Before #234 every task change read the store once per open event stream to decide who should
+see it, so the cost grew with agents times task changes. Without those reads the SQLite
+short-step limit rises from 150 to 250, and Postgres at 100 moves from a clear fail to
+borderline. The earlier wake fixes (per-project wake routing, index-friendly wake caps and a
+wake-log retention sweep) had already cut the knee from seconds to hundreds of milliseconds.
 
-**What breaks first now.** On the M4, on **SQLite** at 250 agents latency still meets the target
-(p95 137 ms); the step fails on two errors from races in the task lifecycle: a
-`task_renew` answered `cannot move a done task to claimed` and a `task_complete` answered
-`cannot move a done task to done`, where the harness expects the refusal `the task is done`.
-The calls that route wakes are still the slowest: `/v1/wake/result` p95 509 ms, `/v1/turn`
-316 ms, `task_create` 272 ms, against 64 to 99 ms for calls that never route (`whoami`,
-`fetch_inbox`, `task_claim`, `task_renew`, `task_complete`). On **Postgres** at 100 agents
-the routing calls fail the target first: `task_create`, `/v1/turn` and `/v1/wake/result`
-reach a p95 of 880 to 890 ms while non-routing calls stay at 78 to 155 ms, and the server
-holds all 10 pool connections for the whole step. Routing is now locked per project rather
-than server-wide, but each routing pass still runs its queries one after another, so on
-Postgres the network round trips and the pool size set the ceiling. Event delivery holds up
-at every step (message event lag p95 under 90 ms), and memory and file descriptors are not
-the limit (about 2.5 fds per agent).
+**What breaks first now.** The largest cost is the identity and session
+writes every request makes: `use_token`, `upsert_agent`, `create_session`, `touch_tool_call`
+and `extend_session_leases` take 46 to 62% of store time. That is 4 to 5 write transactions
+per MCP call, and on SQLite they serialize on the single writer. Next come the calls that
+route wakes (`defer_wake`, `insert_wake_attempt`, `count_wake_attempts`: 12 to 26% of store
+time), then settings reads (`list_settings`, called several times per request). The harness
+shares one token across every simulated machine, so `use_token` updates a single hot row;
+a real fleet with a token per machine is lighter. Over a long run the outbox and wake-log
+tables grow and every write slows with them, which is the SQLite soak drift above. Event
+delivery holds up at every passing step (message event lag p95 under 40 ms), the task
+lifecycle races that failed earlier runs did not recur, and memory and file descriptors are
+not the limit (about 2.5 fds per agent).
 
-On the **N95**, SQLite at 50 agents fails on the same calls that route wakes, much earlier:
+Planned work on both: an identity cache that throttles the per-request writes, and retention
+for the outbox and the wake log so the slowdown over time stops.
+
+On the **N95** (before #234), SQLite at 50 agents failed on the calls that route wakes:
 `/v1/wake/result` p95 1,428 ms, `task_create` 1,070 ms, `/v1/turn` 911 ms, with no busy,
-locked or pool lines. Postgres at 100 agents fails on latency across the board, plus one
-`cannot move a done task to done` error from the same task-lifecycle race.
+locked or pool lines. Postgres at 100 agents failed on latency across the board, plus one
+`cannot move a done task to done` error from a task-lifecycle race.
 
 In real terms: agents call tools far less often than this harness, so a server carries more
 real agents than these numbers.
@@ -561,11 +574,12 @@ real agents than these numbers.
 **Sizing, as a rule of thumb from two machines** (not a model):
 
 - **Postgres carried 50 busy agents on both machines**, a fast 10-core desktop chip and a
-  4-core mini-PC, though the mini-PC had almost no room left (p95 192 ms) and both failed at
-  100. Plan on about 50 busy agents per Postgres server.
-- **SQLite moved with the CPU**: 150 busy agents on the M4, under 50 on the N95. On a fast
-  multi-core machine it is the better choice (three times Postgres's count on the M4); on a
-  small, low-power box choose Postgres.
+  4-core mini-PC, though the mini-PC had almost no room left (p95 192 ms, before #234). On
+  the M4, 100 is borderline. Plan on about 50 busy agents per Postgres server.
+- **SQLite moved with the CPU**: on the M4, 250 busy agents for short bursts and 150
+  sustained; under 50 on the N95 before #234. On a fast multi-core machine it is the better
+  choice (three times Postgres's sustained count on the M4); on a small, low-power box choose
+  Postgres.
 - Two points do not show where between them a given machine falls. Run the harness on your
   own hardware before you plan near either number.
 
@@ -575,7 +589,7 @@ real agents than these numbers.
 |---|---|
 | `work.wake_on_new_task` (per project) | Off removes the new-task fan-out, the router's most expensive pass; agents then find new work with `fetch_inbox` or `task_claim` `next`. |
 | `work.autonomy` (per project) | `off` skips autonomy's routing; pickup and chain add router work for idle agents. |
-| `AXL_DB_POOL_SIZE` | The runtime pool's connections (default 10 on both backends). Postgres at 100 agents held all 10 for the whole step; a larger pool was not measured. |
+| `AXL_DB_POOL_SIZE` | The runtime pool's connections (default 10 on both backends). Postgres at 100 agents (before #234), SQLite at 400 and the failing SQLite soaks at 250 held all 10; a larger pool was not measured. |
 | `AXL_SQLITE_BUSY_TIMEOUT_SECS` | How long a SQLite connection waits for the writer (default 5 s). No step hit it. |
 | `AXL_WAKE_LOG_RETENTION_DAYS` | Days of wake log kept (default 30, swept hourly). The wake caps read only an hour or a day back through an index, so the log's length no longer drives routing cost; a shorter retention keeps the table small. |
 | `AXL_RATE_LIMIT_PER_SEC`, `AXL_RATE_LIMIT_BURST` | Per token. The defaults (20/s, burst 100) cap one machine's agents together; raise them for a machine that runs many busy sessions. The harness lifts them, since one token stands in for every simulated machine. |
