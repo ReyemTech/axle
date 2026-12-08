@@ -13,6 +13,7 @@ variables.
 | `AXL_DB_POOL_SIZE` | backend default | Maximum connections in the runtime database pool. A positive whole number; in-memory SQLite stays at one connection. |
 | `AXL_SQLITE_BUSY_TIMEOUT_SECS` | `5` | Seconds each SQLite connection waits for a busy database before returning an error. A positive whole number. |
 | `AXL_BIND` | `127.0.0.1:7420` | Listen address: a socket address such as `0.0.0.0:7420` or `[::1]:7420`, or `localhost:<port>`. `--bind` overrides it. |
+| `AXL_ROLE` | `all` | `all` serves API traffic and can lead background work. `api` serves API traffic. `worker` can lead background work and serves health and readiness probes on `AXL_BIND`. A configured metrics listener works in every role. |
 | `AXL_UI_AUTH` | `auto` | How the human signs in to the web UI: `auto`, `none`, `secret` or `trusted-header`. See [UI sign-in](#ui-sign-in). |
 | `AXL_ADMIN_SECRET` | unset | The UI sign-in secret (also accepted as `X-Axl-Admin-Secret` by the owner-only `/v1/admin/*` routes `axl move` uses), at least 16 characters (surrounding spaces do not count). Ignored when `AXL_UI_AUTH=none`. |
 | `AXL_TRUSTED_HEADER` | unset | A request header set by an authenticating proxy (for example `X-Auth-Request-Email`); requests that carry it are signed in. `--trusted-header` overrides it. |
@@ -248,18 +249,17 @@ Every name starts `axl_`; counters end `_total`. Label values come from fixed se
 number of series stays small. The one exception is `axl_account_limit_used_percent`, whose
 `host`, `harness` and `account` grow with the machines and harness logins you enrol.
 
-The gauges that count stored state (tasks, the wake queue, sessions, handoffs,
-delegations, rate limits, the owner's unread messages) are read from the database when
-Prometheus scrapes, at most once every 15 seconds: a scrape within 15 s of the last read
-answers from that read, so a fast scraper cannot load the database. The pool and SQLite
-WAL gauges are read at every scrape (no query) and the table sizes at most once every 50
-seconds. If one of those reads
-fails, the scrape still answers `200` with the last values it had, and
-`axl_scrape_errors_total` goes up by one.
+The leader exposes the gauges for stored state (tasks, the wake queue, sessions, handoffs,
+delegations, rate limits, the owner's unread messages) and the table row counts. Prometheus
+scrapes reuse the stored-state readings for 15 seconds and the table counts for 50 seconds.
+Every replica exposes process metrics, including pool connections and the SQLite WAL size,
+which are read at every scrape without a query. If a database read fails, the scrape still
+answers `200` with its last readings and `axl_scrape_errors_total` goes up by one.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `axl_build_info` | gauge (info), always `1` | `version` | The running `axl` version. |
+| `axl_leader` | gauge | | `1` on the replica running the background loops, `0` on other replicas. |
 | `axl_wakes_total` | counter | `trigger`, `outcome` | Wake attempts logged: what caused each (`human_post`, `peer_post`, `queue`, `ci_failing`, `autonomy_resume`, `handoff_continue`, …) and how it turned out (`sent`, `delivered`, `claimed`, `expired`, `failed`, `held`, `refused`, `skipped`, `deferred`). A pair appears after its first attempt. |
 | `axl_sse_subscribers` | gauge | `stream` (`ui`, `v1`) | Open event streams: web UI pages (`/ui/live`) and agent bridges (`/v1/events`). |
 | `axl_tasks` | gauge | `status` (`requested`, `open`, `planning`, `claimed`, `blocked`, `review`, `delivering`, `done`, `cancelled`) | Tasks by status, every project. |
@@ -397,6 +397,13 @@ starting the server.
 keeps SQLx's default of 10 connections; in-memory SQLite always uses one connection so every
 operation sees the same database. The Postgres migration pool remains separate. SQLite's
 `AXL_SQLITE_BUSY_TIMEOUT_SECS` is applied to each connection and defaults to five seconds.
+
+On Postgres, each `all` or `worker` replica uses one dedicated runtime connection outside
+`AXL_DB_POOL_SIZE` to elect a leader for its schema. Use a direct Postgres connection or a
+session-mode pooler for `DATABASE_URL`. The session advisory lock needs the same backend
+session across queries. When the leader loses its connection, another eligible replica can
+take over the wake, retention, autonomy, handoff and GitHub poller loops. SQLite stays
+single-replica and runs these loops locally in `all` or `worker` mode.
 
 Every row belongs to a **scope**. A database starts with one, `default` (its id is a random
 UUIDv7 the first migration writes); `axl` serves that one. SQLite holds only it; Postgres

@@ -28,13 +28,14 @@ use serde_json::json;
 use tokio::sync::watch;
 
 use crate::clock::Clock;
-use crate::config::ServerConfig;
+use crate::config::{ServerConfig, ServerRole};
 use crate::domain::{SessionId, TokenId};
 use crate::events::EventBus;
 use crate::http::rate_limit::RateLimiter;
 use crate::service::auth::AuthService;
 use crate::service::delivery::DeliveryService;
 use crate::service::enroll::EnrollService;
+use crate::service::leader::LeaderLease;
 use crate::service::messages::MessageService;
 use crate::service::tasks::{TaskError, TaskService};
 use crate::service::throttle::SessionThrottle;
@@ -118,6 +119,8 @@ pub struct AppState {
     pub backup_lock: Arc<tokio::sync::Semaphore>,
     /// Receiver leases for `axl watch`, stored on the session row.
     pub receivers: Arc<dyn crate::service::receiver::ReceiverLeases>,
+    /// The lease for background work and scrape-time stored-state gauges.
+    pub leader: Arc<LeaderLease>,
     /// Prometheus metrics, served by `metrics_router` on `AXL_METRICS_BIND`.
     pub metrics: Arc<crate::metrics::Metrics>,
     /// When a request's session touch and lease renewal are due (shared with `tasks`).
@@ -138,6 +141,10 @@ impl Shutdown {
 
     pub fn trigger(&self) {
         self.0.send_replace(true);
+    }
+
+    pub(crate) fn is_triggered(&self) -> bool {
+        *self.0.borrow()
     }
 
     /// Resolves once `trigger` has been called (immediately if it already was).
@@ -212,10 +219,11 @@ pub fn metrics_router(state: AppState) -> Router {
 async fn metrics(State(state): State<AppState>) -> Response {
     let body = state
         .metrics
-        .scrape(
+        .scrape_replica(
             &*state.store,
             state.clock.now(),
             state.config.presence_stale,
+            &state.leader,
         )
         .await;
     ([(header::CONTENT_TYPE, crate::metrics::CONTENT_TYPE)], body).into_response()
@@ -321,6 +329,7 @@ impl AppState {
             backup_lock: Arc::new(tokio::sync::Semaphore::new(1)),
             receivers: Arc::new(crate::service::receiver::StoreLeases::new(store.clone())),
             metrics,
+            leader: Arc::new(LeaderLease::new(&config)),
             throttle,
             app_drift: Arc::new(crate::service::github_app_sync::AppDriftState::new()),
             config: Arc::new(config),
@@ -407,6 +416,48 @@ impl AppState {
         self.engine_handle = Some(crate::delivery::engine::handle::EngineHandle::new());
         self.github = Some(providers);
         self
+    }
+
+    /// Runs the scheduled background work for as long as this replica holds the lease.
+    pub fn spawn_leader_tasks(&self) -> tokio::task::JoinHandle<()> {
+        use crate::delivery::github::poller::{Poller, stderr_log};
+
+        let state = self.clone();
+        let poller = if state.config.role == ServerRole::Api {
+            None
+        } else {
+            let config = &state.config.github;
+            let poller = Poller::from_state(&state, stderr_log()).map(Arc::new);
+            if poller.is_some() {
+                eprintln!(
+                    "axl: GitHub source: on, polling {} every {}s",
+                    config.api_url,
+                    config.poll.as_secs()
+                );
+            } else {
+                eprintln!("axl: GitHub source: off (no AXL_GITHUB_TOKEN)");
+            }
+            poller
+        };
+        tokio::spawn(async move {
+            state
+                .leader
+                .run(state.shutdown.clone(), || async {
+                    let shutdown = &state.shutdown;
+                    tokio::join!(
+                        state.wake.clone().run_ticker(shutdown.clone()),
+                        state.wake.clone().run_pruner(shutdown.clone()),
+                        state.handoff.clone().run_ticker(shutdown.clone()),
+                        state.autonomy.clone().run_ticker(shutdown.clone()),
+                        async {
+                            if let Some(poller) = &poller {
+                                poller.clone().run(shutdown.clone()).await;
+                            }
+                        },
+                    );
+                })
+                .await;
+        })
     }
 
     /// One pass of every per-scope loop `axl serve` runs on a timer: wake, handoff and
@@ -538,13 +589,17 @@ pub struct AuthToken(pub TokenId);
 /// (`/mcp`, Streamable HTTP), and the cookie-session web UI under `/ui`. Must be called
 /// inside a Tokio runtime.
 pub fn router(state: AppState) -> Router {
+    let probes = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz));
+    if state.config.role == ServerRole::Worker {
+        return probes.with_state(state);
+    }
     let mcp = Router::new()
         .nest_service("/mcp", crate::mcp::service(state.clone()))
         .layer(middleware::from_fn_with_state(state.clone(), require_token))
         .layer(middleware::from_fn(require_compatible_client));
-    Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
+    probes
         .route("/install.sh", get(install_script::install_sh))
         .route(
             "/hooks/delivery/{hook_id}",

@@ -2125,67 +2125,68 @@ impl WakeService {
     /// at start) a task of its own prunes idle sessions, the wake log and the outbox, so a
     /// long first prune never delays a tick.
     pub fn spawn_ticker(self: Arc<Self>, shutdown: Shutdown) -> tokio::task::JoinHandle<()> {
-        {
-            let (this, shutdown) = (self.clone(), shutdown.clone());
-            tokio::spawn(async move {
-                let mut prune = tokio::time::interval(PRUNE_EVERY);
-                prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
+        tokio::spawn(self.clone().run_pruner(shutdown.clone()));
+        tokio::spawn(self.run_ticker(shutdown))
+    }
+
+    pub(crate) async fn run_pruner(self: Arc<Self>, shutdown: Shutdown) {
+        let mut prune = tokio::time::interval(PRUNE_EVERY);
+        prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = prune.tick() => {
+                    match self.prune_sessions().await {
+                        Ok(p) if p == crate::store::SessionPrune::default() => {}
+                        Ok(p) => eprintln!(
+                            "axl: hid {} and deleted {} idle empty session(s)",
+                            p.hidden, p.purged
+                        ),
+                        Err(e) => eprintln!("axl: session prune failed: {e}"),
+                    }
+                    if self.log_retention.is_some() {
+                        match self.prune_log().await {
+                            Ok(0) => {}
+                            Ok(n) => eprintln!("axl: deleted {n} wake-log row(s) past retention"),
+                            Err(e) => eprintln!("axl: wake-log prune failed: {e}"),
+                        }
+                    }
+                    if self.outbox_retention.is_some() {
+                        match self.prune_outbox().await {
+                            Ok(0) => {}
+                            Ok(n) => eprintln!("axl: deleted {n} outbox row(s) past retention"),
+                            Err(e) => eprintln!("axl: outbox prune failed: {e}"),
+                        }
+                    }
+                }
+                () = shutdown.wait() => break,
+            }
+        }
+    }
+
+    pub(crate) async fn run_ticker(self: Arc<Self>, shutdown: Shutdown) {
+        let mut every = tokio::time::interval(TICK);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = every.tick() => {
+                    if let Err(e) = self.tick().await {
+                        eprintln!("axl: wake tick failed: {e}");
+                    }
+                }
+                () = self.settled.notified() => {
                     tokio::select! {
-                        _ = prune.tick() => {
-                            match this.prune_sessions().await {
-                                Ok(p) if p == crate::store::SessionPrune::default() => {}
-                                Ok(p) => eprintln!(
-                                    "axl: hid {} and deleted {} idle empty session(s)",
-                                    p.hidden, p.purged
-                                ),
-                                Err(e) => eprintln!("axl: session prune failed: {e}"),
+                        () = tokio::time::sleep(SETTLED_FLUSH) => {
+                            self.settled_flushed(self.clock.now());
+                            if let Err(e) = self.fire_all_pending().await {
+                                eprintln!("axl: sending settled deferred wakes failed: {e}");
                             }
-                            if this.log_retention.is_some() {
-                                match this.prune_log().await {
-                                    Ok(0) => {}
-                                    Ok(n) => eprintln!("axl: deleted {n} wake-log row(s) past retention"),
-                                    Err(e) => eprintln!("axl: wake-log prune failed: {e}"),
-                                }
-                            }
-                            if this.outbox_retention.is_some() {
-                                match this.prune_outbox().await {
-                                    Ok(0) => {}
-                                    Ok(n) => eprintln!("axl: deleted {n} outbox row(s) past retention"),
-                                    Err(e) => eprintln!("axl: outbox prune failed: {e}"),
-                                }
-                            }
-                        },
+                        }
                         () = shutdown.wait() => break,
                     }
                 }
-            });
-        }
-        tokio::spawn(async move {
-            let mut every = tokio::time::interval(TICK);
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = every.tick() => {
-                        if let Err(e) = self.tick().await {
-                            eprintln!("axl: wake tick failed: {e}");
-                        }
-                    }
-                    () = self.settled.notified() => {
-                        tokio::select! {
-                            () = tokio::time::sleep(SETTLED_FLUSH) => {
-                                self.settled_flushed(self.clock.now());
-                                if let Err(e) = self.fire_all_pending().await {
-                                    eprintln!("axl: sending settled deferred wakes failed: {e}");
-                                }
-                            }
-                            () = shutdown.wait() => break,
-                        }
-                    }
-                    () = shutdown.wait() => break,
-                }
+                () = shutdown.wait() => break,
             }
-        })
+        }
     }
 
     /// What a session's bridge reports about a wake. `Failed`, `Held` and `Refused` clear the

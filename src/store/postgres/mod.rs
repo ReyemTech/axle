@@ -52,6 +52,7 @@ mod forge;
 mod github;
 mod handoffs;
 mod hosts;
+pub(crate) mod leader;
 mod limits;
 mod links;
 mod messages;
