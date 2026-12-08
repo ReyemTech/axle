@@ -966,6 +966,7 @@ async fn full_home(srv: &Server) -> TempHome {
             "// openclaw\n{\n  gateway: { port: 18789 },\n}\n",
         )
         .write(".openhands/settings.json", &openhands_settings(&srv.base))
+        .write(".hermes/config.yaml", "model: gpt-4\n")
         .write(
             ".gemini/config/hooks.json",
             "{\n  \"lint\": {\n    \"PostToolUse\": [{\"matcher\": \"run_command\", \"hooks\": [{\"command\": \"./lint.sh\"}]}]\n  }\n}\n",
