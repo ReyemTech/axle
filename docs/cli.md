@@ -25,6 +25,26 @@ set up a machine. This page covers the setup commands and the server and token c
 | [`axl serve`](#server-and-tokens) | Run the server in the foreground |
 | [`axl token`](#server-and-tokens) | Create, list and revoke tokens, and grant them scopes, by hand |
 
+### Colors and NO_COLOR
+
+`axl status` is styled on a terminal: section headings in bold, a coloured `✓` (ok), `!`
+(warning), `✗` (problem) or `·` (information) before each value, and `fix:` commands
+accented. The colour only repeats what the words say, so nothing is lost without it.
+Styling follows the usual conventions: it is off when stdout is not a terminal, off with
+`NO_COLOR` set to any non-empty value or `CLICOLOR=0`, and on with `CLICOLOR_FORCE=1` even through a
+pipe (`NO_COLOR` wins over it). `axl status | cat` gives the same text with no escape codes,
+so there is no `--plain` flag.
+
+`axl server list`, `axl scope list`, `axl token list` and `axl token scopes` print a bordered
+table on a terminal and their script-friendly form when piped: the aligned list with a `*`
+mark for `server list` and `scope list`, tab-separated columns for the two `token` lists.
+The table depends on whether stdout is a terminal only, never on `CLICOLOR_FORCE`.
+
+Output that programs read is never styled, whatever the environment says: `axl hook` and
+`axl bridge` (JSON for the harness), `axl statusline`, `axl watch`, `axl serve` and `axl
+migrate` logs, `axl report`, `axl install --refresh`, `axl service logs` and the token
+`axl token create` prints.
+
 ## `axl install`
 
 ```sh
@@ -262,9 +282,42 @@ to those files are left alone. Without `--harness` it also removes every
 axl status
 ```
 
-Prints one line each for the server, this machine's name (and where it comes from), the
-token, the local service (when there is one) and every harness, with a `fix:` line under anything that needs attention. It is the first
-thing to run when an agent cannot reach Axle.
+Prints one screen in sections: **Connection** (the server, whether it answers, the token,
+the version, the local service when there is one), **This machine** (its name and where the
+name comes from, and each live session), **Harnesses** (one row per harness found here; the
+ones not found share a single `Not found` row), **Wake and handoff** (how idle Codex and
+OpenCode sessions are woken, Codex's `multi_agent_v2`, the session-handoff driver) and
+**Usage** (reporting on or off, billing kind, last report). Every value starts with a state
+glyph and words: `✓` ok, `!` worth a look, `✗` a problem, `·` information. Under each problem
+is a `fix:` line with the one command that fixes it, and the last line sums up:
+
+```text
+Axle status
+───────────
+Connection
+  Server     · https://axle.example.com
+  Reachable  ✓ yes (/readyz)
+  Token      ✓ valid (laptop)
+  Version    ✓ 0.1.13 (server and axl match)
+This machine
+  Host  · laptop (system host name)
+Harnesses
+  Claude Code  ✓ configured
+  Codex        ✗ not configured
+               fix: axl install --harness codex
+  Not found    · Cursor, Grok Build, Kiro CLI
+Wake and handoff
+  Handoff driver  · none (you type /clear)
+Usage
+  Reporting    ✓ on
+  Billing      · not reported yet
+  Last report  · none sent yet
+Summary: ✗ 1 problem. Run the fix above.
+```
+
+It exits 1 when any row has a fix and 0 otherwise; warnings (`!`) do not fail it. It is the
+first thing to run when an agent cannot reach Axle. On a terminal it is coloured; see
+[Colors and NO_COLOR](#colors-and-no_color).
 
 The `service` line is about the local `axl service` (a server on `127.0.0.1`). When the
 configured server is remote, the service is not used: status says `not used (the server is
@@ -661,7 +714,8 @@ token lives in `~/.axl/tokens/<name>`. Connect it with `axl --server <name> logi
 `use` makes a server the current one: later commands, and the bridge and hooks of harnesses
 started afterwards, talk to it with its token. Restart running harnesses to switch them.
 `list` prints every server with its URL; `*` marks the one this command uses, and the notes
-say which is `current`, its chosen scope and whether this machine has a token for it.
+say which is `current`, its chosen scope and whether this machine has a token for it. On a
+terminal it is a table with an `In use` column (`* yes`).
 
 `--server <name>`, before the command, uses that server for that one command and changes
 nothing on disk: `axl --server home status`, `axl --server home login`. An unknown name is
@@ -897,7 +951,7 @@ axl usage reprice [--since DATE] [--unpriced]
 `AXL_BIND` and `AXL_TRUSTED_HEADER` (see [configuration](configuration.md)). `axl token`
 also needs `DATABASE_URL`. It is the manual and admin path: `create` prints a token once
 (redirect it into `~/.axl/token` with mode 0600), `list` shows id, label, creation, last use
-and revocation, and `revoke` cuts one off by id. For normal onboarding use `axl install` or
+and revocation (tab-separated when piped, a table on a terminal), and `revoke` cuts one off by id. For normal onboarding use `axl install` or
 **Tokens → Connect a machine** instead. `axl migrate` has its own `--help`.
 
 Tokens belong to the server, not to a scope. Each one carries a set of **granted scopes**:

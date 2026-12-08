@@ -16,6 +16,7 @@ pub mod server;
 pub mod service;
 pub mod status;
 pub mod statusline;
+pub mod ui;
 pub mod uninstall;
 pub mod upgrade;
 pub mod watch;

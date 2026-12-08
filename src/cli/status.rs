@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use super::install::{InstallEnv, display_name, redact};
+use super::ui::{self, Kind};
 use crate::bridge::session_file::SessionInfo;
 use crate::bridge::{default_hostname, is_generic_host};
 use crate::client::{
@@ -27,10 +28,25 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusLine {
+    /// The row's key (`reachable`, `token`, `Claude Code`, …); the screen shows a display
+    /// form of it under its section.
     pub label: String,
     pub value: String,
     /// The command that fixes the problem this line reports.
     pub fix: Option<String>,
+    /// What the row means: picks the glyph (`✓`, `!`, `✗`, `·`) shown before the value.
+    pub kind: Kind,
+}
+
+impl StatusLine {
+    fn kind(mut self, kind: Kind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    fn kind_if(self, cond: bool, kind: Kind) -> Self {
+        if cond { self.kind(kind) } else { self }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +54,37 @@ pub struct StatusReport {
     pub lines: Vec<StatusLine>,
     /// False when any line carries a fix.
     pub ok: bool,
+}
+
+/// The screen's sections, in the order they print.
+const SECTIONS: [&str; 5] = [
+    "Connection",
+    "This machine",
+    "Harnesses",
+    "Wake and handoff",
+    "Usage",
+];
+
+/// The section a row belongs to and the label it shows there.
+fn place(label: &str) -> (usize, String) {
+    let (section, shown) = match label {
+        "config" => (0, "Config"),
+        "server" => (0, "Server"),
+        "reachable" => (0, "Reachable"),
+        "token" => (0, "Token"),
+        "version" => (0, "Version"),
+        "service" => (0, "Service"),
+        "host" => (1, "Host"),
+        "session" => (1, "Session"),
+        "manifest" => (2, "Manifest"),
+        "Codex multi_agent_v2" | "Codex wake" | "OpenCode wake" | "Handoff driver" => (3, label),
+        "usage" => (4, "Reporting"),
+        "usage billing" => (4, "Billing"),
+        "usage report" => (4, "Last report"),
+        // Every other row is a harness, named by its display name.
+        _ => (2, label),
+    };
+    (section, shown.to_string())
 }
 
 impl StatusReport {
@@ -49,19 +96,96 @@ impl StatusReport {
         }
     }
 
-    /// Aligned `label  value` lines, with `  fix: <command>` under each problem.
+    /// The screen as plain text: a title, the rows grouped into sections with aligned
+    /// `label  ✓ value` columns, `fix: <command>` under each problem, and a summary.
     pub fn render(&self) -> String {
-        let width = self.lines.iter().map(|l| l.label.chars().count()).max();
-        let width = width.unwrap_or(0);
+        self.render_styled(false)
+    }
+
+    /// [`render`](Self::render), with ANSI styles when `color` (see [`super::ui`]).
+    pub fn render_styled(&self, color: bool) -> String {
+        const TITLE: &str = "Axle status";
         let mut out = String::new();
-        for l in &self.lines {
-            let pad = " ".repeat(width - l.label.chars().count());
-            out.push_str(&format!("{}{pad}  {}\n", l.label, l.value));
-            if let Some(fix) = &l.fix {
-                out.push_str(&format!("{}  fix: {fix}\n", " ".repeat(width)));
+        out.push_str(&ui::heading(TITLE, color));
+        out.push('\n');
+        let rule = "─".repeat(TITLE.chars().count());
+        out.push_str(&ui::paint(&rule, ui::DIM, color));
+        out.push('\n');
+        for (i, name) in SECTIONS.iter().enumerate() {
+            let mut rows: Vec<(String, &StatusLine)> = Vec::new();
+            let mut absent: Vec<&str> = Vec::new();
+            for l in &self.lines {
+                let (section, shown) = place(&l.label);
+                if section != i {
+                    continue;
+                }
+                // Harnesses that are not on this machine fold into one row.
+                if i == 2 && l.kind == Kind::Info && l.value == "not found" && l.fix.is_none() {
+                    absent.push(&l.label);
+                    continue;
+                }
+                rows.push((shown, l));
+            }
+            if rows.is_empty() && absent.is_empty() {
+                continue;
+            }
+            let absent_row = (!absent.is_empty()).then(|| StatusLine {
+                label: "Not found".into(),
+                value: absent.join(", "),
+                fix: None,
+                kind: Kind::Info,
+            });
+            let width = rows
+                .iter()
+                .map(|(s, _)| s.chars().count())
+                .chain(absent_row.as_ref().map(|r| r.label.chars().count()))
+                .max()
+                .unwrap_or(0);
+            out.push_str(&ui::heading(name, color));
+            out.push('\n');
+            let all = rows
+                .iter()
+                .map(|(s, l)| (s.as_str(), *l))
+                .chain(absent_row.as_ref().map(|r| (r.label.as_str(), r)));
+            for (shown, l) in all {
+                let pad = " ".repeat(width - shown.chars().count());
+                let value = ui::state(&redact(&l.value), l.kind, color);
+                out.push_str(&format!("  {shown}{pad}  {value}\n"));
+                if let Some(fix) = &l.fix {
+                    let indent = " ".repeat(2 + width + 2);
+                    out.push_str(&format!("{indent}{}\n", ui::hint(&redact(fix), color)));
+                }
             }
         }
-        redact(&out)
+        out.push_str(&self.summary(color));
+        out.push('\n');
+        out
+    }
+
+    /// `Summary: ✗ 2 problems. Run the fixes above.`, or `✓ no problems`, with the count
+    /// of warnings when there are any.
+    fn summary(&self, color: bool) -> String {
+        let problems = self.lines.iter().filter(|l| l.fix.is_some()).count();
+        let warnings = self.lines.iter().filter(|l| l.kind == Kind::Warn).count();
+        let plural =
+            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let notes = if warnings > 0 {
+            format!(", {} (marked !)", plural(warnings, "warning", "warnings"))
+        } else {
+            String::new()
+        };
+        let head = ui::heading("Summary:", color);
+        if problems == 0 {
+            let word = format!("no problems{notes}.");
+            format!("{head} {}", ui::state(&word, Kind::Ok, color))
+        } else {
+            let word = format!(
+                "{}{notes}. Run the {} above.",
+                plural(problems, "problem", "problems"),
+                if problems == 1 { "fix" } else { "fixes" }
+            );
+            format!("{head} {}", ui::state(&word, Kind::Err, color))
+        }
     }
 }
 
@@ -71,7 +195,8 @@ fn host_line(dir: &AxlDir) -> StatusLine {
     let env_host = std::env::var("AXL_HOST").ok();
     let (host, source) = resolve_host(env_host.as_deref(), Some(dir));
     let mut value = format!("{host} ({})", source.describe());
-    if is_generic_host(&host) {
+    let generic = is_generic_host(&host);
+    if generic {
         let better = default_hostname();
         let example = if is_generic_host(&better) {
             "office-mac".to_string()
@@ -83,19 +208,24 @@ fn host_line(dir: &AxlDir) -> StatusLine {
              agent): rename with `axl host rename {example}`"
         ));
     }
-    line("host", value, None)
+    line("host", value, None).kind(if generic { Kind::Warn } else { Kind::Info })
 }
 
+/// A row; one with a fix is a problem (`✗`), any other is information (`·`) until
+/// [`StatusLine::kind`] says otherwise.
 fn line(label: &str, value: impl Into<String>, fix: Option<String>) -> StatusLine {
+    let kind = if fix.is_some() { Kind::Err } else { Kind::Info };
     StatusLine {
         label: label.to_string(),
         value: value.into(),
         fix,
+        kind,
     }
 }
 
-/// Checks everything and prints the screen to `env.out`.
-pub async fn run(env: &mut InstallEnv<'_>) -> StatusReport {
+/// Checks everything and prints the screen to `env.out`, styled when `color` (the caller
+/// decides from the real stdout: [`ui::stdout_color`]).
+pub async fn run(env: &mut InstallEnv<'_>, color: bool) -> StatusReport {
     let env_url = std::env::var("AXL_SERVER_URL").ok();
     let env_token = std::env::var("AXL_TOKEN").ok();
     let env_usage = std::env::var("AXL_USAGE").ok();
@@ -106,7 +236,7 @@ pub async fn run(env: &mut InstallEnv<'_>) -> StatusReport {
         env_usage.as_deref(),
     )
     .await;
-    let _ = write!(env.out, "{}", report.render());
+    let _ = write!(env.out, "{}", report.render_styled(color));
     report
 }
 
@@ -207,7 +337,7 @@ async fn server_lines(
     let reachable = api.readyz().await;
     let mut service = service;
     match &reachable {
-        Ok(()) => lines.push(line("reachable", "yes (/readyz)", None)),
+        Ok(()) => lines.push(line("reachable", "yes (/readyz)", None).kind(Kind::Ok)),
         Err(e) => {
             // A stopped local service is the root cause: list it first, with the fix.
             if local && service_stopped {
@@ -233,7 +363,7 @@ async fn server_lines(
             };
             // Already pointed at the service above; don't repeat the same fix.
             let fix = (!(local && service_stopped)).then_some(fix);
-            lines.push(line("reachable", value, fix));
+            lines.push(line("reachable", value, fix).kind(Kind::Err));
         }
     }
     let token = match token {
@@ -245,24 +375,23 @@ async fn server_lines(
         }
     };
     if reachable.is_err() {
-        lines.push(line("token", "not checked (server unreachable)", None));
+        lines.push(line("token", "not checked (server unreachable)", None).kind(Kind::Warn));
         lines.extend(service);
         return;
     }
     match api.whoami(&token).await {
         Ok(me) => {
-            lines.push(line("token", format!("valid ({})", me.label), None));
+            lines.push(line("token", format!("valid ({})", me.label), None).kind(Kind::Ok));
             let min = me
                 .min_client
                 .as_deref()
                 .unwrap_or(crate::version::MIN_CLIENT);
             let compat = crate::version::check(VERSION, &me.version, min);
             if me.version == VERSION {
-                lines.push(line(
-                    "version",
-                    format!("{VERSION} (server and axl match)"),
-                    None,
-                ));
+                lines.push(
+                    line("version", format!("{VERSION} (server and axl match)"), None)
+                        .kind(Kind::Ok),
+                );
             } else if compat == Some(crate::version::Compat::ClientOlder) {
                 lines.push(line(
                     "version",
@@ -286,7 +415,7 @@ async fn server_lines(
             }
         }
         Err(ClientError::TooOld(why)) => {
-            lines.push(line("token", "not checked (this axl is too old)", None));
+            lines.push(line("token", "not checked (this axl is too old)", None).kind(Kind::Warn));
             lines.push(line("version", why, Some("axl upgrade".to_string())));
         }
         // Only a 401 means the token itself is bad.
@@ -367,7 +496,11 @@ async fn session_lines(lines: &mut Vec<StatusLine>, home: &Path, server: &str, t
                 rewake_note(home, pid, &info, s.wake_channel),
                 s.turn_state
             ),
-            Err(e) => format!("{} · {project} · could not check ({e})", info.harness),
+            Err(e) => {
+                let value = format!("{} · {project} · could not check ({e})", info.harness);
+                lines.push(line("session", value, None).kind(Kind::Warn));
+                continue;
+            }
         };
         lines.push(line("session", value, None));
     }
@@ -439,14 +572,14 @@ fn service_line(env: &InstallEnv<'_>, local: bool) -> Option<StatusLine> {
         Ok(ServiceState::Stopped) if !local => {
             Some(line("service", "not used (the server is remote)", None))
         }
-        Ok(ServiceState::Running) => Some(line("service", "running", None)),
+        Ok(ServiceState::Running) => Some(line("service", "running", None).kind(Kind::Ok)),
         Ok(ServiceState::Stopped) => Some(line(
             "service",
             "installed but not running",
             Some("axl service start".into()),
         )),
         Ok(ServiceState::NotInstalled) => None,
-        Err(e) => Some(line("service", format!("could not check ({e})"), None)),
+        Err(e) => Some(line("service", format!("could not check ({e})"), None).kind(Kind::Warn)),
     }
 }
 
@@ -504,6 +637,7 @@ pub fn handoff_driver_line(
         return line(LABEL, "none (you type /clear)", None);
     };
     let path = path_env.and_then(|p| p.to_str());
+    let mut kind = Kind::Info;
     let value = match l.driver {
         PaneDriver::Herdr => {
             let bin = l.bin.clone().unwrap_or_else(|| PathBuf::from("herdr"));
@@ -515,6 +649,7 @@ pub fn handoff_driver_line(
             } else if herdr_claude_hook(home) {
                 format!("herdr pane {}, usable", l.pane_id)
             } else {
+                kind = Kind::Warn;
                 format!(
                     "herdr pane {}, usable; herdr is running here but its Claude hook \
                      (herdr-agent-state.sh) is not installed: Axle cannot verify the pane and \
@@ -529,7 +664,7 @@ pub fn handoff_driver_line(
             l.pane_id
         ),
     };
-    line(LABEL, value, None)
+    line(LABEL, value, None).kind(kind)
 }
 
 /// Whether Claude Code's user settings run herdr's agent-state hook.
@@ -608,7 +743,7 @@ fn harness_lines(lines: &mut Vec<StatusLine>, env: &InstallEnv<'_>, dir: &AxlDir
                 continue;
             }
             Err(EditError::Io(e)) => {
-                lines.push(line(label, format!("could not check ({e})"), None));
+                lines.push(line(label, format!("could not check ({e})"), None).kind(Kind::Warn));
                 continue;
             }
         };
@@ -636,7 +771,7 @@ fn harness_lines(lines: &mut Vec<StatusLine>, env: &InstallEnv<'_>, dir: &AxlDir
             {
                 value.push_str("; an HTTP `axle` entry is also in settings.json");
             }
-            lines.push(line(label, value, None));
+            lines.push(line(label, value, None).kind(Kind::Ok));
             continue;
         }
         let missing = missing_axl_paths(&plan, &manifest, h);
@@ -685,7 +820,8 @@ fn usage_lines(
             None => ("on".to_string(), None),
         },
     };
-    lines.push(line("usage", value, fix));
+    let on = value == "on";
+    lines.push(line("usage", value, fix).kind_if(on, Kind::Ok));
     let cfg = cfg.unwrap_or(&default);
 
     let status = cursor::load_status(home);
@@ -820,6 +956,80 @@ mod opencode_status_tests {
         assert_eq!(
             opencode_wake_value_for_bin(None).await,
             "none: no opencode binary on PATH; chats stay pull only"
+        );
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    fn report(lines: Vec<StatusLine>) -> StatusReport {
+        let ok = lines.iter().all(|l| l.fix.is_none());
+        StatusReport { lines, ok }
+    }
+
+    #[test]
+    fn groups_rows_into_sections_with_states_fixes_and_a_summary() {
+        let r = report(vec![
+            line("server", "https://axle.example.com", None),
+            line("reachable", "yes (/readyz)", None).kind(Kind::Ok),
+            line("token", "valid (laptop)", None).kind(Kind::Ok),
+            line("host", "laptop (AXL_HOST)", None),
+            line("Claude Code", "configured", None).kind(Kind::Ok),
+            line(
+                "Codex",
+                "not configured",
+                Some("axl install --harness codex".into()),
+            ),
+            line("Cursor", "not found", None),
+            line("Grok Build", "not found", None),
+            line("Handoff driver", "none (you type /clear)", None),
+            line("usage", "on", None).kind(Kind::Ok),
+        ]);
+        assert_eq!(
+            r.render(),
+            "\
+Axle status
+───────────
+Connection
+  Server     · https://axle.example.com
+  Reachable  ✓ yes (/readyz)
+  Token      ✓ valid (laptop)
+This machine
+  Host  · laptop (AXL_HOST)
+Harnesses
+  Claude Code  ✓ configured
+  Codex        ✗ not configured
+               fix: axl install --harness codex
+  Not found    · Cursor, Grok Build
+Wake and handoff
+  Handoff driver  · none (you type /clear)
+Usage
+  Reporting  ✓ on
+Summary: ✗ 1 problem. Run the fix above.
+"
+        );
+        assert!(!r.render().contains('\x1b'));
+        let styled = r.render_styled(true);
+        assert!(styled.contains('\x1b'));
+        assert_eq!(
+            anstream::adapter::strip_str(&styled).to_string(),
+            r.render()
+        );
+    }
+
+    #[test]
+    fn summary_counts_warnings_without_failing() {
+        let r = report(vec![
+            line("token", "not checked (server unreachable)", None).kind(Kind::Warn),
+        ]);
+        assert!(r.ok);
+        assert!(
+            r.render()
+                .ends_with("Summary: ✓ no problems, 1 warning (marked !).\n"),
+            "{}",
+            r.render()
         );
     }
 }
