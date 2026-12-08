@@ -174,17 +174,14 @@ pub(crate) fn ask_host(
     question: &str,
     suggested: &str,
 ) -> Result<String, ClientError> {
-    loop {
-        let answer = prompt
-            .ask(&format!("{question} [{suggested}]:"))
-            .map_err(ClientError::Io)?;
-        if answer.trim().is_empty() {
-            return Ok(suggested.to_string());
-        }
-        if let Some(h) = typed_host(&answer) {
-            return Ok(h);
-        }
-    }
+    prompt
+        .input(question, Some(suggested), valid_host)
+        .map_err(ClientError::Io)
+}
+
+/// [`typed_host`] as a prompt validator.
+fn valid_host(raw: &str) -> Result<String, String> {
+    typed_host(raw).ok_or_else(|| "Use letters, digits, dots, dashes or underscores.".to_string())
 }
 
 /// `old` after a login to `url` as `host`: the selected server (`--server`, the repository

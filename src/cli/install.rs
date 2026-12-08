@@ -43,6 +43,35 @@ pub trait Prompt {
     fn choose(&self, question: &str, options: &[&str]) -> io::Result<usize>;
     /// A line of free text, trimmed.
     fn ask(&self, question: &str) -> io::Result<String>;
+
+    /// A yes/no question. `question` keeps the plain `[y/N]` hint the typed prompt shows;
+    /// only `y`/`yes` mean yes, and an empty answer takes `default`.
+    fn confirm(&self, question: &str, default: bool) -> io::Result<bool> {
+        Ok(super::prompt::is_yes(&self.ask(question)?, default))
+    }
+
+    /// Free text with an optional `default` (taken on an empty answer), asked again until
+    /// `validate` accepts it; returns the value `validate` produced. The plain question is
+    /// `"{question} [{default}]:"`.
+    fn input(
+        &self,
+        question: &str,
+        default: Option<&str>,
+        validate: fn(&str) -> Result<String, String>,
+    ) -> io::Result<String> {
+        let shown = super::prompt::plain_input_question(question, default);
+        loop {
+            let answer = self.ask(&shown)?;
+            if answer.trim().is_empty()
+                && let Some(d) = default
+            {
+                return Ok(d.to_string());
+            }
+            if let Ok(v) = validate(&answer) {
+                return Ok(v);
+            }
+        }
+    }
 }
 
 /// Asks on stdout and reads answers from stdin.
@@ -443,13 +472,14 @@ async fn ensure_server(
                 let _ = writeln!(env.out, "Switching from {current} to {url}");
                 force = true;
             } else if env.interactive && !args.yes {
-                let answer = env
+                let switch = env
                     .prompt
-                    .ask(&format!(
-                        "This machine is connected to {current}. Switch to {url}? [y/N]"
-                    ))
+                    .confirm(
+                        &format!("This machine is connected to {current}. Switch to {url}? [y/N]"),
+                        false,
+                    )
                     .map_err(ClientError::Io)?;
-                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                if !switch {
                     return Err(usage(format!(
                         "staying connected to {current}; run `axl install --server {url} --force` \
                          to switch"
@@ -909,7 +939,12 @@ fn codex_remote_control(
         std::env::var("CODEX_HOME").ok().as_deref(),
     );
     let prompt = env.prompt;
-    let ask = |q: &str| prompt.ask(q);
+    // The consent step reads a typed answer; a styled yes/no comes back as one.
+    let ask = |q: &str| {
+        prompt
+            .confirm(q, false)
+            .map(|yes| if yes { "y" } else { "n" }.to_string())
+    };
     let consent = codex::Consent {
         flag: args.codex_remote_control,
         interactive: env.interactive,

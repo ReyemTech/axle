@@ -45,6 +45,16 @@ Output that programs read is never styled, whatever the environment says: `axl h
 migrate` logs, `axl report`, `axl install --refresh`, `axl service logs` and the token
 `axl token create` prints.
 
+### Questions
+
+The questions `axl install`, `axl login`, `axl move` and `axl upgrade` ask (server or this
+machine, the machine's name, y/N confirmations) are styled menus on stderr when stdin and
+stderr are both terminals: arrow keys pick an option, a yes/no is a toggle with the default
+selected, and a name that cannot name a machine is refused inline. Ctrl-C or Esc cancels:
+axl prints "Cancelled" and exits with code 130, changing nothing further. Otherwise (piped
+stdin or stderr, CI) the questions are the plain numbered and typed `[y/N]` prompts on stdout,
+and `--yes` still asks nothing.
+
 ## `axl install`
 
 ```sh
