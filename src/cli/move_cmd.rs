@@ -292,10 +292,6 @@ fn server_error(base: &str, status: reqwest::StatusCode, body: &Value) -> Client
     ClientError::Server(format!("{base}: {text}"))
 }
 
-fn yes(answer: &str) -> bool {
-    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-}
-
 fn local_url(dir: &AxlDir) -> Result<String, ClientError> {
     let cfg = load_config(dir)?;
     Ok(format!(
@@ -350,11 +346,14 @@ async fn restart_stale_local_source(
         "The local source server is stale ({}). Restarting its managed service can load the current axl.",
         version.as_deref().unwrap_or("no version header")
     );
-    let answer = env
+    let restart = env
         .prompt
-        .ask("Restart this machine's managed local service now? [y/N]")
+        .confirm(
+            "Restart this machine's managed local service now? [y/N]",
+            false,
+        )
         .map_err(ClientError::Io)?;
-    if !yes(&answer) {
+    if !restart {
         return Err(recovery());
     }
     let state = env.hooks.local_service_state().map_err(|e| {
@@ -935,8 +934,11 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
         } else {
             format!("Move all of it to {target_url}? [y/N]")
         };
-        let answer = env.prompt.ask(&question).map_err(ClientError::Io)?;
-        if !yes(&answer) {
+        let go = env
+            .prompt
+            .confirm(&question, false)
+            .map_err(ClientError::Io)?;
+        if !go {
             return Err(usage("nothing was moved"));
         }
     }
@@ -994,12 +996,12 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
     let repoint = if args.yes {
         true
     } else {
-        yes(&env
-            .prompt
-            .ask(&format!(
-                "Point this machine at the new server {target_url}? [y/N]"
-            ))
-            .map_err(ClientError::Io)?)
+        env.prompt
+            .confirm(
+                &format!("Point this machine at the new server {target_url}? [y/N]"),
+                false,
+            )
+            .map_err(ClientError::Io)?
     };
     if repoint {
         let mut cfg = load_config(&dir)?;
@@ -1016,10 +1018,12 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
         } else if args.yes {
             false
         } else {
-            yes(&env
-                .prompt
-                .ask("Stop this machine's local service (the old server)? Its data is kept. [y/N]")
-                .map_err(ClientError::Io)?)
+            env.prompt
+                .confirm(
+                    "Stop this machine's local service (the old server)? Its data is kept. [y/N]",
+                    false,
+                )
+                .map_err(ClientError::Io)?
         };
         if stop {
             env.hooks.stop_local_service()?;

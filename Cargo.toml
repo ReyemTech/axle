@@ -74,6 +74,7 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 comfy-table = { version = "8.0.1", default-features = false }
 anstream = "1.0.0"
 anstyle = "1.0.14"
+cliclack = "0.5"
 
 [features]
 pg-tests = []

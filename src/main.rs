@@ -980,7 +980,7 @@ async fn login(args: axle::cli::LoginArgs) -> CliResult {
     use std::io::IsTerminal;
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let prompt: Option<&dyn axle::cli::install::Prompt> =
-        interactive.then_some(&axle::cli::TerminalPrompt);
+        interactive.then(axle::cli::prompt::interactive_prompt);
     axle::cli::login::login_with_prompt(
         &home_dir()?,
         args,
@@ -1182,7 +1182,7 @@ async fn install(args: axle::cli::InstallArgs) -> ExitCode {
             current_exe: std::env::current_exe()?,
             // Both ends: with stdout redirected the question would be invisible.
             interactive: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-            prompt: &axle::cli::TerminalPrompt,
+            prompt: axle::cli::prompt::interactive_prompt(),
             out: &mut stdout,
             service: &service,
             login_hooks: axle::cli::LoginHooks::default(),
@@ -1244,7 +1244,7 @@ async fn move_data(args: axle::cli::move_cmd::MoveArgs) -> ExitCode {
         let mut env = axle::cli::move_cmd::MoveEnv {
             home,
             interactive: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-            prompt: &axle::cli::TerminalPrompt,
+            prompt: axle::cli::prompt::interactive_prompt(),
             out: &mut stdout,
             hooks: &hooks,
         };
@@ -1341,7 +1341,7 @@ async fn upgrade(yes: bool, no_install: bool) -> ExitCode {
         let mut env = UpgradeEnv {
             method,
             interactive: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-            prompt: &axle::cli::TerminalPrompt,
+            prompt: axle::cli::prompt::interactive_prompt(),
             out: &mut stdout,
             runner: &SystemCommandRunner,
             service: &service,
