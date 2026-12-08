@@ -50,6 +50,7 @@ pub fn detect(h: Harness, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> 
         Harness::Devin => Billing::Unknown,
         Harness::Antigravity => Billing::Unknown,
         Harness::OpenHands => Billing::Unknown,
+        Harness::Hermes => Billing::Unknown,
     }
 }
 

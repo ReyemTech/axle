@@ -23,7 +23,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::daemon::{DEFAULT_PORT, NoServiceManager, ServiceControl, UnitSpec, install_unit};
 use crate::install::{
     EditError, Harness, Manifest, ManifestEntry, Plan, antigravity, apply, axl_path, claude_code,
-    codex, copilot, cursor, deepseek, devin, gemini, goose, grok, kiro, openclaw, opencode,
+    codex, copilot, cursor, deepseek, devin, gemini, goose, grok, hermes, kiro, openclaw, opencode,
     openhands, qwen, render_diff,
 };
 use crate::service::auth::AuthService;
@@ -185,6 +185,7 @@ pub(super) fn display_name(h: Harness) -> &'static str {
         Harness::Openclaw => "OpenClaw",
         Harness::Openhands => "OpenHands",
         Harness::Antigravity => "Antigravity",
+        Harness::Hermes => "Hermes Agent",
     }
 }
 
@@ -207,6 +208,7 @@ fn next_step(h: Harness) -> &'static str {
             "start a new OpenHands conversation (the plugin loads per conversation)"
         }
         Harness::Antigravity => "restart Antigravity (agy or the App)",
+        Harness::Hermes => "restart Hermes Agent and approve Axle's hook",
     }
 }
 
@@ -685,6 +687,7 @@ fn plan_for(
         Harness::Openclaw => openclaw::plan_install(home, axl, manifest),
         Harness::Openhands => openhands::plan_install(home, axl, manifest),
         Harness::Antigravity => antigravity::plan_install(home, axl, manifest),
+        Harness::Hermes => hermes::plan_install(home, axl, manifest),
     }
 }
 

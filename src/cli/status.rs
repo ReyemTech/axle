@@ -19,8 +19,8 @@ use crate::daemon::ServiceState;
 use crate::domain::WakeChannel;
 use crate::install::{
     EditError, Harness, Manifest, Plan, antigravity, axl_path, claude_code, codex, copilot,
-    cursor as cursor_installer, deepseek, devin, gemini, goose, grok, kiro, openclaw, opencode,
-    openhands, qwen,
+    cursor as cursor_installer, deepseek, devin, gemini, goose, grok, hermes, kiro, openclaw,
+    opencode, openhands, qwen,
 };
 use crate::usage::cursor;
 
@@ -741,6 +741,9 @@ fn harness_lines(lines: &mut Vec<StatusLine>, env: &InstallEnv<'_>, dir: &AxlDir
     };
     let axl = axl_path(&env.current_exe, env.path_env.as_deref());
     for h in Harness::ALL {
+        if h == Harness::Hermes {
+            continue;
+        }
         let label = display_name(h);
         let recorded = manifest.entries.iter().any(|e| e.harness == h);
         if !h.detect(&env.home, env.path_env.as_deref()) && !recorded {
@@ -905,6 +908,7 @@ fn plan_for(
         Harness::Openclaw => openclaw::plan_install(home, axl, manifest).map(|r| r.0),
         Harness::Openhands => openhands::plan_install(home, axl, manifest).map(|r| r.0),
         Harness::Antigravity => antigravity::plan_install(home, axl, manifest).map(|r| r.0),
+        Harness::Hermes => hermes::plan_install(home, axl, manifest).map(|r| r.0),
     }
 }
 

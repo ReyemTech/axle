@@ -17,7 +17,8 @@ human who runs them.
 - [Delivery stages](delivery.md): keep a task on the board until its pull request lands.
 - Harnesses: [Claude Code](harnesses/claude-code.md), [Codex](harnesses/codex.md),
   [GitHub Copilot CLI](harnesses/copilot-cli.md), [OpenCode](harnesses/opencode.md), [Gemini CLI](harnesses/gemini.md), [Cursor](harnesses/cursor.md), [Grok Build](harnesses/grok.md), [Kiro CLI](harnesses/kiro.md), [Devin CLI](harnesses/devin.md), [Antigravity](harnesses/antigravity.md), and the pull-only [OpenClaw](harnesses/openclaw.md), [OpenHands](harnesses/openhands.md), [Qwen Code](harnesses/qwen.md),
-  [Goose](harnesses/goose.md) and [DeepSeek Harness](harnesses/deepseek.md).
+  [Goose](harnesses/goose.md), [DeepSeek Harness](harnesses/deepseek.md), and
+  [Hermes Agent](harnesses/hermes.md).
 
 ## Run
 
