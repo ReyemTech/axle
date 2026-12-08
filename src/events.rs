@@ -163,6 +163,23 @@ impl Event {
                 },
                 event => event,
             }
+        } else if kind == "ResetRequested" {
+            #[derive(Deserialize)]
+            struct ResetPayload {
+                session: SessionId,
+                handoff: HandoffId,
+                driver: PaneDriver,
+                expect: Option<String>,
+                id: String,
+            }
+            let payload = serde_json::from_value::<ResetPayload>(payload)?;
+            Event::ResetRequested {
+                session: payload.session,
+                handoff: payload.handoff,
+                driver: payload.driver,
+                expect: payload.expect,
+                id: payload.id,
+            }
         } else {
             serde_json::from_value::<Event>(payload)?
         };

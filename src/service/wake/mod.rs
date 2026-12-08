@@ -2072,7 +2072,7 @@ impl WakeService {
             return Ok(0);
         };
         self.store
-            .prune_outbox(self.clock.now() - keep, crate::store::WAKE_LOG_PRUNE_BATCH)
+            .prune_outbox(self.clock.now() - keep, crate::store::OUTBOX_PRUNE_BATCH)
             .await
     }
 

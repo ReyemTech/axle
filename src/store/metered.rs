@@ -223,6 +223,11 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn prune_outbox(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
+        self.timed("prune_outbox", self.inner.prune_outbox(before, batch))
+            .await
+    }
+
     async fn upsert_project(
         &self,
         key: &str,

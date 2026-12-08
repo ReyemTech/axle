@@ -263,6 +263,10 @@ impl Store for PostgresStore {
         PostgresStore::insert_outbox(self, kind, project, payload, now).await
     }
 
+    async fn prune_outbox(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
+        PostgresStore::prune_outbox(self, before, batch).await
+    }
+
     async fn upsert_project(
         &self,
         key: &str,

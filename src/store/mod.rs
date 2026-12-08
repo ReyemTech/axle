@@ -132,6 +132,9 @@ pub enum StoreError {
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
+/// Maximum number of outbox rows deleted per retention statement.
+pub const OUTBOX_PRUNE_BATCH: u32 = 5_000;
+
 /// Why a PostgreSQL database is not backed up by Axle itself.
 pub const BACKUP_USE_PG_DUMP: &str =
     "a PostgreSQL database is backed up with pg_dump as a superuser; see docs/deploy/backup.md";
@@ -243,6 +246,9 @@ pub trait Store: Send + Sync {
         payload: &serde_json::Value,
         now: OffsetDateTime,
     ) -> StoreResult<()>;
+    /// Deletes this scope's outbox rows created before `before`, at most `batch` per
+    /// statement (each its own short write), until none is left; returns how many it deleted.
+    async fn prune_outbox(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64>;
 
     // ---- projects ----
 
