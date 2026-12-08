@@ -1084,6 +1084,13 @@ pub trait Store: Send + Sync {
     /// `done` nor `cancelled` and whose own delivery stage is before `merged`), oldest first:
     /// what keeps it out of `claim_task`, `claim_next_task` and `claimable_tasks`.
     async fn unsatisfied_blockers(&self, task: TaskId) -> StoreResult<Vec<Blocker>>;
+    /// `unsatisfied_blockers` for many tasks in one read (the board's "Blocked by" badges):
+    /// `(blocked task, blocker)` pairs, ordered by blocked task, then each task's blockers
+    /// oldest first. Tasks with no unsatisfied blocker have no pair.
+    async fn unsatisfied_blockers_of(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, Blocker)>>;
     /// The tasks `claim_next_task` picks from (same `WHERE`, same order), read only: the
     /// first `limit` (highest priority first, then oldest) and the total. Claims and locks
     /// nothing.

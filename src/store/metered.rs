@@ -839,6 +839,17 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn unsatisfied_blockers_of(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, crate::store::Blocker)>> {
+        self.timed(
+            "unsatisfied_blockers_of",
+            self.inner.unsatisfied_blockers_of(tasks),
+        )
+        .await
+    }
+
     async fn unsatisfied_blockers(&self, task: TaskId) -> StoreResult<Vec<crate::store::Blocker>> {
         self.timed(
             "unsatisfied_blockers",

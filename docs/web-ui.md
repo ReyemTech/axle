@@ -50,7 +50,13 @@ status glyph and label, the project, the holder and whether its session is live,
 lease bar. A blocked card shows the first line of its reason under the title ("Blocked:",
 or "Blocked on you:" when it waits on you). Work requests from other agents sit in a
 **Requested** lane at the top of the open column, marked "requested"; a task that is
-approved but waiting for a free session carries a "queued" mark. A parent task shows its
+approved but waiting for a free session carries a "queued" mark. Open work that
+[blocked-by dependencies](concepts.md#blocked-by-dependencies) gate sits in a **Blocked by
+other tasks** lane at the bottom of the open column, apart from the work agents can claim
+now; each card there carries a "Blocked by axl-1a2b3c4d" chip naming its oldest unsatisfied
+blocker by short id, with "+N" for the others and every blocker's title on hover. When the
+last blocker is done, cancelled or merged, the live feed drops the chip and the card moves
+back to the claimable cards. A parent task shows its
 subtasks as a row of stops. When a subtask is added to a running task that already has work
 of its own, Axle puts a new parent above it (see
 [subtasks](concepts.md#subtasks-across-projects)): the new parent is held by the same
@@ -139,8 +145,11 @@ one of its subtasks), in review (likewise), a lease expired or under a fifth lef
 priority (urgent, high, normal, low), so an urgent task is never hidden behind the cap by
 normal work; then the column's usual order. The Requested lane lists higher priority first,
 then oldest. The done column ignores priority (newest first). The header always counts every task in the column. **Show N more**
-under a capped column shows the rest, and **Show top 12** caps it again. Your expanded
-columns are kept in the page address (`/ui/board?expand=claimed`; Shipping is `delivering`), so they survive live
+under a capped column shows the rest, and **Show top 12** caps it again. The open column's
+**Blocked by other tasks** lane has the same cap and its own **Show N more** and **Show top
+12**; its count is every gated task. Your expanded
+columns are kept in the page address (`/ui/board?expand=claimed`; Shipping is `delivering`,
+the Blocked by other tasks lane `blocked-by`), so they survive live
 updates and reloads, and a link to that address opens the board the same way. While you type
 in **Filter this page**, the board fetches every card first, so the filter searches all of
 them, not only the 12 shown.
@@ -175,6 +184,8 @@ Click **Key** for the legend.
 | open | Waiting for an agent to claim it. |
 | requested | Another agent asked for this work. It waits in the Requested lane at the top of the open column for your approval and cannot be claimed yet. |
 | queued | Approved or started, and waiting for a free session to take it. |
+| blocked by other tasks | Open, but its blockers are not done, cancelled or merged yet. It waits in the open column's lane of that name, and nobody can claim it. |
+| Blocked by axl-1a2b3c4d +1 | The task it waits on (its short id) and how many more; hover for their titles. It clears when each is done, cancelled or merged. |
 | planning | Held by an agent writing a plan; no work starts until you approve it. |
 | plan awaiting you | The plan is waiting for your Approve or Request changes; its lease does not run. |
 | claimed | One agent holds it under a lease. |
@@ -534,9 +545,16 @@ The task page shows, top to bottom:
   a project start or stop changing the same files (or one of the tasks is done or cancelled
   with its PR still open), the history shows *pr overlap*; an
   overlap that lasts shows in Needs you as **PR overlap**.
-- **Related**: [linked tasks](concepts.md#related-tasks), each with the link in words
-  (*follow-up of*, *duplicated by*, …), the other task's project, title and status, and
-  **Unlink**, which removes it from both tasks.
+- **Dependencies** (when the task has any): **Blocked by**, the tasks it waits on, and
+  **Blocks**, the tasks that wait on it (see
+  [blocked-by dependencies](concepts.md#blocked-by-dependencies)). Each row shows the link's
+  state in words, the other task's short id, project, title and status, and **Unlink**. In
+  Blocked by the state is the blocker's: *waiting* until it is satisfied, then *merged*,
+  *done* or *cancelled*. In Blocks it is this task's own state, the one the other task waits
+  for.
+- **Related**: the other [linked tasks](concepts.md#related-tasks), each with the link in
+  words (*follow-up of*, *duplicated by*, …), the other task's project, title and status,
+  and **Unlink**, which removes it from both tasks.
 - **Delegations**: the subagents dispatched for this task (Claude Code's `Agent` tool,
   Codex's `spawn_agent`), newest first, as Axle recorded them from the agent's hooks. Each shows a status chip whose word is the status
   (**active**, **quiet** after 5 minutes without activity, **done**, **lost** when its session
@@ -583,8 +601,10 @@ On the side:
   **Cancel task**. Both ask for confirmation.
 - **Projects**: the lead and participating projects, and **Add project** for a top-level
   task. Projects are never removed.
-- **Link a task**: pick what this task is (*related to*, *a follow-up of*, *a duplicate of*)
-  and paste the other task's id or page link. *A duplicate of* cancels this task.
+- **Link a task**: pick what this task is (*related to*, *a follow-up of*, *a duplicate of*,
+  *blocked by*, *blocking*) and paste the other task's id or page link. *A duplicate of*
+  cancels this task. A refused link (an unknown task, one that would close a cycle of
+  dependencies, too many links) shows its reason above the form, with what you typed kept.
 - **Move under a parent** (a top-level task without participating projects): paste the
   parent's id or page link to make this task its subtask.
 

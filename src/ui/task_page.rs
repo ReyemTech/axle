@@ -168,6 +168,48 @@ pub struct RelatedLink {
     pub title: String,
 }
 
+/// One `blocked-by` link in the task page's Blocked by or Blocks list.
+pub struct DependencyLink {
+    pub id: String,
+    pub short_id: String,
+    /// The other task's status (`open`, `claimed`, …).
+    pub status: &'static str,
+    pub project: ProjectLabel,
+    pub title: String,
+    /// The link's state in words: `waiting` while the blocker is unsatisfied, else how it was
+    /// satisfied (`merged`, `done`, `cancelled`). The blocker is the other task in Blocked by,
+    /// this task in Blocks.
+    pub state: &'static str,
+}
+
+/// The Dependencies panel's Blocked by or Blocks list (shown only when it has links).
+pub struct DependencyGroup {
+    pub label: &'static str,
+    /// `blocked-by` or `blocks`.
+    pub key: &'static str,
+    pub tip: &'static str,
+    pub links: Vec<DependencyLink>,
+}
+
+/// How a blocker stands: `waiting`, or `done` / `cancelled` / `merged` (satisfied by its own
+/// delivery stage while still open or delivering).
+fn dependency_state(blocker: &Task, satisfied: bool) -> &'static str {
+    match blocker.status {
+        _ if !satisfied => "waiting",
+        TaskStatus::Done => "done",
+        TaskStatus::Cancelled => "cancelled",
+        _ => "merged",
+    }
+}
+
+/// The Link a task form after a refusal: the reason and what was typed, kept in the form.
+#[derive(Default)]
+pub struct LinkForm {
+    pub error: Option<String>,
+    pub task: String,
+    pub kind: String,
+}
+
 pub struct ChildLink {
     pub id: String,
     pub status: &'static str,
@@ -663,6 +705,11 @@ struct TaskPage {
     /// Subtasks not `done` or `cancelled`: **Mark done** asks whether to close them too.
     open_children: usize,
     related: Vec<RelatedLink>,
+    /// The tasks this one is blocked by, then the tasks it blocks (`blocked-by` links); a
+    /// list with no links is left out.
+    dependencies: Vec<DependencyGroup>,
+    /// The Link a task form's refusal and values (empty on a plain render).
+    link_form: LinkForm,
     /// The task's live declared paths (advisory file reservations), agent-written.
     paths: Vec<String>,
     /// The files its open PR changes (`pr` reservations), as globs; `pr_paths_pr` is the PR.
@@ -896,6 +943,19 @@ pub(super) async fn render_task_page(
     q: TaskQuery,
     error: Option<String>,
 ) -> UiResult<Response> {
+    render_task_page_with(state, session, id, q, error, LinkForm::default()).await
+}
+
+/// The task page, with `error` in the Delivery panel and `link_form` (a refused link: its
+/// reason and the values typed) in the Link a task form.
+pub(super) async fn render_task_page_with(
+    state: &AppState,
+    session: SessionCtx,
+    id: TaskId,
+    q: TaskQuery,
+    error: Option<String>,
+    link_form: LinkForm,
+) -> UiResult<Response> {
     let store = &*state.store;
     let task = store
         .get_task(id)
@@ -1079,6 +1139,8 @@ pub(super) async fn render_task_page(
             e => UiError::Invalid(e.to_string()),
         })?
         .into_iter()
+        // `blocked-by` links have lists of their own.
+        .filter(|r| r.link.kind != crate::domain::LinkKind::BlockedBy)
         .map(|r| RelatedLink {
             id: r.other.id.to_string(),
             label: r.label(),
@@ -1088,6 +1150,49 @@ pub(super) async fn render_task_page(
             title: r.other.title,
         })
         .collect();
+
+    let deps = state.tasks.dependencies(id).await.map_err(|e| match e {
+        crate::service::tasks::TaskError::Store(e) => UiError::from(e),
+        e => UiError::Invalid(e.to_string()),
+    })?;
+    let dependency = |other: Task, state: &'static str, labels: &Labels<'_>| DependencyLink {
+        id: other.id.to_string(),
+        short_id: crate::domain::short_id(other.id),
+        status: other.status.as_str(),
+        project: labels.project(other.project_id),
+        title: other.title,
+        state,
+    };
+    let blocked_by: Vec<DependencyLink> = deps
+        .blocked_by
+        .into_iter()
+        .map(|d| {
+            let st = dependency_state(&d.other, d.satisfied);
+            dependency(d.other, st, &labels)
+        })
+        .collect();
+    let blocks: Vec<DependencyLink> = deps
+        .blocks
+        .into_iter()
+        .map(|d| dependency(d.other, dependency_state(&task, d.satisfied), &labels))
+        .collect();
+    let dependencies: Vec<DependencyGroup> = [
+        DependencyGroup {
+            label: "Blocked by",
+            key: "blocked-by",
+            tip: "Nobody can claim this task until each one here is done, cancelled or merged",
+            links: blocked_by,
+        },
+        DependencyGroup {
+            label: "Blocks",
+            key: "blocks",
+            tip: "Each one here waits until this task is done, cancelled or merged",
+            links: blocks,
+        },
+    ]
+    .into_iter()
+    .filter(|g| !g.links.is_empty())
+    .collect();
 
     let reserved = state.tasks.reservations(&task).await.map_err(|e| match e {
         crate::service::tasks::TaskError::Store(e) => UiError::from(e),
@@ -1209,6 +1314,8 @@ pub(super) async fn render_task_page(
         children,
         open_children,
         related,
+        dependencies,
+        link_form,
         paths: reserved.declared,
         pr_paths: reserved.pr_paths,
         pr_paths_pr: reserved.pr,

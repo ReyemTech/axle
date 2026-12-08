@@ -35,11 +35,15 @@
     var search = document.getElementById("search");
     return search ? search.value.trim().toLowerCase() : "";
   }
-  // The columns expanded on screen (Show more / Show top 12 swap them without reloading).
+  // The columns expanded on screen (Show more / Show top 12 swap them without reloading),
+  // and expanded lanes inside a column (the Open column's Blocked by other tasks lane, whose
+  // key is its data-expand-key).
   function expandedColumns() {
     return Array.prototype.map.call(
-      document.querySelectorAll("#columns > .column[data-expanded]"),
-      function (c) { return c.getAttribute("data-status"); }
+      document.querySelectorAll(
+        "#columns > .column[data-expanded], #columns .lane[data-expand-key][data-expanded]"
+      ),
+      function (c) { return c.getAttribute("data-expand-key") || c.getAttribute("data-status"); }
     );
   }
   // Detailed / Compact links carry the expansion of the first render; on click, use the
@@ -60,7 +64,7 @@
     var columns = document.getElementById("columns");
     if (!columns || typeof htmx === "undefined") return;
     var q = searchQuery();
-    if (q !== "" && columns.querySelector(".column[data-capped]")) {
+    if (q !== "" && columns.querySelector(".column[data-capped], .lane[data-capped]")) {
       htmx.trigger(columns, "axl:refetch");
     } else if (q === "" && fetchedAll) {
       fetchedAll = false;

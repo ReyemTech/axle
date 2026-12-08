@@ -36,7 +36,18 @@
   {% endfor %}
   {% if let Some(m) = col.more %}<a class="show-more" href="{{ m.href }}" hx-get="{{ m.hx }}" hx-target="#columns" hx-swap="innerHTML" hx-push-url="{{ m.href }}">Show {{ m.hidden }} more</a>{% endif %}
   {% if let Some(m) = col.fewer %}<a class="show-fewer" href="{{ m.href }}" hx-get="{{ m.hx }}" hx-target="#columns" hx-swap="innerHTML" hx-push-url="{{ m.href }}">Show top {{ col.cap }}</a>{% endif %}
-  {% if col.cards.is_empty() && col.requested.is_empty() %}<p class="empty">{{ col.empty_text }}</p>{% endif %}
+  {% if col.cards.is_empty() && col.requested.is_empty() && col.gated.is_empty() %}<p class="empty">{{ col.empty_text }}</p>{% endif %}
   </div>
+  {% if !col.gated.is_empty() %}
+  <div class="lane" data-lane="blocked-by" data-expand-key="blocked-by"{% if col.gated_more.is_some() %} data-capped{% endif %}{% if col.gated_expanded %} data-expanded{% endif %}>
+    <h3 class="lane-head"><span class="aspect" data-aspect="gated" aria-hidden="true"></span>Blocked by other tasks <span class="count">{{ col.gated_total }}</span></h3>
+    <p class="lane-note">Open, but nobody can claim these until the tasks they wait on are done, cancelled or merged.</p>
+    <div class="cards">
+    {% for card in col.gated %}{% include "_card.html" %}{% endfor %}
+    {% if let Some(m) = col.gated_more %}<a class="show-more" href="{{ m.href }}" hx-get="{{ m.hx }}" hx-target="#columns" hx-swap="innerHTML" hx-push-url="{{ m.href }}">Show {{ m.hidden }} more</a>{% endif %}
+    {% if let Some(m) = col.gated_fewer %}<a class="show-fewer" href="{{ m.href }}" hx-get="{{ m.hx }}" hx-target="#columns" hx-swap="innerHTML" hx-push-url="{{ m.href }}">Show top {{ col.cap }}</a>{% endif %}
+    </div>
+  </div>
+  {% endif %}
 </section>
 {% endfor %}

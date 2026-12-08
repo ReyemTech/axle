@@ -1507,3 +1507,264 @@ async fn a_stuck_stacked_pr_gets_its_own_chip_on_the_card() {
         .await;
     assert!(stalled_chips(&card, two.id).is_empty(), "{}", card.body);
 }
+
+// ---------------------------------------------------------------- blocked-by
+
+use axle::domain::short_id;
+
+/// The `title` of every element matching `css`.
+fn titles_of(page: &Page, css: &str) -> Vec<String> {
+    let sel = Selector::parse(css).unwrap();
+    page.html()
+        .select(&sel)
+        .filter_map(|e| e.value().attr("title").map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn open_work_its_blockers_gate_sits_in_a_blocked_lane_until_they_finish() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let schema = app.task(&infra, "Migrate the schema", None).await;
+    let api = app.task(&infra, "Ship the api", None).await;
+    let client = app
+        .state
+        .tasks
+        .create(
+            Caller::Agent(&infra),
+            NewTask {
+                project_id: infra.agent.project_id.unwrap(),
+                title: "Build the client".into(),
+                body: "body".into(),
+                blocked_by: vec![schema.id, api.id],
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let free = app.task(&infra, "Free work", None).await;
+
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    let open = ".column[data-status=open]";
+    // Gated work sits in its own lane, below and apart from what can be claimed now.
+    assert_eq!(
+        select_texts(
+            &board,
+            &format!("{open} [data-lane=blocked-by] .card-title")
+        ),
+        ["Build the client"]
+    );
+    let claimable = select_texts(&board, &format!("{open} > .cards .card-title"));
+    assert_eq!(claimable.len(), 3, "{claimable:?}");
+    assert!(!claimable.iter().any(|t| t == "Build the client"));
+    assert!(claimable.iter().any(|t| t == "Free work"));
+    assert_eq!(
+        select_texts(
+            &board,
+            &format!("{open} [data-lane=blocked-by] .lane-head .count")
+        ),
+        ["1"]
+    );
+    assert_eq!(
+        select_texts(&board, &format!("{open} > header .count")),
+        ["4"]
+    );
+    // The badge names the oldest blocker by short id, "+1" for the other; the hover has both
+    // titles.
+    let chip = format!("#task-{} .chip[data-chip=blocked-by]", client.id);
+    assert_eq!(
+        select_texts(&board, &chip),
+        [format!("Blocked by {} +1", short_id(schema.id))]
+    );
+    let tip = &titles_of(&board, &chip)[0];
+    assert!(
+        tip.contains("Migrate the schema") && tip.contains("Ship the api"),
+        "{tip}"
+    );
+    assert!(
+        select_texts(
+            &board,
+            &format!("#task-{} .chip[data-chip=blocked-by]", free.id)
+        )
+        .is_empty()
+    );
+
+    // One blocker done: the badge names the other alone.
+    app.complete(&infra, schema.id).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&board, &chip),
+        [format!("Blocked by {}", short_id(api.id))]
+    );
+    // The single-card fragment (compact cards re-fetch it) agrees.
+    let card = app
+        .get(&format!("/ui/tasks/{}/card", client.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&card, &chip),
+        [format!("Blocked by {}", short_id(api.id))]
+    );
+
+    // The last one done: the live stream re-renders the card without its badge, and the board
+    // re-fetches its columns; the task is back with the claimable work.
+    let mut stream = open_live(&app, &cookie).await;
+    app.complete(&infra, api.id).await;
+    let frame = wait_for_event(
+        &mut stream,
+        &format!("task-{}", client.id),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("the unblocked card's frame");
+    assert!(frame.contains("Build the client"), "{frame}");
+    assert!(!frame.contains("data-chip=\"blocked-by\""), "{frame}");
+    assert!(
+        wait_for_event(&mut stream, "board", Duration::from_secs(2))
+            .await
+            .is_some()
+    );
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert!(select_texts(&board, "[data-lane=blocked-by]").is_empty());
+    assert!(select_texts(&board, &chip).is_empty());
+    let claimable = select_texts(&board, &format!("{open} > .cards .card-title"));
+    assert!(
+        claimable.iter().any(|t| t == "Build the client"),
+        "{claimable:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_merged_blocker_clears_the_badge_and_the_key_explains_it() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let api = app.task(&infra, "Ship the api", None).await;
+    let client = app.task(&infra, "Build the client", None).await;
+    app.state
+        .tasks
+        .relate(
+            Caller::Human,
+            client.id,
+            &[(api.id, axle::domain::LinkKind::BlockedBy)],
+            &[],
+        )
+        .await
+        .unwrap();
+    let chip = format!("#task-{} .chip[data-chip=blocked-by]", client.id);
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(select_texts(&board, &chip).len(), 1);
+    assert!(
+        select_texts(&board, ".key-list dt")
+            .iter()
+            .any(|t| t == "blocked by other tasks")
+    );
+
+    // Its blocker's own stage reaches Merged: code that landed is enough.
+    app.state
+        .store
+        .advance_stage(&axle::store::StageMove {
+            task: api.id,
+            to: axle::domain::DeliveryStage::Merged,
+            implied: vec![],
+            signal_id: None,
+            detail: None,
+            actor: Actor::Human,
+            token: None,
+            now: axle::clock::Clock::now(&*app.clock),
+            unblock: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert!(select_texts(&board, &chip).is_empty(), "{}", board.body);
+    assert!(select_texts(&board, "[data-lane=blocked-by]").is_empty());
+}
+
+#[tokio::test]
+async fn the_blocked_by_lane_is_capped_like_its_column() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    app.state
+        .store
+        .put_setting(
+            axle::settings::SettingScope::User,
+            "ui.board_column_cap",
+            Some(&serde_json::json!(5)),
+            "human",
+            axle::clock::Clock::now(&*app.clock),
+        )
+        .await
+        .unwrap();
+    let blocker = app.task(&infra, "Ship the api", None).await;
+    for i in 1..=8 {
+        app.state
+            .tasks
+            .create(
+                Caller::Agent(&infra),
+                NewTask {
+                    project_id: infra.agent.project_id.unwrap(),
+                    title: format!("Gated {i:02}"),
+                    body: "body".into(),
+                    blocked_by: vec![blocker.id],
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let lane = ".column[data-status=open] [data-lane=blocked-by]";
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(select_texts(&page, &format!("{lane} .card")).len(), 5);
+    assert_eq!(
+        select_texts(&page, &format!("{lane} .lane-head .count")),
+        ["8"]
+    );
+    assert_eq!(
+        select_texts(&page, ".column[data-status=open] > header .count"),
+        ["9"]
+    );
+    let more = format!("{lane} .show-more");
+    assert_eq!(select_texts(&page, &more), ["Show 3 more"]);
+    // The column's own cards are not capped by the lane, and have no Show more of their own.
+    assert_eq!(
+        select_texts(&page, ".column[data-status=open] > .cards > .show-more"),
+        Vec::<String>::new()
+    );
+    let sel = Selector::parse(&more).unwrap();
+    let html = page.html();
+    let link = html.select(&sel).next().unwrap().value();
+    assert_eq!(link.attr("href"), Some("/ui/board?expand=blocked-by"));
+    assert_eq!(
+        link.attr("hx-get"),
+        Some("/ui/board/columns?expand=blocked-by")
+    );
+
+    // Expanded: all 8, marked for the live re-fetch, with Show top 5 back.
+    for path in [
+        "/ui/board?expand=blocked-by",
+        "/ui/board/columns?expand=blocked-by",
+    ] {
+        let all = app.get(path, Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&all, &format!("{lane} .card")).len(),
+            8,
+            "{path}"
+        );
+        assert_eq!(
+            select_texts(&all, &format!("{lane} .show-fewer")),
+            ["Show top 5"]
+        );
+        assert!(select_texts(&all, &more).is_empty());
+        assert_eq!(
+            select_texts(
+                &all,
+                &format!("{lane}[data-expanded][data-expand-key=blocked-by]")
+            )
+            .len(),
+            1
+        );
+    }
+}

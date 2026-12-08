@@ -244,6 +244,12 @@ kbd {
 .lane { margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px dashed var(--rule-strong); }
 .lane-head { display: flex; gap: 6px; align-items: center; margin: 4px 0; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--warn); }
 .lane-note { margin: 0 0 6px; font-size: 12.5px; color: var(--muted); }
+/* Blocked by other tasks: open work a blocker gates. The lane sits below the claimable cards
+   and stays quiet (nothing waits on you); its glyph is a hollow blocked square, open but held
+   by a signal ahead, always beside the lane's words or the card's "Blocked by" chip. */
+.lane[data-lane="blocked-by"] { margin: 12px 0 0; padding: 8px 0 0; border-top: 1px dashed var(--rule-strong); border-bottom: 0; }
+.lane[data-lane="blocked-by"] .lane-head { color: var(--muted); }
+.aspect[data-aspect="gated"] { border-color: var(--sig-red); border-radius: 1px; background: transparent; }
 .agent-woken { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
 :is(.aspect[data-aspect="cancelled"], .station[data-status="cancelled"]) {
   border-color: var(--rule-strong);
@@ -764,6 +770,7 @@ body.bare { display: grid; min-height: 100vh; align-content: center; }
 }
 .row-lease:is([data-lease-state="low"], [data-lease-state="expired"]) .lease-left { color: var(--warn); }
 .chip:is([data-chip="urgent"], [data-chip="blocked"]) { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+:is(.chip, .key-tag)[data-chip="blocked-by"] { border-color: var(--rule-strong); background: transparent; color: var(--text); }
 .card[data-density="compact"] .ratio { font: 600 11.5px var(--mono); }
 /* A compact Done row keeps its Ack beside it, outside the article the live feed replaces. */
 .cards:has(> .card[data-density="compact"]) { grid-template-columns: minmax(0, 1fr) auto; gap: 4px; }
@@ -849,6 +856,12 @@ body.bare { display: grid; min-height: 100vh; align-content: center; }
 .related-kind { font: 600 12px var(--font); color: var(--muted); white-space: nowrap; }
 .related .child-owner { grid-column: 3; }
 .related-remove { grid-column: 4; grid-row: 1; }
+/* Dependencies: a Blocked by and a Blocks list, each row's link state as a word (waiting,
+   merged, done, cancelled) in the text-safe twin of its meaning. */
+.dep-head { margin: 8px 0 4px; font-size: 12px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); }
+.dep-head:first-of-type { margin-top: 0; }
+.dep-state[data-dep-state="waiting"] { color: var(--danger); }
+.dep-state:is([data-dep-state="merged"], [data-dep-state="done"]) { color: var(--ok); }
 
 /* ---------------------------------------------------------------- pages, panels */
 .page-head { display: grid; gap: 4px; margin-bottom: 12px; max-width: 75ch; }

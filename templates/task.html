@@ -291,9 +291,34 @@
   </section>
   {% endif %}
 
+  {% if !dependencies.is_empty() %}
+  <section class="panel" aria-label="Dependencies">
+    <h2 class="panel-title">Dependencies</h2>
+    {% for g in dependencies %}
+    <h3 class="dep-head" title="{{ g.tip }}">{{ g.label }} <span class="count">{{ g.links.len() }}</span></h3>
+    <ul class="child-list related-list dep-list" data-deps="{{ g.key }}">
+    {% for d in g.links %}
+      <li class="child related dep" data-status="{{ d.status }}" data-dep-state="{{ d.state }}">
+        <span class="station" data-status="{{ d.status }}" title="{{ d.status }}" aria-hidden="true"></span>
+        <span class="related-kind dep-state" data-dep-state="{{ d.state }}" title="{% if d.state == "waiting" %}Not done, cancelled or merged yet{% else %}Satisfied: {{ d.state }}{% endif %}">{{ d.state }}</span>
+        <a class="child-title" href="/ui/tasks/{{ d.id }}"><span class="short-id" title="Task id">{{ d.short_id }}</span> <span class="project" data-line="{{ d.project.line }}" title="{{ d.project.key }}">{{ d.project.name }}</span> {{ d.title }}</a>
+        <span class="child-owner"><span class="child-state">{{ d.status }}</span></span>
+        {% if let Some(token) = csrf %}
+        <form class="related-remove" method="post" action="/ui/tasks/{{ task.id }}/related/{{ d.id }}/remove" data-confirm="Remove this dependency?">
+          <input type="hidden" name="csrf" value="{{ token }}">
+          <button type="submit" class="link" title="Remove this dependency (both tasks stop showing it)">Unlink</button>
+        </form>
+        {% endif %}
+      </li>
+    {% endfor %}
+    </ul>
+    {% endfor %}
+  </section>
+  {% endif %}
+
   <section class="panel" aria-label="Related">
     <h2 class="panel-title">Related <span class="count">{{ related.len() }}</span></h2>
-    {% if related.is_empty() %}<p class="empty">No related tasks. Link follow-ups and duplicates from Actions.</p>{% else %}
+    {% if related.is_empty() %}<p class="empty">No related tasks. Link follow-ups, duplicates and dependencies from Actions.</p>{% else %}
     <ul class="child-list related-list">
     {% for r in related %}
       <li class="child related" data-status="{{ r.status }}" data-kind="{{ r.kind }}">
@@ -455,14 +480,17 @@
     <h2 class="panel-title">Link a task</h2>
     <form class="stack" method="post" action="/ui/tasks/{{ task.id }}/related">
       <input type="hidden" name="csrf" value="{{ token }}">
+      {% if let Some(e) = link_form.error %}<p class="error" id="related-error" role="alert">{{ e }}</p>{% endif %}
       <label for="related-kind">This task is</label>
       <select id="related-kind" name="kind">
-        <option value="relates">related to</option>
-        <option value="follow-up">a follow-up of</option>
-        {% if task.status != "done" %}<option value="duplicate">a duplicate of (cancels this task)</option>{% endif %}
+        <option value="relates"{% if link_form.kind == "relates" %} selected{% endif %}>related to</option>
+        <option value="follow-up"{% if link_form.kind == "follow-up" %} selected{% endif %}>a follow-up of</option>
+        {% if task.status != "done" %}<option value="duplicate"{% if link_form.kind == "duplicate" %} selected{% endif %}>a duplicate of (cancels this task)</option>{% endif %}
+        <option value="blocked-by"{% if link_form.kind == "blocked-by" %} selected{% endif %}>blocked by (not claimable until it is done or merged)</option>
+        <option value="blocks"{% if link_form.kind == "blocks" %} selected{% endif %}>blocking (it waits until this is done or merged)</option>
       </select>
       <label for="related-task">Other task <span class="muted">(id or link)</span></label>
-      <input id="related-task" name="task" required autocomplete="off">
+      <input id="related-task" name="task" required autocomplete="off" value="{{ link_form.task }}"{% if link_form.error.is_some() %} aria-invalid="true" aria-describedby="related-error"{% endif %}>
       <button type="submit" class="secondary">+ Link task</button>
     </form>
   </section>

@@ -1058,6 +1058,13 @@ impl Store for SqliteStore {
         SqliteStore::claim_next_task(self, project, req).await
     }
 
+    async fn unsatisfied_blockers_of(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, crate::store::Blocker)>> {
+        SqliteStore::unsatisfied_blockers_of(self, tasks).await
+    }
+
     async fn unsatisfied_blockers(&self, task: TaskId) -> StoreResult<Vec<crate::store::Blocker>> {
         SqliteStore::unsatisfied_blockers(self, task).await
     }

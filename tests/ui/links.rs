@@ -252,3 +252,208 @@ async fn parent_above_a_running_task_shows_both_subtasks() {
         select_texts(&page, ".event-kind")
     );
 }
+
+// ---------------------------------------------------------------- blocked-by
+
+#[tokio::test]
+async fn task_page_lists_dependencies_and_the_link_form_offers_both_kinds() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let schema = app.task(&infra, "Migrate the schema", None).await;
+    let api = app.task(&infra, "Ship the api", None).await;
+    let client = app.task(&infra, "Build the client", None).await;
+    let spike = app.task(&infra, "Spike", None).await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let page_of = |id: TaskId| format!("/ui/tasks/{id}");
+
+    // The form offers both new kinds.
+    let page = app.get(&page_of(client.id), Some(&cookie)).await;
+    let sel = Selector::parse("#related-kind option").unwrap();
+    let kinds: Vec<String> = page
+        .html()
+        .select(&sel)
+        .filter_map(|o| o.value().attr("value").map(str::to_string))
+        .collect();
+    assert!(
+        kinds.contains(&"blocked-by".to_string()) && kinds.contains(&"blocks".to_string()),
+        "{kinds:?}"
+    );
+    assert!(select_texts(&page, "[aria-label=Dependencies]").is_empty());
+
+    // client blocked by schema and spike (from its page); api blocks client (from api's).
+    for (from, to, kind) in [
+        (client.id, schema.id, "blocked-by"),
+        (client.id, spike.id, "blocked-by"),
+        (api.id, client.id, "blocks"),
+    ] {
+        app.clock.advance(time::Duration::seconds(1));
+        let res = app
+            .post_form(
+                &format!("{}/related", page_of(from)),
+                Some(&cookie),
+                &form(&csrf, &[("task", &to.to_string()), ("kind", kind)]),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    }
+
+    // States in words: done, merged, cancelled, waiting.
+    app.complete(&infra, schema.id).await;
+    app.state
+        .store
+        .advance_stage(&axle::store::StageMove {
+            task: api.id,
+            to: axle::domain::DeliveryStage::Merged,
+            implied: vec![],
+            signal_id: None,
+            detail: None,
+            actor: Actor::Human,
+            token: None,
+            now: axle::clock::Clock::now(&*app.clock),
+            unblock: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let page = app.get(&page_of(client.id), Some(&cookie)).await;
+    assert_eq!(select_texts(&page, ".dep-head"), ["Blocked by 3"]);
+    let rows = select_texts(&page, "[data-deps=blocked-by] .dep .child-title");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let short = axle::domain::short_id;
+    assert!(rows[0].starts_with(&short(schema.id)) && rows[0].ends_with("Migrate the schema"));
+    // Oldest link first.
+    assert!(rows[1].ends_with("Spike"), "{rows:?}");
+    assert!(rows[2].ends_with("Ship the api"), "{rows:?}");
+    assert_eq!(
+        select_texts(&page, "[data-deps=blocked-by] .dep-state"),
+        ["done", "waiting", "merged"]
+    );
+    // Each links to the other task, and the Related list leaves them out.
+    let sel = Selector::parse("[data-deps=blocked-by] .dep a.child-title").unwrap();
+    let hrefs: Vec<String> = page
+        .html()
+        .select(&sel)
+        .map(|a| a.value().attr("href").unwrap().to_string())
+        .collect();
+    assert_eq!(hrefs[1], page_of(spike.id));
+    assert_eq!(select_texts(&page, "[aria-label=Related] .count"), ["0"]);
+
+    app.state
+        .tasks
+        .cancel(Caller::Human, spike.id)
+        .await
+        .unwrap();
+    let page = app.get(&page_of(client.id), Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "[data-deps=blocked-by] .dep-state"),
+        ["done", "cancelled", "merged"]
+    );
+
+    // From the blocker's side: Blocks, with this task's own state.
+    let page = app.get(&page_of(api.id), Some(&cookie)).await;
+    assert_eq!(select_texts(&page, ".dep-head"), ["Blocks 1"]);
+    assert!(
+        select_texts(&page, "[data-deps=blocks] .child-title")[0].ends_with("Build the client")
+    );
+    assert_eq!(
+        select_texts(&page, "[data-deps=blocks] .dep-state"),
+        ["merged"]
+    );
+    let page = app.get(&page_of(spike.id), Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "[data-deps=blocks] .dep-state"),
+        ["cancelled"]
+    );
+
+    // Unlink removes the dependency from both pages.
+    let res = app
+        .post_form(
+            &format!("{}/related/{}/remove", page_of(client.id), spike.id),
+            Some(&cookie),
+            &form(&csrf, &[]),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let page = app.get(&page_of(client.id), Some(&cookie)).await;
+    assert_eq!(select_texts(&page, "[data-deps=blocked-by] .dep").len(), 2);
+    let page = app.get(&page_of(spike.id), Some(&cookie)).await;
+    assert!(select_texts(&page, "[aria-label=Dependencies]").is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_link_shows_its_reason_in_the_form() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let api = app.task(&infra, "Ship the api", None).await;
+    let client = app.task(&infra, "Build the client", None).await;
+    let docs = app.task(&infra, "Write the docs", None).await;
+    let csrf = csrf_for(&app, &cookie).await;
+    // docs waits on client, which waits on api.
+    for (task, blocker) in [(client.id, api.id), (docs.id, client.id)] {
+        app.state
+            .tasks
+            .relate(
+                Caller::Human,
+                task,
+                &[(blocker, axle::domain::LinkKind::BlockedBy)],
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+
+    // api blocked by docs would close a cycle: the page comes back with the reason in the
+    // form and what was typed kept.
+    let path = format!("/ui/tasks/{}/related", api.id);
+    let page = app
+        .post_form(
+            &path,
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[("task", &docs.id.to_string()), ("kind", "blocked-by")],
+            ),
+        )
+        .await;
+    assert_eq!(
+        page.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        page.body
+    );
+    let error = select_texts(&page, "form[action$='/related'] #related-error");
+    assert_eq!(error.len(), 1, "{}", page.body);
+    assert!(error[0].contains("would make a cycle"), "{error:?}");
+    assert!(
+        error[0].contains(&axle::domain::short_id(docs.id)),
+        "{error:?}"
+    );
+    assert_eq!(input_value(&page, "#related-task"), docs.id.to_string());
+    assert_eq!(
+        select_texts(&page, "#related-kind option[selected]"),
+        [select_texts(&page, "#related-kind option[value=blocked-by]")[0].clone()]
+    );
+    // Nothing was written.
+    assert_eq!(app.state.store.task_links(api.id).await.unwrap().len(), 1);
+
+    // An unknown task and a bad id show in the form too.
+    for task in [TaskId::new().to_string(), "not-a-task".to_string()] {
+        let page = app
+            .post_form(
+                &path,
+                Some(&cookie),
+                &form(&csrf, &[("task", &task), ("kind", "blocks")]),
+            )
+            .await;
+        assert_eq!(page.status, StatusCode::UNPROCESSABLE_ENTITY, "{task}");
+        assert_eq!(
+            select_texts(&page, "#related-error").len(),
+            1,
+            "{task}: {}",
+            page.body
+        );
+        assert_eq!(input_value(&page, "#related-task"), task);
+    }
+}

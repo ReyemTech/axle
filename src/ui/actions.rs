@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
 use super::SessionCtx;
-use super::task_page::{TaskQuery, render_task_page};
+use super::task_page::{LinkForm, TaskQuery, render_task_page, render_task_page_with};
 use super::views::{UiError, UiResult};
 use crate::domain::Adoption;
 use crate::domain::{
@@ -511,23 +511,44 @@ pub struct RelatedForm {
     kind: String,
 }
 
-/// Links the task to another one as the human.
+/// Links the task to another one as the human. A refusal (an unknown task, a cycle, too
+/// many links, a kind it does not know) renders the task page again with the reason in the
+/// Link a task form and the values typed kept: `422`, or `409` for a conflict.
 pub async fn add_related(
     State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
     Path(id): Path<String>,
     Form(form): Form<RelatedForm>,
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
-    let target = pasted_task(&form.task)?;
-    let kind: LinkKind = form.kind.trim().parse().map_err(|_| {
-        UiError::Invalid("A link is relates, follow-up, duplicate, blocked-by or blocks.".into())
-    })?;
-    state
-        .tasks
-        .relate(Caller::Human, id, &[(target, kind)], &[])
-        .await
-        .map_err(task_error)?;
-    Ok(see_other(&format!("/ui/tasks/{id}")))
+    let result = async {
+        let target = pasted_task(&form.task)?;
+        let kind: LinkKind = form.kind.trim().parse().map_err(|_| {
+            UiError::Invalid(
+                "A link is relates, follow-up, duplicate, blocked-by or blocks.".into(),
+            )
+        })?;
+        state
+            .tasks
+            .relate(Caller::Human, id, &[(target, kind)], &[])
+            .await
+            .map_err(task_error)
+    }
+    .await;
+    let (status, why) = match result {
+        Ok(_) => return Ok(see_other(&format!("/ui/tasks/{id}"))),
+        Err(UiError::Invalid(why)) => (StatusCode::UNPROCESSABLE_ENTITY, why),
+        Err(UiError::Conflict(why)) => (StatusCode::CONFLICT, why),
+        Err(e) => return Err(e),
+    };
+    let link_form = LinkForm {
+        error: Some(why),
+        task: form.task.trim().to_string(),
+        kind: form.kind.trim().to_string(),
+    };
+    let page =
+        render_task_page_with(&state, session, id, TaskQuery::default(), None, link_form).await?;
+    Ok((status, page).into_response())
 }
 
 /// A task id typed or pasted by the human: a bare id or a link to its page.

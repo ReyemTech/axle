@@ -325,6 +325,9 @@ pub struct CardView {
     pub priority: &'static str,
     /// The priority chip's words (`urgent priority`); `None` for normal, which shows nothing.
     pub priority_label: Option<&'static str>,
+    /// An open task's unsatisfied `blocked-by` blockers, `(short id, title)` oldest first:
+    /// the "Blocked by axl-… +N" chip, and the board's Blocked lane. Empty otherwise.
+    pub blocked_by: Vec<(String, String)>,
 }
 
 /// What a delivering card in the Shipping column waits on, by the furthest stage its task has
@@ -416,6 +419,28 @@ impl CardView {
         } else {
             format!("{who}: {cut}")
         }
+    }
+
+    /// The "Blocked by" chip's words: the oldest blocker's short id, and "+N" for the rest.
+    pub fn blocked_by_text(&self) -> String {
+        match self.blocked_by.split_first() {
+            None => String::new(),
+            Some(((id, _), [])) => format!("Blocked by {id}"),
+            Some(((id, _), rest)) => format!("Blocked by {id} +{}", rest.len()),
+        }
+    }
+
+    /// The "Blocked by" chip's tooltip: every blocker with its title, and what frees it.
+    pub fn blocked_by_tip(&self) -> String {
+        let list: Vec<String> = self
+            .blocked_by
+            .iter()
+            .map(|(id, title)| format!("{id} ({title})"))
+            .collect();
+        format!(
+            "Blocked by {}. Nobody can claim it until each is done, cancelled or merged.",
+            list.join(", ")
+        )
     }
 
     /// Subtasks in review, for a compact parent's chip.
@@ -666,7 +691,47 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
         // Set by the caller from one `OverlapCounts` snapshot per render.
         overlaps: 0,
         nudge: None,
+        // Set by the caller: `BlockedBy` for a board, `blocked_by_one` for a single card.
+        blocked_by: Vec::new(),
     })
+}
+
+/// The unsatisfied blockers of many open tasks, read once per render (the cards' "Blocked
+/// by" chips and the Open column's Blocked lane).
+pub(super) struct BlockedBy(HashMap<TaskId, Vec<(String, String)>>);
+
+impl BlockedBy {
+    /// The blockers of every `open` task in `tasks`, in one store read.
+    pub(super) async fn load(store: &dyn Store, tasks: &[Task]) -> StoreResult<Self> {
+        let open: Vec<TaskId> = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Open)
+            .map(|t| t.id)
+            .collect();
+        let mut map: HashMap<TaskId, Vec<(String, String)>> = HashMap::new();
+        for (task, b) in store.unsatisfied_blockers_of(&open).await? {
+            map.entry(task).or_default().push((short_id(b.id), b.title));
+        }
+        Ok(Self(map))
+    }
+
+    pub(super) fn of(&self, id: TaskId) -> Vec<(String, String)> {
+        self.0.get(&id).cloned().unwrap_or_default()
+    }
+}
+
+/// One card's "Blocked by" list: its unsatisfied blockers when it is open (a live refresh
+/// of a single card).
+async fn blocked_by_one(store: &dyn Store, task: &Task) -> StoreResult<Vec<(String, String)>> {
+    if task.status != TaskStatus::Open {
+        return Ok(Vec::new());
+    }
+    Ok(store
+        .unsatisfied_blockers(task.id)
+        .await?
+        .into_iter()
+        .map(|b| (short_id(b.id), b.title))
+        .collect())
 }
 
 /// How many other live tasks each task's reservations overlap (the cards' "overlaps N"
@@ -789,6 +854,7 @@ pub async fn card_fragment(
     let mut labels = Labels::load(&*state.store).await?;
     let ctx = CardCtx::of(&state);
     let mut card = card(&mut labels, ctx, &task).await?;
+    card.blocked_by = blocked_by_one(&*state.store, &task).await?;
     let marks = OverlapCounts::with_nudges(&state, Some(task.project_id), ctx.now).await?;
     card.overlaps = marks.of(task.id);
     card.nudge = marks.nudge(task.id);
@@ -892,6 +958,16 @@ pub struct ColumnView {
     /// Work requests awaiting approval: a lane above the cards of the Open column (empty
     /// elsewhere).
     pub requested: Vec<CardView>,
+    /// Open tasks with an unsatisfied `blocked-by` blocker: the Blocked lane below the
+    /// claimable cards of the Open column (empty elsewhere), capped like the column.
+    pub gated: Vec<CardView>,
+    /// Every task in the lane, shown or not (its count).
+    pub gated_total: usize,
+    /// The lane's "Show N more" and "Show top N" links (`?expand=blocked-by`).
+    pub gated_more: Option<MoreLink>,
+    pub gated_fewer: Option<MoreLink>,
+    /// The viewer expanded the lane (it renders uncapped, with "Show top N").
+    pub gated_expanded: bool,
     /// `Some` only for the Done column.
     pub done: Option<DoneHead>,
 }
@@ -912,8 +988,19 @@ pub(super) struct Expand {
     all: bool,
 }
 
-/// The columns `?expand=` may name, in board order (`delivering` is the Shipping column).
-const EXPANDABLE: [&str; 5] = ["open", "claimed", "blocked", "review", "delivering"];
+/// The columns `?expand=` may name, in board order (`delivering` is the Shipping column;
+/// `blocked-by` is the Open column's Blocked by other tasks lane).
+const EXPANDABLE: [&str; 6] = [
+    "open",
+    "blocked-by",
+    "claimed",
+    "blocked",
+    "review",
+    "delivering",
+];
+
+/// The `?expand=` key of the Open column's Blocked by other tasks lane.
+const GATED_LANE: &str = "blocked-by";
 
 fn expand_order(status: &str) -> Option<usize> {
     EXPANDABLE.iter().position(|c| *c == status)
@@ -1404,9 +1491,12 @@ async fn columns(
             // A delivering task with no stage column to sit in must never be invisible.
             tasks.extend(stages.stranded.iter().cloned());
         }
+        // One read of the blockers of every open card in the column.
+        let blocked_by = BlockedBy::load(&*state.store, &tasks).await?;
         let mut cards = Vec::with_capacity(tasks.len());
         for t in &tasks {
             let mut c = card(labels, ctx, t).await?;
+            c.blocked_by = blocked_by.of(t.id);
             c.compact = compact;
             c.urgent = urgent.contains(&t.id);
             c.overlaps = overlaps.of(t.id);
@@ -1418,6 +1508,9 @@ async fn columns(
         let total = cards.len();
         let key = status.as_str();
         let (mut more, mut fewer, mut expanded) = (None, None, false);
+        let mut gated = Vec::new();
+        let (mut gated_total, mut gated_more, mut gated_fewer, mut gated_expanded) =
+            (0, None, None, false);
         if let Some(d) = done.as_mut() {
             d.ack_all_label = if d.unseen > cards.len() as u64 {
                 format!("Ack {} shown", cards.len())
@@ -1433,6 +1526,11 @@ async fn columns(
                 .collect();
             ranked.sort_by_key(|(rank, _)| *rank);
             cards = ranked.into_iter().map(|(_, c)| c).collect();
+            // Open work its blockers gate sits apart, below what can be claimed now.
+            (gated, cards) = cards.into_iter().partition(|c| !c.blocked_by.is_empty());
+            gated_total = gated.len();
+            (gated_more, gated_fewer, gated_expanded) =
+                cap_cards(&mut gated, GATED_LANE, cap, expand, scope);
             (more, fewer, expanded) = cap_cards(&mut cards, key, cap, expand, scope);
         }
         let mut requested = Vec::new();
@@ -1473,6 +1571,11 @@ async fn columns(
             more,
             fewer,
             requested,
+            gated,
+            gated_total,
+            gated_more,
+            gated_fewer,
+            gated_expanded,
             done,
         });
     }
@@ -1783,6 +1886,11 @@ impl StageBoard {
             more,
             fewer,
             requested: Vec::new(),
+            gated: Vec::new(),
+            gated_total: 0,
+            gated_more: None,
+            gated_fewer: None,
+            gated_expanded: false,
             done: None,
         }))
     }
@@ -1830,6 +1938,11 @@ impl StageBoard {
                 fewer: None,
                 done: None,
                 requested: Vec::new(),
+                gated: Vec::new(),
+                gated_total: 0,
+                gated_more: None,
+                gated_fewer: None,
+                gated_expanded: false,
             });
         }
         Ok(out)
@@ -2434,6 +2547,7 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
     let mut labels = Labels::load(&*state.store).await?;
     let ctx = CardCtx::of(state);
     let mut card = card(&mut labels, ctx, &root).await?;
+    card.blocked_by = blocked_by_one(&*state.store, &root).await?;
     let marks = OverlapCounts::with_nudges(state, Some(root.project_id), ctx.now).await?;
     card.overlaps = marks.of(root.id);
     card.nudge = marks.nudge(root.id);
