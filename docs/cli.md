@@ -289,7 +289,9 @@ ones not found share a single `Not found` row), **Wake and handoff** (how idle C
 OpenCode sessions are woken, Codex's `multi_agent_v2`, the session-handoff driver) and
 **Usage** (reporting on or off, billing kind, last report). Every value starts with a state
 glyph and words: `✓` ok, `!` worth a look, `✗` a problem, `·` information. Under each problem
-is a `fix:` line with the one command that fixes it, and the last line sums up:
+is a `fix:` line with the one command that fixes it, and the last line sums up. Sections are
+separated by a blank line, and a long value wraps to the terminal's width (100 columns when
+piped), its continuation lines indented to the value column:
 
 ```text
 Axle status
@@ -299,19 +301,24 @@ Connection
   Reachable  ✓ yes (/readyz)
   Token      ✓ valid (laptop)
   Version    ✓ 0.1.13 (server and axl match)
+
 This machine
   Host  · laptop (system host name)
+
 Harnesses
   Claude Code  ✓ configured
   Codex        ✗ not configured
                fix: axl install --harness codex
   Not found    · Cursor, Grok Build, Kiro CLI
+
 Wake and handoff
   Handoff driver  · none (you type /clear)
+
 Usage
   Reporting    ✓ on
   Billing      · not reported yet
   Last report  · none sent yet
+
 Summary: ✗ 1 problem. Run the fix above.
 ```
 

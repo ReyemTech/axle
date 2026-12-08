@@ -96,14 +96,17 @@ impl StatusReport {
         }
     }
 
-    /// The screen as plain text: a title, the rows grouped into sections with aligned
-    /// `label  ✓ value` columns, `fix: <command>` under each problem, and a summary.
+    /// The screen as plain text: a title, the rows grouped into sections (a blank line
+    /// between them) with aligned `label  ✓ value` columns, values wrapped at
+    /// [`ui::PLAIN_WIDTH`] columns under the value column, `fix: <command>` under each
+    /// problem, and a summary.
     pub fn render(&self) -> String {
-        self.render_styled(false)
+        self.render_styled(false, ui::PLAIN_WIDTH)
     }
 
-    /// [`render`](Self::render), with ANSI styles when `color` (see [`super::ui`]).
-    pub fn render_styled(&self, color: bool) -> String {
+    /// [`render`](Self::render), with ANSI styles when `color` (see [`super::ui`]) and
+    /// values wrapped to `columns`.
+    pub fn render_styled(&self, color: bool, columns: usize) -> String {
         const TITLE: &str = "Axle status";
         let mut out = String::new();
         out.push_str(&ui::heading(TITLE, color));
@@ -111,6 +114,7 @@ impl StatusReport {
         let rule = "─".repeat(TITLE.chars().count());
         out.push_str(&ui::paint(&rule, ui::DIM, color));
         out.push('\n');
+        let mut first = true;
         for (i, name) in SECTIONS.iter().enumerate() {
             let mut rows: Vec<(String, &StatusLine)> = Vec::new();
             let mut absent: Vec<&str> = Vec::new();
@@ -141,6 +145,10 @@ impl StatusReport {
                 .chain(absent_row.as_ref().map(|r| r.label.chars().count()))
                 .max()
                 .unwrap_or(0);
+            if !first {
+                out.push('\n');
+            }
+            first = false;
             out.push_str(&ui::heading(name, color));
             out.push('\n');
             let all = rows
@@ -149,14 +157,21 @@ impl StatusReport {
                 .chain(absent_row.as_ref().map(|r| (r.label.as_str(), r)));
             for (shown, l) in all {
                 let pad = " ".repeat(width - shown.chars().count());
-                let value = ui::state(&redact(&l.value), l.kind, color);
+                // The value text starts after `  label  ✓ `; continuation lines line up there.
+                let column = 2 + width + 2 + 2;
+                let wrapped = ui::wrap(&redact(&l.value), columns.saturating_sub(column).max(20));
+                let value = ui::state(&wrapped[0], l.kind, color);
                 out.push_str(&format!("  {shown}{pad}  {value}\n"));
+                for more in &wrapped[1..] {
+                    out.push_str(&format!("{}{more}\n", " ".repeat(column)));
+                }
                 if let Some(fix) = &l.fix {
                     let indent = " ".repeat(2 + width + 2);
                     out.push_str(&format!("{indent}{}\n", ui::hint(&redact(fix), color)));
                 }
             }
         }
+        out.push('\n');
         out.push_str(&self.summary(color));
         out.push('\n');
         out
@@ -224,8 +239,9 @@ fn line(label: &str, value: impl Into<String>, fix: Option<String>) -> StatusLin
 }
 
 /// Checks everything and prints the screen to `env.out`, styled when `color` (the caller
-/// decides from the real stdout: [`ui::stdout_color`]).
-pub async fn run(env: &mut InstallEnv<'_>, color: bool) -> StatusReport {
+/// decides from the real stdout: [`ui::stdout_color`]), wrapped to `columns`
+/// ([`ui::stdout_width`]).
+pub async fn run(env: &mut InstallEnv<'_>, color: bool, columns: usize) -> StatusReport {
     let env_url = std::env::var("AXL_SERVER_URL").ok();
     let env_token = std::env::var("AXL_TOKEN").ok();
     let env_usage = std::env::var("AXL_USAGE").ok();
@@ -236,7 +252,7 @@ pub async fn run(env: &mut InstallEnv<'_>, color: bool) -> StatusReport {
         env_usage.as_deref(),
     )
     .await;
-    let _ = write!(env.out, "{}", report.render_styled(color));
+    let _ = write!(env.out, "{}", report.render_styled(color, columns));
     report
 }
 
@@ -984,7 +1000,14 @@ mod render_tests {
             ),
             line("Cursor", "not found", None),
             line("Grok Build", "not found", None),
-            line("Handoff driver", "none (you type /clear)", None),
+            line(
+                "Handoff driver",
+                "herdr pane w1:p2, usable; herdr is running here but its Claude hook \
+                 (herdr-agent-state.sh) is not installed: Axle cannot verify the pane and \
+                 will ask you to type /clear.",
+                None,
+            )
+            .kind(Kind::Warn),
             line("usage", "on", None).kind(Kind::Ok),
         ]);
         assert_eq!(
@@ -996,22 +1019,29 @@ Connection
   Server     · https://axle.example.com
   Reachable  ✓ yes (/readyz)
   Token      ✓ valid (laptop)
+
 This machine
   Host  · laptop (AXL_HOST)
+
 Harnesses
   Claude Code  ✓ configured
   Codex        ✗ not configured
                fix: axl install --harness codex
   Not found    · Cursor, Grok Build
+
 Wake and handoff
-  Handoff driver  · none (you type /clear)
+  Handoff driver  ! herdr pane w1:p2, usable; herdr is running here but its Claude hook
+                    (herdr-agent-state.sh) is not installed: Axle cannot verify the pane and will
+                    ask you to type /clear.
+
 Usage
   Reporting  ✓ on
-Summary: ✗ 1 problem. Run the fix above.
+
+Summary: ✗ 1 problem, 1 warning (marked !). Run the fix above.
 "
         );
         assert!(!r.render().contains('\x1b'));
-        let styled = r.render_styled(true);
+        let styled = r.render_styled(true, ui::PLAIN_WIDTH);
         assert!(styled.contains('\x1b'));
         assert_eq!(
             anstream::adapter::strip_str(&styled).to_string(),

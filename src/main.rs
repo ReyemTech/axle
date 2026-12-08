@@ -1300,7 +1300,12 @@ async fn status() -> ExitCode {
             login_hooks: axle::cli::LoginHooks::default(),
             now: time::OffsetDateTime::now_utc(),
         };
-        let report = axle::cli::status::run(&mut env, axle::cli::ui::stdout_color()).await;
+        let report = axle::cli::status::run(
+            &mut env,
+            axle::cli::ui::stdout_color(),
+            axle::cli::ui::stdout_width(),
+        )
+        .await;
         Ok::<_, Box<dyn std::error::Error>>(report.exit_code())
     };
     match run.await {

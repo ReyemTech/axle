@@ -36,6 +36,47 @@ pub fn stdout_is_tty() -> bool {
     std::io::stdout().is_terminal()
 }
 
+/// Columns to wrap the human screens at: the terminal's width when stdout is one, else
+/// [`PLAIN_WIDTH`].
+pub fn stdout_width() -> usize {
+    if !stdout_is_tty() {
+        return PLAIN_WIDTH;
+    }
+    // SAFETY: TIOCGWINSZ only fills the winsize struct passed to it.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+    if ok && ws.ws_col > 0 {
+        usize::from(ws.ws_col)
+    } else {
+        PLAIN_WIDTH
+    }
+}
+
+/// The wrap width when there is no terminal to measure (pipes, tests).
+pub const PLAIN_WIDTH: usize = 100;
+
+/// `text` split at spaces into lines of at most `width` characters; a word longer than
+/// `width` stays whole on its own line.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split(' ').filter(|w| !w.is_empty()) {
+        let len = cur.chars().count();
+        if len > 0 && len + 1 + word.chars().count() > width {
+            lines.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
 /// `text` in `style` when `color`, else as is.
 pub fn paint(text: &str, style: Style, color: bool) -> String {
     if color && !text.is_empty() {
@@ -114,6 +155,14 @@ mod tests {
         assert_eq!(state("valid", Kind::Ok, false), "✓ valid");
         assert_eq!(hint("axl login", false), "fix: axl login");
         assert_eq!(heading("Connection", false), "Connection");
+    }
+
+    #[test]
+    fn wraps_at_spaces_and_keeps_long_words_whole() {
+        assert_eq!(wrap("a bb ccc dddd", 6), ["a bb", "ccc", "dddd"]);
+        assert_eq!(wrap("short", 100), ["short"]);
+        assert_eq!(wrap("averylongword x", 4), ["averylongword", "x"]);
+        assert_eq!(wrap("", 10), [""]);
     }
 
     #[test]
