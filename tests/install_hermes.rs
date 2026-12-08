@@ -109,6 +109,16 @@ fn uninstall_keeps_a_preexisting_empty_hooks_mapping() {
 }
 
 #[test]
+fn refuses_four_space_event_indentation_without_rewriting_valid_config() {
+    let home = Temp::new();
+    let original = "model: gpt-4\nhooks:\n    post_llm_call:\n        - command: echo done\n";
+    home.write(".hermes/config.yaml", original);
+
+    assert!(hermes::plan_install(&home.0, Path::new(AXL), &Manifest::default()).is_err());
+    assert_eq!(home.read(".hermes/config.yaml"), original);
+}
+
+#[test]
 fn preserves_unrelated_hermes_config_and_refuses_to_replace_user_hook() {
     let home = Temp::new();
     let original = "model: gpt-4\nhooks:\n  post_llm_call:\n    - command: echo done\n";

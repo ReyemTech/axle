@@ -142,6 +142,16 @@ fn upsert(file: &Path, text: &str, axl: &str) -> Result<(String, bool, bool), Ed
                 && indent(lines[i]) == 0
         })
         .unwrap_or(lines.len());
+    let event_indent = (hooks_at + 1..hooks_end)
+        .find(|&i| !lines[i].trim().is_empty() && !lines[i].trim_start().starts_with('#'))
+        .map(|i| indent(lines[i]));
+    if event_indent.is_some_and(|indent| indent != 2) {
+        return Err(manual(
+            file,
+            axl,
+            "the `hooks` mapping uses an unsupported event-key indentation",
+        ));
+    }
     let events: Vec<usize> = (hooks_at + 1..hooks_end)
         .filter(|&i| indent(lines[i]) == 2 && starts_with_yaml_key(lines[i], "pre_llm_call"))
         .collect();
