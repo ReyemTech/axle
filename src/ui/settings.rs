@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use super::SessionCtx;
 use super::views::{Pulse, UiError, UiResult, html, line_colours, pulse_counts};
 use crate::domain::{Project, ProjectId};
+use crate::events::Event;
 use crate::http::AppState;
 use crate::service::settings::{self, SettingsError};
 use crate::settings::{
@@ -546,9 +547,15 @@ pub async fn set_setting(
     let spec = crate::settings::check_key(scope, key)
         .map_err(|e| write_error(SettingsError::Invalid(e)))?;
     let value = form_value(spec.kind, &form)?;
-    settings::set(&*state.store, state.clock.now(), scope, spec.key, &value)
+    let changed = settings::set(&*state.store, state.clock.now(), scope, spec.key, &value)
         .await
         .map_err(write_error)?;
+    if changed {
+        state
+            .bus
+            .emit(Event::settings_changed(scope, spec.key))
+            .await;
+    }
     Ok(Redirect::to(&back(scope, spec.key)).into_response())
 }
 
@@ -559,8 +566,11 @@ pub async fn reset_setting(
 ) -> UiResult<Response> {
     let (scope, _) = scope_of(&state, form.get("scope").map(String::as_str)).await?;
     let key = form.get("key").map(String::as_str).unwrap_or_default();
-    settings::reset(&*state.store, state.clock.now(), scope, key)
+    let changed = settings::reset(&*state.store, state.clock.now(), scope, key)
         .await
         .map_err(write_error)?;
+    if changed {
+        state.bus.emit(Event::settings_changed(scope, key)).await;
+    }
     Ok(Redirect::to(&back(scope, key)).into_response())
 }

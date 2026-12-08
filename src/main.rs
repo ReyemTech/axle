@@ -853,6 +853,11 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
         .handoff
         .clone()
         .spawn_subscriber(&state.bus, state.shutdown.clone());
+    axle::service::settings::spawn_cache_subscriber(
+        state.cache.clone(),
+        &state.bus,
+        state.shutdown.clone(),
+    );
     state.autonomy.clone().spawn_ticker(state.shutdown.clone());
     start_github_poller(&state);
     let metrics = match state.config.metrics_bind {

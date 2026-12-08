@@ -48,6 +48,13 @@ the next request, with no restart, and agents read them with
 `done.auto_ack_days` setting; the deprecated `AXL_DONE_AUTO_ACK_DAYS` only changes its built-in
 default.
 
+**Settings are cached for up to 30 seconds.** The server keeps the settings it read for 30
+seconds (and each machine's harness limit readings for 60). A change made through the server
+(the Settings page, an autonomy kill switch) clears its cache at once, so it applies on the
+next request. A change the server does not make itself, such as an edit of the `settings`
+table in the database or a write by another server process on the same database, takes
+effect within 30 seconds, with no restart.
+
 **Quiet hours use the server's local time.** The `work.quiet_hours` ranges are read in the
 time zone of the machine `axl serve` runs on, daylight saving included: set `TZ` (for example
 `TZ=Europe/Berlin`) in the server's environment to choose it. With `TZ` unset a container
@@ -233,7 +240,7 @@ fails, the scrape still answers `200` with the last values it had, and
 | `axl_github_cycle_requests` | gauge | | Requests the poller's last cycle sent, `304`s included. |
 | `axl_github_cycle_deferred` | gauge | | Planned reads the poller's last cycle had no budget for; they go first in the next. |
 | `axl_github_rate_limit_remaining` | gauge | | GitHub's `x-ratelimit-remaining` on the poller's last response that carried it. Absent until the first one. |
-| `axl_store_query_seconds` | histogram, buckets 0.5 ms, 1 ms, 2.5 ms, 10 ms, 50 ms, 250 ms, 1 s, 2.5 s | `method` (a `Store` method name, such as `claim_task` or `metrics_counts`) | How long each database operation took, failed ones included. A method appears after its first call. With about 190 methods × 8 buckets (plus `+Inf`, `_sum` and `_count`), this is the largest family: up to about 2,100 series once every method has run. |
+| `axl_store_query_seconds` | histogram, buckets 0.5 ms, 1 ms, 2.5 ms, 10 ms, 50 ms, 250 ms, 1 s, 2.5 s | `method` (a `Store` method name, such as `claim_task` or `metrics_counts`) | How long each database operation took, failed ones included. Settings and a machine's `account_limits` served from the server's short-lived cache are not database operations and are not counted. A method appears after its first call. With about 190 methods × 8 buckets (plus `+Inf`, `_sum` and `_count`), this is the largest family: up to about 2,100 series once every method has run. |
 | `axl_tick_seconds` | histogram, buckets 1 ms, 5 ms, 25 ms, 100 ms, 500 ms, 2.5 s, 10 s, 30 s | `loop` (`wake`, `autonomy`, `handoff`, `github_poller`) | How long each pass of a background loop took: the wake ticker (every 15 s), the autonomy pass (every 30 s; a pass skipped because one is still running is not timed), the handoff ticker (every 15 s) and a GitHub poller cycle. A loop appears after its first pass. |
 | `axl_db_pool_connections` | gauge | `state` (`in_use`, `idle`) | Connections the database pool holds at the scrape: checked out by an operation, or idle. Read from the pool at every scrape, with no query. Their sum stays at or below `AXL_DB_POOL_SIZE` (sqlx's default of 10 when unset); `in_use` at the cap with a rising `axl_db_pool_acquire_seconds` means operations queue for a connection. |
 | `axl_db_pool_acquire_seconds` | histogram, buckets 0.1 ms, 0.5 ms, 1 ms, 5 ms, 25 ms, 100 ms, 500 ms, 1 s, 5 s | | How long each database operation waited for a pool connection, before its first statement. It does not include a transaction's `BEGIN`, nor SQLite's wait for its write lock (that shows in `axl_store_query_seconds`). |

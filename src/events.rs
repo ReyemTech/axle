@@ -16,6 +16,7 @@ use crate::domain::{
     PaneDriver, ProjectId, RequestState, SessionId, TaskEventKind, TaskId, TaskStatus, WakeOutcome,
     WakeTrigger,
 };
+use crate::settings::SettingScope;
 use crate::store::{Store, StoreResult};
 
 /// Events buffered per subscriber before it starts lagging.
@@ -132,9 +133,22 @@ pub enum Event {
         /// Unique to this request (`reset-<uuid>`), so a bridge acts on it once.
         id: String,
     },
+    /// The human set or reset a setting. Each process clears its settings cache on it (see
+    /// `service::settings::spawn_cache_subscriber`); no page or agent stream gets it.
+    /// `scope` is the settings scope as stored: `user` or a project id. Last of the
+    /// variants, so the untagged payload `{scope, key}` never shadows an older one.
+    SettingsChanged { scope: String, key: String },
 }
 
 impl Event {
+    /// `SettingsChanged` for `key` in `scope`.
+    pub fn settings_changed(scope: SettingScope, key: &str) -> Self {
+        Event::SettingsChanged {
+            scope: scope.db_key(),
+            key: key.to_string(),
+        }
+    }
+
     /// The variant name: the SSE `event:` field and the outbox `kind`.
     pub fn name(&self) -> &'static str {
         match self {
@@ -152,6 +166,7 @@ impl Event {
             Event::DeliveryHealthChanged { .. } => "DeliveryHealthChanged",
             Event::HandoffChanged { .. } => "HandoffChanged",
             Event::ResetRequested { .. } => "ResetRequested",
+            Event::SettingsChanged { .. } => "SettingsChanged",
         }
     }
 
@@ -172,6 +187,10 @@ impl Event {
             }
             Event::ProjectMerged { into, .. } => Some(into),
             Event::HandoffChanged { project_id, .. } => Some(project_id),
+            Event::SettingsChanged { ref scope, .. } => match SettingScope::from_db(scope) {
+                Ok(SettingScope::Project(p)) => Some(p),
+                Ok(SettingScope::User) | Err(_) => None,
+            },
             Event::HumanArchived { .. }
             | Event::EnrollmentChanged { .. }
             | Event::WakeRequested { .. }
@@ -351,6 +370,36 @@ mod tests {
         })
         .unwrap();
         assert_eq!(v["state"], "queued");
+    }
+
+    #[test]
+    fn settings_changes_round_trip_and_name_their_project() {
+        let project = ProjectId::new();
+        for (scope, project_id) in [
+            (SettingScope::User, None),
+            (SettingScope::Project(project), Some(project)),
+        ] {
+            let e = Event::settings_changed(scope, "work.autonomy");
+            assert_eq!(e.name(), "SettingsChanged");
+            assert_eq!(e.project_id(), project_id);
+            let v = serde_json::to_value(&e).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({"scope": scope.db_key(), "key": "work.autonomy"})
+            );
+            assert_eq!(serde_json::from_value::<Event>(v).unwrap(), e);
+            assert_eq!(
+                serde_json::from_str::<Event>(&e.clone().into_sse_data()).unwrap(),
+                e
+            );
+        }
+        // The variant before it with a `scope` field still reads as itself.
+        let health = Event::DeliveryHealthChanged {
+            scope: "token".into(),
+            state: "ok".into(),
+        };
+        let v = serde_json::to_value(&health).unwrap();
+        assert_eq!(serde_json::from_value::<Event>(v).unwrap(), health);
     }
 
     #[test]

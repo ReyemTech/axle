@@ -4,6 +4,11 @@
 //! Each method is a one-line delegate whose label is the trait method's name; the trait is
 //! implemented in full (no default method left to fall through), so a new trait method that
 //! is not delegated here does not compile.
+//!
+//! With a [`StoreCache`] (`with_cache`, which `AppState::new` sets), it also serves the
+//! settings and per-host `account_limits` reads from the cache and clears it after the
+//! writes that change them. A cache hit is not a query, so it is not timed: the histogram
+//! counts only the reads that reached the database.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -12,6 +17,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use time::{Duration, OffsetDateTime};
 
+use super::cache::StoreCache;
 use super::*;
 use crate::domain::*;
 use crate::metrics::Metrics;
@@ -21,6 +27,7 @@ use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 pub struct MeteredStore {
     inner: Arc<dyn Store>,
     metrics: Arc<Metrics>,
+    cache: Option<Arc<StoreCache>>,
 }
 
 impl MeteredStore {
@@ -29,7 +36,29 @@ impl MeteredStore {
     pub fn new(inner: Arc<dyn Store>, metrics: Arc<Metrics>) -> Self {
         let observer = metrics.clone();
         inner.observe_pool_acquire(Arc::new(move |waited| observer.pool_acquire(waited)));
-        Self { inner, metrics }
+        Self {
+            inner,
+            metrics,
+            cache: None,
+        }
+    }
+
+    /// Serves settings and `account_limits` reads from `cache` (see the module docs).
+    pub fn with_cache(mut self, cache: Arc<StoreCache>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    fn clear_settings(&self) {
+        if let Some(c) = &self.cache {
+            c.clear_settings();
+        }
+    }
+
+    fn clear_limits(&self) {
+        if let Some(c) = &self.cache {
+            c.clear_limits();
+        }
     }
 
     /// Runs `call` and records its duration under `method`, whether it failed or not.
@@ -272,11 +301,15 @@ impl Store for MeteredStore {
         display_name: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Adoption> {
-        self.timed(
-            "adopt_project",
-            self.inner.adopt_project(id, display_name, now),
-        )
-        .await
+        // A merge carries the folded project's settings to the survivor.
+        let out = self
+            .timed(
+                "adopt_project",
+                self.inner.adopt_project(id, display_name, now),
+            )
+            .await;
+        self.clear_settings();
+        out
     }
 
     async fn upsert_agent(
@@ -1111,13 +1144,30 @@ impl Store for MeteredStore {
     // ---- limits ----
 
     async fn record_account_limits(&self, r: &LimitReport) -> StoreResult<u32> {
-        self.timed("record_account_limits", self.inner.record_account_limits(r))
-            .await
+        let out = self
+            .timed("record_account_limits", self.inner.record_account_limits(r))
+            .await;
+        self.clear_limits();
+        out
     }
 
+    /// One host's rows come from the cache; every host's (`None`, the metrics scrape) are
+    /// always read.
     async fn account_limits(&self, host: Option<&str>) -> StoreResult<Vec<AccountLimit>> {
-        self.timed("account_limits", self.inner.account_limits(host))
-            .await
+        let (Some(cache), Some(host)) = (&self.cache, host) else {
+            return self
+                .timed("account_limits", self.inner.account_limits(host))
+                .await;
+        };
+        let ticket = match cache.limits(host) {
+            Ok(rows) => return Ok(rows),
+            Err(ticket) => ticket,
+        };
+        let rows = self
+            .timed("account_limits", self.inner.account_limits(Some(host)))
+            .await?;
+        cache.put_limits(host, rows.clone(), ticket);
+        Ok(rows)
     }
 
     async fn session_accounts(
@@ -1129,11 +1179,14 @@ impl Store for MeteredStore {
     }
 
     async fn sweep_account_limits(&self, before: OffsetDateTime) -> StoreResult<u64> {
-        self.timed(
-            "sweep_account_limits",
-            self.inner.sweep_account_limits(before),
-        )
-        .await
+        let out = self
+            .timed(
+                "sweep_account_limits",
+                self.inner.sweep_account_limits(before),
+            )
+            .await;
+        self.clear_limits();
+        out
     }
 
     // ---- metrics ----
@@ -1181,8 +1234,12 @@ impl Store for MeteredStore {
         plan: &archive::ImportPlan,
         source: &mut dyn archive::ArchiveSource,
     ) -> StoreResult<archive::ImportOutcome> {
-        self.timed("archive_import", self.inner.archive_import(plan, source))
-            .await
+        let out = self
+            .timed("archive_import", self.inner.archive_import(plan, source))
+            .await;
+        self.clear_settings();
+        self.clear_limits();
+        out
     }
 
     async fn get_project_delivery(
@@ -1369,12 +1426,35 @@ impl Store for MeteredStore {
     }
 
     async fn list_settings(&self, scope: SettingScope) -> StoreResult<Vec<StoredSetting>> {
-        self.timed("list_settings", self.inner.list_settings(scope))
-            .await
+        let Some(cache) = &self.cache else {
+            return self
+                .timed("list_settings", self.inner.list_settings(scope))
+                .await;
+        };
+        let ticket = match cache.settings(scope) {
+            Ok(rows) => return Ok(rows),
+            Err(ticket) => ticket,
+        };
+        let rows = self
+            .timed("list_settings", self.inner.list_settings(scope))
+            .await?;
+        cache.put_settings(scope, rows.clone(), ticket);
+        Ok(rows)
     }
 
     async fn all_settings(&self) -> StoreResult<Vec<(SettingScope, StoredSetting)>> {
-        self.timed("all_settings", self.inner.all_settings()).await
+        let Some(cache) = &self.cache else {
+            return self.timed("all_settings", self.inner.all_settings()).await;
+        };
+        let ticket = match cache.all_settings() {
+            Ok(rows) => return Ok(rows),
+            Err(ticket) => ticket,
+        };
+        let rows = self
+            .timed("all_settings", self.inner.all_settings())
+            .await?;
+        cache.put_all_settings(rows.clone(), ticket);
+        Ok(rows)
     }
 
     async fn put_setting(
@@ -1385,11 +1465,14 @@ impl Store for MeteredStore {
         by: &str,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
-        self.timed(
-            "put_setting",
-            self.inner.put_setting(scope, key, value, by, now),
-        )
-        .await
+        let out = self
+            .timed(
+                "put_setting",
+                self.inner.put_setting(scope, key, value, by, now),
+            )
+            .await;
+        self.clear_settings();
+        out
     }
 
     async fn setting_events(

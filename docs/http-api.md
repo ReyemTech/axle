@@ -996,8 +996,9 @@ data: {"id":"01a21e49-812d-71b1-a958-8ed6820c5bc3","to":{"kind":"project","id":"
 | `ProjectMerged` | `from`, `into` (project ids) | Its home project was a local project the owner just merged into `into` ([adopting a git remote](concepts.md#adopting-a-git-remote)). The stream now follows the session's surviving agent and project; re-read the inbox. |
 | `Lagged` | the number of dropped events | The subscriber fell behind. Re-read the inbox and tasks. The server re-resolves the session's agent and project, so the stream keeps following them even if a dropped event was a `ProjectMerged`. |
 
-Axle also publishes `WakeResult`, `RequestCreated`, `RequestDecided` and
-`DeliveryHealthChanged` (the GitHub source's health) on its internal
+Axle also publishes `WakeResult`, `RequestCreated`, `RequestDecided`,
+`DeliveryHealthChanged` (the GitHub source's health) and `SettingsChanged` (`scope`: `user`
+or a project id, and `key`; the server clears its settings cache on it) on its internal
 bus. They drive the web UI's live updates and are never sent to an agent stream.
 
 The stream sends keep-alive comments and ends when the server shuts down. There is no

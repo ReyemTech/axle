@@ -704,3 +704,57 @@ async fn settings_page_labels_handoff() {
             .contains("Hand off after each finished task (needs herdr or tmux)")
     );
 }
+
+#[tokio::test]
+async fn a_saved_or_reset_setting_is_published_and_read_back_at_once() {
+    use axle::events::Event;
+    let app = app().await;
+    let mut events = app.state.bus.subscribe();
+    async fn cap(store: &dyn axle::store::Store) -> usize {
+        axle::service::settings::effective(store, None)
+            .await
+            .unwrap()
+            .board_column_cap()
+    }
+    assert_eq!(cap(&*app.state.store).await, 12);
+    let saved = app
+        .post(
+            "/ui/settings/set",
+            &[
+                ("scope", "user"),
+                ("key", "ui.board_column_cap"),
+                ("value", "20"),
+            ],
+            true,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.body);
+    assert_eq!(cap(&*app.state.store).await, 20);
+    let changed = Event::SettingsChanged {
+        scope: "user".into(),
+        key: "ui.board_column_cap".into(),
+    };
+    assert_eq!(events.try_recv().unwrap(), changed);
+    // Saving the same value changes nothing, so nothing is published.
+    app.post(
+        "/ui/settings/set",
+        &[
+            ("scope", "user"),
+            ("key", "ui.board_column_cap"),
+            ("value", "20"),
+        ],
+        true,
+    )
+    .await;
+    assert!(events.try_recv().is_err());
+    let reset = app
+        .post(
+            "/ui/settings/reset",
+            &[("scope", "user"), ("key", "ui.board_column_cap")],
+            true,
+        )
+        .await;
+    assert_eq!(reset.status, StatusCode::SEE_OTHER, "{}", reset.body);
+    assert_eq!(cap(&*app.state.store).await, 12);
+    assert_eq!(events.try_recv().unwrap(), changed);
+}

@@ -43,6 +43,9 @@ use crate::usage::prices::PriceTable;
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<dyn Store>,
+    /// The settings and `account_limits` reads `store` reuses (`store::cache`);
+    /// `service::settings::spawn_cache_subscriber` clears it on `SettingsChanged`.
+    pub cache: Arc<crate::store::cache::StoreCache>,
     pub clock: Arc<dyn Clock>,
     pub config: Arc<ServerConfig>,
     pub bus: EventBus,
@@ -189,10 +192,11 @@ impl AppState {
     /// metrics listener is configured: the cost is a clock read and an atomic add).
     pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, config: ServerConfig) -> Self {
         let metrics = Arc::new(crate::metrics::Metrics::new());
-        let store: Arc<dyn Store> = Arc::new(crate::store::metered::MeteredStore::new(
-            store,
-            metrics.clone(),
-        ));
+        let cache = Arc::new(crate::store::cache::StoreCache::new(clock.clone()));
+        let store: Arc<dyn Store> = Arc::new(
+            crate::store::metered::MeteredStore::new(store, metrics.clone())
+                .with_cache(cache.clone()),
+        );
         let bus = EventBus::new(store.clone(), clock.clone());
         let wake = Arc::new(
             WakeService::new(store.clone(), clock.clone(), &config)
@@ -216,6 +220,7 @@ impl AppState {
         );
         let autonomy = Arc::new(
             crate::service::autonomy::AutonomyService::new(store.clone(), clock.clone(), &config)
+                .with_events(bus.clone())
                 .with_wake(wake.clone())
                 .with_tasks(tasks.clone())
                 .with_metrics(metrics.clone()),
@@ -281,6 +286,7 @@ impl AppState {
             metrics,
             config: Arc::new(config),
             store,
+            cache,
             clock,
         };
         match github {
@@ -318,7 +324,8 @@ impl AppState {
     /// error is returned. For an embedder that drives a scope's loops itself instead of
     /// spawning their tickers: call it at `WakeService::next_due`, and at least every
     /// `service::wake::TICK`. The handoff bus subscriber (`HandoffService::spawn_subscriber`)
-    /// is event-driven, not a timer, so it is not part of this.
+    /// and the settings cache's (`service::settings::spawn_cache_subscriber`) are
+    /// event-driven, not timers, so they are not part of this.
     pub async fn tick_once(&self) -> Result<(), crate::store::StoreError> {
         let wake = self.wake.tick().await;
         let handoff = self.handoff.tick().await;

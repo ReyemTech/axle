@@ -63,7 +63,9 @@ async fn fx_with_api(merge_token: Option<&str>, ghes: bool) -> Fx {
         _ => None,
     })
     .unwrap();
-    let state = AppState::new(store.clone(), clock.clone(), config);
+    let state = AppState::new(store, clock.clone(), config);
+    // The server's own store, so the tests' writes reach its settings cache.
+    let store = state.store.clone();
     let (tok, _) = state.auth.create("test").await.unwrap();
     let owner = IdentityService::resolve(
         &*store,

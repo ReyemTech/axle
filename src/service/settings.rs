@@ -1,14 +1,24 @@
 //! Settings: resolving the effective values (for the UI, `settings_get`, `whoami` and
 //! `GET /v1/settings`) and the human's writes. Agents only ever read; the UI is the one
 //! writer.
+//!
+//! Reads go through `AppState`'s store, which reuses them for up to `store::cache::
+//! SETTINGS_TTL` (30 s) and drops them after each write in this process, so a change made
+//! here is seen at once and one made elsewhere (another replica, the database directly)
+//! within 30 s. Callers that write publish `Event::SettingsChanged`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::domain::ProjectId;
+use crate::events::{Event, EventBus};
+use crate::http::Shutdown;
 use crate::settings::{Effective, SettingError, SettingScope, StoredSetting, check, check_key};
+use crate::store::cache::StoreCache;
 use crate::store::{AttentionThresholds, DoneFilter, Store, StoreError, TaskFilter};
 
 /// Who the UI's writes are recorded as.
@@ -46,6 +56,33 @@ pub async fn effective_or_defaults(store: &dyn Store, project: Option<ProjectId>
             Effective::defaults()
         }
     }
+}
+
+/// Clears `cache`'s settings on every `SettingsChanged` on `bus` until `shutdown` fires; a
+/// lagged subscriber clears them too (it may have missed one). A write in this process has
+/// already cleared them in the store; this covers the events that report writes it did not
+/// make (a relay from another replica), and the TTL covers the rest.
+pub fn spawn_cache_subscriber(
+    cache: Arc<StoreCache>,
+    bus: &EventBus,
+    shutdown: Shutdown,
+) -> tokio::task::JoinHandle<()> {
+    let mut rx = bus.subscribe();
+    tokio::spawn(async move {
+        loop {
+            let next = tokio::select! {
+                next = rx.recv() => next,
+                () = shutdown.wait() => break,
+            };
+            match next {
+                Ok(Event::SettingsChanged { .. }) | Err(RecvError::Lagged(_)) => {
+                    cache.clear_settings();
+                }
+                Ok(_) => {}
+                Err(RecvError::Closed) => break,
+            }
+        }
+    })
 }
 
 /// Validates and stores `value` for `key` in `scope`. Returns whether it changed.
