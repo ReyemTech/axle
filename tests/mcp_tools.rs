@@ -1369,6 +1369,60 @@ store_matrix!(
     }
 );
 
+store_matrix!(a_cyclic_link_refuses_the_whole_task_update, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let me = server.agent("mac", "claude-code").await;
+    let id = |v: Value| v["id"].as_str().unwrap().to_string();
+    let a = id(ok(&me, "task_create", json!({"title": "A", "body": ""})).await);
+    let c = id(ok(
+        &me,
+        "task_create",
+        json!({"title": "C", "body": "", "blocked_by": [a]}),
+    )
+    .await);
+    let b = id(ok(
+        &me,
+        "task_create",
+        json!({"title": "B", "body": "", "blocked_by": [c]}),
+    )
+    .await);
+    ok(&me, "task_claim", json!({"id": a})).await;
+    let before = ok(&me, "task_get", json!({"id": a})).await["task"].clone();
+    assert_eq!(before["status"], "claimed");
+
+    // Blocked on the human plus "A blocked-by B" (A -> B -> C -> A): refused whole.
+    let (is_error, text) = call(
+        &me,
+        "task_update",
+        json!({"id": a, "status": "blocked", "reason": "need a call",
+                   "waiting_on": {"human": true},
+                   "related": [{"id": b, "kind": "blocked-by"}]}),
+    )
+    .await;
+    assert!(is_error && text.contains("would make a cycle"), "{text}");
+    let after = ok(&me, "task_get", json!({"id": a})).await["task"].clone();
+    assert_eq!(after, before, "nothing of the update was written");
+
+    // A title and body edit with the alias from B's side ("B blocks A"): refused whole.
+    let (is_error, text) = call(
+        &me,
+        "task_update",
+        json!({"id": b, "title": "B renamed", "body": "new body",
+                   "related": [{"id": a, "kind": "blocks"}]}),
+    )
+    .await;
+    assert!(is_error && text.contains("would make a cycle"), "{text}");
+    let detail = ok(&me, "task_get", json!({"id": b})).await;
+    let title = detail["task"]["title"].as_str().unwrap();
+    assert!(title.contains("] B (") || title.contains(" B "), "{title}");
+    assert!(!title.contains("renamed"), "{title}");
+    let detail = ok(&me, "task_get", json!({"id": a})).await;
+    assert_eq!(detail["blocked_by"], json!([]), "no link written");
+    me.cancel().await.unwrap();
+});
+
 store_matrix!(blocked_by_via_mcp, |store: Arc<dyn Store>| async move {
     let server = start(store).await;
     let creator = server.agent("mac", "claude-code").await;
