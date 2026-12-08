@@ -9,6 +9,7 @@ use crate::domain::{
     TaskStatus, TokenId, WakeTrigger,
 };
 use crate::events::{Event, EventBus, TaskAudience};
+use crate::service::throttle::SessionThrottle;
 use crate::service::wake::WakeService;
 use crate::store::{Store, TaskFilter, Unblocked};
 
@@ -21,6 +22,8 @@ pub(crate) struct Notifier {
     events: Option<EventBus>,
     /// Wakes a parent's owner after its thread gets a child note.
     wake: Option<Arc<WakeService>>,
+    /// Told when a change leaves a task leased to a session (see `changed`).
+    throttle: Option<Arc<SessionThrottle>>,
 }
 
 impl Notifier {
@@ -34,7 +37,15 @@ impl Notifier {
             clock,
             events,
             wake: None,
+            throttle: None,
         }
+    }
+
+    /// Resets the renewal throttle of every session a published change leaves holding a
+    /// lease (see `changed`).
+    pub(crate) fn with_throttle(mut self, throttle: Option<Arc<SessionThrottle>>) -> Self {
+        self.throttle = throttle;
+        self
     }
 
     /// Wakes the session holding a parent task after each child note posted to its thread.
@@ -44,6 +55,18 @@ impl Notifier {
     }
 
     pub(crate) async fn changed(&self, task: &Task, kind: TaskEventKind) {
+        // Every change that hands a session a lease is published here: a claim, a takeover,
+        // an approved plan, a new parent, a reopen back to `claimed`, and a dependent that
+        // a finished task (or a satisfied blocker) gives back to its live owner. That
+        // session's next request renews, so a short lease taken just after a "holds
+        // nothing" check is not left waiting out the throttle.
+        if let Some(throttle) = &self.throttle
+            && let Some(session) = task.owner_session_id
+            && matches!(task.status, TaskStatus::Claimed | TaskStatus::Planning)
+            && task.lease_expires_at.is_some()
+        {
+            throttle.leases_changed(session);
+        }
         // A task that closes with a PR still open ends that PR's overlaps (its `pr`
         // reservations are live only while the task is open), recorded once here.
         if matches!(

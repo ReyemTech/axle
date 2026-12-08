@@ -21,6 +21,7 @@ use crate::events::{Event, EventBus};
 use crate::service::announce::Notifier;
 use crate::service::identity::{IdentityError, NAME_MAX, Resolved, check_label};
 use crate::service::messages::{MessageError, SUBJECT_MAX, check_body, check_subject};
+use crate::service::throttle::SessionThrottle;
 use crate::service::wake::guards::{
     self, DEDUPE_WINDOW, GuardError, Lineage, PENDING_PER_PROJECT, REQUESTS_PER_HOUR,
 };
@@ -604,6 +605,8 @@ pub struct TaskService {
     wake: Option<Arc<WakeService>>,
     /// Deepest allowed chain of work requests (`AXL_WAKE_MAX_DEPTH`).
     wake_max_depth: u32,
+    /// When the request path's lease renewal is due (`renew_if_due`); told about claims.
+    throttle: Arc<SessionThrottle>,
 }
 
 /// How far back a requester's requests count toward `REQUESTS_PER_HOUR`.
@@ -801,6 +804,7 @@ impl TaskService {
         presence_stale: Duration,
     ) -> Self {
         Self {
+            throttle: Arc::new(SessionThrottle::new(clock.clone())),
             store,
             clock,
             lease_ttl,
@@ -810,6 +814,17 @@ impl TaskService {
             wake: None,
             wake_max_depth: DEFAULT_WAKE_MAX_DEPTH,
         }
+    }
+
+    /// Shares `throttle` with the request path (`AppState` holds the same one).
+    pub fn with_throttle(mut self, throttle: Arc<SessionThrottle>) -> Self {
+        self.throttle = throttle;
+        self
+    }
+
+    /// The throttle `renew_if_due` consults.
+    pub fn throttle(&self) -> &Arc<SessionThrottle> {
+        &self.throttle
     }
 
     /// Routes auto-started and approved work requests through `wake`.
@@ -3163,17 +3178,67 @@ impl TaskService {
     /// only while the session made a tool call within `idle_renew_cap`. Returns how many
     /// leases were extended.
     pub async fn renew_by_heartbeat(&self, session: SessionId) -> Result<u64, TaskError> {
+        Ok(self.renew_unless_idle(session).await?.unwrap_or(0))
+    }
+
+    /// `renew_by_heartbeat`, saying when nothing was renewed because of the idle cap (or an
+    /// unknown session): `None` then, else how many leases were extended.
+    async fn renew_unless_idle(&self, session: SessionId) -> Result<Option<u64>, TaskError> {
         let Some(s) = self.store.get_session(session).await? else {
-            return Ok(0);
+            return Ok(None);
         };
         let now = self.clock.now();
         if now - s.last_tool_call_at > self.idle_renew_cap {
-            return Ok(0);
+            return Ok(None);
         }
-        Ok(self
-            .store
-            .extend_session_leases(session, now, self.lease_ttl)
-            .await?)
+        Ok(Some(
+            self.store
+                .extend_session_leases(session, now, self.lease_ttl)
+                .await?,
+        ))
+    }
+
+    /// `renew_by_heartbeat` for the request path (tool calls, hook activity, heartbeats), at
+    /// most as often as the session's throttle allows: every `RENEW_EVERY`, or a quarter of
+    /// its shortest live lease TTL if that is sooner. A session that holds no live lease is
+    /// checked with a read and never written. A claim through this service makes the next
+    /// renewal due at once (see `changed`), and `renew_for_resume` is never throttled.
+    ///
+    /// A check the idle cap refused (a heartbeat-only session) does not use the slot: the
+    /// session's next request checks again, so activity after a long idle spell renews at
+    /// once instead of waiting out the interval with a lease about to lapse. Heartbeats
+    /// alone still never renew past the cap.
+    pub async fn renew_if_due(&self, session: SessionId) -> Result<u64, TaskError> {
+        let Some(ticket) = self.throttle.renewal_due(session) else {
+            return Ok(0);
+        };
+        let renewed = async {
+            let now = self.clock.now();
+            let shortest = self
+                .store
+                .shortest_live_lease(session, now, self.lease_ttl)
+                .await?;
+            let n = match shortest {
+                Some(_) => self.renew_unless_idle(session).await?,
+                None => Some(0),
+            };
+            Ok::<_, TaskError>((n, shortest))
+        }
+        .await;
+        match renewed {
+            Ok((Some(n), shortest)) => {
+                self.throttle.renewed(session, ticket, shortest);
+                Ok(n)
+            }
+            Ok((None, _)) => {
+                self.throttle.leases_changed(session);
+                Ok(0)
+            }
+            Err(e) => {
+                self.throttle.leases_changed(session);
+                Err(e)
+            }
+        }
     }
 
     /// Records the caller's workspace on every task its session holds (automatic capture, on
@@ -3450,6 +3515,7 @@ impl TaskService {
         held: &[Task],
     ) -> Result<Vec<(Task, ResumeLease)>, TaskError> {
         let now = self.clock.now();
+        self.throttle.leases_changed(caller.session.id);
         self.store
             .extend_session_leases(caller.session.id, now, self.lease_ttl)
             .await?;
@@ -3766,6 +3832,7 @@ impl TaskService {
     fn notifier(&self) -> Notifier {
         Notifier::new(self.store.clone(), self.clock.clone(), self.events.clone())
             .with_wake(self.wake.clone())
+            .with_throttle(Some(self.throttle.clone()))
     }
 
     fn claim_request(&self, caller: &Resolved) -> ClaimRequest {

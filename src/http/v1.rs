@@ -671,6 +671,8 @@ async fn register(
     if let Err(e) = state.handoff.on_register(&r, req.harness_pid).await {
         eprintln!("axl: handoff re-key at register failed: {e}");
     }
+    // A (re)registered session may have just taken over work: its next request writes.
+    state.throttle.forget(r.session.id);
     Ok(Json(RegisterResponse {
         session_id: r.session.id,
         agent_id: r.agent.id,
@@ -833,14 +835,9 @@ async fn heartbeat(
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
     let r = session_for(&state, token, req.session_id).await?;
+    // Presence is written at most every 30 s per session, the bridge's own beat.
     state
-        .store
-        .touch_heartbeat(r.session.id, state.clock.now())
-        .await
-        .map_err(ApiError::internal)?;
-    state
-        .tasks
-        .renew_by_heartbeat(r.session.id)
+        .record_heartbeat(r.session.id)
         .await
         .map_err(ApiError::internal)?;
     // After the touch, so an idle report can place queued work on this (now live) session.
@@ -940,13 +937,7 @@ async fn activity(
 ) -> Result<StatusCode, ApiError> {
     let r = session_for(&state, token, req.session_id).await?;
     state
-        .store
-        .touch_tool_call(r.session.id, state.clock.now())
-        .await
-        .map_err(ApiError::internal)?;
-    state
-        .tasks
-        .renew_by_heartbeat(r.session.id)
+        .record_activity(r.session.id)
         .await
         .map_err(ApiError::internal)?;
     crate::service::delegations::DelegationService::record(
@@ -1508,6 +1499,9 @@ async fn resume(
     }
     // The handoff first: re-keying moves the old session's tasks here before they are listed.
     let handoff = resume_handoff(&state, &r, &req).await?;
+    // A resumed session's next tool call is recorded (it clears a loaded handoff) and its
+    // next request renews.
+    state.throttle.forget(r.session.id);
     if crate::service::delegations::resumed(req.source.as_deref()) {
         state
             .store

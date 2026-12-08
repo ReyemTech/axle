@@ -146,7 +146,14 @@ sequenceDiagram
    limit.
 3. It resolves the caller's project, agent and session, creating them on first contact, and
    checks that the session belongs to the token.
-4. The call counts as a heartbeat and renews the session's leases.
+4. The call counts as a heartbeat and renews the session's leases. Both writes are
+   throttled per session in process (`service::throttle`): the session row is written at
+   most every 30 seconds (the first call after a server start, a resume or a register
+   always writes), and the leases are renewed at most every minute, or every quarter of the
+   session's shortest live lease TTL if that is sooner. A session that holds no live lease
+   is checked with a read and its tasks are not written; any change that hands it a lease
+   (a claim, an approved plan, a task unblocked or reopened back to it) makes its next call
+   renew.
 5. The service runs the operation. Every guarded change, such as a claim or a status
    transition, is a single statement or transaction whose `WHERE` clause is the rule, so a
    race has exactly one winner. The current time is computed in Rust and passed in, so both

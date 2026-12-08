@@ -1107,6 +1107,15 @@ impl Store for SqliteStore {
         SqliteStore::extend_session_leases(self, session, now, default_ttl).await
     }
 
+    async fn shortest_live_lease(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        default_ttl: TimeDuration,
+    ) -> StoreResult<Option<TimeDuration>> {
+        SqliteStore::shortest_live_lease(self, session, now, default_ttl).await
+    }
+
     async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>> {
         SqliteStore::record_workspace(self, w).await
     }

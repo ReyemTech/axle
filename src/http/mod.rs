@@ -25,14 +25,15 @@ use tokio::sync::watch;
 
 use crate::clock::Clock;
 use crate::config::ServerConfig;
-use crate::domain::TokenId;
+use crate::domain::{SessionId, TokenId};
 use crate::events::EventBus;
 use crate::http::rate_limit::RateLimiter;
 use crate::service::auth::AuthService;
 use crate::service::delivery::DeliveryService;
 use crate::service::enroll::EnrollService;
 use crate::service::messages::MessageService;
-use crate::service::tasks::TaskService;
+use crate::service::tasks::{TaskError, TaskService};
+use crate::service::throttle::SessionThrottle;
 use crate::service::usage::UsageService;
 use crate::service::wake::WakeService;
 use crate::store::Store;
@@ -90,6 +91,8 @@ pub struct AppState {
     pub receivers: Arc<dyn crate::service::receiver::ReceiverLeases>,
     /// Prometheus metrics, served by `metrics_router` on `AXL_METRICS_BIND`.
     pub metrics: Arc<crate::metrics::Metrics>,
+    /// When a request's session touch and lease renewal are due (shared with `tasks`).
+    pub throttle: Arc<SessionThrottle>,
 }
 
 /// A one-way "the server is stopping" flag that any number of tasks can wait on.
@@ -213,10 +216,12 @@ impl AppState {
             .with_events(bus.clone())
             .with_metrics(metrics.clone()),
         );
+        let throttle = Arc::new(SessionThrottle::new(clock.clone()));
         let tasks = Arc::new(
             TaskService::from_config(store.clone(), clock.clone(), &config)
                 .with_events(bus.clone())
-                .with_wake(wake.clone()),
+                .with_wake(wake.clone())
+                .with_throttle(throttle.clone()),
         );
         let autonomy = Arc::new(
             crate::service::autonomy::AutonomyService::new(store.clone(), clock.clone(), &config)
@@ -247,7 +252,8 @@ impl AppState {
             delivery: Arc::new(
                 DeliveryService::from_config(store.clone(), clock.clone(), &config)
                     .with_events(bus.clone())
-                    .with_wake(wake.clone()),
+                    .with_wake(wake.clone())
+                    .with_throttle(throttle.clone()),
             ),
             enroll: Arc::new(EnrollService::new(
                 store.clone(),
@@ -284,6 +290,7 @@ impl AppState {
             backup_lock: Arc::new(tokio::sync::Semaphore::new(1)),
             receivers: Arc::new(crate::service::receiver::StoreLeases::new(store.clone())),
             metrics,
+            throttle,
             config: Arc::new(config),
             store,
             cache,
@@ -293,6 +300,34 @@ impl AppState {
             Some((read, merge)) => state.with_github(read, merge),
             None => state,
         }
+    }
+
+    /// Records that `session` made a tool call (or hook activity) now: `touch_tool_call`,
+    /// at most every `throttle::TOUCH_EVERY` per session (the first in this process always
+    /// writes), then the lease renewal if it is due (`TaskService::renew_if_due`).
+    pub async fn record_activity(&self, session: SessionId) -> Result<(), TaskError> {
+        if self.throttle.tool_call_due(session)
+            && let Err(e) = self.store.touch_tool_call(session, self.clock.now()).await
+        {
+            self.throttle.touch_failed(session);
+            return Err(e.into());
+        }
+        self.tasks.renew_if_due(session).await?;
+        Ok(())
+    }
+
+    /// Records a heartbeat of `session` now: `touch_heartbeat`, at most every
+    /// `throttle::TOUCH_EVERY` per session (a tool-call touch counts), then the lease
+    /// renewal if it is due.
+    pub async fn record_heartbeat(&self, session: SessionId) -> Result<(), TaskError> {
+        if self.throttle.heartbeat_due(session)
+            && let Err(e) = self.store.touch_heartbeat(session, self.clock.now()).await
+        {
+            self.throttle.touch_failed(session);
+            return Err(e.into());
+        }
+        self.tasks.renew_if_due(session).await?;
+        Ok(())
     }
 
     /// Replaces the GitHub credentials of this scope's state: sets `github`, a fresh `poller`

@@ -1136,6 +1136,14 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
         default_ttl: Duration,
     ) -> StoreResult<u64>;
+    /// Read only: the shortest TTL (the task's own, else `default_ttl`) among the leases
+    /// `extend_session_leases` would extend at `now`; `None` when the session holds none.
+    async fn shortest_live_lease(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        default_ttl: Duration,
+    ) -> StoreResult<Option<Duration>>;
     /// Records where work lives (see `WorkspaceWrite` and `workspace_change` for the rule),
     /// in one transaction: each task whose workspace changes gets its row replaced and a
     /// `workspace` event appended (payload: `workspace_payload`). Returns the tasks that
