@@ -252,7 +252,8 @@ impl AppState {
             delivery: Arc::new(
                 DeliveryService::from_config(store.clone(), clock.clone(), &config)
                     .with_events(bus.clone())
-                    .with_wake(wake.clone()),
+                    .with_wake(wake.clone())
+                    .with_throttle(throttle.clone()),
             ),
             enroll: Arc::new(EnrollService::new(
                 store.clone(),

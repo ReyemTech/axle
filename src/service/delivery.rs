@@ -129,6 +129,8 @@ pub struct DeliveryService {
     base_url: Option<String>,
     /// Serializes submissions for the same task on the single server replica.
     merge_locks: [tokio::sync::Mutex<()>; 32],
+    /// The request path's renewal throttle, reset for a session a change hands a lease.
+    throttle: Option<Arc<crate::service::throttle::SessionThrottle>>,
 }
 
 impl DeliveryService {
@@ -139,6 +141,7 @@ impl DeliveryService {
             clock,
             events: None,
             wake: None,
+            throttle: None,
             lease_ttl: Duration::minutes(15),
             presence_stale: Duration::seconds(90),
             secret_key: None,
@@ -187,6 +190,17 @@ impl DeliveryService {
     fn notifier(&self) -> Notifier {
         Notifier::new(self.store.clone(), self.clock.clone(), self.events.clone())
             .with_wake(self.wake.clone())
+            .with_throttle(self.throttle.clone())
+    }
+
+    /// Shares the request path's renewal throttle (`AppState::throttle`), so a task this
+    /// service gives back to its owner (unblocked, reopened) renews on the owner's next call.
+    pub fn with_throttle(
+        mut self,
+        throttle: Arc<crate::service::throttle::SessionThrottle>,
+    ) -> Self {
+        self.throttle = Some(throttle);
+        self
     }
 
     /// The project's settings: its stored row, or the defaults (no stages).

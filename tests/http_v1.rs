@@ -3328,3 +3328,70 @@ async fn activity_renews_right_after_an_idle_capped_heartbeat() {
         "activity after an idle spell renews immediately"
     );
 }
+
+/// A blocked task that a finished task hands back to its live owner (`claimed`, a fresh
+/// short lease) renews on the owner's next request, though the owner was just checked and
+/// found holding nothing: the 8-second lease never runs out under steady activity.
+#[tokio::test]
+async fn an_auto_unblocked_lease_renews_on_the_next_request() {
+    use axle::domain::WaitingOn;
+    use axle::service::tasks::{BlockInput, Completion};
+    let app = app().await;
+    let token = app.token().await;
+    let (owner, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let (other, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let project = app.project_id("github.com/acme/platform-infra").await;
+    let blocker = app.claimed(project, other, None).await;
+    let waiting = app
+        .claimed(project, owner, Some(time::Duration::seconds(8)))
+        .await;
+    let me = IdentityService::load(&*app.state.store, owner)
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .tasks
+        .block_with(
+            &me,
+            waiting,
+            BlockInput {
+                reason: Some("needs the blocker".into()),
+                waiting_on: Some(WaitingOn::Task(blocker)),
+                unblock: None,
+            },
+        )
+        .await
+        .unwrap();
+    // Checked while it holds nothing: the next check would be a minute away.
+    app.activity(&token, owner).await;
+    app.clock.advance(time::Duration::seconds(3));
+    app.activity(&token, owner).await;
+    // The blocker finishes; the waiting task goes back to its live owner with 8 s.
+    let them = IdentityService::load(&*app.state.store, other)
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .tasks
+        .complete(
+            &them,
+            blocker,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    let back = app.state.store.get_task(waiting).await.unwrap().unwrap();
+    assert_eq!(back.status, axle::domain::TaskStatus::Claimed);
+    for step in 0..30 {
+        app.clock.advance(time::Duration::seconds(1));
+        app.activity(&token, owner).await;
+        let until = app.lease(waiting).await;
+        assert!(
+            until > app.now(),
+            "step {step}: the lease ran out at {until}"
+        );
+    }
+}

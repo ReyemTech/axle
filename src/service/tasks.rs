@@ -3802,20 +3802,7 @@ impl TaskService {
     }
 
     async fn changed(&self, task: &Task, kind: TaskEventKind) {
-        self.lease_moved(task);
         self.notifier().changed(task, kind).await;
-    }
-
-    /// A change that left `task` leased to a session (a claim, a takeover, an approved
-    /// plan, a new parent) makes that session's next request renew, so a short lease taken
-    /// just after a "holds nothing" check is not left waiting out the throttle.
-    fn lease_moved(&self, task: &Task) {
-        if let Some(session) = task.owner_session_id
-            && matches!(task.status, TaskStatus::Claimed | TaskStatus::Planning)
-            && task.lease_expires_at.is_some()
-        {
-            self.throttle.leases_changed(session);
-        }
     }
 
     /// After a committed transition: publishes the change and, for a child, tells the
@@ -3826,7 +3813,6 @@ impl TaskService {
         event: &TaskEvent,
         token: Option<TokenId>,
     ) {
-        self.lease_moved(&done.task);
         // Wake-up (later) wakes the owner of an unblocked task from these events; a task
         // released from its blockers is announced as new work.
         self.notifier().unblocked(&done.unblocked).await;
@@ -3846,6 +3832,7 @@ impl TaskService {
     fn notifier(&self) -> Notifier {
         Notifier::new(self.store.clone(), self.clock.clone(), self.events.clone())
             .with_wake(self.wake.clone())
+            .with_throttle(Some(self.throttle.clone()))
     }
 
     fn claim_request(&self, caller: &Resolved) -> ClaimRequest {
