@@ -11,6 +11,7 @@
 //! `impl Store` only delegates to those methods.
 
 pub mod archive;
+pub mod cache;
 pub mod metered;
 pub mod postgres;
 pub mod sqlite;

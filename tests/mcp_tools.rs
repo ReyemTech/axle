@@ -48,7 +48,9 @@ async fn start(store: Arc<dyn Store>) -> Server {
         _ => None,
     })
     .unwrap();
-    let state = AppState::new(store.clone(), clock.clone(), config);
+    let state = AppState::new(store, clock.clone(), config);
+    // The server's own store, so the tests' writes reach its settings cache.
+    let store = state.store.clone();
     let token = state.auth.create("test").await.unwrap().1;
     let tasks = state.tasks.clone();
     let delivery = state.delivery.clone();

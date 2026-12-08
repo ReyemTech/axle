@@ -23,6 +23,8 @@ pub struct PausingStore {
     failing: Mutex<Option<&'static str>>,
     /// A scope `token_scopes` and `listed_token_scopes` add to every token's grants (see `add_token_scope`).
     extra_scope: Mutex<Option<ScopeInfo>>,
+    /// How many calls reached each method (see `calls`).
+    calls: Mutex<std::collections::HashMap<&'static str, u32>>,
 }
 
 struct Armed {
@@ -58,6 +60,7 @@ impl PausingStore {
             armed: Mutex::new(None),
             failing: Mutex::new(None),
             extra_scope: Mutex::new(None),
+            calls: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -97,7 +100,13 @@ impl PausingStore {
         }
     }
 
+    /// How many calls have reached `method` so far.
+    pub fn calls(&self, method: &str) -> u32 {
+        self.calls.lock().unwrap().get(method).copied().unwrap_or(0)
+    }
+
     async fn before(&self, method: &'static str) {
+        *self.calls.lock().unwrap().entry(method).or_default() += 1;
         let hit = {
             let mut armed = self.armed.lock().unwrap();
             if armed.as_ref().is_some_and(|a| a.method == method) {

@@ -183,6 +183,8 @@ pub struct AutonomyService {
     swept: std::sync::Mutex<Option<OffsetDateTime>>,
     /// Each pass's holds and actions (`axl_autonomy_*`).
     metrics: Arc<crate::metrics::Metrics>,
+    /// The kill switch's `SettingsChanged` goes out on it.
+    events: Option<crate::events::EventBus>,
 }
 
 impl AutonomyService {
@@ -196,7 +198,14 @@ impl AutonomyService {
             pass: tokio::sync::Mutex::new(()),
             swept: std::sync::Mutex::new(None),
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            events: None,
         }
+    }
+
+    /// Publishes the kill switch's setting change on `bus`.
+    pub fn with_events(mut self, bus: crate::events::EventBus) -> Self {
+        self.events = Some(bus);
+        self
     }
 
     /// Reports each pass in `metrics` (a private registry otherwise).
@@ -965,14 +974,22 @@ impl AutonomyService {
         // left are all visible to the sweep below.
         let _pass = self.pass.lock().await;
         let now = self.clock.now();
-        settings::set(
+        let scope = crate::settings::SettingScope::Project(project);
+        let changed = settings::set(
             &*self.store,
             now,
-            crate::settings::SettingScope::Project(project),
+            scope,
             "work.autonomy",
             &serde_json::json!("off"),
         )
         .await?;
+        if let (true, Some(bus)) = (changed, &self.events) {
+            bus.emit(crate::events::Event::settings_changed(
+                scope,
+                "work.autonomy",
+            ))
+            .await;
+        }
         let Some(wake) = &self.wake else {
             return Ok(0);
         };
