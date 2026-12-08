@@ -334,3 +334,126 @@ store_matrix!(
         assert_eq!(fresh.agent.host, "macbook");
     }
 );
+
+/// Makes every insert into `agents` and `sessions` fail, so a test can prove a path
+/// does not write (a BEFORE INSERT trigger fires even for `ON CONFLICT DO NOTHING`).
+async fn refuse_identity_inserts(raw: &common::RawDb) {
+    if raw.is_sqlite() {
+        for table in ["agents", "sessions"] {
+            raw.execute_raw(&format!(
+                "CREATE TRIGGER no_{table}_insert BEFORE INSERT ON {table}
+                 BEGIN SELECT RAISE(ABORT, 'no {table} insert'); END"
+            ))
+            .await
+            .unwrap();
+        }
+    } else {
+        raw.execute_raw(
+            "CREATE FUNCTION no_identity_insert() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'no % insert', TG_TABLE_NAME; END $$",
+        )
+        .await
+        .unwrap();
+        for table in ["agents", "sessions"] {
+            raw.execute_raw(&format!(
+                "CREATE TRIGGER no_{table}_insert BEFORE INSERT ON {table}
+                 FOR EACH ROW EXECUTE FUNCTION no_identity_insert()"
+            ))
+            .await
+            .unwrap();
+        }
+    }
+}
+
+store_matrix_raw!(
+    known_agents_and_sessions_resolve_without_a_write,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = TestClock::new(datetime!(2026-11-27 9:00 UTC));
+        let token = common::token(&*store).await;
+        let key = "github.com/acme/platform-infra";
+        let (homed, homeless) = (SessionId::new(), SessionId::new());
+        let a = IdentityService::resolve(&*store, &clock, input(token, Some(key), homed))
+            .await
+            .unwrap();
+        let b = IdentityService::resolve(&*store, &clock, input(token, None, homeless))
+            .await
+            .unwrap();
+        refuse_identity_inserts(&raw).await;
+        clock.advance(time::Duration::minutes(1));
+
+        // Every later request of a known session reads and returns the same rows.
+        for _ in 0..3 {
+            let again = IdentityService::resolve(&*store, &clock, input(token, Some(key), homed))
+                .await
+                .unwrap();
+            assert_eq!(again, a);
+            let again = IdentityService::resolve(&*store, &clock, input(token, None, homeless))
+                .await
+                .unwrap();
+            assert_eq!(again, b);
+        }
+        let now = datetime!(2026-11-27 9:01 UTC);
+        let project = a.project.as_ref().map(|p| p.id);
+        assert_eq!(
+            store
+                .upsert_agent(project, "mac", "claude-code", now)
+                .await
+                .unwrap(),
+            a.agent
+        );
+        assert_eq!(
+            store
+                .create_session(homed, a.agent.id, token, now)
+                .await
+                .unwrap(),
+            a.session
+        );
+
+        // A new session, or a new agent, still goes to the insert (here refused).
+        assert!(
+            IdentityService::resolve(&*store, &clock, input(token, Some(key), SessionId::new()))
+                .await
+                .is_err(),
+            "a first contact still inserts"
+        );
+        assert!(
+            store
+                .upsert_agent(project, "linux", "claude-code", now)
+                .await
+                .is_err()
+        );
+    }
+);
+
+store_matrix!(
+    concurrent_first_contact_gives_one_agent_and_one_session,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(datetime!(2026-11-27 9:00 UTC)));
+        let token = common::token(&*store).await;
+        let key = "github.com/acme/platform-infra";
+        let shared = SessionId::new();
+        let mut joins = Vec::new();
+        for i in 0..8 {
+            let (store, clock) = (store.clone(), clock.clone());
+            // Half race on one session, half each bring their own: one agent either way.
+            let session = if i % 2 == 0 { shared } else { SessionId::new() };
+            joins.push(tokio::spawn(async move {
+                IdentityService::resolve(&*store, &*clock, input(token, Some(key), session))
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut got = Vec::new();
+        for j in joins {
+            got.push(j.await.unwrap());
+        }
+        let agent = got[0].agent.id;
+        assert!(got.iter().all(|r| r.agent.id == agent));
+        let on_shared: Vec<_> = got.iter().filter(|r| r.session.id == shared).collect();
+        assert_eq!(on_shared.len(), 4);
+        assert!(on_shared.iter().all(|r| r.session == on_shared[0].session));
+        assert_eq!(store.list_agents(100).await.unwrap().len(), 1);
+        let project = got[0].project.as_ref().unwrap().id;
+        assert_eq!(store.list_sessions(Some(project)).await.unwrap().len(), 5);
+    }
+);

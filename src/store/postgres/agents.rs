@@ -16,6 +16,23 @@ impl PostgresStore {
         harness: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Agent> {
+        // Read first: an agent already registered (every call after first contact) is
+        // returned without a write transaction. The read is the write path's final select,
+        // on the same live project, so it returns exactly what that path would.
+        let existing = sqlx::query(
+            "SELECT id, project_id, host, harness, created_at FROM agents
+             WHERE project_id IS NOT DISTINCT FROM (CASE WHEN $1::uuid IS NULL THEN NULL
+                     ELSE COALESCE((SELECT merged_into FROM projects WHERE id = $1), $1) END)
+               AND host = $2 AND harness = $3",
+        )
+        .bind(project.map(|p| p.as_uuid()))
+        .bind(host)
+        .bind(harness)
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?;
+        if let Some(row) = existing {
+            return agent_from(&row, "");
+        }
         let id = AgentId::new().as_uuid();
         let mut tx = begin(&self.db).await?;
         // A home project retired by a merge resolves to the project it moved into.
@@ -96,6 +113,11 @@ impl PostgresStore {
         token: TokenId,
         now: OffsetDateTime,
     ) -> StoreResult<Session> {
+        // Read first: a session already registered (every call after first contact) is
+        // returned as is, which is what the insert below (a no-op on a known id) returns.
+        if let Some(session) = self.get_session(id).await? {
+            return Ok(session);
+        }
         // Under `MERGE_LOCK` shared, so a merge cannot commit between the resolution and
         // the insert (it would not see this row to move it).
         let mut tx = begin(&self.db).await?;

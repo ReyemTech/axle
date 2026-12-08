@@ -17,6 +17,26 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<Agent> {
         let in_scope = self.db.scope();
+        // Read first: an agent already registered (every call after first contact) is
+        // returned without a write transaction. The read is the write path's final select,
+        // on the same live project, so it returns exactly what that path would.
+        let existing = sqlx::query(
+            "SELECT id, project_id, host, harness, created_at FROM agents
+             WHERE scope_id = ?1
+               AND project_id IS (CASE WHEN ?2 IS NULL THEN NULL ELSE COALESCE(
+                     (SELECT merged_into FROM projects WHERE scope_id = ?1 AND id = ?2), ?2)
+                   END)
+               AND host = ?3 AND harness = ?4",
+        )
+        .bind(in_scope)
+        .bind(project.map(|p| p.to_string()))
+        .bind(host)
+        .bind(harness)
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?;
+        if let Some(row) = existing {
+            return agent_from(&row, "");
+        }
         let id = AgentId::new().to_string();
         let mut tx = self.db.write().await?;
         // A home project retired by a merge resolves to the project it moved into.
@@ -107,6 +127,11 @@ impl SqliteStore {
         token: TokenId,
         now: OffsetDateTime,
     ) -> StoreResult<Session> {
+        // Read first: a session already registered (every call after first contact) is
+        // returned as is, which is what the insert below (a no-op on a known id) returns.
+        if let Some(session) = self.get_session(id).await? {
+            return Ok(session);
+        }
         let in_scope = self.db.scope();
         let now = ts::enc(now);
         // An agent folded away by a merge (between the caller's lookup and this insert)
