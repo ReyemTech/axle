@@ -7,6 +7,49 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.14](https://github.com/ReyemTech/axle/compare/v0.1.13...v0.1.14) - 2026-12-08
+
+### Added
+
+- *(cli)* cliclack prompts with a plain fallback
+- add Hermes pre-LLM inbox hook
+- expose scoped outbox pruning
+- prune old event outbox rows
+- *(ui)* show blocked-by dependencies on the board and task page
+- *(cli)* readable status, shared styles and terminal tables
+- *(tasks)* blocked-by links gate claiming
+- *(metrics)* pool, table-size and WAL gauges
+
+### Fixed
+
+- refresh Hermes session presence
+- preserve Hermes hooks indentation
+- *(deps)* update serde_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650
+- *(deps)* update serde_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650
+- *(identity)* reset renewal for sessions whose tasks are auto-unblocked
+- *(identity)* let activity renew right after an idle-capped heartbeat
+- *(ui)* cap the blocked-by lane like the column
+- *(tasks)* ignore links the same update removes when checking cycles
+- *(tasks)* refuse a cyclic link before applying other task updates
+- *(tasks)* order release dedupe by commit, not request time
+- *(tasks)* refuse cycles through waits and enforce the link cap on create
+- *(tasks)* release a dependent once per gating, not per blocker
+- *(tasks)* gate queued routing on blockers and settle waits on merged targets
+- *(tasks)* keep peer-written blocker titles out of claim errors
+- *(tasks)* keep existing links when a cycle is refused
+- *(tasks)* refuse lease and status races on a closed task as closed
+
+### Other
+
+- Merge pull request #245 from ReyemTech/feat/axl-fc0922d5-cliclack-prompts
+- *(identity)* read before upserting agents and sessions
+- *(auth)* check tokens with a read and stamp last use at most every 5 minutes
+- *(identity)* throttle per-session touch and lease renewal
+- *(cli)* space status sections and wrap long values
+- *(settings)* cache effective settings and account limits
+- route task events without per-subscriber store reads
+- Artifact Hub and chart signature verification
+
 ## [0.1.13](https://github.com/ReyemTech/axle/compare/v0.1.12...v0.1.13) - 2026-12-07
 
 ### Added
