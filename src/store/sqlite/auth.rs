@@ -135,29 +135,43 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub(super) async fn use_token(
-        &self,
-        hash: &str,
-        now: OffsetDateTime,
-    ) -> StoreResult<Option<TokenId>> {
-        let scope = self.db.scope();
-        let mut tx = self.db.write().await?;
+    pub(super) async fn check_token(&self, hash: &str) -> StoreResult<Option<TokenId>> {
         let id: Option<String> = sqlx::query_scalar(
-            "UPDATE tokens /* unscoped: server-level, used where granted */
-                SET last_used_at = ?2 WHERE hash = ?3 AND revoked_at IS NULL
+            "SELECT id FROM tokens /* unscoped: server-level, checked where granted */
+              WHERE hash = ?2 AND revoked_at IS NULL
                 AND EXISTS (SELECT 1 FROM token_grants g
                              WHERE g.token_id = tokens.id AND g.scope_id = ?1)
                 AND EXISTS (SELECT 1 FROM scopes s /* unscoped: the scopes */
-                             WHERE s.id = ?1 AND s.state = 'active')
-             RETURNING id",
+                             WHERE s.id = ?1 AND s.state = 'active')",
         )
-        .bind(scope)
-        .bind(ts::enc(now))
+        .bind(self.db.scope())
         .bind(hash)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?;
+        id.as_deref().map(uuid_of).transpose()
+    }
+
+    pub(super) async fn stamp_token_used(
+        &self,
+        id: TokenId,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "UPDATE tokens /* unscoped: server-level, stamped where granted */
+                SET last_used_at = ?2
+              WHERE id = ?3 AND revoked_at IS NULL
+                AND (last_used_at IS NULL OR last_used_at < ?2)
+                AND EXISTS (SELECT 1 FROM token_grants g
+                             WHERE g.token_id = tokens.id AND g.scope_id = ?1)",
+        )
+        .bind(self.db.scope())
+        .bind(ts::enc(now))
+        .bind(id.to_string())
+        .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        id.as_deref().map(uuid_of).transpose()
+        Ok(())
     }
 
     pub(super) async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {

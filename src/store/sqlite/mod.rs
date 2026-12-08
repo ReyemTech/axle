@@ -151,8 +151,12 @@ impl Store for SqliteStore {
         SqliteStore::insert_token(self, id, label, hash, now).await
     }
 
-    async fn use_token(&self, hash: &str, now: OffsetDateTime) -> StoreResult<Option<TokenId>> {
-        SqliteStore::use_token(self, hash, now).await
+    async fn check_token(&self, hash: &str) -> StoreResult<Option<TokenId>> {
+        SqliteStore::check_token(self, hash).await
+    }
+
+    async fn stamp_token_used(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
+        SqliteStore::stamp_token_used(self, id, now).await
     }
 
     async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {

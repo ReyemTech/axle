@@ -1,11 +1,12 @@
 //! Bearer tokens (spec §7): one per host / harness, stored as SHA-256 hashes, revocable
-//! individually, with a last-used time.
+//! individually, with a last-used time (stamped at most every `STAMP_EVERY` per token).
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 use crate::clock::Clock;
 use crate::domain::{ScopeId, ScopeInfo, TokenId, TokenInfo};
@@ -16,6 +17,13 @@ pub const TOKEN_PREFIX: &str = "axl_";
 
 /// Random bytes per token (256 bits).
 const TOKEN_BYTES: usize = 32;
+
+/// Shortest gap between two `last_used_at` stamps of one token from this process. The value
+/// is only displayed (CLI, UI, archive), so minutes of lag cost nothing.
+pub const STAMP_EVERY: Duration = Duration::minutes(5);
+/// Most tokens whose last stamp is remembered; past it the memory is cleared (which only
+/// costs a stamp per token).
+const STAMPS_MAX: usize = 4096;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -30,11 +38,17 @@ pub enum AuthError {
 pub struct AuthService {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
+    /// When this process last stamped each token's `last_used_at`.
+    stamped: Mutex<HashMap<TokenId, OffsetDateTime>>,
 }
 
 impl AuthService {
     pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>) -> Self {
-        Self { store, clock }
+        Self {
+            store,
+            clock,
+            stamped: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Creates a token and returns its id and plaintext. The plaintext is never stored:
@@ -52,8 +66,11 @@ impl AuthService {
         Ok((id, plaintext))
     }
 
-    /// The live token matching `plaintext` (recording that it was used at `now`); `None` for
-    /// unknown, malformed or revoked tokens.
+    /// The live token matching `plaintext`; `None` for unknown, malformed or revoked tokens
+    /// (and tokens not granted this scope). The check is a read on every call, never
+    /// cached, so a revocation from anywhere (the UI, `/v1`, the `axl token` CLI in another
+    /// process) refuses the very next request. That the token was used at `now` is written
+    /// at most every `STAMP_EVERY` per token; a failed stamp is logged, not an auth failure.
     pub async fn verify(
         &self,
         plaintext: &str,
@@ -62,7 +79,36 @@ impl AuthService {
         if !plaintext.starts_with(TOKEN_PREFIX) {
             return Ok(None);
         }
-        Ok(self.store.use_token(&hash(plaintext), now).await?)
+        let Some(id) = self.store.check_token(&hash(plaintext)).await? else {
+            return Ok(None);
+        };
+        if self.stamp_due(id, now)
+            && let Err(e) = self.store.stamp_token_used(id, now).await
+        {
+            self.stamps().remove(&id);
+            eprintln!("axl: recording the use of token {id} failed: {e}");
+        }
+        Ok(Some(id))
+    }
+
+    /// Whether `id`'s last-use stamp is due at `now`; recorded as done when it is.
+    fn stamp_due(&self, id: TokenId, now: OffsetDateTime) -> bool {
+        let mut stamped = self.stamps();
+        if stamped.get(&id).is_some_and(|t| now - *t < STAMP_EVERY) {
+            return false;
+        }
+        if stamped.len() >= STAMPS_MAX && !stamped.contains_key(&id) {
+            stamped.retain(|_, t| now - *t < STAMP_EVERY);
+            if stamped.len() >= STAMPS_MAX {
+                stamped.clear();
+            }
+        }
+        stamped.insert(id, now);
+        true
+    }
+
+    fn stamps(&self) -> std::sync::MutexGuard<'_, HashMap<TokenId, OffsetDateTime>> {
+        self.stamped.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Revokes the token; already-revoked tokens stay revoked at their original time.

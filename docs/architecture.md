@@ -247,7 +247,7 @@ An embedder that serves several scopes from one process builds one `AppState` pe
   reads the identity sequence as well as the scope's rows. With one scope and an empty
   target the shift is zero.
 - **Offboarding.** `Storage::disable_scope` flips the scope to `disabled`: `scope` and
-  `scope_of_key` answer `None`, `token_scopes` leaves it out and `use_token` refuses in it,
+  `scope_of_key` answer `None`, `token_scopes` leaves it out and `check_token` refuses in it,
   so even a handle taken earlier stops authenticating. Its keys, grants, tokens and rows
   stay, and `enable_scope` undoes it. `default` cannot be disabled (`DefaultScope`; on
   SQLite, which holds only it, always): every storage binds it when it opens, so it is
@@ -262,7 +262,7 @@ An embedder that serves several scopes from one process builds one `AppState` pe
   an index leading with `scope_id`, so each batch and each parent's foreign-key check is an
   index range.
 - **Stale handles.** Stop a scope's `AppState` (tickers, poller, SSE) before purging it.
-  `use_token` already refuses requests in a disabled scope; a write by a loop still running
+  `check_token` already refuses requests in a disabled scope; a write by a loop still running
   is deleted by a later purge call, but one that commits after the final call keeps the
   deleted scope's id. Nothing guards every write against that.
 

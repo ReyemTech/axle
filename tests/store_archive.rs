@@ -1171,7 +1171,7 @@ async fn referenced_token_travels(
         .await
         .expect("the archive restores");
     assert!(matches!(outcome, ImportOutcome::Imported(_)), "{outcome:?}");
-    assert_eq!(dst.use_token("hash-moved", now).await.unwrap(), None);
+    assert_eq!(dst.check_token("hash-moved").await.unwrap(), None);
     let listed = dst.list_tokens().await.unwrap();
     assert_eq!(listed.len(), 1);
     assert!(listed[0].revoked_at.is_some());

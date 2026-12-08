@@ -156,9 +156,13 @@ pub trait Store: Send + Sync {
         hash: &str,
         now: OffsetDateTime,
     ) -> StoreResult<()>;
-    /// The unrevoked token whose hash is `hash` and which is granted this handle's scope,
-    /// stamping its `last_used_at = now`.
-    async fn use_token(&self, hash: &str, now: OffsetDateTime) -> StoreResult<Option<TokenId>>;
+    /// Read only: the unrevoked token whose hash is `hash` and which is granted this
+    /// handle's scope, while that scope is active. Every request runs it, so a revocation
+    /// (by any process on the database) refuses the very next request.
+    async fn check_token(&self, hash: &str) -> StoreResult<Option<TokenId>>;
+    /// Sets the token's `last_used_at = now` (never moving it back), if it is unrevoked and
+    /// granted this handle's scope; otherwise does nothing.
+    async fn stamp_token_used(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()>;
     /// Sets `revoked_at` (once; revoking again is a no-op). `NotFound` for an unknown token
     /// or one not granted this handle's scope.
     async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()>;
@@ -1593,7 +1597,7 @@ pub trait Storage: Send + Sync {
     /// SQLite.
     async fn isolation(&self) -> StoreResult<Isolation>;
     /// Sets `state = 'disabled'` and `disabled_at = now`. From then on `scope` and
-    /// `scope_of_key` answer `None`, `Store::token_scopes` omits it, and `Store::use_token`
+    /// `scope_of_key` answer `None`, `Store::token_scopes` omits it, and `Store::check_token`
     /// refuses in it, so a handle taken before stops authenticating too. Keys, grants,
     /// tokens and rows stay, so it is reversible (`enable_scope`). `DefaultScope` for the
     /// `default` scope, which `open_storage` binds (so it is never purged either; on SQLite,

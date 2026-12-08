@@ -761,9 +761,22 @@ async fn revoke_token_blocks_api() {
             )))
             .unwrap()
     };
+    let mcp = || {
+        Request::post("/mcp")
+            .header(header::HOST, "127.0.0.1")
+            .header(header::AUTHORIZATION, format!("Bearer {plaintext}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+            ))
+            .unwrap()
+    };
     // Accepted (an unknown session, but not unauthorised).
     let before = app.send(heartbeat()).await;
     assert_ne!(before.status, StatusCode::UNAUTHORIZED, "{}", before.body);
+    let before = app.send(mcp()).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
 
     let tokens = app.get("/ui/tokens", Some(&cookie)).await;
     assert!(tokens.text().contains("mac-claude"));
@@ -779,6 +792,9 @@ async fn revoke_token_blocks_api() {
     assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
     assert_eq!(page.location.as_deref(), Some("/ui/tokens"));
 
+    // The very next request is refused, MCP included.
+    let after = app.send(mcp()).await;
+    assert_eq!(after.status, StatusCode::UNAUTHORIZED);
     let after = app.send(heartbeat()).await;
     assert_eq!(after.status, StatusCode::UNAUTHORIZED);
     let tokens = app.get("/ui/tokens", Some(&cookie)).await;
