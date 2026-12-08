@@ -13,6 +13,7 @@ pub mod gemini;
 pub mod git_guard;
 pub mod goose;
 pub mod grok;
+pub mod hermes;
 pub mod jsonc;
 pub mod kiro;
 pub mod manifest;
@@ -61,10 +62,11 @@ pub enum Harness {
     Openclaw,
     Openhands,
     Antigravity,
+    Hermes,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 15] = [
+    pub const ALL: [Harness; 16] = [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Copilot,
@@ -80,6 +82,7 @@ impl Harness {
         Harness::Openclaw,
         Harness::Openhands,
         Harness::Antigravity,
+        Harness::Hermes,
     ];
 
     pub fn name(self) -> &'static str {
@@ -99,6 +102,7 @@ impl Harness {
             Harness::Openclaw => "openclaw",
             Harness::Openhands => "openhands",
             Harness::Antigravity => "antigravity",
+            Harness::Hermes => "hermes",
         }
     }
 
@@ -116,7 +120,10 @@ impl Harness {
     /// True for harnesses whose hooks deliver mail (during a turn, or with the user's next
     /// prompt) but that axl cannot wake when idle (no receiver, no monitor).
     pub fn never_woken(self) -> bool {
-        matches!(self, Harness::Kiro | Harness::Devin | Harness::Openhands)
+        matches!(
+            self,
+            Harness::Kiro | Harness::Devin | Harness::Openhands | Harness::Hermes
+        )
     }
 
     /// True when the harness's config directory exists under `home`, or its binary is an
@@ -161,6 +168,7 @@ impl Harness {
                 }
                 (antigravity::app_data_dir(home), "agy")
             }
+            Harness::Hermes => (hermes::home_dir(home), "hermes"),
         };
         dir.is_dir() || on_path(path_env, bin)
     }

@@ -142,6 +142,7 @@ pub fn for_harness(h: Harness) -> &'static dyn Parser {
         Harness::Devin => &EMPTY,
         Harness::Antigravity => &EMPTY,
         Harness::OpenHands => &EMPTY,
+        Harness::Hermes => &EMPTY,
     }
 }
 

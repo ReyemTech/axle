@@ -476,6 +476,9 @@ For OpenHands (Agent Canvas), whose plugin gives each conversation its own bridg
 pairs the hooks with it by workspace, and for the HTTP fallback, see the
 [OpenHands guide](harnesses/openhands.md).
 
+For Hermes Agent's `pre_llm_call` inbox preview hook, see the
+[Hermes Agent guide](harnesses/hermes.md).
+
 ## `axl upgrade`
 
 ```sh

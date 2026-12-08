@@ -59,6 +59,7 @@ pub mod budget;
 pub mod context;
 pub mod format;
 pub mod guard;
+pub mod hermes;
 pub mod nudge;
 pub mod rewake;
 pub mod upgrade;
@@ -208,6 +209,8 @@ pub enum Harness {
     Antigravity,
     /// OpenHands hooks: snake_case payloads and top-level context output.
     OpenHands,
+    /// Hermes `pre_llm_call`: session identity comes from its payload and state database.
+    Hermes,
 }
 
 impl Harness {
@@ -224,6 +227,7 @@ impl Harness {
             Harness::Devin => "devin",
             Harness::Antigravity => "antigravity",
             Harness::OpenHands => "openhands",
+            Harness::Hermes => "hermes",
         }
     }
 
@@ -247,6 +251,7 @@ impl Harness {
                 Some("devin") => return Harness::Devin,
                 Some("antigravity") => return Harness::Antigravity,
                 Some("openhands") => return Harness::OpenHands,
+                Some("hermes") => return Harness::Hermes,
                 _ => {}
             }
         }
@@ -276,6 +281,7 @@ impl Harness {
             Harness::Devin => name == "devin",
             Harness::Antigravity => name == "antigravity",
             Harness::OpenHands => name == "openhands",
+            Harness::Hermes => name == "hermes",
         }
     }
 }
@@ -543,6 +549,13 @@ pub async fn run(
     home: Option<&Path>,
     env: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Output {
+    if harness == Harness::Hermes {
+        return if event == Event::UserPromptSubmit {
+            hermes::run(stdin, home, env).await
+        } else {
+            Output::default()
+        };
+    }
     // Copilot runs a project's `.claude/settings.json` hooks too: there the Claude Code hook
     // stays silent, so the Copilot session is not registered twice.
     if harness == Harness::ClaudeCode && format::copilot::inside_copilot(env) {
