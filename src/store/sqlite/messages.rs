@@ -220,6 +220,14 @@ impl SqliteStore {
               AND (?8 IS NULL
                    OR (CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
                       >= ?8)
+              AND (?9 IS NULL OR m.seq > COALESCE((
+                   SELECT m.seq FROM messages m
+                    JOIN message_recipients r
+                      ON r.scope_id = ?1 AND r.message_id = m.id
+                   WHERE m.scope_id = ?1 AND m.id = ?9 AND ",
+            inbox_rows!(),
+            " LIMIT 1
+              ), 0))
              ORDER BY m.seq LIMIT ?7"
         ))
         .bind(in_scope)
@@ -230,6 +238,7 @@ impl SqliteStore {
         .bind(filter.importance.map(|i| i.as_str()))
         .bind(filter.limit.map_or(-1, i64::from))
         .bind(filter.min_importance.map(|i| i.rank()))
+        .bind(filter.after.map(|id| id.to_string()))
         .fetch_all(&mut *tx)
         .await?;
         let mut items = Vec::with_capacity(rows.len());

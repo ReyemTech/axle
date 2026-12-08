@@ -137,7 +137,7 @@ impl App {
             .id
     }
 
-    async fn send_from_human(&self, to: Address, body: &str) {
+    async fn send_from_human(&self, to: Address, body: &str) -> axle::domain::MessageId {
         self.state
             .messages
             .send(
@@ -151,7 +151,8 @@ impl App {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+            .id
     }
 
     /// Opens the SSE stream for `session` and returns its body as a stream of text chunks.
@@ -1465,6 +1466,49 @@ async fn inbox_summary_lists_unacked_with_short_preview() {
     assert_eq!(items[0]["subject"], "hello");
     assert_eq!(items[0]["importance"], "normal");
     assert!(items[0]["preview"].as_str().unwrap().chars().count() <= 120);
+}
+
+#[tokio::test]
+async fn inbox_summary_after_is_scoped_to_the_recipient() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let (other_session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let first = app
+        .send_from_human(Address::Session(session), "first")
+        .await;
+    let second = app
+        .send_from_human(Address::Session(session), "second")
+        .await;
+    let foreign = app
+        .send_from_human(Address::Session(other_session), "foreign")
+        .await;
+
+    let (status, page) = app
+        .get(
+            &token,
+            &format!("/v1/inbox/summary?session={session}&after={first}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page.as_array().unwrap().len(), 1);
+    assert_eq!(page[0]["id"], json!(second));
+
+    let (status, page) = app
+        .get(
+            &token,
+            &format!("/v1/inbox/summary?session={session}&after={foreign}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        page.as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        vec![first.to_string(), second.to_string()]
+    );
 }
 
 #[tokio::test]

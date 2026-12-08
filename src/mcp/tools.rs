@@ -1200,6 +1200,7 @@ impl AxleMcp {
                 None => None,
             },
             task: p.task.as_deref().map(|t| parse_id("task", t)).transpose()?,
+            after: None,
             importance: p.importance.map(Into::into),
             min_importance: None,
             limit: Some(page(p.limit)),

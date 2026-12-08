@@ -197,6 +197,13 @@ impl PostgresStore {
                   AND ($8::bigint IS NULL
                        OR (CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
                           >= $8)
+                  AND ($9::uuid IS NULL OR m.seq > COALESCE((
+                       SELECT m.seq FROM messages m
+                        JOIN message_recipients r ON r.message_id = m.id
+                       WHERE m.id = $9::uuid AND ",
+            inbox_rows!(),
+            " LIMIT 1
+                  ), 0))
                   ORDER BY m.seq LIMIT $6
              ),
              stamped AS (
@@ -220,6 +227,7 @@ impl PostgresStore {
         .bind(filter.limit.map(i64::from))
         .bind(now)
         .bind(filter.min_importance.map(|i| i.rank()))
+        .bind(filter.after.map(|id| id.as_uuid()))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;

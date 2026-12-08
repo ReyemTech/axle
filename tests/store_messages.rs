@@ -597,6 +597,108 @@ store_matrix!(inbox_filters_and_unknown_recipients, |store: Arc<
 });
 
 store_matrix!(
+    inbox_cursor_is_bound_to_scope_and_recipient,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let sender = env.session(INFRA, "mac").await;
+        let recipient = env.session(WEB_APP, "recipient").await;
+        let other = env.session(INFRA, "other").await;
+
+        let first = env
+            .send(&sender, Address::Agent(recipient.agent.id), "first")
+            .await;
+        let second = env
+            .send(&sender, Address::Agent(recipient.agent.id), "second")
+            .await;
+        let third = env
+            .send(&sender, Address::Agent(recipient.agent.id), "third")
+            .await;
+        let foreign = env
+            .send(&sender, Address::Session(other.session.id), "foreign")
+            .await;
+
+        let after_first = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    after: Some(first),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_first
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![second, third]
+        );
+        env.msgs
+            .ack(Caller::Agent(&recipient), &[first])
+            .await
+            .unwrap();
+        let after_acked = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    after: Some(first),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_acked
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![second, third]
+        );
+
+        let after_foreign = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    after: Some(foreign),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_foreign
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![second, third]
+        );
+
+        let after_unknown = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    after: Some(MessageId::new()),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_unknown
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![second, third]
+        );
+    }
+);
+
+store_matrix!(
     concurrent_sessions_ack_once,
     |store: Arc<dyn Store>| async move {
         let env = Arc::new(Env::new(store));

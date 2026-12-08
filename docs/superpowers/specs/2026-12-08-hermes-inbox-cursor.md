@@ -6,9 +6,9 @@ re-reading only the first 100 items.
 
 `GET /v1/inbox/summary` accepts an optional `after=<message-id>`. The store orders by message
 sequence and applies the cursor only when that message belongs to the request's scope and
-recipient; an unknown, foreign-scope, or foreign-recipient cursor returns no rows. This keeps
-cursor validation inside both backend queries and prevents a cursor from another inbox from
-changing the page boundary.
+recipient; an unknown, foreign-scope, or foreign-recipient cursor restarts at the first inbox
+message. This keeps cursor validation inside both backend queries and prevents a cursor from
+another inbox from changing the page boundary or stalling a session on a stale checkpoint.
 
 Hermes persists the last contiguous item actually included in hook output, in a private file
 beside its stable session record. The normal page and the high/urgent bypass query use the same
