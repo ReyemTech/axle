@@ -949,7 +949,9 @@ fn server_cmd(command: ServerCommand) -> CliResult {
     let home = home_dir()?;
     let out = &mut std::io::stdout();
     match command {
-        ServerCommand::List => axle::cli::server::list(&home, out)?,
+        ServerCommand::List => {
+            axle::cli::server::list_to(&home, out, axle::cli::ui::stdout_is_tty())?
+        }
         ServerCommand::Add { name, url } => axle::cli::server::add(&home, &name, &url, out)?,
         ServerCommand::Use { name } => axle::cli::server::use_server(&home, &name, out)?,
     }
@@ -961,7 +963,10 @@ async fn scope_cmd(command: ScopeCommand) -> CliResult {
     let env = axle::cli::server::ClientEnv::from_process();
     let out = &mut std::io::stdout();
     match command {
-        ScopeCommand::List => axle::cli::server::scope_list(&home, &env, out).await?,
+        ScopeCommand::List => {
+            let table = axle::cli::ui::stdout_is_tty();
+            axle::cli::server::scope_list_to(&home, &env, out, table).await?
+        }
         ScopeCommand::Use { name } => axle::cli::server::scope_use(&home, &env, &name, out).await?,
         ScopeCommand::Bind { name } => {
             let cwd = std::env::current_dir()?;
@@ -1295,7 +1300,12 @@ async fn status() -> ExitCode {
             login_hooks: axle::cli::LoginHooks::default(),
             now: time::OffsetDateTime::now_utc(),
         };
-        let report = axle::cli::status::run(&mut env).await;
+        let report = axle::cli::status::run(
+            &mut env,
+            axle::cli::ui::stdout_color(),
+            axle::cli::ui::stdout_width(),
+        )
+        .await;
         Ok::<_, Box<dyn std::error::Error>>(report.exit_code())
     };
     match run.await {
@@ -1519,15 +1529,26 @@ async fn token(command: TokenCommand) -> CliResult {
                 t.and_then(|t| t.format(&Rfc3339).ok())
                     .unwrap_or_else(|| "-".into())
             };
+            // Tab-separated for scripts; a table only on a terminal.
+            let mut grid = axle::cli::ui::stdout_is_tty()
+                .then(|| axle::cli::ui::table(&["ID", "Label", "Created", "Last used", "Revoked"]));
             for t in auth.list().await? {
-                println!(
-                    "{}\t{}\t{}\t{}\t{}",
-                    t.id,
+                let row = [
+                    t.id.to_string(),
                     t.label,
                     stamp(Some(t.created_at)),
                     stamp(t.last_used_at),
-                    stamp(t.revoked_at)
-                );
+                    stamp(t.revoked_at),
+                ];
+                match grid.as_mut() {
+                    Some(grid) => {
+                        grid.add_row(row);
+                    }
+                    None => println!("{}", row.join("\t")),
+                }
+            }
+            if let Some(grid) = grid {
+                println!("{grid}");
             }
         }
         TokenCommand::Revoke { id } => {
@@ -1535,8 +1556,18 @@ async fn token(command: TokenCommand) -> CliResult {
             eprintln!("axl: revoked token {id}");
         }
         TokenCommand::Scopes { id } => {
+            let mut grid =
+                axle::cli::ui::stdout_is_tty().then(|| axle::cli::ui::table(&["Scope ID", "Name"]));
             for s in auth.scopes(id).await? {
-                println!("{}\t{}", s.id, s.name);
+                match grid.as_mut() {
+                    Some(grid) => {
+                        grid.add_row([s.id.to_string(), s.name]);
+                    }
+                    None => println!("{}\t{}", s.id, s.name),
+                }
+            }
+            if let Some(grid) = grid {
+                println!("{grid}");
             }
         }
         TokenCommand::Grant { id, scope } => {

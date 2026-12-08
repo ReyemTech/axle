@@ -49,11 +49,17 @@ pub fn check_server_name(name: &str) -> Result<(), ClientError> {
 /// `axl server list`: every configured server. `*` marks the one this command uses (after
 /// `--server` and the repository binding); `current` marks the configured choice.
 pub fn list(home: &Path, out: &mut dyn Write) -> Result<(), ClientError> {
+    list_to(home, out, false)
+}
+
+/// [`list`], as a table when `table` (stdout is a terminal); the aligned list otherwise.
+pub fn list_to(home: &Path, out: &mut dyn Write, table: bool) -> Result<(), ClientError> {
     let dir = AxlDir::new(home);
     let cfg = read_config(&dir)?;
     let using = target_for(&dir, None)?;
     let names = cfg.server_names();
     let width = names.iter().map(String::len).max().unwrap_or(0);
+    let mut grid = table.then(|| super::ui::table(&["In use", "Name", "URL", "Notes"]));
     for name in &names {
         let url = cfg.url_of(name)?;
         let mut notes = Vec::new();
@@ -67,12 +73,20 @@ pub fn list(home: &Path, out: &mut dyn Write) -> Result<(), ClientError> {
             notes.push("no token: run axl login".to_string());
         }
         let mark = if *name == using.server { '*' } else { ' ' };
+        if let Some(grid) = grid.as_mut() {
+            let used = if mark == '*' { "* yes" } else { "" };
+            grid.add_row(vec![used.to_string(), name.clone(), url, notes.join(", ")]);
+            continue;
+        }
         let notes = if notes.is_empty() {
             String::new()
         } else {
             format!("  ({})", notes.join(", "))
         };
         let _ = writeln!(out, "{mark} {name:<width$}  {url}{notes}");
+    }
+    if let Some(grid) = grid {
+        let _ = writeln!(out, "{grid}");
     }
     Ok(())
 }
@@ -197,20 +211,39 @@ pub async fn scope_list(
     env: &ClientEnv,
     out: &mut dyn Write,
 ) -> Result<(), ClientError> {
+    scope_list_to(home, env, out, false).await
+}
+
+/// [`scope_list`], as a table when `table` (stdout is a terminal); the list otherwise.
+pub async fn scope_list_to(
+    home: &Path,
+    env: &ClientEnv,
+    out: &mut dyn Write,
+    table: bool,
+) -> Result<(), ClientError> {
     let dir = AxlDir::new(home);
     let (target, scopes) = granted(&dir, env).await?;
     let _ = writeln!(out, "Scopes on {} ({}):", target.server, target.url);
+    let mut grid = table.then(|| super::ui::table(&["In use", "Name", "ID"]));
     for s in &scopes {
         let chosen = match &target.scope {
             Some(c) => *c == s.name || *c == s.id,
             None => scopes.len() == 1,
         };
+        if let Some(grid) = grid.as_mut() {
+            let used = if chosen { "* yes" } else { "" };
+            grid.add_row(vec![used.to_string(), s.name.clone(), s.id.clone()]);
+            continue;
+        }
         let mark = if chosen { '*' } else { ' ' };
         if s.id == s.name {
             let _ = writeln!(out, "{mark} {}", s.name);
         } else {
             let _ = writeln!(out, "{mark} {}  ({})", s.name, s.id);
         }
+    }
+    if let Some(grid) = grid {
+        let _ = writeln!(out, "{grid}");
     }
     Ok(())
 }
