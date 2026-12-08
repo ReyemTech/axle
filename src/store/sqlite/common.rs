@@ -15,11 +15,11 @@ use crate::domain::{
     WaitingOn,
 };
 use crate::store::{
-    AutoFinish, LeaseUpdate, ParentMove, ParentState, ParentStep, ScopeKeyKind, StoreError,
-    StoreResult, TransitionRequest, Transitioned, UnblockRule, Unblocked, auto_finish,
-    auto_finish_event, block_previous_payload, child_event, children_complete_event, closes_child,
-    options_to, parent_move_event, push_moved, recompute_parent, send_time_recipient,
-    stages_from_json, stages_to_json, unblocked_records,
+    AutoFinish, Blocker, LeaseUpdate, MAX_LINKS, ParentMove, ParentState, ParentStep, Reached,
+    ScopeKeyKind, StoreError, StoreResult, TransitionRequest, Transitioned, UnblockRule, Unblocked,
+    auto_finish, auto_finish_event, block_previous_payload, child_event, children_complete_event,
+    closes_child, options_to, parent_move_event, push_moved, recompute_parent, released_records,
+    send_time_recipient, stages_from_json, stages_to_json, unblocked_records,
 };
 
 /// Fixed-width timestamp text: `2026-11-27T09:00:00.000000Z`.
@@ -329,6 +329,30 @@ macro_rules! task_cols {
 macro_rules! priority_rank {
     () => {
         "CASE priority WHEN 'urgent' THEN 3 WHEN 'high' THEN 2 WHEN 'normal' THEN 1 ELSE 0 END"
+    };
+}
+
+/// The claim gate: no unsatisfied `blocked-by` blocker of the `tasks` row (or the row aliased
+/// `$t`) in scope `?1`. A
+/// blocker is satisfied when it is `done` or `cancelled`, or its own delivery stage (its
+/// `task_stages`) is `merged` or later. Every reader of the rule uses this fragment (or
+/// `UNSATISFIED_SQL`, its list form).
+macro_rules! blockers_clear {
+    () => {
+        blockers_clear!("tasks")
+    };
+    ($t:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM task_links bl
+                           JOIN tasks bt ON bt.scope_id = ?1 AND bt.id = bl.target_id
+                          WHERE bl.scope_id = ?1 AND bl.task_id = ",
+            $t,
+            ".id AND bl.kind = 'blocked-by'
+                            AND bt.status NOT IN ('done', 'cancelled')
+                            AND NOT EXISTS (SELECT 1 FROM task_stages bs
+                                             WHERE bs.scope_id = ?1 AND bs.task_id = bt.id
+                                               AND bs.stage IN ('merged', 'released', 'deployed')))"
+        )
     };
 }
 
@@ -920,8 +944,10 @@ pub(super) async fn materialize_for(
 }
 
 /// Whether `task` may wait on `target` (see `BlockWrite`): the target exists and is not
-/// closed, is neither the task nor one of its ancestors, and the chain of tasks the target
-/// waits on never reaches `task`.
+/// closed or merged (its own stage `merged` or later: the wait would never be cleared), is
+/// neither the task nor one of its ancestors, and the chain of tasks the target depends on
+/// (the tasks blocked tasks wait on and `blocked-by` blockers, transitively) never reaches
+/// `task`: either kind of edge closing a cycle would deadlock both.
 pub(super) async fn wait_allowed(
     conn: &mut SqliteConnection,
     in_scope: &str,
@@ -931,6 +957,8 @@ pub(super) async fn wait_allowed(
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM tasks WHERE scope_id = ?1 AND id = ?2
                                               AND status NOT IN ('done', 'cancelled'))
+            AND NOT EXISTS (SELECT 1 FROM task_stages WHERE scope_id = ?1 AND task_id = ?2
+                                AND stage IN ('merged', 'released', 'deployed'))
             AND ?2 <> ?3
             AND ?2 NOT IN (WITH RECURSIVE anc(id) AS (
                                SELECT parent_id FROM tasks WHERE scope_id = ?1 AND id = ?3
@@ -939,13 +967,17 @@ pub(super) async fn wait_allowed(
                                SELECT t.parent_id FROM tasks t JOIN anc ON t.id = anc.id
                                 WHERE t.scope_id = ?1 AND t.parent_id IS NOT NULL)
                            SELECT id FROM anc)
-            AND ?3 NOT IN (WITH RECURSIVE chain(id) AS (
+            AND ?3 NOT IN (WITH RECURSIVE edges(src, dst) AS (
+                               SELECT id, waiting_task_id FROM tasks
+                                WHERE scope_id = ?1 AND status = 'blocked'
+                                  AND waiting_kind = 'task' AND waiting_task_id IS NOT NULL
+                               UNION ALL
+                               SELECT task_id, target_id FROM task_links
+                                WHERE scope_id = ?1 AND kind = 'blocked-by'),
+                           chain(id) AS (
                                SELECT ?2
                                UNION
-                               SELECT t.waiting_task_id FROM tasks t JOIN chain ON t.id = chain.id
-                                WHERE t.scope_id = ?1 AND t.status = 'blocked'
-                                  AND t.waiting_kind = 'task'
-                                  AND t.waiting_task_id IS NOT NULL)
+                               SELECT edges.dst FROM chain JOIN edges ON edges.src = chain.id)
                            SELECT id FROM chain)",
     )
     .bind(in_scope)
@@ -955,11 +987,14 @@ pub(super) async fn wait_allowed(
     .await?)
 }
 
-/// `done` just became done: applies `rule` to every blocked task waiting on it.
+/// `done` just became done (or its own stage `merged`, see `reached`): applies `rule` to
+/// every blocked task waiting on it.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn unblock_waiting(
     conn: &mut SqliteConnection,
     in_scope: &str,
     done: &Task,
+    reached: Reached,
     now: OffsetDateTime,
     actor: Actor,
     token: Option<TokenId>,
@@ -1028,16 +1063,130 @@ pub(super) async fn unblock_waiting(
         };
         let Some(row) = row else { continue };
         let task = task_from(&row)?;
-        let (event, note) = unblocked_records(&task, done, !live, actor, now);
+        let (event, note) = unblocked_records(&task, done, reached, !live, actor, now);
         record_event(conn, in_scope, &task, &event, token).await?;
         insert_message(conn, in_scope, &note, token).await?;
-        out.push(Unblocked { task, note });
+        out.push(Unblocked {
+            task,
+            note,
+            dependencies: false,
+        });
     }
     Ok(out)
 }
 
-/// Applies `rule` (when given) to the waiting tasks of each task in `tasks` that is `done`:
-/// the tasks one write made `done` (the task itself, the `delivering` parents it finished).
+/// The unsatisfied blockers of `task` (`blockers_clear!` as a list), oldest first. Binds:
+/// scope, task.
+const UNSATISFIED_SQL: &str = "SELECT bt.id, bt.title FROM task_links bl
+       JOIN tasks bt ON bt.scope_id = ?1 AND bt.id = bl.target_id
+      WHERE bl.scope_id = ?1 AND bl.task_id = ?2 AND bl.kind = 'blocked-by'
+        AND bt.status NOT IN ('done', 'cancelled')
+        AND NOT EXISTS (SELECT 1 FROM task_stages bs
+                         WHERE bs.scope_id = ?1 AND bs.task_id = bt.id
+                           AND bs.stage IN ('merged', 'released', 'deployed'))
+      ORDER BY bt.created_at, bt.id";
+
+/// The unsatisfied blockers of `task` on `conn`.
+pub(super) async fn unsatisfied_in(
+    conn: &mut SqliteConnection,
+    in_scope: &str,
+    task: TaskId,
+) -> StoreResult<Vec<Blocker>> {
+    sqlx::query(UNSATISFIED_SQL)
+        .bind(in_scope)
+        .bind(task.to_string())
+        .fetch_all(&mut *conn)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(Blocker {
+                id: uuid_of(&row.try_get::<String, _>("id")?)?,
+                title: row.try_get("title")?,
+            })
+        })
+        .collect()
+}
+
+/// `blocker` is satisfied (`reached`): every open task it blocks that has no unsatisfied
+/// blocker left gets an `unblocked` event and a note in its thread, once per gating. The
+/// event records the `blocked-by` links the release covers (`gating`: each link's blocker and
+/// `created_at`, read under the write lock); a task with a release that covers every link it
+/// has now is skipped. So a blocker merged and then done, or a second blocker finishing after
+/// the release, releases nothing more, while a link added after the release (in a later
+/// transaction, whatever time its request was stamped with) is not covered: its blocker's
+/// satisfaction releases the task again.
+async fn release_dependents(
+    conn: &mut SqliteConnection,
+    in_scope: &str,
+    blocker: &Task,
+    reached: Reached,
+    now: OffsetDateTime,
+    actor: Actor,
+    token: Option<TokenId>,
+) -> StoreResult<Vec<Unblocked>> {
+    let free: Vec<Task> = sqlx::query(concat!(
+        "SELECT ",
+        task_cols!(),
+        " FROM tasks
+         WHERE scope_id = ?1 AND status = 'open'
+           AND EXISTS (SELECT 1 FROM task_links l
+                        WHERE l.scope_id = ?1 AND l.task_id = tasks.id AND l.target_id = ?2
+                          AND l.kind = 'blocked-by')
+           AND NOT EXISTS (SELECT 1 FROM task_events e
+                            WHERE e.scope_id = ?1 AND e.task_id = tasks.id
+                              AND e.kind = 'unblocked'
+                              AND json_type(e.payload, '$.gating') = 'array'
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM task_links g
+                                   WHERE g.scope_id = ?1 AND g.task_id = tasks.id
+                                     AND g.kind = 'blocked-by'
+                                     AND NOT EXISTS (
+                                         SELECT 1 FROM json_each(e.payload, '$.gating') j
+                                          WHERE json_extract(j.value, '$.id') = g.target_id
+                                            AND json_extract(j.value, '$.at') = g.created_at)))
+           AND ",
+        blockers_clear!(),
+        " ORDER BY created_at, id"
+    ))
+    .bind(in_scope)
+    .bind(blocker.id.to_string())
+    .fetch_all(&mut *conn)
+    .await?
+    .iter()
+    .map(task_from)
+    .collect::<StoreResult<_>>()?;
+    let mut out = Vec::with_capacity(free.len());
+    for task in free {
+        let (mut event, note) = released_records(&task, blocker, reached, actor, now);
+        // The links this release covers, as they stand under the write lock.
+        let gating: String = sqlx::query_scalar(
+            "SELECT json_group_array(json_object('id', target_id, 'at', created_at))
+               FROM task_links WHERE scope_id = ?1 AND task_id = ?2 AND kind = 'blocked-by'",
+        )
+        .bind(in_scope)
+        .bind(task.id.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
+        let gating: serde_json::Value = serde_json::from_str(&gating)
+            .map_err(|e| StoreError::Corrupt(format!("gating links: {e}")))?;
+        if let Some(p) = event.payload.as_mut() {
+            p["gating"] = gating;
+        }
+        insert_event(conn, in_scope, &event, token).await?;
+        insert_message(conn, in_scope, &note, token).await?;
+        out.push(Unblocked {
+            task,
+            note,
+            dependencies: true,
+        });
+    }
+    Ok(out)
+}
+
+/// For each task in `tasks` (the tasks one write finished, cancelled or moved to a stage)
+/// that is now satisfied (`Reached::of`): applies `rule` (when given) to the tasks waiting on
+/// it when it is `done` or its own stage is `merged` or later, and releases the open tasks it
+/// was the last unsatisfied blocker of (`release_dependents`). Others are skipped.
 pub(super) async fn unblock_done(
     conn: &mut SqliteConnection,
     in_scope: &str,
@@ -1047,12 +1196,25 @@ pub(super) async fn unblock_done(
     token: Option<TokenId>,
     rule: Option<UnblockRule>,
 ) -> StoreResult<Vec<Unblocked>> {
-    let Some(rule) = rule else {
-        return Ok(Vec::new());
-    };
     let mut out = Vec::new();
-    for done in tasks.iter().filter(|t| t.status == TaskStatus::Done) {
-        out.extend(unblock_waiting(&mut *conn, in_scope, done, now, actor, token, rule).await?);
+    let mut seen: Vec<TaskId> = Vec::with_capacity(tasks.len());
+    for t in tasks {
+        if seen.contains(&t.id) {
+            continue;
+        }
+        seen.push(t.id);
+        let merged = own_stage(&mut *conn, in_scope, t.id).await? >= Some(DeliveryStage::Merged);
+        let Some(reached) = Reached::of(t, merged) else {
+            continue;
+        };
+        if let Some(rule) = rule
+            && reached != Reached::Cancelled
+        {
+            out.extend(
+                unblock_waiting(&mut *conn, in_scope, t, reached, now, actor, token, rule).await?,
+            );
+        }
+        out.extend(release_dependents(&mut *conn, in_scope, t, reached, now, actor, token).await?);
     }
     Ok(out)
 }
@@ -1236,10 +1398,13 @@ pub(super) async fn transition_in(
     if let Some(message) = &req.message {
         insert_message(conn, in_scope, message, req.token).await?;
     }
-    // The task itself only when this transition finished it; then any `delivering` ancestor
+    // The task itself only when this transition finished or cancelled it (a cancelled
+    // blocker releases what it blocked); then any `delivering` ancestor
     // the parent rule finished.
     let mut finished = Vec::new();
-    if req.to == Some(TaskStatus::Done) && task.status == TaskStatus::Done {
+    if (req.to == Some(TaskStatus::Done) && task.status == TaskStatus::Done)
+        || (req.to == Some(TaskStatus::Cancelled) && task.status == TaskStatus::Cancelled)
+    {
         finished.push(task.clone());
     }
     finished.extend(moved.iter().cloned());
@@ -1340,6 +1505,44 @@ pub(super) async fn write_task_rows(
     }
     insert_event(&mut *tx, in_scope, event, token).await?;
     insert_message(&mut *tx, in_scope, first_message, token).await?;
+    Ok(())
+}
+
+/// Writes `blocked-by` links from the new task `task` to each of `blockers` (validated by the
+/// caller: distinct, existing, not `task`), created at `at`. Fails with `TooManyLinks` when
+/// a blocker would have more than `MAX_LINKS` links.
+pub(super) async fn insert_blocked_by(
+    tx: &mut SqliteConnection,
+    in_scope: &str,
+    task: TaskId,
+    blockers: &[TaskId],
+    at: OffsetDateTime,
+) -> StoreResult<()> {
+    for blocker in blockers {
+        sqlx::query(
+            "INSERT INTO task_links (scope_id, task_id, target_id, kind, created_at)
+             VALUES (?1, ?2, ?3, 'blocked-by', ?4)",
+        )
+        .bind(in_scope)
+        .bind(task.to_string())
+        .bind(blocker.to_string())
+        .bind(ts::enc(at))
+        .execute(&mut *tx)
+        .await?;
+        // The link limit, counted under the write lock (as `relate_tasks` counts it): the
+        // caller's check ran without it. The error drops (rolls back) the transaction.
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM task_links WHERE scope_id = ?1 AND (task_id = ?2
+             OR target_id = ?2)",
+        )
+        .bind(in_scope)
+        .bind(blocker.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if n > i64::from(MAX_LINKS) {
+            return Err(StoreError::TooManyLinks(*blocker));
+        }
+    }
     Ok(())
 }
 

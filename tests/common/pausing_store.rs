@@ -432,6 +432,7 @@ impl Store for PausingStore {
         self.inner.replace_token(old, new_hash).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_task(
         &self,
         task: &Task,
@@ -440,10 +441,19 @@ impl Store for PausingStore {
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,
+        blocked_by: &[TaskId],
     ) -> StoreResult<TaskInsert> {
         self.before("insert_task").await;
         self.inner
-            .insert_task(task, extra_projects, cover, token, event, first_message)
+            .insert_task(
+                task,
+                extra_projects,
+                cover,
+                token,
+                event,
+                first_message,
+                blocked_by,
+            )
             .await
     }
 
@@ -793,6 +803,11 @@ impl Store for PausingStore {
     ) -> StoreResult<Option<Task>> {
         self.before("claim_next_task").await;
         self.inner.claim_next_task(project, req).await
+    }
+
+    async fn unsatisfied_blockers(&self, task: TaskId) -> StoreResult<Vec<axle::store::Blocker>> {
+        self.before("unsatisfied_blockers").await;
+        self.inner.unsatisfied_blockers(task).await
     }
 
     async fn claimable_tasks(

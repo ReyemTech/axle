@@ -716,6 +716,7 @@ impl Store for SqliteStore {
         SqliteStore::replace_token(self, old, new_hash).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_task(
         &self,
         task: &Task,
@@ -724,6 +725,7 @@ impl Store for SqliteStore {
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,
+        blocked_by: &[TaskId],
     ) -> StoreResult<TaskInsert> {
         SqliteStore::insert_task(
             self,
@@ -733,6 +735,7 @@ impl Store for SqliteStore {
             token,
             event,
             first_message,
+            blocked_by,
         )
         .await
     }
@@ -1053,6 +1056,10 @@ impl Store for SqliteStore {
         req: &ClaimRequest,
     ) -> StoreResult<Option<Task>> {
         SqliteStore::claim_next_task(self, project, req).await
+    }
+
+    async fn unsatisfied_blockers(&self, task: TaskId) -> StoreResult<Vec<crate::store::Blocker>> {
+        SqliteStore::unsatisfied_blockers(self, task).await
     }
 
     async fn claimable_tasks(

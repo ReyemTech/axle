@@ -90,7 +90,7 @@ async fn task_page_lists_related_tasks_and_the_human_links_them() {
     for (task, kind) in [
         (original.id.to_string(), "relates".to_string()),
         ("not-a-task".into(), "relates".into()),
-        (later.id.to_string(), "blocks".into()),
+        (later.id.to_string(), "depends-on".into()),
     ] {
         let page = app
             .post_form(

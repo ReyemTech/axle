@@ -1,13 +1,48 @@
 //! Related links between tasks.
 
-use sqlx::Row;
+use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use crate::domain::{TaskId, TaskLink, TaskStatus};
-use crate::store::{RelateRequest, Related, StoreError, StoreResult, related_payload};
+use crate::domain::{LinkKind, TaskId, TaskLink, TaskStatus};
+use crate::store::{
+    BLOCKER_DEPTH, RelateRequest, Related, StoreError, StoreResult, related_payload,
+};
 
 use super::PostgresStore;
 use super::common::{begin, insert_event, parse_text, task_from, task_lock, transition_in};
+
+/// Whether `blocker` depends on `task`, directly or through other tasks, at most
+/// `BLOCKER_DEPTH` deep: following `blocked-by` links and the `waiting_on` task of blocked
+/// tasks. Then a link `task blocked-by blocker` would close a cycle that nothing could break.
+/// The pair's own link `blocker blocked-by task` is not followed: the new link replaces it.
+/// Under `TASK_LOCK`, so it sees every committed link and none is being written.
+async fn blocks_through(
+    conn: &mut PgConnection,
+    blocker: TaskId,
+    task: TaskId,
+) -> StoreResult<bool> {
+    Ok(sqlx::query_scalar(
+        "WITH RECURSIVE edges(src, dst) AS (
+             SELECT task_id, target_id FROM task_links
+              WHERE kind = 'blocked-by' AND NOT (task_id = $1 AND target_id = $2)
+             UNION ALL
+             SELECT id, waiting_task_id FROM tasks
+              WHERE status = 'blocked' AND waiting_kind = 'task'
+                AND waiting_task_id IS NOT NULL),
+         chain(id, depth) AS (
+             SELECT $1::uuid, 0
+             UNION
+             SELECT edges.dst, chain.depth + 1 FROM chain
+               JOIN edges ON edges.src = chain.id
+              WHERE chain.depth < $3)
+         SELECT EXISTS (SELECT 1 FROM chain WHERE id = $2)",
+    )
+    .bind(blocker.as_uuid())
+    .bind(task.as_uuid())
+    .bind(i32::try_from(BLOCKER_DEPTH).unwrap_or(i32::MAX))
+    .fetch_one(&mut *conn)
+    .await?)
+}
 
 impl PostgresStore {
     pub(super) async fn relate_tasks(&self, req: &RelateRequest<'_>) -> StoreResult<Related> {
@@ -62,24 +97,47 @@ impl PostgresStore {
             }
         }
         let mut added = Vec::new();
-        for (target, kind) in req.add {
+        for (target, asked) in req.add {
             let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM tasks WHERE id = $1")
                 .bind(target.as_uuid())
                 .fetch_optional(&mut *tx)
                 .await?;
             if exists.is_none() {
+                // Earlier additions and removals may have written: undo them.
+                tx.rollback().await?;
                 return Ok(Related::UnknownTarget(*target));
             }
+            // `blocks` is stored as the target's `blocked-by` link.
+            let (kind, reversed) = asked.stored();
+            let (from, to) = if reversed {
+                (*target, req.task)
+            } else {
+                (req.task, *target)
+            };
             let same: Option<i32> = sqlx::query_scalar(
                 "SELECT 1 FROM task_links WHERE task_id = $1 AND target_id = $2 AND kind = $3",
             )
-            .bind(id)
-            .bind(target.as_uuid())
+            .bind(from.as_uuid())
+            .bind(to.as_uuid())
             .bind(kind.as_str())
             .fetch_optional(&mut *tx)
             .await?;
             if same.is_some() {
                 continue;
+            }
+            if reversed {
+                // The blocked task's row, so a claim of it in flight either commits first or
+                // sees this link (its guard reads it after taking the same row lock). Under
+                // `TASK_LOCK`, taken before the first row lock.
+                sqlx::query("SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE")
+                    .bind(from.as_uuid())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            // Refused before the pair's old link is touched: a refusal writes nothing.
+            if kind == LinkKind::BlockedBy && blocks_through(&mut tx, to, from).await? {
+                tx.rollback().await?;
+                return Ok(Related::Cycle(to));
             }
             sqlx::query(UNLINK)
                 .bind(id)
@@ -90,16 +148,16 @@ impl PostgresStore {
                 "INSERT INTO task_links (task_id, target_id, kind, created_at)
                  VALUES ($1, $2, $3, $4)",
             )
-            .bind(id)
-            .bind(target.as_uuid())
+            .bind(from.as_uuid())
+            .bind(to.as_uuid())
             .bind(kind.as_str())
             .bind(req.event.at)
             .execute(&mut *tx)
             .await?;
             added.push(TaskLink {
-                task_id: req.task,
-                target_id: *target,
-                kind: *kind,
+                task_id: from,
+                target_id: to,
+                kind,
                 created_at: req.event.at,
             });
         }
@@ -112,7 +170,7 @@ impl PostgresStore {
                 cancelled: None,
             });
         }
-        let touched = std::iter::once(req.task).chain(added.iter().map(|l| l.target_id));
+        let touched = std::iter::once(req.task).chain(added.iter().map(|l| l.other(req.task)));
         for t in touched {
             let n: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM task_links WHERE task_id = $1 OR target_id = $1",
@@ -121,6 +179,7 @@ impl PostgresStore {
             .fetch_one(&mut *tx)
             .await?;
             if n > i64::from(req.max_links) {
+                tx.rollback().await?;
                 return Ok(Related::TooMany(t));
             }
         }
@@ -137,7 +196,7 @@ impl PostgresStore {
             .map_err(StoreError::from)
             .and_then(|row| task_from(&row))?;
             let mut event = req.event.clone();
-            event.payload = Some(related_payload(&added, &removed));
+            event.payload = Some(related_payload(req.task, &added, &removed));
             insert_event(&mut tx, &event, req.token).await?;
         }
         let cancelled = match &req.cancel {

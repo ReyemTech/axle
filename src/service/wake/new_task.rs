@@ -38,7 +38,7 @@ impl WakeService {
     /// claim is the guarded truth, the others are told "already claimed".
     ///
     /// Nothing is announced for a task that is not open and unheld (a work request still
-    /// `requested`), a subtask of a task in `planning`, while wake-ups are paused or in the
+    /// `requested`), one an unsatisfied `blocked-by` blocker gates, a subtask of a task in `planning`, while wake-ups are paused or in the
     /// project's quiet hours. Returns how many sessions were woken now.
     pub async fn announce_new_task(
         &self,
@@ -46,6 +46,10 @@ impl WakeService {
         creator: Option<SessionId>,
     ) -> StoreResult<u32> {
         if !claimable(task) {
+            return Ok(0);
+        }
+        // Gated by an unsatisfied blocker: announced when the last one is satisfied.
+        if !self.store.unsatisfied_blockers(task.id).await?.is_empty() {
             return Ok(0);
         }
         if let Some(parent) = task.parent_id

@@ -59,8 +59,10 @@ fn task_error(e: TaskError) -> UiError {
         | TaskError::DuplicateOfDone
         | TaskError::TooManyLinks(_)
         | TaskError::RequestChanged
+        | TaskError::Blocked { .. }
         | TaskError::ParentChanged) => UiError::Conflict(capitalise(&e.to_string())),
         e @ (TaskError::SelfLink
+        | TaskError::BlockCycle(_)
         | TaskError::UnknownLinkTarget(_)
         | TaskError::DuplicateTwice
         | TaskError::OwnParent
@@ -74,6 +76,7 @@ fn task_error(e: TaskError) -> UiError {
         | TaskError::WaitOnSelf
         | TaskError::WaitTargetNotFound
         | TaskError::WaitOnClosed(_)
+        | TaskError::WaitOnMerged(_)
         | TaskError::WaitOnAncestor
         | TaskError::WaitCycle(_)
         | TaskError::EmptyPlan
@@ -503,7 +506,7 @@ pub struct RelatedForm {
     /// The other task: its id, or a link to its page.
     #[serde(default)]
     task: String,
-    /// `relates`, `follow-up` or `duplicate`.
+    /// `relates`, `follow-up`, `duplicate`, `blocked-by` or `blocks`.
     #[serde(default)]
     kind: String,
 }
@@ -516,11 +519,9 @@ pub async fn add_related(
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
     let target = pasted_task(&form.task)?;
-    let kind: LinkKind = form
-        .kind
-        .trim()
-        .parse()
-        .map_err(|_| UiError::Invalid("A link is relates, follow-up or duplicate.".into()))?;
+    let kind: LinkKind = form.kind.trim().parse().map_err(|_| {
+        UiError::Invalid("A link is relates, follow-up, duplicate, blocked-by or blocks.".into())
+    })?;
     state
         .tasks
         .relate(Caller::Human, id, &[(target, kind)], &[])

@@ -121,6 +121,7 @@ async fn insert_covered(
             None,
             &event,
             &first,
+            &[],
         )
         .await
         .unwrap()

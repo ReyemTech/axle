@@ -1840,7 +1840,7 @@ async fn raw_child_in(
     };
     let outcome = env
         .store
-        .insert_task(&child, &[], None, None, &event, &first)
+        .insert_task(&child, &[], None, None, &event, &first, &[])
         .await
         .unwrap();
     (child, outcome)
@@ -2864,7 +2864,7 @@ async fn raw_insert(env: &Env, mut task: Task, title: &str, priority: Priority) 
         options: Vec::new(),
     };
     env.store
-        .insert_task(&task, &[], None, None, &event, &first)
+        .insert_task(&task, &[], None, None, &event, &first, &[])
         .await
         .unwrap();
     task

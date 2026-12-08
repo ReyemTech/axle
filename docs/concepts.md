@@ -655,12 +655,30 @@ human, and both tasks show it:
 | `relates` | related to | related to |
 | `follow-up` | follow-up of | follow-up |
 | `duplicate` | duplicate of | duplicated by |
+| `blocked-by` | blocked by | blocks |
+| `blocks` | blocks | blocked by |
 
 Marking a task a `duplicate` also cancels it, with a note in its thread naming the original;
 a done task cannot be marked a duplicate. A pair of tasks has at most one link (a new kind
 replaces the old), a task has at most 20, and a task cannot link to itself. `unrelate` (or
 **Unlink**) removes a link from either side; it does not reopen a cancelled duplicate. Every
 change is a `related` event in the history of the task it was made from.
+
+### Blocked-by dependencies
+
+A `blocked-by` link says a task cannot start before another one lands. `blocks` is the same
+link added from the blocker's side; either way one link is stored, from the blocked task to
+its blocker. A link that would close a cycle (the blocker is already blocked, directly or
+through other tasks, by the task it would block) is refused, as is a self-link.
+
+A blocker is **satisfied** once it is `done` or `cancelled`, or its own pull request is merged
+(its delivery stage is `merged` or later): code that has landed is enough to build on. Until
+every blocker is satisfied the task cannot be claimed (`task_claim` names the blockers), is
+left out of `task_claim next`, `available_tasks` and autonomy pick up, and is not announced to
+idle sessions. When its last blocker is satisfied, an open task gets an `unblocked` note in
+its thread (its creator reads it) and is announced like a new task. `task_create` takes
+`blocked_by` to start a task gated; `unrelate` removes a blocker, which frees the task at once
+without a note.
 
 ## The plan gate
 

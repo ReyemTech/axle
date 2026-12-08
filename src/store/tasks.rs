@@ -99,6 +99,9 @@ pub struct ClaimAttempt {
     pub eligible: bool,
     /// `Some` iff the guarded update matched.
     pub claimed: Option<Task>,
+    /// When the guarded update missed: the task's unsatisfied blockers (`blocked-by`), read
+    /// under the claim's lock. Empty when it has none or the claim matched.
+    pub blocked_by: Vec<super::Blocker>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,7 +154,7 @@ pub struct TransitionRequest {
 /// `blocked` the stored values are already empty). `blocked_at` is set on entering `blocked`.
 ///
 /// A `WaitingOn::Task(t)` is guarded in the store: the write applies only while `t` exists,
-/// is not `done` / `cancelled`, is not the task itself or one of its ancestors, and does not
+/// is not `done` / `cancelled`, has no own delivery stage `merged` or later, is not the task itself or one of its ancestors, and does not
 /// (through the tasks it waits on) wait on this task. A guard miss writes nothing.
 #[derive(Debug, Clone, Default)]
 pub struct BlockWrite {
@@ -208,11 +211,57 @@ pub struct UnblockRule {
 pub struct Unblocked {
     pub task: Task,
     pub note: Message,
+    /// The task was open and gated by `blocked-by` links, and its last blocker was just
+    /// satisfied: it is new work again (the services announce it as a new task). `false`:
+    /// a blocked task waiting on another (`waiting_on`).
+    pub dependencies: bool,
+}
+
+/// How a satisfied task got there, in words for a note: `done`, `cancelled` (written "was
+/// cancelled") or `merged` (its own delivery stage reached `merged` or later).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reached {
+    Done,
+    Cancelled,
+    Merged,
+}
+
+impl Reached {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reached::Done => "done",
+            Reached::Cancelled => "cancelled",
+            Reached::Merged => "merged",
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Reached::Done => "is done",
+            Reached::Cancelled => "was cancelled",
+            Reached::Merged => "is merged",
+        }
+    }
+
+    /// How `task` is satisfied: its status, else its own stage (`own_merged`), else `None`.
+    pub fn of(task: &Task, own_merged: bool) -> Option<Reached> {
+        match task.status {
+            TaskStatus::Done => Some(Reached::Done),
+            TaskStatus::Cancelled => Some(Reached::Cancelled),
+            _ if own_merged => Some(Reached::Merged),
+            _ => None,
+        }
+    }
 }
 
 /// The system note an unblocked task gets in its thread.
-pub fn unblocked_note(done: &Task, reopened: bool) -> String {
-    let base = format!("unblocked: \"{}\" ({}) is done", done.title, done.id);
+pub fn unblocked_note(done: &Task, reached: Reached, reopened: bool) -> String {
+    let base = format!(
+        "unblocked: \"{}\" ({}) {}",
+        done.title,
+        done.id,
+        reached.words()
+    );
     if reopened {
         format!(
             "{base}. The owner's session has ended, so the task is open again for any \
@@ -229,11 +278,12 @@ pub fn unblocked_note(done: &Task, reopened: bool) -> String {
 pub fn unblocked_records(
     dependent: &Task,
     done: &Task,
+    reached: Reached,
     reopened: bool,
     actor: Actor,
     now: OffsetDateTime,
 ) -> (TaskEvent, Message) {
-    let text = unblocked_note(done, reopened);
+    let text = unblocked_note(done, reached, reopened);
     let event = TaskEvent {
         id: uuid::Uuid::now_v7(),
         task_id: dependent.id,
@@ -243,7 +293,62 @@ pub fn unblocked_records(
         note: Some(text.clone()),
         payload: Some(serde_json::json!({
             "waiting_task_id": done.id.to_string(),
+            "reached": reached.as_str(),
             "reopened": reopened,
+        })),
+    };
+    let note = Message {
+        id: MessageId::new(),
+        project_id: Some(dependent.project_id),
+        from: Actor::Human,
+        to: Address::Task(dependent.id),
+        subject: Some("unblocked".into()),
+        body: text,
+        importance: Importance::Normal,
+        task_id: Some(dependent.id),
+        reply_to: None,
+        created_at: now,
+        kind: MessageKind::System,
+        options: Vec::new(),
+    };
+    (event, note)
+}
+
+/// The note an open task gets when its last unsatisfied blocker (`blocked-by`) is satisfied.
+/// It names the blocker by id only: the note is Axle's own text, and a title is peer-written
+/// (`task_get` shows it, framed).
+pub fn released_note(blocker: &Task, reached: Reached) -> String {
+    format!(
+        "unblocked: blocker {} ({}) {}; nothing blocks this task any more, so it is open to \
+         claim.",
+        crate::domain::short_id(blocker.id),
+        blocker.id,
+        reached.words()
+    )
+}
+
+/// The `unblocked` event (payload `blocked_by`, `reached`; the store adds `gating`, the links
+/// the release covers, its dedupe key: see `release_dependents`) and thread note for
+/// `dependent`, an open task whose last blocker `blocker` was just satisfied. The note goes to
+/// the task's thread, so its creator reads it.
+pub fn released_records(
+    dependent: &Task,
+    blocker: &Task,
+    reached: Reached,
+    actor: Actor,
+    now: OffsetDateTime,
+) -> (TaskEvent, Message) {
+    let text = released_note(blocker, reached);
+    let event = TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: dependent.id,
+        at: now,
+        actor,
+        kind: TaskEventKind::Unblocked,
+        note: Some(text.clone()),
+        payload: Some(serde_json::json!({
+            "blocked_by": blocker.id.to_string(),
+            "reached": reached.as_str(),
         })),
     };
     let note = Message {
@@ -298,8 +403,11 @@ pub struct InsertParentRequest<'a> {
     pub parent_event: &'a TaskEvent,
     /// The new parent's `claimed` event (its actor becomes the task's holder).
     pub parent_claimed: &'a TaskEvent,
-    /// The subtask's `created` event.
+    /// The subtask's `created` event (`at` is also its `blocked-by` links' `created_at`).
     pub child_event: &'a TaskEvent,
+    /// The subtask's blockers: a `blocked-by` link to each is written with it (validated by
+    /// the caller, as for `insert_task`).
+    pub child_blocked_by: &'a [TaskId],
     /// The running task's `moved_under_new_parent` event (`at` is its new `updated_at`).
     pub moved_event: &'a TaskEvent,
     /// The first message of the new parent's thread.

@@ -731,6 +731,7 @@ impl Store for PostgresStore {
         PostgresStore::replace_token(self, old, new_hash).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_task(
         &self,
         task: &Task,
@@ -739,6 +740,7 @@ impl Store for PostgresStore {
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,
+        blocked_by: &[TaskId],
     ) -> StoreResult<TaskInsert> {
         PostgresStore::insert_task(
             self,
@@ -748,6 +750,7 @@ impl Store for PostgresStore {
             token,
             event,
             first_message,
+            blocked_by,
         )
         .await
     }
@@ -1068,6 +1071,10 @@ impl Store for PostgresStore {
         req: &ClaimRequest,
     ) -> StoreResult<Option<Task>> {
         PostgresStore::claim_next_task(self, project, req).await
+    }
+
+    async fn unsatisfied_blockers(&self, task: TaskId) -> StoreResult<Vec<crate::store::Blocker>> {
+        PostgresStore::unsatisfied_blockers(self, task).await
     }
 
     async fn claimable_tasks(

@@ -1514,12 +1514,20 @@ pub enum LinkKind {
     FollowUp,
     /// The task duplicates the target (and was cancelled for it).
     Duplicate,
+    /// The task cannot be claimed before the target is satisfied (done, cancelled, or its
+    /// own delivery stage `merged` or later).
+    BlockedBy,
+    /// Input only: the task blocks the target. Stored as the target's `BlockedBy` link
+    /// (see [`LinkKind::stored`]); never read back from the store.
+    Blocks,
 }
 
 text_enum!(LinkKind {
     Relates => "relates",
     FollowUp => "follow-up",
     Duplicate => "duplicate",
+    BlockedBy => "blocked-by",
+    Blocks => "blocks",
 });
 
 impl LinkKind {
@@ -1532,6 +1540,17 @@ impl LinkKind {
             (LinkKind::FollowUp, false) => "follow-up",
             (LinkKind::Duplicate, true) => "duplicate of",
             (LinkKind::Duplicate, false) => "duplicated by",
+            (LinkKind::BlockedBy, true) | (LinkKind::Blocks, false) => "blocked by",
+            (LinkKind::BlockedBy, false) | (LinkKind::Blocks, true) => "blocks",
+        }
+    }
+
+    /// The kind as stored and whether the stored row is reversed (written from the target):
+    /// `Blocks` is the target's `BlockedBy`; every other kind is stored as given.
+    pub fn stored(self) -> (LinkKind, bool) {
+        match self {
+            LinkKind::Blocks => (LinkKind::BlockedBy, true),
+            k => (k, false),
         }
     }
 }
@@ -1543,6 +1562,17 @@ pub struct TaskLink {
     pub target_id: TaskId,
     pub kind: LinkKind,
     pub created_at: OffsetDateTime,
+}
+
+impl TaskLink {
+    /// The task at the other end, seen from `of`.
+    pub fn other(&self, of: TaskId) -> TaskId {
+        if self.task_id == of {
+            self.target_id
+        } else {
+            self.task_id
+        }
+    }
 }
 
 /// One append-only entry in a task's history.

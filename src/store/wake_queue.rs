@@ -9,7 +9,7 @@ use crate::domain::{AgentId, SessionId, TaskId, WakeTrigger};
 /// at or after `live_since` and unreserved at `now`; with `new_job` the session must also own
 /// no task in `planning`, `claimed`, `blocked` or `review`. It sets `wake_task_id = task`,
 /// `wake_until = until` and `last_woken_at = now`. A new job's task must be sanctioned unless
-/// `allow_unsanctioned`.
+/// `allow_unsanctioned`, and no unsatisfied `blocked-by` blocker may gate it.
 #[derive(Debug, Clone)]
 pub struct Reservation {
     pub session: SessionId,
@@ -22,7 +22,8 @@ pub struct Reservation {
     /// A wake for work the session does not already hold.
     pub new_job: bool,
     /// With `new_job`: the task may be unsanctioned (autonomy's pick up and chain); the rest
-    /// of the routable rule (open or a lapsed claim, no other live reservation) still holds.
+    /// of the routable rule (open or a lapsed claim, no other live reservation, no
+    /// unsatisfied blocker) still holds.
     pub allow_unsanctioned: bool,
 }
 

@@ -376,7 +376,7 @@ store_matrix!(insert_task_resolves_a_folded_request_chain, |store: Arc<
         env.task(m.local, Actor::Human, TaskStatus::Open, vec![m.local], None);
     assert_eq!(
         env.store
-            .insert_task(&task, &[], None, None, &event, &first)
+            .insert_task(&task, &[], None, None, &event, &first, &[])
             .await
             .unwrap(),
         TaskInsert::Inserted { sanctioned: true }
@@ -399,7 +399,7 @@ store_matrix!(routing_excludes_a_folded_requester, |store: Arc<
     env.idle(&other, Duration::seconds(30)).await;
     let (task, event, first) = env.task(m.target, Actor::Human, TaskStatus::Open, Vec::new(), None);
     env.store
-        .insert_task(&task, &[], None, None, &event, &first)
+        .insert_task(&task, &[], None, None, &event, &first, &[])
         .await
         .unwrap();
     // The requester is the folded id: its survivor's sessions are still its own.
