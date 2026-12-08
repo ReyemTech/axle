@@ -1179,4 +1179,23 @@ impl PostgresStore {
         tx.commit().await?;
         Ok(done.rows_affected())
     }
+
+    pub(super) async fn shortest_live_lease(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        default_ttl: Duration,
+    ) -> StoreResult<Option<Duration>> {
+        let secs: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(COALESCE(lease_ttl_secs, $3)) FROM tasks
+              WHERE owner_session_id = $2 AND status IN ('claimed', 'planning')
+                AND lease_expires_at >= $1",
+        )
+        .bind(now)
+        .bind(session.as_uuid())
+        .bind(default_ttl.whole_seconds())
+        .fetch_one(&mut *self.db.read().await?)
+        .await?;
+        Ok(secs.map(Duration::seconds))
+    }
 }

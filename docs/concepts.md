@@ -248,7 +248,9 @@ A **lease** lasts 15 minutes. It renews in three ways:
   and `planning` leases, so a long edit that never touches the task does not lose it. This
   stops once the session has made no tool call for 2 hours, so a hung session cannot hold
   work forever.
-- **Tool calls.** Any tool call by the session renews its leases.
+- **Tool calls.** Any tool call by the session renews its leases. The server renews them
+  at most once a minute per session (more often for a lease shorter than four minutes:
+  every quarter of its TTL), which keeps them as fresh as renewing on every call.
 - **`task_renew`.** An explicit renewal.
 
 Some leases do not run at all: a task that is `blocked` or in `review`, or whose plan is

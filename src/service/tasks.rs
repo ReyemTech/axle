@@ -21,6 +21,7 @@ use crate::events::{Event, EventBus};
 use crate::service::announce::Notifier;
 use crate::service::identity::{IdentityError, NAME_MAX, Resolved, check_label};
 use crate::service::messages::{MessageError, SUBJECT_MAX, check_body, check_subject};
+use crate::service::throttle::SessionThrottle;
 use crate::service::wake::guards::{
     self, DEDUPE_WINDOW, GuardError, Lineage, PENDING_PER_PROJECT, REQUESTS_PER_HOUR,
 };
@@ -604,6 +605,8 @@ pub struct TaskService {
     wake: Option<Arc<WakeService>>,
     /// Deepest allowed chain of work requests (`AXL_WAKE_MAX_DEPTH`).
     wake_max_depth: u32,
+    /// When the request path's lease renewal is due (`renew_if_due`); told about claims.
+    throttle: Arc<SessionThrottle>,
 }
 
 /// How far back a requester's requests count toward `REQUESTS_PER_HOUR`.
@@ -801,6 +804,7 @@ impl TaskService {
         presence_stale: Duration,
     ) -> Self {
         Self {
+            throttle: Arc::new(SessionThrottle::new(clock.clone())),
             store,
             clock,
             lease_ttl,
@@ -810,6 +814,17 @@ impl TaskService {
             wake: None,
             wake_max_depth: DEFAULT_WAKE_MAX_DEPTH,
         }
+    }
+
+    /// Shares `throttle` with the request path (`AppState` holds the same one).
+    pub fn with_throttle(mut self, throttle: Arc<SessionThrottle>) -> Self {
+        self.throttle = throttle;
+        self
+    }
+
+    /// The throttle `renew_if_due` consults.
+    pub fn throttle(&self) -> &Arc<SessionThrottle> {
+        &self.throttle
     }
 
     /// Routes auto-started and approved work requests through `wake`.
@@ -3176,6 +3191,40 @@ impl TaskService {
             .await?)
     }
 
+    /// `renew_by_heartbeat` for the request path (tool calls, hook activity, heartbeats), at
+    /// most as often as the session's throttle allows: every `RENEW_EVERY`, or a quarter of
+    /// its shortest live lease TTL if that is sooner. A session that holds no live lease is
+    /// checked with a read and never written. A claim through this service makes the next
+    /// renewal due at once (see `changed`), and `renew_for_resume` is never throttled.
+    pub async fn renew_if_due(&self, session: SessionId) -> Result<u64, TaskError> {
+        let Some(ticket) = self.throttle.renewal_due(session) else {
+            return Ok(0);
+        };
+        let renewed = async {
+            let now = self.clock.now();
+            let shortest = self
+                .store
+                .shortest_live_lease(session, now, self.lease_ttl)
+                .await?;
+            let n = match shortest {
+                Some(_) => self.renew_by_heartbeat(session).await?,
+                None => 0,
+            };
+            Ok::<_, TaskError>((n, shortest))
+        }
+        .await;
+        match renewed {
+            Ok((n, shortest)) => {
+                self.throttle.renewed(session, ticket, shortest);
+                Ok(n)
+            }
+            Err(e) => {
+                self.throttle.leases_changed(session);
+                Err(e)
+            }
+        }
+    }
+
     /// Records the caller's workspace on every task its session holds (automatic capture, on
     /// `task_claim`, `task_post`, `task_complete`, the PreCompact hook and resuming). A value
     /// set with `task_update` for the same owner and a different path is kept. Returns how
@@ -3450,6 +3499,7 @@ impl TaskService {
         held: &[Task],
     ) -> Result<Vec<(Task, ResumeLease)>, TaskError> {
         let now = self.clock.now();
+        self.throttle.leases_changed(caller.session.id);
         self.store
             .extend_session_leases(caller.session.id, now, self.lease_ttl)
             .await?;
@@ -3736,7 +3786,20 @@ impl TaskService {
     }
 
     async fn changed(&self, task: &Task, kind: TaskEventKind) {
+        self.lease_moved(task);
         self.notifier().changed(task, kind).await;
+    }
+
+    /// A change that left `task` leased to a session (a claim, a takeover, an approved
+    /// plan, a new parent) makes that session's next request renew, so a short lease taken
+    /// just after a "holds nothing" check is not left waiting out the throttle.
+    fn lease_moved(&self, task: &Task) {
+        if let Some(session) = task.owner_session_id
+            && matches!(task.status, TaskStatus::Claimed | TaskStatus::Planning)
+            && task.lease_expires_at.is_some()
+        {
+            self.throttle.leases_changed(session);
+        }
     }
 
     /// After a committed transition: publishes the change and, for a child, tells the
@@ -3747,6 +3810,7 @@ impl TaskService {
         event: &TaskEvent,
         token: Option<TokenId>,
     ) {
+        self.lease_moved(&done.task);
         // Wake-up (later) wakes the owner of an unblocked task from these events; a task
         // released from its blockers is announced as new work.
         self.notifier().unblocked(&done.unblocked).await;

@@ -910,6 +910,19 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn shortest_live_lease(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        default_ttl: Duration,
+    ) -> StoreResult<Option<Duration>> {
+        self.timed(
+            "shortest_live_lease",
+            self.inner.shortest_live_lease(session, now, default_ttl),
+        )
+        .await
+    }
+
     async fn insert_message(
         &self,
         message: &Message,

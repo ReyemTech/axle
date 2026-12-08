@@ -3058,3 +3058,233 @@ async fn one_token_many_granted_scopes() {
     assert_eq!(names, ["default", "second"]);
     assert_eq!(body["scopes"][1]["id"], second.to_string());
 }
+
+// ---------------------------------------------------------------- session throttle
+
+impl App {
+    async fn activity(&self, token: &str, session: SessionId) {
+        let (status, body) = self
+            .post(
+                token,
+                "/v1/activity",
+                json!({"session_id": session, "event": "post_tool_use", "tool_name": "Bash"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    async fn heartbeat(&self, token: &str, session: SessionId) {
+        let (status, body) = self
+            .post(token, "/v1/heartbeat", json!({"session_id": session}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    async fn session(&self, id: SessionId) -> axle::domain::Session {
+        self.state.store.get_session(id).await.unwrap().unwrap()
+    }
+
+    fn now(&self) -> time::OffsetDateTime {
+        axle::clock::Clock::now(&*self.clock)
+    }
+
+    /// A task in `project` with lease TTL `ttl` (the server's when `None`), claimed by
+    /// `session`.
+    async fn claimed(
+        &self,
+        project: ProjectId,
+        session: SessionId,
+        ttl: Option<time::Duration>,
+    ) -> TaskId {
+        let task = self
+            .state
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: project,
+                    title: "keep me".into(),
+                    lease_ttl: ttl,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let me = IdentityService::load(&*self.state.store, session)
+            .await
+            .unwrap()
+            .unwrap();
+        self.state.tasks.claim(&me, task.id).await.unwrap();
+        task.id
+    }
+
+    async fn lease(&self, id: TaskId) -> time::OffsetDateTime {
+        self.state
+            .store
+            .get_task(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .lease_expires_at
+            .expect("leased")
+    }
+}
+
+/// Repeated activity inside the touch interval writes the session once; after it, again.
+#[tokio::test]
+async fn activity_touches_a_session_at_most_every_30_seconds() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    app.activity(&token, session).await;
+    let first = app.now();
+    assert_eq!(app.session(session).await.last_tool_call_at, first);
+    for _ in 0..5 {
+        app.clock.advance(time::Duration::seconds(5));
+        app.activity(&token, session).await;
+    }
+    assert_eq!(
+        app.session(session).await.last_tool_call_at,
+        first,
+        "held back inside the interval"
+    );
+    app.clock.advance(time::Duration::seconds(5));
+    app.activity(&token, session).await;
+    assert_eq!(app.session(session).await.last_tool_call_at, app.now());
+}
+
+/// A handoff loaded by `/v1/resume` stops being "loaded, waiting" on the session's very
+/// next tool call, even one inside the touch interval of the call before the resume.
+#[tokio::test]
+async fn first_tool_call_after_a_loaded_handoff_is_recorded() {
+    use axle::domain::{HandoffBy, HandoffTrigger};
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    app.activity(&token, session).await;
+    let h = app
+        .state
+        .handoff
+        .request(session, HandoffTrigger::Human, HandoffBy::Human, None)
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .handoff
+        .save(session, "## Goal")
+        .await
+        .unwrap()
+        .unwrap();
+    app.clock.advance(time::Duration::seconds(5));
+    let (status, body) = app
+        .post(
+            &token,
+            "/v1/resume",
+            json!({"session_id": session, "source": "clear"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["handoff"]["id"], json!(h.id), "{body}");
+    let h = app.state.store.get_handoff(h.id).await.unwrap().unwrap();
+    assert!(app.state.handoff.loaded_waiting(&h).await.unwrap());
+    app.clock.advance(time::Duration::seconds(5));
+    app.activity(&token, session).await;
+    assert_eq!(app.session(session).await.last_tool_call_at, app.now());
+    assert!(
+        !app.state.handoff.loaded_waiting(&h).await.unwrap(),
+        "the first tool call after loading clears it"
+    );
+}
+
+/// Under steady traffic (hook activity every 7 s, a bridge beat every 29 s), presence is
+/// never older than `presence_stale` (90 s), and a session with only bridge beats stays
+/// fresh too.
+#[tokio::test]
+async fn presence_stays_fresh_under_continuous_calls() {
+    let app = app().await;
+    let token = app.token().await;
+    let (busy, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let (quiet, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let stale = app.state.config.presence_stale;
+    for step in 0..300 {
+        app.clock.advance(time::Duration::seconds(1));
+        if step % 7 == 0 {
+            app.activity(&token, busy).await;
+        }
+        if step % 29 == 0 {
+            app.heartbeat(&token, busy).await;
+            app.heartbeat(&token, quiet).await;
+        }
+        let now = app.now();
+        for s in [busy, quiet] {
+            let age = now - app.session(s).await.last_heartbeat_at;
+            assert!(age < stale, "step {step}: presence {age} old");
+        }
+        let idle = now - app.session(busy).await.last_tool_call_at;
+        assert!(idle <= time::Duration::seconds(37), "step {step}: {idle}");
+    }
+}
+
+/// A session that keeps working never loses a lease: the server's 15-minute TTL, a
+/// 2-minute one, and an 8-second one claimed after the session was found holding nothing.
+#[tokio::test]
+async fn a_lease_held_by_an_active_session_never_expires() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let project = app.project_id("github.com/acme/platform-infra").await;
+    // Checked and found holding nothing: the next check is a minute away.
+    app.activity(&token, session).await;
+    let long = app.claimed(project, session, None).await;
+    let short = app
+        .claimed(project, session, Some(time::Duration::minutes(2)))
+        .await;
+    app.clock.advance(time::Duration::seconds(1));
+    app.activity(&token, session).await;
+    let tiny = app
+        .claimed(project, session, Some(time::Duration::seconds(8)))
+        .await;
+    for step in 0..1800 {
+        app.clock.advance(time::Duration::seconds(1));
+        app.activity(&token, session).await;
+        let now = app.now();
+        for id in [long, short, tiny] {
+            let until = app.lease(id).await;
+            assert!(until > now, "step {step}: lease of {id} ran out at {until}");
+        }
+    }
+}
+
+/// A session that holds no lease is checked with a read: its tasks are not written.
+#[tokio::test]
+async fn renewal_skips_a_session_without_leases() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let project = app.project_id("github.com/acme/platform-infra").await;
+    let (other, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let theirs = app.claimed(project, other, None).await;
+    let before = app.lease(theirs).await;
+    for _ in 0..3 {
+        app.clock.advance(time::Duration::minutes(2));
+        app.activity(&token, session).await;
+    }
+    assert_eq!(app.lease(theirs).await, before);
+    // The lease renewal itself is held back to once a minute.
+    app.activity(&token, other).await;
+    let renewed = app.lease(theirs).await;
+    assert_eq!(renewed, app.now() + time::Duration::minutes(15));
+    app.clock.advance(time::Duration::seconds(30));
+    app.activity(&token, other).await;
+    assert_eq!(
+        app.lease(theirs).await,
+        renewed,
+        "inside the renewal interval"
+    );
+    app.clock.advance(time::Duration::seconds(30));
+    app.activity(&token, other).await;
+    assert_eq!(
+        app.lease(theirs).await,
+        app.now() + time::Duration::minutes(15)
+    );
+}

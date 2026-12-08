@@ -220,7 +220,8 @@ impl AxleMcp {
 
     /// Resolves the caller from this request's token and headers (creating the project,
     /// agent and session on first contact), then records the tool call and renews the
-    /// session's live leases.
+    /// session's live leases, each only when the session's throttle says it is due
+    /// (`AppState::record_activity`).
     async fn identify(&self, parts: &Parts) -> Result<Resolved, ToolError> {
         let token = parts
             .extensions
@@ -229,11 +230,7 @@ impl AxleMcp {
             .0;
         let input = identity_input(&parts.headers, token);
         let me = IdentityService::resolve(&*self.state.store, &*self.state.clock, input).await?;
-        self.state
-            .store
-            .touch_tool_call(me.session.id, self.state.clock.now())
-            .await?;
-        self.state.tasks.renew_by_heartbeat(me.session.id).await?;
+        self.state.record_activity(me.session.id).await?;
         Ok(me)
     }
 

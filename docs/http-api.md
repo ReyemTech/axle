@@ -307,6 +307,9 @@ example `invalid host: only letters, digits and . _ : @ - are allowed`), 409
 
 Marks the session alive and renews its leases (see
 [leases](concepts.md#claims-leases-and-takeover)). The bridge calls it every 30 seconds.
+The server writes the session's presence at most every 30 seconds and renews its leases at
+most every minute (or a quarter of its shortest lease TTL), so a more frequent caller costs
+no extra writes.
 
 ```sh
 curl -s http://127.0.0.1:7420/v1/heartbeat \
@@ -366,7 +369,9 @@ One `axl hook` event (every hook but `session-end` and `notification`). It count
 session's activity, like an MCP tool call: it updates the session's last tool call and
 heartbeat and renews its live `claimed` and `planning` leases, so a session that works for
 hours without calling an Axle tool keeps them (the bridge heartbeat alone stops renewing
-after the 2-hour idle cap). Then it records what the event says about the session's
+after the 2-hour idle cap). The last tool call is written at most every 30 seconds per
+session and the leases renewed at most every minute (see `POST /v1/heartbeat`). Then it
+records what the event says about the session's
 [delegations](architecture.md#delegations). Returns 204 with no body.
 
 ```sh

@@ -1288,4 +1288,25 @@ impl SqliteStore {
         tx.commit().await?;
         Ok(live.len() as u64)
     }
+
+    pub(super) async fn shortest_live_lease(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        default_ttl: TimeDuration,
+    ) -> StoreResult<Option<TimeDuration>> {
+        let in_scope = self.db.scope();
+        let secs: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(COALESCE(lease_ttl_secs, ?4)) FROM tasks
+             WHERE scope_id = ?1 AND owner_session_id = ?2 AND status IN ('claimed', 'planning')
+               AND lease_expires_at >= ?3",
+        )
+        .bind(in_scope)
+        .bind(session.to_string())
+        .bind(ts::enc(now))
+        .bind(default_ttl.whole_seconds())
+        .fetch_one(&mut *self.db.read().await?)
+        .await?;
+        Ok(secs.map(TimeDuration::seconds))
+    }
 }

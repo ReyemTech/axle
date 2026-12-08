@@ -1122,6 +1122,15 @@ impl Store for PostgresStore {
         PostgresStore::extend_session_leases(self, session, now, default_ttl).await
     }
 
+    async fn shortest_live_lease(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        default_ttl: Duration,
+    ) -> StoreResult<Option<Duration>> {
+        PostgresStore::shortest_live_lease(self, session, now, default_ttl).await
+    }
+
     async fn record_workspace(&self, w: &WorkspaceWrite<'_>) -> StoreResult<Vec<Task>> {
         PostgresStore::record_workspace(self, w).await
     }

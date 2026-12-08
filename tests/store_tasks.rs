@@ -535,6 +535,52 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    shortest_live_lease_reads_the_leases_renewal_would_extend,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let b = env.session("linux", "claude-code").await;
+        let default = Duration::minutes(15);
+        let shortest = |s| {
+            let env = &env;
+            async move {
+                env.store
+                    .shortest_live_lease(s, env.clock.now(), default)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(shortest(a.session.id).await, None, "holds nothing");
+        let new = |ttl: Option<Duration>| NewTask {
+            project_id: project_of(&a),
+            title: "lease".into(),
+            lease_ttl: ttl,
+            ..NewTask::default()
+        };
+        let plain = env.svc.create(Caller::Agent(&a), new(None)).await.unwrap();
+        claimed(env.svc.claim(&a, plain.id).await.unwrap());
+        assert_eq!(shortest(a.session.id).await, Some(default));
+        let short = env
+            .svc
+            .create(Caller::Agent(&a), new(Some(Duration::minutes(2))))
+            .await
+            .unwrap();
+        claimed(env.svc.claim(&a, short.id).await.unwrap());
+        assert_eq!(shortest(a.session.id).await, Some(Duration::minutes(2)));
+        assert_eq!(
+            shortest(b.session.id).await,
+            None,
+            "another session's leases"
+        );
+        // An expired lease does not count (renewal never revives it).
+        env.set_time(Duration::minutes(3));
+        assert_eq!(shortest(a.session.id).await, Some(default));
+        env.set_time(Duration::minutes(16));
+        assert_eq!(shortest(a.session.id).await, None);
+    }
+);
+
 store_matrix!(eligibility_filters, |store: Arc<dyn Store>| async move {
     let env = Env::new(store);
     let claude = env.session("mac", "claude-code").await;
