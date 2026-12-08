@@ -204,6 +204,9 @@ pub struct WakeService {
     /// How long the wake log is kept (`AXL_WAKE_LOG_RETENTION_DAYS`); `None` keeps it
     /// forever.
     log_retention: Option<Duration>,
+    /// How long the event outbox is kept (`AXL_OUTBOX_RETENTION_DAYS`); `None` keeps it
+    /// forever.
+    outbox_retention: Option<Duration>,
     events: Option<EventBus>,
     /// Counts every logged attempt (`axl_wakes_total`).
     metrics: Arc<crate::metrics::Metrics>,
@@ -264,6 +267,8 @@ impl WakeService {
             max_depth: cfg.wake_max_depth,
             log_retention: (cfg.wake_log_retention_days > 0)
                 .then(|| Duration::days(i64::from(cfg.wake_log_retention_days))),
+            outbox_retention: (cfg.outbox_retention_days > 0)
+                .then(|| Duration::days(i64::from(cfg.outbox_retention_days))),
             events: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
             routing: RoutingLocks::default(),
@@ -2060,23 +2065,45 @@ impl WakeService {
             .await
     }
 
+    /// Deletes outbox rows older than `AXL_OUTBOX_RETENTION_DAYS` at the clock's now.
+    /// Nothing is deleted when retention is off.
+    pub async fn prune_outbox(&self) -> StoreResult<u64> {
+        let Some(keep) = self.outbox_retention else {
+            return Ok(0);
+        };
+        self.store
+            .prune_outbox(self.clock.now() - keep, crate::store::WAKE_LOG_PRUNE_BATCH)
+            .await
+    }
+
     /// Runs `tick` every `TICK` until `shutdown` fires; a failed tick is logged. A turn that
     /// ended with deferred wakes pending also sends them [`SETTLED_FLUSH`] later, so they wait
     /// only for the settle, not for the next tick. Beside it, every [`PRUNE_EVERY`] (and once
-    /// at start) a task of its own prunes the wake log ([`WakeService::prune_log`]), so a long
-    /// first prune never delays a tick.
+    /// at start) a task of its own prunes the wake log and outbox, so a long first prune never
+    /// delays a tick.
     pub fn spawn_ticker(self: Arc<Self>, shutdown: Shutdown) -> tokio::task::JoinHandle<()> {
-        if self.log_retention.is_some() {
+        if self.log_retention.is_some() || self.outbox_retention.is_some() {
             let (this, shutdown) = (self.clone(), shutdown.clone());
             tokio::spawn(async move {
                 let mut prune = tokio::time::interval(PRUNE_EVERY);
                 prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
-                        _ = prune.tick() => match this.prune_log().await {
-                            Ok(0) => {}
-                            Ok(n) => eprintln!("axl: deleted {n} wake-log row(s) past retention"),
-                            Err(e) => eprintln!("axl: wake-log prune failed: {e}"),
+                        _ = prune.tick() => {
+                            if this.log_retention.is_some() {
+                                match this.prune_log().await {
+                                    Ok(0) => {}
+                                    Ok(n) => eprintln!("axl: deleted {n} wake-log row(s) past retention"),
+                                    Err(e) => eprintln!("axl: wake-log prune failed: {e}"),
+                                }
+                            }
+                            if this.outbox_retention.is_some() {
+                                match this.prune_outbox().await {
+                                    Ok(0) => {}
+                                    Ok(n) => eprintln!("axl: deleted {n} outbox row(s) past retention"),
+                                    Err(e) => eprintln!("axl: outbox prune failed: {e}"),
+                                }
+                            }
                         },
                         () = shutdown.wait() => break,
                     }
