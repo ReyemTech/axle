@@ -204,6 +204,12 @@ pub async fn run(
             stderr: Some(error),
         };
     }
+    if let Err(error) = heartbeat(&http, &info, &token).await {
+        return super::Output {
+            stdout: None,
+            stderr: Some(error),
+        };
+    }
 
     let mail = match super::mail(
         super::Event::UserPromptSubmit,
@@ -253,6 +259,22 @@ async fn register(
         "project_key": project_key,
         "folder": folder,
     }));
+    let response = super::budget(request.send())
+        .await?
+        .map_err(|error| format!("axle server unreachable: {}", error.without_url()))?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(super::refused(response.status()))
+    }
+}
+
+async fn heartbeat(http: &reqwest::Client, info: &SessionInfo, token: &str) -> Result<(), String> {
+    let url = format!("{}/v1/heartbeat", info.server_url.trim_end_matches('/'));
+    let request = http
+        .post(url)
+        .bearer_auth(token)
+        .json(&serde_json::json!({"session_id": info.session_id}));
     let response = super::budget(request.send())
         .await?
         .map_err(|error| format!("axle server unreachable: {}", error.without_url()))?;
