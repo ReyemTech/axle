@@ -1423,6 +1423,103 @@ store_matrix!(a_cyclic_link_refuses_the_whole_task_update, |store: Arc<
     me.cancel().await.unwrap();
 });
 
+store_matrix!(a_link_the_update_removes_is_not_a_cycle, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let me = server.agent("mac", "claude-code").await;
+    let id = |v: Value| v["id"].as_str().unwrap().to_string();
+    let c = id(ok(&me, "task_create", json!({"title": "C", "body": ""})).await);
+    let b = id(ok(
+        &me,
+        "task_create",
+        json!({"title": "B", "body": "", "blocked_by": [c]}),
+    )
+    .await);
+    let a = id(ok(
+        &me,
+        "task_create",
+        json!({"title": "A", "body": "", "blocked_by": [b]}),
+    )
+    .await);
+
+    // A blocked-by B blocked-by C; dropping A-B and adding "A blocks C" leaves no cycle.
+    ok(
+        &me,
+        "task_update",
+        json!({"id": a, "unrelate": [b], "related": [{"id": c, "kind": "blocks"}]}),
+    )
+    .await;
+    let detail = ok(&me, "task_get", json!({"id": a})).await;
+    assert_eq!(detail["blocked_by"], json!([]), "{detail}");
+    let blocks = detail["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1, "{detail}");
+    assert_eq!(blocks[0]["id"], c, "{detail}");
+    assert_eq!(detail["related"].as_array().unwrap().len(), 1, "{detail}");
+    let detail = ok(&me, "task_get", json!({"id": c})).await;
+    let blocked_by = detail["blocked_by"].as_array().unwrap();
+    assert_eq!(blocked_by.len(), 1, "{detail}");
+    assert_eq!(blocked_by[0]["id"], a, "{detail}");
+    let blocks = detail["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1, "{detail}");
+    assert_eq!(blocks[0]["id"], b, "{detail}");
+    let detail = ok(&me, "task_get", json!({"id": b})).await;
+    assert_eq!(detail["blocks"], json!([]), "no A-B link: {detail}");
+    let blocked_by = detail["blocked_by"].as_array().unwrap();
+    assert_eq!(blocked_by.len(), 1, "{detail}");
+    assert_eq!(blocked_by[0]["id"], c, "{detail}");
+    me.cancel().await.unwrap();
+});
+
+store_matrix!(
+    a_real_cycle_is_refused_despite_an_unrelated_removal,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let me = server.agent("mac", "claude-code").await;
+        let id = |v: Value| v["id"].as_str().unwrap().to_string();
+        let d = id(ok(&me, "task_create", json!({"title": "D", "body": ""})).await);
+        let a = id(ok(
+            &me,
+            "task_create",
+            json!({"title": "A", "body": "", "blocked_by": [d]}),
+        )
+        .await);
+        let c = id(ok(
+            &me,
+            "task_create",
+            json!({"title": "C", "body": "", "blocked_by": [a]}),
+        )
+        .await);
+        let b = id(ok(
+            &me,
+            "task_create",
+            json!({"title": "B", "body": "", "blocked_by": [c]}),
+        )
+        .await);
+        let before = ok(&me, "task_get", json!({"id": a})).await;
+
+        // Removing A-D does not break A -> B -> C -> A: refused whole.
+        let (is_error, text) = call(
+            &me,
+            "task_update",
+            json!({"id": a, "title": "A renamed", "unrelate": [d],
+                   "related": [{"id": b, "kind": "blocked-by"}]}),
+        )
+        .await;
+        assert!(is_error && text.contains("would make a cycle"), "{text}");
+        let after = ok(&me, "task_get", json!({"id": a})).await;
+        assert_eq!(
+            after["task"], before["task"],
+            "nothing of the update was written"
+        );
+        assert_eq!(after["related"], before["related"], "links unchanged");
+        let blocked_by = after["blocked_by"].as_array().unwrap();
+        assert_eq!(blocked_by.len(), 1, "{after}");
+        assert_eq!(blocked_by[0]["id"], d, "A-D kept: {after}");
+        me.cancel().await.unwrap();
+    }
+);
+
 store_matrix!(blocked_by_via_mcp, |store: Arc<dyn Store>| async move {
     let server = start(store).await;
     let creator = server.agent("mac", "claude-code").await;

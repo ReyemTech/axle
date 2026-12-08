@@ -2199,7 +2199,7 @@ impl TaskService {
         }
         // The tasks `target` depends on, transitively: the task a blocked task waits on, and
         // its `blocked-by` blockers. Reaching `task` would deadlock both.
-        if self.depends_on(waited, task, None).await? {
+        if self.depends_on(waited, task, &[]).await? {
             return Err(TaskError::WaitCycle(target));
         }
         Ok(())
@@ -2207,13 +2207,14 @@ impl TaskService {
 
     /// Whether `start` depends on `goal`, directly or through other tasks (at most
     /// `MAX_CHAIN` steps): following its `blocked-by` blockers and, while it is blocked, the
-    /// task it waits on (the store's cycle walks follow the same two edges). `skip` is a
-    /// `blocked-by` link `(blocked, blocker)` not to follow (one a write replaces).
+    /// task it waits on (the store's cycle walks follow the same two edges). `skip` holds
+    /// task pairs whose link is not followed either way round (links a write removes or
+    /// replaces).
     async fn depends_on(
         &self,
         start: Task,
         goal: TaskId,
-        skip: Option<(TaskId, TaskId)>,
+        skip: &[(TaskId, TaskId)],
     ) -> Result<bool, TaskError> {
         let mut seen = vec![start.id];
         let mut frontier = vec![start];
@@ -2226,7 +2227,11 @@ impl TaskService {
                     .await?
                     .iter()
                     .filter(|l| l.kind == LinkKind::BlockedBy && l.task_id == t.id)
-                    .filter(|l| skip != Some((l.task_id, l.target_id)))
+                    .filter(|l| {
+                        !skip.iter().any(|&(x, y)| {
+                            (l.task_id, l.target_id) == (x, y) || (l.task_id, l.target_id) == (y, x)
+                        })
+                    })
                     .map(|l| l.target_id)
                     .collect();
                 if let Some(w) = t
@@ -2850,7 +2855,9 @@ impl TaskService {
             };
             // A `blocked-by` link (either way round) closing a cycle through links or waits,
             // refused before any other part of an update is written; the store re-checks it
-            // under its lock. The pair's own link is replaced, so it is not followed.
+            // under its lock. The pair's own link is replaced and the links this request
+            // removes are gone first (the store applies removals before additions), so
+            // neither is followed.
             let (stored, reversed) = kind.stored();
             if stored == LinkKind::BlockedBy {
                 let (blocked, blocker) = if reversed {
@@ -2859,10 +2866,9 @@ impl TaskService {
                     (id, *target)
                 };
                 let start = if reversed { task.clone() } else { other };
-                if self
-                    .depends_on(start, blocked, Some((blocker, blocked)))
-                    .await?
-                {
+                let mut skip: Vec<(TaskId, TaskId)> = removes.iter().map(|r| (id, *r)).collect();
+                skip.push((id, *target));
+                if self.depends_on(start, blocked, &skip).await? {
                     return Err(TaskError::BlockCycle(blocker));
                 }
             }
