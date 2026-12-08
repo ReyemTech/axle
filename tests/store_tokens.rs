@@ -126,3 +126,90 @@ store_matrix!(ping_and_outbox, |store: Arc<dyn Store>| async move {
         .is_err()
     );
 });
+
+store_matrix!(check_token_reads_and_stamp_moves_forward, |store: Arc<
+    dyn Store,
+>| async move {
+    let t0 = datetime!(2026-11-27 9:00 UTC);
+    let id = TokenId::new();
+    store.insert_token(id, "mac", "hash-mac", t0).await.unwrap();
+    let last_used = || {
+        let store = store.clone();
+        async move {
+            store
+                .list_tokens()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|t| t.id == id)
+                .unwrap()
+                .last_used_at
+        }
+    };
+    assert_eq!(store.check_token("hash-mac").await.unwrap(), Some(id));
+    assert_eq!(store.check_token("hash-other").await.unwrap(), None);
+    assert_eq!(last_used().await, None, "checking writes nothing");
+
+    let t1 = t0 + Duration::minutes(10);
+    store.stamp_token_used(id, t1).await.unwrap();
+    assert_eq!(last_used().await, Some(t1));
+    // A stamp from a slower request never moves it back.
+    store.stamp_token_used(id, t0).await.unwrap();
+    assert_eq!(last_used().await, Some(t1));
+    // Stamping an unknown token is a no-op.
+    store.stamp_token_used(TokenId::new(), t1).await.unwrap();
+
+    store.revoke_token(id, t1).await.unwrap();
+    assert_eq!(store.check_token("hash-mac").await.unwrap(), None);
+    store
+        .stamp_token_used(id, t1 + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        last_used().await,
+        Some(t1),
+        "a revoked token is not stamped"
+    );
+});
+
+store_matrix!(
+    verify_stamps_at_most_every_five_minutes_and_revocation_is_immediate,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(datetime!(2026-11-27 9:00 UTC)));
+        let auth = AuthService::new(store.clone(), clock.clone());
+        let (id, plaintext) = auth.create("mac").await.unwrap();
+        let last_used = || {
+            let auth = &auth;
+            async move {
+                auth.list()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|t| t.id == id)
+                    .unwrap()
+                    .last_used_at
+            }
+        };
+        let first = clock.now();
+        assert_eq!(auth.verify(&plaintext, first).await.unwrap(), Some(id));
+        assert_eq!(last_used().await, Some(first), "the first use is stamped");
+        clock.advance(Duration::minutes(4));
+        assert_eq!(
+            auth.verify(&plaintext, clock.now()).await.unwrap(),
+            Some(id)
+        );
+        assert_eq!(last_used().await, Some(first), "inside the interval");
+        clock.advance(Duration::minutes(1));
+        assert_eq!(
+            auth.verify(&plaintext, clock.now()).await.unwrap(),
+            Some(id)
+        );
+        assert_eq!(last_used().await, Some(clock.now()));
+
+        // Another service on the same store (another process) revokes it: the very next
+        // check refuses, though this one stamped it a moment ago.
+        let elsewhere = AuthService::new(store.clone(), clock.clone());
+        elsewhere.revoke(id).await.unwrap();
+        assert_eq!(auth.verify(&plaintext, clock.now()).await.unwrap(), None);
+    }
+);

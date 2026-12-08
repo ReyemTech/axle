@@ -765,8 +765,11 @@ changes until you press it.
 
 <img src="images/tokens.webp" width="1440" alt="The Tokens page listing four agent tokens by label with active or revoked state, last use and creation time, and a Revoke button on each active token.">
 
-One row per agent token: label, state, last use and creation time. **Revoke** cuts a token
-off at once, after a confirmation. The UI never shows an existing token's value.
+One row per agent token: label, state, last use and creation time. The last use is
+recorded at most every 5 minutes per token, so it can lag a busy token by that much.
+**Revoke** cuts a token off at once, after a confirmation: every request checks the token
+again, so its very next request is refused (a revocation from `axl token revoke` too). The
+UI never shows an existing token's value.
 
 A token is a machine: every `axl login` or `axl install` mints one for the machine that
 ran it. Each row also lists the **host** names that token's sessions reported in the last

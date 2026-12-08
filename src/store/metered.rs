@@ -90,8 +90,13 @@ impl Store for MeteredStore {
         .await
     }
 
-    async fn use_token(&self, hash: &str, now: OffsetDateTime) -> StoreResult<Option<TokenId>> {
-        self.timed("use_token", self.inner.use_token(hash, now))
+    async fn check_token(&self, hash: &str) -> StoreResult<Option<TokenId>> {
+        self.timed("check_token", self.inner.check_token(hash))
+            .await
+    }
+
+    async fn stamp_token_used(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
+        self.timed("stamp_token_used", self.inner.stamp_token_used(id, now))
             .await
     }
 

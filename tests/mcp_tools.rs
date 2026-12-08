@@ -4359,3 +4359,49 @@ store_matrix!(task_update_priority_with_duplicate, |store: Arc<
     assert_eq!(stored.priority, axle::domain::Priority::High);
     assert_eq!(stored.status, axle::domain::TaskStatus::Cancelled);
 });
+
+store_matrix!(
+    revoking_through_v1_refuses_the_next_mcp_call,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let client = server.agent("mac", "claude-code").await;
+        ok(&client, "whoami", json!({})).await;
+        ok(&client, "whoami", json!({})).await;
+        let base = server.url.trim_end_matches("/mcp");
+        let res = reqwest::Client::new()
+            .post(format!("{base}/v1/token/revoke"))
+            .bearer_auth(&server.token)
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        assert!(
+            refused(&client, "whoami", json!({})).await,
+            "the very next call is refused"
+        );
+    }
+);
+
+/// `axl token revoke` runs in its own process with its own connection: a second store
+/// handle on the same database stands in for it. The server holds no token cache, so the
+/// next call is refused.
+#[tokio::test]
+async fn revoking_from_another_store_handle_refuses_the_next_mcp_call() {
+    let (store, file) = common::sqlite_store().await;
+    let server = start(store).await;
+    let client = server.agent("mac", "claude-code").await;
+    ok(&client, "whoami", json!({})).await;
+    ok(&client, "whoami", json!({})).await;
+    let cli =
+        axle::store::sqlite::SqliteStore::connect(&format!("sqlite://{}", file.path().display()))
+            .await
+            .unwrap();
+    let token = cli.list_tokens().await.unwrap()[0].id;
+    cli.revoke_token(token, server.clock.now()).await.unwrap();
+    assert!(
+        refused(&client, "whoami", json!({})).await,
+        "the very next call is refused"
+    );
+}

@@ -140,9 +140,14 @@ impl Store for PausingStore {
         self.inner.insert_token(id, label, hash, now).await
     }
 
-    async fn use_token(&self, hash: &str, now: OffsetDateTime) -> StoreResult<Option<TokenId>> {
-        self.before("use_token").await;
-        self.inner.use_token(hash, now).await
+    async fn check_token(&self, hash: &str) -> StoreResult<Option<TokenId>> {
+        self.before("check_token").await;
+        self.inner.check_token(hash).await
+    }
+
+    async fn stamp_token_used(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
+        self.before("stamp_token_used").await;
+        self.inner.stamp_token_used(id, now).await
     }
 
     async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {

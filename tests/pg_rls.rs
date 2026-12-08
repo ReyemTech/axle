@@ -510,8 +510,8 @@ async fn create_scope_enabled_when_enforced() {
                 .unwrap(),
             Some(b.id)
         );
-        assert_eq!(in_b.use_token("hash-b", now).await.unwrap(), Some(token));
-        assert_eq!(in_a.use_token("hash-b", now).await.unwrap(), None);
+        assert_eq!(in_b.check_token("hash-b").await.unwrap(), Some(token));
+        assert_eq!(in_a.check_token("hash-b").await.unwrap(), None);
         in_b.upsert_project("github.com/acme/b", "b", now)
             .await
             .unwrap();

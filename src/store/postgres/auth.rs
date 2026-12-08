@@ -118,26 +118,39 @@ impl PostgresStore {
         Ok(())
     }
 
-    pub(super) async fn use_token(
-        &self,
-        hash: &str,
-        now: OffsetDateTime,
-    ) -> StoreResult<Option<TokenId>> {
-        let mut tx = self.db.write().await?;
+    pub(super) async fn check_token(&self, hash: &str) -> StoreResult<Option<TokenId>> {
         let id: Option<Uuid> = sqlx::query_scalar(
-            "UPDATE tokens t SET last_used_at = $1 WHERE hash = $2 AND revoked_at IS NULL
+            "SELECT id FROM tokens t WHERE hash = $1 AND revoked_at IS NULL
                 AND EXISTS (SELECT 1 FROM token_grants g
                              WHERE g.token_id = t.id AND g.scope_id = axl_current_scope())
                 AND EXISTS (SELECT 1 FROM scopes s
-                             WHERE s.id = axl_current_scope() AND s.state = 'active')
-             RETURNING id",
+                             WHERE s.id = axl_current_scope() AND s.state = 'active')",
+        )
+        .bind(hash)
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?;
+        Ok(id.map(Into::into))
+    }
+
+    pub(super) async fn stamp_token_used(
+        &self,
+        id: TokenId,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "UPDATE tokens t SET last_used_at = $1
+              WHERE id = $2 AND revoked_at IS NULL
+                AND (last_used_at IS NULL OR last_used_at < $1)
+                AND EXISTS (SELECT 1 FROM token_grants g
+                             WHERE g.token_id = t.id AND g.scope_id = axl_current_scope())",
         )
         .bind(now)
-        .bind(hash)
-        .fetch_optional(&mut *tx)
+        .bind(id.as_uuid())
+        .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(id.map(Into::into))
+        Ok(())
     }
 
     pub(super) async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
