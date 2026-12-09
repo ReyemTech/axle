@@ -1,0 +1,298 @@
+//! The shadow engine against the GitHub stub: it reads, stores snapshots and nothing else.
+
+#[allow(unused_macros)]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::TestClock;
+use axle::config::ServerConfig;
+use axle::delivery::engine::model::{ForgeKind, ForgeRepo};
+use axle::delivery::engine::shadow::ShadowEngine;
+use axle::delivery::links::RepoRef;
+use axle::domain::{DeliveryStage, SessionId};
+use axle::http::AppState;
+use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::tasks::{Caller, NewTask};
+use axle::store::{REPO_WORK, Store};
+use common::github_stub::{GithubStub, StubResponse};
+use serde_json::{Value, json};
+use time::Duration;
+use time::macros::datetime;
+
+const T0: time::OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
+const RESET: &str = "2026-12-09T10:00:00Z";
+
+struct Fx {
+    stub: GithubStub,
+    store: Arc<dyn Store>,
+    _db: common::TempDb,
+    raw: common::RawDb,
+    clock: Arc<TestClock>,
+    state: AppState,
+}
+
+fn config(url: &str, env: &[(&str, &str)]) -> ServerConfig {
+    let url = url.to_string();
+    let env: Vec<(String, String)> = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        "AXL_GITHUB_TOKEN" => Some("ghp_t".into()),
+        "AXL_GITHUB_API_URL" => Some(url.clone()),
+        other => env.iter().find(|(n, _)| n == other).map(|(_, v)| v.clone()),
+    })
+    .unwrap()
+}
+
+async fn fx(env: &[(&str, &str)], repos: &[&str]) -> Fx {
+    let stub = GithubStub::start().await;
+    let (store, db) = common::sqlite_store().await;
+    let raw = common::RawDb::sqlite(&db).await;
+    let clock = Arc::new(TestClock::new(T0));
+    let state = AppState::new(store.clone(), clock.clone(), config(&stub.url, env));
+    let (tok, _) = state.auth.create("test").await.unwrap();
+    for (i, repo) in repos.iter().enumerate() {
+        let key = format!("github.com/{repo}");
+        let owner = IdentityService::resolve(
+            &*store,
+            &*clock,
+            IdentityInput {
+                project_key: Some(key),
+                host: "mac".into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token: tok,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap();
+        let project = owner.project.clone().unwrap();
+        state
+            .delivery
+            .set_stages(&project, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+            .await
+            .unwrap();
+        if i == 0 {
+            let t = state
+                .tasks
+                .create(
+                    Caller::Agent(&owner),
+                    NewTask {
+                        project_id: project.id,
+                        title: "t".into(),
+                        ..NewTask::default()
+                    },
+                )
+                .await
+                .unwrap();
+            state.tasks.claim(&owner, t.id).await.unwrap();
+            state
+                .delivery
+                .link_pr(
+                    Caller::Agent(&owner),
+                    t.id,
+                    &format!("https://github.com/{repo}/pull/7"),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    Fx {
+        stub,
+        store,
+        _db: db,
+        raw,
+        clock,
+        state,
+    }
+}
+
+fn gql_pr(number: i64) -> Value {
+    json!({
+        "id": format!("PR_{number}"), "number": number, "title": "t", "state": "OPEN",
+        "isDraft": false, "author": {"__typename": "User", "login": "octo"},
+        "headRefName": "feat", "headRefOid": "aaa", "baseRefName": "main", "baseRefOid": "bbb",
+        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"
+    })
+}
+
+fn page(prs: Vec<Value>, remaining: i64) -> StubResponse {
+    StubResponse::ok(json!({"data": {
+        "rateLimit": {"cost": 1, "remaining": remaining, "resetAt": RESET},
+        "repository": {"defaultBranchRef": {"name": "main"},
+            "pullRequests": {"pageInfo": {"hasNextPage": false, "endCursor": "c"}, "nodes": prs}}}}))
+}
+
+fn key7(host: &str) -> axle::store::PrKey {
+    ForgeRepo {
+        forge: ForgeKind::Github,
+        host: host.into(),
+        path: "acme/web".into(),
+    }
+    .key(7)
+}
+
+fn host_of(f: &Fx) -> String {
+    format!("127.0.0.1:{}", f.stub.url.rsplit(':').next().unwrap())
+}
+
+const TABLES: [&str; 4] = ["task_events", "messages", "engine_actions", "engine_marks"];
+
+async fn counts(raw: &common::RawDb) -> Vec<i64> {
+    let mut v = vec![];
+    for t in TABLES {
+        v.push(raw.count(&format!("SELECT count(*) FROM {t}")).await);
+    }
+    v
+}
+
+#[tokio::test]
+async fn shadow_off_by_default() {
+    let f = fx(&[], &["acme/web"]).await;
+    assert!(ShadowEngine::from_state(&f.state).is_none());
+}
+
+#[tokio::test]
+async fn shadow_tick_writes_only_snapshots() {
+    let f = fx(&[("AXL_ENGINE_SHADOW", "true")], &["acme/web"]).await;
+    f.stub
+        .on("POST", "/graphql", vec![page(vec![gql_pr(7)], 4999)]);
+    f.stub.get(
+        "/repos/acme/web/pulls/7/files?per_page=100&page=1",
+        vec![StubResponse::ok(
+            json!([{"filename": "a.rs", "status": "modified", "patch": "@@ x"}]),
+        )],
+    );
+    let engine = ShadowEngine::from_state(&f.state).expect("shadow on");
+    let before = counts(&f.raw).await;
+    let r = engine.tick_once(true).await;
+    assert_eq!((r.enqueued, r.finished, r.failed), (1, 1, 0));
+    assert!(
+        f.store
+            .pr_snapshot(&key7(&host_of(&f)))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let reqs = f.stub.requests();
+    for r in &reqs {
+        let ok = (r.method == "POST" && r.path_and_query.starts_with("/graphql"))
+            || (r.method == "GET" && r.path_and_query.contains("/pulls/7/files"));
+        assert!(ok, "unexpected request {} {}", r.method, r.path_and_query);
+    }
+    assert_eq!(counts(&f.raw).await, before);
+    let work = f
+        .store
+        .engine_work(
+            &ForgeRepo {
+                forge: ForgeKind::Github,
+                host: host_of(&f),
+                path: "acme/web".into(),
+            }
+            .key(REPO_WORK),
+        )
+        .await
+        .unwrap();
+    assert!(work.is_none());
+}
+
+#[tokio::test]
+async fn nudge_enqueues_without_reconcile() {
+    let f = fx(&[("AXL_ENGINE_SHADOW", "true")], &["acme/web"]).await;
+    // PR 7 is open, so no one-by-one read of the linked PR follows the repo read.
+    f.stub
+        .on("POST", "/graphql", vec![page(vec![gql_pr(7)], 4999)]);
+    f.stub.get(
+        "/repos/acme/web/pulls/7/files?per_page=100&page=1",
+        vec![StubResponse::ok(json!([]))],
+    );
+    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    let posts = |f: &Fx| {
+        f.stub
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count()
+    };
+    f.state
+        .poller
+        .as_ref()
+        .unwrap()
+        .nudge(RepoRef::parse("acme/web").unwrap());
+    engine.tick_once(false).await;
+    assert_eq!(posts(&f), 1);
+    engine.tick_once(false).await;
+    assert_eq!(posts(&f), 1);
+}
+
+#[tokio::test]
+async fn shadow_respects_budget_share() {
+    let f = fx(
+        &[("AXL_ENGINE_SHADOW", "true")],
+        &["acme/web", "acme/api", "acme/cli"],
+    )
+    .await;
+    f.stub.on("POST", "/graphql", vec![page(vec![], 10)]);
+    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    let r = engine.tick_once(true).await;
+    assert_eq!((r.enqueued, r.finished, r.failed), (3, 2, 1));
+    let mut capped = 0;
+    for p in ["acme/web", "acme/api", "acme/cli"] {
+        let key = ForgeRepo {
+            forge: ForgeKind::Github,
+            host: host_of(&f),
+            path: p.into(),
+        }
+        .key(REPO_WORK);
+        if let Some(w) = f.store.engine_work(&key).await.unwrap() {
+            assert_eq!(w.last_error_class.as_deref(), Some("budget_capped"));
+            assert_eq!(
+                w.not_before,
+                datetime!(2026-12-09 10:00 UTC),
+                "not_before is resetAt"
+            );
+            capped += 1;
+        }
+    }
+    assert_eq!(capped, 1);
+}
+
+#[tokio::test]
+async fn prune_once_uses_retention() {
+    let f = fx(&[("AXL_ENGINE_SHADOW", "true")], &["acme/web"]).await;
+    f.stub
+        .on("POST", "/graphql", vec![page(vec![gql_pr(7)], 4999)]);
+    f.stub.get(
+        "/repos/acme/web/pulls/7/files?per_page=100&page=1",
+        vec![StubResponse::ok(json!([]))],
+    );
+    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    engine.tick_once(true).await;
+    assert_eq!(engine.prune_once().await.unwrap().snapshots, 0);
+    f.clock.advance(Duration::days(40));
+    assert_eq!(engine.prune_once().await.unwrap().snapshots, 1);
+
+    let g = fx(
+        &[
+            ("AXL_ENGINE_SHADOW", "true"),
+            ("AXL_ENGINE_LOG_RETENTION_DAYS", "0"),
+        ],
+        &["acme/web"],
+    )
+    .await;
+    g.stub
+        .on("POST", "/graphql", vec![page(vec![gql_pr(7)], 4999)]);
+    g.stub.get(
+        "/repos/acme/web/pulls/7/files?per_page=100&page=1",
+        vec![StubResponse::ok(json!([]))],
+    );
+    let e = ShadowEngine::from_state(&g.state).unwrap();
+    e.tick_once(true).await;
+    g.clock.advance(Duration::days(400));
+    assert_eq!(e.prune_once().await.unwrap().snapshots, 0);
+}

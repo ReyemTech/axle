@@ -861,6 +861,7 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
     );
     state.autonomy.clone().spawn_ticker(state.shutdown.clone());
     start_github_poller(&state);
+    start_engine_shadow(&state);
     let metrics = match state.config.metrics_bind {
         Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
         None => None,
@@ -911,6 +912,25 @@ fn start_github_poller(state: &AppState) {
         github.poll.as_secs()
     );
     tokio::spawn(Arc::new(poller).run(state.shutdown.clone()));
+}
+
+/// Starts the shadow delivery engine when `AXL_ENGINE_SHADOW` is on and a GitHub read
+/// credential exists. It only reads and stores snapshots.
+fn start_engine_shadow(state: &AppState) {
+    use axle::delivery::engine::shadow::ShadowEngine;
+    let Some(engine) = ShadowEngine::from_state(state) else {
+        if state.config.engine_shadow {
+            eprintln!("axl: delivery engine: off (AXL_ENGINE_SHADOW set but no AXL_GITHUB_TOKEN)");
+        } else {
+            eprintln!("axl: delivery engine: off");
+        }
+        return;
+    };
+    eprintln!(
+        "axl: delivery engine: shadow on (reads only, reconcile every {}s)",
+        state.config.engine_reconcile.as_secs()
+    );
+    tokio::spawn(Arc::new(engine).run(state.shutdown.clone()));
 }
 
 /// Resolves on SIGINT (Ctrl-C) or, on Unix, SIGTERM (what Kubernetes sends).

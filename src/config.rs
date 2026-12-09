@@ -51,6 +51,8 @@ pub enum ConfigError {
     NoUiAuth(SocketAddr),
     #[error("AXL_GITHUB_POLL_SECS must be a whole number of seconds, at least 30, got {0:?}")]
     GithubPollSecs(String),
+    #[error("AXL_ENGINE_RECONCILE_SECS must be a whole number of seconds, at least 60, got {0:?}")]
+    EngineReconcileSecs(String),
     #[error(
         "AXL_GITHUB_MAX_REQUESTS_PER_CYCLE must be a whole number from 2 to 100 (one CI read \
          is two requests), got {0:?}"
@@ -348,6 +350,12 @@ pub struct ServerConfig {
     pub prices_file: Option<std::path::PathBuf>,
     /// The GitHub delivery source (`AXL_GITHUB_*`).
     pub github: crate::delivery::github::GithubConfig,
+    /// AXL_ENGINE_SHADOW (default false): run the delivery engine in shadow (reads only).
+    pub engine_shadow: bool,
+    /// AXL_ENGINE_RECONCILE_SECS (default 600, at least 60).
+    pub engine_reconcile: std::time::Duration,
+    /// AXL_ENGINE_LOG_RETENTION_DAYS (default 30; 0 keeps forever).
+    pub engine_log_retention_days: u32,
     /// The key that seals delivery webhook secrets (`AXL_SECRET_KEY`); webhooks are off
     /// without it.
     pub secret_key: Option<crate::delivery::seal::SecretKey>,
@@ -551,6 +559,15 @@ impl ServerConfig {
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from),
             github: crate::delivery::github::GithubConfig::from_lookup(&get)?,
+            engine_shadow: boolean(&get, "AXL_ENGINE_SHADOW", false)?,
+            engine_reconcile: match get("AXL_ENGINE_RECONCILE_SECS") {
+                None => std::time::Duration::from_secs(600),
+                Some(raw) => match raw.trim().parse::<u64>() {
+                    Ok(n) if n >= 60 => std::time::Duration::from_secs(n),
+                    _ => return Err(ConfigError::EngineReconcileSecs(raw)),
+                },
+            },
+            engine_log_retention_days: non_negative(&get, "AXL_ENGINE_LOG_RETENTION_DAYS", 30)?,
             secret_key: match get("AXL_SECRET_KEY") {
                 Some(raw) if !raw.trim().is_empty() => {
                     Some(crate::delivery::seal::SecretKey::from_base64(&raw)?)
@@ -746,6 +763,46 @@ mod tests {
         assert_eq!(c.sqlite_busy_timeout_secs, 5);
         assert!(!c.cookie_secure);
         assert_eq!(c.ui_auth, UiAuth::Secret("s3cret-s3cret-s3cret".into()));
+    }
+
+    #[test]
+    fn engine_config_defaults() {
+        let c = ServerConfig::from_lookup(lookup(&[
+            ("DATABASE_URL", "sqlite://./axl.db"),
+            ("AXL_ADMIN_SECRET", "s3cret-s3cret-s3cret"),
+        ]))
+        .unwrap();
+        assert!(!c.engine_shadow);
+        assert_eq!(c.engine_reconcile, std::time::Duration::from_secs(600));
+        assert_eq!(c.engine_log_retention_days, 30);
+    }
+
+    #[test]
+    fn engine_config_parses() {
+        let base = [
+            ("DATABASE_URL", "sqlite://./axl.db"),
+            ("AXL_ADMIN_SECRET", "s3cret-s3cret-s3cret"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let vars: Vec<(&str, &str)> = base.iter().chain(extra).copied().collect();
+            ServerConfig::from_lookup(lookup(&vars))
+        };
+        let c = with(&[
+            ("AXL_ENGINE_SHADOW", "true"),
+            ("AXL_ENGINE_RECONCILE_SECS", "120"),
+            ("AXL_ENGINE_LOG_RETENTION_DAYS", "0"),
+        ])
+        .unwrap();
+        assert!(c.engine_shadow);
+        assert_eq!(c.engine_reconcile, std::time::Duration::from_secs(120));
+        assert_eq!(c.engine_log_retention_days, 0);
+        let e = with(&[("AXL_ENGINE_RECONCILE_SECS", "59")]).unwrap_err();
+        assert!(matches!(e, ConfigError::EngineReconcileSecs(_)), "{e}");
+        let e = with(&[("AXL_ENGINE_SHADOW", "yes")]).unwrap_err();
+        assert!(
+            matches!(e, ConfigError::BadBool("AXL_ENGINE_SHADOW", _)),
+            "{e}"
+        );
     }
 
     #[test]

@@ -49,6 +49,8 @@ flowchart TB
 | Services | `src/service/` | Business rules shared by MCP, `/v1` and the UI: identity, tasks and leases, receiver leases for `axl watch` (`receiver.rs`, on the session row), messages, tokens, token usage (ingest, totals, repricing), settings. |
 | Settings registry | `src/settings.rs` | Every settings key with its type, validator and default, and how the owner's defaults and project overrides resolve. |
 | Store | `src/store/` | A `Store` trait (`mod.rs`), the shared request and outcome types by area (`tasks.rs`, `delivery.rs`, …), and the `sqlite/` and `postgres/` implementations, each split into the same area modules plus `common.rs`; migrations in `migrations/`; `metered.rs` wraps any `Store` to time each call into `axl_store_query_seconds`, and serves the settings and per-host `account_limits` reads from `cache.rs` (30 s and 60 s TTLs, cleared by this process's writes and by `SettingsChanged`). |
+| Delivery engine | `src/delivery/engine/` | The forge-neutral delivery engine (shadow only so far): neutral model and `Forge` trait, the GitHub adapter (`github/`), the work queue (`queue.rs`), the observer (`observe.rs`) and the shadow loop (`shadow.rs`). Off unless `AXL_ENGINE_SHADOW`. |
+| Engine store area | `src/store/engine.rs`, `src/store/{sqlite,postgres}/engine.rs` | `engine_work` (queue), `pr_snapshots`, and the still-empty `engine_marks` and `engine_actions`; the log prune. |
 | Event bus | `src/events.rs` | Publishes changes after each commit. |
 | Metrics | `src/metrics.rs`, `http::metrics_router` | One `Metrics` registry (`prometheus-client`) in `AppState`, handed to the services that count; served as OpenMetrics text on the separate `AXL_METRICS_BIND` listener. |
 | Web UI | `src/ui/`, `templates/`, `static/` | Server-rendered pages and fragments, embedded in the binary. |
@@ -178,7 +180,7 @@ suite on both backends:
 Both backends use the same layout: `<backend>/mod.rs` connects, runs migrations and holds an
 `impl Store` that only delegates; each area (`tasks`, `messages`, `delivery`, `github`,
 `wake`, `wake_queue`, `workspace`, `reservations`, `review_jobs`, `settings`, `usage`, `links`, `done_ack`, `projects`,
-`agents`, `hosts`, `auth`, `events`) is a module of inherent methods, and helpers more than one area
+`agents`, `hosts`, `auth`, `events`, `engine`) is a module of inherent methods, and helpers more than one area
 uses live in `common.rs`.
 
 Every store handle is bound to one **scope** (`ScopeId`). A `Storage` (`open_storage`) owns
@@ -272,6 +274,17 @@ are named `YYYYMMDDHHMM_name.sql` so parallel branches never collide, and sqlx a
 pending lower version even after a higher one ran (see `AGENTS.md`, "Migration versions").
 History is append-only: task events and
 messages are never rewritten; an edit records the previous value.
+
+## Delivery engine (shadow)
+
+A forge-neutral engine is being built beside the GitHub poller (design:
+`docs/superpowers/specs/2026-12-09-delivery-engine-design.md`). In shadow mode
+(`AXL_ENGINE_SHADOW=true`) a trigger (a reconcile every `AXL_ENGINE_RECONCILE_SECS`, or a nudge
+from the poller handle) enqueues repo work in `engine_work`; the observer claims it, reads the
+forge through the `Forge` trait and stores neutral `PrSnapshot`s in `pr_snapshots`. Everything
+GitHub-specific (GraphQL, REST, the 20 % rate-budget cap) lives behind the adapter in
+`src/delivery/engine/github/`. Shadow writes only snapshots and its own queue: no task, event,
+message, note, mark or forge write. Snapshots age out under `AXL_ENGINE_LOG_RETENTION_DAYS`.
 
 ## Event bus
 
