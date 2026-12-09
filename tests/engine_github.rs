@@ -359,11 +359,18 @@ fn files_path(n: i64, page: u32) -> String {
     format!("/repos/acme/web/pulls/{n}/files?per_page=100&page={page}")
 }
 
-/// Scripts `GET /pulls/{n}` (the head check after a files read) to report `sha`.
+/// Scripts `GET /pulls/{n}` (the head check after a files read) to report `sha` on `main`.
 fn pr_head(stub: &GithubStub, n: i64, sha: &str) {
+    pr_head_on(stub, n, sha, "main");
+}
+
+/// `pr_head` with the target branch `base`.
+fn pr_head_on(stub: &GithubStub, n: i64, sha: &str, base: &str) {
     stub.get(
         &format!("/repos/acme/web/pulls/{n}"),
-        vec![StubResponse::ok(json!({"number": n, "head": {"sha": sha}}))],
+        vec![StubResponse::ok(
+            json!({"number": n, "head": {"sha": sha}, "base": {"ref": base}}),
+        )],
     );
 }
 
@@ -477,6 +484,7 @@ fn script_rotation(stub: &GithubStub) -> KnownHeads {
                 n,
                 KnownHead {
                     head_sha: "h".into(),
+                    target_branch: Some("main".into()),
                     patch_hash: Some("p".into()),
                 },
             )
@@ -566,6 +574,7 @@ async fn patch_hash_only_when_head_moved() {
         7,
         KnownHead {
             head_sha: "aaa".into(),
+            target_branch: Some("main".into()),
             patch_hash: Some("h".into()),
         },
     );
@@ -694,6 +703,7 @@ async fn observe_merged_pr() {
     let f = forge(&stub, Some("ghp_t"), 4);
     let known = KnownHead {
         head_sha: "aaa".into(),
+        target_branch: Some("main".into()),
         patch_hash: Some("h".into()),
     };
     let s = f
@@ -724,6 +734,7 @@ async fn closed_pr_carries_hash_only_for_the_recorded_head() {
     let f = forge(&stub, Some("ghp_t"), 4);
     let known = |head: &str| KnownHead {
         head_sha: head.into(),
+        target_branch: Some("main".into()),
         patch_hash: Some("h".into()),
     };
     let moved = f
@@ -740,6 +751,62 @@ async fn closed_pr_carries_hash_only_for_the_recorded_head() {
         .unwrap();
     assert_eq!(same.change.patch_hash.as_deref(), Some("h"));
     assert_eq!(file_gets(&stub), 0, "a closed PR reads no files");
+}
+
+/// A retarget without a push changes the patch: the recorded hash is not carried, the files
+/// are read again, and a retarget during that read leaves the hash unknown.
+#[tokio::test]
+async fn retargeted_pr_rereads_its_files() {
+    let retargeted = || {
+        let mut pr = gql_pr(7, "aaa");
+        pr["baseRefName"] = json!("release");
+        pr
+    };
+    let known = || {
+        let mut k = KnownHeads::new();
+        k.insert(
+            7,
+            KnownHead {
+                head_sha: "aaa".into(),
+                target_branch: Some("main".into()),
+                patch_hash: Some("h".into()),
+            },
+        );
+        k
+    };
+    let stub = GithubStub::start().await;
+    stub.on("POST", "/graphql", vec![page(vec![retargeted()], false)]);
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([file("a", Some("+x"))]))],
+    );
+    pr_head_on(&stub, 7, "aaa", "release");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f.observe_repo(&forge_repo(&stub), &known()).await.unwrap();
+    assert_eq!(
+        file_gets(&stub),
+        1,
+        "same head, new base: the files are read"
+    );
+    let hash = obs.snapshots[0].change.patch_hash.clone();
+    assert!(hash.is_some());
+    assert_ne!(
+        hash.as_deref(),
+        Some("h"),
+        "the old base's hash is not carried"
+    );
+
+    // Retargeted back while the files were read: the hash is unknown.
+    let stub = GithubStub::start().await;
+    stub.on("POST", "/graphql", vec![page(vec![retargeted()], false)]);
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([file("a", Some("+x"))]))],
+    );
+    pr_head_on(&stub, 7, "aaa", "main");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f.observe_repo(&forge_repo(&stub), &known()).await.unwrap();
+    assert_eq!(obs.snapshots[0].change.patch_hash, None);
 }
 
 /// Guard: the stub does not validate GraphQL, so this posts both query texts to real GitHub.

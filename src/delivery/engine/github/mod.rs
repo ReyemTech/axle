@@ -96,6 +96,7 @@ const MAX_FILE_PAGES: u32 = 30;
 #[derive(Deserialize)]
 struct PrHead {
     head: PrHeadRef,
+    base: PrBaseRef,
 }
 
 #[derive(Deserialize)]
@@ -103,27 +104,34 @@ struct PrHeadRef {
     sha: String,
 }
 
+#[derive(Deserialize)]
+struct PrBaseRef {
+    #[serde(rename = "ref")]
+    name: String,
+}
+
 impl GithubForge {
     fn repo_ref(repo: &ForgeRepo) -> Result<RepoRef, ObserveError> {
         RepoRef::parse(&repo.path).ok_or(ObserveError::NotFound)
     }
 
-    /// The patch hash of `number` at `head_sha`, read from its files; `None` when any
-    /// file's patch is unknown, the list is longer than we read, or the head is no longer
-    /// `head_sha` once the files are read (a push before or during the read would hash
-    /// another head's files).
+    /// The patch hash of `number` at `head_sha` against `target_branch`, read from its
+    /// files; `None` when any file's patch is unknown, the list is longer than we read, or
+    /// the head or target branch is no longer the snapshot's once the files are read (a push
+    /// or retarget before or during the read would hash another patch).
     async fn fetch_patch_hash(
         &self,
         r: &RepoRef,
         number: i64,
         head_sha: &str,
+        target_branch: &str,
     ) -> Result<Option<String>, ObserveError> {
         let Some(hash) = self.read_files_hash(r, number).await? else {
             return Ok(None);
         };
         let path = format!("/repos/{}/{}/pulls/{number}", r.owner, r.name);
         let (pr, _): (PrHead, _) = self.transport.rest_get(r, &path).await?;
-        Ok((pr.head.sha == head_sha).then_some(hash))
+        Ok((pr.head.sha == head_sha && pr.base.name == target_branch).then_some(hash))
     }
 
     /// The patch hash of `number`'s files as GitHub lists them now.
@@ -156,9 +164,12 @@ impl GithubForge {
         Ok(None)
     }
 
-    /// A PR whose head is the recorded head carries the recorded patch hash. An open PR whose
-    /// head moved (or was never recorded) reads its files; a closed or merged one leaves the
-    /// hash unknown, since the recorded hash describes another head.
+    /// A PR whose head and target branch are the recorded ones carries the recorded patch
+    /// hash. An open PR whose head moved or that was retargeted (or was never recorded)
+    /// reads its files; a closed or merged one leaves the hash unknown, since the recorded
+    /// hash describes another patch. The base SHA is not compared: it is the target
+    /// branch's tip, which moves on every merge into it without changing the PR's
+    /// merge-base diff, so comparing it would re-read every open PR's files after each merge.
     async fn snapshot(
         &self,
         r: &RepoRef,
@@ -167,10 +178,14 @@ impl GithubForge {
         default_branch: Option<&str>,
         known: Option<&KnownHead>,
     ) -> Result<PrSnapshot, ObserveError> {
-        let hash = match known.filter(|k| k.head_sha == pr.head_ref_oid) {
+        let recorded = known.filter(|k| {
+            k.head_sha == pr.head_ref_oid
+                && k.target_branch.as_deref() == Some(pr.base_ref_name.as_str())
+        });
+        let hash = match recorded {
             Some(k) => k.patch_hash.clone(),
             None if pr.state == "OPEN" => {
-                self.fetch_patch_hash(r, pr.number, &pr.head_ref_oid)
+                self.fetch_patch_hash(r, pr.number, &pr.head_ref_oid, &pr.base_ref_name)
                     .await?
             }
             None => None,

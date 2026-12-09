@@ -8,10 +8,13 @@ use time::OffsetDateTime;
 use super::model::{ForgeKind, ForgeRepo, PrSnapshot};
 
 /// What the engine already holds for a change request, so the adapter can skip the patch
-/// fetch when the head has not moved.
+/// fetch when neither the head nor the target branch has changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownHead {
     pub head_sha: String,
+    /// The target (base) branch the patch was read against; `None` when not recorded. A
+    /// retarget changes the patch without a push.
+    pub target_branch: Option<String>,
     pub patch_hash: Option<String>,
 }
 

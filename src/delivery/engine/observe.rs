@@ -59,6 +59,11 @@ fn norm(path: &str) -> String {
 fn known_of(s: &crate::store::StoredSnapshot) -> KnownHead {
     KnownHead {
         head_sha: s.head_sha.clone(),
+        target_branch: s
+            .snapshot
+            .pointer("/change/target_branch")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
         patch_hash: s.patch_hash.clone(),
     }
 }

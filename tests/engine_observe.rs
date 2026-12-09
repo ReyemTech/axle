@@ -281,6 +281,7 @@ store_matrix!(
         let (_, known) = &seen[1];
         assert_eq!(known.len(), 1);
         assert_eq!(known[&1].head_sha, "aaa");
+        assert_eq!(known[&1].target_branch.as_deref(), Some("main"));
         assert_eq!(known[&1].patch_hash.as_deref(), Some("h"));
     }
 );

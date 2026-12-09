@@ -170,7 +170,9 @@ async fn shadow_tick_writes_only_snapshots() {
     );
     f.stub.get(
         "/repos/acme/web/pulls/7",
-        vec![StubResponse::ok(json!({"head": {"sha": "aaa"}}))],
+        vec![StubResponse::ok(
+            json!({"head": {"sha": "aaa"}, "base": {"ref": "main"}}),
+        )],
     );
     let engine = ShadowEngine::from_state(&f.state).expect("shadow on");
     let before = counts(&f.raw).await;
@@ -219,7 +221,9 @@ async fn nudge_enqueues_without_reconcile() {
     );
     f.stub.get(
         "/repos/acme/web/pulls/7",
-        vec![StubResponse::ok(json!({"head": {"sha": "aaa"}}))],
+        vec![StubResponse::ok(
+            json!({"head": {"sha": "aaa"}, "base": {"ref": "main"}}),
+        )],
     );
     let engine = ShadowEngine::from_state(&f.state).unwrap();
     let posts = |f: &Fx| {
@@ -283,7 +287,9 @@ async fn prune_once_uses_retention() {
     );
     f.stub.get(
         "/repos/acme/web/pulls/7",
-        vec![StubResponse::ok(json!({"head": {"sha": "aaa"}}))],
+        vec![StubResponse::ok(
+            json!({"head": {"sha": "aaa"}, "base": {"ref": "main"}}),
+        )],
     );
     let engine = ShadowEngine::from_state(&f.state).unwrap();
     engine.tick_once(true).await;
@@ -307,7 +313,9 @@ async fn prune_once_uses_retention() {
     );
     g.stub.get(
         "/repos/acme/web/pulls/7",
-        vec![StubResponse::ok(json!({"head": {"sha": "aaa"}}))],
+        vec![StubResponse::ok(
+            json!({"head": {"sha": "aaa"}, "base": {"ref": "main"}}),
+        )],
     );
     let e = ShadowEngine::from_state(&g.state).unwrap();
     e.tick_once(true).await;
