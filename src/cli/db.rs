@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use sqlx::ConnectOptions;
 use sqlx::sqlite::SqliteConnectOptions;
 
+use super::flow::Level;
 use super::host::{Credential, GrantAsk, HostEnv, owner_credential_for, server_error};
 use crate::client::{AxlDir, ClientError, resolve_host, resolve_server_url};
 use crate::http::backup::{PrivateDir, SHA256_HEADER, restrict};
@@ -160,18 +161,29 @@ pub async fn backup(env: &mut HostEnv<'_>, args: BackupArgs) -> Result<BackupOut
         .as_deref()
         .map(str::trim)
         .filter(|u| !u.is_empty());
+    let f = super::flow::current();
     let (size, sha256) = match database_url {
-        Some(url) => local(url, &part.path).await?,
+        Some(url) => {
+            let spinner = f.spinner("Copying the database");
+            let r = local(url, &part.path).await?;
+            spinner.stop("Database copied");
+            r
+        }
         None => remote(env, &args, &part.path).await?,
     };
+    let spinner = f.spinner("Checking the copy's integrity");
     let schema_version = check_copy(&part.path).await?;
+    spinner.stop("Integrity check: ok");
     publish(&part.path, &args.path)?;
     part.armed = false;
-    let _ = writeln!(
+    f.say(
         env.out,
-        "Backed up to {}: {size} bytes, sha256 {sha256}, schema version {schema_version}. \
-         Integrity check: ok.",
-        args.path.display()
+        Level::Success,
+        format!(
+            "Backed up to {}: {size} bytes, sha256 {sha256}, schema version {schema_version}. \
+             Integrity check: ok.",
+            args.path.display()
+        ),
     );
     Ok(BackupOutcome {
         path: args.path,
@@ -269,6 +281,7 @@ async fn remote(
         &BACKUP_ASK,
     )
     .await?;
+    let spinner = super::flow::current().spinner(format!("Downloading the backup from {base}"));
     // No overall timeout: a large database takes as long as it takes.
     let client = reqwest::Client::builder()
         .default_headers(crate::version::client_headers())
@@ -320,6 +333,7 @@ async fn remote(
     }
     file.sync_all()?;
     drop(file);
+    spinner.stop(format!("Downloaded {size} bytes"));
     if let Some(want) = want_size
         && want != size
     {

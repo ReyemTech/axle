@@ -55,6 +55,33 @@ axl prints "Cancelled" and exits with code 130, changing nothing further. Otherw
 stdin or stderr, CI) the questions are the plain numbered and typed `[y/N]` prompts on stdout,
 and `--yes` still asks nothing.
 
+### Guided flows
+
+When stdin, stdout and stderr are all terminals and `--yes` is not given, `axl install`,
+`axl login`, `axl move`, `axl upgrade`, `axl uninstall` and `axl db backup` show a guided
+flow on stderr instead of their plain lines: a header with the command, a line per phase
+(the server, each harness with its result in words, the local service, the approval, the
+copy), a spinner while axl waits (the local service starting, a browser approval, a copy, a
+download), a boxed note for anything you must do by hand (a manual harness step, the code to
+enter, a merge preview), and a footer with the outcome and what to do next. For example:
+
+```text
+┌  axl install 0.1.14
+│
+◆  Local service installed on http://127.0.0.1:7420
+◇  Local service ready on http://127.0.0.1:7420
+◆  Connected to http://127.0.0.1:7420 as mac
+◇  Configuring harnesses
+◆  Claude Code: configured. Next: restart Claude Code
+●  Not found: Copilot CLI, Goose, …
+└  Done. Next: restart Claude Code
+```
+
+The words carry the result; the glyphs and colours only repeat them, and `NO_COLOR` or
+`CLICOLOR=0` turns the colour off. Anything else (a pipe, a redirect, CI, `--yes`) gets the
+plain lines on stdout exactly as before, so scripts that read them see no change. An error
+ends the flow with the error and "Did not finish"; the exit code is the same either way.
+
 ## `axl install`
 
 ```sh

@@ -175,3 +175,36 @@ fn status_is_plain_when_piped_and_honours_no_color() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+/// The guided flows (`install`, `upgrade`, `uninstall`) draw only for a person at a
+/// terminal: piped, they print the plain lines on stdout and no flow on stderr.
+#[test]
+fn guided_flows_stay_plain_when_piped() {
+    let home = TempDir::new("flows");
+    for args in [
+        &["install", "--dry-run", "--local"][..],
+        &["upgrade"][..],
+        &["uninstall"][..],
+    ] {
+        let out = axl(home.path(), args, &[FORCE], "");
+        assert_plain(&args.join(" "), &out);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.stderr.contains(&ESC) && !err.contains('┌') && !err.contains('└'),
+            "{args:?}: a flow on stderr: {err:?}"
+        );
+    }
+    let out = axl(
+        home.path(),
+        &["install", "--dry-run", "--local"],
+        &[FORCE],
+        "",
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.starts_with("would install the local service on http://127.0.0.1:"),
+        "{text}"
+    );
+    assert!(text.contains("Dry run: nothing was written.\n"), "{text}");
+    assert!(text.contains("\nHarness "), "{text}");
+}

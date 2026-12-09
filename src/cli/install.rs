@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use time::OffsetDateTime;
 
+use super::flow::{Flow, Level};
 use super::login::{
     LoginArgs, LoginHooks, ask_host, login_with_prompt, normalise_url, suggested_host,
 };
@@ -260,19 +261,25 @@ pub async fn install(
         ))
     })?;
 
+    let f = super::flow::current();
+    f.intro(format!("axl install {}", crate::version::VERSION));
     let server_warning = ensure_server(env, &dir, &args).await?;
     if let Some(wanted) = args.host.as_deref().map(sanitize_label) {
         let (named, _) = resolve_host(std::env::var("AXL_HOST").ok().as_deref(), Some(&dir));
         if named != wanted && !args.dry_run {
-            let _ = writeln!(
+            f.say(
                 env.out,
-                "This machine is already connected as {named}; run `axl host rename {wanted}` \
-                 to rename it."
+                Level::Warning,
+                format!(
+                    "This machine is already connected as {named}; run `axl host rename \
+                     {wanted}` to rename it."
+                ),
             );
         }
     }
 
     let axl = axl_path(&env.current_exe, env.path_env.as_deref());
+    f.extra(Level::Step, "Configuring harnesses");
     let rows = configure_harnesses(env, &dir, &axl, &args, &mut manifest, false, None)?;
     if rows
         .iter()
@@ -280,9 +287,17 @@ pub async fn install(
         && let Some(value) =
             super::status::opencode_wake_value(&env.home, env.path_env.as_deref()).await
     {
-        let _ = writeln!(env.out, "{}", redact(&format!("OpenCode wake: {value}")));
+        f.say(
+            env.out,
+            Level::Info,
+            redact(&format!("OpenCode wake: {value}")),
+        );
     }
-    print_summary(env.out, &rows, args.dry_run, server_warning.as_deref());
+    if f.styled() {
+        flow_summary(f, &rows, args.dry_run, server_warning.as_deref());
+    } else {
+        print_summary(env.out, &rows, args.dry_run, server_warning.as_deref());
+    }
     Ok(InstallReport {
         rows,
         server_warning,
@@ -438,18 +453,20 @@ async fn ensure_server(
             match Api::for_target(dir, &url).whoami(&saved).await {
                 Ok(_) => {
                     if args.code.is_some() {
-                        let _ = writeln!(
+                        super::flow::current().say(
                             env.out,
-                            "Already connected to {url}; the code was not used."
+                            Level::Info,
+                            format!("Already connected to {url}; the code was not used."),
                         );
                     }
-                    return Ok(check_server(&url).await);
+                    return Ok(server_step(&url, check_server(&url).await));
                 }
                 // Revoked, or the server's database was replaced: enroll again.
                 Err(ClientError::Server(m)) if m == "unauthorized" || m == "HTTP 401" => {
-                    let _ = writeln!(
+                    super::flow::current().say(
                         env.out,
-                        "The saved token for {url} was rejected; connecting again."
+                        Level::Warning,
+                        format!("The saved token for {url} was rejected; connecting again."),
                     );
                 }
                 // Cannot tell. An explicit code is intent to enroll; otherwise say so.
@@ -469,7 +486,11 @@ async fn ensure_server(
         if has_token && !args.dry_run {
             // An explicit code or --force is consent; otherwise ask, or say how to consent.
             if args.code.is_some() || args.force {
-                let _ = writeln!(env.out, "Switching from {current} to {url}");
+                super::flow::current().say(
+                    env.out,
+                    Level::Step,
+                    format!("Switching from {current} to {url}"),
+                );
                 force = true;
             } else if env.interactive && !args.yes {
                 let switch = env
@@ -485,7 +506,11 @@ async fn ensure_server(
                          to switch"
                     )));
                 }
-                let _ = writeln!(env.out, "Switching from {current} to {url}");
+                super::flow::current().say(
+                    env.out,
+                    Level::Step,
+                    format!("Switching from {current} to {url}"),
+                );
                 force = true;
             } else {
                 return Err(usage(format!(
@@ -509,7 +534,7 @@ async fn ensure_server(
                 None => no_token,
             });
         }
-        return Ok(warning);
+        return Ok(server_step(&current, warning));
     }
 
     if env.interactive && !args.yes {
@@ -529,6 +554,20 @@ async fn ensure_server(
     local_mode(env, dir, args, None).await.map(|()| None)
 }
 
+/// The styled flow's line for a server this machine is already connected to (the plain
+/// output has none: the summary carries the warning).
+fn server_step(url: &str, warning: Option<String>) -> Option<String> {
+    let f = super::flow::current();
+    match &warning {
+        Some(_) => f.extra(
+            Level::Warning,
+            format!("Server: {url}, not ready (see the warning below)"),
+        ),
+        None => f.extra(Level::Success, format!("Server: connected to {url}")),
+    }
+    warning
+}
+
 async fn check_server(url: &str) -> Option<String> {
     match Api::new(url).readyz().await {
         Ok(()) => None,
@@ -546,7 +585,12 @@ async fn log_in(
     force: bool,
 ) -> Result<(), ClientError> {
     if args.dry_run {
-        let _ = writeln!(env.out, "would log in to {url}");
+        super::flow::current().say_as(
+            env.out,
+            Level::Info,
+            &format!("would log in to {url}"),
+            &format!("Server: would log in to {url}"),
+        );
         return Ok(());
     }
     let hooks = std::mem::take(&mut env.login_hooks);
@@ -607,7 +651,12 @@ async fn local_mode(
         )));
     }
     if dry_run {
-        let _ = writeln!(env.out, "would install the local service on {url}");
+        super::flow::current().say_as(
+            env.out,
+            Level::Info,
+            &format!("would install the local service on {url}"),
+            &format!("Local service: would install on {url}"),
+        );
         return Ok(());
     }
 
@@ -618,13 +667,29 @@ async fn local_mode(
         port,
     };
     install_unit(service.as_ref(), dir, &spec).map_err(|e| usage(e.to_string()))?;
-    let _ = writeln!(env.out, "Local service installed on {url}");
-    wait_ready(&url).await?;
+    let f = super::flow::current();
+    f.say(
+        env.out,
+        Level::Success,
+        format!("Local service installed on {url}"),
+    );
+    let spinner = f.spinner(format!("Waiting for the local service on {url}"));
+    match wait_ready(&url).await {
+        Ok(()) => spinner.stop(format!("Local service ready on {url}")),
+        Err(e) => {
+            spinner.error("Local service did not answer");
+            return Err(e);
+        }
+    }
 
     if let Some(t) = &token {
         match Api::for_target(dir, &url).whoami(t).await {
             Ok(_) => {
-                let _ = writeln!(env.out, "Already connected to {url}");
+                f.say(
+                    env.out,
+                    Level::Success,
+                    format!("Already connected to {url}"),
+                );
                 return Ok(());
             }
             // The local server does not know this token (say, after `--purge`): mint anew.
@@ -656,7 +721,11 @@ async fn local_mode(
     cfg.set_url(&crate::client::target_or_default(dir, None).0.server, &url)?;
     cfg.host = Some(host.clone());
     save_config(dir, &cfg)?;
-    let _ = writeln!(env.out, "Connected to {url} as {host}");
+    f.say(
+        env.out,
+        Level::Success,
+        format!("Connected to {url} as {host}"),
+    );
     Ok(())
 }
 
@@ -874,23 +943,41 @@ fn configure_harnesses(
 
     // Everything below can quote the user's files (a hand-made entry may carry a token),
     // so it all goes through `redact`.
+    // `install --refresh` stays plain whatever the process selected.
+    let f = if refresh {
+        Flow::Plain
+    } else {
+        super::flow::current()
+    };
     for m in &manual {
-        let _ = writeln!(env.out, "{}", redact(&format!("needs manual step: {m}")));
+        let plain = format!("{}\n", redact(&format!("needs manual step: {m}")));
+        f.note(env.out, "Needs a manual step", &redact(m), &plain);
     }
     for p in &planned {
         for a in &p.adopted {
-            let _ = writeln!(env.out, "{}", redact(&format!("adopted hand-made {a}")));
+            f.say(
+                env.out,
+                Level::Info,
+                redact(&format!("adopted hand-made {a}")),
+            );
         }
     }
 
     if args.dry_run {
-        let diff = render_diff(&merged);
-        if !diff.is_empty() {
-            let _ = write!(env.out, "{}", redact(&diff));
+        let diff = redact(&render_diff(&merged));
+        if f.styled() {
+            dry_run_files(f, &merged, &env.home);
+        } else if !diff.is_empty() {
+            let _ = write!(env.out, "{diff}");
         }
     } else {
         for n in &merged.notes {
-            let _ = writeln!(env.out, "{}", redact(&format!("note: {n}")));
+            f.say_as(
+                env.out,
+                Level::Info,
+                &redact(&format!("note: {n}")),
+                &redact(&format!("Note: {n}")),
+            );
         }
         // Also tightens an existing ~/.axl to 0700, and must precede apply, which would
         // otherwise create it with the default mode.
@@ -938,6 +1025,7 @@ fn codex_remote_control(
         &env.home,
         std::env::var("CODEX_HOME").ok().as_deref(),
     );
+    let f = super::flow::current();
     let prompt = env.prompt;
     // The consent step reads a typed answer; a styled yes/no comes back as one.
     let ask = |q: &str| {
@@ -954,23 +1042,67 @@ fn codex_remote_control(
         codex::RemoteControl::Enabled(entry) => {
             manifest.record(entry);
             manifest.save(dir)?;
-            let _ = writeln!(
+            f.say(
                 env.out,
-                "Codex: turned on remote control for the app-server daemon (axl uninstall turns it off)"
+                Level::Success,
+                "Codex: turned on remote control for the app-server daemon (axl uninstall turns it off)",
             );
         }
         codex::RemoteControl::AlreadyOn => {}
         codex::RemoteControl::WouldEnable => {
-            let _ = writeln!(
+            f.say(
                 env.out,
-                "would run: codex app-server daemon enable-remote-control"
+                Level::Info,
+                "would run: codex app-server daemon enable-remote-control",
             );
         }
         codex::RemoteControl::Off(note) => {
-            let _ = writeln!(env.out, "note: {note}");
+            f.say_as(
+                env.out,
+                Level::Info,
+                &format!("note: {note}"),
+                &format!("Codex: {note}"),
+            );
         }
     }
     Ok(())
+}
+
+/// A dry run's changes in the styled flow: the files it would write, not the whole diff
+/// (piping `axl install --dry-run` prints the diff).
+fn dry_run_files(f: Flow, merged: &Plan, home: &Path) {
+    let shown = |p: &Path| match p.strip_prefix(home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => p.display().to_string(),
+    };
+    let files: Vec<String> = merged
+        .edits
+        .iter()
+        .filter(|e| e.before != e.after)
+        .map(|e| shown(&e.path))
+        .chain(
+            merged
+                .links
+                .iter()
+                .filter(|l| l.target != l.before)
+                .map(|l| format!("{} (link)", shown(&l.path))),
+        )
+        .collect();
+    if files.is_empty() {
+        f.extra(Level::Info, "Dry run: no harness config would change");
+    } else {
+        f.extra(
+            Level::Info,
+            format!(
+                "Dry run: would write {} files\n{}\nThe full diff: axl install --dry-run | less",
+                files.len(),
+                files.join("\n")
+            ),
+        );
+    }
+    for n in &merged.notes {
+        f.extra(Level::Info, redact(&format!("Note: {n}")));
+    }
 }
 
 /// Applies each harness's plan one edit at a time, then records the manifest entries for
@@ -1184,6 +1316,54 @@ fn is_var_reference(value: &str) -> bool {
                 && !name.starts_with(|c: char| c.is_ascii_digit())
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
+}
+
+/// The summary as the end of the styled flow: a line per harness found, the rest on one
+/// line, the server warning, and an outro with what to do next.
+fn flow_summary(f: Flow, rows: &[HarnessRow], dry_run: bool, warning: Option<&str>) {
+    let mut missing = Vec::new();
+    let mut next = Vec::new();
+    for r in rows {
+        let name = display_name(r.harness);
+        match (&r.outcome, dry_run) {
+            (Outcome::NotFound, _) => missing.push(name),
+            (Outcome::Configured, true) => f.extra(Level::Info, format!("{name}: would configure")),
+            (Outcome::Configured, false) => {
+                let step = r.next_step.as_deref().unwrap_or("-");
+                f.extra(Level::Success, format!("{name}: configured. Next: {step}"));
+                if let Some(s) = &r.next_step {
+                    next.push(s.clone());
+                }
+            }
+            (Outcome::AlreadyConfigured, _) => {
+                f.extra(Level::Success, format!("{name}: already configured"))
+            }
+            (Outcome::NeedsManual(_), _) => f.extra(
+                Level::Warning,
+                format!("{name}: needs manual step (shown above), then re-run"),
+            ),
+        }
+    }
+    if !missing.is_empty() {
+        f.extra(Level::Info, format!("Not found: {}", missing.join(", ")));
+    }
+    if let Some(w) = warning {
+        f.extra(Level::Warning, redact(&format!("Warning: {w}")));
+    }
+    let ok = rows
+        .iter()
+        .any(|r| matches!(r.outcome, Outcome::Configured | Outcome::AlreadyConfigured));
+    if dry_run {
+        f.outro("Dry run: nothing was written");
+    } else if !ok {
+        f.outro_cancel("No harness configured; install one, then re-run `axl install`");
+    } else if next.is_empty() {
+        f.outro("Done: everything was already configured");
+    } else {
+        let mut seen = HashSet::new();
+        next.retain(|s| seen.insert(s.clone()));
+        f.outro(format!("Done. Next: {}", next.join("; ")));
+    }
 }
 
 fn print_summary(out: &mut dyn Write, rows: &[HarnessRow], dry_run: bool, warning: Option<&str>) {

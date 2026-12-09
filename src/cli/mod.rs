@@ -4,6 +4,7 @@
 pub mod codex;
 pub mod copilot;
 pub mod db;
+pub mod flow;
 pub mod gemini;
 pub mod git_guard;
 pub mod host;

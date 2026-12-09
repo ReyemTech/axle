@@ -1,11 +1,12 @@
 //! `axl uninstall`: undo what `axl install` recorded in the manifest, and optionally
 //! revoke this machine's token and remove the local service.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 use time::OffsetDateTime;
 
+use super::flow::{Flow, Level};
 use super::install::{InstallEnv, display_name, redact};
 use super::login::logout;
 use crate::client::{AxlDir, ClientError};
@@ -45,18 +46,19 @@ pub async fn uninstall(env: &mut InstallEnv<'_>, args: UninstallArgs) -> Result<
     let mut manifest = Manifest::load(&dir).map_err(|e| usage(e.to_string()))?;
 
     let mut problems: Vec<String> = Vec::new();
+    let f = super::flow::current();
+    f.intro(format!("axl uninstall {}", crate::version::VERSION));
 
     for h in Harness::ALL {
         if !args.harness.is_empty() && !args.harness.contains(&h) {
             continue;
         }
         match uninstall_harness(env, &dir, &mut manifest, h) {
-            Ok(line) => {
-                let _ = writeln!(env.out, "{}", redact(&line));
-            }
+            Ok(line) => f.say(env.out, Level::Success, redact(&line)),
             Err(msg) => {
                 let msg = format!("{}: {msg}", display_name(h));
-                let _ = writeln!(env.out, "{}", redact(&format!("needs manual step: {msg}")));
+                let plain = format!("{}\n", redact(&format!("needs manual step: {msg}")));
+                f.note(env.out, "Needs a manual step", &redact(&msg), &plain);
                 problems.push(msg);
             }
         }
@@ -65,7 +67,9 @@ pub async fn uninstall(env: &mut InstallEnv<'_>, args: UninstallArgs) -> Result<
     // Git guards belong to no harness: a full uninstall removes them too.
     if args.harness.is_empty()
         && !manifest.git_guards.is_empty()
-        && let Err(e) = super::git_guard::uninstall_git_guards(&env.home, env.now, env.out)
+        && let Err(e) = relay(f, env.out, |out| {
+            super::git_guard::uninstall_git_guards(&env.home, env.now, out)
+        })
     {
         problems.push(e.to_string());
     }
@@ -74,15 +78,24 @@ pub async fn uninstall(env: &mut InstallEnv<'_>, args: UninstallArgs) -> Result<
     // own statusline back.
     if args.harness.is_empty()
         && manifest.statusline.is_some()
-        && let Err(e) = super::statusline::uninstall_statusline(&env.home, env.now, env.out)
+        && let Err(e) = relay(f, env.out, |out| {
+            super::statusline::uninstall_statusline(&env.home, env.now, out)
+        })
     {
         problems.push(e.to_string());
     }
 
     // Before the service goes: a local server must still be up to revoke its own token.
-    if args.revoke
-        && let Err(e) = logout(&env.home, true, env.out).await
-    {
+    let revoked = if args.revoke {
+        let mut buf = Vec::new();
+        let out: &mut dyn Write = if f.styled() { &mut buf } else { env.out };
+        let r = logout(&env.home, true, out).await;
+        relay_text(f, &buf);
+        Some(r)
+    } else {
+        None
+    };
+    if let Some(Err(e)) = revoked {
         problems.push(format!("could not revoke this machine's token: {e}"));
     }
 
@@ -93,8 +106,31 @@ pub async fn uninstall(env: &mut InstallEnv<'_>, args: UninstallArgs) -> Result<
     }
 
     match problems.into_iter().next() {
-        None => Ok(()),
+        None => {
+            f.outro("Uninstalled");
+            Ok(())
+        }
         Some(first) => Err(usage(redact(&first))),
+    }
+}
+
+/// Runs a step that prints plain lines: to `out` on the plain flow, as one info line on the
+/// styled one (so nothing lands on stdout under the flow).
+fn relay<T>(f: Flow, out: &mut dyn Write, step: impl FnOnce(&mut dyn Write) -> T) -> T {
+    if !f.styled() {
+        return step(out);
+    }
+    let mut buf = Vec::new();
+    let r = step(&mut buf);
+    relay_text(f, &buf);
+    r
+}
+
+fn relay_text(f: Flow, buf: &[u8]) {
+    let text = String::from_utf8_lossy(buf);
+    let text = text.trim_end();
+    if !text.is_empty() {
+        f.extra(Level::Info, redact(text));
     }
 }
 
@@ -231,19 +267,30 @@ fn prune_empty_dirs(path: &Path) {
 }
 
 fn remove_service(env: &mut InstallEnv<'_>, dir: &AxlDir, purge: bool) -> Result<(), String> {
+    let f = super::flow::current();
     let service = (env.service)().map_err(|e| e.to_string())?;
-    service
-        .uninstall()
-        .map_err(|e| format!("could not remove the service: {e}"))?;
-    let _ = writeln!(env.out, "Service removed");
+    let spinner = f.spinner("Removing the background service");
+    match service.uninstall() {
+        Ok(()) => spinner.stop("Background service: removed"),
+        Err(e) => {
+            spinner.error("Background service: not removed");
+            return Err(format!("could not remove the service: {e}"));
+        }
+    }
+    if !f.styled() {
+        let _ = writeln!(env.out, "Service removed");
+    }
     if purge {
         purge_db(dir).map_err(|e| format!("could not delete the database: {e}"))?;
-        let _ = writeln!(env.out, "Database deleted");
+        f.say(env.out, Level::Success, "Database deleted");
     } else {
-        let _ = writeln!(
+        f.say(
             env.out,
-            "Database kept at {} (--purge deletes it)",
-            dir.db_path().display()
+            Level::Info,
+            format!(
+                "Database kept at {} (--purge deletes it)",
+                dir.db_path().display()
+            ),
         );
     }
     Ok(())
