@@ -19,6 +19,46 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<SessionId>> {
         let in_scope = self.db.scope();
+        // SQLite timestamps are encoded at microsecond precision. Compare and bind the same
+        // normalized value so nanosecond client reports can match their persisted copy.
+        let reported_at = reported_at.map(|at| ts::dec(&ts::enc(at))).transpose()?;
+        // Heartbeats often repeat the exact same turn report. If the committed row already
+        // has this state and an equal or newer client timestamp, the guarded update below
+        // cannot change it. Read-only reports can return here without waiting for SQLite's
+        // single writer lock. A concurrent report after this snapshot is ordered after this
+        // no-op; an equal-time state change already committed is observed and still applies.
+        if let (Some(state), Some(reported_at)) = (state, reported_at) {
+            let row = sqlx::query(
+                "SELECT turn_state, turn_reported_at, wake_task_id, wake_until, wake_channel
+                   FROM sessions WHERE scope_id = ?1 AND id = ?2",
+            )
+            .bind(in_scope)
+            .bind(session.to_string())
+            .fetch_optional(&mut *self.db.read().await?)
+            .await?
+            .ok_or(StoreError::NotFound("session"))?;
+            let current_state: &str = row.try_get("turn_state")?;
+            let current_reported_at: Option<&str> = row.try_get("turn_reported_at")?;
+            let current_task: Option<&str> = row.try_get("wake_task_id")?;
+            let current_until: Option<&str> = row.try_get("wake_until")?;
+            let current_channel: &str = row.try_get("wake_channel")?;
+            let current_reported_at = current_reported_at.map(ts::dec).transpose()?;
+            let report_is_duplicate_or_stale =
+                current_reported_at.is_some_and(|current| current >= reported_at);
+            let channel_unchanged =
+                channel.is_none_or(|channel| channel.as_str() == current_channel);
+            let clears_taskless_busy_reservation = state == TurnState::Busy
+                && current_reported_at == Some(reported_at)
+                && current_until.is_some()
+                && current_task.is_none();
+            if current_state == state.as_str()
+                && report_is_duplicate_or_stale
+                && channel_unchanged
+                && !clears_taskless_busy_reservation
+            {
+                return Ok(None);
+            }
+        }
         let mut tx = self.db.write().await?;
         let row = sqlx::query(
             "SELECT wake_task_id, wake_until FROM sessions WHERE scope_id = ?1 AND id = ?2",

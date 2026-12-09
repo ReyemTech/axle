@@ -877,6 +877,152 @@ store_matrix!(
     }
 );
 
+store_matrix_raw!(
+    exact_duplicate_turn_report_preserves_session_fields,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let s = session(&store).await;
+        let id = s.session.id;
+        let reported_at = T0 - Duration::seconds(1);
+        let first_received_at = T0;
+        store
+            .report_turn_at(
+                id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                Some(reported_at),
+                first_received_at,
+            )
+            .await
+            .unwrap();
+        let before = store.get_session(id).await.unwrap().unwrap();
+        let reported_before = raw
+            .text(&format!(
+                "SELECT CAST(turn_reported_at AS TEXT) FROM sessions WHERE id = '{id}'"
+            ))
+            .await;
+
+        assert_eq!(
+            store
+                .report_turn_at(
+                    id,
+                    Some(TurnState::Idle),
+                    None,
+                    Some(reported_at),
+                    first_received_at + Duration::seconds(1),
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        let after = store.get_session(id).await.unwrap().unwrap();
+        let reported_after = raw
+            .text(&format!(
+                "SELECT CAST(turn_reported_at AS TEXT) FROM sessions WHERE id = '{id}'"
+            ))
+            .await;
+        assert_eq!(after.turn_state, before.turn_state);
+        assert_eq!(after.turn_state_at, before.turn_state_at);
+        assert_eq!(reported_after, reported_before);
+        assert_eq!(after.wake_channel, WakeChannel::ClaudeSocket);
+    }
+);
+
+store_matrix!(
+    equal_time_busy_report_clears_taskless_reservation,
+    |store: Arc<dyn Store>| async move {
+        let s = session(&store).await;
+        let id = s.session.id;
+        let reported_at = T0 - Duration::seconds(1);
+        store
+            .report_turn_at(
+                id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                Some(reported_at),
+                T0 - Duration::minutes(1),
+            )
+            .await
+            .unwrap();
+        store.touch_heartbeat(id, T0).await.unwrap();
+        assert!(
+            store
+                .reserve_session(&reservation(id, None, T0))
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(
+            store
+                .report_turn_at(
+                    id,
+                    Some(TurnState::Busy),
+                    None,
+                    Some(reported_at),
+                    T0 + Duration::seconds(1),
+                )
+                .await
+                .unwrap(),
+            Some(id),
+            "an equal-time state change still applies and clears the taskless reservation"
+        );
+        let after = store.get_session(id).await.unwrap().unwrap();
+        assert_eq!(after.turn_state, TurnState::Busy);
+        assert_eq!(after.turn_state_at, Some(T0 + Duration::seconds(1)));
+        assert_eq!(after.wake_until, None);
+        assert_eq!(after.wake_task_id, None);
+    }
+);
+
+#[tokio::test]
+async fn duplicate_turn_report_does_not_wait_for_sqlite_writer() {
+    let (store, file) = common::sqlite_store().await;
+    let s = session(&store).await;
+    let id = s.session.id;
+    let reported_at = T0 - Duration::seconds(1) + Duration::nanoseconds(123);
+    store
+        .report_turn_at(
+            id,
+            Some(TurnState::Idle),
+            Some(WakeChannel::ClaudeSocket),
+            Some(reported_at),
+            T0,
+        )
+        .await
+        .unwrap();
+
+    let raw = common::RawDb::sqlite(&file).await;
+    let pool = match raw {
+        common::RawDb::Sqlite(pool) => pool,
+        #[cfg(feature = "pg-tests")]
+        common::RawDb::Postgres(_) => unreachable!("sqlite_store returns an SQLite file"),
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        store.report_turn_at(
+            id,
+            Some(TurnState::Idle),
+            None,
+            Some(reported_at),
+            T0 + Duration::seconds(1),
+        ),
+    )
+    .await;
+    sqlx::query("ROLLBACK").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    pool.close().await;
+    assert!(
+        result.is_ok(),
+        "an exact duplicate report should use the read-only fast path while another connection owns BEGIN IMMEDIATE"
+    );
+    assert_eq!(result.unwrap().unwrap(), None);
+}
+
 store_matrix!(reserve_unsanctioned_only_when_allowed, |store: Arc<
     dyn Store,
 >| async move {
