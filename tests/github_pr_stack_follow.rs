@@ -1022,5 +1022,94 @@ async fn later_pull_snapshot_keeps_newer_child_head_and_state_after_retarget() {
     );
 }
 
+/// GraphQL's review state of a PR at `head` that the auto-merge gate passes: a merge-only
+/// repository, GitHub's merge state `CLEAN`, a GitHub App's review on the head, one doc.
+fn gate_clean(head: &str) -> StubResponse {
+    StubResponse::ok(json!({ "data": { "repository": {
+        "mergeCommitAllowed": true, "squashMergeAllowed": false, "rebaseMergeAllowed": false,
+        "autoMergeAllowed": false, "viewerDefaultMergeMethod": "MERGE",
+        "pullRequest": {
+            "state": "OPEN", "isDraft": false, "headRefOid": head, "baseRefOid": "00ff",
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+            "reviewDecision": null, "isMergeQueueEnabled": false,
+            "title": "docs: explain the stack", "additions": 3, "deletions": 1,
+            "author": { "__typename": "User", "login": "agent-bot" },
+            "files": { "totalCount": 1, "nodes": [{ "path": "docs/stack.md" }] },
+            "commits": { "nodes": [
+                { "commit": { "author": { "user": { "login": "agent-bot" } },
+                              "committer": { "user": { "login": "agent-bot" } } } }
+            ]},
+            "reviews": { "nodes": [
+                { "state": "COMMENTED", "author": { "__typename": "Bot", "login": "coderabbitai" },
+                  "commit": { "oid": head }, "comments": { "totalCount": 0 } }
+            ]},
+            "comments": { "nodes": [] },
+            "reviewThreads": { "totalCount": 0, "pageInfo": { "hasNextPage": false },
+                               "nodes": [] }
+        }
+    }}}))
+}
+
+/// The bottom PR's verdict, cached for auto-complete while PR 2 keeps the task claimed, is
+/// never the auto-merge gate's input: with its fresh read failing, nothing merges.
+#[tokio::test]
+async fn a_cached_verdict_never_auto_merges() {
+    let f = fx().await;
+    let prs = chain(&[97, 99]);
+    let t = f.stacked(&prs).await;
+    f.github(&prs, &|p| {
+        if p.n == 97 {
+            vec![gate_clean(&p.sha)]
+        } else {
+            vec![unresolved(&p.sha, "2026-11-28T09:40:00Z")]
+        }
+    });
+    f.stub.get(
+        "/repos/acme/web",
+        vec![StubResponse::ok(json!({
+            "allow_merge_commit": true, "allow_squash_merge": false,
+            "allow_rebase_merge": false
+        }))],
+    );
+    f.stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/97/merge-async",
+        vec![StubResponse::ok(
+            json!({ "status": "merged", "details": { "sha": "abc123" } }),
+        )],
+    );
+    f.cycles(2).await;
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+
+    // Auto-merge goes on, and the next read of PR 1 fails: only its cached verdict is left.
+    axle::service::settings::set(
+        &*f.store,
+        f.clock.now(),
+        SettingScope::Project(f.project.id),
+        "delivery.auto_merge",
+        &json!("all"),
+    )
+    .await
+    .unwrap();
+    f.stub.on_body(
+        "POST",
+        "/graphql",
+        "\"number\":97",
+        vec![StubResponse::status(422)],
+    );
+    f.cycle().await;
+    let puts: Vec<_> = f
+        .stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "PUT")
+        .collect();
+    assert!(
+        puts.is_empty(),
+        "nothing merges on a cached verdict: {puts:?}"
+    );
+    assert_eq!(f.task(&t).await.status, TaskStatus::Claimed);
+}
+
 #[path = "common/github_pr_stack_follow_task.rs"]
 mod task_follow_tests;

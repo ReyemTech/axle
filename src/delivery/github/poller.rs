@@ -1550,12 +1550,19 @@ impl Poller {
                 }
             }
         }
+        // The PRs read this cycle: `auto_complete_stack` fills the others with cached verdicts,
+        // which never reach the auto-merge gate.
+        let fresh: Vec<i64> = reads
+            .iter()
+            .filter(|(_, v)| v.is_some())
+            .filter_map(|(p, _)| p.number)
+            .collect();
         if auto {
             self.auto_complete_stack(st, &t, &mut reads, complete_reads)
                 .await;
         }
         if gate.on() {
-            self.auto_merge(run, task, &reads, &gate).await;
+            self.auto_merge(run, task, &reads, &fresh, &gate).await;
         }
     }
 
@@ -1598,8 +1605,8 @@ impl Poller {
         }
     }
 
-    /// `delivery.auto_merge` for `task`'s stack as read this cycle (`reads`, in stack order):
-    /// runs the gate (`auto_merge::merge_gate`) on the first open PR, stores its blockers for
+    /// `delivery.auto_merge` for `task`'s stack as read this cycle (`reads`, in stack order;
+    /// `fresh` the numbers read in this cycle, not carried from a cache): runs the gate (`auto_merge::merge_gate`) on the first open PR, stores its blockers for
     /// the task page, and with none claims the head (one attempt per head) and merges it
     /// through `DeliveryService::merge_pr`. A pending async merge is checked instead.
     async fn auto_merge(
@@ -1607,6 +1614,7 @@ impl Poller {
         run: &mut Run,
         task: TaskId,
         reads: &[(crate::domain::TaskPr, Option<Verdict>)],
+        fresh: &[i64],
         gate: &GatePolicy,
     ) {
         // The task as it is now: the stack verdict may just have completed it.
@@ -1625,8 +1633,9 @@ impl Poller {
         else {
             return;
         };
-        // Only a read of this cycle counts: GitHub's merge state is never carried.
-        let Some(v) = read else {
+        // Only a read of this cycle counts: GitHub's merge state, the proofs and the threads
+        // are never carried.
+        let Some(v) = read.as_ref().filter(|_| fresh.contains(&n)) else {
             return;
         };
         if !merge_wanted(&t, pr) {
