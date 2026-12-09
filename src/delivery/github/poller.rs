@@ -414,6 +414,9 @@ pub struct Poller {
     handle: PollerHandle,
     state: tokio::sync::Mutex<PollState>,
     metrics: Arc<crate::metrics::Metrics>,
+    /// Per PR (`repo#number`): the head and state of the last `axle/gate` status posted, so
+    /// a status is sent only when it changes.
+    gate_posted: std::sync::Mutex<HashMap<String, (String, &'static str)>>,
 }
 
 fn hex(s: &str) -> bool {
@@ -433,6 +436,7 @@ impl Poller {
             handle: state.poller.clone().unwrap_or_default(),
             state: tokio::sync::Mutex::new(PollState::default()),
             metrics: state.metrics.clone(),
+            gate_posted: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1692,6 +1696,21 @@ impl Poller {
                 v.github.merge_queue = Some(q);
             }
         }
+        // GitHub's auto-merge needs `axle/gate` required on the base: the classic rule (in
+        // the read) or, when it does not say, the rulesets. Unknown is not required.
+        if gate.native == "auto"
+            && v.github.gate_required.is_none()
+            && pr.ci_state == CiState::Pending
+            && v.github.repo.auto_merge_allowed == Some(true)
+            && let Some(base) = pr.base_ref.as_deref()
+            && run.left() > 0
+        {
+            run.report.requests += 1;
+            match self.client.ruleset_requires_gate(&repo, base).await {
+                Ok(required) => v.github.gate_required = Some(required),
+                Err(e) => (self.log)(format!("cannot read {base}'s rulesets: {e}")),
+            }
+        }
         let row = match self.store.auto_merge_rows(t.id).await {
             Ok(rows) => rows.into_iter().find(|r| r.url == pr.url),
             Err(e) => {
@@ -1735,19 +1754,12 @@ impl Poller {
             actions,
         };
         let decision = auto_merge::decide(gate, &input, false);
-        let blockers = match &decision {
+        let mut blockers = match &decision {
             AutoMergeDecision::Merge => Vec::new(),
+            AutoMergeDecision::Blocked(b) => b.clone(),
             // The local reviewer is step 4 of the design: until then the PR waits.
             _ => auto_merge::merge_gate(gate, &input),
         };
-        let reasons: Vec<String> = blockers.iter().map(|b| b.reason()).collect();
-        if let Err(e) = self
-            .store
-            .set_auto_merge_blockers(t.id, n, Some(&reasons))
-            .await
-        {
-            (self.log)(format!("cannot apply a GitHub result: {e}"));
-        }
         let step = AutoMergeStep {
             task: &t,
             number: n,
@@ -1756,6 +1768,34 @@ impl Poller {
             node_id: v.github.node_id.as_deref(),
             base: pr.base_ref.as_deref().unwrap_or("its base"),
         };
+        // GitHub's auto-merge (`delivery.native_auto_merge`): turned off when the head moved
+        // or the gate stopped passing, and `axle/gate` says on GitHub's head whether Axle's
+        // gate passed for it, so GitHub never merges a head Axle did not check.
+        let mut gate_ok = true;
+        if gate.native == "auto" {
+            let disarm = auto_merge::disarm_reason(&input, &blockers);
+            if let Some(why) = &disarm
+                && let Some(failed) = self.disarm(run, &step, &input, why).await
+            {
+                blockers.push(failed);
+            }
+            let (state, why) =
+                auto_merge::gate_status(&decision, &input, &blockers, disarm.as_deref());
+            // Arming posts its own success first (`enable_native`).
+            if !matches!(decision, AutoMergeDecision::EnableNative(_)) {
+                gate_ok = self
+                    .post_gate(run, &repo, n, &v.head_sha, state, &why)
+                    .await;
+            }
+        }
+        let reasons: Vec<String> = blockers.iter().map(|b| b.reason()).collect();
+        if let Err(e) = self
+            .store
+            .set_auto_merge_blockers(t.id, n, Some(&reasons))
+            .await
+        {
+            (self.log)(format!("cannot apply a GitHub result: {e}"));
+        }
         // The mutations act on the PR the gate passed, by its node id from this cycle's read
         // of that PR, guarded by the head it judged (`expectedHeadOid`, and the store's marks
         // only while the PR is open at it); the gate never passes a read of another head.
@@ -1774,6 +1814,10 @@ impl Poller {
                 return;
             }
             AutoMergeDecision::WaitForLocal | AutoMergeDecision::Blocked(_) => return,
+        }
+        // `axle/gate` may be required: without its success on the head, GitHub would refuse.
+        if !gate_ok {
+            return;
         }
         let pending = match self.store.pending_pr_merge(t.id).await {
             Ok(p) => p,
@@ -1963,13 +2007,26 @@ impl Poller {
             }
         }
         run.report.requests += 1;
-        let result = match step.node_id {
-            Some(id) => {
+        // `axle/gate` success on this head first: the base requires it, so GitHub's auto-merge
+        // can merge this head and no later one Axle has not checked.
+        let posted = self
+            .client
+            .post_gate_status(
+                step.repo,
+                head,
+                "success",
+                "Axle's auto-merge gate passed for this head.",
+            )
+            .await;
+        let result = match (posted, step.node_id) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Some(id)) => {
+                self.remember_gate(step.repo, n, head, "success");
                 self.client
                     .enable_auto_merge(step.repo, id, head, method)
                     .await
             }
-            None => Err(BranchRefused::Refused),
+            (Ok(()), None) => Err(BranchRefused::Refused),
         };
         let short = &head[..head.len().min(7)];
         match result {
@@ -1982,8 +2039,12 @@ impl Poller {
                     format!("PR #{n}: GitHub's auto-merge is on"),
                     format!(
                         "PR #{n} is ready except for required checks still running, so Axle \
-                         turned on GitHub's auto-merge ({}) at `{short}`: GitHub merges it \
-                         once they pass. A push turns it off.",
+                         turned on GitHub's auto-merge ({}) at `{short}` and set `axle/gate` \
+                         to success there: GitHub merges it once they pass. A later push \
+                         does not necessarily turn GitHub's auto-merge off (a push by a \
+                         writer leaves it on), but the new head has no `axle/gate` success, \
+                         which the base requires, and Axle turns auto-merge off when it sees \
+                         the new head.",
                         method.as_str()
                     ),
                     false,
@@ -2004,6 +2065,103 @@ impl Poller {
                     .await;
             }
         }
+    }
+
+    /// Turns off GitHub's auto-merge, which Axle turned on for an earlier check of `step`'s
+    /// PR (`input.actions.armed`), because of `why`: recorded on the armed head and told in
+    /// the thread. The blocker to show when GitHub refused (it is tried again next poll).
+    async fn disarm(
+        &self,
+        run: &mut Run,
+        step: &AutoMergeStep<'_>,
+        input: &GateInput<'_>,
+        why: &str,
+    ) -> Option<Blocker> {
+        let armed = input.actions.armed.as_deref()?;
+        let n = step.number;
+        if run.left() == 0 {
+            run.report.deferred += 1;
+            return Some(Blocker::NativeStillOn(
+                "the poller's request budget is spent".into(),
+            ));
+        }
+        run.report.requests += 1;
+        let result = match step.node_id {
+            Some(id) => self.client.disable_auto_merge(step.repo, id).await,
+            None => Err(BranchRefused::Refused),
+        };
+        if let Err(e) = result {
+            (self.log)(format!(
+                "cannot turn off GitHub's auto-merge for PR #{n}: {e}"
+            ));
+            return Some(Blocker::NativeStillOn(e.to_string()));
+        }
+        let off = AutoMergeMark::NativeFailed(format!("turned off: {why}"));
+        if let Err(e) = self
+            .store
+            .mark_auto_merge(step.task.id, n, armed, &off)
+            .await
+        {
+            (self.log)(format!("cannot apply a GitHub result: {e}"));
+        }
+        self.note(
+            step.task,
+            format!("PR #{n}: GitHub's auto-merge turned off"),
+            format!(
+                "Axle turned off GitHub's auto-merge for PR #{n}, which it had turned on at \
+                 `{}`: {why}. Axle checks the PR again and merges it when its gate passes.",
+                &armed[..armed.len().min(7)]
+            ),
+            false,
+            None,
+        )
+        .await;
+        None
+    }
+
+    /// Posts `axle/gate` = `state` with `why` on PR `n`'s head `sha`, unless the same state
+    /// was already posted there. Whether `axle/gate` now says `state` on it.
+    async fn post_gate(
+        &self,
+        run: &mut Run,
+        repo: &RepoRef,
+        n: i64,
+        sha: &str,
+        state: &'static str,
+        why: &str,
+    ) -> bool {
+        let key = format!("{repo}#{n}");
+        let same = self
+            .gate_posted
+            .lock()
+            .expect("gate lock")
+            .get(&key)
+            .is_some_and(|(h, s)| h.eq_ignore_ascii_case(sha) && *s == state);
+        if same {
+            return true;
+        }
+        if run.left() == 0 {
+            run.report.deferred += 1;
+            return false;
+        }
+        run.report.requests += 1;
+        match self.client.post_gate_status(repo, sha, state, why).await {
+            Ok(()) => {
+                self.remember_gate(repo, n, sha, state);
+                true
+            }
+            Err(e) => {
+                (self.log)(format!("cannot set axle/gate on PR #{n}: {e}"));
+                false
+            }
+        }
+    }
+
+    fn remember_gate(&self, repo: &RepoRef, n: i64, sha: &str, state: &'static str) {
+        self.gate_posted
+            .lock()
+            .expect("gate lock")
+            .insert(format!("{repo}#{n}"), (sha.to_ascii_lowercase(), state));
     }
 
     /// The merge token was refused on `step`'s head: recorded once per head (Axle stops

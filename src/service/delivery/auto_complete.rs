@@ -200,6 +200,17 @@ pub fn verdict_with(p: &GqlPull, policy: &ReviewPolicy) -> Verdict {
         repo: p.repo.clone(),
         base_sha: p.base_ref_oid.clone(),
         node_id: p.id.clone(),
+        native_enabled: p.auto_merge_request.as_ref().is_some_and(|v| !v.is_null()),
+        gate_required: p
+            .base_ref
+            .as_ref()
+            .and_then(|b| b.branch_protection_rule.as_ref())
+            .and_then(|r| r.required_status_check_contexts.as_ref())
+            .filter(|c| {
+                c.iter()
+                    .any(|c| c == crate::delivery::github::api::GATE_CONTEXT)
+            })
+            .map(|_| true),
     };
     Verdict {
         head_sha: head,

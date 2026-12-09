@@ -723,11 +723,30 @@ With [`delivery.native_auto_merge`](configuration.md#settings-in-the-database) s
 (it is `off` by default), a PR held only by required checks still running (Axle's CI word is
 pending and GitHub says `BLOCKED` by branch rules) in a repository that allows auto-merge
 gets GitHub's own auto-merge (`enablePullRequestAutoMerge`, guarded by the head), once per
-head, with the method Axle would merge with. GitHub then merges it the moment its required
-checks pass; the thread gets "PR #12: GitHub's auto-merge is on" and the task page says so.
-Axle does not merge that head itself. It is never used with a merge queue (the queue
-already waits on the checks). If GitHub refuses, Axle merges by itself once CI passes, as
-with the setting off.
+head, with the method Axle would merge with. GitHub then merges it once its required checks
+pass; the thread gets "PR #12: GitHub's auto-merge is on" and the task page says so. Axle
+does not merge that head itself, and it is never used with a merge queue.
+
+GitHub's auto-merge stays on after a push by someone with write access, so on its own it
+could merge a later head Axle never checked. Axle therefore binds it to the head with a
+commit status, **`axle/gate`**:
+
+- **Make `axle/gate` a required status check** on the base branch (branch protection or a
+  ruleset). Axle turns GitHub's auto-merge on only when it can see that requirement; when it
+  cannot, the task page says "GitHub's auto-merge needs `axle/gate` as a required check on
+  the base branch; Axle merges directly instead once the checks pass", and Axle merges by
+  itself (bound to the head it checked).
+- Under `auto`, Axle sets `axle/gate` on the PR's current head each time it checks it:
+  `success` only on a head its gate passed (to merge, or to turn GitHub's auto-merge on),
+  `pending` with the first reason otherwise, `failure` when the PR is paused or its head
+  moved past the one Axle checked. A new head starts with no `axle/gate`, which a required
+  check treats as not passed.
+- When GitHub's auto-merge is on and the head moved, or the gate stops passing for reasons
+  other than the checks still running, Axle turns it off (`disablePullRequestAutoMerge`),
+  says so in the thread ("PR #12: GitHub's auto-merge turned off") and checks the PR again.
+
+The merge token needs `statuses: write` for `axle/gate`. If GitHub refuses to turn
+auto-merge on, Axle merges by itself once CI passes, as with the setting off.
 
 #### The merge token's rights
 

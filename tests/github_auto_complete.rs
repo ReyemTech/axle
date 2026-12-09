@@ -1742,30 +1742,105 @@ async fn a_merge_token_refusal_is_recorded_once_and_stops_the_head() {
     assert_eq!(row.denied_head.as_deref(), Some(HEAD));
 }
 
+/// GraphQL's review state of PR #12 at `head`, `BLOCKED` by its required checks, in a
+/// repository that allows auto-merge: `gate` the base's classic rule requires `axle/gate`,
+/// `armed` GitHub's auto-merge is on.
+fn gql_native(head: &str, reviews: Value, gate: bool, armed: bool) -> StubResponse {
+    let contexts: Vec<&str> = if gate {
+        vec!["test", "axle/gate"]
+    } else {
+        vec!["test"]
+    };
+    StubResponse::ok(json!({ "data": { "repository": {
+        "mergeCommitAllowed": true, "squashMergeAllowed": false, "rebaseMergeAllowed": false,
+        "autoMergeAllowed": true, "viewerDefaultMergeMethod": "MERGE",
+        "pullRequest": {
+            "id": "PR_node12",
+            "state": "OPEN", "isDraft": false, "headRefOid": head, "baseRefOid": "0123abcd",
+            "mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED",
+            "reviewDecision": null, "isMergeQueueEnabled": false,
+            "title": "docs: explain auto-merge", "additions": 3, "deletions": 1,
+            "author": { "__typename": "User", "login": "agent" },
+            "autoMergeRequest": if armed { json!({ "enabledAt": "2026-11-28T10:00:00Z" }) }
+                                else { Value::Null },
+            "baseRef": { "branchProtectionRule": { "requiredStatusCheckContexts": contexts } },
+            "files": { "totalCount": 1, "nodes": [{ "path": "docs/delivery.md" }] },
+            "commits": { "nodes": [
+                { "commit": { "author": { "user": { "login": "agent" } },
+                              "committer": { "user": { "login": "agent" } } } }
+            ]},
+            "reviews": { "nodes": reviews },
+            "comments": { "nodes": [] },
+            "reviewThreads": { "totalCount": 0, "pageInfo": { "hasNextPage": false },
+                               "nodes": [] }
+        }
+    }}}))
+}
+
+const DISABLE: &str = "disablePullRequestAutoMerge";
+const NEXT: &str = "bb22cc33dd44ee55";
+
+impl Fx {
+    /// Native auto-merge on, GitHub answering the auto-merge mutations and statuses.
+    async fn native(&self) {
+        self.auto_merge("all").await;
+        self.set("delivery.native_auto_merge", json!("auto")).await;
+        self.mergeable();
+        self.mutation_answers(
+            NATIVE,
+            StubResponse::ok(json!({ "data": { "enablePullRequestAutoMerge": {
+                "pullRequest": { "autoMergeRequest": { "enabledAt": "2026-11-28T10:00:00Z" } }
+            } } })),
+        );
+        self.mutation_answers(
+            DISABLE,
+            StubResponse::ok(json!({ "data": { "disablePullRequestAutoMerge": {
+                "pullRequest": { "id": "PR_node12" } } } })),
+        );
+        for sha in [HEAD, NEXT] {
+            self.stub.on(
+                "POST",
+                &format!("/repos/acme/web/statuses/{sha}"),
+                vec![StubResponse::json(201, json!({ "id": 1 }))],
+            );
+        }
+    }
+
+    /// PR #12 open at `sha` with a required check still running.
+    fn running(&self, sha: &str, review: StubResponse) {
+        self.open_pr(sha, vec![review]);
+        self.stub.get(
+            &format!("/repos/acme/web/commits/{sha}/check-runs?per_page=100"),
+            vec![StubResponse::ok(json!({ "check_runs": [
+                { "name": "test", "status": "in_progress", "conclusion": null }
+            ]}))],
+        );
+    }
+
+    /// The `axle/gate` statuses Axle posted, as `(sha, state)`, oldest first.
+    fn gate_statuses(&self) -> Vec<(String, String)> {
+        self.stub
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path_and_query.contains("/statuses/"))
+            .map(|r| {
+                let body: Value = serde_json::from_str(&r.body).unwrap();
+                assert_eq!(body["context"], "axle/gate");
+                (
+                    r.path_and_query.rsplit('/').next().unwrap().to_string(),
+                    body["state"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+}
+
 #[tokio::test]
 async fn native_auto_merge_waits_on_required_checks_once_per_head() {
     let f = stages_fx().await;
     let t = f.delivering().await;
-    f.auto_merge("all").await;
-    f.set("delivery.native_auto_merge", json!("auto")).await;
-    f.mergeable();
-    f.mutation_answers(
-        NATIVE,
-        StubResponse::ok(json!({ "data": { "enablePullRequestAutoMerge": {
-            "pullRequest": { "autoMergeRequest": { "enabledAt": "2026-11-28T10:00:00Z" } }
-        } } })),
-    );
-    f.open_pr(
-        HEAD,
-        vec![gql_merge_at(HEAD, bot_review(), "BLOCKED", None, true)],
-    );
-    // A required check still running.
-    f.stub.get(
-        &format!("/repos/acme/web/commits/{HEAD}/check-runs?per_page=100"),
-        vec![StubResponse::ok(json!({ "check_runs": [
-            { "name": "test", "status": "in_progress", "conclusion": null }
-        ]}))],
-    );
+    f.native().await;
+    f.running(HEAD, gql_native(HEAD, bot_review(), true, false));
     for _ in 0..4 {
         f.cycle().await;
     }
@@ -1773,6 +1848,11 @@ async fn native_auto_merge_waits_on_required_checks_once_per_head() {
     assert_eq!(sent.len(), 1, "{:?}", f.blockers(&t).await);
     assert_eq!(sent[0]["variables"]["method"], "MERGE");
     assert_eq!(sent[0]["variables"]["head"], HEAD);
+    // `axle/gate` success on that head, before it was armed.
+    assert_eq!(
+        f.gate_statuses().first(),
+        Some(&(HEAD.to_string(), "success".to_string()))
+    );
     assert!(f.merge_puts().is_empty(), "GitHub merges it, not Axle");
     assert_eq!(f.count(&t, "PR #12: GitHub's auto-merge is on").await, 1);
     let why = f.blockers(&t).await.unwrap();
@@ -1780,6 +1860,91 @@ async fn native_auto_merge_waits_on_required_checks_once_per_head() {
         why.iter()
             .any(|w| w.starts_with("GitHub's auto-merge is on")),
         "{why:?}"
+    );
+}
+
+#[tokio::test]
+async fn native_auto_merge_is_never_armed_without_a_required_gate_check() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    f.native().await;
+    // Neither the classic rule nor the rulesets (unscripted: unknown) require `axle/gate`.
+    f.running(HEAD, gql_native(HEAD, bot_review(), false, false));
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    assert!(f.mutations(NATIVE).is_empty());
+    let why = f.blockers(&t).await.unwrap();
+    assert!(
+        why.iter()
+            .any(|w| w.starts_with("GitHub's auto-merge needs `axle/gate`")),
+        "{why:?}"
+    );
+    // The rulesets saying so is enough.
+    f.stub.get(
+        "/repos/acme/web/rules/branches/main",
+        vec![StubResponse::ok(json!([{ "type": "required_status_checks",
+            "parameters": { "required_status_checks": [{ "context": "axle/gate" }] } }]))],
+    );
+    f.clock.advance(time::Duration::minutes(30));
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.mutations(NATIVE).len(), 1, "{:?}", f.blockers(&t).await);
+}
+
+#[tokio::test]
+async fn a_new_head_turns_native_auto_merge_off_and_fails_the_gate() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    f.native().await;
+    f.running(HEAD, gql_native(HEAD, bot_review(), true, false));
+    f.stub.get(
+        FILES,
+        vec![StubResponse::ok(file(
+            "@@ -1,2 +1,2 @@ fn a()\n ctx\n-old\n+new",
+        ))],
+    );
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    assert_eq!(f.mutations(NATIVE).len(), 1);
+    // A writer pushes another change: GitHub keeps its auto-merge on, and the review on the
+    // old head does not carry over.
+    f.running(NEXT, gql_native(NEXT, bot_review(), true, true));
+    f.stub.get(
+        FILES,
+        vec![StubResponse::ok(file(
+            "@@ -1,2 +1,2 @@ fn a()\n ctx\n-old\n+unchecked",
+        ))],
+    );
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    let off = f.mutations(DISABLE);
+    assert_eq!(off.len(), 1, "{:?}", f.blockers(&t).await);
+    assert_eq!(off[0]["variables"]["id"], "PR_node12");
+    assert!(
+        f.gate_statuses()
+            .contains(&(NEXT.to_string(), "failure".to_string())),
+        "{:?}",
+        f.gate_statuses()
+    );
+    assert!(
+        !f.gate_statuses()
+            .contains(&(NEXT.to_string(), "success".to_string()))
+    );
+    assert_eq!(
+        f.count(&t, "PR #12: GitHub's auto-merge turned off").await,
+        1
+    );
+    let row = f.row(&t).await;
+    assert!(row.native_error.unwrap().starts_with("turned off"));
+    assert!(f.merge_puts().is_empty());
+    assert_eq!(
+        f.mutations(NATIVE).len(),
+        1,
+        "never armed on the unchecked head"
     );
 }
 

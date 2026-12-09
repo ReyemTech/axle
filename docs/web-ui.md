@@ -846,7 +846,7 @@ that project's row on **Projects**, where they are set.
 | `delivery.auto_merge_migrations` | off, on | Let auto-merge take a PR that changes `migrations/`. |
 | `delivery.auto_merge_max_lines` | 1 to 100000, default 200 | The most lines (added plus deleted) a small change has. |
 | `delivery.update_branch` | Auto (rebase), rebase, merge the base in, off | How Axle updates a PR that only waits on being up to date with its base; once per head. |
-| `delivery.native_auto_merge` | Off, auto | Turn on GitHub's own auto-merge while only required checks still run. |
+| `delivery.native_auto_merge` | Off, auto | Turn on GitHub's own auto-merge while only required checks still run; needs `axle/gate` as a required check on the base branch. |
 | `delivery.merge_method` | Auto, merge commit, squash, rebase | How Axle merges (Merge PR and auto-merge): Auto uses the repository's default first; a fixed method the repository does not allow merges nothing. |
 | `delivery.agent_identity` | GitHub logins, comma-separated | Accounts your agents push or comment as: their reviews never count. |
 | `review.min_rounds` | 1 to 5, default 1 | Distinct qualifying reviewers needed on the head before auto-merge. |

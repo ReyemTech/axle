@@ -13,11 +13,12 @@ use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 
 use super::api::{
-    AsyncMergeResponse, CompareResult, ENABLE_PULL_REQUEST_AUTO_MERGE, ENQUEUE_PULL_REQUEST,
-    GqlEnqueueResponse, GqlError, GqlMergeQueueEntryResponse, GqlMergeQueueResponse,
-    GqlMutationResponse, GqlPull, GqlResponse, GqlThreads, GqlThreadsResponse,
-    MERGE_QUEUE_ENTRY_QUERY, MERGE_QUEUE_QUERY, MergeQueueEntry, MergeResult, REVIEW_STATE_QUERY,
-    REVIEW_STATE_QUERY_GHES, REVIEW_THREADS_QUERY, UPDATE_PULL_REQUEST_BRANCH,
+    AsyncMergeResponse, BranchRule, CompareResult, DISABLE_PULL_REQUEST_AUTO_MERGE,
+    ENABLE_PULL_REQUEST_AUTO_MERGE, ENQUEUE_PULL_REQUEST, GATE_CONTEXT, GqlEnqueueResponse,
+    GqlError, GqlMergeQueueEntryResponse, GqlMergeQueueResponse, GqlMutationResponse, GqlPull,
+    GqlResponse, GqlThreads, GqlThreadsResponse, MERGE_QUEUE_ENTRY_QUERY, MERGE_QUEUE_QUERY,
+    MergeQueueEntry, MergeResult, PR_NODE_QUERY, REVIEW_STATE_QUERY, REVIEW_STATE_QUERY_GHES,
+    REVIEW_THREADS_QUERY, UPDATE_PULL_REQUEST_BRANCH,
 };
 use super::credentials::{GithubCredentials, TokenPurpose};
 use crate::clock::Clock;
@@ -943,6 +944,111 @@ impl GithubClient {
         .await
     }
 
+    /// `disablePullRequestAutoMerge` with the merge token: GitHub's auto-merge off for PR
+    /// `node_id`.
+    pub async fn disable_auto_merge(
+        &self,
+        repo: &RepoRef,
+        node_id: &str,
+    ) -> Result<(), BranchRefused> {
+        self.mutate(
+            repo,
+            DISABLE_PULL_REQUEST_AUTO_MERGE,
+            serde_json::json!({ "id": node_id }),
+        )
+        .await
+    }
+
+    /// PR `number`'s node id (`None`: no such PR).
+    pub async fn pr_node_id(&self, repo: &RepoRef, number: i64) -> Result<Option<String>, GhError> {
+        let body: serde_json::Value = self
+            .graphql(
+                repo,
+                TokenPurpose::Read,
+                PR_NODE_QUERY,
+                serde_json::json!({ "owner": repo.owner, "name": repo.name, "number": number }),
+            )
+            .await?;
+        if body
+            .get("errors")
+            .is_some_and(|e| e.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            return Err(GhError::Graphql);
+        }
+        Ok(body["data"]["repository"]["pullRequest"]["id"]
+            .as_str()
+            .map(str::to_string))
+    }
+
+    /// `POST /repos/{o}/{r}/statuses/{sha}` with the merge token: Axle's gate (`axle/gate`)
+    /// on commit `sha` is `state` (`success`, `pending` or `failure`), with `description`
+    /// (cut to GitHub's 140 characters).
+    pub async fn post_gate_status(
+        &self,
+        repo: &RepoRef,
+        sha: &str,
+        state: &str,
+        description: &str,
+    ) -> Result<(), BranchRefused> {
+        if sha.is_empty() || sha.len() > 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(BranchRefused::Refused);
+        }
+        let token = self.merge_token(repo).await.map_err(|e| match e {
+            MergeRefused::NoMergeToken => BranchRefused::NoMergeToken,
+            MergeRefused::Gh(g) => BranchRefused::Gh(g),
+            _ => BranchRefused::Gh(GhError::NotFound),
+        })?;
+        let description: String = description.chars().take(140).collect();
+        let req = self
+            .http
+            .post(format!(
+                "{}/repos/{}/{}/statuses/{sha}",
+                self.api_url, repo.owner, repo.name
+            ))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
+            .json(&serde_json::json!({
+                "state": state, "context": GATE_CONTEXT, "description": description
+            }));
+        drop(token);
+        let resp = req
+            .send()
+            .await
+            .map_err(|_| BranchRefused::Gh(GhError::Unreachable))?;
+        self.count(crate::metrics::GithubResult::Sent);
+        let now = self.clock.now();
+        self.read_rate(resp.headers());
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let limited = resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .is_some_and(|v| v.as_bytes() == b"0");
+        Err(match status.as_u16() {
+            403 if !limited => BranchRefused::Denied("GitHub answered 403 (forbidden)"),
+            _ => BranchRefused::Gh(classify(status, resp.headers(), now)),
+        })
+    }
+
+    /// Whether `branch`'s rulesets require the `axle/gate` status check
+    /// (`GET /repos/{o}/{r}/rules/branches/{branch}`).
+    pub async fn ruleset_requires_gate(
+        &self,
+        repo: &RepoRef,
+        branch: &str,
+    ) -> Result<bool, GhError> {
+        let path = format!("/rules/branches/{}", encode_ref(branch));
+        let rules: Vec<BranchRule> = match self.get_fresh(repo, &path).await? {
+            Fetched::Fresh { body, .. } => body,
+            Fetched::NotModified => return Err(GhError::Unexpected(304)),
+        };
+        Ok(rules_require_gate(&rules))
+    }
+
     /// One GraphQL mutation with the merge token; GitHub's refusal comes back in our words.
     async fn mutate(
         &self,
@@ -1129,7 +1235,36 @@ fn valid_sha(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Classify GraphQL enqueue errors using only stable codes and expected-head wording.
+/// Whether ruleset `rules` require the `axle/gate` status check.
+pub fn rules_require_gate(rules: &[BranchRule]) -> bool {
+    rules
+        .iter()
+        .filter(|r| r.kind == "required_status_checks")
+        .filter_map(|r| {
+            r.parameters
+                .as_ref()?
+                .get("required_status_checks")?
+                .as_array()
+        })
+        .flatten()
+        .any(|c| c.get("context").and_then(|c| c.as_str()) == Some(GATE_CONTEXT))
+}
+
+/// A branch name for a URL path: `/` kept, anything outside a plain ref character
+/// percent-encoded.
+fn encode_ref(branch: &str) -> String {
+    branch
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
 /// A mutation's GraphQL errors in our words: the token's rights first, then a conflict, a
 /// moved head, anything else.
 pub fn mutation_refusal(errors: &[GqlError]) -> BranchRefused {
@@ -1157,6 +1292,7 @@ pub fn mutation_refusal(errors: &[GqlError]) -> BranchRefused {
     }
 }
 
+/// Classify GraphQL enqueue errors using only stable codes and expected-head wording.
 fn enqueue_refusal(errors: &[GqlError]) -> MergeRefused {
     if errors
         .iter()

@@ -232,6 +232,8 @@ macro_rules! review_state_query {
             $queue,
             "
       author { __typename login }
+      autoMergeRequest { enabledAt }
+      baseRef { branchProtectionRule { requiredStatusCheckContexts } }
       files(first: 100) { totalCount nodes { path } }
       commits(last: 20) {
         nodes { commit { author { user { login } } committer { user { login } } } }
@@ -316,6 +318,21 @@ mergeMethod: $method }) {
     pullRequest { autoMergeRequest { enabledAt } }
   }
 }";
+
+/// Turns GitHub's auto-merge off for a PR.
+pub const DISABLE_PULL_REQUEST_AUTO_MERGE: &str = "mutation($id: ID!) {
+  disablePullRequestAutoMerge(input: { pullRequestId: $id }) { pullRequest { id } }
+}";
+
+/// One PR's node id and head, for the mutations outside the poller (the pause button).
+pub const PR_NODE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { id headRefOid } }
+}";
+
+/// The commit status context Axle's gate posts (`delivery.native_auto_merge`): GitHub's
+/// auto-merge may only merge a head that carries it as a success, once the base branch
+/// requires it.
+pub const GATE_CONTEXT: &str = "axle/gate";
 
 /// The answer to a mutation: only whether GitHub said no, and why.
 #[derive(Debug, Clone, Deserialize)]
@@ -526,6 +543,12 @@ pub struct GqlPull {
     /// The last 20 commits, with the GitHub users who wrote and committed them.
     #[serde(default)]
     pub commits: Option<GqlNodes<GqlPrCommit>>,
+    /// GitHub's auto-merge on the PR (`None`: off).
+    #[serde(default)]
+    pub auto_merge_request: Option<serde_json::Value>,
+    /// The base branch's classic protection rule, when the token may read it.
+    #[serde(default)]
+    pub base_ref: Option<GqlBaseRef>,
     /// The last commit with its checks and statuses (`review.check_apps`).
     #[serde(default)]
     pub head_commit: Option<GqlNodes<GqlHeadCommit>>,
@@ -546,6 +569,29 @@ pub struct GqlFiles {
 #[derive(Debug, Clone, Deserialize)]
 pub struct GqlFile {
     pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlBaseRef {
+    #[serde(default)]
+    pub branch_protection_rule: Option<GqlProtection>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlProtection {
+    #[serde(default)]
+    pub required_status_check_contexts: Option<Vec<String>>,
+}
+
+/// One rule of `GET /repos/{o}/{r}/rules/branches/{branch}` (rulesets).
+#[derive(Debug, Clone, Deserialize)]
+pub struct BranchRule {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub parameters: Option<serde_json::Value>,
 }
 
 /// The PR's last commit, with its check runs and commit statuses.

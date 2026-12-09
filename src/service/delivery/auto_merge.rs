@@ -36,6 +36,11 @@ pub struct MergeView {
     pub base_sha: Option<String>,
     /// The PR's GraphQL node id, for the branch-update and auto-merge mutations.
     pub node_id: Option<String>,
+    /// GitHub's auto-merge is on for the PR now.
+    pub native_enabled: bool,
+    /// The base branch requires Axle's `axle/gate` status check (`None`: not known; the
+    /// poller asks the rulesets).
+    pub gate_required: Option<bool>,
 }
 
 /// The project's auto-merge settings, read together.
@@ -121,6 +126,9 @@ pub struct PrActions {
     /// Axle tried to turn GitHub's auto-merge on at this head (once per head; after a
     /// refusal Axle merges by itself).
     pub native_tried: bool,
+    /// The head Axle turned GitHub's auto-merge on for and has not turned off since (any
+    /// head: a later push leaves it on when a writer pushes).
+    pub armed: Option<String>,
     /// GitHub refused Axle's merge token at this head, and why.
     pub denied: Option<String>,
 }
@@ -136,6 +144,10 @@ impl PrActions {
             update_error: row.update_error.clone().filter(|_| update_asked),
             native_on: on(&row.native_head) && row.native_error.is_none(),
             native_tried: on(&row.native_head),
+            armed: row
+                .native_head
+                .clone()
+                .filter(|_| row.native_error.is_none()),
             denied: row.denied.clone().filter(|_| on(&row.denied_head)),
         }
     }
@@ -204,6 +216,11 @@ pub enum Blocker {
     UpdateFailed(String),
     /// GitHub's own auto-merge is on for this head: GitHub merges it.
     NativeOn,
+    /// GitHub's auto-merge would wait on the checks, but the base branch does not require
+    /// `axle/gate`, so nothing would hold a later head: Axle merges directly instead.
+    NativeNeedsGate,
+    /// GitHub's auto-merge must be turned off, and GitHub did not (why).
+    NativeStillOn(String),
     GithubUnstable,
     GithubDraft,
     GithubUnknown,
@@ -296,7 +313,16 @@ impl Blocker {
                  told; Axle tries again after the next push."
             ),
             Self::NativeOn => "GitHub's auto-merge is on for this head: GitHub merges it once \
-                               its required checks pass."
+                               its required checks pass, including axle/gate, which Axle sets \
+                               only on the head it checked."
+                .into(),
+            Self::NativeStillOn(why) => format!(
+                "Axle could not turn off GitHub's auto-merge ({why}); axle/gate holds the \
+                 merge, and Axle tries again on the next check."
+            ),
+            Self::NativeNeedsGate => "GitHub's auto-merge needs `axle/gate` as a required \
+                                      check on the base branch; Axle merges directly instead \
+                                      once the checks pass."
                 .into(),
             Self::GithubUnstable => {
                 "GitHub reports checks on the head that are not passing.".into()
@@ -589,11 +615,19 @@ pub fn merge_gate(policy: &GatePolicy, input: &GateInput<'_>) -> Vec<Blocker> {
 /// checks still running (Axle's CI word pending and GitHub's branch rules holding the merge),
 /// the repository allows auto-merge, no merge queue takes the PR and
 /// `delivery.native_auto_merge` is `auto`.
+/// Whether GitHub's auto-merge may be turned on: `Arm` with the method, or `NeedsGate` when
+/// it would be but the base branch does not require `axle/gate` (GitHub could then merge a
+/// later head Axle never checked: a writer's push does not turn it off).
+enum Native {
+    Arm(MergeMethod),
+    NeedsGate,
+}
+
 fn native_method(
     policy: &GatePolicy,
     input: &GateInput<'_>,
     blockers: &[Blocker],
-) -> Option<MergeMethod> {
+) -> Option<Native> {
     let view = &input.verdict.github;
     let only_checks = blockers.contains(&Blocker::Ci(CiState::Pending))
         && blockers.contains(&Blocker::GithubRules)
@@ -608,13 +642,70 @@ fn native_method(
     {
         return None;
     }
-    methods(
+    let method = methods(
         &as_repository(&view.repo),
         policy.merge_method,
         view.repo.viewer_default_merge_method.as_deref(),
     )
     .into_iter()
-    .next()
+    .next()?;
+    Some(if view.gate_required == Some(true) {
+        Native::Arm(method)
+    } else {
+        Native::NeedsGate
+    })
+}
+
+/// Why GitHub's auto-merge, which Axle turned on (`actions.armed`) and GitHub still shows
+/// on, must be turned off now: the head moved past the one Axle checked, or the gate no
+/// longer passes for it but for the checks still running. `None`: leave it on.
+pub fn disarm_reason(input: &GateInput<'_>, blockers: &[Blocker]) -> Option<String> {
+    let armed = input.actions.armed.as_deref()?;
+    if !input.verdict.github.native_enabled {
+        return None;
+    }
+    if !armed.eq_ignore_ascii_case(&input.verdict.head_sha) {
+        return Some("the head changed since Axle checked it".into());
+    }
+    blockers
+        .iter()
+        .find(|b| {
+            !matches!(
+                b,
+                Blocker::Ci(CiState::Pending) | Blocker::GithubRules | Blocker::NativeOn
+            )
+        })
+        .map(Blocker::reason)
+}
+
+/// Axle's `axle/gate` commit status for the head under `decision` (`blockers` from the
+/// gate, `disarm` from `disarm_reason`): `success` only on the head the gate passed (to
+/// merge, to turn GitHub's auto-merge on, or armed and still passing), `failure` when the
+/// head moved or the PR is paused, `pending` with the first reason otherwise.
+pub fn gate_status(
+    decision: &AutoMergeDecision,
+    input: &GateInput<'_>,
+    blockers: &[Blocker],
+    disarm: Option<&str>,
+) -> (&'static str, String) {
+    let passed = "Axle's auto-merge gate passed for this head.".to_string();
+    match decision {
+        AutoMergeDecision::Merge | AutoMergeDecision::EnableNative(_) => ("success", passed),
+        _ if input.actions.native_on && disarm.is_none() => ("success", passed),
+        _ if disarm.is_some() || input.actions.paused => (
+            "failure",
+            disarm
+                .map(str::to_string)
+                .unwrap_or_else(|| Blocker::Paused.reason()),
+        ),
+        _ => (
+            "pending",
+            blockers
+                .first()
+                .map(Blocker::reason)
+                .unwrap_or_else(|| "Axle has not checked this head yet.".into()),
+        ),
+    }
 }
 
 /// What to do about the PR `input` under `policy`. `waited`: no GitHub review arrived within
@@ -629,8 +720,14 @@ pub fn decide(policy: &GatePolicy, input: &GateInput<'_>, waited: bool) -> AutoM
     {
         return AutoMergeDecision::UpdateBranch(m);
     }
-    if let Some(m) = native_method(policy, input, &blockers) {
-        return AutoMergeDecision::EnableNative(m);
+    match native_method(policy, input, &blockers) {
+        Some(Native::Arm(m)) => return AutoMergeDecision::EnableNative(m),
+        Some(Native::NeedsGate) => {
+            let mut blockers = blockers;
+            blockers.push(Blocker::NativeNeedsGate);
+            return AutoMergeDecision::Blocked(blockers);
+        }
+        None => {}
     }
     let only_reviews = blockers
         .iter()
@@ -1126,6 +1223,13 @@ mod tests {
             native: "auto",
             ..policy("all")
         };
+        // Without `axle/gate` required on the base, never armed: Axle merges directly.
+        let input = input_with(&pending, &v, &proofs, PrActions::default());
+        match decide(&native, &input, false) {
+            AutoMergeDecision::Blocked(b) => assert!(b.contains(&Blocker::NativeNeedsGate)),
+            other => panic!("{other:?}"),
+        }
+        v.github.gate_required = Some(true);
         let input = input_with(&pending, &v, &proofs, PrActions::default());
         assert_eq!(
             decide(&native, &input, false),
@@ -1196,6 +1300,63 @@ mod tests {
     }
 
     #[test]
+    fn armed_auto_merge_is_disarmed_when_the_head_or_gate_moves() {
+        let proofs = [proof("coderabbitai")];
+        let mut pending = pr();
+        pending.ci_state = CiState::Pending;
+        let mut v = verdict();
+        v.github.merge_state = Some("BLOCKED".into());
+        v.github.native_enabled = true;
+        let armed = |head: &str| PrActions {
+            native_on: head == HEAD,
+            native_tried: head == HEAD,
+            armed: Some(head.into()),
+            ..PrActions::default()
+        };
+        let p = GatePolicy {
+            native: "auto",
+            ..policy("all")
+        };
+        // Armed on this head, only checks running: left on, `axle/gate` success.
+        let input = input_with(&pending, &v, &proofs, armed(HEAD));
+        let blockers = merge_gate(&p, &input);
+        assert_eq!(disarm_reason(&input, &blockers), None);
+        let d = decide(&p, &input, false);
+        assert_eq!(gate_status(&d, &input, &blockers, None).0, "success");
+        // Armed on an older head: turned off, `axle/gate` failure on the new head.
+        let input = input_with(&pending, &v, &proofs, armed("0ld0ld"));
+        let blockers = merge_gate(&p, &input);
+        let why = disarm_reason(&input, &blockers).expect("disarm");
+        assert!(why.contains("head changed"));
+        let d = decide(&p, &input, false);
+        assert_eq!(gate_status(&d, &input, &blockers, Some(&why)).0, "failure");
+        // Same head, but the gate no longer passes (a change request): turned off.
+        let mut asked = v.clone();
+        asked.changes_requested = true;
+        let input = input_with(&pending, &asked, &proofs, armed(HEAD));
+        let blockers = merge_gate(&p, &input);
+        assert!(disarm_reason(&input, &blockers).is_some());
+        // GitHub no longer shows it on: nothing to turn off.
+        let mut off = v.clone();
+        off.github.native_enabled = false;
+        let input = input_with(&pending, &off, &proofs, armed("0ld0ld"));
+        assert_eq!(disarm_reason(&input, &merge_gate(&p, &input)), None);
+        // Paused: failure; anything else holding: pending.
+        let paused = PrActions {
+            paused: true,
+            ..PrActions::default()
+        };
+        let input = input_with(&pending, &off, &proofs, paused);
+        let blockers = merge_gate(&p, &input);
+        let d = decide(&p, &input, false);
+        assert_eq!(gate_status(&d, &input, &blockers, None).0, "failure");
+        let input = input_with(&pending, &off, &[], PrActions::default());
+        let blockers = merge_gate(&p, &input);
+        let d = decide(&p, &input, false);
+        assert_eq!(gate_status(&d, &input, &blockers, None).0, "pending");
+    }
+
+    #[test]
     fn actions_bear_on_their_own_head_only() {
         let row = crate::store::AutoMergeRow {
             url: "u".into(),
@@ -1218,6 +1379,7 @@ mod tests {
                 paused: true,
                 native_on: true,
                 native_tried: true,
+                armed: Some(HEAD.into()),
                 ..PrActions::default()
             }
         );
