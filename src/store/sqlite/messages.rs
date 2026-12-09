@@ -594,17 +594,17 @@ impl SqliteStore {
 /// commit after this statement keep a NULL sequence and join a later page after this cursor.
 async fn assign_inbox_sequences(
     tx: &mut SqliteConnection,
-    scope: &str,
+    in_scope: &str,
     agent: &Option<String>,
     session: &Option<String>,
 ) -> StoreResult<()> {
     const BATCH: i64 = 1000;
     sqlx::query("UPDATE scopes SET inbox_seq = inbox_seq WHERE id = ?1")
-        .bind(scope)
+        .bind(in_scope)
         .execute(&mut *tx)
         .await?;
     let start: i64 = sqlx::query_scalar("SELECT inbox_seq FROM scopes WHERE id = ?1")
-        .bind(scope)
+        .bind(in_scope)
         .fetch_one(&mut *tx)
         .await?;
     let assigned = sqlx::query(concat!(
@@ -620,9 +620,9 @@ async fn assign_inbox_sequences(
          UPDATE message_recipients
             SET inbox_seq = ?4 + (SELECT c.ordinal FROM candidates c
                                   WHERE c.rid = message_recipients.rowid)
-          WHERE rowid IN (SELECT rid FROM candidates)"
+          WHERE scope_id = ?1 AND rowid IN (SELECT rid FROM candidates)"
     ))
-    .bind(scope)
+    .bind(in_scope)
     .bind(agent)
     .bind(session)
     .bind(start)
@@ -632,7 +632,7 @@ async fn assign_inbox_sequences(
     .rows_affected() as i64;
     if assigned > 0 {
         sqlx::query("UPDATE scopes SET inbox_seq = inbox_seq + ?2 WHERE id = ?1")
-            .bind(scope)
+            .bind(in_scope)
             .bind(assigned)
             .execute(&mut *tx)
             .await?;
