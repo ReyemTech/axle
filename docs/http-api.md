@@ -23,6 +23,7 @@ treat `/v1` as internal: it may change between releases.
 | `GET /v1/inbox/summary` | bearer token | Unread mail, for hooks |
 | `GET /v1/leases` | bearer token | Tasks the session holds, for hooks |
 | `GET /v1/tasks` | bearer token | Filtered, paginated task list |
+| `GET /v1/metrics` | bearer token | Process metrics for the selected project and period |
 | `GET /v1/project` | bearer token | The session's project and any git remote waiting, for hooks |
 | `POST /v1/reservations/check` | bearer token | Which other live tasks reserve the staged files, for the git guard (read-only) |
 | `POST /v1/usage` | bearer token | Report token usage for a session the token owns |
@@ -1013,3 +1014,26 @@ always available through the inbox and the tasks.
 
 Behind a proxy, turn off response buffering and allow long idle connections; see
 [Kubernetes](deploy/kubernetes.md#ingress).
+
+## Process metrics
+
+`GET /v1/metrics?project=all&days=30` returns the data shown on the signed-in
+[Metrics page](process-metrics.md). It requires a bearer token. With
+`project=all` or no project filter it reports on all projects in the scope.
+Use a project key or UUID to select one project. The accepted `days` values
+are 7, 30 and 90, with 30 as the default. An invalid period returns 400 and an
+unknown project returns 404.
+
+The response includes the selected project and its ID (both `null` for all
+projects), `days`, and RFC 3339 UTC timestamps in `window_start` and
+`snapshot_at`. The measurements have the following fields.
+
+- `stages` with separate `completed` and `in_progress` measurements. Each has
+  a sample count and a whole-second average, or `null` when no samples exist.
+- `review_rounds` by repository and pull request number, and `ci_causes` by
+  reported failing check name.
+- `flakes` with the number of observed failure episodes and how many passed
+  on the same pull request head SHA. `flake_rate` is a fraction from 0 to 1,
+  or `null` when there are no episodes in the period.
+- `stalled_tasks` with current idle ages, thresholds and activity timestamps,
+  and `refused_wakes` from retained wake log entries during the period.

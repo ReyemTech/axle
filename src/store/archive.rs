@@ -365,6 +365,12 @@ pub const TABLES: &[TableSpec] = &[
         "severity" => Text, "state" => Text, "author" => Text, "title" => Text,
         "path" => Text, "line" => Int, "url" => Text, "created_at" => Ts, "updated_at" => Ts,
     ]),
+    export!("process_observations", key: ["id"], order: "observed_at, id", deferred: [],
+        identity: None, columns: [
+        "id" => Uuid, "task_id" => Uuid, "repo" => Text, "pr_number" => Int,
+        "head_sha" => Text, "observed_at" => Ts, "kind" => Text, "ci_state" => Text,
+        "item_count" => Int, "check_names" => Json,
+    ]),
     export!("task_stages", key: ["task_id", "stage"], order: "task_id, stage", deferred: [],
         identity: None, columns: [
         "task_id" => Uuid, "stage" => Text, "reached_at" => Ts, "implied" => Bool,

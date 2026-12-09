@@ -6,6 +6,7 @@ pub mod backup;
 pub mod delivery;
 pub mod enroll;
 pub mod install_script;
+mod process_metrics;
 pub mod rate_limit;
 pub mod scope;
 pub mod v1;

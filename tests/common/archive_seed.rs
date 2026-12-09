@@ -450,6 +450,13 @@ pub async fn seed_rest(raw: &RawDb) {
 pub async fn seed_later(raw: &RawDb) {
     for s in [
         format!(
+            "INSERT INTO process_observations (id, task_id, repo, pr_number, head_sha, \
+             observed_at, kind, ci_state, item_count, check_names) VALUES \
+             ('01900000-0000-7000-8000-000000001c03', '{K3}', 'acme/web', 12, 'def', {}, \
+             'ci', 'failing', 1, '[\"lint\"]')",
+            ts(32)
+        ),
+        format!(
             "INSERT INTO review_jobs (id, task_id, repo, number, head_sha, base_sha, base_ref, \
              reviewer, exclude_agent, state, lease_token, lease_holder, lease_until, attempts, \
              created_at, updated_at) VALUES ('{RJ1}', '{K3}', 'acme/web', 12, 'def', 'abc', \

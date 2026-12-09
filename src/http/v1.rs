@@ -53,6 +53,7 @@ pub fn routes() -> Router<AppState> {
         .route("/inbox/summary", get(inbox_summary))
         .route("/leases", get(leases))
         .route("/tasks", get(tasks_list))
+        .route("/metrics", get(super::process_metrics::metrics))
         .route("/workspace", post(workspace))
         .route("/resume", post(resume))
         .route("/project", get(session_project))

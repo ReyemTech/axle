@@ -11,6 +11,7 @@ pub mod hosts;
 pub mod identity;
 pub mod messages;
 pub(crate) mod overlap;
+pub mod process_metrics;
 pub mod receiver;
 pub mod review_local;
 pub mod settings;

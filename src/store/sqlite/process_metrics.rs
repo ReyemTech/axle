@@ -1,0 +1,154 @@
+use sqlx::{Sqlite, Transaction};
+
+use crate::store::process_metrics::{
+    ProcessMetricsQueries, failing_names, process_metrics_queries, stages,
+};
+use crate::store::{
+    CiWrite, ProcessClaimActivity, ProcessMetrics, ProcessMetricsFilter, ReviewWrite, StoreResult,
+};
+
+use super::SqliteStore;
+use super::common::{ts, uuid_of};
+
+const QUERIES: ProcessMetricsQueries = process_metrics_queries!(
+    "WITH params AS (
+        SELECT CAST(?1 AS TEXT) AS scope_id, CAST(?2 AS TEXT) AS project,
+               CAST(?3 AS TEXT) AS since, CAST(?4 AS TEXT) AS snapshot
+    )",
+    "(unixepoch(substr(end_at, 1, 19)) - unixepoch(substr(start_at, 1, 19))) * 1000000
+     + CAST(substr(end_at, 21, 6) AS INTEGER) - CAST(substr(start_at, 21, 6) AS INTEGER)",
+    "CROSS JOIN json_each(o.check_names) AS checks"
+);
+
+macro_rules! bind_filter {
+    ($query:expr, $scope:expr, $filter:expr) => {
+        $query
+            .bind($scope)
+            .bind($filter.project.map(|p| p.to_string()))
+            .bind(ts::enc($filter.since))
+            .bind(ts::enc($filter.now))
+    };
+}
+
+impl SqliteStore {
+    pub(super) async fn process_metrics(
+        &self,
+        filter: &ProcessMetricsFilter,
+    ) -> StoreResult<ProcessMetrics> {
+        let scope = self.db.scope();
+        let mut tx = self.db.snapshot().await?;
+        let stages = bind_filter!(sqlx::query_as(QUERIES.stages), scope, filter)
+            .fetch_all(&mut *tx)
+            .await?;
+        let review_rounds = bind_filter!(sqlx::query_as(QUERIES.review_rounds), scope, filter)
+            .fetch_all(&mut *tx)
+            .await?;
+        let ci_causes = bind_filter!(sqlx::query_as(QUERIES.ci_causes), scope, filter)
+            .fetch_all(&mut *tx)
+            .await?;
+        let flakes = bind_filter!(sqlx::query_as(QUERIES.flakes), scope, filter)
+            .fetch_one(&mut *tx)
+            .await?;
+        let claim_activity = bind_filter!(
+            sqlx::query_as::<_, (String, String, String, String)>(QUERIES.claim_activity),
+            scope,
+            filter
+        )
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(|(task, project, title, activity)| {
+            Ok(ProcessClaimActivity {
+                task_id: uuid_of(task)?,
+                project_id: uuid_of(project)?,
+                title: title.clone(),
+                last_activity_at: ts::dec(activity)?,
+            })
+        })
+        .collect::<StoreResult<_>>()?;
+        let refused_wakes = bind_filter!(sqlx::query_scalar(QUERIES.refused_wakes), scope, filter)
+            .fetch_one(&mut *tx)
+            .await?;
+        Ok(ProcessMetrics {
+            stages: self::stages(stages),
+            review_rounds,
+            ci_causes,
+            flakes,
+            claim_activity,
+            refused_wakes,
+        })
+    }
+}
+
+pub(super) async fn observe_ci(
+    tx: &mut Transaction<'_, Sqlite>,
+    in_scope: &str,
+    w: &CiWrite,
+) -> StoreResult<()> {
+    let names = failing_names(w.state, &w.failing);
+    let checks = serde_json::to_string(&names).expect("strings serialize");
+    sqlx::query(
+        "INSERT INTO process_observations
+           (id, scope_id, task_id, repo, pr_number, head_sha, observed_at, kind, ci_state,
+            item_count, check_names)
+         SELECT ?2, ?1, ?3, ?4, ?5, ?6, ?7, 'ci', ?8, ?9, ?10
+          WHERE NOT EXISTS (
+              SELECT 1 FROM (
+                 SELECT ci_state, check_names FROM process_observations
+                  WHERE scope_id = ?1 AND repo = ?4 AND pr_number = ?5
+                    AND head_sha = ?6 AND kind = 'ci'
+                  ORDER BY observed_at DESC, id DESC LIMIT 1
+              ) AS last WHERE last.ci_state = ?8 AND last.check_names = ?10
+          )",
+    )
+    .bind(in_scope)
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(w.task.to_string())
+    .bind(&w.repo)
+    .bind(w.number)
+    .bind(&w.head_sha)
+    .bind(ts::enc(w.now))
+    .bind(w.state.as_str())
+    .bind(names.len() as i64)
+    .bind(checks)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn observe_reviews(
+    tx: &mut Transaction<'_, Sqlite>,
+    in_scope: &str,
+    w: &ReviewWrite,
+    heads: &[String],
+) -> StoreResult<()> {
+    let new: Vec<_> = heads
+        .iter()
+        .map(|head| (uuid::Uuid::now_v7().to_string(), head))
+        .collect();
+    sqlx::query(
+        "WITH heads AS (
+            SELECT json_extract(value, '$[0]') AS id, json_extract(value, '$[1]') AS head
+              FROM json_each(?2)
+         )
+         INSERT INTO process_observations
+           (id, scope_id, task_id, repo, pr_number, head_sha, observed_at, kind, item_count)
+         SELECT h.id, ?1, ?3, ?4, ?5, h.head, ?6, 'review', 1
+           FROM heads h
+          WHERE NOT EXISTS (
+                SELECT 1 FROM process_observations o
+                 WHERE o.scope_id = ?1 AND o.kind = 'review' AND o.repo = ?4 AND o.pr_number = ?5
+                   AND (substr(o.head_sha, 1, length(h.head)) = h.head
+                        OR substr(h.head, 1, length(o.head_sha)) = o.head_sha)
+          )",
+    )
+    .bind(in_scope)
+    .bind(serde_json::to_string(&new).expect("strings serialize"))
+    .bind(w.task.to_string())
+    .bind(&w.repo)
+    .bind(w.number)
+    .bind(ts::enc(w.now))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}

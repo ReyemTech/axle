@@ -27,7 +27,7 @@ use super::{
 };
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
-use super::{SubtreeDone, SubtreeDoneRequest};
+use super::{ProcessMetrics, ProcessMetricsFilter, SubtreeDone, SubtreeDoneRequest};
 use crate::domain::{
     Actor, Adoption, Agent, AgentId, DeliverySignal, DeliveryVersion, Enrollment, EnrollmentId,
     GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery,
@@ -56,6 +56,7 @@ mod links;
 mod messages;
 mod metrics;
 mod needs_you;
+mod process_metrics;
 mod projects;
 mod reservations;
 mod review_jobs;
@@ -1506,6 +1507,10 @@ impl Store for SqliteStore {
     }
 
     // ---- metrics ----
+
+    async fn process_metrics(&self, filter: &ProcessMetricsFilter) -> StoreResult<ProcessMetrics> {
+        SqliteStore::process_metrics(self, filter).await
+    }
 
     async fn metrics_counts(
         &self,

@@ -232,6 +232,14 @@ press **Show**. **Show only auto-acked, unseen** lists the tasks behind the boar
 "N auto-acked, unseen" line, respecting the project filter. There, **Ack these** acks exactly
 the rows on the page (up to 50) and returns to the same list.
 
+## Metrics
+
+**Metrics** (`/ui/metrics`) shows completed cycle times, in-progress ages,
+review rounds by pull request, failing checks, observed same-head CI recovery
+and current stalled work. Select a project or all projects and a 7-, 30- or
+90-day period. The stall snapshot uses the current settings, and the refused
+wake count covers the selected period. [Metric definitions](process-metrics.md)
+
 ## Usage
 
 **Usage** shows the tokens your agents' harnesses reported and what they would cost at API

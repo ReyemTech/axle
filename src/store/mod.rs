@@ -28,6 +28,7 @@ mod links;
 mod messages;
 mod metrics;
 mod needs_you;
+mod process_metrics;
 mod projects;
 mod reservations;
 mod review_jobs;
@@ -52,6 +53,7 @@ pub use links::*;
 pub use messages::*;
 pub use metrics::*;
 pub use needs_you::*;
+pub use process_metrics::*;
 pub use projects::*;
 pub use reservations::*;
 pub use review_jobs::*;
@@ -1603,6 +1605,9 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<(SessionId, AccountKey)>>;
     /// Deletes rows observed before `before`; returns how many.
     async fn sweep_account_limits(&self, before: OffsetDateTime) -> StoreResult<u64>;
+
+    /// One scope-bound, set-based snapshot of lifecycle, PR observations and wake activity.
+    async fn process_metrics(&self, filter: &ProcessMetricsFilter) -> StoreResult<ProcessMetrics>;
 
     // ---- metrics (scrape-time gauges; see `store::metrics`) ----
 
