@@ -1359,3 +1359,180 @@ async fn at_the_cap_a_rebase_only_push_waits_for_its_files_and_carries_forward()
     assert_eq!(pr.review_marks.diff_head.as_deref(), Some(HEAD));
     assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
 }
+
+// ---------------------------------------------------------------- auto-merge
+
+/// GraphQL's review state of PR #12 at `HEAD` with GitHub's merge state, a merge-only
+/// repository and one changed doc: what the auto-merge gate reads.
+fn gql_merge(reviews: Value, merge_state: &str, decision: Option<&str>) -> StubResponse {
+    StubResponse::ok(json!({ "data": { "repository": {
+        "mergeCommitAllowed": true, "squashMergeAllowed": false, "rebaseMergeAllowed": false,
+        "autoMergeAllowed": false, "viewerDefaultMergeMethod": "MERGE",
+        "pullRequest": {
+            "state": "OPEN", "isDraft": false, "headRefOid": HEAD, "baseRefOid": OLD,
+            "mergeable": "MERGEABLE", "mergeStateStatus": merge_state,
+            "reviewDecision": decision, "isMergeQueueEnabled": false,
+            "title": "docs: explain auto-merge", "additions": 3, "deletions": 1,
+            "author": { "__typename": "User", "login": "agent" },
+            "files": { "totalCount": 1, "nodes": [{ "path": "docs/delivery.md" }] },
+            "commits": { "nodes": [
+                { "commit": { "author": { "user": { "login": "agent" } },
+                              "committer": { "user": { "login": "agent" } } } }
+            ]},
+            "reviews": { "nodes": reviews },
+            "comments": { "nodes": [] },
+            "reviewThreads": { "totalCount": 0, "pageInfo": { "hasNextPage": false },
+                               "nodes": [] }
+        }
+    }}}))
+}
+
+/// A review on the head by a GitHub App that is not the author.
+fn bot_review() -> Value {
+    json!([{ "state": "COMMENTED", "author": { "__typename": "Bot", "login": "coderabbitai" },
+             "commit": { "oid": HEAD }, "comments": { "totalCount": 0 } }])
+}
+
+impl Fx {
+    async fn auto_merge(&self, scope: &str) {
+        axle::service::settings::set(
+            &*self.store,
+            self.clock.now(),
+            SettingScope::Project(self.project.id),
+            "delivery.auto_merge",
+            &json!(scope),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// GitHub's merge settings for the merge path and its merge answer.
+    fn mergeable(&self) {
+        self.stub.get(
+            "/repos/acme/web",
+            vec![StubResponse::ok(json!({
+                "allow_merge_commit": true, "allow_squash_merge": false,
+                "allow_rebase_merge": false
+            }))],
+        );
+        self.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/12/merge-async",
+            vec![StubResponse::ok(
+                json!({ "status": "merged", "details": { "sha": "abc123" } }),
+            )],
+        );
+    }
+
+    fn merge_puts(&self) -> Vec<common::github_stub::RecordedRequest> {
+        self.stub
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT")
+            .collect()
+    }
+
+    async fn blockers(&self, t: &Task) -> Option<Vec<String>> {
+        self.store.auto_merge_rows(t.id).await.unwrap()[0]
+            .blockers
+            .clone()
+    }
+}
+
+#[tokio::test]
+async fn auto_merge_is_off_by_default() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    f.mergeable();
+    f.open_pr(HEAD, vec![gql_merge(bot_review(), "CLEAN", None)]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert!(f.merge_puts().is_empty(), "off: nothing is merged");
+    assert_eq!(f.blockers(&t).await, None, "off: nothing is checked");
+}
+
+#[tokio::test]
+async fn a_clean_pr_auto_merges_once_per_head() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    f.auto_merge("docs_test_ci").await;
+    f.mergeable();
+    f.open_pr(HEAD, vec![gql_merge(bot_review(), "CLEAN", None)]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    let puts = f.merge_puts();
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    let body: Value = serde_json::from_str(&puts[0].body).unwrap();
+    assert_eq!(body["sha"], HEAD, "only the head Axle judged");
+    assert_eq!(body["merge_method"], "merge");
+    let events = f.store.task_events(t.id).await.unwrap();
+    let e = events
+        .iter()
+        .find(|e| e.kind == TaskEventKind::AutoMerged)
+        .expect("history records the auto-merge");
+    let payload = e.payload.as_ref().unwrap();
+    assert_eq!(payload["auto"], "merge");
+    assert!(
+        payload["receipts"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("coderabbitai (GitHub review)"),
+        "{payload}"
+    );
+    assert_eq!(f.count(&t, "PR #12 auto-merged").await, 1);
+    let note = f
+        .store
+        .task_thread(t.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.subject.as_deref() == Some("PR #12 auto-merged"))
+        .unwrap();
+    assert!(note.body.contains("Reviews relied on"), "{}", note.body);
+    assert_eq!(f.blockers(&t).await, Some(vec![]));
+    // GitHub still shows the PR open at the same head: never a second attempt on it.
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.merge_puts().len(), 1);
+}
+
+#[tokio::test]
+async fn github_blocked_is_shown_and_never_merged() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    f.auto_merge("all").await;
+    f.mergeable();
+    f.open_pr(
+        HEAD,
+        vec![gql_merge(bot_review(), "BLOCKED", Some("REVIEW_REQUIRED"))],
+    );
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert!(f.merge_puts().is_empty());
+    let why = f.blockers(&t).await.expect("checked");
+    assert_eq!(why.len(), 1, "{why:?}");
+    assert!(why[0].contains("approving review"), "{why:?}");
+}
+
+#[tokio::test]
+async fn the_authors_own_review_does_not_auto_merge() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    f.auto_merge("all").await;
+    f.mergeable();
+    let own = json!([{ "state": "APPROVED", "authorAssociation": "OWNER",
+                       "author": { "__typename": "User", "login": "agent" },
+                       "commit": { "oid": HEAD }, "comments": { "totalCount": 0 } }]);
+    f.open_pr(HEAD, vec![gql_merge(own, "CLEAN", None)]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert!(f.merge_puts().is_empty());
+    let why = f.blockers(&t).await.expect("checked");
+    assert_eq!(why.len(), 1, "{why:?}");
+    assert!(why[0].starts_with("0 of 1 required review"), "{why:?}");
+}
