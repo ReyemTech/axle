@@ -1957,4 +1957,48 @@ impl Store for PausingStore {
         self.before("prune_engine_log").await;
         self.inner.prune_engine_log(before, batch).await
     }
+
+    async fn put_forge_credential(
+        &self,
+        c: &NewForgeCredential<'_>,
+    ) -> StoreResult<ForgeCredentialInfo> {
+        self.before("put_forge_credential").await;
+        self.inner.put_forge_credential(c).await
+    }
+
+    async fn forge_credential_sealed(
+        &self,
+        forge: &str,
+        host: &str,
+        kind: ForgeCredentialKind,
+        purpose: CredentialPurpose,
+    ) -> StoreResult<Option<SealedForgeCredential>> {
+        self.before("forge_credential_sealed").await;
+        self.inner
+            .forge_credential_sealed(forge, host, kind, purpose)
+            .await
+    }
+
+    async fn list_forge_credentials(&self) -> StoreResult<Vec<ForgeCredentialInfo>> {
+        self.before("list_forge_credentials").await;
+        self.inner.list_forge_credentials().await
+    }
+
+    async fn set_forge_credential_status(
+        &self,
+        id: uuid::Uuid,
+        status: ForgeCredentialStatus,
+        reason: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("set_forge_credential_status").await;
+        self.inner
+            .set_forge_credential_status(id, status, reason, now)
+            .await
+    }
+
+    async fn touch_forge_credential(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<()> {
+        self.before("touch_forge_credential").await;
+        self.inner.touch_forge_credential(id, now).await
+    }
 }

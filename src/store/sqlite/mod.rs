@@ -49,6 +49,7 @@ mod delivery;
 mod done_ack;
 mod engine;
 mod events;
+mod forge;
 mod github;
 mod handoffs;
 mod hosts;
@@ -1692,6 +1693,41 @@ impl Store for SqliteStore {
         batch: u32,
     ) -> StoreResult<super::EnginePruned> {
         SqliteStore::prune_engine_log(self, before, batch).await
+    }
+
+    async fn put_forge_credential(
+        &self,
+        c: &super::NewForgeCredential<'_>,
+    ) -> StoreResult<super::ForgeCredentialInfo> {
+        SqliteStore::put_forge_credential(self, c).await
+    }
+
+    async fn forge_credential_sealed(
+        &self,
+        forge: &str,
+        host: &str,
+        kind: super::ForgeCredentialKind,
+        purpose: super::CredentialPurpose,
+    ) -> StoreResult<Option<super::SealedForgeCredential>> {
+        SqliteStore::forge_credential_sealed(self, forge, host, kind, purpose).await
+    }
+
+    async fn list_forge_credentials(&self) -> StoreResult<Vec<super::ForgeCredentialInfo>> {
+        SqliteStore::list_forge_credentials(self).await
+    }
+
+    async fn set_forge_credential_status(
+        &self,
+        id: uuid::Uuid,
+        status: super::ForgeCredentialStatus,
+        reason: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::set_forge_credential_status(self, id, status, reason, now).await
+    }
+
+    async fn touch_forge_credential(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<()> {
+        SqliteStore::touch_forge_credential(self, id, now).await
     }
 }
 

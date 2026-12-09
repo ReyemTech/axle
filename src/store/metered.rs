@@ -2152,4 +2152,58 @@ impl Store for MeteredStore {
         )
         .await
     }
+
+    async fn put_forge_credential(
+        &self,
+        c: &NewForgeCredential<'_>,
+    ) -> StoreResult<ForgeCredentialInfo> {
+        self.timed("put_forge_credential", self.inner.put_forge_credential(c))
+            .await
+    }
+
+    async fn forge_credential_sealed(
+        &self,
+        forge: &str,
+        host: &str,
+        kind: ForgeCredentialKind,
+        purpose: CredentialPurpose,
+    ) -> StoreResult<Option<SealedForgeCredential>> {
+        self.timed(
+            "forge_credential_sealed",
+            self.inner
+                .forge_credential_sealed(forge, host, kind, purpose),
+        )
+        .await
+    }
+
+    async fn list_forge_credentials(&self) -> StoreResult<Vec<ForgeCredentialInfo>> {
+        self.timed(
+            "list_forge_credentials",
+            self.inner.list_forge_credentials(),
+        )
+        .await
+    }
+
+    async fn set_forge_credential_status(
+        &self,
+        id: uuid::Uuid,
+        status: ForgeCredentialStatus,
+        reason: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "set_forge_credential_status",
+            self.inner
+                .set_forge_credential_status(id, status, reason, now),
+        )
+        .await
+    }
+
+    async fn touch_forge_credential(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<()> {
+        self.timed(
+            "touch_forge_credential",
+            self.inner.touch_forge_credential(id, now),
+        )
+        .await
+    }
 }

@@ -21,6 +21,7 @@ mod autonomy;
 mod delegations;
 mod delivery;
 mod engine;
+mod forge;
 mod github;
 mod handoffs;
 mod hosts;
@@ -47,6 +48,7 @@ pub use autonomy::*;
 pub use delegations::*;
 pub use delivery::*;
 pub use engine::*;
+pub use forge::*;
 pub use github::*;
 pub use handoffs::*;
 pub use hosts::*;
@@ -1706,6 +1708,38 @@ pub trait Store: Send + Sync {
         before: OffsetDateTime,
         batch: u32,
     ) -> StoreResult<EnginePruned>;
+
+    // ---- forge accounts and credentials (`store::forge`) ----
+
+    /// One transaction: the current (active or invalid) row of `(forge, host, kind,
+    /// purpose)` becomes revoked with its sealed value wiped, then `c` goes in as active.
+    async fn put_forge_credential(
+        &self,
+        c: &NewForgeCredential<'_>,
+    ) -> StoreResult<ForgeCredentialInfo>;
+    /// The current (active or invalid) row of the slot, with its sealed value. For the code
+    /// that opens it only: no API returns it.
+    async fn forge_credential_sealed(
+        &self,
+        forge: &str,
+        host: &str,
+        kind: ForgeCredentialKind,
+        purpose: CredentialPurpose,
+    ) -> StoreResult<Option<SealedForgeCredential>>;
+    /// Every current (non-revoked) row, ordered by forge, host, kind and purpose. No secret.
+    async fn list_forge_credentials(&self) -> StoreResult<Vec<ForgeCredentialInfo>>;
+    /// Sets the status (and reason) of a row that is not revoked; `Revoked` also wipes its
+    /// sealed value. `false` when the row is revoked already or unknown.
+    async fn set_forge_credential_status(
+        &self,
+        id: uuid::Uuid,
+        status: ForgeCredentialStatus,
+        reason: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Records a use: `last_used_at = now` (callers throttle it). A revoked or unknown row is
+    /// left alone.
+    async fn touch_forge_credential(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<()>;
 }
 
 /// Connects to the configured backend and runs its migrations.
