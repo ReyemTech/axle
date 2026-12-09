@@ -738,3 +738,39 @@ async fn merge_needs_the_signed_in_owner_and_csrf() {
         .await;
     assert_eq!(wrong.status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn task_page_says_why_a_pr_did_not_auto_merge() {
+    let app = with_token().await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    let why = vec![
+        "GitHub: the PR is behind its base.".to_string(),
+        "CI is still running.".to_string(),
+    ];
+    app.state
+        .store
+        .set_auto_merge_blockers(task.id, 12, Some(&why))
+        .await
+        .unwrap();
+    let path = format!("/ui/tasks/{}", task.id);
+    // Off (the default): nothing is said.
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(texts(&page, ".auto-merge-why li").is_empty());
+    set_setting(&app, &agent, "delivery.auto_merge", serde_json::json!("all")).await;
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        texts(&page, ".auto-merge-why h3"),
+        ["Why PR #12 did not auto-merge"]
+    );
+    assert_eq!(texts(&page, ".auto-merge-why li"), why);
+    // Nothing in the way: nothing to explain.
+    app.state
+        .store
+        .set_auto_merge_blockers(task.id, 12, Some(&[]))
+        .await
+        .unwrap();
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(texts(&page, ".auto-merge-why").is_empty());
+}

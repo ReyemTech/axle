@@ -463,6 +463,9 @@ pub struct DeliveryPanel {
     pub merge: Option<crate::service::delivery::merge::MergeOffer>,
     /// Current GitHub merge-queue entry state, when this PR is in a queue.
     pub queue_state: Option<String>,
+    /// Why the poller did not auto-merge (`delivery.auto_merge` on, an open PR checked):
+    /// the PR's number and each reason. Empty: nothing to show.
+    pub auto_merge: Vec<(i64, Vec<String>)>,
     /// Several PRs mention the short id: "2 PRs mention axl-… — link one".
     pub candidates: Vec<crate::service::delivery::github::CandidatePr>,
     /// The GitHub source can be asked to read this task's PR now.
@@ -596,6 +599,20 @@ async fn delivery_panel(
         ),
         None => None,
     };
+    let auto_merge = if open && effective.auto_merge() != "off" {
+        let rows = state.store.auto_merge_rows(task.id).await?;
+        let stack = state.store.task_prs(&[task.id]).await?;
+        rows.into_iter()
+            .filter(|r| {
+                stack
+                    .iter()
+                    .any(|p| p.url == r.url && p.state == crate::domain::PrState::Open)
+            })
+            .filter_map(|r| Some((r.number?, r.blockers.filter(|b| !b.is_empty())?)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let queue_state = if let (Some(merger), Some(pr), Some(number)) = (
         state.merger.as_deref(),
         github,
@@ -627,6 +644,7 @@ async fn delivery_panel(
             .await
             .map_err(|e| UiError::Internal(e.to_string()))?,
         queue_state,
+        auto_merge,
         checks_url: github
             .filter(|p| p.checked_at.is_some())
             .map(|p| format!("{}/checks", p.url)),
