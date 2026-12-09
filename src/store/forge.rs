@@ -1,5 +1,8 @@
 //! Forge accounts and credentials (see `Store::put_forge_credential` and neighbours).
 //!
+//! `forge_accounts` binds an account a forge grants Axle (a GitHub App installation, later a
+//! GitLab group or a Bitbucket workspace) to this scope, with what it grants. Not secret.
+//!
 //! `forge_credentials` holds what a forge adapter authenticates with: a personal token per
 //! purpose (`pat`), or the App's own secrets (`app`). Each row carries an opaque sealed value
 //! (base64 text) and the id of the key that sealed it; the cipher lives in the code that
@@ -129,6 +132,80 @@ impl fmt::Debug for SealedForgeCredential {
     }
 }
 
+words!(
+    /// `Removed`: the forge no longer shows the installation; the row stays as history.
+    AccountStatus { Active => "active", Suspended => "suspended", Removed => "removed" }
+);
+
+words!(
+    /// How an account came to be bound to this scope: automatically (a single-scope server)
+    /// or through a signed install `state` naming the scope.
+    AccountBinding { Auto => "auto", State => "state" }
+);
+
+words!(
+    /// Whether an account grants every repository of its owner or a listed few.
+    RepoSelection { All => "all", Selected => "selected" }
+);
+
+/// An account (an App installation, a group or a workspace) to record for this scope.
+#[derive(Debug, Clone)]
+pub struct ForgeAccountWrite<'a> {
+    pub forge: &'a str,
+    pub host: &'a str,
+    /// The forge's id of the account (a GitHub installation id).
+    pub external_id: &'a str,
+    pub account_login: &'a str,
+    /// `organization` or `user` on GitHub.
+    pub account_kind: &'a str,
+    pub app_id: &'a str,
+    pub selection: RepoSelection,
+    /// Lowercased `owner/name` paths; empty with `RepoSelection::All`.
+    pub repositories: &'a [String],
+    pub permissions: &'a serde_json::Value,
+    pub events: &'a [String],
+    pub status: AccountStatus,
+    /// Used only when the row is new: a refresh keeps the first binding.
+    pub binding: AccountBinding,
+    pub now: OffsetDateTime,
+}
+
+/// An account bound to this scope. Not secret.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForgeAccount {
+    pub id: Uuid,
+    pub forge: String,
+    pub host: String,
+    pub external_id: String,
+    pub account_login: String,
+    pub account_kind: String,
+    pub app_id: String,
+    pub selection: RepoSelection,
+    pub repositories: Vec<String>,
+    pub permissions: serde_json::Value,
+    pub events: Vec<String>,
+    pub status: AccountStatus,
+    pub binding: AccountBinding,
+    pub bound_at: OffsetDateTime,
+    pub refreshed_at: OffsetDateTime,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+impl ForgeAccount {
+    /// Whether the account grants `repo_path` (`owner/name`, ASCII case-insensitive):
+    /// `All`, or listed. Status is not considered.
+    pub fn covers(&self, repo_path: &str) -> bool {
+        match self.selection {
+            RepoSelection::All => true,
+            RepoSelection::Selected => self
+                .repositories
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(repo_path)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +230,52 @@ mod tests {
             assert_eq!(s.as_str().parse::<ForgeCredentialStatus>(), Ok(s));
         }
         assert!("PAT".parse::<ForgeCredentialKind>().is_err());
+        for a in [
+            AccountStatus::Active,
+            AccountStatus::Suspended,
+            AccountStatus::Removed,
+        ] {
+            assert_eq!(a.as_str().parse::<AccountStatus>(), Ok(a));
+        }
+        for b in [AccountBinding::Auto, AccountBinding::State] {
+            assert_eq!(b.as_str().parse::<AccountBinding>(), Ok(b));
+        }
+        for r in [RepoSelection::All, RepoSelection::Selected] {
+            assert_eq!(r.as_str().parse::<RepoSelection>(), Ok(r));
+        }
+    }
+
+    fn account(selection: RepoSelection, repositories: &[&str]) -> ForgeAccount {
+        let t = time::macros::datetime!(2026-12-09 9:00 UTC);
+        ForgeAccount {
+            id: Uuid::nil(),
+            forge: "github".into(),
+            host: "github.com".into(),
+            external_id: "7".into(),
+            account_login: "acme".into(),
+            account_kind: "organization".into(),
+            app_id: "123".into(),
+            selection,
+            repositories: repositories.iter().map(|r| r.to_string()).collect(),
+            permissions: serde_json::json!({}),
+            events: Vec::new(),
+            status: AccountStatus::Suspended,
+            binding: AccountBinding::Auto,
+            bound_at: t,
+            refreshed_at: t,
+            created_at: t,
+            updated_at: t,
+        }
+    }
+
+    #[test]
+    fn covers_selected_and_all() {
+        let selected = account(RepoSelection::Selected, &["acme/web"]);
+        assert!(selected.covers("acme/web"));
+        assert!(selected.covers("Acme/Web"));
+        assert!(!selected.covers("acme/api"));
+        assert!(!selected.covers("acme/web2"));
+        let all = account(RepoSelection::All, &[]);
+        assert!(all.covers("anyone/anything"));
     }
 }

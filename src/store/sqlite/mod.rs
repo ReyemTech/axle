@@ -1729,6 +1729,32 @@ impl Store for SqliteStore {
     async fn touch_forge_credential(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<()> {
         SqliteStore::touch_forge_credential(self, id, now).await
     }
+
+    async fn upsert_forge_account(
+        &self,
+        a: &super::ForgeAccountWrite<'_>,
+    ) -> StoreResult<super::ForgeAccount> {
+        SqliteStore::upsert_forge_account(self, a).await
+    }
+
+    async fn list_forge_accounts(
+        &self,
+        forge: &str,
+        host: &str,
+    ) -> StoreResult<Vec<super::ForgeAccount>> {
+        SqliteStore::list_forge_accounts(self, forge, host).await
+    }
+
+    async fn set_forge_account_status(
+        &self,
+        forge: &str,
+        host: &str,
+        external_id: &str,
+        status: super::AccountStatus,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::set_forge_account_status(self, forge, host, external_id, status, now).await
+    }
 }
 
 #[cfg(test)]

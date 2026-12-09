@@ -1740,6 +1740,21 @@ pub trait Store: Send + Sync {
     /// Records a use: `last_used_at = now` (callers throttle it). A revoked or unknown row is
     /// left alone.
     async fn touch_forge_credential(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<()>;
+    /// Inserts the account, or updates every column of the existing `(forge, host,
+    /// external_id)` row except its id, binding, `bound_at` and `created_at` (the first
+    /// binding is kept). `refreshed_at = updated_at = now`.
+    async fn upsert_forge_account(&self, a: &ForgeAccountWrite<'_>) -> StoreResult<ForgeAccount>;
+    /// Every account on `(forge, host)`, ordered by external id.
+    async fn list_forge_accounts(&self, forge: &str, host: &str) -> StoreResult<Vec<ForgeAccount>>;
+    /// Sets an account's status. `false` when there is no such account.
+    async fn set_forge_account_status(
+        &self,
+        forge: &str,
+        host: &str,
+        external_id: &str,
+        status: AccountStatus,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
 }
 
 /// Connects to the configured backend and runs its migrations.

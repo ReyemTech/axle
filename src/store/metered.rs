@@ -2206,4 +2206,33 @@ impl Store for MeteredStore {
         )
         .await
     }
+
+    async fn upsert_forge_account(&self, a: &ForgeAccountWrite<'_>) -> StoreResult<ForgeAccount> {
+        self.timed("upsert_forge_account", self.inner.upsert_forge_account(a))
+            .await
+    }
+
+    async fn list_forge_accounts(&self, forge: &str, host: &str) -> StoreResult<Vec<ForgeAccount>> {
+        self.timed(
+            "list_forge_accounts",
+            self.inner.list_forge_accounts(forge, host),
+        )
+        .await
+    }
+
+    async fn set_forge_account_status(
+        &self,
+        forge: &str,
+        host: &str,
+        external_id: &str,
+        status: AccountStatus,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "set_forge_account_status",
+            self.inner
+                .set_forge_account_status(forge, host, external_id, status, now),
+        )
+        .await
+    }
 }

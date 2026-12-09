@@ -6,8 +6,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::store::{
-    CredentialPurpose, ForgeCredentialInfo, ForgeCredentialKind, ForgeCredentialStatus,
-    NewForgeCredential, SealedForgeCredential, StoreResult,
+    AccountStatus, CredentialPurpose, ForgeAccount, ForgeAccountWrite, ForgeCredentialInfo,
+    ForgeCredentialKind, ForgeCredentialStatus, NewForgeCredential, SealedForgeCredential,
+    StoreError, StoreResult,
 };
 
 use super::PostgresStore;
@@ -178,5 +179,129 @@ impl PostgresStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+}
+
+macro_rules! account_cols {
+    () => {
+        "id, forge, host, external_id, account_login, account_kind, app_id, repo_selection, \
+         repositories, permissions, events, status, binding, bound_at, refreshed_at, \
+         created_at, updated_at"
+    };
+}
+
+fn json_col<T: serde::de::DeserializeOwned>(r: &PgRow, col: &str) -> StoreResult<T> {
+    let value: serde_json::Value = r.try_get(col)?;
+    serde_json::from_value(value).map_err(|e| StoreError::Corrupt(format!("{col}: {e}")))
+}
+
+fn account_from(r: &PgRow) -> StoreResult<ForgeAccount> {
+    Ok(ForgeAccount {
+        id: r.try_get("id")?,
+        forge: r.try_get("forge")?,
+        host: r.try_get("host")?,
+        external_id: r.try_get("external_id")?,
+        account_login: r.try_get("account_login")?,
+        account_kind: r.try_get("account_kind")?,
+        app_id: r.try_get("app_id")?,
+        selection: parse_text(r.try_get("repo_selection")?)?,
+        repositories: json_col(r, "repositories")?,
+        permissions: r.try_get("permissions")?,
+        events: json_col(r, "events")?,
+        status: parse_text(r.try_get("status")?)?,
+        binding: parse_text(r.try_get("binding")?)?,
+        bound_at: r.try_get("bound_at")?,
+        refreshed_at: r.try_get("refreshed_at")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
+}
+
+impl PostgresStore {
+    pub(super) async fn upsert_forge_account(
+        &self,
+        a: &ForgeAccountWrite<'_>,
+    ) -> StoreResult<ForgeAccount> {
+        let mut tx = begin(&self.db).await?;
+        // One upsert: a refresh rewrites what the forge says and keeps how and when the
+        // account was bound.
+        let row = sqlx::query(concat!(
+            "INSERT INTO forge_accounts
+                 (id, forge, host, external_id, account_login, account_kind, app_id,
+                  repo_selection, repositories, permissions, events, status, binding, bound_at,
+                  refreshed_at, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14, $14, $14)
+             ON CONFLICT (scope_id, forge, host, external_id) DO UPDATE SET
+                 account_login = excluded.account_login, account_kind = excluded.account_kind,
+                 app_id = excluded.app_id, repo_selection = excluded.repo_selection,
+                 repositories = excluded.repositories, permissions = excluded.permissions,
+                 events = excluded.events, status = excluded.status,
+                 refreshed_at = excluded.refreshed_at, updated_at = excluded.updated_at
+             RETURNING ",
+            account_cols!()
+        ))
+        .bind(Uuid::now_v7())
+        .bind(a.forge)
+        .bind(a.host)
+        .bind(a.external_id)
+        .bind(a.account_login)
+        .bind(a.account_kind)
+        .bind(a.app_id)
+        .bind(a.selection.as_str())
+        .bind(serde_json::json!(a.repositories))
+        .bind(a.permissions)
+        .bind(serde_json::json!(a.events))
+        .bind(a.status.as_str())
+        .bind(a.binding.as_str())
+        .bind(a.now)
+        .fetch_one(&mut *tx)
+        .await?;
+        let account = account_from(&row)?;
+        tx.commit().await?;
+        Ok(account)
+    }
+
+    pub(super) async fn list_forge_accounts(
+        &self,
+        forge: &str,
+        host: &str,
+    ) -> StoreResult<Vec<ForgeAccount>> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            account_cols!(),
+            " FROM forge_accounts
+              WHERE forge = $1 AND host = $2
+              ORDER BY external_id"
+        ))
+        .bind(forge)
+        .bind(host)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(account_from).collect()
+    }
+
+    pub(super) async fn set_forge_account_status(
+        &self,
+        forge: &str,
+        host: &str,
+        external_id: &str,
+        status: AccountStatus,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let n = sqlx::query(
+            "UPDATE forge_accounts SET status = $4, updated_at = $5
+              WHERE forge = $1 AND host = $2 AND external_id = $3",
+        )
+        .bind(forge)
+        .bind(host)
+        .bind(external_id)
+        .bind(status.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n == 1)
     }
 }

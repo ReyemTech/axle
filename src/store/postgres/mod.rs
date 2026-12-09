@@ -1745,6 +1745,32 @@ impl Store for PostgresStore {
     async fn touch_forge_credential(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<()> {
         PostgresStore::touch_forge_credential(self, id, now).await
     }
+
+    async fn upsert_forge_account(
+        &self,
+        a: &super::ForgeAccountWrite<'_>,
+    ) -> StoreResult<super::ForgeAccount> {
+        PostgresStore::upsert_forge_account(self, a).await
+    }
+
+    async fn list_forge_accounts(
+        &self,
+        forge: &str,
+        host: &str,
+    ) -> StoreResult<Vec<super::ForgeAccount>> {
+        PostgresStore::list_forge_accounts(self, forge, host).await
+    }
+
+    async fn set_forge_account_status(
+        &self,
+        forge: &str,
+        host: &str,
+        external_id: &str,
+        status: super::AccountStatus,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::set_forge_account_status(self, forge, host, external_id, status, now).await
+    }
 }
 
 #[cfg(test)]

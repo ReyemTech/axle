@@ -2001,4 +2001,28 @@ impl Store for PausingStore {
         self.before("touch_forge_credential").await;
         self.inner.touch_forge_credential(id, now).await
     }
+
+    async fn upsert_forge_account(&self, a: &ForgeAccountWrite<'_>) -> StoreResult<ForgeAccount> {
+        self.before("upsert_forge_account").await;
+        self.inner.upsert_forge_account(a).await
+    }
+
+    async fn list_forge_accounts(&self, forge: &str, host: &str) -> StoreResult<Vec<ForgeAccount>> {
+        self.before("list_forge_accounts").await;
+        self.inner.list_forge_accounts(forge, host).await
+    }
+
+    async fn set_forge_account_status(
+        &self,
+        forge: &str,
+        host: &str,
+        external_id: &str,
+        status: AccountStatus,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("set_forge_account_status").await;
+        self.inner
+            .set_forge_account_status(forge, host, external_id, status, now)
+            .await
+    }
 }
