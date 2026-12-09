@@ -208,7 +208,7 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts("nav.tabs a[aria-current=page]"),
         vec!["Settings"]
     );
-    assert_eq!(page.texts("li.setting").len(), 34);
+    assert_eq!(page.texts("li.setting").len(), 42);
     let tabs = page.texts("nav.settings-tabs a");
     assert_eq!(tabs, vec!["Your defaults", "acme/platform-infra"]);
     assert_eq!(
@@ -274,8 +274,13 @@ async fn the_page_lists_every_key_with_its_source() {
         )),
         vec!["6 hours"]
     );
-    // `work.max_parallel_builds` is still later; the autonomy and handoff keys act now.
-    assert_eq!(page.texts(".setting-later").len(), 1);
+    // `work.max_parallel_builds` and `review.github_wait_minutes` (the local reviewer) are
+    // still later; the autonomy, handoff and auto-merge keys act now.
+    assert_eq!(page.texts(".setting-later").len(), 2);
+    assert_eq!(
+        page.texts(&format!("{} .setting-value", row("delivery.auto_merge"))),
+        vec!["Off: you merge"]
+    );
 
     let tab = app.get(&format!("/ui/settings?scope={project}")).await;
     assert_eq!(tab.status, StatusCode::OK);
@@ -463,6 +468,41 @@ async fn structured_values_save_from_their_fields() {
         .as_deref(),
         Some("22:00-07:00, 12:00-13:00")
     );
+}
+
+#[tokio::test]
+async fn logins_save_from_comma_separated_text() {
+    let app = app().await;
+    app.agent(INFRA).await;
+    let saved = app
+        .post(
+            "/ui/settings/set",
+            &[
+                ("scope", "user"),
+                ("key", "review.reviewers"),
+                ("value", "@Alice, coderabbitai[bot] alice"),
+            ],
+            true,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.body);
+    let page = app.get("/ui/settings").await;
+    assert_eq!(
+        page.texts(&format!("{} .setting-value", row("review.reviewers"))),
+        vec!["alice, coderabbitai"]
+    );
+    let bad = app
+        .post(
+            "/ui/settings/set",
+            &[
+                ("scope", "user"),
+                ("key", "delivery.agent_identity"),
+                ("value", "not/a login"),
+            ],
+            true,
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]

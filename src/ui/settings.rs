@@ -229,6 +229,33 @@ fn label_of(value: &str) -> String {
     }
 }
 
+/// `value` of the choice key `key` in words: the auto-merge keys have words of their own.
+fn choice_label(key: &str, value: &str) -> String {
+    match (key, value) {
+        ("delivery.auto_merge", "off") => "Off: you merge".into(),
+        ("delivery.auto_merge", "docs_test_ci") => "Docs, tests and CI changes only".into(),
+        ("delivery.auto_merge", "small") => "Small changes (not available yet)".into(),
+        ("delivery.auto_merge", "all") => "Every clean pull request".into(),
+        ("delivery.merge_method", "auto") => "Auto: the repository's default first".into(),
+        ("delivery.merge_method", "merge") => "Merge commit".into(),
+        ("review.source", "either") => "GitHub, then the local reviewer".into(),
+        ("review.source", "github") => "GitHub only".into(),
+        ("review.source", "local") => "Local reviewer only".into(),
+        _ => label_of(value),
+    }
+}
+
+fn choices_for(key: &str, options: &[&str], selected: Option<&str>) -> Vec<Choice> {
+    options
+        .iter()
+        .map(|o| Choice {
+            value: (*o).to_string(),
+            label: choice_label(key, o),
+            selected: selected == Some(*o),
+        })
+        .collect()
+}
+
 fn choices(options: &[&str], selected: Option<&str>) -> Vec<Choice> {
     options
         .iter()
@@ -292,7 +319,13 @@ fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             ("done.auto_ack_days", Some(0)) => "Off (never auto-ack)".into(),
             ("done.auto_ack_days", Some(n)) => format!("{n} day{}", if n == 1 { "" } else { "s" }),
             ("ui.board_column_cap", Some(n)) => format!("{n} cards"),
-            ("work.stall_minutes" | "work.autonomy_idle_minutes", Some(n)) => {
+            ("review.min_rounds", Some(n)) => {
+                format!("{n} reviewer{}", if n == 1 { "" } else { "s" })
+            }
+            (
+                "work.stall_minutes" | "work.autonomy_idle_minutes" | "review.github_wait_minutes",
+                Some(n),
+            ) => {
                 format!("{n} minutes")
             }
             ("needs_you.escalate_after_hours", Some(0)) => "At once".into(),
@@ -318,7 +351,7 @@ fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             (_, Some(n)) => n.to_string(),
             _ => v.to_string(),
         },
-        Kind::Choice(_) => label_of(v.as_str().unwrap_or_default()),
+        Kind::Choice(_) => choice_label(e.spec.key, v.as_str().unwrap_or_default()),
         Kind::DefaultView => {
             let project = match str_at(v, "project") {
                 Some("all") | None => "all projects".to_string(),
@@ -346,7 +379,22 @@ fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
                 format!("{ranges} · no wake-ups at all")
             }
         }
+        Kind::Logins => {
+            let list = logins_text(v);
+            if list.is_empty() {
+                "None".into()
+            } else {
+                list
+            }
+        }
     }
+}
+
+/// A `Kind::Logins` value as the comma-separated text its form field holds.
+fn logins_text(v: &Value) -> String {
+    v.as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+        .unwrap_or_default()
 }
 
 /// The form controls for `e`, filled with its effective value.
@@ -380,7 +428,11 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
             checked: false,
             placeholder: "",
         }],
-        Kind::Choice(options) => vec![select("value", "Value", choices(options, v.as_str()))],
+        Kind::Choice(options) => vec![select(
+            "value",
+            "Value",
+            choices_for(e.spec.key, options, v.as_str()),
+        )],
         Kind::DefaultView => {
             let current = str_at(v, "project").unwrap_or("all");
             let mut projects = vec![Choice {
@@ -438,6 +490,17 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                 placeholder: "",
             },
         ],
+        Kind::Logins => vec![Field {
+            name: "value",
+            label: "GitHub logins (comma-separated)",
+            control: "text",
+            options: vec![],
+            value: logins_text(v),
+            min: 0,
+            max: 0,
+            checked: false,
+            placeholder: "octocat, my-review-bot",
+        }],
     }
 }
 
@@ -534,6 +597,13 @@ fn form_value(kind: Kind, form: &HashMap<String, String>) -> UiResult<Value> {
             }
             json!({"ranges": ranges, "human_mail_only": get("human_mail_only") == "on"})
         }
+        Kind::Logins => json!(
+            get("value")
+                .split([',', ';', '\n', ' '])
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+        ),
     })
 }
 

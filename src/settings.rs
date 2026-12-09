@@ -109,6 +109,8 @@ pub enum Kind {
     UsageDisplay,
     /// `{"ranges": [{"start", "end"}], "human_mail_only"}`.
     QuietHours,
+    /// A list of GitHub logins (`normalize_login`), at most `MAX_LOGINS`.
+    Logins,
 }
 
 /// One registered key.
@@ -159,6 +161,7 @@ impl KeySpec {
             Kind::DefaultView => default_view(v),
             Kind::UsageDisplay => usage_display(v),
             Kind::QuietHours => quiet_hours(v),
+            Kind::Logins => logins(v),
         }
     }
 }
@@ -175,6 +178,14 @@ pub const CURRENCIES: &[&str] = &["USD"];
 pub const SEVERITIES: &[&str] = &["P1", "P2", "P3"];
 /// `review.local_reviewer`: `auto` picks the other vendor first.
 pub const LOCAL_REVIEWERS: &[&str] = &["auto", "codex", "claude"];
+/// `review.source`: where a review round may come from.
+pub const REVIEW_SOURCES: &[&str] = &["either", "github", "local"];
+/// `delivery.auto_merge`: which clean pull requests the poller merges by itself.
+pub const AUTO_MERGE_SCOPES: &[&str] = &["off", "docs_test_ci", "small", "all"];
+/// `delivery.merge_method`: `auto` uses the repository's default, then what it allows.
+pub const MERGE_METHODS: &[&str] = &["auto", "merge", "squash", "rebase"];
+/// The most logins a `Kind::Logins` key holds.
+pub const MAX_LOGINS: usize = 32;
 pub const IMPORTANCES: &[&str] = &["normal", "high", "urgent"];
 /// `work.autonomy`, each mode including the ones before it.
 pub const AUTONOMY_MODES: &[&str] = &["off", "resume", "pickup", "chain"];
@@ -188,7 +199,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 34] = [
+pub static KEYS: [KeySpec; 42] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -292,6 +303,48 @@ pub static KEYS: [KeySpec; 34] = [
         default: || json!("auto"),
     },
     KeySpec {
+        key: "review.source",
+        label: "Review source",
+        help: "Where a review round that lets a pull request auto-merge may come from: a \
+               review or Codex receipt on GitHub, Axle's local reviewer service, or either \
+               (GitHub first, the local reviewer when none arrives in time).",
+        kind: Kind::Choice(REVIEW_SOURCES),
+        per_project: true,
+        enforced: true,
+        default: || json!("either"),
+    },
+    KeySpec {
+        key: "review.min_rounds",
+        label: "Reviewers needed to auto-merge",
+        help: "Distinct qualifying reviewers (a GitHub App, or an account with write access \
+               that did not author the pull request or its commits) whose review is on the \
+               head, or on an earlier head with the identical diff, before Axle auto-merges.",
+        kind: Kind::Int { min: 1, max: 5 },
+        per_project: true,
+        enforced: true,
+        default: || json!(1),
+    },
+    KeySpec {
+        key: "review.reviewers",
+        label: "Trusted reviewers",
+        help: "GitHub logins whose reviews count toward auto-merge. Empty: every qualifying \
+               reviewer counts.",
+        kind: Kind::Logins,
+        per_project: true,
+        enforced: true,
+        default: || json!([]),
+    },
+    KeySpec {
+        key: "review.github_wait_minutes",
+        label: "Wait for a GitHub review",
+        help: "Minutes after CI passes to wait for a review on GitHub before Axle's local \
+               reviewer service is asked instead (review source either).",
+        kind: Kind::Int { min: 5, max: 1440 },
+        per_project: true,
+        enforced: false,
+        default: || json!(30),
+    },
+    KeySpec {
         key: "delivery.allow_ui_merge",
         label: "Merge from the UI",
         help: "Offer a Merge PR button on the task page; it merges only a ready pull request \
@@ -322,6 +375,48 @@ pub static KEYS: [KeySpec; 34] = [
         per_project: true,
         enforced: true,
         default: || json!(true),
+    },
+    KeySpec {
+        key: "delivery.auto_merge",
+        label: "Auto-merge",
+        help: "Merge a clean pull request without you: CI passing, enough qualifying reviews \
+               on its head, every thread resolved, no change request, its stack parent \
+               merged, and GitHub's own branch rules met. Only docs, tests and CI changes, \
+               only small ones, or every pull request.",
+        kind: Kind::Choice(AUTO_MERGE_SCOPES),
+        per_project: true,
+        enforced: true,
+        default: || json!("off"),
+    },
+    KeySpec {
+        key: "delivery.auto_merge_migrations",
+        label: "Auto-merge database migrations",
+        help: "Let auto-merge take a pull request that changes files under migrations/.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: true,
+        default: || json!(false),
+    },
+    KeySpec {
+        key: "delivery.merge_method",
+        label: "Merge method",
+        help: "How Axle merges: auto uses the repository's default method, then merge commit, \
+               squash or rebase, whichever it allows; a fixed method the repository does not \
+               allow stops the auto-merge instead.",
+        kind: Kind::Choice(MERGE_METHODS),
+        per_project: true,
+        enforced: true,
+        default: || json!("auto"),
+    },
+    KeySpec {
+        key: "delivery.agent_identity",
+        label: "Agent GitHub accounts",
+        help: "GitHub logins your agents push or comment as. Their reviews never count toward \
+               auto-merge (the pull request's author and commit authors never count either).",
+        kind: Kind::Logins,
+        per_project: true,
+        enforced: true,
+        default: || json!([]),
     },
     KeySpec {
         key: "work.auto_start_peer_requests",
@@ -673,6 +768,42 @@ fn default_view(v: &Value) -> Result<Value, String> {
     Ok(json!({"page": page, "layout": layout, "project": project}))
 }
 
+/// A GitHub login in its canonical form: trimmed, without a leading `@` or a trailing
+/// `[bot]`, lowercase. `None` when it cannot be a login.
+pub fn normalize_login(s: &str) -> Option<String> {
+    let s = s.trim();
+    let s = s.strip_prefix('@').unwrap_or(s);
+    let lower = s.to_ascii_lowercase();
+    let lower = lower.strip_suffix("[bot]").unwrap_or(&lower).to_string();
+    (!lower.is_empty()
+        && lower.len() <= 100
+        && lower
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some(lower)
+}
+
+fn logins(v: &Value) -> Result<Value, String> {
+    let items = v
+        .as_array()
+        .ok_or_else(|| "must be a list of GitHub logins".to_string())?;
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let raw = item
+            .as_str()
+            .ok_or_else(|| "must be a list of GitHub logins".to_string())?;
+        let login =
+            normalize_login(raw).ok_or_else(|| format!("{raw:?} is not a GitHub login"))?;
+        if !out.contains(&login) {
+            out.push(login);
+        }
+    }
+    if out.len() > MAX_LOGINS {
+        return Err(format!("may hold at most {MAX_LOGINS} logins"));
+    }
+    Ok(json!(out))
+}
+
 fn usage_display(v: &Value) -> Result<Value, String> {
     let o = object(v, &["show", "currency"])?;
     let show = field(o, "show", USAGE_SHOW)?;
@@ -948,6 +1079,72 @@ impl Effective {
         self.value("delivery.auto_complete")
             .as_bool()
             .unwrap_or(true)
+    }
+
+    /// `delivery.auto_merge`: `off`, `docs_test_ci`, `small` or `all`.
+    pub fn auto_merge(&self) -> &'static str {
+        self.one_of("delivery.auto_merge", AUTO_MERGE_SCOPES)
+    }
+
+    /// `delivery.auto_merge_migrations`.
+    pub fn auto_merge_migrations(&self) -> bool {
+        self.value("delivery.auto_merge_migrations")
+            .as_bool()
+            .unwrap_or(false)
+    }
+
+    /// `delivery.merge_method`: `auto`, `merge`, `squash` or `rebase`.
+    pub fn merge_method(&self) -> &'static str {
+        self.one_of("delivery.merge_method", MERGE_METHODS)
+    }
+
+    /// `delivery.agent_identity`, normalised.
+    pub fn agent_identity(&self) -> Vec<String> {
+        self.login_list("delivery.agent_identity")
+    }
+
+    /// `review.source`: `either`, `github` or `local`.
+    pub fn review_source(&self) -> &'static str {
+        self.one_of("review.source", REVIEW_SOURCES)
+    }
+
+    /// `review.min_rounds`.
+    pub fn review_min_rounds(&self) -> i64 {
+        self.value("review.min_rounds").as_i64().unwrap_or(1)
+    }
+
+    /// `review.reviewers`, normalised (empty: any qualifying reviewer).
+    pub fn review_reviewers(&self) -> Vec<String> {
+        self.login_list("review.reviewers")
+    }
+
+    /// `review.github_wait_minutes`.
+    pub fn review_github_wait_minutes(&self) -> i64 {
+        self.value("review.github_wait_minutes")
+            .as_i64()
+            .unwrap_or(30)
+    }
+
+    /// The value of the choice key `key`, the first option when unreadable.
+    fn one_of(&self, key: &str, options: &'static [&'static str]) -> &'static str {
+        let v = self.value(key);
+        options
+            .iter()
+            .copied()
+            .find(|o| v.as_str() == Some(*o))
+            .unwrap_or(options[0])
+    }
+
+    fn login_list(&self, key: &str) -> Vec<String> {
+        self.value(key)
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(normalize_login)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// `delivery.retarget_stacked`.
@@ -1576,5 +1773,41 @@ mod tests {
         assert_eq!(h.driver, None);
         let tmux = Effective::resolve(&[row("handoff.driver", json!("tmux"))], None);
         assert_eq!(tmux.handoff().driver, Some(PaneDriver::Tmux));
+    }
+
+    #[test]
+    fn auto_merge_keys_validate_and_default_off() {
+        let e = Effective::defaults();
+        assert_eq!(e.auto_merge(), "off");
+        assert!(!e.auto_merge_migrations());
+        assert_eq!(e.merge_method(), "auto");
+        assert_eq!(e.review_source(), "either");
+        assert_eq!(e.review_min_rounds(), 1);
+        assert_eq!(e.review_github_wait_minutes(), 30);
+        assert!(e.review_reviewers().is_empty() && e.agent_identity().is_empty());
+        let p = SettingScope::Project(ProjectId::new());
+        assert!(check(p, "delivery.auto_merge", &json!("docs_test_ci")).is_ok());
+        assert!(check(p, "delivery.auto_merge", &json!("everything")).is_err());
+        assert!(check(p, "delivery.merge_method", &json!("squash")).is_ok());
+        assert!(check(p, "review.min_rounds", &json!(0)).is_err());
+        assert!(check(p, "review.source", &json!("local")).is_ok());
+    }
+
+    #[test]
+    fn logins_are_normalised_deduplicated_and_capped() {
+        let p = SettingScope::Project(ProjectId::new());
+        let (_, v) = check(
+            p,
+            "review.reviewers",
+            &json!([" @Mario ", "chatgpt-codex-connector[bot]", "mario"]),
+        )
+        .unwrap();
+        assert_eq!(v, json!(["mario", "chatgpt-codex-connector"]));
+        assert!(check(p, "review.reviewers", &json!(["no spaces allowed"])).is_err());
+        assert!(check(p, "review.reviewers", &json!("mario")).is_err());
+        let many: Vec<String> = (0..33).map(|i| format!("u{i}")).collect();
+        assert!(check(p, "delivery.agent_identity", &json!(many)).is_err());
+        let e = Effective::resolve(&[], Some(&[row("delivery.agent_identity", json!(["Bot"]))]));
+        assert_eq!(e.agent_identity(), ["bot"]);
     }
 }
