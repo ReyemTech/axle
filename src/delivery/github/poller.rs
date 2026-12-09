@@ -392,13 +392,19 @@ impl Poller {
         }
     }
 
-    /// A poller over `state.github`'s read provider, sharing `state.poller`'s handle; `None`
-    /// when the state has no GitHub provider (the source is off).
+    /// A poller over `state.github`, sharing `state.poller`'s handle; `None` when the state
+    /// has no GitHub provider (the source is off). It reads with the read provider and writes
+    /// (review requests, the review-cap note, retargets) only with the merge provider: a read
+    /// provider answers every purpose with its one token, so handing it the writes would post
+    /// with `AXL_GITHUB_TOKEN`, which a read-only token is refused, and would hide that no
+    /// merge token is configured.
     pub fn from_state(state: &AppState, log: LogSink) -> Option<Self> {
         let github = state.github.as_ref()?;
         let client = GithubClient::new(
             state.config.github.api_url.clone(),
-            github.read.clone(),
+            std::sync::Arc::new(crate::delivery::github::credentials::ByPurpose(
+                github.clone(),
+            )),
             state.store.clone(),
             state.clock.clone(),
         );

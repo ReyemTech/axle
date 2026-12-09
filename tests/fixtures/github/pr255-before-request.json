@@ -1,0 +1,101 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "state": "OPEN",
+        "isDraft": false,
+        "mergeable": "MERGEABLE",
+        "headRefOid": "2c760af8eaab02e0fef40f6b99eb328e5e781613",
+        "author": {
+          "login": "mariomeyer"
+        },
+        "reviews": {
+          "nodes": [
+            {
+              "state": "COMMENTED",
+              "author": {
+                "login": "chatgpt-codex-connector"
+              },
+              "commit": {
+                "oid": "dfaece9e9a146deea93c814d8ab31c50350dec4f"
+              },
+              "submittedAt": "2026-12-09T17:10:08Z",
+              "comments": {
+                "totalCount": 2
+              }
+            },
+            {
+              "state": "COMMENTED",
+              "author": {
+                "login": "mariomeyer"
+              },
+              "commit": {
+                "oid": "dfaece9e9a146deea93c814d8ab31c50350dec4f"
+              },
+              "submittedAt": "2026-12-09T17:36:30Z",
+              "comments": {
+                "totalCount": 1
+              }
+            },
+            {
+              "state": "COMMENTED",
+              "author": {
+                "login": "mariomeyer"
+              },
+              "commit": {
+                "oid": "2c760af8eaab02e0fef40f6b99eb328e5e781613"
+              },
+              "submittedAt": "2026-12-09T17:36:32Z",
+              "comments": {
+                "totalCount": 1
+              }
+            }
+          ]
+        },
+        "comments": {
+          "nodes": [
+            {
+              "author": {
+                "__typename": "Bot",
+                "login": "chatgpt-codex-connector"
+              },
+              "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"dfaece9e9a146deea93c814d8ab31c50350dec4f\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-12-09T17:10:11.354719Z\">2026-12-09T17:10:11.354719Z</relative-time> | `dfaece9` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>",
+              "createdAt": "2026-12-09T17:07:45Z"
+            }
+          ]
+        },
+        "reviewThreads": {
+          "totalCount": 2,
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": null
+          },
+          "nodes": [
+            {
+              "isResolved": true,
+              "isOutdated": false,
+              "comments": {
+                "nodes": [
+                  {
+                    "createdAt": "2026-12-09T17:10:08Z"
+                  }
+                ]
+              }
+            },
+            {
+              "isResolved": true,
+              "isOutdated": true,
+              "comments": {
+                "nodes": [
+                  {
+                    "createdAt": "2026-12-09T17:10:08Z"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

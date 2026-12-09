@@ -530,7 +530,9 @@ rules; the server counts and shows what they act on.
 - **No write token.** Without `AXL_GITHUB_MERGE_TOKEN` nothing is posted: the owner's agent
   gets a high-importance note "Review round needed on PR #12" and a wake asking it to
   comment `@codex review` itself (once per head), and **Needs you** shows "Review round
-  needed" until Codex reviews the head.
+  needed" until Codex reviews the head. The Projects page says so under each project that
+  uses GitHub ("Review rounds not requested"). The poller writes only with the merge
+  token, never with `AXL_GITHUB_TOKEN`, so a read-only `AXL_GITHUB_TOKEN` is enough.
 - **The cap.** When a round would be due at `review.max_rounds` rounds, Axle stops and
   never auto-completes the task (with or without a write token): the owner decides. With
   `AXL_GITHUB_MERGE_TOKEN` it also posts one comment on the PR, "Review cap reached (5 of 5

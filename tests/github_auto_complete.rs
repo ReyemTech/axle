@@ -100,40 +100,72 @@ async fn fx_on(
     stages: &[DeliveryStage],
     wrap: impl FnOnce(Arc<dyn Store>) -> Arc<dyn Store>,
 ) -> Fx {
-    fx_build(stages, wrap, true).await
+    fx_build(stages, wrap, Wiring::Static).await
 }
 
-/// `fx` with a read token only (`merge: false`): Axle cannot post on PRs.
+/// How a fixture's poller gets its GitHub credentials.
+#[derive(Clone, Copy)]
+enum Wiring {
+    /// One token for every purpose, reads and posts alike.
+    Static,
+    /// A read token only: Axle cannot post on PRs.
+    ReadOnly,
+    /// As `axl serve` wires it: `AXL_GITHUB_TOKEN` (`t0k`) and, when given,
+    /// `AXL_GITHUB_MERGE_TOKEN`, with the poller from `Poller::from_state`.
+    Server { merge: Option<&'static str> },
+}
+
+/// `fx` with the poller's credentials wired as `wiring` says.
 async fn fx_build(
     stages: &[DeliveryStage],
     wrap: impl FnOnce(Arc<dyn Store>) -> Arc<dyn Store>,
-    merge: bool,
+    wiring: Wiring,
 ) -> Fx {
     let stub = GithubStub::start().await;
     let (store, db) = common::sqlite_store().await;
     let store = wrap(store);
     let clock = Arc::new(TestClock::new(T0));
     let url = stub.url.clone();
+    let merge_token = match wiring {
+        Wiring::Server { merge } => merge,
+        _ => None,
+    };
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
         "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
         "AXL_GITHUB_TOKEN" => Some("t0k".into()),
+        "AXL_GITHUB_MERGE_TOKEN" => merge_token.map(str::to_string),
         "AXL_GITHUB_API_URL" => Some(url.clone()),
         _ => None,
     })
     .unwrap();
     let state = AppState::new(store.clone(), clock.clone(), config);
-    let creds: Arc<dyn axle::delivery::github::credentials::GithubCredentials> = if merge {
-        Arc::new(StaticToken(Some(SecretToken::new("t0k".into()))))
-    } else {
-        Arc::new(axle::delivery::github::credentials::PurposeTokens {
+    let sink: LogSink = Arc::new(|_| {});
+    let creds: Arc<dyn axle::delivery::github::credentials::GithubCredentials> = match wiring {
+        Wiring::Server { .. } => {
+            let poller = Poller::from_state(&state, sink).expect("AXL_GITHUB_TOKEN gives a poller");
+            return fx_finish(stub, store, db, clock, state, Arc::new(poller), stages).await;
+        }
+        Wiring::Static => Arc::new(StaticToken(Some(SecretToken::new("t0k".into())))),
+        Wiring::ReadOnly => Arc::new(axle::delivery::github::credentials::PurposeTokens {
             read: Some(SecretToken::new("t0k".into())),
             merge: None,
-        })
+        }),
     };
     let client = GithubClient::new(stub.url.clone(), creds, store.clone(), clock.clone());
-    let sink: LogSink = Arc::new(|_| {});
     let poller = Arc::new(Poller::new(&state, client, sink));
+    fx_finish(stub, store, db, clock, state, poller, stages).await
+}
+
+async fn fx_finish(
+    stub: GithubStub,
+    store: Arc<dyn Store>,
+    db: common::TempDb,
+    clock: Arc<TestClock>,
+    state: AppState,
+    poller: Arc<Poller>,
+    stages: &[DeliveryStage],
+) -> Fx {
     let (tok, _) = state.auth.create("test").await.unwrap();
     let owner = IdentityService::resolve(
         &*store,
@@ -1028,7 +1060,12 @@ async fn no_round_is_requested_while_ci_fails() {
 
 #[tokio::test]
 async fn without_a_write_token_the_agent_is_told_once_per_head() {
-    let f = fx_build(&[DeliveryStage::InPr, DeliveryStage::Merged], |s| s, false).await;
+    let f = fx_build(
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+        |s| s,
+        Wiring::ReadOnly,
+    )
+    .await;
     let t = f.linked().await;
     f.accept_comments();
     f.open_pr(HEAD, vec![resolved_findings_on(OLD)]);
@@ -1253,7 +1290,12 @@ async fn a_project_without_auto_complete_still_gets_its_rounds() {
 
 #[tokio::test]
 async fn the_cap_stops_auto_complete_without_a_write_token_too() {
-    let f = fx_build(&[DeliveryStage::InPr, DeliveryStage::Merged], |s| s, false).await;
+    let f = fx_build(
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+        |s| s,
+        Wiring::ReadOnly,
+    )
+    .await;
     let t = f.linked().await;
     f.accept_comments();
     f.max_rounds(1).await;
@@ -1357,4 +1399,156 @@ async fn at_the_cap_a_rebase_only_push_waits_for_its_files_and_carries_forward()
     );
     assert_eq!(pr.review_marks.diff_head.as_deref(), Some(HEAD));
     assert_eq!(f.task(&t).await.status, TaskStatus::Delivering);
+}
+
+// PRs #254 and #255 of ReyemTech/axle as GraphQL read them after their findings were
+// resolved and CI went green, before anyone asked for round 2 (comments and reviews from
+// 18:30Z on dropped, Codex's summary as it read then). Axle never asked for the round.
+
+/// `(head, GraphQL answer)` of the fixture `pr<n>-before-request.json`.
+fn real_pr(n: i64) -> (String, Value) {
+    let text = match n {
+        254 => include_str!("fixtures/github/pr254-before-request.json"),
+        255 => include_str!("fixtures/github/pr255-before-request.json"),
+        _ => unreachable!(),
+    };
+    let v: Value = serde_json::from_str(text).unwrap();
+    let head = v["data"]["repository"]["pullRequest"]["headRefOid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (head, v)
+}
+
+#[test]
+fn the_real_review_state_calls_for_round_two() {
+    use axle::delivery::github::api::GqlResponse;
+    use axle::service::delivery::auto_complete::verdict;
+    use axle::service::delivery::review_rounds::{RoundAction, decide};
+    for (n, reviewed) in [(254, "d5f9ae64"), (255, "dfaece9e")] {
+        let (head, json) = real_pr(n);
+        let gql: GqlResponse = serde_json::from_value(json).unwrap();
+        let pull = gql.data.unwrap().repository.unwrap().pull_request.unwrap();
+        let v = verdict(&pull);
+        assert!(
+            !v.request_pending,
+            "#{n}: the author's replies ask for nothing"
+        );
+        assert!(v.threads_settled(), "#{n}");
+        let last = v.last_round().unwrap();
+        assert!(
+            last.sha.starts_with(reviewed) && !last.clean,
+            "#{n}: {last:?}"
+        );
+        let mut pr = axle::domain::TaskPr {
+            task_id: axle::domain::TaskId::new(),
+            project_id: axle::domain::ProjectId::new(),
+            repo: "reyemtech/axle".into(),
+            number: Some(n),
+            url: format!("https://github.com/reyemtech/axle/pull/{n}"),
+            linked_by: axle::domain::PrLinkedBy::Agent,
+            head_ref: None,
+            base_ref: Some("main".into()),
+            head_sha: Some(head.clone()),
+            title: None,
+            state: axle::domain::PrState::Open,
+            merged_at: None,
+            merge_commit_sha: None,
+            ci_state: axle::domain::CiState::Passing,
+            ci_failing: Vec::new(),
+            checked_at: None,
+            mergeable: Some("clean".into()),
+            review_state: axle::domain::ReviewState::Commented,
+            review_comment_cursor: 0,
+            review_cursor: 0,
+            review_rounds: 1,
+            review_marks: axle::domain::ReviewMarks {
+                codex_commits: vec![last.sha.clone()],
+                diff_head: Some(last.sha.clone()),
+                diff_hash: Some("round-1".into()),
+                ..Default::default()
+            },
+            linked_at: T0,
+            position: 1,
+            of: 1,
+            stacked_on: None,
+            restack_sha: None,
+            default_branch: None,
+            ci_failing_since: None,
+            closed_at: None,
+        };
+        assert_eq!(
+            decide(&pr, &v, 5),
+            RoundAction::Request { rounds: 2 },
+            "#{n}"
+        );
+        pr.review_marks = Default::default();
+        assert_eq!(
+            decide(&pr, &v, 5),
+            RoundAction::Request { rounds: 2 },
+            "#{n}"
+        );
+    }
+}
+
+/// The comment requests Axle posted on PR #12, with the `Authorization` each was sent with.
+fn posted_with(f: &Fx) -> Vec<(Option<String>, String)> {
+    f.stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path_and_query == COMMENTS)
+        .map(|r| (r.authorization, r.body))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_server_poller_requests_the_round_with_the_merge_token() {
+    for n in [254, 255] {
+        let f = fx_build(
+            &[DeliveryStage::InPr, DeliveryStage::Merged],
+            |s| s,
+            Wiring::Server {
+                merge: Some("m3rge"),
+            },
+        )
+        .await;
+        let t = f.linked().await;
+        f.accept_comments();
+        let (head, json) = real_pr(n);
+        f.open_pr(&head, vec![StubResponse::ok(json)]);
+        for _ in 0..4 {
+            f.cycle().await;
+        }
+        let posted = posted_with(&f);
+        assert_eq!(posted.len(), 1, "#{n}: {posted:?}");
+        assert_eq!(posted[0].0.as_deref(), Some("Bearer m3rge"), "#{n}");
+        assert!(posted[0].1.contains("axl:review-request"), "#{n}");
+        let pr = f.pr(&t).await;
+        assert_eq!(
+            pr.review_marks.requested_head.as_deref(),
+            Some(head.as_str())
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_server_poller_without_a_merge_token_posts_nothing_and_says_so() {
+    let f = fx_build(
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+        |s| s,
+        Wiring::Server { merge: None },
+    )
+    .await;
+    let t = f.linked().await;
+    f.accept_comments();
+    let (head, json) = real_pr(254);
+    f.open_pr(&head, vec![StubResponse::ok(json)]);
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    let posted = posted_with(&f);
+    assert!(posted.is_empty(), "the read token never posts: {posted:?}");
+    assert_eq!(f.count(&t, "Review round needed on PR #12").await, 1);
+    let pr = f.pr(&t).await;
+    assert_eq!(pr.review_marks.wanted_head.as_deref(), Some(head.as_str()));
 }
