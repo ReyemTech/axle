@@ -43,7 +43,10 @@ use crate::domain::{
 };
 use crate::http::{AppState, Shutdown};
 use crate::service::delivery::DeliveryService;
-use crate::service::delivery::auto_complete::{AutoOutcome, Verdict, verdict};
+use super::review_sources::ReviewPolicy;
+use crate::service::delivery::auto_complete::{AutoOutcome, Verdict, verdict_with};
+use crate::service::delivery::auto_merge::{self, AutoMergeDecision, GateInput, GatePolicy};
+use crate::service::delivery::merge::MergeCaller;
 use crate::service::delivery::github::{CandidatePr, ci_state};
 use crate::service::delivery::landing::{Landing, landing};
 use crate::service::delivery::review_rounds::{self, Requested, RoundAction, decide};
@@ -220,6 +223,10 @@ struct PollState {
     /// only once something moved, or after `VERDICT_READ_TTL` (thread resolution leaves no
     /// trace in the REST reads).
     rounds_seen: HashMap<PrId, (String, OffsetDateTime)>,
+    /// Per linked PR under `delivery.auto_merge`: `rounds_key` and when its review state was
+    /// last read for the auto-merge gate, so it is read again once something moved, or after
+    /// `VERDICT_READ_TTL` (GitHub's merge state and thread resolution leave no REST trace).
+    merge_seen: HashMap<PrId, (String, OffsetDateTime)>,
 }
 
 struct PartialPages {
@@ -635,7 +642,7 @@ impl Poller {
             });
         }
         // Phase 2's work as it stands now; phase 2 rebuilds it from what phase 1 writes.
-        let auto = self.auto_projects(&in_flight).await;
+        let (auto, merge) = self.auto_projects(&in_flight).await;
         items.extend(review_work(
             &in_flight,
             &repos,
@@ -648,6 +655,7 @@ impl Poller {
             &st.verdicts_seen,
             &auto,
             &st.rounds_seen,
+            (&merge, &st.merge_seen),
             now,
         ));
         // Phase 3's work: releases, tags and deployments for tasks waiting on them.
@@ -674,6 +682,8 @@ impl Poller {
         st.verdict_reads
             .retain(|p, _| in_flight.iter().any(|f| pr_id(f) == Some(*p)));
         st.rounds_seen
+            .retain(|p, _| in_flight.iter().any(|f| pr_id(f) == Some(*p)));
+        st.merge_seen
             .retain(|p, _| in_flight.iter().any(|f| pr_id(f) == Some(*p)));
         st.diff_hashes.retain(|k, _| {
             in_flight.iter().any(|f| {
@@ -1120,7 +1130,7 @@ impl Poller {
         let in_flight = self.in_flight().await;
         st.forget_unfilled(&in_flight);
         let open = self.open_findings(&in_flight).await;
-        let auto = self.auto_projects(&in_flight).await;
+        let (auto, merge) = self.auto_projects(&in_flight).await;
         let mut batch: Vec<WorkItem> = review_work(
             &in_flight,
             repos,
@@ -1133,6 +1143,7 @@ impl Poller {
             &st.verdicts_seen,
             &auto,
             &st.rounds_seen,
+            (&merge, &st.merge_seen),
             now,
         )
         .into_iter()
@@ -1441,7 +1452,8 @@ impl Poller {
     /// open PR is clean or reopens a delivering one with new findings on any of them. The
     /// task and its PRs are read again first, and nothing is sent unless the task could
     /// still move and the setting is on. A PR not read (the cap, a failure) leaves a claimed
-    /// task pending.
+    /// task pending. Then `delivery.auto_merge`: the gate on the stack's first open PR, and
+    /// the merge when it passes (`auto_merge`).
     async fn verdict(
         &self,
         st: &mut PollState,
@@ -1456,13 +1468,17 @@ impl Poller {
         ) else {
             return;
         };
-        let auto = match self.delivery.auto_complete_on(&t).await {
-            Ok(on) => on,
-            Err(e) => {
-                (self.log)(format!("cannot read settings: {e}"));
-                return;
-            }
-        };
+        let effective =
+            match crate::service::settings::effective(&*self.store, Some(t.project_id)).await {
+                Ok(e) => e,
+                Err(e) => {
+                    (self.log)(format!("cannot read settings: {e}"));
+                    return;
+                }
+            };
+        let auto = effective.auto_complete();
+        let gate = GatePolicy::from_settings(&effective);
+        let policy = ReviewPolicy::from_settings(&effective);
         let mut reads: Vec<(crate::domain::TaskPr, Option<Verdict>)> =
             stack.into_iter().map(|p| (p, None)).collect();
         // The PRs read in full, with the state they were read at.
@@ -1479,13 +1495,25 @@ impl Poller {
             let Some(repo) = RepoRef::parse(&pr.repo) else {
                 continue;
             };
-            if run.skip.contains(&pr.repo) || !(verdict_wanted(&t, pr) || rounds_wanted(&t, pr)) {
+            let for_merge = gate.on() && merge_wanted(&t, pr);
+            if run.skip.contains(&pr.repo)
+                || !(verdict_wanted(&t, pr) || rounds_wanted(&t, pr) || for_merge)
+            {
                 continue;
             }
-            if let Some((v, complete)) = self.read_verdict(st, run, repos, &repo, n).await {
-                if rounds_ready(&t, pr) {
+            if let Some((v, complete)) = self.read_verdict(st, run, repos, &repo, n, &policy).await
+            {
+                let ready = rounds_ready(&t, pr);
+                if ready || for_merge {
                     let mut key = rounds_key(pr);
-                    if self.review_round(st, run, &t, pr, &v, &repo).await {
+                    // A delivering task asks for no review rounds, but its reviews still carry
+                    // over a branch update with the same diff for the auto-merge gate.
+                    let moved = if ready {
+                        self.review_round(st, run, &t, pr, &v, &repo).await
+                    } else {
+                        self.review_diff(st, &t, pr, &v, &repo).await
+                    };
+                    if moved {
                         rounds_moved = true;
                         // Its own mark is not a reason to read the PR again.
                         if let Ok(fresh) = self.store.task_prs(&[task]).await
@@ -1494,7 +1522,13 @@ impl Poller {
                             key = rounds_key(now);
                         }
                     }
-                    st.rounds_seen.insert((task, n), (key, self.clock.now()));
+                    let at = self.clock.now();
+                    if ready {
+                        st.rounds_seen.insert((task, n), (key.clone(), at));
+                    }
+                    if for_merge {
+                        st.merge_seen.insert((task, n), (key, at));
+                    }
                 }
                 if complete {
                     complete_reads.push((n, verdict_key(pr)));
@@ -1506,7 +1540,7 @@ impl Poller {
                 *read = Some(v);
             }
         }
-        if !auto {
+        if !auto && !gate.on() {
             return;
         }
         if rounds_moved && let Ok(fresh) = self.store.task_prs(&[task]).await {
@@ -1516,16 +1550,34 @@ impl Poller {
                 }
             }
         }
+        if auto {
+            self.auto_complete_stack(st, &t, &mut reads, complete_reads)
+                .await;
+        }
+        if gate.on() {
+            self.auto_merge(run, task, &reads, &gate).await;
+        }
+    }
+
+    /// `delivery.auto_complete` over `t`'s stack as read (`reads`): see `verdict`.
+    async fn auto_complete_stack(
+        &self,
+        st: &mut PollState,
+        t: &crate::domain::Task,
+        reads: &mut [(crate::domain::TaskPr, Option<Verdict>)],
+        complete_reads: Vec<(i64, String)>,
+    ) {
+        let task = t.id;
         // A claimed task's PRs not read this cycle (the cap) count with their last complete
         // read, while their head, review cursors and mergeable state have not moved since and
         // the read is recent (draft and thread state change without moving any of them).
         if t.status == TaskStatus::Claimed {
             let now = self.clock.now();
-            for (pr, read) in &mut reads {
+            for (pr, read) in reads.iter_mut() {
                 let Some(n) = pr.number else {
                     continue;
                 };
-                if read.is_none() && verdict_wanted(&t, pr) {
+                if read.is_none() && verdict_wanted(t, pr) {
                     *read = carried_verdict(st.verdict_reads.get(&(task, n)), pr, now);
                 }
             }
@@ -1533,7 +1585,7 @@ impl Poller {
         if reads.iter().all(|(_, v)| v.is_none()) {
             return;
         }
-        match self.delivery.apply_stack_verdict(&t, &reads).await {
+        match self.delivery.apply_stack_verdict(t, reads).await {
             // A guarded write that lost a race wrote nothing: the same verdict is tried again
             // next cycle, so nothing is remembered.
             Ok(AutoOutcome::Missed) => {}
@@ -1544,6 +1596,190 @@ impl Poller {
             }
             Err(e) => (self.log)(format!("cannot apply a GitHub result: {e}")),
         }
+    }
+
+    /// `delivery.auto_merge` for `task`'s stack as read this cycle (`reads`, in stack order):
+    /// runs the gate (`auto_merge::merge_gate`) on the first open PR, stores its blockers for
+    /// the task page, and with none claims the head (one attempt per head) and merges it
+    /// through `DeliveryService::merge_pr`. A pending async merge is checked instead.
+    async fn auto_merge(
+        &self,
+        run: &mut Run,
+        task: TaskId,
+        reads: &[(crate::domain::TaskPr, Option<Verdict>)],
+        gate: &GatePolicy,
+    ) {
+        // The task as it is now: the stack verdict may just have completed it.
+        let Ok(Some(t)) = self.store.get_task(task).await else {
+            return;
+        };
+        let Some(i) = reads
+            .iter()
+            .position(|(p, _)| p.state == PrState::Open && p.number.is_some())
+        else {
+            return;
+        };
+        let (pr, read) = &reads[i];
+        let (Some(n), Some(head), Some(repo)) = (
+            pr.number,
+            pr.head_sha.as_deref(),
+            RepoRef::parse(&pr.repo),
+        ) else {
+            return;
+        };
+        // Only a read of this cycle counts: GitHub's merge state is never carried.
+        let Some(v) = read else {
+            return;
+        };
+        if !merge_wanted(&t, pr) {
+            return;
+        }
+        let parent_unmerged = self.parent_unmerged(reads, i, pr).await;
+        let mut v = v.clone();
+        // GitHub Enterprise Server may not say whether the base requires a merge queue: ask,
+        // as the UI merge does, before calling a blocked PR blocked.
+        if v.github.merge_queue.is_none()
+            && v.github.merge_state.as_deref() == Some("BLOCKED")
+            && let Some(base) = pr.base_ref.as_deref()
+            && run.left() > 0
+        {
+            run.report.requests += 1;
+            if let Ok(q) = self.client.has_merge_queue(&repo, base).await {
+                v.github.merge_queue = Some(q);
+            }
+        }
+        let proofs = crate::service::delivery::auto_complete::head_proofs(pr, &v);
+        let input = GateInput {
+            pr,
+            verdict: &v,
+            proofs: &proofs,
+            parent_unmerged,
+        };
+        let blockers = match auto_merge::decide(gate, &input, false) {
+            AutoMergeDecision::Merge => Vec::new(),
+            // The local reviewer is step 4 of the design: until then the PR waits.
+            AutoMergeDecision::WaitForLocal | AutoMergeDecision::Blocked(_) => {
+                auto_merge::merge_gate(gate, &input)
+            }
+        };
+        let reasons: Vec<String> = blockers.iter().map(|b| b.reason()).collect();
+        if let Err(e) = self
+            .store
+            .set_auto_merge_blockers(t.id, n, Some(&reasons))
+            .await
+        {
+            (self.log)(format!("cannot apply a GitHub result: {e}"));
+        }
+        if !blockers.is_empty() {
+            return;
+        }
+        let pending = match self.store.pending_pr_merge(t.id).await {
+            Ok(p) => p,
+            Err(e) => {
+                (self.log)(format!("cannot apply a GitHub result: {e}"));
+                return;
+            }
+        };
+        // The merge reads the PR again and asks GitHub: with the cap spent, next cycle.
+        if run.left() == 0 {
+            run.report.deferred += 1;
+            return;
+        }
+        if pending.is_none() {
+            match self.store.claim_auto_merge(t.id, n, head).await {
+                Ok(true) => {}
+                // Tried on this head already (or the PR moved): one attempt per head.
+                Ok(false) => return,
+                Err(e) => {
+                    (self.log)(format!("cannot apply a GitHub result: {e}"));
+                    return;
+                }
+            }
+        }
+        run.report.requests += 1;
+        let receipts = proofs
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} ({}) on `{}`",
+                    p.reviewer,
+                    p.source.as_str(),
+                    &p.head_sha[..p.head_sha.len().min(12)]
+                )
+            })
+            .collect();
+        let caller = MergeCaller::Auto {
+            receipts,
+            default_method: v.github.repo.viewer_default_merge_method.clone(),
+        };
+        if let Err(e) = self
+            .delivery
+            .merge_pr(t.id, Some(&self.client), caller)
+            .await
+        {
+            (self.log)(format!("cannot auto-merge PR #{n}: {e}"));
+            let why = vec![format!(
+                "Auto-merge was tried on this head and did not merge: {e} Axle tries again \
+                 after the next push."
+            )];
+            if let Err(e) = self.store.set_auto_merge_blockers(t.id, n, Some(&why)).await {
+                (self.log)(format!("cannot apply a GitHub result: {e}"));
+            }
+        }
+    }
+
+    /// The stack parent of `pr` (at `i` in `reads`) that has not merged yet: an earlier PR of
+    /// the task still open, or the other task's PR it is stacked on. `None`: none.
+    async fn parent_unmerged(
+        &self,
+        reads: &[(crate::domain::TaskPr, Option<Verdict>)],
+        i: usize,
+        pr: &crate::domain::TaskPr,
+    ) -> Option<Option<i64>> {
+        if let Some((p, _)) = reads[..i].iter().rev().find(|(p, _)| p.state == PrState::Open) {
+            return Some(p.number);
+        }
+        let (parent_task, parent_number) = pr.stacked_on?;
+        match self.store.task_prs(&[parent_task]).await {
+            Ok(prs) => prs
+                .iter()
+                .find(|p| p.number == Some(parent_number))
+                .filter(|p| p.state != PrState::Merged)
+                .map(|_| Some(parent_number)),
+            // Unknown is not merged.
+            Err(_) => Some(Some(parent_number)),
+        }
+    }
+
+    /// The patch-hash marks of a PR whose task asks for no review rounds (a delivering task
+    /// under `delivery.auto_merge`): records a reviewed head's hash, or carries the reviews
+    /// over to a head with the same patch (`review_rounds::decide_diff`). Whether a mark was
+    /// written.
+    async fn review_diff(
+        &self,
+        st: &PollState,
+        task: &crate::domain::Task,
+        pr: &crate::domain::TaskPr,
+        v: &Verdict,
+        repo: &RepoRef,
+    ) -> bool {
+        let (Some(n), Some(head)) = (pr.number, pr.head_sha.as_deref()) else {
+            return false;
+        };
+        let hashed = st
+            .diff_hashes
+            .get(&pr_key(repo, n))
+            .filter(|(h, _)| h.eq_ignore_ascii_case(head))
+            .and_then(|(_, hash)| hash.clone());
+        let Some(hash) = hashed else {
+            return false;
+        };
+        let write = match review_rounds::decide_diff(pr, v) {
+            RoundAction::RecordDiff => true,
+            RoundAction::Carry => pr.review_marks.diff_hash.as_deref() == Some(hash.as_str()),
+            _ => false,
+        };
+        write && self.applied_true(self.delivery.set_review_diff(task, pr, head, &hash).await)
     }
 
     /// The next review round of `task`'s PR `pr` by `v`, its review state just read
@@ -1694,6 +1930,7 @@ impl Poller {
         repos: &BTreeMap<String, RepoWork>,
         repo: &RepoRef,
         n: i64,
+        policy: &ReviewPolicy,
     ) -> Option<(Verdict, bool)> {
         if run.left() == 0 {
             run.report.deferred += 1;
@@ -1744,7 +1981,7 @@ impl Poller {
                 }
             }
         }
-        Some((verdict(&gql), complete))
+        Some((verdict_with(&gql, policy), complete))
     }
 
     /// A failed GraphQL read: a `404` or an answer Axle cannot read skips only this read (it
@@ -2047,22 +2284,34 @@ impl Poller {
 
     /// The projects of `in_flight` with `delivery.auto_complete` on (a read failure is logged
     /// and reads as off).
-    async fn auto_projects(&self, in_flight: &[InFlight]) -> HashSet<ProjectId> {
+    /// The projects in flight with `delivery.auto_complete` on, and those with
+    /// `delivery.auto_merge` other than `off`.
+    async fn auto_projects(
+        &self,
+        in_flight: &[InFlight],
+    ) -> (HashSet<ProjectId>, HashSet<ProjectId>) {
         let mut on = HashSet::new();
+        let mut merge = HashSet::new();
         let mut seen = HashSet::new();
         for f in in_flight {
             if !seen.insert(f.task.project_id) {
                 continue;
             }
-            match self.delivery.auto_complete_on(&f.task).await {
-                Ok(true) => {
-                    on.insert(f.task.project_id);
+            match crate::service::settings::effective(&*self.store, Some(f.task.project_id))
+                .await
+            {
+                Ok(e) => {
+                    if e.auto_complete() {
+                        on.insert(f.task.project_id);
+                    }
+                    if e.auto_merge() != "off" {
+                        merge.insert(f.task.project_id);
+                    }
                 }
-                Ok(false) => {}
                 Err(e) => (self.log)(format!("cannot read settings: {e}")),
             }
         }
-        on
+        (on, merge)
     }
 
     async fn in_flight(&self) -> Vec<InFlight> {
@@ -3078,6 +3327,21 @@ fn rounds_ready(task: &crate::domain::Task, pr: &crate::domain::TaskPr) -> bool 
         && pr.review_state != ReviewState::ChangesRequested
 }
 
+/// Whether `task`'s PR could auto-merge (`delivery.auto_merge`, the setting aside): open with
+/// a head and green CI, the task claimed, or delivering before Merged.
+fn merge_wanted(task: &crate::domain::Task, pr: &crate::domain::TaskPr) -> bool {
+    pr.state == PrState::Open
+        && pr.head_sha.as_deref().is_some_and(hex)
+        && pr.ci_state == CiState::Passing
+        && match task.status {
+            TaskStatus::Claimed => true,
+            TaskStatus::Delivering => task
+                .delivery_stage
+                .is_none_or(|s| s < DeliveryStage::Merged),
+            _ => false,
+        }
+}
+
 /// Review-thread pages one verdict reads at most (100 threads each).
 const MAX_THREAD_PAGES: u32 = 10;
 
@@ -3182,6 +3446,7 @@ fn review_work(
     verdicts_seen: &HashMap<PrId, String>,
     auto: &HashSet<ProjectId>,
     rounds_seen: &HashMap<PrId, (String, OffsetDateTime)>,
+    (merge, merge_seen): (&HashSet<ProjectId>, &HashMap<PrId, (String, OffsetDateTime)>),
     now: OffsetDateTime,
 ) -> Vec<WorkItem> {
     // Claimed tasks whose every open PR could complete them: only then is any of their
@@ -3250,7 +3515,14 @@ fn review_work(
             && rounds_seen
                 .get(&id)
                 .is_none_or(|(key, at)| *key != rounds_key(&f.pr) || now - *at > VERDICT_READ_TTL);
-        if for_auto || for_rounds {
+        // And for the auto-merge gate (`delivery.auto_merge`): see `merge_wanted`, once
+        // anything moved since its last read, or that read is `VERDICT_READ_TTL` old.
+        let for_merge = merge.contains(&f.task.project_id)
+            && merge_wanted(&f.task, &f.pr)
+            && merge_seen
+                .get(&id)
+                .is_none_or(|(key, at)| *key != rounds_key(&f.pr) || now - *at > VERDICT_READ_TTL);
+        if for_auto || for_rounds || for_merge {
             items.push(item(WorkKind::Verdict(n)));
         }
     }

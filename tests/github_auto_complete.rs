@@ -61,7 +61,7 @@ fn gql(head: &str, reviews: Value, comments: Value, threads: Value) -> StubRespo
 }
 
 fn codex_review(sha: &str) -> Value {
-    json!([{ "state": "COMMENTED", "author": { "login": "chatgpt-codex-connector" },
+    json!([{ "state": "COMMENTED", "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
              "commit": { "oid": sha } }])
 }
 
@@ -1138,9 +1138,10 @@ async fn a_pending_request_on_the_head_keeps_it_pending() {
     assert_eq!(f.posted().len(), 1);
     // A human approves the head before Codex answers: still pending.
     let approved = json!([
-        { "state": "COMMENTED", "author": { "login": "chatgpt-codex-connector" },
+        { "state": "COMMENTED", "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
           "commit": { "oid": OLD } },
-        { "state": "APPROVED", "author": { "login": "mario" }, "commit": { "oid": HEAD } }
+        { "state": "APPROVED", "authorAssociation": "OWNER",
+          "author": { "__typename": "User", "login": "mario" }, "commit": { "oid": HEAD } }
     ]);
     f.stub.on(
         "POST",

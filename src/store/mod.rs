@@ -615,6 +615,21 @@ pub trait Store: Send + Sync {
     /// parent_sha` on the PR `url`, applied only if it holds another value. `true` for the
     /// single winner, which sends the restack wake.
     async fn claim_restack(&self, url: &str, parent_sha: &str) -> StoreResult<bool>;
+    /// The one-attempt-per-head rule of `delivery.auto_merge`: a guarded write of
+    /// `auto_merge_head = head` on `task`'s PR `number`, applied only while the PR is open at
+    /// `head` and no attempt on `head` was claimed. `true` for the single winner, which
+    /// merges.
+    async fn claim_auto_merge(&self, task: TaskId, number: i64, head: &str) -> StoreResult<bool>;
+    /// Stores why `task`'s PR `number` did not auto-merge (`None`: clears it), only when it
+    /// differs. Whether the row changed.
+    async fn set_auto_merge_blockers(
+        &self,
+        task: TaskId,
+        number: i64,
+        blockers: Option<&[String]>,
+    ) -> StoreResult<bool>;
+    /// Where `delivery.auto_merge` stands on each of `task`'s linked PRs, by URL.
+    async fn auto_merge_rows(&self, task: TaskId) -> StoreResult<Vec<AutoMergeRow>>;
     /// Records a sighting of an open PR no task holds: inserts it, or updates its text,
     /// refs, trouble and `last_seen_at`; a new head SHA clears `dismissed_at`. `None` (nothing
     /// written) when a task holds the PR's URL or `(repo, number)`.

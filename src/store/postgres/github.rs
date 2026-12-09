@@ -735,4 +735,74 @@ impl PostgresStore {
         tx.commit().await?;
         Ok(done == 1)
     }
+
+    pub(super) async fn claim_auto_merge(
+        &self,
+        task: TaskId,
+        number: i64,
+        head: &str,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let done = sqlx::query(
+            "UPDATE task_prs SET auto_merge_head = $3
+              WHERE task_id = $1 AND number = $2 AND state = 'open' AND head_sha = $3
+                AND auto_merge_head IS DISTINCT FROM $3",
+        )
+        .bind(task.as_uuid())
+        .bind(number)
+        .bind(head)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
+    }
+
+    pub(super) async fn set_auto_merge_blockers(
+        &self,
+        task: TaskId,
+        number: i64,
+        blockers: Option<&[String]>,
+    ) -> StoreResult<bool> {
+        let text = blockers
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| crate::store::StoreError::Corrupt(format!("auto_merge_blockers: {e}")))?;
+        let mut tx = begin(&self.db).await?;
+        let done = sqlx::query(
+            "UPDATE task_prs SET auto_merge_blockers = $3
+              WHERE task_id = $1 AND number = $2 AND auto_merge_blockers IS DISTINCT FROM $3",
+        )
+        .bind(task.as_uuid())
+        .bind(number)
+        .bind(text)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
+    }
+
+    pub(super) async fn auto_merge_rows(
+        &self,
+        task: TaskId,
+    ) -> StoreResult<Vec<crate::store::AutoMergeRow>> {
+        sqlx::query(
+            "SELECT url, number, auto_merge_head, auto_merge_blockers FROM task_prs
+              WHERE task_id = $1 ORDER BY url",
+        )
+        .bind(task.as_uuid())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(crate::store::AutoMergeRow {
+                url: row.try_get("url")?,
+                number: row.try_get("number")?,
+                attempted_head: row.try_get("auto_merge_head")?,
+                blockers: crate::store::parse_blockers(row.try_get("auto_merge_blockers")?)?,
+            })
+        })
+        .collect()
+    }
 }

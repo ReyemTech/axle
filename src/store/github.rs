@@ -2,6 +2,8 @@
 
 use time::OffsetDateTime;
 
+use super::{StoreError, StoreResult};
+
 use crate::domain::{
     Actor, CiState, FindingState, MergeMethod, Message, PrState, ProjectDelivery, ReviewState,
     Severity, Task, TaskEvent, TaskEventKind, TaskId, TaskPr,
@@ -142,6 +144,26 @@ pub enum ReviewMark {
         hash: String,
         heads: Vec<String>,
     },
+}
+
+/// Where `delivery.auto_merge` stands on one of a task's linked PRs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoMergeRow {
+    pub url: String,
+    pub number: Option<i64>,
+    /// The head the poller tried to auto-merge (one attempt per head).
+    pub attempted_head: Option<String>,
+    /// Why it did not auto-merge at its last check, one sentence each; `None`: not checked,
+    /// or auto-merge is off.
+    pub blockers: Option<Vec<String>>,
+}
+
+/// `task_prs.auto_merge_blockers` as stored (a JSON list of sentences).
+pub fn parse_blockers(text: Option<String>) -> StoreResult<Option<Vec<String>>> {
+    text.map(|t| {
+        serde_json::from_str(&t).map_err(|e| StoreError::Corrupt(format!("auto_merge_blockers: {e}")))
+    })
+    .transpose()
 }
 
 /// A guarded write of one `ReviewMark` on `task`'s linked PR `number`, with the thread note

@@ -1355,6 +1355,14 @@ pub enum TaskEventKind {
     QueuedFromUi,
     /// GitHub finished processing a merge request from the task page without merging the PR.
     MergeFailedFromUi,
+    /// The GitHub poller merged the linked PR by itself (`delivery.auto_merge`; payload as
+    /// `MergedFromUi`, plus `auto: "merge"` and the `receipts` relied on).
+    AutoMerged,
+    /// Auto-merge added the PR to its base branch's merge queue (payload as `QueuedFromUi`,
+    /// plus `auto` and `receipts`).
+    AutoQueued,
+    /// GitHub finished an auto-merge request without merging the PR.
+    AutoMergeFailed,
     /// The holder declared the paths the task touches (payload: `paths`, `added`,
     /// `removed`; the note lists the set). Advisory file reservations.
     PathsDeclared,
@@ -1449,6 +1457,9 @@ text_enum!(TaskEventKind {
     MergedFromUi => "merged_from_ui",
     QueuedFromUi => "queued_from_ui",
     MergeFailedFromUi => "merge_failed_from_ui",
+    AutoMerged => "auto_merged",
+    AutoQueued => "auto_queued",
+    AutoMergeFailed => "auto_merge_failed",
     PathsDeclared => "paths_declared",
     PrPaths => "pr_paths",
     Reopened => "reopened",

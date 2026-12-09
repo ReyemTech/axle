@@ -796,4 +796,81 @@ impl SqliteStore {
         tx.commit().await?;
         Ok(done == 1)
     }
+
+    pub(super) async fn claim_auto_merge(
+        &self,
+        task: TaskId,
+        number: i64,
+        head: &str,
+    ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query(
+            "UPDATE task_prs SET auto_merge_head = ?4
+              WHERE scope_id = ?1 AND task_id = ?2 AND number = ?3 AND state = 'open'
+                AND head_sha = ?4 AND auto_merge_head IS NOT ?4",
+        )
+        .bind(in_scope)
+        .bind(task.to_string())
+        .bind(number)
+        .bind(head)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
+    }
+
+    pub(super) async fn set_auto_merge_blockers(
+        &self,
+        task: TaskId,
+        number: i64,
+        blockers: Option<&[String]>,
+    ) -> StoreResult<bool> {
+        let text = blockers
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| crate::store::StoreError::Corrupt(format!("auto_merge_blockers: {e}")))?;
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query(
+            "UPDATE task_prs SET auto_merge_blockers = ?4
+              WHERE scope_id = ?1 AND task_id = ?2 AND number = ?3
+                AND auto_merge_blockers IS NOT ?4",
+        )
+        .bind(in_scope)
+        .bind(task.to_string())
+        .bind(number)
+        .bind(text)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
+    }
+
+    pub(super) async fn auto_merge_rows(
+        &self,
+        task: TaskId,
+    ) -> StoreResult<Vec<crate::store::AutoMergeRow>> {
+        let in_scope = self.db.scope();
+        sqlx::query(
+            "SELECT url, number, auto_merge_head, auto_merge_blockers FROM task_prs
+              WHERE scope_id = ?1 AND task_id = ?2 ORDER BY url",
+        )
+        .bind(in_scope)
+        .bind(task.to_string())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(crate::store::AutoMergeRow {
+                url: row.try_get("url")?,
+                number: row.try_get("number")?,
+                attempted_head: row.try_get("auto_merge_head")?,
+                blockers: crate::store::parse_blockers(row.try_get("auto_merge_blockers")?)?,
+            })
+        })
+        .collect()
+    }
 }

@@ -1643,6 +1643,32 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn claim_auto_merge(&self, task: TaskId, number: i64, head: &str) -> StoreResult<bool> {
+        self.timed(
+            "claim_auto_merge",
+            self.inner.claim_auto_merge(task, number, head),
+        )
+        .await
+    }
+
+    async fn set_auto_merge_blockers(
+        &self,
+        task: TaskId,
+        number: i64,
+        blockers: Option<&[String]>,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "set_auto_merge_blockers",
+            self.inner.set_auto_merge_blockers(task, number, blockers),
+        )
+        .await
+    }
+
+    async fn auto_merge_rows(&self, task: TaskId) -> StoreResult<Vec<crate::store::AutoMergeRow>> {
+        self.timed("auto_merge_rows", self.inner.auto_merge_rows(task))
+            .await
+    }
+
     async fn upsert_untracked_pr(
         &self,
         seen: &crate::store::UntrackedSeen,

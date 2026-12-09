@@ -178,6 +178,51 @@ pub struct Queued {
     pub state: Option<String>,
 }
 
+/// Who asks for a merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeCaller {
+    /// The human pressed **Merge PR** (`delivery.allow_ui_merge`).
+    Ui,
+    /// The GitHub poller, its gate passed (`delivery.auto_merge`): `receipts` are the review
+    /// proofs it relied on, one line each, and `default_method` the repository's default
+    /// merge method as GitHub reported it (`MERGE`, `SQUASH` or `REBASE`).
+    Auto {
+        receipts: Vec<String>,
+        default_method: Option<String>,
+    },
+}
+
+impl MergeCaller {
+    fn auto(&self) -> bool {
+        matches!(self, Self::Auto { .. })
+    }
+
+    /// The receipts' lines for a thread note, empty for the UI.
+    fn receipts_text(&self) -> String {
+        match self {
+            Self::Ui => String::new(),
+            Self::Auto { receipts, .. } if receipts.is_empty() => String::new(),
+            Self::Auto { receipts, .. } => format!(
+                "\n\nReviews relied on:\n{}",
+                receipts
+                    .iter()
+                    .map(|r| format!("- {r}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        }
+    }
+
+    /// The event payload's extra fields.
+    fn payload(&self, mut p: serde_json::Value) -> serde_json::Value {
+        if let (Self::Auto { receipts, .. }, Some(o)) = (self, p.as_object_mut()) {
+            o.insert("auto".into(), serde_json::json!("merge"));
+            o.insert("receipts".into(), serde_json::json!(receipts));
+        }
+        p
+    }
+}
+
 /// What **Merge PR** did.
 #[derive(Debug, Clone)]
 pub enum MergeOutcome {
@@ -278,6 +323,20 @@ impl DeliveryService {
         id: TaskId,
         merger: Option<&GithubClient>,
     ) -> Result<MergeOutcome, MergeError> {
+        self.merge_pr(id, merger, MergeCaller::Ui).await
+    }
+
+    /// Merges `id`'s PR for `caller`: **Merge PR** on the task page, or the poller's
+    /// auto-merge, which skips `delivery.allow_ui_merge` (its own gate already passed). Both
+    /// read the PR again, merge only the head Axle judged, pick the method the same way
+    /// (`auto_merge::methods` under `delivery.merge_method`, retried on `MethodNotAllowed`)
+    /// and use the merge queue when the base requires one.
+    pub async fn merge_pr(
+        &self,
+        id: TaskId,
+        merger: Option<&GithubClient>,
+        caller: MergeCaller,
+    ) -> Result<MergeOutcome, MergeError> {
         let lock = id.as_uuid().as_u128() as usize % self.merge_locks.len();
         let _guard = self.merge_locks[lock].lock().await;
         let task = self.store.get_task(id).await?.ok_or(DeliveryError::from(
@@ -288,7 +347,7 @@ impl DeliveryService {
             return Err(MergeError::Finished);
         }
         let effective = settings::effective(&*self.store, Some(task.project_id)).await?;
-        if !effective.allow_ui_merge() {
+        if !caller.auto() && !effective.allow_ui_merge() {
             return Err(MergeError::Off);
         }
         let pr = self
@@ -315,8 +374,19 @@ impl DeliveryService {
                 },
             )
         } else {
+            let default = match &caller {
+                MergeCaller::Auto { default_method, .. } => default_method.as_deref(),
+                MergeCaller::Ui => None,
+            };
             let (attempted_head, attempted_method, result) = self
-                .submit_merge_request(merger, &repo, &pr, number, effective.blocking_severity())
+                .submit_merge_request(
+                    merger,
+                    &repo,
+                    &pr,
+                    number,
+                    effective.blocking_severity(),
+                    (effective.merge_method(), default),
+                )
                 .await?;
             let (head, method) = if let AsyncMergeResult::Pending {
                 uuid,
@@ -349,7 +419,7 @@ impl DeliveryService {
                     Err(MergeRefused::Gh(GhError::NotFound)) => {
                         return self
                             .reconcile_expired_pending(
-                                &task, &pr, merger, &repo, number, &uuid, &head, method,
+                                &task, &pr, merger, &repo, number, &uuid, &head, method, &caller,
                             )
                             .await;
                     }
@@ -368,8 +438,15 @@ impl DeliveryService {
                         !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
                     }),
                 };
-                self.record_ui_merge(&task, &pr, &head, &merged, pending_uuid.as_deref())
-                    .await?;
+                self.record_ui_merge(
+                    &task,
+                    &pr,
+                    &head,
+                    &merged,
+                    pending_uuid.as_deref(),
+                    &caller,
+                )
+                .await?;
                 self.refresh_merged(merger, &repo, number).await;
                 Ok(MergeOutcome::Merged(merged))
             }
@@ -383,8 +460,15 @@ impl DeliveryService {
                             && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
                     }),
                 };
-                self.record_ui_enqueue(&task, &pr, &head, &queued, pending_uuid.as_deref())
-                    .await?;
+                self.record_ui_enqueue(
+                    &task,
+                    &pr,
+                    &head,
+                    &queued,
+                    pending_uuid.as_deref(),
+                    &caller,
+                )
+                .await?;
                 Ok(MergeOutcome::Queued(queued))
             }
             AsyncMergeResult::Pending { uuid, .. } => Ok(MergeOutcome::Pending { number, uuid }),
@@ -394,9 +478,15 @@ impl DeliveryService {
                     task_id: task.id,
                     at: self.clock.now(),
                     actor: Actor::Human,
-                    kind: TaskEventKind::MergeFailedFromUi,
+                    kind: if caller.auto() {
+                        TaskEventKind::AutoMergeFailed
+                    } else {
+                        TaskEventKind::MergeFailedFromUi
+                    },
                     note: Some(format!("GitHub could not merge PR #{number}")),
-                    payload: Some(serde_json::json!({ "number": number, "head_sha": head })),
+                    payload: Some(
+                        caller.payload(serde_json::json!({ "number": number, "head_sha": head })),
+                    ),
                 };
                 self.record_merge_outcome(&task, &event, None, pending_uuid.as_deref())
                     .await?;
@@ -420,6 +510,7 @@ impl DeliveryService {
         uuid: &str,
         head: &str,
         method: MergeMethod,
+        caller: &MergeCaller,
     ) -> Result<MergeOutcome, MergeError> {
         let live: PullRequest = match merger
             .get_fresh(repo, &format!("/pulls/{number}"))
@@ -439,7 +530,7 @@ impl DeliveryService {
                     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
                 }),
             };
-            self.record_ui_merge(task, pr, head, &merged, Some(uuid))
+            self.record_ui_merge(task, pr, head, &merged, Some(uuid), caller)
                 .await?;
             self.refresh_merged(merger, repo, number).await;
             return Ok(MergeOutcome::Merged(merged));
@@ -458,7 +549,7 @@ impl DeliveryService {
                         .then_some(state)
                         .filter(|s| s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')),
                 };
-                self.record_ui_enqueue(task, pr, head, &queued, Some(uuid))
+                self.record_ui_enqueue(task, pr, head, &queued, Some(uuid), caller)
                     .await?;
                 return Ok(MergeOutcome::Queued(queued));
             }
@@ -472,9 +563,13 @@ impl DeliveryService {
             task_id: task.id,
             at: self.clock.now(),
             actor: Actor::Human,
-            kind: TaskEventKind::MergeFailedFromUi,
+            kind: if caller.auto() {
+                TaskEventKind::AutoMergeFailed
+            } else {
+                TaskEventKind::MergeFailedFromUi
+            },
             note: Some(format!("GitHub's merge request for PR #{number} expired")),
-            payload: Some(serde_json::json!({ "number": number, "head_sha": head })),
+            payload: Some(caller.payload(serde_json::json!({ "number": number, "head_sha": head }))),
         };
         self.record_merge_outcome(task, &event, None, Some(uuid))
             .await?;
@@ -488,6 +583,7 @@ impl DeliveryService {
         pr: &TaskPr,
         number: i64,
         cutoff: Severity,
+        (choice, default): (&str, Option<&str>),
     ) -> Result<(String, MergeMethod, AsyncMergeResult), MergeError> {
         let findings = self.store.review_findings(pr.task_id).await?;
         let why = not_ready(pr, &findings, cutoff);
@@ -550,8 +646,9 @@ impl DeliveryService {
             Fetched::Fresh { body, .. } => body,
             Fetched::NotModified => return Err(MergeError::Read(GhError::Unexpected(304))),
         };
-        // Prefer merge commit, then squash, then rebase among the methods GitHub permits.
-        let candidates = MergeMethod::candidates(&allowed);
+        // `delivery.merge_method`: a fixed method alone, or the repository's default, then
+        // merge commit, squash and rebase among the methods GitHub permits.
+        let candidates = super::auto_merge::methods(&allowed, choice, default);
         for (index, candidate) in candidates.iter().copied().enumerate() {
             match merger.merge_async(repo, number, &head, candidate).await {
                 Ok(accepted) => return Ok((head, candidate, accepted)),
@@ -602,6 +699,7 @@ impl DeliveryService {
         head: &str,
         q: &Queued,
         pending_uuid: Option<&str>,
+        caller: &MergeCaller,
     ) -> Result<(), MergeError> {
         let now: OffsetDateTime = self.clock.now();
         let place = q
@@ -613,33 +711,58 @@ impl DeliveryService {
             task_id: task.id,
             at: now,
             actor: Actor::Human,
-            kind: TaskEventKind::QueuedFromUi,
-            note: Some(format!(
-                "Added PR #{} to the merge queue from the task page{place}",
-                q.number
-            )),
-            payload: Some(serde_json::json!({
+            kind: if caller.auto() {
+                TaskEventKind::AutoQueued
+            } else {
+                TaskEventKind::QueuedFromUi
+            },
+            note: Some(if caller.auto() {
+                format!("Auto-merge added PR #{} to the merge queue{place}", q.number)
+            } else {
+                format!(
+                    "Added PR #{} to the merge queue from the task page{place}",
+                    q.number
+                )
+            }),
+            payload: Some(caller.payload(serde_json::json!({
                 "number": q.number,
                 "head_sha": head,
                 "position": q.position,
                 "state": q.state,
-            })),
+            }))),
         };
-        let note = self.system_note(
-            task,
-            format!(
-                "PR #{} added to the merge queue from the task page",
-                q.number
-            ),
-            format!(
-                "The human pressed Merge PR for PR #{} ({}); its base branch requires a merge \
-                 queue, so Axle added it to the queue{place}. GitHub merges it once the \
-                 queue's checks pass, and Axle records the Merged stage when the poller reads \
-                 the merge.",
-                q.number, pr.url,
-            ),
-            false,
-        );
+        let note = if caller.auto() {
+            self.system_note(
+                task,
+                format!("PR #{} added to the merge queue by auto-merge", q.number),
+                format!(
+                    "Auto-merge: PR #{} ({}) passed Axle's gate at `{}` (delivery.auto_merge); \
+                     its base branch requires a merge queue, so Axle added it to the \
+                     queue{place}. GitHub merges it once the queue's checks pass.{}",
+                    q.number,
+                    pr.url,
+                    &head[..head.len().min(12)],
+                    caller.receipts_text()
+                ),
+                false,
+            )
+        } else {
+            self.system_note(
+                task,
+                format!(
+                    "PR #{} added to the merge queue from the task page",
+                    q.number
+                ),
+                format!(
+                    "The human pressed Merge PR for PR #{} ({}); its base branch requires a \
+                     merge queue, so Axle added it to the queue{place}. GitHub merges it once \
+                     the queue's checks pass, and Axle records the Merged stage when the \
+                     poller reads the merge.",
+                    q.number, pr.url,
+                ),
+                false,
+            )
+        };
         self.record_merge_outcome(task, &event, Some(&note), pending_uuid)
             .await
     }
@@ -665,6 +788,7 @@ impl DeliveryService {
         head: &str,
         m: &Merged,
         pending_uuid: Option<&str>,
+        caller: &MergeCaller,
     ) -> Result<(), MergeError> {
         let now: OffsetDateTime = self.clock.now();
         let how = match m.method {
@@ -677,33 +801,55 @@ impl DeliveryService {
             task_id: task.id,
             at: now,
             actor: Actor::Human,
-            kind: TaskEventKind::MergedFromUi,
-            note: Some(format!(
-                "Merged PR #{} from the task page ({how})",
-                m.number
-            )),
-            payload: Some(serde_json::json!({
+            kind: if caller.auto() {
+                TaskEventKind::AutoMerged
+            } else {
+                TaskEventKind::MergedFromUi
+            },
+            note: Some(if caller.auto() {
+                format!("Auto-merged PR #{} ({how})", m.number)
+            } else {
+                format!("Merged PR #{} from the task page ({how})", m.number)
+            }),
+            payload: Some(caller.payload(serde_json::json!({
                 "number": m.number,
                 "head_sha": head,
                 "method": m.method.as_str(),
                 "sha": m.sha,
-            })),
+            }))),
         };
-        let note = self.system_note(
-            task,
-            format!("PR #{} merged from the task page", m.number),
-            format!(
-                "The human merged PR #{} ({}) from the task page with {how}{}. Axle records \
-                 the Merged stage when the poller reads the merge.",
-                m.number,
-                pr.url,
-                m.sha
-                    .as_deref()
-                    .map(|s| format!(", merge commit {}", &s[..s.len().min(12)]))
-                    .unwrap_or_default()
-            ),
-            false,
-        );
+        let commit = m
+            .sha
+            .as_deref()
+            .map(|s| format!(", merge commit {}", &s[..s.len().min(12)]))
+            .unwrap_or_default();
+        let note = if caller.auto() {
+            self.system_note(
+                task,
+                format!("PR #{} auto-merged", m.number),
+                format!(
+                    "Auto-merged: PR #{} ({}) passed Axle's gate at `{}` (delivery.auto_merge) \
+                     and GitHub's branch rules, so Axle merged it with {how}{commit}. Axle \
+                     records the Merged stage when the poller reads the merge.{}",
+                    m.number,
+                    pr.url,
+                    &head[..head.len().min(12)],
+                    caller.receipts_text()
+                ),
+                false,
+            )
+        } else {
+            self.system_note(
+                task,
+                format!("PR #{} merged from the task page", m.number),
+                format!(
+                    "The human merged PR #{} ({}) from the task page with {how}{commit}. Axle \
+                     records the Merged stage when the poller reads the merge.",
+                    m.number, pr.url,
+                ),
+                false,
+            )
+        };
         self.record_merge_outcome(task, &event, Some(&note), pending_uuid)
             .await
     }

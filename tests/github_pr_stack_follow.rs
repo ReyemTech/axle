@@ -93,7 +93,7 @@ fn chain(numbers: &[i64]) -> Vec<Pr> {
 }
 
 fn codex_review(sha: &str) -> Value {
-    json!([{ "state": "COMMENTED", "author": { "login": "chatgpt-codex-connector" },
+    json!([{ "state": "COMMENTED", "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
              "commit": { "oid": sha } }])
 }
 

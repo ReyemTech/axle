@@ -618,6 +618,23 @@ impl Store for PostgresStore {
         PostgresStore::claim_restack(self, url, parent_sha).await
     }
 
+    async fn claim_auto_merge(&self, task: TaskId, number: i64, head: &str) -> StoreResult<bool> {
+        PostgresStore::claim_auto_merge(self, task, number, head).await
+    }
+
+    async fn set_auto_merge_blockers(
+        &self,
+        task: TaskId,
+        number: i64,
+        blockers: Option<&[String]>,
+    ) -> StoreResult<bool> {
+        PostgresStore::set_auto_merge_blockers(self, task, number, blockers).await
+    }
+
+    async fn auto_merge_rows(&self, task: TaskId) -> StoreResult<Vec<crate::store::AutoMergeRow>> {
+        PostgresStore::auto_merge_rows(self, task).await
+    }
+
     async fn upsert_untracked_pr(
         &self,
         seen: &crate::store::UntrackedSeen,
