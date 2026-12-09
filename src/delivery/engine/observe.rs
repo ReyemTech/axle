@@ -8,10 +8,11 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 
 use super::forge::{Forge, KnownHead, KnownHeads, ObserveError};
-use super::model::PrSnapshot;
+use super::model::{CrState, PrSnapshot};
 use super::queue::{WORK_LEASE, retry_at, work_target};
 use crate::clock::Clock;
 use crate::delivery::github::poller::LogSink;
+use crate::delivery::links::RepoRef;
 use crate::store::{EngineWork, SnapshotWrite, Store, StoreError, WorkEnd};
 
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +49,11 @@ pub struct Observer {
     clock: Arc<dyn Clock>,
     forge: Arc<dyn Forge>,
     log: LogSink,
+}
+
+/// `owner/name` lowercased the way the old poller reads it; the raw text when it does not parse.
+fn norm(path: &str) -> String {
+    RepoRef::parse(path).map_or_else(|| path.to_string(), |r| r.to_string())
 }
 
 fn known_of(s: &crate::store::StoredSnapshot) -> KnownHead {
@@ -130,8 +136,17 @@ impl Observer {
                     .await
                     .map_err(ItemError::Observe)?;
                 report.truncated = obs.truncated;
+                if obs.truncated {
+                    (self.log)(format!(
+                        "engine: observe {}/{}: truncated at {} PRs",
+                        repo.host,
+                        repo.path,
+                        obs.snapshots.len()
+                    ));
+                }
                 let open: HashSet<i64> = obs.snapshots.iter().map(|s| s.change.number).collect();
                 snaps.extend(obs.snapshots);
+                let repo_norm = norm(&repo.path);
                 let mut wanted: Vec<i64> = Vec::new();
                 for f in self
                     .store
@@ -140,13 +155,12 @@ impl Observer {
                     .map_err(ItemError::Store)?
                 {
                     let Some(n) = f.pr.number else { continue };
-                    if f.pr.repo != repo.path || open.contains(&n) || wanted.contains(&n) {
+                    if norm(&f.pr.repo) != repo_norm || open.contains(&n) || wanted.contains(&n) {
                         continue;
                     }
-                    let done = stored
-                        .iter()
-                        .find(|s| s.key.number == n)
-                        .is_some_and(|s| s.state == "merged" || s.state == "closed");
+                    let done = stored.iter().find(|s| s.key.number == n).is_some_and(|s| {
+                        s.state == CrState::Merged.as_str() || s.state == CrState::Closed.as_str()
+                    });
                     if !done {
                         wanted.push(n);
                     }
@@ -177,6 +191,10 @@ impl Observer {
         let result = self.run(&work).await;
         let now = self.clock.now();
         let Some(token) = work.lease_token else {
+            (self.log)(format!(
+                "engine: observe {}/{}: claimed item has no lease token",
+                work.key.host, work.key.repo_path
+            ));
             return false;
         };
         let ok = result.is_ok();

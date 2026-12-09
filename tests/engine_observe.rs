@@ -86,6 +86,7 @@ type Probe = (Arc<dyn Store>, Vec<String>);
 #[derive(Default)]
 struct FakeForge {
     repos: Mutex<HashMap<String, Result<Vec<PrSnapshot>, ObserveError>>>,
+    truncated: Mutex<bool>,
     ones: Mutex<HashMap<i64, PrSnapshot>>,
     known_seen: Mutex<Vec<(String, KnownHeads)>>,
     one_calls: Mutex<Vec<i64>>,
@@ -133,7 +134,7 @@ impl Forge for FakeForge {
         match r {
             Some(Ok(snapshots)) => Ok(RepoObservation {
                 snapshots,
-                truncated: false,
+                truncated: *self.truncated.lock().unwrap(),
             }),
             Some(Err(e)) => Err(e),
             None => Ok(RepoObservation {
@@ -291,9 +292,9 @@ impl Fx {
     }
 }
 
-store_matrix!(
+store_matrix_raw!(
     observer_reads_linked_closed_pr,
-    |store: Arc<dyn Store>| async move {
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
         let clock = Arc::new(TestClock::new(T0));
         let tasks = TaskService::new(
             store.clone(),
@@ -307,7 +308,7 @@ store_matrix!(
             &*store,
             &*clock,
             IdentityInput {
-                project_key: Some("github.com/acme/web".into()),
+                project_key: Some("github.com/Acme/Web".into()),
                 host: "mac".into(),
                 harness: "claude-code".into(),
                 session: SessionId::new(),
@@ -335,9 +336,11 @@ store_matrix!(
             .unwrap();
         tasks.claim(&owner, t.id).await.unwrap();
         delivery
-            .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/9")
+            .link_pr(Caller::Human, t.id, "https://github.com/Acme/Web/pull/9")
             .await
             .unwrap();
+        // The stored repo differs from the project's only in case.
+        raw.execute("UPDATE task_prs SET repo = 'Acme/Web'").await;
 
         let f = fx(store.clone());
         f.forge
@@ -487,3 +490,23 @@ store_matrix!(unknown_forge_is_retried_not_dropped, |store: Arc<
         f.logs.lock().unwrap()[0].starts_with("engine: observe gitlab.com/acme/web: unknown_forge")
     );
 });
+
+store_matrix!(
+    truncated_observe_is_logged,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store.clone());
+        *f.forge.truncated.lock().unwrap() = true;
+        f.forge.repos.lock().unwrap().insert(
+            "acme/web".into(),
+            Ok(vec![snap("acme/web", 1, "a1", CrState::Open)]),
+        );
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        assert!(
+            f.logs
+                .lock()
+                .unwrap()
+                .contains(&"engine: observe github.com/acme/web: truncated at 1 PRs".to_string())
+        );
+    }
+);
