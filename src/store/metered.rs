@@ -1617,6 +1617,92 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn enqueue_review_job(&self, j: &NewReviewJob<'_>) -> StoreResult<ReviewJob> {
+        self.timed("enqueue_review_job", self.inner.enqueue_review_job(j))
+            .await
+    }
+
+    async fn review_job(&self, id: uuid::Uuid) -> StoreResult<Option<ReviewJob>> {
+        self.timed("review_job", self.inner.review_job(id)).await
+    }
+
+    async fn claim_review_job(
+        &self,
+        claimer: ReviewClaimer,
+        now: OffsetDateTime,
+        lease_for: Duration,
+    ) -> StoreResult<Option<ReviewJob>> {
+        self.timed(
+            "claim_review_job",
+            self.inner.claim_review_job(claimer, now, lease_for),
+        )
+        .await
+    }
+
+    async fn renew_review_job(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        now: OffsetDateTime,
+        lease_for: Duration,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "renew_review_job",
+            self.inner.renew_review_job(id, lease_token, now, lease_for),
+        )
+        .await
+    }
+
+    async fn finish_review_job(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        end: ReviewJobEnd,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "finish_review_job",
+            self.inner.finish_review_job(id, lease_token, end, now),
+        )
+        .await
+    }
+
+    async fn cancel_review_jobs_for_older_heads(
+        &self,
+        repo: &str,
+        number: i64,
+        current_head: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<u64> {
+        self.timed(
+            "cancel_review_jobs_for_older_heads",
+            self.inner
+                .cancel_review_jobs_for_older_heads(repo, number, current_head, now),
+        )
+        .await
+    }
+
+    async fn insert_review_receipt(
+        &self,
+        r: &NewReviewReceipt<'_>,
+    ) -> StoreResult<Option<ReviewReceipt>> {
+        self.timed("insert_review_receipt", self.inner.insert_review_receipt(r))
+            .await
+    }
+
+    async fn list_review_receipts(
+        &self,
+        repo: &str,
+        number: i64,
+        head_sha: Option<&str>,
+    ) -> StoreResult<Vec<ReviewReceipt>> {
+        self.timed(
+            "list_review_receipts",
+            self.inner.list_review_receipts(repo, number, head_sha),
+        )
+        .await
+    }
+
     async fn prs_by_branch(
         &self,
         repo: &str,

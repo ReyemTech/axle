@@ -25,6 +25,8 @@ pub const DG1: &str = "01900000-0000-7000-8000-000000000e01";
 pub const DG2: &str = "01900000-0000-7000-8000-000000000e02";
 pub const HF1: &str = "01900000-0000-7000-8000-000000000f01";
 pub const HF2: &str = "01900000-0000-7000-8000-000000000f02";
+pub const RJ1: &str = "01900000-0000-7000-8000-000000001c01";
+pub const RR1: &str = "01900000-0000-7000-8000-000000001c02";
 
 pub fn ts(min: u32) -> String {
     format!("'2026-11-27T09:{min:02}:00.123456Z'")
@@ -443,8 +445,34 @@ pub async fn seed_rest(raw: &RawDb) {
     }
 }
 
-/// `seed` then `seed_rest`: a row in every scoped table.
+/// Rows in the scoped tables created after the scope migrations (so not in `seed_rest`,
+/// which also runs on a database migrated only that far).
+pub async fn seed_later(raw: &RawDb) {
+    for s in [
+        format!(
+            "INSERT INTO review_jobs (id, task_id, repo, number, head_sha, base_sha, base_ref, \
+             reviewer, exclude_agent, state, lease_token, lease_holder, lease_until, attempts, \
+             created_at, updated_at) VALUES ('{RJ1}', '{K3}', 'acme/web', 12, 'def', 'abc', \
+             'main', 'codex', '{A1}', 'leased', '{RJ1}', '{TK1}', {}, 1, {}, {})",
+            ts(40),
+            ts(30),
+            ts(30)
+        ),
+        format!(
+            "INSERT INTO review_receipts (id, job_id, task_id, repo, number, head_sha, base_sha, \
+             reviewer, reviewer_version, token_id, host, findings, max_severity, clean, \
+             created_at) VALUES ('{RR1}', '{RJ1}', '{K3}', 'acme/web', 12, 'def', 'abc', \
+             'codex', 'codex 0.50.0', '{TK1}', 'mac', '[]', NULL, TRUE, {})",
+            ts(31)
+        ),
+    ] {
+        raw.execute(&s).await;
+    }
+}
+
+/// `seed`, `seed_rest` and `seed_later`: a row in every scoped table.
 pub async fn seed_all(raw: &RawDb) {
     seed(raw).await;
     seed_rest(raw).await;
+    seed_later(raw).await;
 }

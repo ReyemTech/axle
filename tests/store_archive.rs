@@ -996,22 +996,24 @@ impl Drop for MigrationsUpTo {
 /// After the scope migrations, every row the older database held is in the default scope,
 /// every token, enrollment and hook key maps to it, and every token is granted it.
 async fn check_backfill(raw: &RawDb) {
+    // Scoped tables created after the scope migrations: born scoped and empty here.
+    const LATER: &str = "'review_jobs', 'review_receipts'";
     let scope = raw
         .text("SELECT CAST(id AS TEXT) FROM scopes WHERE name = 'default'")
         .await;
     let tables = if raw.is_sqlite() {
-        raw.texts(
+        raw.texts(&format!(
             "SELECT m.name FROM sqlite_master m WHERE m.type = 'table'
                AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE name = 'scope_id')
-               AND m.name NOT IN ('scope_keys', 'token_grants')",
-        )
+               AND m.name NOT IN ('scope_keys', 'token_grants', {LATER})",
+        ))
         .await
     } else {
-        raw.texts(
+        raw.texts(&format!(
             "SELECT table_name::text FROM information_schema.columns
               WHERE table_schema = current_schema() AND column_name = 'scope_id'
-                AND table_name NOT IN ('scope_keys', 'token_grants')",
-        )
+                AND table_name NOT IN ('scope_keys', 'token_grants', {LATER})",
+        ))
         .await
     };
     assert_eq!(tables.len(), 44, "{tables:?}");
