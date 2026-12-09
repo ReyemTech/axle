@@ -156,7 +156,9 @@ impl GithubForge {
         Ok(None)
     }
 
-    /// Open PRs read the files when their head moved; others carry what is known.
+    /// A PR whose head is the recorded head carries the recorded patch hash. An open PR whose
+    /// head moved (or was never recorded) reads its files; a closed or merged one leaves the
+    /// hash unknown, since the recorded hash describes another head.
     async fn snapshot(
         &self,
         r: &RepoRef,
@@ -165,12 +167,13 @@ impl GithubForge {
         default_branch: Option<&str>,
         known: Option<&KnownHead>,
     ) -> Result<PrSnapshot, ObserveError> {
-        let carried = known.and_then(|k| k.patch_hash.clone());
-        let hash = if pr.state == "OPEN" && known.is_none_or(|k| k.head_sha != pr.head_ref_oid) {
-            self.fetch_patch_hash(r, pr.number, &pr.head_ref_oid)
-                .await?
-        } else {
-            carried
+        let hash = match known.filter(|k| k.head_sha == pr.head_ref_oid) {
+            Some(k) => k.patch_hash.clone(),
+            None if pr.state == "OPEN" => {
+                self.fetch_patch_hash(r, pr.number, &pr.head_ref_oid)
+                    .await?
+            }
+            None => None,
         };
         Ok(map::to_snapshot(
             repo,
