@@ -11,6 +11,9 @@
 //! - never `github-actions` (a workflow can approve with the repository token);
 //! - on `review.reviewers` when that list is set.
 //!
+//! A successful check run or commit status on a commit, from an app (or account) on
+//! `review.check_apps`, is a proof too.
+//!
 //! Receipts count only from a `Bot` whose login is exactly Codex's. A proof on an older head
 //! carries over to the current one only when the PR's diff is identical at both
 //! (`ReviewMarks::diff_heads`, kept by `review_rounds`' patch hash). Pure rules.
@@ -37,6 +40,9 @@ pub struct ReviewPolicy {
     pub agent_identity: Vec<String>,
     /// The merge token's user, when Axle knows it.
     pub merge_user: Option<String>,
+    /// `review.check_apps`, normalised: apps whose successful check on a commit proves a
+    /// round.
+    pub check_apps: Vec<String>,
 }
 
 impl ReviewPolicy {
@@ -45,6 +51,7 @@ impl ReviewPolicy {
             reviewers: e.review_reviewers(),
             agent_identity: e.agent_identity(),
             merge_user: None,
+            check_apps: e.review_check_apps(),
         }
     }
 }
@@ -56,6 +63,10 @@ pub enum ProofSource {
     Review,
     /// A clean round in Codex's receipt or summary comment.
     CodexReceipt,
+    /// A successful check run by an app on `review.check_apps`.
+    CheckRun,
+    /// A successful commit status by an app or account on `review.check_apps`.
+    CommitStatus,
 }
 
 impl ProofSource {
@@ -63,6 +74,8 @@ impl ProofSource {
         match self {
             Self::Review => "GitHub review",
             Self::CodexReceipt => "Codex receipt",
+            Self::CheckRun => "check run",
+            Self::CommitStatus => "commit status",
         }
     }
 }
@@ -78,6 +91,8 @@ pub struct ReviewProof {
     /// No findings: an approval, a review with no comments, or a clean receipt.
     pub clean: bool,
     pub at: Option<OffsetDateTime>,
+    /// Where GitHub shows it (the review, the comment, the check), when known.
+    pub url: Option<String>,
 }
 
 impl ReviewProof {
@@ -169,6 +184,7 @@ pub fn proofs(p: &GqlPull, policy: &ReviewPolicy) -> Vec<ReviewProof> {
             head_sha: commit.oid.to_ascii_lowercase(),
             clean: r.state == "APPROVED" || r.comments.as_ref().is_some_and(|c| c.total_count == 0),
             at: parse_time(r.submitted_at.as_deref()),
+            url: r.url.clone(),
         });
     }
     // Codex left review comments on `sha`: a summary that does not say is not clean.
@@ -195,11 +211,68 @@ pub fn proofs(p: &GqlPull, policy: &ReviewPolicy) -> Vec<ReviewProof> {
                     head_sha: r.sha,
                     clean: true,
                     at: parse_time(c.created_at.as_deref()),
+                    url: c.url.clone(),
                 });
             }
         }
     }
+    out.extend(check_proofs(p, &excluded, policy));
     out.sort_by_key(|p| p.at);
+    out
+}
+
+/// The successful check runs and commit statuses on `p`'s last commit by an app (or
+/// account) on `policy.check_apps`, one proof each, never by an `excluded` login or
+/// `github-actions` unless the list names it.
+pub fn check_proofs(p: &GqlPull, excluded: &[String], policy: &ReviewPolicy) -> Vec<ReviewProof> {
+    if policy.check_apps.is_empty() {
+        return Vec::new();
+    }
+    let allowed = |who: &str| {
+        normalize_login(who).filter(|l| policy.check_apps.contains(l) && !excluded.contains(l))
+    };
+    let mut out = Vec::new();
+    for c in p.head_commit.iter().flat_map(|n| &n.nodes) {
+        let sha = c.commit.oid.to_ascii_lowercase();
+        let contexts = c
+            .commit
+            .status_check_rollup
+            .iter()
+            .flat_map(|r| &r.contexts.nodes);
+        for x in contexts {
+            let (source, who, ok, url) = match x.typename.as_deref() {
+                Some("CheckRun") => (
+                    ProofSource::CheckRun,
+                    x.check_suite
+                        .as_ref()
+                        .and_then(|s| s.app.as_ref())
+                        .map(|a| a.slug.as_str()),
+                    x.conclusion.as_deref() == Some("SUCCESS"),
+                    x.permalink.clone(),
+                ),
+                Some("StatusContext") => (
+                    ProofSource::CommitStatus,
+                    x.creator.as_ref().map(|u| u.login.as_str()),
+                    x.state.as_deref() == Some("SUCCESS"),
+                    x.target_url.clone(),
+                ),
+                _ => continue,
+            };
+            let Some(reviewer) = who.and_then(allowed) else {
+                continue;
+            };
+            if ok {
+                out.push(ReviewProof {
+                    source,
+                    reviewer,
+                    head_sha: sha.clone(),
+                    clean: true,
+                    at: None,
+                    url,
+                });
+            }
+        }
+    }
     out
 }
 
@@ -394,6 +467,80 @@ mod tests {
             json!([{ "author": { "__typename": "Bot", "login": CODEX_LOGIN }, "body": summary }]),
         );
         assert!(proofs(&p, &ReviewPolicy::default()).is_empty());
+    }
+
+    fn with_checks(contexts: Value) -> GqlPull {
+        let r: GqlResponse = serde_json::from_value(json!({ "data": { "repository": {
+            "pullRequest": {
+                "state": "OPEN", "isDraft": false, "headRefOid": HEAD,
+                "author": { "__typename": "User", "login": "owner" },
+                "headCommit": { "nodes": [{ "commit": {
+                    "oid": HEAD, "statusCheckRollup": { "contexts": { "nodes": contexts } }
+                } }] },
+                "reviews": { "nodes": [] },
+                "comments": { "nodes": [] },
+                "reviewThreads": { "totalCount": 0, "pageInfo": { "hasNextPage": false },
+                                   "nodes": [] }
+            }
+        }}}))
+        .unwrap();
+        r.data.unwrap().repository.unwrap().pull_request.unwrap()
+    }
+
+    fn check_run(app: &str, conclusion: Option<&str>) -> Value {
+        json!({ "__typename": "CheckRun", "name": "review", "conclusion": conclusion,
+                "permalink": format!("https://github.com/acme/web/runs/{app}"),
+                "checkSuite": { "app": { "slug": app } } })
+    }
+
+    #[test]
+    fn an_allow_listed_apps_successful_check_is_a_proof() {
+        let p = with_checks(json!([
+            check_run("review-bot", Some("SUCCESS")),
+            check_run("other-ci", Some("SUCCESS")),
+            check_run("slow-bot", None),
+            check_run("sad-bot", Some("FAILURE")),
+            check_run("neutral-bot", Some("NEUTRAL")),
+            { "__typename": "StatusContext", "context": "review/human", "state": "SUCCESS",
+              "targetUrl": "https://ci.example/1", "creator": { "login": "Status-Bot" } },
+            { "__typename": "StatusContext", "context": "review/owner", "state": "SUCCESS",
+              "creator": { "login": "owner" } },
+        ]));
+        // Off by default: checks never prove a round.
+        assert!(proofs(&p, &ReviewPolicy::default()).is_empty());
+        let policy = ReviewPolicy {
+            check_apps: [
+                "review-bot",
+                "slow-bot",
+                "sad-bot",
+                "neutral-bot",
+                "status-bot",
+                "owner",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..ReviewPolicy::default()
+        };
+        let got = proofs(&p, &policy);
+        let seen: Vec<(&str, ProofSource)> = got
+            .iter()
+            .map(|p| (p.reviewer.as_str(), p.source))
+            .collect();
+        // Only successes, only listed apps, and never the PR's author.
+        assert_eq!(
+            seen,
+            [
+                ("review-bot", ProofSource::CheckRun),
+                ("status-bot", ProofSource::CommitStatus)
+            ]
+        );
+        assert!(got.iter().all(|p| p.on(HEAD) && p.clean));
+        assert_eq!(
+            got[0].url.as_deref(),
+            Some("https://github.com/acme/web/runs/review-bot")
+        );
+        assert_eq!(got[1].url.as_deref(), Some("https://ci.example/1"));
+        assert_eq!(reviewers(&got), ["review-bot", "status-bot"]);
     }
 
     #[test]

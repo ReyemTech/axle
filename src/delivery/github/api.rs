@@ -227,7 +227,7 @@ macro_rules! review_state_query {
     mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed autoMergeAllowed
     viewerDefaultMergeMethod
     pullRequest(number: $number) {
-      state isDraft mergeable mergeStateStatus reviewDecision headRefOid baseRefOid title
+      id state isDraft mergeable mergeStateStatus reviewDecision headRefOid baseRefOid title
       additions deletions ",
             $queue,
             "
@@ -236,13 +236,20 @@ macro_rules! review_state_query {
       commits(last: 20) {
         nodes { commit { author { user { login } } committer { user { login } } } }
       }
+      headCommit: commits(last: 1) {
+        nodes { commit { oid statusCheckRollup { contexts(first: 100) { nodes {
+          __typename
+          ... on CheckRun { name conclusion permalink checkSuite { app { slug } } }
+          ... on StatusContext { context state targetUrl creator { login } }
+        } } } } }
+      }
       reviews(last: 100) {
         nodes {
-          state authorAssociation author { __typename login } commit { oid } submittedAt
+          state authorAssociation author { __typename login } commit { oid } submittedAt url
           comments { totalCount }
         }
       }
-      comments(last: 50) { nodes { author { __typename login } body createdAt } }
+      comments(last: 50) { nodes { author { __typename login } body createdAt url } }
       reviewThreads(first: 100) {
         totalCount pageInfo { hasNextPage endCursor }
         nodes { isResolved isOutdated comments(first: 1) { nodes { createdAt } } }
@@ -290,6 +297,35 @@ pub const MERGE_QUEUE_QUERY: &str = "query($owner: String!, $name: String!, $bra
 }";
 
 /// Add a PR to the queue only while its head still matches the SHA Axle checked.
+/// Brings a PR up to date with its base (`$method`: `REBASE` or `MERGE`), only while its
+/// head is still `$head`.
+pub const UPDATE_PULL_REQUEST_BRANCH: &str = "mutation($id: ID!, $head: GitObjectID!, \
+$method: PullRequestBranchUpdateMethod!) {
+  updatePullRequestBranch(input: { pullRequestId: $id, expectedHeadOid: $head, \
+updateMethod: $method }) {
+    pullRequest { headRefOid }
+  }
+}";
+
+/// Turns on GitHub's own auto-merge for a PR (`$method`: `MERGE`, `SQUASH` or `REBASE`),
+/// only while its head is still `$head`.
+pub const ENABLE_PULL_REQUEST_AUTO_MERGE: &str = "mutation($id: ID!, $head: GitObjectID!, \
+$method: PullRequestMergeMethod!) {
+  enablePullRequestAutoMerge(input: { pullRequestId: $id, expectedHeadOid: $head, \
+mergeMethod: $method }) {
+    pullRequest { autoMergeRequest { enabledAt } }
+  }
+}";
+
+/// The answer to a mutation: only whether GitHub said no, and why.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlMutationResponse {
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
+    #[serde(default)]
+    pub errors: Vec<GqlError>,
+}
+
 pub const ENQUEUE_PULL_REQUEST: &str = "mutation($id: ID!, $head: GitObjectID!) {
   enqueuePullRequest(input: { pullRequestId: $id, expectedHeadOid: $head }) {
     mergeQueueEntry { id position state }
@@ -458,6 +494,10 @@ pub struct GqlPull {
     #[serde(default)]
     pub mergeable: Option<String>,
     pub head_ref_oid: String,
+    /// The PR's node id, for the mutations (`updatePullRequestBranch`,
+    /// `enablePullRequestAutoMerge`).
+    #[serde(default)]
+    pub id: Option<String>,
     pub author: Option<GqlActor>,
     pub reviews: GqlNodes<GqlReview>,
     pub comments: GqlNodes<GqlComment>,
@@ -486,6 +526,9 @@ pub struct GqlPull {
     /// The last 20 commits, with the GitHub users who wrote and committed them.
     #[serde(default)]
     pub commits: Option<GqlNodes<GqlPrCommit>>,
+    /// The last commit with its checks and statuses (`review.check_apps`).
+    #[serde(default)]
+    pub head_commit: Option<GqlNodes<GqlHeadCommit>>,
     /// The repository's merge settings, copied in from the enclosing `repository` by
     /// `GithubClient::pr_review_state`.
     #[serde(skip)]
@@ -503,6 +546,62 @@ pub struct GqlFiles {
 #[derive(Debug, Clone, Deserialize)]
 pub struct GqlFile {
     pub path: String,
+}
+
+/// The PR's last commit, with its check runs and commit statuses.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlHeadCommit {
+    pub commit: GqlCheckedCommit,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlCheckedCommit {
+    pub oid: String,
+    #[serde(default)]
+    pub status_check_rollup: Option<GqlRollup>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlRollup {
+    pub contexts: GqlNodes<GqlCheckContext>,
+}
+
+/// A check run or a commit status on a commit (`__typename` `CheckRun` or `StatusContext`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlCheckContext {
+    #[serde(rename = "__typename", default)]
+    pub typename: Option<String>,
+    /// A check run's `SUCCESS`, `FAILURE`, `NEUTRAL`, … (`None` while it runs).
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub permalink: Option<String>,
+    #[serde(default)]
+    pub check_suite: Option<GqlCheckSuite>,
+    /// A commit status's `SUCCESS`, `FAILURE`, `PENDING`, `ERROR` or `EXPECTED`.
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub context: Option<String>,
+    #[serde(default)]
+    pub target_url: Option<String>,
+    #[serde(default)]
+    pub creator: Option<User>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlCheckSuite {
+    #[serde(default)]
+    pub app: Option<GqlApp>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlApp {
+    pub slug: String,
 }
 
 /// One of the PR's commits.
@@ -555,6 +654,8 @@ pub struct GqlReview {
     /// How many review comments it holds (`None` when GitHub left it out).
     #[serde(default)]
     pub comments: Option<GqlCount>,
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -576,6 +677,8 @@ pub struct GqlComment {
     pub body: String,
     #[serde(default, rename = "createdAt")]
     pub created_at: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
