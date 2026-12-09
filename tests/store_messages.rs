@@ -119,6 +119,57 @@ store_matrix!(agent_message_acked_once_for_all_sessions, |store: Arc<
     assert_eq!(env.msgs.ack(Caller::Agent(&x2), &[m]).await.unwrap(), 0);
 });
 
+store_matrix!(
+    urgent_beyond_sequence_assignment_batch_still_surfaces,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let sender = env.session(INFRA, "mac").await;
+        let receiver = env.session(WEB_APP, "laptop-01").await;
+        // Fill the first sequence-assignment batch with ordinary messages. The high/urgent
+        // bypass is a separate filtered inbox read and must still find the urgent row after it.
+        for i in 0..1001 {
+            env.clock.advance(Duration::seconds(1));
+            env.msgs
+                .send(
+                    &actor(&sender),
+                    msg(Address::Agent(receiver.agent.id), &format!("normal-{i}")),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("send normal {i}: {e}"));
+        }
+        let urgent = env
+            .msgs
+            .send(
+                &actor(&sender),
+                NewMessage {
+                    to: Address::Agent(receiver.agent.id),
+                    subject: Some("urgent".into()),
+                    body: "urgent body".into(),
+                    importance: Importance::Urgent,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+
+        let items = env
+            .msgs
+            .inbox(
+                &receiver,
+                InboxFilter {
+                    min_importance: Some(Importance::High),
+                    limit: Some(1),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].message.id, urgent);
+    }
+);
+
 store_matrix!(session_message_only_that_session, |store: Arc<
     dyn Store,
 >| async move {

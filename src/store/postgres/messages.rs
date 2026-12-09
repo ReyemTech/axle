@@ -128,6 +128,7 @@ async fn assign_inbox_sequences(
     tx: &mut PgConnection,
     agent: Option<Uuid>,
     session: Option<Uuid>,
+    min_importance: Option<i64>,
 ) -> StoreResult<()> {
     const BATCH: i64 = 1000;
     // Keep this lock through the caller's SELECT and commit. A message row committed after
@@ -145,7 +146,10 @@ async fn assign_inbox_sequences(
               WHERE r.scope_id = axl_current_scope() AND r.inbox_seq IS NULL
                 AND r.acked_at IS NULL AND ",
         inbox_rows!(),
-        " ORDER BY m.seq LIMIT $3
+        " AND ($5::bigint IS NULL
+               OR (CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
+                  >= $5)
+           ORDER BY m.seq LIMIT $3
          )
          UPDATE message_recipients AS r
             SET inbox_seq = $4 + (SELECT c.ordinal FROM candidates c
@@ -156,6 +160,7 @@ async fn assign_inbox_sequences(
     .bind(session)
     .bind(BATCH)
     .bind(start)
+    .bind(min_importance)
     .execute(&mut *tx)
     .await?
     .rows_affected() as i64;
@@ -227,7 +232,13 @@ impl PostgresStore {
         let (agent, session) = recipient_binds(to);
         let mut tx = begin(&self.db).await?;
         materialize(&mut tx, to).await?;
-        assign_inbox_sequences(&mut tx, agent, session).await?;
+        assign_inbox_sequences(
+            &mut tx,
+            agent,
+            session,
+            filter.min_importance.map(|i| i.rank()),
+        )
+        .await?;
         // Stamp first delivery and read the rows back in one statement: the CTE picks the
         // rows, the UPDATE stamps the unstamped ones, and the join returns every picked row.
         let rows = sqlx::query(concat!(
