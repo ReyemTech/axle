@@ -575,7 +575,7 @@ async fn main() -> ExitCode {
             host,
             yes,
         } => {
-            login(axle::cli::LoginArgs {
+            return login(axle::cli::LoginArgs {
                 url: url.or(url_flag),
                 code,
                 no_browser,
@@ -583,7 +583,7 @@ async fn main() -> ExitCode {
                 host,
                 yes,
             })
-            .await
+            .await;
         }
         Command::Install {
             server,
@@ -682,7 +682,8 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("axl: {e}");
+            // `axl: <error>` on stderr, or the end of the flow a command selected.
+            axle::cli::flow::current().fail(e);
             ExitCode::FAILURE
         }
     }
@@ -976,26 +977,42 @@ async fn scope_cmd(command: ScopeCommand) -> CliResult {
     Ok(())
 }
 
-async fn login(args: axle::cli::LoginArgs) -> CliResult {
+async fn login(args: axle::cli::LoginArgs) -> ExitCode {
     use std::io::IsTerminal;
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let prompt: Option<&dyn axle::cli::install::Prompt> =
-        interactive.then(axle::cli::prompt::interactive_prompt);
-    axle::cli::login::login_with_prompt(
-        &home_dir()?,
-        args,
-        &mut std::io::stdout(),
-        axle::cli::LoginHooks::default(),
-        prompt,
-    )
-    .await?;
-    Ok(())
+    let flow = axle::cli::flow::select(axle::cli::flow::process_flow_kind(args.yes));
+    flow.intro("axl login");
+    let run = async {
+        let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let prompt: Option<&dyn axle::cli::install::Prompt> =
+            interactive.then(axle::cli::prompt::interactive_prompt);
+        axle::cli::login::login_with_prompt(
+            &home_dir()?,
+            args,
+            &mut std::io::stdout(),
+            axle::cli::LoginHooks::default(),
+            prompt,
+        )
+        .await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    match run.await {
+        Ok(()) => {
+            flow.outro("Logged in. Next: axl install configures this machine's harnesses");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            flow.fail(e);
+            ExitCode::FAILURE
+        }
+    }
 }
 
 async fn db(command: DbCommand) -> CliResult {
     let home = home_dir()?;
     match command {
         DbCommand::Backup { path, no_browser } => {
+            let flow = axle::cli::flow::select(axle::cli::flow::process_flow_kind(false));
+            flow.intro("axl db backup");
             let mut stdout = std::io::stdout();
             let mut env = axle::cli::host::HostEnv {
                 home,
@@ -1012,6 +1029,7 @@ async fn db(command: DbCommand) -> CliResult {
                 },
             )
             .await?;
+            flow.outro("Backup done");
             Ok(())
         }
     }
@@ -1169,7 +1187,17 @@ fn uninstall_git_guard() -> ExitCode {
 }
 
 async fn install(args: axle::cli::InstallArgs) -> ExitCode {
+    let kind = axle::cli::flow::process_flow_kind(args.yes);
+    install_with_flow(args, kind).await
+}
+
+/// `axl install` in the flow `kind` (`axl move` passes its own when it repoints).
+async fn install_with_flow(
+    args: axle::cli::InstallArgs,
+    kind: axle::cli::flow::FlowKind,
+) -> ExitCode {
     use std::io::IsTerminal;
+    let flow = axle::cli::flow::select(kind);
     let run = async {
         let home = home_dir()?;
         let service_home = home.clone();
@@ -1194,7 +1222,7 @@ async fn install(args: axle::cli::InstallArgs) -> ExitCode {
     match run.await {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("axl: {}", axle::cli::install::redact(&e.to_string()));
+            flow.fail(axle::cli::install::redact(&e.to_string()));
             ExitCode::FAILURE
         }
     }
@@ -1233,6 +1261,9 @@ fn install_refresh(dry_run: bool) -> ExitCode {
 
 async fn move_data(args: axle::cli::move_cmd::MoveArgs) -> ExitCode {
     use std::io::IsTerminal;
+    let kind = axle::cli::flow::process_flow_kind(args.yes);
+    let flow = axle::cli::flow::select(kind);
+    flow.intro("axl move");
     let run = async {
         let home = home_dir()?;
         let exe = std::env::current_exe()?;
@@ -1254,7 +1285,7 @@ async fn move_data(args: axle::cli::move_cmd::MoveArgs) -> ExitCode {
     let report = match run.await {
         Ok(report) => report,
         Err(e) => {
-            eprintln!("axl: {}", axle::cli::install::redact(&e.to_string()));
+            flow.fail(axle::cli::install::redact(&e.to_string()));
             return ExitCode::FAILURE;
         }
     };
@@ -1263,22 +1294,36 @@ async fn move_data(args: axle::cli::move_cmd::MoveArgs) -> ExitCode {
     // only (re)configures the harnesses.
     match report.repoint {
         Some(url) => {
-            println!("Pointing this machine at {url}");
-            install(axle::cli::InstallArgs {
-                server: Some(url),
-                code: None,
-                harness: Vec::new(),
-                local: false,
-                dry_run: false,
-                yes: true,
-                force: true,
-                port: None,
-                host: None,
-                codex_remote_control: false,
-            })
+            if flow.styled() {
+                flow.outro(format!("Moved. Pointing this machine at {url}"));
+            } else {
+                println!("Pointing this machine at {url}");
+            }
+            install_with_flow(
+                axle::cli::InstallArgs {
+                    server: Some(url),
+                    code: None,
+                    harness: Vec::new(),
+                    local: false,
+                    dry_run: false,
+                    yes: true,
+                    force: true,
+                    port: None,
+                    host: None,
+                    codex_remote_control: false,
+                },
+                kind,
+            )
             .await
         }
-        None => ExitCode::SUCCESS,
+        None => {
+            flow.outro(if report.dry_run {
+                "Dry run: neither server changed"
+            } else {
+                "Moved"
+            });
+            ExitCode::SUCCESS
+        }
     }
 }
 
@@ -1322,6 +1367,7 @@ async fn upgrade(yes: bool, no_install: bool) -> ExitCode {
         SystemCommandRunner, UpgradeArgs, UpgradeEnv, UpgradeOutcome, detect, server_versions,
     };
     use std::io::IsTerminal;
+    let flow = axle::cli::flow::select(axle::cli::flow::process_flow_kind(yes));
     let run = async {
         let home = home_dir()?;
         let exe = std::env::current_exe()?;
@@ -1360,13 +1406,14 @@ async fn upgrade(yes: bool, no_install: bool) -> ExitCode {
         Ok(UpgradeOutcome::Failed) => ExitCode::FAILURE,
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("axl: {e}");
+            flow.fail(e);
             ExitCode::FAILURE
         }
     }
 }
 
 async fn uninstall(args: axle::cli::UninstallArgs) -> ExitCode {
+    let flow = axle::cli::flow::select(axle::cli::flow::process_flow_kind(false));
     let run = async {
         let home = home_dir()?;
         let service_home = home.clone();
@@ -1390,7 +1437,7 @@ async fn uninstall(args: axle::cli::UninstallArgs) -> ExitCode {
     match run.await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("axl: {}", axle::cli::install::redact(&e.to_string()));
+            flow.fail(axle::cli::install::redact(&e.to_string()));
             ExitCode::FAILURE
         }
     }

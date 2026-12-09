@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::flow::Level;
 use super::install::Prompt;
 use super::login::normalise_url;
 use crate::client::{AxlDir, ClientError, load_config, save_config};
@@ -341,10 +342,13 @@ async fn restart_stale_local_source(
         return Err(recovery());
     }
 
-    let _ = writeln!(
+    super::flow::current().say(
         env.out,
-        "The local source server is stale ({}). Restarting its managed service can load the current axl.",
-        version.as_deref().unwrap_or("no version header")
+        Level::Warning,
+        format!(
+            "The local source server is stale ({}). Restarting its managed service can load the current axl.",
+            version.as_deref().unwrap_or("no version header")
+        ),
     );
     let restart = env
         .prompt
@@ -460,15 +464,27 @@ async fn obtain_credential(
                 .clamp(1, 60),
         )
     });
-    let _ = writeln!(
+    let f = super::flow::current();
+    f.note(
         env.out,
-        "Approve this move as the owner of the {} ({}): open {verify_url} and enter the code \
-         {user_code}",
-        role.word(),
-        admin.base
+        &format!("Approve as the owner of the {}", role.word()),
+        &format!(
+            "Server  {}\nOpen    {verify_url}\nCode    {user_code}",
+            admin.base
+        ),
+        &format!(
+            "Approve this move as the owner of the {} ({}): open {verify_url} and enter the \
+             code {user_code}\n",
+            role.word(),
+            admin.base
+        ),
     );
     let _ = env.out.flush();
     env.hooks.approve(&verify_url, &user_code, no_browser);
+    let spinner = f.spinner(format!(
+        "Waiting for the {}'s owner to approve",
+        role.word()
+    ));
     let deadline = Instant::now() + GRANT_WAIT;
     loop {
         tokio::time::sleep(interval).await;
@@ -490,6 +506,7 @@ async fn obtain_credential(
         let body: Value = res.json().await.unwrap_or(Value::Null);
         if status.is_success() {
             let grant = body.get("grant").and_then(Value::as_str).unwrap_or("");
+            spinner.stop(format!("The {}'s owner approved", role.word()));
             return Ok(Credential::Grant(grant.to_string()));
         }
         match body.get("error").and_then(Value::as_str).unwrap_or("") {
@@ -790,9 +807,12 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
     }
 
     // ---- 1. preflight
-    let _ = writeln!(
+    let f = super::flow::current();
+    f.say_as(
         env.out,
-        "Moving all Axle data from {source_url} to {target_url}"
+        Level::Step,
+        &format!("Moving all Axle data from {source_url} to {target_url}"),
+        &format!("Preflight: moving all Axle data from {source_url} to {target_url}"),
     );
     let mut source = Admin::new(&source_url);
     let mut target = Admin::new(&target_url);
@@ -810,9 +830,10 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
         ))
     })?;
     if to == Side::Local && target.readyz().await.is_err() {
-        let _ = writeln!(
+        f.say(
             env.out,
-            "Starting this machine's local service on {target_url}"
+            Level::Step,
+            format!("Starting this machine's local service on {target_url}"),
         );
         env.hooks.ensure_local_service(&target_url)?;
     }
@@ -859,12 +880,15 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
     let mut merge = args.merge;
     if !target_info.empty && !merge {
         if env.interactive && !args.yes && can_merge {
-            let _ = writeln!(
+            f.say(
                 env.out,
-                "The target {target_url} already holds {}. axl move can merge the source into \
-                 it: rows that are the same on both (a project's key, a token, an agent) are \
-                 matched, everything else is added.",
-                nonzero_line(&target_info.blocking)
+                Level::Warning,
+                format!(
+                    "The target {target_url} already holds {}. axl move can merge the source \
+                     into it: rows that are the same on both (a project's key, a token, an \
+                     agent) are matched, everything else is added.",
+                    nonzero_line(&target_info.blocking)
+                ),
             );
             merge = true;
         } else {
@@ -878,42 +902,53 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
         }
     }
     let total: u64 = source_info.counts.values().sum();
-    let _ = writeln!(
+    f.say(
         env.out,
-        "Both servers run Axle {} with the same {} migrations; the target ({}) {}.",
-        source_info.axle_version,
-        source_info.migrations.len(),
-        target_info.backend,
-        if target_info.empty {
-            "is empty".to_string()
-        } else {
-            format!(
-                "holds {} records, which stay",
-                target_info.counts.values().sum::<u64>()
-            )
-        }
+        Level::Success,
+        format!(
+            "Both servers run Axle {} with the same {} migrations; the target ({}) {}.",
+            source_info.axle_version,
+            source_info.migrations.len(),
+            target_info.backend,
+            if target_info.empty {
+                "is empty".to_string()
+            } else {
+                format!(
+                    "holds {} records, which stay",
+                    target_info.counts.values().sum::<u64>()
+                )
+            }
+        ),
     );
-    let _ = writeln!(
+    f.say(
         env.out,
-        "The source ({}) holds {total} records: {}.",
-        source_info.backend,
-        counts_line(&source_info.counts)
+        Level::Info,
+        format!(
+            "The source ({}) holds {total} records: {}.",
+            source_info.backend,
+            counts_line(&source_info.counts)
+        ),
     );
-    let _ = writeln!(
+    f.say(
         env.out,
+        Level::Info,
         "Token hashes move too, so every machine keeps working once it points at the target. \
-         The source is not changed."
+         The source is not changed.",
     );
     // A merge is previewed (the same import, rolled back) before it is confirmed.
     let mut previewed = false;
     if merge && (args.dry_run || !args.yes) {
+        let spinner = f.spinner("Previewing the merge (rolled back)");
         let preview = copy(&source, &target, Mode::Merge { dry_run: true }).await?;
-        let _ = writeln!(env.out, "{}", merge_summary(&preview.reply, true));
+        spinner.stop("Merge previewed");
+        let summary = merge_summary(&preview.reply, true);
+        f.note(env.out, "Merge preview", &summary, &format!("{summary}\n"));
         if args.dry_run {
-            let _ = writeln!(
+            f.say(
                 env.out,
+                Level::Info,
                 "This was a dry run: neither server changed. Run it again without --dry-run to \
-                 merge."
+                 merge.",
             );
             return Ok(MoveReport {
                 source: source_url,
@@ -944,34 +979,45 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
     }
 
     // ---- 2. stream the export into the import, 3. verify
-    let _ = writeln!(env.out, "Copying...");
+    if !f.styled() {
+        let _ = writeln!(env.out, "Copying...");
+    }
     let mode = if merge {
         Mode::Merge { dry_run: false }
     } else {
         Mode::Fresh
     };
+    let spinner = f.spinner("Copying");
     let copied = copy(&source, &target, mode).await?;
+    spinner.stop("Copy: done");
     let (imported, matched) = (copied.imported, copied.matched);
     if merge {
         if !previewed {
-            let _ = writeln!(env.out, "{}", merge_summary(&copied.reply, false));
+            let summary = merge_summary(&copied.reply, false);
+            f.note(env.out, "Merged", &summary, &format!("{summary}\n"));
         }
-        let _ = writeln!(
+        f.say(
             env.out,
-            "Merged {} new records and matched {} already on the target; the target verified \
-             its counts before committing, and they account for the source's, table by table \
-             ({}).",
-            imported.values().sum::<u64>(),
-            matched.values().sum::<u64>(),
-            counts_line(&imported)
+            Level::Success,
+            format!(
+                "Merged {} new records and matched {} already on the target; the target \
+                 verified its counts before committing, and they account for the source's, \
+                 table by table ({}).",
+                imported.values().sum::<u64>(),
+                matched.values().sum::<u64>(),
+                counts_line(&imported)
+            ),
         );
     } else {
-        let _ = writeln!(
+        f.say(
             env.out,
-            "Copied {} records; the target verified its counts before committing, and they \
-             match the source's, table by table ({}).",
-            imported.values().sum::<u64>(),
-            counts_line(&imported)
+            Level::Success,
+            format!(
+                "Copied {} records; the target verified its counts before committing, and they \
+                 match the source's, table by table ({}).",
+                imported.values().sum::<u64>(),
+                counts_line(&imported)
+            ),
         );
     }
     if let Ok(now) = source.info().await {
@@ -985,9 +1031,13 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
             })
             .sum();
         if grown > 0 {
-            let _ = writeln!(
+            f.say(
                 env.out,
-                "Note: the source gained {grown} records while copying; they stay on the source."
+                Level::Warning,
+                format!(
+                    "Note: the source gained {grown} records while copying; they stay on the \
+                     source."
+                ),
             );
         }
     }
@@ -1028,19 +1078,29 @@ pub async fn run_move(env: &mut MoveEnv<'_>, args: MoveArgs) -> Result<MoveRepor
         if stop {
             env.hooks.stop_local_service()?;
             stopped_source = true;
-            let _ = writeln!(env.out, "Stopped the local service; its database is kept.");
+            f.say(
+                env.out,
+                Level::Success,
+                "Stopped the local service; its database is kept.",
+            );
         }
     }
-    let _ = writeln!(
+    f.say(
         env.out,
-        "The source {source_url} is untouched and kept as a rollback: nothing was deleted. \
-         Point machines back at it to undo the move."
+        Level::Info,
+        format!(
+            "The source {source_url} is untouched and kept as a rollback: nothing was deleted. \
+             Point machines back at it to undo the move."
+        ),
     );
     if !repoint {
-        let _ = writeln!(
+        f.say(
             env.out,
-            "This machine still points at its old server; run axl install --server {target_url} \
-             --force to switch it."
+            Level::Warning,
+            format!(
+                "This machine still points at its old server; run axl install --server \
+                 {target_url} --force to switch it."
+            ),
         );
     }
     Ok(MoveReport {

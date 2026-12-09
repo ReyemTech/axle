@@ -10,6 +10,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::flow::Level;
 use super::install::{Prompt, RESTART_PREFIX};
 use crate::client::ClientError;
 use crate::daemon::{NoServiceManager, ServiceControl, ServiceState};
@@ -237,40 +238,57 @@ pub enum UpgradeOutcome {
 }
 
 pub fn upgrade(env: &mut UpgradeEnv<'_>, args: UpgradeArgs) -> io::Result<UpgradeOutcome> {
-    writeln!(env.out, "This axl is {VERSION}.")?;
+    let f = super::flow::current();
+    f.intro("axl upgrade");
+    f.try_say(env.out, Level::Info, format!("This axl is {VERSION}."))?;
     if let Some((url, server)) = &env.server {
-        writeln!(
+        f.try_say(
             env.out,
-            "The server at {url} runs axl {} and accepts clients from {}.",
-            server.version, server.min_client
+            Level::Info,
+            format!(
+                "The server at {url} runs axl {} and accepts clients from {}.",
+                server.version, server.min_client
+            ),
         )?;
     }
     let (Some(argv), Some(shown)) = (env.method.command(), env.method.display()) else {
-        writeln!(
-            env.out,
-            "Could not tell how this axl was installed. Upgrade it the way you installed it:"
-        )?;
-        writeln!(
-            env.out,
-            "  Homebrew:         brew upgrade reyemtech/tap/axle"
-        )?;
-        writeln!(env.out, "  Shell installer:  {INSTALLER}")?;
-        writeln!(
-            env.out,
-            "  cargo:            cargo install axle-mcp --locked"
-        )?;
-        writeln!(
-            env.out,
-            "  From source:      git pull && cargo build --release"
-        )?;
+        let ways = format!(
+            "  Homebrew:         brew upgrade reyemtech/tap/axle\n  Shell installer:  \
+             {INSTALLER}\n  cargo:            cargo install axle-mcp --locked\n  From source:      \
+             git pull && cargo build --release"
+        );
+        if f.styled() {
+            f.extra(
+                Level::Warning,
+                "Could not tell how this axl was installed. Upgrade it the way you installed it:",
+            );
+            f.note(env.out, "Upgrade commands", &ways, "");
+            f.outro("Nothing was run");
+        } else {
+            writeln!(
+                env.out,
+                "Could not tell how this axl was installed. Upgrade it the way you installed it:"
+            )?;
+            writeln!(env.out, "{ways}")?;
+        }
         return Ok(UpgradeOutcome::Printed);
     };
-    writeln!(
-        env.out,
-        "Installed with {}. Upgrade command:",
-        env.method.describe()
-    )?;
-    writeln!(env.out, "  {shown}")?;
+    if f.styled() {
+        f.extra(
+            Level::Step,
+            format!(
+                "Installed with {}. Upgrade command:\n{shown}",
+                env.method.describe()
+            ),
+        );
+    } else {
+        writeln!(
+            env.out,
+            "Installed with {}. Upgrade command:",
+            env.method.describe()
+        )?;
+        writeln!(env.out, "  {shown}")?;
+    }
     let run = if args.yes {
         true
     } else if env.interactive {
@@ -282,28 +300,37 @@ pub fn upgrade(env: &mut UpgradeEnv<'_>, args: UpgradeArgs) -> io::Result<Upgrad
         false
     };
     if !run {
+        f.outro("Nothing was run");
         return Ok(UpgradeOutcome::Printed);
     }
     env.out.flush()?;
+    // The command draws on the terminal itself, so no spinner here.
+    f.extra(Level::Step, format!("Running {shown}"));
     match env.runner.run(&argv) {
         Ok(true) => {}
         Ok(false) => {
-            writeln!(
+            f.try_say(
                 env.out,
-                "The upgrade failed, so axl was not upgraded; see the output above."
+                Level::Error,
+                "The upgrade failed, so axl was not upgraded; see the output above.",
             )?;
+            f.outro_cancel("Not upgraded");
             return Ok(UpgradeOutcome::Failed);
         }
         Err(e) => {
-            writeln!(
+            f.try_say(
                 env.out,
-                "Could not run `{}` ({e}), so axl was not upgraded.",
-                argv[0]
+                Level::Error,
+                format!(
+                    "Could not run `{}` ({e}), so axl was not upgraded.",
+                    argv[0]
+                ),
             )?;
+            f.outro_cancel("Not upgraded");
             return Ok(UpgradeOutcome::Failed);
         }
     }
-    writeln!(env.out, "Upgraded.")?;
+    f.try_say(env.out, Level::Success, "Upgraded.")?;
     let refresh = if args.no_install {
         Refresh::Skipped
     } else {
@@ -313,39 +340,53 @@ pub fn upgrade(env: &mut UpgradeEnv<'_>, args: UpgradeArgs) -> io::Result<Upgrad
         .ok()
         .filter(|ctl| ctl.status().ok() == Some(ServiceState::Running));
     if let Some(service) = service {
+        let spinner = f.spinner("Restarting this machine's background service");
         match service.restart() {
-            Ok(()) => writeln!(env.out, "This machine's background service restarted.")?,
-            Err(e) => writeln!(
-                env.out,
-                "The package upgrade succeeded, but the background service could not be restarted ({e}); run `axl service restart` manually."
-            )?,
+            Ok(()) => {
+                spinner.stop("Background service: restarted");
+                f.try_say(
+                    env.out,
+                    Level::Success,
+                    "This machine's background service restarted.",
+                )?
+            }
+            Err(e) => {
+                spinner.error("Background service: not restarted");
+                f.try_say(
+                    env.out,
+                    Level::Warning,
+                    format!(
+                        "The package upgrade succeeded, but the background service could not be restarted ({e}); run `axl service restart` manually."
+                    ),
+                )?
+            }
         }
     }
-    match refresh {
-        Refresh::Changed(names) if !names.is_empty() => writeln!(
-            env.out,
+    let closing = match refresh {
+        Refresh::Changed(names) if !names.is_empty() => format!(
             "Harness configs changed. Restart these harness sessions to load the new axl: {}.",
             names.join(", ")
-        )?,
-        Refresh::Changed(_) => writeln!(
-            env.out,
-            "No harness changes; restart sessions to pick up the new axl."
-        )?,
-        Refresh::Skipped => writeln!(
-            env.out,
-            "Skipped `axl install --refresh` (--no-install or AXL_NO_INSTALL); run it to update \
-             harness configs. Restart sessions to pick up the new axl."
-        )?,
-        Refresh::Failed(names) if !names.is_empty() => writeln!(
-            env.out,
+        ),
+        Refresh::Changed(_) => {
+            "No harness changes; restart sessions to pick up the new axl.".to_string()
+        }
+        Refresh::Skipped => "Skipped `axl install --refresh` (--no-install or AXL_NO_INSTALL); \
+             run it to update harness configs. Restart sessions to pick up the new axl."
+            .to_string(),
+        Refresh::Failed(names) if !names.is_empty() => format!(
             "Restart these harness sessions to load the new axl: {}; restart the rest once \
              harness configs are refreshed.",
             names.join(", ")
-        )?,
-        Refresh::Failed(_) => writeln!(
-            env.out,
+        ),
+        Refresh::Failed(_) => {
             "Restart sessions to pick up the new axl once harness configs are refreshed."
-        )?,
+                .to_string()
+        }
+    };
+    if f.styled() {
+        f.outro(closing);
+    } else {
+        writeln!(env.out, "{closing}")?;
     }
     Ok(UpgradeOutcome::Upgraded)
 }
@@ -354,29 +395,46 @@ pub fn upgrade(env: &mut UpgradeEnv<'_>, args: UpgradeArgs) -> io::Result<Upgrad
 /// line, which `upgrade` turns into its own closing message. A failure is a warning: the
 /// upgrade itself succeeded.
 fn refresh(env: &mut UpgradeEnv<'_>, new_axl: &Path) -> io::Result<Refresh> {
+    let f = super::flow::current();
     let argv = vec![
         new_axl.to_string_lossy().into_owned(),
         "install".to_string(),
         "--refresh".to_string(),
     ];
-    writeln!(
-        env.out,
-        "Refreshing harness configs with the new axl ({} install --refresh):",
+    if !f.styled() {
+        writeln!(
+            env.out,
+            "Refreshing harness configs with the new axl ({} install --refresh):",
+            new_axl.display()
+        )?;
+        env.out.flush()?;
+    }
+    let spinner = f.spinner(format!(
+        "Refreshing harness configs ({} install --refresh)",
         new_axl.display()
-    )?;
-    env.out.flush()?;
+    ));
     let (ok, text) = match env.runner.capture(&argv) {
         Ok(r) => r,
         Err(e) => {
-            writeln!(
+            spinner.error("Harness configs: not refreshed");
+            f.try_say(
                 env.out,
-                "warning: could not run {} ({e}); run `axl install --refresh` yourself.",
-                new_axl.display()
+                Level::Warning,
+                format!(
+                    "warning: could not run {} ({e}); run `axl install --refresh` yourself.",
+                    new_axl.display()
+                ),
             )?;
             return Ok(Refresh::Failed(Vec::new()));
         }
     };
+    if ok {
+        spinner.stop("Harness configs: refreshed");
+    } else {
+        spinner.error("Harness configs: refresh did not finish");
+    }
     let mut names = Vec::new();
+    let mut echoed = Vec::new();
     for line in text.lines() {
         match line.strip_prefix(RESTART_PREFIX) {
             Some(list) => names.extend(
@@ -384,14 +442,19 @@ fn refresh(env: &mut UpgradeEnv<'_>, new_axl: &Path) -> io::Result<Refresh> {
                     .map(|n| n.trim().to_string())
                     .filter(|n| !n.is_empty()),
             ),
+            None if f.styled() => echoed.push(line),
             None => writeln!(env.out, "  {line}")?,
         }
     }
+    if !echoed.is_empty() {
+        f.extra(Level::Info, echoed.join("\n"));
+    }
     if !ok {
-        writeln!(
+        f.try_say(
             env.out,
+            Level::Warning,
             "warning: `axl install --refresh` did not finish cleanly (see above); the upgrade \
-             itself succeeded. Fix what it reports, then run `axl install --refresh`."
+             itself succeeded. Fix what it reports, then run `axl install --refresh`.",
         )?;
         return Ok(Refresh::Failed(names));
     }

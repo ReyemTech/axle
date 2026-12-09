@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use super::flow::Level;
 use super::install::Prompt;
 use crate::bridge::{default_hostname, sanitize_label, short_hostname};
 use crate::client::{
@@ -268,9 +269,10 @@ pub async fn login_with_prompt(
             };
             let cfg = connected_config(&dir, &old, &url, &host)?;
             save_config(&dir, &cfg)?;
-            let _ = writeln!(
+            super::flow::current().say(
                 out,
-                "Connected to {url} as {host}, with this machine's existing token"
+                Level::Success,
+                format!("Connected to {url} as {host}, with this machine's existing token"),
             );
             return Ok(LoginOutcome {
                 server_url: url,
@@ -315,7 +317,7 @@ pub async fn login_with_prompt(
             Ok(token) => break token,
             Err(ClientError::HostTaken(why)) => match ask {
                 Some(p) if attempts < HOST_ATTEMPTS => {
-                    let _ = writeln!(out, "{why}");
+                    super::flow::current().say(out, Level::Warning, &why);
                     host = ask_host(p, "Another name for this machine", &format!("{host}-2"))?;
                 }
                 _ => {
@@ -333,7 +335,7 @@ pub async fn login_with_prompt(
         let _ = save_config(&dir, &old);
         return Err(e);
     }
-    let _ = writeln!(out, "Connected to {url} as {host}");
+    super::flow::current().say(out, Level::Success, format!("Connected to {url} as {host}"));
     Ok(LoginOutcome {
         server_url: url,
         host,
@@ -349,18 +351,40 @@ async fn device_flow(
     hooks: &LoginHooks,
 ) -> Result<String, ClientError> {
     let start = api.login_start(host, current).await?;
-    let _ = writeln!(
+    let f = super::flow::current();
+    f.note(
         out,
-        "To connect this machine, open {} and enter the code {}",
-        start.verify_url, start.user_code
+        "Approve this machine",
+        &format!("Open    {}\nCode    {}", start.verify_url, start.user_code),
+        &format!(
+            "To connect this machine, open {} and enter the code {}\n",
+            start.verify_url, start.user_code
+        ),
     );
     let web = start.verify_url.to_ascii_lowercase();
     if !no_browser && (web.starts_with("http://") || web.starts_with("https://")) {
         (hooks.open)(&start.verify_url);
     }
-    let _ = writeln!(out, "Waiting for approval...");
-    let _ = out.flush();
+    if !f.styled() {
+        let _ = writeln!(out, "Waiting for approval...");
+        let _ = out.flush();
+    }
+    let spinner = f.spinner("Waiting for approval in the browser");
+    let token = poll_approval(api, &start, current, hooks).await;
+    match &token {
+        Ok(_) => spinner.stop("Approved"),
+        Err(_) => spinner.error("Not approved"),
+    }
+    token
+}
 
+/// Polls the device flow until the code is approved, denied or expires.
+async fn poll_approval(
+    api: &Api,
+    start: &crate::client::DeviceStartReply,
+    current: Option<&str>,
+    hooks: &LoginHooks,
+) -> Result<String, ClientError> {
     let mut interval = hooks
         .interval
         .unwrap_or_else(|| clamp_interval(start.interval));
