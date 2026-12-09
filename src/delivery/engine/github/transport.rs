@@ -40,12 +40,17 @@ pub struct GqlError {
 }
 
 /// The engine's share of one budget window. A window is one reset time.
+///
+/// A request reserves one unit before it is sent and holds it until its cost is charged,
+/// so concurrent requests cannot all pass the check on the last unit of the share.
 #[derive(Debug, Clone)]
 pub struct ShareBudget {
     percent: u8,
     reset: Option<OffsetDateTime>,
     start_remaining: Option<u32>,
     spent: u32,
+    /// Units held by requests in flight; they outlive a window change.
+    reserved: u32,
 }
 
 impl ShareBudget {
@@ -55,6 +60,7 @@ impl ShareBudget {
             reset: None,
             start_remaining: None,
             spent: 0,
+            reserved: 0,
         }
     }
 
@@ -71,8 +77,20 @@ impl ShareBudget {
         self.spent = self.spent.saturating_add(cost);
     }
 
-    /// `Ok` while the share is not used up, nothing is known yet, or the window's reset has
-    /// passed; `Err(reset)` otherwise.
+    /// Reserves one unit for a request about to be sent, if the share `allows` it.
+    pub fn reserve(&mut self, now: OffsetDateTime) -> Result<(), OffsetDateTime> {
+        self.allows(now)?;
+        self.reserved = self.reserved.saturating_add(1);
+        Ok(())
+    }
+
+    /// Returns a unit `reserve` took, once its request is charged or failed unsent.
+    pub fn release(&mut self) {
+        self.reserved = self.reserved.saturating_sub(1);
+    }
+
+    /// `Ok` while the share, counting reserved units, is not used up, nothing is known
+    /// yet, or the window's reset has passed; `Err(reset)` otherwise.
     pub fn allows(&self, now: OffsetDateTime) -> Result<(), OffsetDateTime> {
         let (Some(start), Some(reset)) = (self.start_remaining, self.reset) else {
             return Ok(());
@@ -81,7 +99,7 @@ impl ShareBudget {
             return Ok(());
         }
         let share = u64::from(start) * u64::from(self.percent) / 100;
-        if u64::from(self.spent) < share {
+        if u64::from(self.spent) + u64::from(self.reserved) < share {
             Ok(())
         } else {
             Err(reset)
@@ -101,6 +119,22 @@ struct CredState {
 enum Api {
     Graphql,
     Rest,
+}
+
+/// One budget unit held for a request in flight, returned when dropped: after the answer
+/// is charged, or on any error, timeout or cancellation before that.
+struct Reservation<'a> {
+    state: &'a Mutex<CredState>,
+    api: Api,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = Transport::budget_mut(&mut st, self.api) {
+            b.release();
+        }
+    }
 }
 
 pub struct Transport {
@@ -148,7 +182,8 @@ impl Transport {
     ) -> Result<T, ObserveError> {
         let body = serde_json::json!({ "query": query, "variables": vars });
         let url = graphql_url(&self.api_url);
-        let (_, bytes) = self
+        // The reservation is held until the answer's cost is charged below.
+        let (_, bytes, _reservation) = self
             .send(repo, Api::Graphql, |http| http.post(&url).json(&body))
             .await?;
         let envelope: GqlEnvelope<serde_json::Value> = match serde_json::from_slice(&bytes) {
@@ -179,7 +214,7 @@ impl Transport {
         path_and_query: &str,
     ) -> Result<(T, Option<u32>), ObserveError> {
         let url = format!("{}{}", self.api_url, path_and_query);
-        let (headers, bytes) = self
+        let (headers, bytes, _reservation) = self
             .send(repo, Api::Rest, |http| {
                 http.get(&url)
                     .header("X-GitHub-Api-Version", REST_API_VERSION)
@@ -193,20 +228,21 @@ impl Transport {
         Ok((body, next))
     }
 
-    /// The shared request path: wait for a permit, honour the backoff and the budget, send
-    /// with the read token, and classify a non-2xx answer.
+    /// The shared request path: wait for a permit, honour the backoff and reserve a unit of
+    /// the budget, send with the read token, and classify a non-2xx answer. The caller holds
+    /// the returned reservation until it has charged the answer's cost.
     async fn send(
         &self,
         repo: &RepoRef,
         api: Api,
         build: impl FnOnce(&reqwest::Client) -> reqwest::RequestBuilder,
-    ) -> Result<(HeaderMap, Vec<u8>), ObserveError> {
+    ) -> Result<(HeaderMap, Vec<u8>, Reservation<'_>), ObserveError> {
         let _permit = self
             .permits
             .acquire()
             .await
             .map_err(|_| ObserveError::Transient("transport closed".into()))?;
-        self.precheck(api)?;
+        let reservation = self.precheck(api)?;
         let token = match self.creds.token_for(repo, TokenPurpose::Read).await {
             Ok(Some(token)) => token,
             Ok(None) => return Err(ObserveError::NoCredential),
@@ -251,27 +287,27 @@ impl Transport {
             self.note_limit(&err);
             return Err(err);
         }
-        Ok((headers, bytes.to_vec()))
+        Ok((headers, bytes.to_vec(), reservation))
     }
 
-    /// The backoff, then the budget share: errors without sending.
-    fn precheck(&self, api: Api) -> Result<(), ObserveError> {
+    /// The backoff, then the budget share: errors without sending, or reserves one unit of
+    /// the share under the same lock as the check.
+    fn precheck(&self, api: Api) -> Result<Reservation<'_>, ObserveError> {
         let now = self.clock.now();
-        let st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
         if let Some(err) = &st.backoff
             && err.until().is_some_and(|u| u > now)
         {
             return Err(err.clone());
         }
-        let budget = match api {
-            Api::Graphql => &st.graphql,
-            Api::Rest => &st.rest,
-        };
-        if let Some(b) = budget {
-            b.allows(now)
+        if let Some(b) = Self::budget_mut(&mut st, api) {
+            b.reserve(now)
                 .map_err(|until| ObserveError::BudgetCapped { until })?;
         }
-        Ok(())
+        Ok(Reservation {
+            state: &self.state,
+            api,
+        })
     }
 
     /// A rate or secondary limit backs this credential off.
@@ -558,6 +594,24 @@ mod tests {
         assert!(b.allows(T0).is_ok());
         b.spend(1);
         assert_eq!(b.allows(T0), Err(reset2));
+    }
+
+    #[test]
+    fn reservations_count_against_the_share() {
+        let reset = T0 + Duration::hours(1);
+        let mut b = ShareBudget::new(20);
+        b.observe(1000, reset);
+        b.spend(198);
+        assert!(b.reserve(T0).is_ok());
+        assert!(b.reserve(T0).is_ok());
+        assert_eq!(b.reserve(T0), Err(reset), "two in flight hold the last two");
+        b.release();
+        assert!(b.allows(T0).is_ok(), "a released unit is free again");
+        b.spend(1);
+        assert_eq!(b.allows(T0), Err(reset));
+        b.observe(500, reset + Duration::hours(1));
+        b.release();
+        assert!(b.allows(T0).is_ok());
     }
 
     #[test]

@@ -206,6 +206,62 @@ async fn budget_caps_the_share() {
 }
 
 #[tokio::test]
+async fn concurrent_requests_reserve_the_budget() {
+    let stub = GithubStub::start().await;
+    let reset = (T0 + Duration::hours(1)).unix_timestamp().to_string();
+    stub.get(
+        "/x",
+        vec![
+            StubResponse::ok(json!([]))
+                .header("x-ratelimit-remaining", "5")
+                .header("x-ratelimit-reset", &reset)
+                .delay(150),
+        ],
+    );
+    let f = Arc::new(GithubForge::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("ghp_t".into())))),
+        Arc::new(TestClock::new(T0)),
+        GithubForgeOptions {
+            concurrency: 4,
+            budget_percent: Some(20),
+            credential_label: "l".into(),
+        },
+    ));
+    // The first answer opens the window at remaining 5 (share 1, nothing spent in it yet):
+    // of four concurrent requests only one may be sent, not every one the permits admit.
+    f.transport()
+        .rest_get::<Value>(&repo("web"), "/x")
+        .await
+        .unwrap();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let f = f.clone();
+        set.spawn(async move {
+            f.transport()
+                .rest_get::<Value>(&repo("web"), "/x")
+                .await
+                .map(|_| ())
+        });
+    }
+    let (mut sent, mut capped) = (0, 0);
+    while let Some(r) = set.join_next().await {
+        match r.unwrap() {
+            Ok(()) => sent += 1,
+            Err(e) => {
+                assert_eq!(e.class(), "budget_capped");
+                capped += 1;
+            }
+        }
+    }
+    assert_eq!((sent, capped), (1, 3));
+    assert_eq!(stub.requests().len(), 2);
+    // The share is spent once the answer is charged: the reservation became the cost.
+    let err = f.transport().rest_get::<Value>(&repo("web"), "/x").await;
+    assert_eq!(err.unwrap_err().class(), "budget_capped");
+}
+
+#[tokio::test]
 async fn failed_answers_are_charged_to_the_budget() {
     let stub = GithubStub::start().await;
     let reset = (T0 + Duration::hours(1)).unix_timestamp().to_string();
