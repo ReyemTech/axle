@@ -681,14 +681,20 @@ impl Poller {
             .retain(|p, _| in_flight.iter().any(|f| pr_id(f) == Some(*p)));
         st.rounds_seen
             .retain(|p, _| in_flight.iter().any(|f| pr_id(f) == Some(*p)));
-        st.diff_hashes.retain(|k, _| {
+        // A head's patch hash and its applied files go together: a hash dropped while its
+        // files stay applied (a failed in-flight read, say) would never be read again, and
+        // the round `review_round` waits for would never be requested.
+        let open_pr = |k: &String| {
             in_flight.iter().any(|f| {
                 f.pr.state == PrState::Open
                     && RepoRef::parse(&f.pr.repo)
                         .zip(f.pr.number)
                         .is_some_and(|(r, n)| pr_key(&r, n) == *k)
             })
-        });
+        };
+        st.diff_hashes.retain(|k, _| open_pr(k));
+        st.files_applied.retain(|k, _| open_pr(k));
+        st.files_partial.retain(|k, _| open_pr(k));
         let (batch, deferred) = plan(items, run.left());
         run.report.deferred += deferred;
         let chosen: HashSet<String> = batch.iter().map(work_key).collect();

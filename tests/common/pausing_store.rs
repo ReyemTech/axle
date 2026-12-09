@@ -1420,6 +1420,7 @@ impl Store for PausingStore {
 
     async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
         self.before("delivery_in_flight").await;
+        self.maybe_fail("delivery_in_flight")?;
         self.inner.delivery_in_flight().await
     }
 

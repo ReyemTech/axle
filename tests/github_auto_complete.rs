@@ -1552,3 +1552,45 @@ async fn the_server_poller_without_a_merge_token_posts_nothing_and_says_so() {
     let pr = f.pr(&t).await;
     assert_eq!(pr.review_marks.wanted_head.as_deref(), Some(head.as_str()));
 }
+
+#[tokio::test]
+async fn a_failed_in_flight_read_does_not_stall_the_round() {
+    let pausing: Arc<std::sync::Mutex<Option<Arc<common::pausing_store::PausingStore>>>> =
+        Arc::default();
+    let hold = pausing.clone();
+    let f = fx_on(&[DeliveryStage::InPr, DeliveryStage::Merged], |s| {
+        let p = common::pausing_store::PausingStore::new(s);
+        *hold.lock().unwrap() = Some(p.clone());
+        p
+    })
+    .await;
+    let pausing = pausing.lock().unwrap().clone().unwrap();
+    let t = f.linked().await;
+    f.accept_comments();
+    // Findings still open: the head's files are read, no round is due yet.
+    let open = gql(
+        HEAD,
+        codex_review(OLD),
+        json!([]),
+        json!([thread(false, "2026-11-28T09:30:00Z")]),
+    );
+    f.open_pr(HEAD, vec![open]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert!(f.posted().is_empty());
+    // One cycle cannot read the tasks in flight; then the findings are resolved.
+    pausing.fail_once("delivery_in_flight");
+    f.cycle().await;
+    f.stub
+        .on("POST", "/graphql", vec![resolved_findings_on(OLD)]);
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    let posted = f.posted();
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(
+        f.pr(&t).await.review_marks.requested_head.as_deref(),
+        Some(HEAD)
+    );
+}
