@@ -359,6 +359,14 @@ fn files_path(n: i64, page: u32) -> String {
     format!("/repos/acme/web/pulls/{n}/files?per_page=100&page={page}")
 }
 
+/// Scripts `GET /pulls/{n}` (the head check after a files read) to report `sha`.
+fn pr_head(stub: &GithubStub, n: i64, sha: &str) {
+    stub.get(
+        &format!("/repos/acme/web/pulls/{n}"),
+        vec![StubResponse::ok(json!({"number": n, "head": {"sha": sha}}))],
+    );
+}
+
 fn file(name: &str, patch: Option<&str>) -> Value {
     let mut v = json!({"filename": name, "status": "modified"});
     if let Some(p) = patch {
@@ -400,6 +408,8 @@ async fn observe_repo_pages_and_maps() {
         &files_path(2, 1),
         vec![StubResponse::ok(json!([file("b", Some("+y"))]))],
     );
+    pr_head(&stub, 1, "a1");
+    pr_head(&stub, 2, "a2");
     let f = forge(&stub, Some("ghp_t"), 4);
     let repo = forge_repo(&stub);
     let obs = f.observe_repo(&repo, &KnownHeads::new()).await.unwrap();
@@ -475,6 +485,7 @@ async fn patch_hash_only_when_head_moved() {
         &files_path(7, 2),
         vec![StubResponse::ok(json!([file("b", Some("+y"))]))],
     );
+    pr_head(&stub, 7, "bbb");
     let f = forge(&stub, Some("ghp_t"), 4);
     let repo = forge_repo(&stub);
     let obs = f.observe_repo(&repo, &known).await.unwrap();
@@ -490,6 +501,38 @@ async fn patch_hash_only_when_head_moved() {
     assert_eq!(
         obs.snapshots[0].change.patch_hash,
         patch_hash(&[digest("a", "+x"), digest("b", "+y")])
+    );
+}
+
+#[tokio::test]
+async fn patch_hash_none_when_head_moves_during_the_files_read() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([file("a", Some("+x"))]))],
+    );
+    // A push landed after the GraphQL read: the files listed are the new head's.
+    pr_head(&stub, 7, "ccc");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f
+        .observe_repo(&forge_repo(&stub), &KnownHeads::new())
+        .await
+        .unwrap();
+    let s = &obs.snapshots[0];
+    assert_eq!(s.change.head_sha, "aaa");
+    assert_eq!(
+        s.change.patch_hash, None,
+        "no hash for a head we did not read"
+    );
+    assert_eq!(file_gets(&stub), 1, "no retry loop");
+    assert!(
+        stub.paths()
+            .contains(&"/repos/acme/web/pulls/7".to_string())
     );
 }
 

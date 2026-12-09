@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::Deserialize;
 use serde_json::json;
 
 use super::forge::{Capabilities, Forge, KnownHead, KnownHeads, ObserveError, RepoObservation};
@@ -85,14 +86,42 @@ impl GithubForge {
 /// Pages of a pull request's files read before the patch is called unknown (3 000 files).
 const MAX_FILE_PAGES: u32 = 30;
 
+/// The part of `GET /repos/{o}/{r}/pulls/{n}` the head check reads.
+#[derive(Deserialize)]
+struct PrHead {
+    head: PrHeadRef,
+}
+
+#[derive(Deserialize)]
+struct PrHeadRef {
+    sha: String,
+}
+
 impl GithubForge {
     fn repo_ref(repo: &ForgeRepo) -> Result<RepoRef, ObserveError> {
         RepoRef::parse(&repo.path).ok_or(ObserveError::NotFound)
     }
 
-    /// The patch hash of `number`'s current head, read from its files; `None` when any
-    /// file's patch is unknown or the list is longer than we read.
+    /// The patch hash of `number` at `head_sha`, read from its files; `None` when any
+    /// file's patch is unknown, the list is longer than we read, or the head is no longer
+    /// `head_sha` once the files are read (a push before or during the read would hash
+    /// another head's files).
     async fn fetch_patch_hash(
+        &self,
+        r: &RepoRef,
+        number: i64,
+        head_sha: &str,
+    ) -> Result<Option<String>, ObserveError> {
+        let Some(hash) = self.read_files_hash(r, number).await? else {
+            return Ok(None);
+        };
+        let path = format!("/repos/{}/{}/pulls/{number}", r.owner, r.name);
+        let (pr, _): (PrHead, _) = self.transport.rest_get(r, &path).await?;
+        Ok((pr.head.sha == head_sha).then_some(hash))
+    }
+
+    /// The patch hash of `number`'s files as GitHub lists them now.
+    async fn read_files_hash(
         &self,
         r: &RepoRef,
         number: i64,
@@ -132,7 +161,8 @@ impl GithubForge {
     ) -> Result<PrSnapshot, ObserveError> {
         let carried = known.and_then(|k| k.patch_hash.clone());
         let hash = if pr.state == "OPEN" && known.is_none_or(|k| k.head_sha != pr.head_ref_oid) {
-            self.fetch_patch_hash(r, pr.number).await?
+            self.fetch_patch_hash(r, pr.number, &pr.head_ref_oid)
+                .await?
         } else {
             carried
         };

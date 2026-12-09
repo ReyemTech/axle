@@ -168,6 +168,10 @@ async fn shadow_tick_writes_only_snapshots() {
             json!([{"filename": "a.rs", "status": "modified", "patch": "@@ x"}]),
         )],
     );
+    f.stub.get(
+        "/repos/acme/web/pulls/7",
+        vec![StubResponse::ok(json!({"head": {"sha": "aaa"}}))],
+    );
     let engine = ShadowEngine::from_state(&f.state).expect("shadow on");
     let before = counts(&f.raw).await;
     let r = engine.tick_once(true).await;
@@ -182,7 +186,9 @@ async fn shadow_tick_writes_only_snapshots() {
     let reqs = f.stub.requests();
     for r in &reqs {
         let ok = (r.method == "POST" && r.path_and_query.starts_with("/graphql"))
-            || (r.method == "GET" && r.path_and_query.contains("/pulls/7/files"));
+            || (r.method == "GET"
+                && (r.path_and_query.contains("/pulls/7/files")
+                    || r.path_and_query == "/repos/acme/web/pulls/7"));
         assert!(ok, "unexpected request {} {}", r.method, r.path_and_query);
     }
     assert_eq!(counts(&f.raw).await, before);
@@ -210,6 +216,10 @@ async fn nudge_enqueues_without_reconcile() {
     f.stub.get(
         "/repos/acme/web/pulls/7/files?per_page=100&page=1",
         vec![StubResponse::ok(json!([]))],
+    );
+    f.stub.get(
+        "/repos/acme/web/pulls/7",
+        vec![StubResponse::ok(json!({"head": {"sha": "aaa"}}))],
     );
     let engine = ShadowEngine::from_state(&f.state).unwrap();
     let posts = |f: &Fx| {
@@ -271,6 +281,10 @@ async fn prune_once_uses_retention() {
         "/repos/acme/web/pulls/7/files?per_page=100&page=1",
         vec![StubResponse::ok(json!([]))],
     );
+    f.stub.get(
+        "/repos/acme/web/pulls/7",
+        vec![StubResponse::ok(json!({"head": {"sha": "aaa"}}))],
+    );
     let engine = ShadowEngine::from_state(&f.state).unwrap();
     engine.tick_once(true).await;
     assert_eq!(engine.prune_once().await.unwrap().snapshots, 0);
@@ -290,6 +304,10 @@ async fn prune_once_uses_retention() {
     g.stub.get(
         "/repos/acme/web/pulls/7/files?per_page=100&page=1",
         vec![StubResponse::ok(json!([]))],
+    );
+    g.stub.get(
+        "/repos/acme/web/pulls/7",
+        vec![StubResponse::ok(json!({"head": {"sha": "aaa"}}))],
     );
     let e = ShadowEngine::from_state(&g.state).unwrap();
     e.tick_once(true).await;
