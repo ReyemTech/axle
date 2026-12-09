@@ -473,6 +473,22 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "engine_work",
+        decision: Decision::Skipped("the engine's queue; the next reconcile refills it"),
+    },
+    TableSpec {
+        name: "pr_snapshots",
+        decision: Decision::Skipped("rebuilt from the forge by the next reconcile"),
+    },
+    TableSpec {
+        name: "engine_actions",
+        decision: Decision::Skipped("operational log, not task history (call 7)"),
+    },
+    TableSpec {
+        name: "engine_marks",
+        decision: Decision::Skipped("empty until DE 3/8; that step decides whether marks move"),
+    },
+    TableSpec {
         name: "_sqlx_migrations",
         decision: Decision::Skipped("the target's own migration record; versions must match"),
     },
