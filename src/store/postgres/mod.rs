@@ -54,6 +54,7 @@ mod metrics;
 mod needs_you;
 mod projects;
 mod reservations;
+mod review_jobs;
 pub mod roles;
 mod scoped_pool;
 mod scopes;
@@ -599,6 +600,73 @@ impl Store for PostgresStore {
 
     async fn set_pr_stack_parent(&self, url: &str, task: TaskId, number: i64) -> StoreResult<bool> {
         PostgresStore::set_pr_stack_parent(self, url, task, number).await
+    }
+
+    async fn enqueue_review_job(
+        &self,
+        j: &super::NewReviewJob<'_>,
+    ) -> StoreResult<super::ReviewJob> {
+        PostgresStore::enqueue_review_job(self, j).await
+    }
+
+    async fn review_job(&self, id: Uuid) -> StoreResult<Option<super::ReviewJob>> {
+        PostgresStore::review_job(self, id).await
+    }
+
+    async fn claim_review_job(
+        &self,
+        claimer: super::ReviewClaimer,
+        now: OffsetDateTime,
+        lease_for: Duration,
+    ) -> StoreResult<Option<super::ReviewJob>> {
+        PostgresStore::claim_review_job(self, claimer, now, lease_for).await
+    }
+
+    async fn renew_review_job(
+        &self,
+        id: Uuid,
+        lease_token: Uuid,
+        now: OffsetDateTime,
+        lease_for: Duration,
+    ) -> StoreResult<bool> {
+        PostgresStore::renew_review_job(self, id, lease_token, now, lease_for).await
+    }
+
+    async fn finish_review_job(
+        &self,
+        id: Uuid,
+        lease_token: Uuid,
+        end: super::ReviewJobEnd,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::finish_review_job(self, id, lease_token, end, now).await
+    }
+
+    async fn cancel_review_jobs_for_older_heads(
+        &self,
+        repo: &str,
+        number: i64,
+        current_head: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<u64> {
+        PostgresStore::cancel_review_jobs_for_older_heads(self, repo, number, current_head, now)
+            .await
+    }
+
+    async fn insert_review_receipt(
+        &self,
+        r: &super::NewReviewReceipt<'_>,
+    ) -> StoreResult<Option<super::ReviewReceipt>> {
+        PostgresStore::insert_review_receipt(self, r).await
+    }
+
+    async fn list_review_receipts(
+        &self,
+        repo: &str,
+        number: i64,
+        head_sha: Option<&str>,
+    ) -> StoreResult<Vec<super::ReviewReceipt>> {
+        PostgresStore::list_review_receipts(self, repo, number, head_sha).await
     }
 
     async fn prs_by_branch(

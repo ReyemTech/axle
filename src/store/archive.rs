@@ -441,6 +441,20 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "review_jobs",
+        decision: Decision::Skipped(
+            "queued and leased local reviews; the poller queues a job again for any head \
+             still waiting on a review",
+        ),
+    },
+    TableSpec {
+        name: "review_receipts",
+        decision: Decision::Skipped(
+            "local review receipts are bound to this server's tokens; a moved PR without one \
+             is reviewed again before it may auto-merge",
+        ),
+    },
+    TableSpec {
         name: "_sqlx_migrations",
         decision: Decision::Skipped("the target's own migration record; versions must match"),
     },

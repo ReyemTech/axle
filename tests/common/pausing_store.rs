@@ -1468,6 +1468,85 @@ impl Store for PausingStore {
         self.inner.set_pr_stack_parent(url, task, number).await
     }
 
+    async fn enqueue_review_job(&self, j: &NewReviewJob<'_>) -> StoreResult<ReviewJob> {
+        self.before("enqueue_review_job").await;
+        self.inner.enqueue_review_job(j).await
+    }
+
+    async fn review_job(&self, id: uuid::Uuid) -> StoreResult<Option<ReviewJob>> {
+        self.before("review_job").await;
+        self.inner.review_job(id).await
+    }
+
+    async fn claim_review_job(
+        &self,
+        claimer: ReviewClaimer,
+        now: OffsetDateTime,
+        lease_for: Duration,
+    ) -> StoreResult<Option<ReviewJob>> {
+        self.before("claim_review_job").await;
+        self.inner.claim_review_job(claimer, now, lease_for).await
+    }
+
+    async fn renew_review_job(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        now: OffsetDateTime,
+        lease_for: Duration,
+    ) -> StoreResult<bool> {
+        self.before("renew_review_job").await;
+        self.inner
+            .renew_review_job(id, lease_token, now, lease_for)
+            .await
+    }
+
+    async fn finish_review_job(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        end: ReviewJobEnd,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("finish_review_job").await;
+        self.inner
+            .finish_review_job(id, lease_token, end, now)
+            .await
+    }
+
+    async fn cancel_review_jobs_for_older_heads(
+        &self,
+        repo: &str,
+        number: i64,
+        current_head: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<u64> {
+        self.before("cancel_review_jobs_for_older_heads").await;
+        self.inner
+            .cancel_review_jobs_for_older_heads(repo, number, current_head, now)
+            .await
+    }
+
+    async fn insert_review_receipt(
+        &self,
+        r: &NewReviewReceipt<'_>,
+    ) -> StoreResult<Option<ReviewReceipt>> {
+        self.before("insert_review_receipt").await;
+        self.inner.insert_review_receipt(r).await
+    }
+
+    async fn list_review_receipts(
+        &self,
+        repo: &str,
+        number: i64,
+        head_sha: Option<&str>,
+    ) -> StoreResult<Vec<ReviewReceipt>> {
+        self.before("list_review_receipts").await;
+        self.inner
+            .list_review_receipts(repo, number, head_sha)
+            .await
+    }
+
     async fn prs_by_branch(
         &self,
         repo: &str,

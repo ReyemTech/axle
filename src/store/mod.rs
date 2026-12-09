@@ -30,6 +30,7 @@ mod metrics;
 mod needs_you;
 mod projects;
 mod reservations;
+mod review_jobs;
 mod scopes;
 mod signals;
 mod tasks;
@@ -53,6 +54,7 @@ pub use metrics::*;
 pub use needs_you::*;
 pub use projects::*;
 pub use reservations::*;
+pub use review_jobs::*;
 pub use scopes::{
     DEFAULT_SCOPE_NAME, Isolation, PURGE_ORDER, PURGE_SELF_REFS, PurgeProgress, ScopeKeyKind,
 };
@@ -600,6 +602,70 @@ pub trait Store: Send + Sync {
     /// its base is another task's PR head. Whether the row changed; `false` when no task
     /// holds `url`.
     async fn set_pr_stack_parent(&self, url: &str, task: TaskId, number: i64) -> StoreResult<bool>;
+
+    // ---------------------------------------------------------------- review jobs
+
+    /// Queues a local review of `j.repo` PR `j.number` at `j.head_sha`, idempotent per head:
+    /// when the head already has a queued or leased job, returns that one unchanged.
+    /// `j.exclude_agent` `None` takes the task's claimer. `NotFound("task")` for an unknown
+    /// task.
+    async fn enqueue_review_job(&self, j: &NewReviewJob<'_>) -> StoreResult<ReviewJob>;
+    /// One review job, in any state.
+    async fn review_job(&self, id: uuid::Uuid) -> StoreResult<Option<ReviewJob>>;
+    /// Leases the oldest job that is queued, or leased with `lease_until < now`, and that
+    /// `claimer` may review: not when its agent is the job's `exclude_agent` (or the agent
+    /// that one was merged into), nor when its token is used by a session of either. One
+    /// guarded statement: of two racing claimers, one gets each job. Sets a new lease token,
+    /// `lease_holder` = the claimer's token, `lease_until` = `now + lease_for`, and counts
+    /// the attempt. `None` when nothing is claimable.
+    async fn claim_review_job(
+        &self,
+        claimer: ReviewClaimer,
+        now: OffsetDateTime,
+        lease_for: Duration,
+    ) -> StoreResult<Option<ReviewJob>>;
+    /// Extends the lease to `now + lease_for` while the job is leased under `lease_token`.
+    /// `false` when it is not (finished, cancelled, or taken over).
+    async fn renew_review_job(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        now: OffsetDateTime,
+        lease_for: Duration,
+    ) -> StoreResult<bool>;
+    /// Ends a job leased under `lease_token` as done or failed. `false` when it is not
+    /// leased under that token.
+    async fn finish_review_job(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        end: ReviewJobEnd,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Cancels the queued and leased jobs of `repo` PR `number` whose head is not
+    /// `current_head` (a push replaced them). How many it cancelled.
+    async fn cancel_review_jobs_for_older_heads(
+        &self,
+        repo: &str,
+        number: i64,
+        current_head: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<u64>;
+    /// Appends a receipt for job `r.job_id`, only while it is leased under `r.lease_token`;
+    /// head, base, task, reviewer and token are the job's. `None` (nothing written) when the
+    /// guard does not hold.
+    async fn insert_review_receipt(
+        &self,
+        r: &NewReviewReceipt<'_>,
+    ) -> StoreResult<Option<ReviewReceipt>>;
+    /// The receipts of `repo` PR `number`, of `head_sha` only when given, oldest first.
+    async fn list_review_receipts(
+        &self,
+        repo: &str,
+        number: i64,
+        head_sha: Option<&str>,
+    ) -> StoreResult<Vec<ReviewReceipt>>;
+
     /// The PRs of `repo` (`owner/name`), of any task and state, whose head (`side` Head: a
     /// stacked PR's parents) or base (`side` Base: its children) branch is `branch`. Each
     /// row's `position` / `of` is 1 of 1.
