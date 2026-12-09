@@ -164,6 +164,17 @@ fn by_table(rows: &[(String, ArchiveRow)]) -> BTreeMap<String, Vec<String>> {
 
 async fn seed_store(store: &dyn Store, raw: &RawDb) {
     seed(raw).await;
+    raw.execute(&format!(
+        r#"INSERT INTO process_observations
+           (id, task_id, repo, pr_number, head_sha, observed_at, kind, ci_state, item_count, check_names)
+           VALUES ('01900000-0000-7000-8000-000000001201', '{K1}', 'acme/web', 7, 'abc123',
+                   {}, 'ci', 'failing', 1, '["lint"]'),
+                  ('01900000-0000-7000-8000-000000001202', '{K1}', 'acme/web', 7, 'abc123',
+                   {}, 'review', NULL, 1, NULL)"#,
+        ts(26),
+        ts(27)
+    ))
+    .await;
     for kind in ["TaskChanged", "MessageCreated", "TaskChanged"] {
         store
             .insert_outbox(
@@ -1027,8 +1038,17 @@ async fn check_backfill(raw: &RawDb) {
         ))
         .await
     };
-    assert_eq!(tables.len(), 44, "{tables:?}");
-    for t in &tables {
+    assert_eq!(tables.len(), 45, "{tables:?}");
+    // Process observations start with the first poll under the new schema.
+    assert!(tables.iter().any(|t| t == "process_observations"));
+    assert_eq!(
+        raw.count("SELECT COUNT(*) FROM process_observations").await,
+        0
+    );
+    for t in tables
+        .iter()
+        .filter(|t| t.as_str() != "process_observations")
+    {
         let all = raw.count(&format!("SELECT COUNT(*) FROM {t}")).await;
         assert!(all > 0, "{t}: seed a row");
         let elsewhere = raw

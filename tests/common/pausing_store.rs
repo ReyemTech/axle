@@ -1147,6 +1147,11 @@ impl Store for PausingStore {
 
     // ---- metrics ----
 
+    async fn process_metrics(&self, filter: &ProcessMetricsFilter) -> StoreResult<ProcessMetrics> {
+        self.before("process_metrics").await;
+        self.inner.process_metrics(filter).await
+    }
+
     async fn metrics_counts(
         &self,
         now: OffsetDateTime,

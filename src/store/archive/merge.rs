@@ -285,6 +285,7 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
         ("untracked_prs", "project_id", &["projects"], C),
         ("untracked_prs", "adopted_task", &["tasks"], C),
         ("review_findings", "task_id", &["tasks"], C),
+        ("process_observations", "task_id", &["tasks"], C),
         ("task_stages", "task_id", &["tasks"], C),
         ("task_stages", "signal_id", &["delivery_signals"], C),
         ("delivery_signals", "project_id", &["projects"], C),

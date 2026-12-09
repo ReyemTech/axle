@@ -17,6 +17,7 @@ use super::common::{
     delivery_from, insert_event, insert_message, parse_text, pr_from, prs_of, task_from,
     task_locked, ts, uuid_of,
 };
+use super::process_metrics::{observe_ci, observe_reviews};
 
 /// The project's stored delivery settings.
 async fn delivery_of(
@@ -304,9 +305,11 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(None);
         };
+        // Record the first actual poll even when it matches a pre-existing PR snapshot.
+        observe_ci(&mut tx, in_scope, w).await?;
         let previous = pr.ci_state;
         if previous == w.state && pr.ci_failing == w.failing {
-            tx.rollback().await?;
+            tx.commit().await?;
             return Ok(Some(CiWritten {
                 previous,
                 changed: false,
@@ -383,6 +386,11 @@ impl SqliteStore {
         let rounds = w.rounds.unwrap_or(0);
         let known = ReviewMarks::parse_codex(&codex);
         let merged = merge_commits(&known, &w.codex_commits);
+        // Requests reserve a round before posting it, and can be rolled back. The
+        // metrics count reviewed heads confirmed by this poll.
+        if merged.len() > known.len() {
+            observe_reviews(&mut tx, in_scope, w, &merged[known.len()..]).await?;
+        }
         let mut moved = 0;
         if merged != known {
             moved += sqlx::query(

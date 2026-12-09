@@ -23,6 +23,7 @@ pub mod inbox;
 pub mod markdown;
 pub mod move_grant;
 pub mod needs;
+mod process_metrics;
 pub mod settings;
 pub mod signals;
 pub mod task_page;
@@ -197,6 +198,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/tasks/{id}/card", get(views::card_fragment))
         .route("/ui/history", get(history::history))
         .route("/ui/usage", get(usage::usage_page))
+        .route("/ui/metrics", get(process_metrics::metrics_page))
         .route("/ui/tasks", post(actions::create_task))
         .route("/ui/tasks/{id}", get(task_page::task_page))
         .route("/ui/tasks/{id}/children", get(views::children))

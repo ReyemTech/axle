@@ -1,0 +1,132 @@
+{% extends "base.html" %}
+{% block title %}Process metrics{% endblock %}
+{% block theme %} data-theme="{{ theme }}"{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">Process metrics</h1>
+  <p class="muted">Snapshot <time datetime="{{ report.snapshot_at }}">{{ report.snapshot_at }}</time></p>
+</div>
+<form class="usage-filters" method="get" action="/ui/metrics">
+  <div class="field">
+    <label for="metrics-project">Project</label>
+    <select id="metrics-project" name="project">
+      <option value="all"{% if report.project_id.is_none() %} selected{% endif %}>All projects</option>
+      {% for project in projects %}
+      <option value="{{ project.id }}"{% if self.selected(project.id) %} selected{% endif %}>{{ project.display_name }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="field">
+    <label for="metrics-days">Period</label>
+    <select id="metrics-days" name="days">
+      {% for days in periods %}
+      <option value="{{ days }}"{% if *days == report.days %} selected{% endif %}>Last {{ days }} days</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="field usage-actions"><button type="submit" class="secondary">Apply filters</button></div>
+</form>
+<section aria-labelledby="metrics-stages">
+  <div class="section-head">
+    <h2 id="metrics-stages" class="section-title">Cycle time by stage</h2>
+    <span class="muted">Averages and sample counts</span>
+  </div>
+  <div class="usage-scroll">
+    <table class="usage-table">
+      <thead>
+        <tr>
+          <th scope="col">Interval</th>
+          <th scope="col" class="num">Completed durations</th>
+          <th scope="col" class="num">In-progress age</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for stage in report.stages %}
+        <tr>
+          <th scope="row">{{ stage.label() }}</th>
+          <td class="num">
+            {% if let Some(seconds) = stage.completed.mean_seconds %}
+            <span title="{{ seconds }} seconds">{{ self.age(seconds) }}</span>
+            <span class="muted">({{ stage.completed.samples }})</span>
+            {% else %}<span class="muted">No samples</span>{% endif %}
+          </td>
+          <td class="num">
+            {% if let Some(seconds) = stage.in_progress.mean_seconds %}
+            <span title="{{ seconds }} seconds">{{ self.age(seconds) }}</span>
+            <span class="muted">({{ stage.in_progress.samples }})</span>
+            {% else %}<span class="muted">No samples</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="muted">Completed intervals ended during the selected period. In-progress age includes work that started earlier.</p>
+</section>
+<section aria-labelledby="metrics-reviews">
+  <div class="section-head"><h2 id="metrics-reviews" class="section-title">Review rounds by pull request</h2></div>
+  {% if report.review_rounds.is_empty() %}
+  <p class="empty">No newly observed reviewed heads in this period.</p>
+  {% else %}
+  <div class="usage-scroll">
+    <table class="usage-table">
+      <thead><tr><th scope="col">Pull request</th><th scope="col" class="num">Observed rounds</th></tr></thead>
+      <tbody>
+        {% for row in report.review_rounds %}
+        <tr><th scope="row"><a href="https://github.com/{{ row.repo }}/pull/{{ row.number }}">{{ row.repo }} #{{ row.number }}</a></th><td class="num">{{ row.rounds }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+<section aria-labelledby="metrics-ci">
+  <div class="section-head"><h2 id="metrics-ci" class="section-title">CI failures by check</h2></div>
+  {% if report.ci_causes.is_empty() %}
+  <p class="empty">No failing check names observed in this period.</p>
+  {% else %}
+  <div class="usage-scroll">
+    <table class="usage-table">
+      <thead><tr><th scope="col">Failing check</th><th scope="col" class="num">Observations</th></tr></thead>
+      <tbody>
+        {% for check in report.ci_causes %}
+        <tr><th scope="row">{{ check.name }}</th><td class="num">{{ check.observations }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  <dl class="counters">
+    <div class="counter"><dt class="label">Observed failure episodes</dt><dd class="value">{{ report.flakes.failure_episodes }}</dd></div>
+    <div class="counter"><dt class="label">Passed on the same head SHA</dt><dd class="value">{{ report.flakes.recovered }}</dd></div>
+    <div class="counter"><dt class="label">Episode-level flake rate</dt><dd class="value">{% if let Some(share) = flake_share %}{{ share }}{% else %}No samples{% endif %}</dd></div>
+  </dl>
+  <p class="muted">Episodes are based on Axle observations of the same pull request and head SHA. GitHub rerun counts are unavailable.</p>
+</section>
+<section aria-labelledby="metrics-stalls">
+  <div class="section-head"><h2 id="metrics-stalls" class="section-title">Stalled tasks now</h2><span class="muted">{{ report.stalled_tasks.len() }} tasks</span></div>
+  {% if report.stalled_tasks.is_empty() %}
+  <p class="empty">No stalled tasks at the snapshot.</p>
+  {% else %}
+  <div class="usage-scroll">
+    <table class="usage-table">
+      <thead><tr><th scope="col">Task</th><th scope="col">Project</th><th scope="col" class="num">Idle age</th><th scope="col" class="num">Stall threshold</th></tr></thead>
+      <tbody>
+        {% for task in report.stalled_tasks %}
+        <tr>
+          <th scope="row"><a href="/ui/tasks/{{ task.task_id }}">{{ task.title }}</a></th>
+          <td>{{ self.project_name(task.project_id) }}</td>
+          <td class="num" title="Last activity {{ task.last_activity_at }}">{{ self.age(task.idle_seconds) }}</td>
+          <td class="num">{{ task.threshold_minutes }}m</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  <dl class="counters">
+    <div class="counter"><dt class="label">Refused wakes in retained logs</dt><dd class="value">{{ report.refused_wakes }}</dd></div>
+  </dl>
+  <p class="muted">The stall snapshot uses current project settings. Refused wakes are counted over the selected period.</p>
+</section>
+{% endblock %}

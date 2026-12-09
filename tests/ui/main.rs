@@ -42,6 +42,7 @@ mod machines;
 mod markdown;
 mod needs;
 mod plan_gate;
+mod process_metrics;
 mod project_delivery;
 mod requests;
 mod reservations;

@@ -1242,6 +1242,11 @@ impl Store for MeteredStore {
 
     // ---- metrics ----
 
+    async fn process_metrics(&self, filter: &ProcessMetricsFilter) -> StoreResult<ProcessMetrics> {
+        self.timed("process_metrics", self.inner.process_metrics(filter))
+            .await
+    }
+
     async fn metrics_counts(
         &self,
         now: OffsetDateTime,
