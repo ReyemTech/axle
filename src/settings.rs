@@ -175,6 +175,8 @@ pub const CURRENCIES: &[&str] = &["USD"];
 pub const SEVERITIES: &[&str] = &["P1", "P2", "P3"];
 /// `review.local_reviewer`: `auto` picks the other vendor first.
 pub const LOCAL_REVIEWERS: &[&str] = &["auto", "codex", "claude"];
+/// `delivery.write_credential`.
+pub const WRITE_CREDENTIALS: &[&str] = &["app", "pat"];
 pub const IMPORTANCES: &[&str] = &["normal", "high", "urgent"];
 /// `work.autonomy`, each mode including the ones before it.
 pub const AUTONOMY_MODES: &[&str] = &["off", "resume", "pickup", "chain"];
@@ -188,7 +190,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 34] = [
+pub static KEYS: [KeySpec; 35] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -322,6 +324,17 @@ pub static KEYS: [KeySpec; 34] = [
         per_project: true,
         enforced: true,
         default: || json!(true),
+    },
+    KeySpec {
+        key: "delivery.write_credential",
+        label: "Write credential",
+        help: "Which GitHub credential writes and merges in this project's repository: app \
+               uses the GitHub App when it is installed there, else a token; pat always uses \
+               a token (for branch rules that let only named people merge).",
+        kind: Kind::Choice(WRITE_CREDENTIALS),
+        per_project: true,
+        enforced: true,
+        default: || json!("app"),
     },
     KeySpec {
         key: "work.auto_start_peer_requests",
@@ -957,6 +970,16 @@ impl Effective {
             .unwrap_or(true)
     }
 
+    /// `delivery.write_credential`: `app` (the GitHub App where installed) or `pat`.
+    pub fn write_credential(&self) -> &'static str {
+        let v = self.value("delivery.write_credential");
+        WRITE_CREDENTIALS
+            .iter()
+            .copied()
+            .find(|w| v.as_str() == Some(*w))
+            .unwrap_or("app")
+    }
+
     /// `work.stall_minutes`.
     pub fn stall_minutes(&self) -> i64 {
         self.value("work.stall_minutes").as_i64().unwrap_or(30)
@@ -1117,6 +1140,28 @@ mod tests {
             updated_at: time::macros::datetime!(2026-11-28 9:00 UTC),
             updated_by: "human".into(),
         }
+    }
+
+    #[test]
+    fn write_credential_setting() {
+        assert_eq!(Effective::defaults().write_credential(), "app");
+        let project = SettingScope::Project(ProjectId::new());
+        assert!(check(project, "delivery.write_credential", &json!("pat")).is_ok());
+        assert!(
+            check(
+                SettingScope::User,
+                "delivery.write_credential",
+                &json!("app")
+            )
+            .is_ok()
+        );
+        assert!(check(project, "delivery.write_credential", &json!("auto")).is_err());
+        assert!(check(project, "delivery.write_credential", &json!(true)).is_err());
+        let rows = [row("delivery.write_credential", json!("pat"))];
+        assert_eq!(
+            Effective::resolve(&[], Some(&rows)).write_credential(),
+            "pat"
+        );
     }
 
     #[test]

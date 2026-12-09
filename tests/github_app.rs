@@ -20,21 +20,8 @@ use time::{Duration, OffsetDateTime};
 
 const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
 
-fn pem() -> String {
-    let b64 = include_str!("fixtures/github_app_key_pkcs1.b64").trim();
-    let lines: Vec<&str> = b64
-        .as_bytes()
-        .chunks(64)
-        .map(|c| std::str::from_utf8(c).unwrap())
-        .collect();
-    format!(
-        "-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\n",
-        lines.join("\n")
-    )
-}
-
 fn app() -> AppSecrets {
-    AppSecrets::new("123".into(), &pem(), None).unwrap()
+    common::app_key::test_app("123")
 }
 
 fn claims_of(authorization: &str) -> serde_json::Value {

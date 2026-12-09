@@ -13,6 +13,7 @@ pub mod credentials;
 pub mod findings;
 pub mod permissions;
 pub mod poller;
+pub mod resolver;
 
 use std::time::Duration;
 
