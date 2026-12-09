@@ -1891,4 +1891,36 @@ impl Store for PausingStore {
         self.before("consume_handoff").await;
         self.inner.consume_handoff(id, to, now).await
     }
+
+    async fn enqueue_engine_work(&self, w: &NewEngineWork<'_>) -> StoreResult<EngineWork> {
+        self.before("enqueue_engine_work").await;
+        self.inner.enqueue_engine_work(w).await
+    }
+
+    async fn claim_engine_work(
+        &self,
+        now: OffsetDateTime,
+        lease_for: Duration,
+    ) -> StoreResult<Option<EngineWork>> {
+        self.before("claim_engine_work").await;
+        self.inner.claim_engine_work(now, lease_for).await
+    }
+
+    async fn finish_engine_work(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        end: WorkEnd<'_>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("finish_engine_work").await;
+        self.inner
+            .finish_engine_work(id, lease_token, end, now)
+            .await
+    }
+
+    async fn engine_work(&self, key: &PrKey) -> StoreResult<Option<EngineWork>> {
+        self.before("engine_work").await;
+        self.inner.engine_work(key).await
+    }
 }

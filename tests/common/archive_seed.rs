@@ -27,6 +27,9 @@ pub const HF1: &str = "01900000-0000-7000-8000-000000000f01";
 pub const HF2: &str = "01900000-0000-7000-8000-000000000f02";
 pub const RJ1: &str = "01900000-0000-7000-8000-000000001c01";
 pub const RR1: &str = "01900000-0000-7000-8000-000000001c02";
+pub const EW1: &str = "01900000-0000-7000-8000-000000001d01";
+pub const EM1: &str = "01900000-0000-7000-8000-000000001d02";
+pub const EA1: &str = "01900000-0000-7000-8000-000000001d03";
 
 pub fn ts(min: u32) -> String {
     format!("'2026-11-27T09:{min:02}:00.123456Z'")
@@ -471,6 +474,35 @@ pub async fn seed_later(raw: &RawDb) {
              created_at) VALUES ('{RR1}', '{RJ1}', '{K3}', 'acme/web', 12, 'def', 'abc', \
              'codex', 'codex 0.50.0', '{TK1}', 'mac', '[]', NULL, TRUE, {})",
             ts(31)
+        ),
+        format!(
+            "INSERT INTO engine_work (id, forge, host, repo_path, number, reason, state, \
+             not_before, attempts, requeue, created_at, updated_at) VALUES ('{EW1}', 'github', \
+             'github.com', 'acme/web', 12, 'reconcile', 'queued', {}, 0, FALSE, {}, {})",
+            ts(32),
+            ts(32),
+            ts(32)
+        ),
+        format!(
+            "INSERT INTO pr_snapshots (forge, host, repo_path, number, head_sha, base_sha, \
+             state, draft, ci, merge_state, snapshot, credential, taken_at) VALUES ('github', \
+             'github.com', 'acme/web', 12, 'def', 'abc', 'open', FALSE, 'passing', 'clean', \
+             '{{}}', 'env:AXL_GITHUB_TOKEN', {})",
+            ts(33)
+        ),
+        format!(
+            "INSERT INTO engine_marks (id, forge, host, repo_path, number, head_sha, rule, \
+             detail, created_at) VALUES ('{EM1}', 'github', 'github.com', 'acme/web', 12, \
+             'def', 'rule', '{{}}', {})",
+            ts(34)
+        ),
+        format!(
+            "INSERT INTO engine_actions (id, forge, host, repo_path, number, head_sha, rule, \
+             decision, reason, mode, outcome, detail, first_seen_at, last_seen_at, seen_count) \
+             VALUES ('{EA1}', 'github', 'github.com', 'acme/web', 12, 'def', 'rule', 'skip', \
+             'nothing to do', 'shadow', 'skipped', '{{}}', {}, {}, 1)",
+            ts(35),
+            ts(35)
         ),
     ] {
         raw.execute(&s).await;

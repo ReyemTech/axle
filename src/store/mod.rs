@@ -20,6 +20,7 @@ mod auth;
 mod autonomy;
 mod delegations;
 mod delivery;
+mod engine;
 mod github;
 mod handoffs;
 mod hosts;
@@ -45,6 +46,7 @@ pub use auth::*;
 pub use autonomy::*;
 pub use delegations::*;
 pub use delivery::*;
+pub use engine::*;
 pub use github::*;
 pub use handoffs::*;
 pub use hosts::*;
@@ -1652,6 +1654,35 @@ pub trait Store: Send + Sync {
         plan: &archive::ImportPlan,
         source: &mut dyn archive::ArchiveSource,
     ) -> StoreResult<archive::ImportOutcome>;
+
+    // ---------------------------------------------------------------- delivery engine
+
+    /// Queues `w.key`, deduped on the key. A new key inserts a queued row. An existing queued
+    /// row: a `Nudge` sets `not_before = min(old, new)` and `reason = nudge`; a `Reconcile`
+    /// changes nothing. An existing leased row: sets `requeue = true` (a nudge also lowers
+    /// `not_before`). Returns the row.
+    async fn enqueue_engine_work(&self, w: &NewEngineWork<'_>) -> StoreResult<EngineWork>;
+    /// One guarded statement: leases the row with the smallest `not_before` that is queued
+    /// with `not_before <= now`, or leased with `lease_until < now`. Sets a new lease token and
+    /// `lease_until = now + lease_for`. `None` when nothing is due.
+    async fn claim_engine_work(
+        &self,
+        now: OffsetDateTime,
+        lease_for: Duration,
+    ) -> StoreResult<Option<EngineWork>>;
+    /// Ends a row leased under `lease_token`. `Done` without `requeue` deletes the row; `Done`
+    /// with `requeue` queues it again (`requeue = false`, `attempts = 0`, errors cleared);
+    /// `Retry` queues it with `attempts + 1`, the new `not_before` and the error columns,
+    /// `requeue = false`. `false` when the row is not leased under that token.
+    async fn finish_engine_work(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        end: WorkEnd<'_>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// The queue row of `key`, if any.
+    async fn engine_work(&self, key: &PrKey) -> StoreResult<Option<EngineWork>>;
 }
 
 /// Connects to the configured backend and runs its migrations.

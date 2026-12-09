@@ -43,6 +43,7 @@ mod autonomy;
 mod delegations;
 mod delivery;
 mod done_ack;
+mod engine;
 mod events;
 mod github;
 mod handoffs;
@@ -1649,6 +1650,35 @@ impl Store for PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<super::Handoff>> {
         PostgresStore::consume_handoff(self, id, to, now).await
+    }
+
+    async fn enqueue_engine_work(
+        &self,
+        w: &super::NewEngineWork<'_>,
+    ) -> StoreResult<super::EngineWork> {
+        PostgresStore::enqueue_engine_work(self, w).await
+    }
+
+    async fn claim_engine_work(
+        &self,
+        now: OffsetDateTime,
+        lease_for: Duration,
+    ) -> StoreResult<Option<super::EngineWork>> {
+        PostgresStore::claim_engine_work(self, now, lease_for).await
+    }
+
+    async fn finish_engine_work(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        end: super::WorkEnd<'_>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::finish_engine_work(self, id, lease_token, end, now).await
+    }
+
+    async fn engine_work(&self, key: &super::PrKey) -> StoreResult<Option<super::EngineWork>> {
+        PostgresStore::engine_work(self, key).await
     }
 }
 
