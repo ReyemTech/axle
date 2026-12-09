@@ -1525,3 +1525,85 @@ async fn an_auto_merge_whose_pr_changed_under_the_lock_merges_nothing() {
     let body: Value = serde_json::from_str(&puts[0].body).unwrap();
     assert_eq!(body["sha"], "bb1");
 }
+
+#[tokio::test]
+async fn an_auto_merge_reconciles_only_its_own_pending_request_and_never_resubmits() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    f.allow(true).await;
+    let uuid = "00000000-0000-4000-8000-000000000791";
+    let result = format!("{MERGE}/{uuid}");
+    f.github(
+        "aa1",
+        "clean",
+        StubResponse::json(202, json!({ "uuid": uuid })),
+    );
+    f.stub.get(
+        &result,
+        vec![
+            StubResponse::ok(json!({ "status": "pending" })),
+            StubResponse::ok(json!({ "status": "merged", "details": { "sha": "abc123" } })),
+        ],
+    );
+    // A merge request for #12 at `aa1` is pending.
+    assert!(matches!(
+        f.submit(&t).await.unwrap(),
+        MergeOutcome::Pending { number: 12, .. }
+    ));
+    assert_eq!(f.puts().len(), 1);
+    f.stub.clear();
+
+    // The gate passed for another head of #12: the pending request is not its own.
+    let r = f
+        .state
+        .delivery
+        .merge_pr(t.id, f.state.merger.as_deref(), auto(12, "bb2"))
+        .await;
+    assert!(matches!(r, Err(MergeError::Moved)), "{r:?}");
+    // Nor for another PR.
+    let r = f
+        .state
+        .delivery
+        .merge_pr(t.id, f.state.merger.as_deref(), auto(13, "aa1"))
+        .await;
+    assert!(matches!(r, Err(MergeError::Moved)), "{r:?}");
+    assert!(f.stub.requests().is_empty(), "{:?}", f.stub.requests());
+    assert!(f.store.pending_pr_merge(t.id).await.unwrap().is_some());
+    let kinds: Vec<TaskEventKind> = f
+        .store
+        .task_events(t.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| e.kind)
+        .collect();
+    assert!(
+        !kinds.contains(&TaskEventKind::AutoMerged)
+            && !kinds.contains(&TaskEventKind::MergedFromUi),
+        "{kinds:?}"
+    );
+
+    // For its own PR and head it is reconciled, never submitted again.
+    f.stub.get(
+        &result,
+        vec![StubResponse::ok(
+            json!({ "status": "merged", "details": { "sha": "abc123" } }),
+        )],
+    );
+    let r = f
+        .state
+        .delivery
+        .merge_pr(t.id, f.state.merger.as_deref(), auto(12, "aa1"))
+        .await;
+    assert!(
+        matches!(r, Ok(MergeOutcome::Merged(ref m)) if m.number == 12),
+        "{r:?}"
+    );
+    assert!(f.puts().is_empty(), "never resubmitted: {:?}", f.puts());
+    assert!(
+        f.stub
+            .requests()
+            .iter()
+            .any(|r| r.method == "GET" && r.path_and_query == result)
+    );
+}

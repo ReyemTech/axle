@@ -207,10 +207,10 @@ impl MergeCaller {
         matches!(self, Self::Auto { .. })
     }
 
-    /// Whether `pr` (with a merge request `pending` on it, or none) is the PR this caller may
-    /// merge: any for the UI; for the poller, the PR and head its gate passed. A pending
-    /// request already carries the head GitHub was asked to merge.
-    fn allows(&self, pr: &TaskPr, pending: bool) -> bool {
+    /// Whether `pr` (with the merge request `pending` on it, or none) is the PR this caller
+    /// may merge: any for the UI; for the poller, the PR and head its gate passed, and a
+    /// pending request only when it was submitted for that PR at that head.
+    fn allows(&self, pr: &TaskPr, pending: Option<&PendingPrMerge>) -> bool {
         match self {
             Self::Ui => true,
             Self::Auto {
@@ -219,13 +219,14 @@ impl MergeCaller {
                 head_sha,
                 ..
             } => {
+                let head = match pending {
+                    Some(p) if p.pr_url != pr.url => return false,
+                    Some(p) => Some(p.head_sha.as_str()),
+                    None => pr.head_sha.as_deref(),
+                };
                 pr.repo.eq_ignore_ascii_case(repo)
                     && pr.number == Some(*number)
-                    && (pending
-                        || pr
-                            .head_sha
-                            .as_deref()
-                            .is_some_and(|h| h.eq_ignore_ascii_case(head_sha)))
+                    && head.is_some_and(|h| h.eq_ignore_ascii_case(head_sha))
             }
         }
     }
@@ -389,8 +390,10 @@ impl DeliveryService {
             .ok_or(MergeError::NoPr)?;
         // A merge finished while this waited for the lock selects the stack's next PR: the
         // poller's gate passed for another PR or head, so this one is gated again next poll.
-        // The merge request then sends that head as `sha`, so GitHub refuses any other.
-        if !caller.allows(&pr, pending.is_some()) {
+        // The merge request then sends that head as `sha`, so GitHub refuses any other. A
+        // pending request is only reconciled, never submitted again, and only for the PR and
+        // head it was submitted for.
+        if !caller.allows(&pr, pending.as_ref()) {
             return Err(MergeError::Moved);
         }
         let (Some(number), Some(repo)) = (pr.number, RepoRef::parse(&pr.repo)) else {
