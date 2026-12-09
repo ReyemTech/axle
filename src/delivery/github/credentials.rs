@@ -1,14 +1,16 @@
 //! The one seam through which code reaches GitHub credentials.
 //!
-//! v1 ships `StaticToken` (the `AXL_GITHUB_TOKEN` variable, the same token for every repo).
-//! A GitHub App installation or a user's OAuth grant can replace it later: each only needs
-//! the per-repo, per-purpose lookup of `GithubCredentials::token_for`.
+//! A provider answers per repo and purpose (`GithubCredentials::token_for`), and says which
+//! credential answered (`resolve`, `source_for`) so errors, logs and the engine's
+//! per-credential limits can name it. `PurposeTokens` is the env pair (`AXL_GITHUB_TOKEN`,
+//! `AXL_GITHUB_MERGE_TOKEN`); `StaticToken` one token for everything (tests, embedders).
 
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
+use uuid::Uuid;
 
 use crate::delivery::links::RepoRef;
 
@@ -45,10 +47,141 @@ pub enum TokenPurpose {
     Merge,
 }
 
-#[derive(Debug, thiserror::Error)]
+impl TokenPurpose {
+    /// `read` or `merge`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Merge => "merge",
+        }
+    }
+}
+
+/// Which credential answered a request. Built from ids, purposes and variable names only,
+/// never from token text.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CredentialSource {
+    /// A GitHub App installation token.
+    App {
+        installation_id: i64,
+        account: String,
+    },
+    /// A token stored (sealed) in `forge_credentials`.
+    StoredPat {
+        id: Uuid,
+        purpose: TokenPurpose,
+        last4: String,
+    },
+    /// An env token: `AXL_GITHUB_TOKEN` or `AXL_GITHUB_MERGE_TOKEN`.
+    Env { var: &'static str },
+    /// `StaticToken`: one configured token (tests, embedders).
+    Static,
+}
+
+impl CredentialSource {
+    /// A stable, secret-free key: `app:installation/7`, `pat:stored/read/<first 8 of id>`,
+    /// `env:AXL_GITHUB_TOKEN`, `static`. It keys the engine's per-credential lanes and fills
+    /// `pr_snapshots.credential`.
+    pub fn label(&self) -> String {
+        match self {
+            Self::App {
+                installation_id, ..
+            } => format!("app:installation/{installation_id}"),
+            Self::StoredPat { id, purpose, .. } => {
+                let id = id.simple().to_string();
+                format!("pat:stored/{}/{}", purpose.as_str(), &id[..8])
+            }
+            Self::Env { var } => format!("env:{var}"),
+            Self::Static => "static".to_string(),
+        }
+    }
+
+    /// The credential's name at the start of an error: `App`, `Stored read token`,
+    /// `AXL_GITHUB_TOKEN`, `Token`.
+    pub fn short(&self) -> String {
+        match self {
+            Self::App { .. } => "App".to_string(),
+            Self::StoredPat { purpose, .. } => format!("Stored {} token", purpose.as_str()),
+            Self::Env { var } => (*var).to_string(),
+            Self::Static => "Token".to_string(),
+        }
+    }
+
+    /// The credential in a sentence: `GitHub App installation 7 (acme)`,
+    /// `stored read token …abcd`, `AXL_GITHUB_TOKEN`, `the configured token`.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::App {
+                installation_id,
+                account,
+            } => format!("GitHub App installation {installation_id} ({account})"),
+            Self::StoredPat { purpose, last4, .. } => {
+                format!("stored {} token …{last4}", purpose.as_str())
+            }
+            Self::Env { var } => (*var).to_string(),
+            Self::Static => "the configured token".to_string(),
+        }
+    }
+}
+
+/// A token and the credential it came from.
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub token: SecretToken,
+    pub source: CredentialSource,
+}
+
+/// Why the chosen credential could not be used, named so the owner can act on it. The
+/// resolver never tries another credential after one of these.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CredentialError {
     #[error("GitHub credentials are unavailable")]
     Unavailable,
+    #[error("{what} is stored, but AXL_SECRET_KEY is not set")]
+    NoSecretKey { what: String },
+    #[error("{what} was stored under key {key_id}; AXL_SECRET_KEY is another key: store it again")]
+    KeyMismatch { what: String, key_id: String },
+    #[error("{what} does not open: store it again")]
+    Corrupt { what: String },
+    #[error("GitHub rejected {what}; store a new one{}", .reason.as_ref().map(|r| format!(" ({r})")).unwrap_or_default())]
+    Invalid {
+        what: String,
+        reason: Option<String>,
+    },
+    #[error("the GitHub App private key is not a usable RSA key")]
+    AppKey,
+    #[error("GitHub rejected the App's signed token: check the App ID and private key")]
+    AppAuth,
+    #[error("the GitHub App installation {installation_id} ({account}) is suspended")]
+    InstallationSuspended {
+        installation_id: i64,
+        account: String,
+    },
+    #[error("the GitHub App installation {installation_id} ({account}) no longer exists")]
+    InstallationMissing {
+        installation_id: i64,
+        account: String,
+    },
+    #[error("could not get a GitHub App installation token ({0})")]
+    Mint(String),
+}
+
+impl CredentialError {
+    /// The stable word for logs, work rows and metrics.
+    pub fn class(&self) -> &'static str {
+        match self {
+            Self::Unavailable => "credentials_unavailable",
+            Self::NoSecretKey { .. } => "no_secret_key",
+            Self::KeyMismatch { .. } => "key_mismatch",
+            Self::Corrupt { .. } => "credential_corrupt",
+            Self::Invalid { .. } => "invalid_credential",
+            Self::AppKey => "app_key_invalid",
+            Self::AppAuth => "app_auth_failed",
+            Self::InstallationSuspended { .. } => "installation_suspended",
+            Self::InstallationMissing { .. } => "installation_missing",
+            Self::Mint(_) => "token_mint_failed",
+        }
+    }
 }
 
 #[async_trait]
@@ -60,6 +193,31 @@ pub trait GithubCredentials: Send + Sync {
         repo: &RepoRef,
         purpose: TokenPurpose,
     ) -> Result<Option<SecretToken>, CredentialError>;
+
+    /// The token and the credential it came from. The default names it `Static`.
+    async fn resolve(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+    ) -> Result<Option<Resolved>, CredentialError> {
+        Ok(self.token_for(repo, purpose).await?.map(|token| Resolved {
+            token,
+            source: CredentialSource::Static,
+        }))
+    }
+
+    /// Which credential `resolve` would use, without minting or opening one where the
+    /// provider can tell. The default resolves.
+    async fn source_for(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+    ) -> Result<Option<CredentialSource>, CredentialError> {
+        Ok(self.resolve(repo, purpose).await?.map(|r| r.source))
+    }
+
+    /// GitHub answered 401 to a request made with `source`. The default does nothing.
+    async fn report_unauthorized(&self, _source: &CredentialSource) {}
 }
 
 /// One token per purpose, the same for every repo: `AXL_GITHUB_TOKEN` reads,
@@ -82,6 +240,38 @@ impl GithubCredentials for PurposeTokens {
             TokenPurpose::Read => self.read.clone(),
             TokenPurpose::Merge => self.merge.clone(),
         })
+    }
+
+    async fn resolve(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+    ) -> Result<Option<Resolved>, CredentialError> {
+        let token = self.token_for(repo, purpose).await?;
+        Ok(token.map(|token| Resolved {
+            token,
+            source: Self::source(purpose),
+        }))
+    }
+
+    async fn source_for(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+    ) -> Result<Option<CredentialSource>, CredentialError> {
+        let token = self.token_for(repo, purpose).await?;
+        Ok(token.map(|_| Self::source(purpose)))
+    }
+}
+
+impl PurposeTokens {
+    fn source(purpose: TokenPurpose) -> CredentialSource {
+        CredentialSource::Env {
+            var: match purpose {
+                TokenPurpose::Read => "AXL_GITHUB_TOKEN",
+                TokenPurpose::Merge => "AXL_GITHUB_MERGE_TOKEN",
+            },
+        }
     }
 }
 
@@ -122,12 +312,50 @@ impl GithubCredentials for ByPurpose {
         repo: &RepoRef,
         purpose: TokenPurpose,
     ) -> Result<Option<SecretToken>, CredentialError> {
+        match self.provider(purpose) {
+            Some(p) => p.token_for(repo, purpose).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn resolve(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+    ) -> Result<Option<Resolved>, CredentialError> {
+        match self.provider(purpose) {
+            Some(p) => p.resolve(repo, purpose).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn source_for(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+    ) -> Result<Option<CredentialSource>, CredentialError> {
+        match self.provider(purpose) {
+            Some(p) => p.source_for(repo, purpose).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn report_unauthorized(&self, source: &CredentialSource) {
+        // A source names its provider's credential; tell both (each ignores what is not its).
+        self.0.read.report_unauthorized(source).await;
+        if let Some(merge) = &self.0.merge
+            && !Arc::ptr_eq(merge, &self.0.read)
+        {
+            merge.report_unauthorized(source).await;
+        }
+    }
+}
+
+impl ByPurpose {
+    fn provider(&self, purpose: TokenPurpose) -> Option<&Arc<dyn GithubCredentials>> {
         match purpose {
-            TokenPurpose::Read => self.0.read.token_for(repo, purpose).await,
-            TokenPurpose::Merge => match &self.0.merge {
-                Some(merge) => merge.token_for(repo, purpose).await,
-                None => Ok(None),
-            },
+            TokenPurpose::Read => Some(&self.0.read),
+            TokenPurpose::Merge => self.0.merge.as_ref(),
         }
     }
 }
@@ -210,5 +438,206 @@ mod tests {
         });
         let w = both.token_for(&repo, TokenPurpose::Merge).await.unwrap();
         assert_eq!(w.unwrap().expose(), "w");
+    }
+
+    #[test]
+    fn source_labels_are_secret_free() {
+        let id = Uuid::parse_str("01900000-0000-7000-8000-000000001e03").unwrap();
+        let app = CredentialSource::App {
+            installation_id: 7,
+            account: "acme".into(),
+        };
+        let pat = CredentialSource::StoredPat {
+            id,
+            purpose: TokenPurpose::Read,
+            last4: "abcd".into(),
+        };
+        let env = CredentialSource::Env {
+            var: "AXL_GITHUB_TOKEN",
+        };
+        assert_eq!(app.label(), "app:installation/7");
+        assert_eq!(pat.label(), "pat:stored/read/01900000");
+        assert!(!pat.label().contains("abcd"));
+        assert_eq!(env.label(), "env:AXL_GITHUB_TOKEN");
+        assert_eq!(CredentialSource::Static.label(), "static");
+        assert_eq!(app.short(), "App");
+        assert_eq!(pat.short(), "Stored read token");
+        assert_eq!(env.short(), "AXL_GITHUB_TOKEN");
+        assert_eq!(CredentialSource::Static.short(), "Token");
+        assert_eq!(app.describe(), "GitHub App installation 7 (acme)");
+        assert_eq!(pat.describe(), "stored read token …abcd");
+        let merge = CredentialSource::StoredPat {
+            id,
+            purpose: TokenPurpose::Merge,
+            last4: "wxyz".into(),
+        };
+        assert_eq!(merge.label(), "pat:stored/merge/01900000");
+        assert_eq!(merge.describe(), "stored merge token …wxyz");
+    }
+
+    #[tokio::test]
+    async fn purpose_tokens_resolve_with_env_sources() {
+        let repo = RepoRef::parse("acme/web").unwrap();
+        let tokens = PurposeTokens {
+            read: Some(SecretToken::new("r".into())),
+            merge: Some(SecretToken::new("w".into())),
+        };
+        let r = tokens
+            .resolve(&repo, TokenPurpose::Read)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.token.expose(), "r");
+        assert_eq!(
+            r.source,
+            CredentialSource::Env {
+                var: "AXL_GITHUB_TOKEN"
+            }
+        );
+        let w = tokens.source_for(&repo, TokenPurpose::Merge).await.unwrap();
+        assert_eq!(
+            w,
+            Some(CredentialSource::Env {
+                var: "AXL_GITHUB_MERGE_TOKEN"
+            })
+        );
+        let read_only = PurposeTokens {
+            merge: None,
+            ..tokens
+        };
+        assert!(
+            read_only
+                .resolve(&repo, TokenPurpose::Merge)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn by_purpose_keeps_sources() {
+        let repo = RepoRef::parse("acme/web").unwrap();
+        let env: Arc<dyn GithubCredentials> = Arc::new(PurposeTokens {
+            read: Some(SecretToken::new("r".into())),
+            merge: Some(SecretToken::new("w".into())),
+        });
+        let both = ByPurpose(GithubProviders {
+            read: env.clone(),
+            merge: Some(env),
+        });
+        let r = both
+            .resolve(&repo, TokenPurpose::Read)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.source.label(), "env:AXL_GITHUB_TOKEN");
+        let w = both.source_for(&repo, TokenPurpose::Merge).await.unwrap();
+        assert_eq!(w.unwrap().label(), "env:AXL_GITHUB_MERGE_TOKEN");
+    }
+
+    #[tokio::test]
+    async fn static_token_source_is_static() {
+        let repo = RepoRef::parse("acme/web").unwrap();
+        let creds = StaticToken(Some(SecretToken::new("t0k".into())));
+        let r = creds
+            .resolve(&repo, TokenPurpose::Read)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.source, CredentialSource::Static);
+        assert_eq!(r.token.expose(), "t0k");
+        assert!(
+            StaticToken(None)
+                .source_for(&repo, TokenPurpose::Read)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn credential_error_classes() {
+        let what = || "stored read token …abcd".to_string();
+        let cases = [
+            (CredentialError::Unavailable, "credentials_unavailable"),
+            (
+                CredentialError::NoSecretKey { what: what() },
+                "no_secret_key",
+            ),
+            (
+                CredentialError::KeyMismatch {
+                    what: what(),
+                    key_id: "1a2b3c4d".into(),
+                },
+                "key_mismatch",
+            ),
+            (
+                CredentialError::Corrupt { what: what() },
+                "credential_corrupt",
+            ),
+            (
+                CredentialError::Invalid {
+                    what: what(),
+                    reason: None,
+                },
+                "invalid_credential",
+            ),
+            (CredentialError::AppKey, "app_key_invalid"),
+            (CredentialError::AppAuth, "app_auth_failed"),
+            (
+                CredentialError::InstallationSuspended {
+                    installation_id: 7,
+                    account: "acme".into(),
+                },
+                "installation_suspended",
+            ),
+            (
+                CredentialError::InstallationMissing {
+                    installation_id: 7,
+                    account: "acme".into(),
+                },
+                "installation_missing",
+            ),
+            (
+                CredentialError::Mint("HTTP 502".into()),
+                "token_mint_failed",
+            ),
+        ];
+        for (err, class) in cases {
+            assert_eq!(err.class(), class, "{err}");
+        }
+    }
+
+    #[test]
+    fn errors_name_the_credential() {
+        let err = CredentialError::KeyMismatch {
+            what: "stored read token …abcd".into(),
+            key_id: "1a2b3c4d".into(),
+        };
+        let text = err.to_string();
+        assert!(text.contains("stored read token …abcd"), "{text}");
+        assert!(text.contains("key 1a2b3c4d"), "{text}");
+        assert!(text.contains("AXL_SECRET_KEY"), "{text}");
+        let no_key = CredentialError::NoSecretKey {
+            what: "stored read token …abcd".into(),
+        }
+        .to_string();
+        assert!(no_key.contains("AXL_SECRET_KEY is not set"), "{no_key}");
+        let suspended = CredentialError::InstallationSuspended {
+            installation_id: 7,
+            account: "acme".into(),
+        }
+        .to_string();
+        assert!(suspended.contains("installation 7 (acme)"), "{suspended}");
+        let invalid = CredentialError::Invalid {
+            what: "stored merge token …wxyz".into(),
+            reason: Some("GitHub answered 401".into()),
+        }
+        .to_string();
+        assert!(
+            invalid.contains("GitHub rejected stored merge token …wxyz"),
+            "{invalid}"
+        );
+        assert!(invalid.contains("GitHub answered 401"), "{invalid}");
     }
 }

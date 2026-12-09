@@ -10,6 +10,7 @@ pub mod client;
 pub mod contain;
 pub mod credentials;
 pub mod findings;
+pub mod permissions;
 pub mod poller;
 
 use std::time::Duration;
