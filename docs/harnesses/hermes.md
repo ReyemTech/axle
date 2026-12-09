@@ -19,9 +19,12 @@ workspace in Hermes' `state.db`. If the session id or workspace is missing or un
 hook returns no context. It never asks the model to provide identity values.
 
 At the beginning of a turn, Axle adds a short preview of unread messages to the user
-message. This hook does not provide an Axle MCP tool connection, so the full inbox is not
-available through Hermes' shared gateway. Hermes hooks cannot wake an idle session; mail
-waits for the next turn. The hook fails open if Axle is unavailable.
+message. A private per-conversation cursor lets later turns continue beyond the first 100
+messages; it advances only through the contiguous messages actually included in hook output.
+High and urgent messages beyond the current page may be surfaced early without skipping
+ordinary messages. This hook does not provide an Axle MCP tool connection, so the full inbox
+is not available through Hermes' shared gateway. Hermes hooks cannot wake an idle session;
+mail waits for the next turn. The hook fails open if Axle is unavailable.
 
 To remove the hook, run `axl uninstall --harness hermes` with the same `HERMES_HOME` value
 used during installation.
