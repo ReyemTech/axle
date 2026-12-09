@@ -3,16 +3,17 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Each GitHub request picks its credential per (scope, repo, purpose) in a fixed
-order: a GitHub App installation token, then a stored PAT encrypted with `AXL_SECRETS_KEY`,
-then the env PATs. If the chosen credential fails, the request fails with that
+order: a GitHub App installation token, then a stored PAT sealed with `AXL_SECRET_KEY`, then
+the env PATs. If the chosen credential fails, the request fails with that
 credential's error, named, and the next one is never tried. The engine, the old poller and
 **Merge PR** all resolve credentials this way.
 
 **Architecture:** There are two new scoped tables behind a new store area, `forge`.
 `forge_accounts` holds App installations bound to a scope (not secret). `forge_credentials`
-holds encrypted PATs and the App's own secrets. A neutral `delivery::secrets` module does
-AES-256-GCM with a `key_id`, and `delivery::install_state` signs the hosted install
-`state`. On the GitHub side, `github::app` mints installation tokens from an RS256 JWT and
+holds sealed PATs and the App's own secrets. They are sealed with the existing
+`delivery::seal` (XChaCha20-Poly1305 under `AXL_SECRET_KEY`, the key that already seals
+delivery webhook secrets; owner decision A, 2026-12-09), which gains a `key_id` and
+credential AAD. `delivery::install_state` signs the hosted install `state`. On the GitHub side, `github::app` mints installation tokens from an RS256 JWT and
 caches them, and `github::resolver::CredentialResolver` implements the existing
 `GithubCredentials` seam. That trait gains `resolve` and `source_for`, which return the
 token together with a `CredentialSource` that names it. `AppState::new` installs the
@@ -22,9 +23,10 @@ credential. `service::forge_credentials` stores, revokes and syncs credentials. 
 onboarding CLI (DE 6/8) and the webhook and install-callback routes (DE 5/8) will call it;
 neither is built here.
 
-**Tech Stack:** Rust 2024, tokio, reqwest, sqlx 0.9 (SQLite and Postgres), `ring` 0.17
-(AES-256-GCM and RSASSA-PKCS1-v1_5 SHA-256; already in `Cargo.lock` through rustls),
-`base64`, `hmac`, `sha2`, `secrecy`, `getrandom` (all already direct dependencies).
+**Tech Stack:** Rust 2024, tokio, reqwest, sqlx 0.9 (SQLite and Postgres),
+`chacha20poly1305` (the existing seal), `ring` 0.17 for the App's RS256 JWT only
+(RSASSA-PKCS1-v1_5 SHA-256; already in `Cargo.lock` through rustls), `base64`, `hmac`,
+`sha2`, `secrecy`, `getrandom` (all already direct dependencies).
 
 **Spec:** `docs/superpowers/specs/2026-12-09-delivery-engine-design.md`. This step covers
 §6 "Credentials", plus §0 (per-forge credential provider), the parts of §2 about error
@@ -55,27 +57,32 @@ revised delivery order puts credentials at step 2.
 - **Scoped tables:** each new table has `scope_id NOT NULL` and the two SQLite triggers.
   On Postgres it also has `DEFAULT axl_current_scope()`, `ENABLE` and `FORCE ROW LEVEL
   SECURITY`, the `axl_scope` policy, and an index whose first column is `scope_id`. Both
-  tables go in `store::PURGE_ORDER` (50 → 52, in the "no scoped table references these"
+  tables go in `store::PURGE_ORDER` (51 → 53, in the "no scoped table references these"
   group). No foreign keys.
 - **Forge-neutral names only (call 9):** tables, columns and store types say `forge`,
   `host`, `external_id` and `kind`. GitHub words stay under `src/delivery/github/`.
 - **Secrets:**
-  - No token, private key, webhook secret, ciphertext or `AXL_SECRETS_KEY` appears in any
+  - No token, private key, webhook secret, sealed value or `AXL_SECRET_KEY` appears in any
     `Debug`, `Display`, log line, error, snapshot or API answer.
-  - `ForgeCredentialInfo` has no secret field. Only `SealedForgeCredential` carries
-    ciphertext, and its `Debug` redacts it.
-  - Revoking a credential wipes its ciphertext and nonce to `''`.
+  - `ForgeCredentialInfo` has no secret field. Only `SealedForgeCredential` carries the
+    sealed value, and its `Debug` redacts it.
+  - Revoking a credential wipes its sealed value to `''`.
   - Decrypted secrets live in `SecretString` / `SecretToken`.
   - Credential labels are made only from ids, purposes and env variable names.
-- **Encryption:**
-  - AES-256-GCM (`ring::aead::AES_256_GCM`) with a fresh random 12-byte nonce from
-    `getrandom`.
+- **Sealing (owner decision A):**
+  - The key is the existing `AXL_SECRET_KEY` (`ServerConfig.secret_key`,
+    `delivery::seal::SecretKey`). There is no second key variable, no AES-GCM and no new
+    cipher crate.
+  - The cipher is the existing XChaCha20-Poly1305 seal: a random 24-byte nonce followed by
+    the ciphertext and tag, the same layout `seal::seal` writes for webhook secrets.
+    Credentials add AAD (`chacha20poly1305::aead::Payload`).
   - AAD is `axl/forge-credential/v1|{forge}|{host}|{kind}|{purpose}`. It includes no scope
     and no row id, so `axl move` into another scope can still open the row.
-  - `key_id` is the first 8 hex digits of `SHA-256("axl secrets key id v1" || key)`.
-  - Ciphertext and nonce are stored as standard base64 `TEXT` on both backends, because the
-    archive has no bytes column type.
-  - Storing a credential is refused when `AXL_SECRETS_KEY` is unset.
+  - `key_id` is the first 8 hex digits of `SHA-256("axl secret key id v1" || key)`, so a
+    row sealed under another key reports `KeyMismatch` instead of failing to open.
+  - The schema is cipher-neutral: one `sealed TEXT` column (standard base64 of
+    nonce‖ciphertext, because the archive has no bytes column type) plus `key_id`.
+  - Storing a credential is refused when `AXL_SECRET_KEY` is unset.
 - **Resolution order, per (repo, purpose) (owner decision):**
   1. The App: an active installation in `forge_accounts` covers the repo. For `Merge`, this
      tier is skipped when `delivery.write_credential` is `pat`.
@@ -85,8 +92,8 @@ revised delivery order puts credentials at step 2.
   4. None.
 
   A tier is chosen because it is configured and covers the repo. Once a tier is chosen,
-  every failure in it (mint refused, row invalid, key missing or different, ciphertext
-  corrupt) is returned as a `CredentialError`. No lower tier is tried.
+  every failure in it (mint refused, row invalid, key missing or different, sealed
+  value corrupt) is returned as a `CredentialError`. No lower tier is tried.
 - **Timing:**
   - App JWT: `iat = now - 60 s`, `exp = now + 9 min`, `iss = app id`.
   - Installation tokens are cached until `expires_at - 5 min` (`TOKEN_REFRESH_MARGIN`), and
@@ -121,7 +128,7 @@ revised delivery order puts credentials at step 2.
    every scope.** `AppState::new` leaves the resolver on `SignedState`, and a sync in that
    mode writes no new account. Pinned by `sync_never_auto_binds_in_signed_state_mode`
    (Task 8) and `app_state_defaults_to_signed_state` (Task 10).
-3. **A replaced `AXL_SECRETS_KEY`, or a restore onto a server with another key.**
+3. **A replaced `AXL_SECRET_KEY`, or a restore onto a server with another key.**
    Resolution names the problem as `KeyMismatch { key_id }` (the stored id) instead of
    failing to decrypt silently or falling back to env, and startup does not fail. Pinned by
    `key_mismatch_is_named` (Task 7) and `open_with_other_key_is_key_mismatch` (Task 4).
@@ -143,7 +150,7 @@ revised delivery order puts credentials at step 2.
 | `migrations/{sqlite,postgres}/202612092216_forge_credentials.sql` | `forge_accounts`, `forge_credentials` |
 | `src/store/forge.rs` | Shared types: credential kind, purpose and status; account write and row; `covers` |
 | `src/store/{sqlite,postgres}/forge.rs` | Account and credential SQL |
-| `src/delivery/secrets.rs` | `SecretsKey`, AES-256-GCM `seal`/`open`, `credential_aad` |
+| `src/delivery/seal.rs` | Existing seal, plus `SecretKey::key_id`, `seal_credential`/`open_credential`, `credential_aad` |
 | `src/delivery/install_state.rs` | Signed, short-lived install `state` naming a scope |
 | `src/delivery/github/credentials.rs` | `CredentialSource`, `Resolved`, named `CredentialError`, trait additions |
 | `src/delivery/github/permissions.rs` | `x-accepted-github-permissions` → "Pull requests: write" |
@@ -155,18 +162,23 @@ revised delivery order puts credentials at step 2.
 
 ---
 
-### Task 1: Migration, the two tables
+### Task 1: Migration, the two tables (built: `7b13f866`)
 
 **Files:**
 - Create: `migrations/sqlite/202612092216_forge_credentials.sql`, `migrations/postgres/202612092216_forge_credentials.sql`
 - Modify:
-  - `src/store/scopes.rs`: `PURGE_ORDER` length 50 → 52, add both names, and fix the
-    "50 scoped tables" comment.
+  - `src/store/scopes.rs`: `PURGE_ORDER` length 51 → 53, add both names, and fix the
+    "51 scoped tables" comment.
   - `src/store/archive.rs`: two `Exported` specs.
-  - `src/store/archive/merge.rs`: two `COLLISIONS` rows.
-  - `tests/store_scope.rs:521`: 50 → 52.
-  - `tests/store_archive.rs:1011`: `LATER` gains both names.
-- Test: `tests/migrations.rs`, `tests/store_scope.rs`, `tests/pg_rls.rs`, `tests/store_archive.rs`, `tests/sqlite_scope_lint.rs` (existing catalogue tests)
+  - `src/store/archive/merge.rs`: two `COLLISIONS` rows and two merge steps in
+    `Merger::row`.
+  - `tests/store_scope.rs:521` and `tests/pg_rls.rs` (`catalogue_rls_forced`): 51 → 53.
+  - `tests/store_archive.rs`: `LATER` gains both names; `seed_store` calls `seed_forge`.
+  - `tests/common/archive_seed.rs`: a new `seed_forge` (an account, a current and a
+    revoked credential), also called by `seed_all`. It can't go in `seed`, which the
+    backfill test runs on a schema from before scopes.
+  - `tests/store_archive_merge.rs`: `forge_rows_keep_the_target_slot`.
+- Test: `tests/migrations.rs`, `tests/store_scope.rs`, `tests/pg_rls.rs`, `tests/store_archive.rs`, `tests/store_archive_merge.rs`, `tests/sqlite_scope_lint.rs`, `tests/store_isolation` (offboard)
 
 **Interfaces:**
 - Produces these columns. On SQLite, ids, text, times and JSON are `TEXT` (with `CHECK
@@ -183,64 +195,54 @@ revised delivery order puts credentials at step 2.
       ('auto','state')`;
     - `bound_at, refreshed_at, created_at, updated_at`;
     - `UNIQUE (scope_id, forge, host, external_id)`.
-  - `forge_credentials`:
+  - `forge_credentials` (cipher-neutral):
     - columns: `scope_id, id PK, forge, host`;
     - `kind CHECK IN ('pat','app')`, `purpose CHECK IN ('read','merge','any')`, and
       `CHECK ((kind = 'app') = (purpose = 'any'))`;
-    - `ciphertext TEXT NOT NULL, nonce TEXT NOT NULL, key_id TEXT NOT NULL`;
+    - `sealed TEXT NOT NULL` (opaque base64), `key_id TEXT NOT NULL`;
     - `last4 NULL, account_login NULL, permissions NULL` (JSON), `expires_at NULL,
       last_used_at NULL`;
     - `status CHECK IN ('active','invalid','revoked')`, `status_reason NULL`, and
-      `CHECK (status <> 'revoked' OR (ciphertext = '' AND nonce = ''))`;
+      `CHECK (status <> 'revoked' OR sealed = '')`;
     - `created_by, created_at, updated_at`;
     - `CREATE UNIQUE INDEX forge_credentials_current ON forge_credentials (scope_id, forge,
       host, kind, purpose) WHERE status <> 'revoked'` and `CREATE INDEX
       forge_credentials_scope ON forge_credentials (scope_id, created_at)`.
-- Archive decisions (spec §6: archives carry ciphertext only):
-  - `forge_accounts`: `Export`, key `external_id`, order `forge, host, external_id`.
+- Archive decisions (spec §6: archives carry the sealed value only):
+  - `forge_accounts`: `Export`, key `forge, host, external_id`.
   - `forge_credentials`: `Export`, every column, key `id`, order `created_at, id`.
-  - Both have empty `deferred` and `generated`, and `identity: None`.
-- `COLLISIONS`:
-  - `("forge_accounts", &["forge", "host", "external_id"], "the target's installation row
-    is kept")`;
-  - `("forge_credentials", &["forge", "host", "kind", "purpose"], "the target's current
-    credential is kept; store the imported one again if wanted")`. Follow the existing
-    collision handling: the imported row is dropped and the target's row stays.
+- Merge import (`axl move --merge`): the target keeps its own installation binding, and
+  its current credential for a slot. Each skip records a `KeptTarget` note. A revoked
+  source row is history and is imported.
 
-- [ ] **Step 1: Update the catalogue tests first.** Change `PURGE_ORDER`, the count of 52
-  in `store_scope.rs` and `LATER` in `store_archive.rs`, then run
-  `cargo test --test store_scope --test store_archive --test migrations`.
-  Expected: FAIL (count 50 ≠ 52, tables missing).
-- [ ] **Step 2: Write both migration files.** Use the header style of
-  `202612092000_delivery_engine.sql`: each names its twin and says neither table
-  references another. On Postgres, start with `SET LOCAL lock_timeout = '5s';`, then add
-  RLS and the policy. On SQLite, add the triggers.
-- [ ] **Step 3: Add the two `TableSpec`s and the `COLLISIONS` rows**, as above.
-- [ ] **Step 4: Run** `cargo test --test migrations --test store_scope --test store_archive --test sqlite_scope_lint`
-  and, with Postgres, `cargo test --features pg-tests --test pg_rls --test store_scope --test store_archive`.
-  Expected: PASS, including `every_scoped_table_has_scope_index`, `catalogue_rls_forced`
-  and `purge_order_matches_catalogue`.
-- [ ] **Step 5: Commit** `feat: forge_accounts and forge_credentials tables`
+- [x] **Step 1: Update the catalogue tests first**, then run them. Expected: FAIL.
+- [x] **Step 2: Write both migration files.**
+- [x] **Step 3: Add the two `TableSpec`s, the `COLLISIONS` rows, the merge steps and the
+  seed.**
+- [x] **Step 4: Run** `cargo test --test migrations --test store_scope --test store_archive --test store_archive_merge --test sqlite_scope_lint`
+  and, with Postgres, `cargo test --features pg-tests --test pg_rls --test store_scope --test store_archive --test store_archive_merge --test store_isolation`.
+  Expected: PASS.
+- [x] **Step 5: Commit** `feat: forge_accounts and forge_credentials tables`
 
-### Task 2: Store, forge credentials
+### Task 2: Store, forge credentials (built: `08f14db3`)
 
 **Files:**
 - Create: `src/store/forge.rs`, `src/store/sqlite/forge.rs`, `src/store/postgres/forge.rs`, `tests/store_forge.rs`, `tests/store_isolation/forge.rs`
 - Modify: `src/store/mod.rs`, `src/store/sqlite/mod.rs`, `src/store/postgres/mod.rs`, `src/store/metered.rs`, `tests/common/pausing_store.rs`, `tests/store_isolation/main.rs` (`mod forge;`)
 
 **Interfaces:**
-- Produces in `src/store/forge.rs` (enums have `as_str` and `FromStr` with the column
-  words):
+- Produces in `src/store/forge.rs` (enums have `as_str`, `Display` and `FromStr` with the
+  column words):
   ```rust
   pub enum ForgeCredentialKind { Pat, App }                    // "pat" | "app"
   pub enum CredentialPurpose { Read, Merge, Any }              // "read" | "merge" | "any"
   pub enum ForgeCredentialStatus { Active, Invalid, Revoked }
   pub struct NewForgeCredential<'a> { pub forge: &'a str, pub host: &'a str,
       pub kind: ForgeCredentialKind, pub purpose: CredentialPurpose,
-      pub ciphertext: &'a str, pub nonce: &'a str, pub key_id: &'a str,
+      pub sealed: &'a str, pub key_id: &'a str,
       pub last4: Option<&'a str>, pub account_login: Option<&'a str>,
       pub permissions: Option<&'a serde_json::Value>, pub expires_at: Option<OffsetDateTime>,
-      pub created_by: &'a str, pub now: OffsetDateTime }
+      pub created_by: &'a str, pub now: OffsetDateTime }        // manual Debug: sealed "***"
   #[derive(Debug, Clone, PartialEq)]
   pub struct ForgeCredentialInfo { pub id: Uuid, pub forge: String, pub host: String,
       pub kind: ForgeCredentialKind, pub purpose: CredentialPurpose, pub key_id: String,
@@ -249,62 +251,33 @@ revised delivery order puts credentials at step 2.
       pub last_used_at: Option<OffsetDateTime>, pub status: ForgeCredentialStatus,
       pub status_reason: Option<String>, pub created_by: String,
       pub created_at: OffsetDateTime, pub updated_at: OffsetDateTime }   // no secret field
-  #[derive(Clone)]
-  pub struct SealedForgeCredential { pub info: ForgeCredentialInfo,
-      pub ciphertext: String, pub nonce: String }   // manual Debug: ciphertext/nonce "***"
+  #[derive(Clone, PartialEq)]
+  pub struct SealedForgeCredential { pub info: ForgeCredentialInfo, pub sealed: String }
+      // manual Debug: sealed "***"
   ```
 - Trait methods:
   ```rust
   /// One transaction: the current (non-revoked) row of (forge, host, kind, purpose) becomes
-  /// revoked with ciphertext and nonce wiped, then the new row goes in as active.
+  /// revoked with its sealed value wiped, then the new row goes in as active.
   async fn put_forge_credential(&self, c: &NewForgeCredential<'_>) -> StoreResult<ForgeCredentialInfo>;
-  /// The current (active or invalid) row, with its ciphertext. Internal: never returned by
-  /// any API.
+  /// The current (active or invalid) row, with its sealed value. Internal only.
   async fn forge_credential_sealed(&self, forge: &str, host: &str, kind: ForgeCredentialKind,
       purpose: CredentialPurpose) -> StoreResult<Option<SealedForgeCredential>>;
-  /// Every non-revoked row, ordered by forge, host, kind, purpose. No secret.
+  /// Every non-revoked row, ordered by forge, host, kind, purpose (the words). No secret.
   async fn list_forge_credentials(&self) -> StoreResult<Vec<ForgeCredentialInfo>>;
-  /// Guarded on status <> 'revoked'. Revoked also wipes ciphertext and nonce. false when the
+  /// Guarded on status <> 'revoked'. Revoked also wipes the sealed value. false when the
   /// guard fails or the id is unknown.
-  async fn set_forge_credential_status(&self, id: Uuid, status: ForgeCredentialStatus,
+  async fn set_forge_credential_status(&self, id: uuid::Uuid, status: ForgeCredentialStatus,
       reason: Option<&str>, now: OffsetDateTime) -> StoreResult<bool>;
-  async fn touch_forge_credential(&self, id: Uuid, now: OffsetDateTime) -> StoreResult<()>;
+  async fn touch_forge_credential(&self, id: uuid::Uuid, now: OffsetDateTime) -> StoreResult<()>;
   ```
+- Tests: `put_credential_round_trips`, `put_credential_replaces_current`,
+  `purposes_are_separate`, `invalid_stays_current`, `revoked_is_final`,
+  `touch_sets_last_used`, `app_row_requires_purpose_any`, `revoke_wipes_the_sealed_value`
+  (raw), and `scope_isolation_forge_credentials`.
+- [x] Steps 1–5 done. Commit `feat: encrypted forge credential rows in the store`.
 
-- [ ] **Step 1: Write the failing tests** in `tests/store_forge.rs`:
-  ```rust
-  store_matrix!(put_credential_round_trips, …);
-      // put pat/read at T0 → info: status Active, last4 Some("abcd"), key_id "k1";
-      // sealed(github, github.com, Pat, Read) has the same ciphertext and nonce;
-      // format!("{:?}", sealed) does not contain the ciphertext text
-  store_matrix!(put_credential_replaces_current, …);
-      // two puts of pat/read → list has one row, the second id; sealed is the second
-  store_matrix!(purposes_are_separate, …);
-      // pat/read and pat/merge both current; list order read, merge
-  store_matrix!(invalid_stays_current, …);
-      // set Invalid with reason "401" → true; sealed still Some, status Invalid,
-      // status_reason Some("401")
-  store_matrix!(revoked_is_final, …);
-      // set Revoked → true; sealed None; set Active on it → false
-  store_matrix!(touch_sets_last_used, …);     // touch at T0+5m → last_used_at Some(T0+5m)
-  store_matrix!(app_row_requires_purpose_any, …);
-      // put kind App with purpose Read → Err; with Any → Ok
-  store_matrix_raw!(revoke_wipes_ciphertext, …);
-      // after a replacing put and after an explicit Revoked: raw
-      // SELECT ciphertext, nonce FROM forge_credentials WHERE status = 'revoked' → all ''
-  ```
-  Add `pg_scope_matrix!(scope_isolation_forge_credentials, …)` in
-  `tests/store_isolation/forge.rs`: B's list is empty, B's `sealed` is `None`, B's put does
-  not revoke A's row, and B's `set_forge_credential_status` on A's id returns `false`.
-- [ ] **Step 2: Run** `cargo test --test store_forge`. Expected: FAIL (types missing).
-- [ ] **Step 3: Implement** the types, both backends (SQLite binds the scope as `?1`; the
-  Postgres put takes `scope_lock(FORGE_CRED_LOCK)` first) and every delegate.
-- [ ] **Step 4: Run** `cargo test --test store_forge --test sqlite_scope_lint`, then with
-  Postgres `cargo test --features pg-tests --test store_forge --test store_isolation`.
-  Expected: PASS.
-- [ ] **Step 5: Commit** `feat: encrypted forge credential rows in the store`
-
-### Task 3: Store, forge accounts
+### Task 3: Store, forge accounts (built: `24da48b7`)
 
 **Files:**
 - Modify: `src/store/forge.rs`, `src/store/{sqlite,postgres}/forge.rs`, `src/store/mod.rs`, both backend `mod.rs`, `src/store/metered.rs`, `tests/common/pausing_store.rs`, `tests/store_forge.rs`, `tests/store_isolation/forge.rs`
@@ -341,93 +314,68 @@ revised delivery order puts credentials at step 2.
   async fn set_forge_account_status(&self, forge: &str, host: &str, external_id: &str,
       status: AccountStatus, now: OffsetDateTime) -> StoreResult<bool>;
   ```
+- Tests: `covers_selected_and_all` (unit), `upsert_account_round_trips`,
+  `upsert_keeps_first_binding`, `list_accounts_by_host`, `set_account_status`, and
+  `scope_isolation_forge_accounts`.
+- [x] Steps 1–5 done. Commit `feat: forge accounts (installation bindings) in the store`.
 
-- [ ] **Step 1: Write the failing tests:**
-  ```rust
-  // src/store/forge.rs
-  #[test] fn covers_selected_and_all()   // Selected ["acme/web"] covers "Acme/Web", not "acme/api";
-                                         // All covers anything
-  // tests/store_forge.rs
-  store_matrix!(upsert_account_round_trips, …);    // every field back as written
-  store_matrix!(upsert_keeps_first_binding, …);
-      // upsert binding State at T0, then binding Auto with repositories ["acme/api"] at T1 →
-      // binding State, bound_at T0, refreshed_at T1, repositories ["acme/api"]
-  store_matrix!(list_accounts_by_host, …);         // an account on ghe.acme.io is not listed for github.com
-  store_matrix!(set_account_status, …);            // Suspended → true, read back; unknown id → false
-  ```
-  Add `scope_isolation_forge_accounts`: B lists nothing of A's, and B's upsert of the same
-  external id creates B's own row.
-- [ ] **Step 2: Run** `cargo test --lib store::forge` and `cargo test --test store_forge`.
-  Expected: FAIL.
-- [ ] **Step 3: Implement** both backends and every delegate (`INSERT … ON CONFLICT
-  (scope_id, forge, host, external_id) DO UPDATE`).
-- [ ] **Step 4: Run** the commands again, the `sqlite_scope_lint` test, and the pg-tests
-  line. Expected: PASS.
-- [ ] **Step 5: Commit** `feat: forge accounts (installation bindings) in the store`
+### Task 4: Credential sealing under `AXL_SECRET_KEY`
 
-### Task 4: `AXL_SECRETS_KEY` and AES-256-GCM sealing
+Owner decision A (2026-12-09): forge credentials reuse `AXL_SECRET_KEY` and its
+XChaCha20-Poly1305 seal. There is no second key variable and no new cipher.
 
 **Files:**
-- Create: `src/delivery/secrets.rs`
-- Modify:
-  - `Cargo.toml`: `ring = "0.17.14"`. It is already resolved in `Cargo.lock` through
-    rustls, so the dependency graph does not change and `cargo deny` needs no exception.
-  - `src/delivery/mod.rs`: `pub mod secrets;`.
-  - `src/config.rs`: `secrets_key` field, parsing, `ConfigError::BadSecretsKey`, tests.
-- Test: unit tests in `secrets.rs` and `config.rs`
+- Modify: `src/delivery/seal.rs` (key id, credential AAD, credential seal and open, tests)
+- Test: unit tests in `seal.rs`
 
 **Interfaces:**
-- Produces:
+- Consumes: `SecretKey` (`AXL_SECRET_KEY`, already parsed into `ServerConfig.secret_key`),
+  `ForgeCredentialKind` and `CredentialPurpose` (Task 2).
+- Produces in `src/delivery/seal.rs`:
   ```rust
-  /// AXL_SECRETS_KEY: 32 bytes, standard base64. Debug shows only "SecretsKey(<key_id>)".
-  #[derive(Clone)]
-  pub struct SecretsKey { /* [u8; 32], key_id */ }
-  impl SecretsKey {
-      pub fn from_base64(s: &str) -> Result<Self, ConfigError>;   // BadSecretsKey otherwise
-      pub fn key_id(&self) -> &str;                               // 8 lowercase hex digits
+  impl SecretKey {
+      /// The first 8 hex digits of SHA-256("axl secret key id v1" || key), stored with each
+      /// sealed credential so a row sealed under another key is named, not just unopenable.
+      pub fn key_id(&self) -> String;
   }
+  /// A credential sealed for `forge_credentials`: standard base64 of nonce‖ciphertext‖tag
+  /// (the layout `seal` writes) and the sealing key's id. Debug hides `sealed`.
   #[derive(Clone)]
-  pub struct Sealed { pub ciphertext: String, pub nonce: String, pub key_id: String } // base64; redacted Debug
+  pub struct SealedCredential { pub sealed: String, pub key_id: String }
   #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
   pub enum OpenError {
-      #[error("stored under key {stored}")] KeyMismatch { stored: String },
-      #[error("the stored secret does not open")] Corrupt,
+      #[error("sealed under key {stored}")] KeyMismatch { stored: String },
+      #[error("the sealed value does not open")] Corrupt,
   }
   /// b"axl/forge-credential/v1|{forge}|{host}|{kind}|{purpose}"
   pub fn credential_aad(forge: &str, host: &str, kind: ForgeCredentialKind,
                         purpose: CredentialPurpose) -> Vec<u8>;
-  pub fn seal(key: &SecretsKey, aad: &[u8], plain: &[u8]) -> Sealed;
-  /// KeyMismatch when key_id differs from key.key_id(); Corrupt on bad base64, wrong nonce
-  /// length, a failed tag, or non-UTF-8 plaintext.
-  pub fn open(key: &SecretsKey, aad: &[u8], ciphertext: &str, nonce: &str, key_id: &str)
+  /// XChaCha20-Poly1305 with `aad`, a random 24-byte nonce first.
+  pub fn seal_credential(key: &SecretKey, aad: &[u8], plain: &str) -> SealedCredential;
+  /// KeyMismatch when key_id differs from key.key_id(); Corrupt on bad base64, a short
+  /// value, a failed tag (other AAD, tampering) or non-UTF-8 plaintext.
+  pub fn open_credential(key: &SecretKey, aad: &[u8], sealed: &str, key_id: &str)
       -> Result<secrecy::SecretString, OpenError>;
   ```
-- `ServerConfig.secrets_key: Option<SecretsKey>` (`AXL_SECRETS_KEY`; unset or blank →
-  `None`). The error text is `AXL_SECRETS_KEY must be 32 bytes in standard base64 (for
-  example: openssl rand -base64 32)`, and never echoes the value.
+  The webhook `seal`/`open` (no AAD) stay as they are.
 
-- [ ] **Step 1: Write the failing tests:**
+- [ ] **Step 1: Write the failing tests** in `seal.rs`:
   ```rust
-  // secrets.rs
-  #[test] fn seal_open_round_trip()             // seal "ghp_x" → open with the same key and aad == "ghp_x"
-  #[test] fn open_with_other_key_is_key_mismatch()  // sealed under A, opened with B →
-                                                    // KeyMismatch{stored: A.key_id()}
-  #[test] fn open_with_other_aad_is_corrupt()   // aad pat/read vs pat/merge → Corrupt
-  #[test] fn tampered_ciphertext_is_corrupt()   // flip one byte → Corrupt
-  #[test] fn nonces_differ()                    // two seals of one plaintext: different nonce and ciphertext
-  #[test] fn key_id_is_stable_and_short()       // 8 hex chars; same key → same id; other key → other id
-  #[test] fn debug_hides_key_and_ciphertext()   // Debug of SecretsKey and Sealed holds neither the key base64 nor the ciphertext
-  // config.rs
-  #[test] fn secrets_key_config()               // unset/blank → None; valid → Some; "short" →
-                                                // Err(BadSecretsKey) whose text lacks "short"
+  #[test] fn credential_round_trip()             // seal "ghp_x" → open with the same key and aad == "ghp_x"
+  #[test] fn credential_other_key_is_key_mismatch()  // sealed under A, opened with B →
+                                                     // KeyMismatch{stored: A.key_id()}
+  #[test] fn credential_other_aad_is_corrupt()   // aad pat/read vs pat/merge → Corrupt
+  #[test] fn credential_tampered_is_corrupt()    // one flipped byte; a cut value; bad base64 → Corrupt
+  #[test] fn credential_nonces_differ()          // two seals of one plaintext differ
+  #[test] fn key_id_is_stable_and_short()        // 8 lowercase hex; same key → same id; other key → other id
+  #[test] fn credential_aad_words()              // == b"axl/forge-credential/v1|github|github.com|pat|read"
+  #[test] fn sealed_credential_debug_hides_value()
   ```
-- [ ] **Step 2: Run** `cargo test --lib delivery::secrets config::`. Expected: FAIL.
-- [ ] **Step 3: Implement** with `ring::aead::{LessSafeKey, UnboundKey, Nonce, Aad,
-  AES_256_GCM}` (`seal_in_place_append_tag`, `open_in_place`) and `getrandom::fill` for the
-  nonce. Parse the variable the way `AXL_SECRET_KEY` is parsed.
-- [ ] **Step 4: Run** the same command, plus `cargo deny check` if it is installed.
-  Expected: PASS.
-- [ ] **Step 5: Commit** `feat: AXL_SECRETS_KEY and AES-256-GCM credential sealing`
+- [ ] **Step 2: Run** `cargo test --lib delivery::seal`. Expected: FAIL.
+- [ ] **Step 3: Implement** with `chacha20poly1305::aead::{Aead, Payload}`, `getrandom` and
+  `base64::STANDARD`.
+- [ ] **Step 4: Run** the same command. Expected: PASS.
+- [ ] **Step 5: Commit** `feat: seal forge credentials under AXL_SECRET_KEY with a key id`
 
 ### Task 5: Named credential sources and errors
 
@@ -461,7 +409,7 @@ revised delivery order puts credentials at step 2.
   #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
   pub enum CredentialError {
       Unavailable,                                   // "credentials_unavailable" (store read failed)
-      NoSecretsKey { what: String },                 // "no_secrets_key"
+      NoSecretKey { what: String },                 // "no_secret_key"
       KeyMismatch { what: String, key_id: String },  // "key_mismatch"
       Corrupt { what: String },                      // "credential_corrupt"
       Invalid { what: String, reason: Option<String> }, // "invalid_credential"
@@ -475,8 +423,8 @@ revised delivery order puts credentials at step 2.
   ```
   `what` is a `CredentialSource::describe()` or `"the stored GitHub App"`. These are the
   Display texts. Each names the credential and says what to do:
-  - `NoSecretsKey`: "{what} is stored, but AXL_SECRETS_KEY is not set"
-  - `KeyMismatch`: "{what} was stored under key {key_id}; AXL_SECRETS_KEY is another key: store it again"
+  - `NoSecretKey`: "{what} is stored, but AXL_SECRET_KEY is not set"
+  - `KeyMismatch`: "{what} was stored under key {key_id}; AXL_SECRET_KEY is another key: store it again"
   - `Invalid`: "GitHub rejected {what}; store a new one"
   - `AppKey`: "the GitHub App private key is not a usable RSA key"
   - `AppAuth`: "GitHub rejected the App's signed token: check the App ID and private key"
@@ -543,6 +491,9 @@ revised delivery order puts credentials at step 2.
 **Files:**
 - Create: `src/delivery/github/app.rs`, `tests/github_app.rs`, and `tests/fixtures/github_app_key_pkcs1.b64`, `github_app_key_pkcs8.b64`, `github_app_key_pub.b64`. The fixtures are base64 DER of one test-only 2048-bit key: `openssl genrsa -traditional 2048`, then `openssl rsa -outform DER`, `openssl pkcs8 -topk8 -nocrypt -outform DER` and `openssl rsa -RSAPublicKey_out -outform DER`, each piped through `base64`. They are stored without a PEM header so secret scanners and push protection don't flag them, and the tests wrap them in PEM.
 - Modify:
+  - `Cargo.toml`: `ring = "0.17.14"`, for RS256 only. It is already resolved in
+    `Cargo.lock` through rustls, so the dependency graph does not change and `cargo deny`
+    needs no exception.
   - `src/delivery/github/mod.rs`: `pub mod app;`, the config fields, parsing and tests.
   - `src/config.rs`: three `ConfigError` variants.
 - Test: unit tests in `app.rs` and `github/mod.rs`; `tests/github_app.rs` against `GithubStub`
@@ -683,17 +634,17 @@ revised delivery order puts credentials at step 2.
   pub enum WriteCredential { App, Pat }              // delivery.write_credential
   pub struct CredentialResolver { /* store, clock, host, env: PurposeTokens,
       env_app: Option<AppSecrets>, env_webhook: Option<SecretToken>,
-      secrets: Option<SecretsKey>, client: AppClient, tokens: TokenCache, binding,
+      secret_key: Option<SecretKey>, client: AppClient, tokens: TokenCache, binding,
       caches (Mutex, each with its loaded_at), touched: Mutex<HashMap<Uuid, OffsetDateTime>> */ }
   impl CredentialResolver {
       /// Binding defaults to SignedState. No I/O.
       pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, api_url: String,
           env: PurposeTokens, env_app: Option<AppSecrets>, env_webhook: Option<SecretToken>,
-          secrets: Option<SecretsKey>) -> Self;
+          secret_key: Option<SecretKey>) -> Self;
       pub fn with_binding(self, binding: Binding) -> Self;
       pub fn binding(&self) -> Binding;
       pub fn host(&self) -> &str;                        // github_host(api_url)
-      pub fn secrets_key(&self) -> Option<&SecretsKey>;
+      pub fn secret_key(&self) -> Option<&SecretKey>;
       pub fn app_client(&self) -> &AppClient;
       /// env_app when set (with env_webhook over its secret), else the stored kind=app row
       /// opened under the key; None when neither. Cached APP_CACHE_TTL.
@@ -729,7 +680,7 @@ revised delivery order puts credentials at step 2.
      when some account covers the repo; with no covering account the tier is not chosen.
   2. **Stored PAT tier.** `forge_credential_sealed(forge, host, Pat, purpose)` (cached):
      - `invalid` → `Err(Invalid { reason })`;
-     - no key → `Err(NoSecretsKey)`;
+     - no key → `Err(NoSecretKey)`;
      - `open` returns `KeyMismatch` → `Err(KeyMismatch)`, and `Corrupt` → `Err(Corrupt)`;
      - otherwise `Ok`, and the credential is touched when its last touch is older than
        `TOUCH_EVERY`.
@@ -760,7 +711,7 @@ revised delivery order puts credentials at step 2.
   #[tokio::test] async fn invalid_stored_pat_does_not_fall_back_to_env()
       // stored pat/read status Invalid → Err(Invalid{reason}), env token set but not returned
   #[tokio::test] async fn stored_pat_without_key_is_named()
-      // row sealed under K, resolver secrets None → Err(NoSecretsKey{what contains "stored read token"})
+      // row sealed under K, resolver secrets None → Err(NoSecretKey{what contains "stored read token"})
   #[tokio::test] async fn key_mismatch_is_named()
       // row under K1, resolver K2 → Err(KeyMismatch{key_id: K1.key_id()})
   #[tokio::test] async fn write_credential_pat_skips_app_for_merge()
@@ -798,7 +749,7 @@ revised delivery order puts credentials at step 2.
 - Modify: `src/delivery/mod.rs` (`pub mod install_state;`), `src/service/mod.rs` (`pub mod forge_credentials;`)
 
 **Interfaces:**
-- Consumes: the resolver (Task 7), `AppClient` (Task 6), `secrets` (Task 4), the store
+- Consumes: the resolver (Task 7), `AppClient` (Task 6), `seal` (Task 4), the store
   (Tasks 2 and 3), `ScopeId`.
 - Produces:
   ```rust
@@ -807,15 +758,15 @@ revised delivery order puts credentials at step 2.
   #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
   pub enum StateError { Malformed, BadSignature, Expired }
   /// base64url(JSON {"s": scope, "e": unix expiry}) + "." + base64url(HMAC-SHA256(k, payload)),
-  /// k = HMAC-SHA256(AXL_SECRETS_KEY, "axl install state v1").
-  pub fn sign(key: &SecretsKey, scope: ScopeId, now: OffsetDateTime) -> String;
+  /// k = HMAC-SHA256(AXL_SECRET_KEY, "axl install state v1").
+  pub fn sign(key: &SecretKey, scope: ScopeId, now: OffsetDateTime) -> String;
   /// Constant-time signature check, then expiry.
-  pub fn verify(key: &SecretsKey, state: &str, now: OffsetDateTime) -> Result<ScopeId, StateError>;
+  pub fn verify(key: &SecretKey, state: &str, now: OffsetDateTime) -> Result<ScopeId, StateError>;
 
   // service/forge_credentials.rs
   #[derive(Debug, thiserror::Error)]
   pub enum ForgeCredentialError {
-      #[error("storing a credential needs AXL_SECRETS_KEY")] NoSecretsKey,
+      #[error("storing a credential needs AXL_SECRET_KEY")] NoSecretKey,
       #[error("GitHub rejected the token")] Rejected,
       #[error(transparent)] AppKey(#[from] AppKeyError),
       #[error(transparent)] Credential(#[from] CredentialError),
@@ -838,7 +789,7 @@ revised delivery order puts credentials at step 2.
       /// stores kind=app purpose=any (account_login = slug), invalidates.
       pub async fn store_app(&self, app_id: String, private_key_pem: &str,
           webhook_secret: Option<String>, by: &str) -> Result<ForgeCredentialInfo, ForgeCredentialError>;
-      /// Revoked (ciphertext wiped), invalidates. false when already revoked or unknown.
+      /// Revoked (sealed value wiped), invalidates. false when already revoked or unknown.
       pub async fn revoke(&self, id: Uuid) -> Result<bool, ForgeCredentialError>;
       pub async fn list(&self) -> Result<Vec<ForgeCredentialInfo>, ForgeCredentialError>;
       /// GET /app/installations. Auto: upsert each (binding auto) with its repositories (All,
@@ -868,11 +819,11 @@ revised delivery order puts credentials at step 2.
   #[test] fn tampered_state_refused()        // one changed payload char → BadSignature; "x" → Malformed
   #[test] fn other_key_refused()             // signed with K1, verified with K2 → BadSignature
   // tests/forge_credentials_service.rs
-  #[tokio::test] async fn store_pat_refused_without_key()      // Err(NoSecretsKey); 0 requests; list empty
+  #[tokio::test] async fn store_pat_refused_without_key()      // Err(NoSecretKey); 0 requests; list empty
   #[tokio::test] async fn store_pat_verifies_and_seals()
       // GET /user 200 {"login":"mario"} + github-authentication-token-expiration
       // "2027-01-31 00:00:00 UTC" → info last4 "wxyz", account_login "mario", expires_at set;
-      // raw ciphertext ≠ token; resolver Read → StoredPat with that token
+      // raw sealed value ≠ token; resolver Read → StoredPat with that token
   #[tokio::test] async fn store_pat_rejected_token()           // GET /user 401 → Err(Rejected); no row
   #[tokio::test] async fn store_app_verifies_with_jwt()
       // GET /app 200 {"slug":"axle-bot"} → kind App row; resolver.app() Some(app_id "123");
@@ -1012,11 +963,12 @@ revised delivery order puts credentials at step 2.
   ```rust
   // http/mod.rs
   /// This scope's credential resolver; None when no GitHub credential can exist (no env
-  /// token, no env App, no AXL_SECRETS_KEY).
+  /// token, no env App, no AXL_SECRET_KEY).
   pub credentials: Option<Arc<CredentialResolver>>,
   impl AppState {
-      /// When `github` is None and the resolver has_any_source() (a stored App or PAT),
-      /// installs it with with_github(resolver, Some(resolver)).
+      /// Reads the stored credentials once. When `github` is None and a stored App or PAT
+      /// exists, installs the resolver with with_github(resolver, merge). When `merger` is
+      /// None and a stored App or stored merge PAT exists, installs the merge provider.
       pub async fn adopt_stored_credentials(self) -> Self;
   }
   // client.rs
@@ -1027,11 +979,13 @@ revised delivery order puts credentials at step 2.
   ```
 - `AppState::new` rules:
   - It builds `CredentialResolver::new(store, clock, api_url, PurposeTokens { read: token,
-    merge: merge_token }, app, webhook_secret, secrets_key)` when any of `token`,
-    `github.app` or `secrets_key` is set. The binding stays the default, `SignedState`.
+    merge: merge_token }, app, webhook_secret, secret_key)` when any of `token`,
+    `github.app` or `secret_key` is set. The binding stays the default, `SignedState`.
   - It calls `with_github(resolver, merge)` when `token` or `github.app` is set. `merge` is
-    `Some(resolver)` when `merge_token`, `github.app` or `secrets_key` is set, else `None`,
-    so a token-only config still has no `merger`, as today.
+    `Some(resolver)` when `merge_token` or `github.app` is set, else `None`.
+    `AXL_SECRET_KEY` alone does not set `merge`: it is already set on every server with
+    delivery webhooks, so a token-plus-webhooks config keeps no `merger`, as today, until
+    `adopt_stored_credentials` finds a stored App or merge PAT.
 - `main.rs` (`serve`) order:
   1. Read `storage.list_scopes(None, 2)`. Exactly one active scope →
      `resolver.with_binding(Auto)` (rebuild `state.credentials` and the providers through
@@ -1045,7 +999,7 @@ revised delivery order puts credentials at step 2.
   <n> installations, binding auto|signed state)`, `stored tokens: read, merge` (the ones
   present), `env: AXL_GITHUB_TOKEN, AXL_GITHUB_MERGE_TOKEN` (the ones set), or `none`. It
   never prints the key or token text. When the stored-PAT tier has rows but no key, it adds
-  `stored tokens: present but AXL_SECRETS_KEY is not set`.
+  `stored tokens: present but AXL_SECRET_KEY is not set`.
 - `refusal_hint`:
   - `Forbidden` → "give that credential the permission, or set delivery.write_credential to
     pat for this project."
@@ -1065,7 +1019,10 @@ revised delivery order puts credentials at step 2.
   #[tokio::test] async fn app_state_defaults_to_signed_state()      // env app → credentials.binding() == SignedState
   #[tokio::test] async fn app_state_with_env_app_merges()           // env app → merger Some
   #[tokio::test] async fn adopt_stored_credentials_turns_source_on()
-      // secrets key only → github None; put a sealed pat/read; adopt → github Some, read → StoredPat
+      // AXL_SECRET_KEY only → github None; put a sealed pat/read; adopt → github Some, read → StoredPat
+  #[tokio::test] async fn secret_key_alone_adds_no_merger()
+      // token + AXL_SECRET_KEY, nothing stored → merger None after adopt; store a merge PAT,
+      // adopt again → merger Some
   #[tokio::test] async fn poller_reads_with_app_token()
       // env app + bound account for acme/web; one poller cycle → stub saw Authorization
       // "Bearer ghs_x" on the PR read, not the env token
@@ -1090,10 +1047,11 @@ revised delivery order puts credentials at step 2.
 - [ ] **Step 4: Write the docs.**
   - `docs/configuration.md`:
     - New rows next to the `AXL_GITHUB_*` rows:
-      - `AXL_SECRETS_KEY` (32 bytes, base64; seals stored GitHub tokens and App secrets
-        with AES-256-GCM; unset means storing is refused; a different key makes stored
-        rows report `key_mismatch` until stored again; it is separate from
-        `AXL_SECRET_KEY`);
+      - `AXL_SECRET_KEY` (existing row): it now also seals stored GitHub tokens and the
+        stored App secrets (same XChaCha20-Poly1305 seal). Unset means storing a credential
+        is refused, and stored credentials report `no_secret_key`. Another key makes stored
+        credentials report `key_mismatch` until each is stored again, as webhook secrets
+        already need a new secret;
       - `AXL_GITHUB_APP_ID` and `AXL_GITHUB_APP_PRIVATE_KEY` (set together; they override a
         stored App; PEM, with literal `\n` accepted);
       - `AXL_GITHUB_WEBHOOK_SECRET` (read now, used by webhooks later; overrides the stored
@@ -1103,12 +1061,14 @@ revised delivery order puts credentials at step 2.
   - `docs/delivery.md`: a "GitHub credentials" section covering the order per repo and
     purpose, no fallback after a failure, the error names, `delivery.write_credential`, the
     bot identity, and single-scope auto-binding versus the signed install `state`.
-  - `docs/security.md`: stored GitHub credentials (AES-256-GCM, `key_id`, write-only,
+  - `docs/security.md`: stored GitHub credentials (sealed with XChaCha20-Poly1305 under
+    `AXL_SECRET_KEY`, with credential AAD and a `key_id`, write-only,
     wiped on revoke, RLS per scope, purged with the scope).
   - `docs/architecture.md`: the `forge` store area, `delivery::secrets`, `github::app` and
     `github::resolver` in the components table, and `forge` in the "Stores" areas list.
-  - `docs/deploy/backup.md`: archives carry `forge_credentials` ciphertext only; a restore
-    under another `AXL_SECRETS_KEY` needs each token stored again.
+  - `docs/deploy/backup.md`: archives carry `forge_credentials` sealed values only; a
+    restore under another `AXL_SECRET_KEY` needs each token stored again (as for webhook
+    secrets).
   - `docs/web-ui.md`: the Merge PR credential wording, and the new setting in the settings
     list.
 - [ ] **Step 5: Run** the Step 2 tests, then the full gate: `cargo fmt --check`,
@@ -1121,17 +1081,19 @@ revised delivery order puts credentials at step 2.
 
 ## Spec decisions this plan makes (for the reviewer)
 
-- **`ring` instead of `aes-gcm` plus `jsonwebtoken`.** `ring` 0.17.14 is already compiled
-  into the binary through rustls, so AES-256-GCM and RS256 add no crate to `Cargo.lock`.
-  `aes-gcm` and `jsonwebtoken` would add several, and `jsonwebtoken` pulls in its own
-  crypto backend. The existing XChaCha20-Poly1305 seal (`delivery::seal`, `AXL_SECRET_KEY`)
-  is left alone.
-- **Ciphertext is base64 `TEXT`, not `bytea`/`BLOB`.** The `axl move` archive has no bytes
-  column type, and §6 asks archives to carry the ciphertext.
+- **One key, one cipher (owner decision A).** Forge credentials are sealed with the
+  existing `delivery::seal` (XChaCha20-Poly1305) under `AXL_SECRET_KEY`, with credential
+  AAD and a `key_id`. Replacing `AXL_SECRET_KEY` now needs both the webhook secrets and the
+  stored credentials set again.
+- **`ring` only for the App's RS256 JWT.** `ring` 0.17.14 is already compiled into the
+  binary through rustls, so RS256 adds no crate to `Cargo.lock`. `jsonwebtoken` would add
+  several and pull in its own crypto backend; `chacha20poly1305` has no RSA.
+- **The sealed value is base64 `TEXT`, not `bytea`/`BLOB`.** The `axl move` archive has no
+  bytes column type, and §6 asks archives to carry it.
 - **The AAD binds forge, host, kind and purpose, not scope or row id,** so a moved row still
   opens under the same key, and a row copied into another slot does not.
 - **App secrets are one `kind = app`, `purpose = any` row** whose plaintext is a JSON
-  object. The App ID is inside the ciphertext, as call 3 lists it among the secrets.
+  object. The App ID is inside the sealed value, as call 3 lists it among the secrets.
 - **Selection is per (repo, purpose):** the tier is the first that is configured and covers
   the repo. "No silent fallback" applies after a tier is chosen.
 - **A stored PAT marked `invalid` stays chosen,** so its repos fail with "GitHub rejected
@@ -1150,7 +1112,7 @@ revised delivery order puts credentials at step 2.
   endpoint. DE 6/8 adds that route over `ForgeCredentialService`, which this step builds
   and tests.
 - **Stored-only credentials are adopted at startup.** A server that starts with only
-  `AXL_SECRETS_KEY` turns the GitHub source on when it finds a stored App or PAT. Storing
+  `AXL_SECRET_KEY` turns the GitHub source on when it finds a stored App or PAT. Storing
   the first credential into a running server takes effect at the next restart, until DE
   6/8's admin route starts the source in process. An App row stored while the source is
   already on reloads without a restart (call 3), through `invalidate` and
@@ -1161,35 +1123,17 @@ revised delivery order puts credentials at step 2.
 - **The bot identity is exposed (`CredentialResolver::identity`) but not consumed yet.**
   The review rules' author exclusion uses it in DE 3/8.
 
-## Open questions
+## Decisions on the open questions (owner, 2026-12-09)
 
-1. **`AXL_SECRETS_KEY` versus the existing `AXL_SECRET_KEY`.** Axle already has
-   `AXL_SECRET_KEY`, which seals delivery webhook secrets with XChaCha20-Poly1305. The spec
-   names a second variable, one letter apart, with a different cipher, and doesn't mention
-   the first. *Recommendation:* keep the owner's decision (`AXL_SECRETS_KEY`,
-   AES-256-GCM, separate rotation). Document the two side by side in
-   `docs/configuration.md` and `docs/security.md`, and have DE 6/8's `axl github app
-   create` generate `AXL_SECRETS_KEY` when it is missing. Don't fall back from one to the
-   other.
-2. **The App's writes change the author of `@codex review` requests.** Call 8 makes the App
-   do every write on repos it covers. The old poller's review-round request comments would
-   then come from `<app>[bot]`, and Codex may not answer a bot-authored trigger.
-   *Recommendation:* wire it as planned. Nothing changes until an App is installed, and
-   the owner chose one bot identity. Before installing the App on a repo that runs review
-   rounds, check that Codex answers an App-authored request. If it doesn't, set
-   `delivery.write_credential = pat` for that project, and have DE 3/8's `ReviewService`
-   declare which identity its trigger needs.
-3. **The override is per repo in the spec, but settings are per project.** Several projects
-   can share a repo. *Recommendation:* `pat` wins when any project of the repo sets it,
-   because branch rulesets belong to the repo. The values are `app` (default: the normal
-   order) and `pat`, as call 8 lists them.
-4. **Key rotation.** The spec stores a `key_id` "for rotation" but doesn't say how rotation
-   works. *Recommendation:* DE 2/8 supports one key. Rows under another `key_id` report
-   `key_mismatch` and are stored again, which matches §6's rule for restores under a
-   different key. Add an optional `AXL_SECRETS_KEY_PREVIOUS` (decrypt only, re-seal on the
-   next use) only when the owner asks for in-place rotation.
-5. **Where the hosted install callback and the admin store route live.** §6 and call 2 put
-   binding in this step, but the route that receives GitHub's redirect needs call 1's
-   deployment-level router, and the admin route belongs to §7. *Recommendation:* as in
-   "Spec decisions" above. DE 2/8 ships the primitives and the service, DE 5/8 mounts the
-   callback, and DE 6/8 mounts the admin route.
+1. **Key:** reuse `AXL_SECRET_KEY` and its XChaCha20-Poly1305 seal for forge credentials
+   (option A). No `AXL_SECRETS_KEY`, no AES-GCM.
+2. **App-authored `@codex review` requests:** wire it as planned. Before installing the App
+   on a repo that runs review rounds, check that Codex answers an App-authored request. If
+   it doesn't, set `delivery.write_credential = pat` for that project, and DE 3/8's
+   `ReviewService` declares which identity its trigger needs.
+3. **The override is per project:** `pat` wins when any project of the repo sets it. The
+   values are `app` (default) and `pat`.
+4. **Key rotation:** one key. Rows under another `key_id` report `key_mismatch` and are
+   stored again.
+5. **Routes:** DE 2/8 ships the install `state` primitives and the service, DE 5/8 mounts
+   the install callback, and DE 6/8 mounts the admin store route.
