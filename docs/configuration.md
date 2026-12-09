@@ -99,7 +99,7 @@ it. See [auto-merge](delivery.md#auto-merge).
 | `delivery.auto_merge_migrations` | on / off | off | Let auto-merge take a pull request that changes `migrations/`. |
 | `delivery.merge_method` | `auto`, `merge`, `squash`, `rebase` | `auto` | How Axle merges, from the task page or by itself. `auto` uses the repository's default method first, then merge commit, squash and rebase among those it allows. A fixed method the repository does not allow stops the merge; Axle never falls back to another. |
 | `delivery.agent_identity` | GitHub logins, at most 32 | none | The accounts your agents push or comment as. Their reviews never count. |
-| `review.min_rounds` | 1 to 5 | 1 | Distinct qualifying reviewers needed on the head (or on an earlier head with the identical diff). |
+| `review.min_rounds` | 1 to 5 | 1 | Distinct qualifying reviewers with a clean review needed on the head (or on an earlier head with the identical diff). |
 | `review.reviewers` | GitHub logins, at most 32 | none | When set, only these reviewers count. |
 | `review.source` | `either`, `github`, `local` | `either` | Where a review may come from: GitHub, Axle's local reviewer service, or GitHub then the local reviewer. The local reviewer is not built yet, so `local` never merges in this release. |
 | `review.github_wait_minutes` | 5 to 1440 | 30 | Under `either`, minutes to wait for a GitHub review before the local reviewer is asked. Stored now; takes effect with the local reviewer. |

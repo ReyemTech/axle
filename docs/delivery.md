@@ -659,7 +659,9 @@ and shows the ones that do not on the task page, under "Why PR #12 did not auto-
   a test or CI configuration; `all`: any PR; `small` is not available yet);
 - it is open, not a draft, and its read is of the stored head;
 - CI is `passing`;
-- at least `review.min_rounds` distinct qualifying reviewers;
+- at least `review.min_rounds` distinct qualifying reviewers with a clean review (an
+  approval, a review with no comments, or a receipt without findings); a reviewer whose only
+  review on the head has findings blocks the merge;
 - every review thread is resolved, no reviewer's latest decision is a change request, and no
   review request on the head is unanswered;
 - the PR below it in the stack has merged;

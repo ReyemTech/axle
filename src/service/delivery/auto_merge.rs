@@ -97,6 +97,11 @@ pub enum Blocker {
         have: usize,
         need: i64,
     },
+    /// A qualifying reviewer's only review counted on the head has findings.
+    UncleanReview {
+        reviewer: String,
+        head: String,
+    },
     UnresolvedThreads(usize),
     /// More review threads than one read holds.
     ThreadsUnread,
@@ -142,6 +147,10 @@ impl Blocker {
                 "{have} of {need} required review{} on the head by a qualifying reviewer (a \
                  GitHub App, or an account with write access that did not write this PR).",
                 if *need == 1 { "" } else { "s" }
+            ),
+            Self::UncleanReview { reviewer, head } => format!(
+                "The review by {reviewer} on `{}` has findings, so it does not count.",
+                &head[..head.len().min(12)]
             ),
             Self::UnresolvedThreads(n) => format!(
                 "{n} unresolved review thread{}.",
@@ -342,12 +351,27 @@ pub fn merge_gate(policy: &GatePolicy, input: &GateInput<'_>) -> Vec<Blocker> {
         "local" => Vec::new(),
         _ => input.proofs.to_vec(),
     };
-    let have = reviewers(&counted).len();
+    // Only a clean proof counts: a review or receipt with findings proves no clean round.
+    let (clean, unclean): (Vec<ReviewProof>, Vec<ReviewProof>) =
+        counted.into_iter().partition(|p| p.clean);
+    let clean_reviewers = reviewers(&clean);
+    let have = clean_reviewers.len();
     if (have as i64) < policy.min_rounds {
         out.push(Blocker::TooFewReviews {
             have,
             need: policy.min_rounds,
         });
+    }
+    for reviewer in reviewers(&unclean) {
+        if clean_reviewers.contains(&reviewer) {
+            continue;
+        }
+        if let Some(p) = unclean.iter().find(|p| p.reviewer == reviewer) {
+            out.push(Blocker::UncleanReview {
+                reviewer,
+                head: p.head_sha.clone(),
+            });
+        }
     }
     let marks = &pr.review_marks;
     let requested = marks
@@ -673,6 +697,32 @@ mod tests {
             gate(&policy("all"), &pr, &v, &[]),
             [Blocker::TooFewReviews { have: 0, need: 1 }]
         );
+    }
+
+    #[test]
+    fn only_clean_proofs_count() {
+        let (pr, v) = (pr(), verdict());
+        let dirty = |who: &str| ReviewProof {
+            clean: false,
+            ..proof(who)
+        };
+        let unclean = Blocker::UncleanReview {
+            reviewer: "codex".into(),
+            head: HEAD.into(),
+        };
+        assert_eq!(
+            gate(&policy("all"), &pr, &v, &[dirty("codex")]),
+            [Blocker::TooFewReviews { have: 0, need: 1 }, unclean.clone()]
+        );
+        assert!(unclean.reason().contains("codex"), "{}", unclean.reason());
+        assert!(unclean.reason().contains("has findings"));
+        // Another reviewer's clean proof meets the count; the findings still block.
+        assert_eq!(
+            gate(&policy("all"), &pr, &v, &[dirty("codex"), proof("b")]),
+            [unclean]
+        );
+        // A clean proof by the same reviewer supersedes its proof with findings.
+        assert!(gate(&policy("all"), &pr, &v, &[dirty("codex"), proof("codex")]).is_empty());
     }
 
     #[test]
