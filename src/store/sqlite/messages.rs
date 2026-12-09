@@ -207,20 +207,14 @@ impl SqliteStore {
         let now = ts::enc(now);
         let mut tx = self.db.write().await?;
         materialize(&mut tx, in_scope, to).await?;
-        assign_inbox_sequences(
-            &mut tx,
-            in_scope,
-            &agent,
-            &session,
-            filter.min_importance.map(|i| i.rank()),
-        )
-        .await?;
+        assign_inbox_sequences(&mut tx, in_scope, &agent, &session).await?;
         let rows = sqlx::query(concat!(
             "SELECT ",
             message_cols!(),
             ", r.rowid AS r_rowid, r.delivered_at AS r_delivered_at, r.read_at AS r_read_at
              FROM message_recipients r JOIN messages m ON m.scope_id = ?1 AND m.id = r.message_id
-             WHERE r.scope_id = ?1 AND r.acked_at IS NULL AND r.inbox_seq IS NOT NULL AND ",
+             WHERE r.scope_id = ?1 AND r.acked_at IS NULL
+               AND (r.inbox_seq IS NOT NULL OR (?8 IS NOT NULL AND r.inbox_seq IS NULL)) AND ",
             inbox_rows!(),
             " AND (?4 IS NULL OR m.project_id = ?4)
               AND (?5 IS NULL OR m.task_id = ?5)
@@ -228,7 +222,7 @@ impl SqliteStore {
               AND (?8 IS NULL
                    OR (CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
                       >= ?8)
-              AND (?9 IS NULL OR r.inbox_seq > COALESCE((
+              AND (?9 IS NULL OR r.inbox_seq IS NULL OR r.inbox_seq > COALESCE((
                    SELECT r.inbox_seq FROM messages m
                     JOIN message_recipients r
                       ON r.scope_id = ?1 AND r.message_id = m.id
@@ -236,7 +230,7 @@ impl SqliteStore {
             inbox_rows!(),
             " LIMIT 1
               ), 0))
-             ORDER BY r.inbox_seq LIMIT ?7"
+             ORDER BY (r.inbox_seq IS NULL), r.inbox_seq, m.seq LIMIT ?7"
         ))
         .bind(in_scope)
         .bind(&agent)
@@ -604,7 +598,6 @@ async fn assign_inbox_sequences(
     in_scope: &str,
     agent: &Option<String>,
     session: &Option<String>,
-    min_importance: Option<i64>,
 ) -> StoreResult<()> {
     const BATCH: i64 = 1000;
     sqlx::query("UPDATE scopes SET inbox_seq = inbox_seq WHERE id = ?1")
@@ -623,10 +616,7 @@ async fn assign_inbox_sequences(
                  ON m.scope_id = ?1 AND m.id = r.message_id
               WHERE r.scope_id = ?1 AND r.inbox_seq IS NULL AND r.acked_at IS NULL AND ",
         inbox_rows!(),
-        " AND (?6 IS NULL
-               OR (CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
-                  >= ?6)
-           ORDER BY m.seq LIMIT ?5
+        " ORDER BY m.seq LIMIT ?5
          )
          UPDATE message_recipients
             SET inbox_seq = ?4 + (SELECT c.ordinal FROM candidates c
@@ -638,7 +628,6 @@ async fn assign_inbox_sequences(
     .bind(session)
     .bind(start)
     .bind(BATCH)
-    .bind(min_importance)
     .execute(&mut *tx)
     .await?
     .rows_affected() as i64;

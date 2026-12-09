@@ -128,7 +128,6 @@ async fn assign_inbox_sequences(
     tx: &mut PgConnection,
     agent: Option<Uuid>,
     session: Option<Uuid>,
-    min_importance: Option<i64>,
 ) -> StoreResult<()> {
     const BATCH: i64 = 1000;
     // Keep this lock through the caller's SELECT and commit. A message row committed after
@@ -146,10 +145,7 @@ async fn assign_inbox_sequences(
               WHERE r.scope_id = axl_current_scope() AND r.inbox_seq IS NULL
                 AND r.acked_at IS NULL AND ",
         inbox_rows!(),
-        " AND ($5::bigint IS NULL
-               OR (CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
-                  >= $5)
-           ORDER BY m.seq LIMIT $3
+        " ORDER BY m.seq LIMIT $3
          )
          UPDATE message_recipients AS r
             SET inbox_seq = $4 + (SELECT c.ordinal FROM candidates c
@@ -160,7 +156,6 @@ async fn assign_inbox_sequences(
     .bind(session)
     .bind(BATCH)
     .bind(start)
-    .bind(min_importance)
     .execute(&mut *tx)
     .await?
     .rows_affected() as i64;
@@ -232,20 +227,15 @@ impl PostgresStore {
         let (agent, session) = recipient_binds(to);
         let mut tx = begin(&self.db).await?;
         materialize(&mut tx, to).await?;
-        assign_inbox_sequences(
-            &mut tx,
-            agent,
-            session,
-            filter.min_importance.map(|i| i.rank()),
-        )
-        .await?;
+        assign_inbox_sequences(&mut tx, agent, session).await?;
         // Stamp first delivery and read the rows back in one statement: the CTE picks the
         // rows, the UPDATE stamps the unstamped ones, and the join returns every picked row.
         let rows = sqlx::query(concat!(
             "WITH picked AS (
-                 SELECT r.ctid AS rid, r.inbox_seq FROM message_recipients r
+                 SELECT r.ctid AS rid, r.inbox_seq, m.seq AS message_seq FROM message_recipients r
                    JOIN messages m ON m.id = r.message_id
-                  WHERE r.acked_at IS NULL AND r.inbox_seq IS NOT NULL AND ",
+                  WHERE r.acked_at IS NULL
+                    AND (r.inbox_seq IS NOT NULL OR ($8::bigint IS NOT NULL AND r.inbox_seq IS NULL)) AND ",
             inbox_rows!(),
             "     AND ($3::uuid IS NULL OR m.project_id = $3)
                   AND ($4::uuid IS NULL OR m.task_id = $4)
@@ -253,7 +243,7 @@ impl PostgresStore {
                   AND ($8::bigint IS NULL
                        OR (CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
                           >= $8)
-                  AND ($9::uuid IS NULL OR r.inbox_seq > COALESCE((
+                  AND ($9::uuid IS NULL OR r.inbox_seq IS NULL OR r.inbox_seq > COALESCE((
                        SELECT r.inbox_seq FROM messages m
                         JOIN message_recipients r ON r.message_id = m.id
                        WHERE m.scope_id = axl_current_scope() AND m.id = $9::uuid
@@ -261,7 +251,7 @@ impl PostgresStore {
             inbox_rows!(),
             " LIMIT 1
                   ), 0))
-                  ORDER BY r.inbox_seq LIMIT $6
+                  ORDER BY r.inbox_seq NULLS LAST, m.seq LIMIT $6
              ),
              stamped AS (
                  UPDATE message_recipients r SET delivered_at = $7
@@ -274,7 +264,7 @@ impl PostgresStore {
                FROM picked p
                JOIN message_recipients r ON r.ctid = p.rid
                JOIN messages m ON m.id = r.message_id
-              ORDER BY p.inbox_seq"
+              ORDER BY p.inbox_seq NULLS LAST, p.message_seq"
         ))
         .bind(agent)
         .bind(session)

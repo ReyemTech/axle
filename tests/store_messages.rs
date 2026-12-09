@@ -170,6 +170,62 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    urgent_bypass_does_not_reorder_the_contiguous_inbox_cursor,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let sender = env.session(INFRA, "mac").await;
+        let receiver = env.session(WEB_APP, "laptop-01").await;
+        let older_normal = env
+            .send(&sender, Address::Agent(receiver.agent.id), "older normal")
+            .await;
+        let urgent = env
+            .msgs
+            .send(
+                &actor(&sender),
+                NewMessage {
+                    to: Address::Agent(receiver.agent.id),
+                    subject: Some("urgent".into()),
+                    body: "urgent body".into(),
+                    importance: Importance::Urgent,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+
+        let urgent_page = env
+            .msgs
+            .inbox(
+                &receiver,
+                InboxFilter {
+                    min_importance: Some(Importance::High),
+                    limit: Some(1),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(urgent_page.len(), 1);
+        assert_eq!(urgent_page[0].message.id, urgent);
+
+        let first_contiguous_page = env
+            .msgs
+            .inbox(
+                &receiver,
+                InboxFilter {
+                    limit: Some(1),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_contiguous_page.len(), 1);
+        assert_eq!(first_contiguous_page[0].message.id, older_normal);
+    }
+);
+
 store_matrix!(session_message_only_that_session, |store: Arc<
     dyn Store,
 >| async move {
