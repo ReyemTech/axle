@@ -1,14 +1,17 @@
-//! Webhook secrets: the server's `AXL_SECRET_KEY`, sealing a secret at rest
-//! (XChaCha20-Poly1305), its fingerprint, hook ids, and the HMAC-SHA256 request signature.
+//! The server's `AXL_SECRET_KEY` and what it seals at rest (XChaCha20-Poly1305): delivery
+//! webhook secrets (`seal`/`open`) and stored forge credentials (`seal_credential`/
+//! `open_credential`, with AAD naming the credential's slot and the key's id). Also a
+//! secret's fingerprint, hook ids, and the HMAC-SHA256 request signature.
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chacha20poly1305::aead::Aead;
+use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::config::ConfigError;
+use crate::store::{CredentialPurpose, ForgeCredentialKind};
 
 /// The server key that seals webhook secrets (`AXL_SECRET_KEY`, 32 bytes, standard base64).
 /// Its `Debug` output never shows the key.
@@ -34,6 +37,15 @@ impl SecretKey {
 
     fn cipher(&self) -> XChaCha20Poly1305 {
         XChaCha20Poly1305::new(&self.0.into())
+    }
+
+    /// The first 8 hex digits of SHA-256("axl secret key id v1" || key): stored with each
+    /// sealed credential, so a row sealed under another key is named, not just unopenable.
+    pub fn key_id(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"axl secret key id v1");
+        h.update(self.0);
+        hex(&h.finalize()[..4])
     }
 }
 
@@ -67,6 +79,93 @@ pub fn open(key: &SecretKey, sealed: &[u8]) -> Option<Vec<u8>> {
     let (nonce, body) = sealed.split_at(NONCE_LEN);
     let nonce: [u8; NONCE_LEN] = nonce.try_into().ok()?;
     key.cipher().decrypt(&XNonce::from(nonce), body).ok()
+}
+
+/// A credential sealed for `forge_credentials`: standard base64 of nonce‖ciphertext‖tag (the
+/// layout `seal` writes) and the id of the key that sealed it. Its `Debug` hides `sealed`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SealedCredential {
+    pub sealed: String,
+    pub key_id: String,
+}
+
+impl std::fmt::Debug for SealedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedCredential")
+            .field("sealed", &"***")
+            .field("key_id", &self.key_id)
+            .finish()
+    }
+}
+
+/// Why a sealed credential did not open.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OpenError {
+    /// It was sealed under another key (`stored` is that key's id).
+    #[error("sealed under key {stored}")]
+    KeyMismatch { stored: String },
+    /// Bad base64, too short, altered, sealed for another slot, or not UTF-8.
+    #[error("the sealed value does not open")]
+    Corrupt,
+}
+
+/// The AAD that binds a sealed credential to its slot: forge, host, kind and purpose. No
+/// scope or row id, so an `axl move` into another scope still opens it.
+pub fn credential_aad(
+    forge: &str,
+    host: &str,
+    kind: ForgeCredentialKind,
+    purpose: CredentialPurpose,
+) -> Vec<u8> {
+    format!("axl/forge-credential/v1|{forge}|{host}|{kind}|{purpose}").into_bytes()
+}
+
+/// Seals `plain` under `key` with `aad`: a random 24-byte nonce first, as `seal` does.
+pub fn seal_credential(key: &SecretKey, aad: &[u8], plain: &str) -> SealedCredential {
+    let nonce: [u8; NONCE_LEN] = random();
+    let body = key
+        .cipher()
+        .encrypt(
+            &XNonce::from(nonce),
+            Payload {
+                msg: plain.as_bytes(),
+                aad,
+            },
+        )
+        .expect("a short secret always encrypts");
+    let mut out = nonce.to_vec();
+    out.extend_from_slice(&body);
+    SealedCredential {
+        sealed: STANDARD.encode(out),
+        key_id: key.key_id(),
+    }
+}
+
+/// Opens what `seal_credential` made. `KeyMismatch` when `key_id` is not `key`'s;
+/// `Corrupt` when it does not open under `key` and `aad`.
+pub fn open_credential(
+    key: &SecretKey,
+    aad: &[u8],
+    sealed: &str,
+    key_id: &str,
+) -> Result<secrecy::SecretString, OpenError> {
+    if key_id != key.key_id() {
+        return Err(OpenError::KeyMismatch {
+            stored: key_id.to_string(),
+        });
+    }
+    let bytes = STANDARD.decode(sealed).map_err(|_| OpenError::Corrupt)?;
+    if bytes.len() < NONCE_LEN {
+        return Err(OpenError::Corrupt);
+    }
+    let (nonce, body) = bytes.split_at(NONCE_LEN);
+    let nonce: [u8; NONCE_LEN] = nonce.try_into().map_err(|_| OpenError::Corrupt)?;
+    let plain = key
+        .cipher()
+        .decrypt(&XNonce::from(nonce), Payload { msg: body, aad })
+        .map_err(|_| OpenError::Corrupt)?;
+    let text = String::from_utf8(plain).map_err(|_| OpenError::Corrupt)?;
+    Ok(secrecy::SecretString::from(text))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -211,5 +310,129 @@ mod tests {
             body,
             &good.to_uppercase().replace("SHA256=", "sha256=")
         ));
+    }
+
+    fn aad(purpose: CredentialPurpose) -> Vec<u8> {
+        credential_aad("github", "github.com", ForgeCredentialKind::Pat, purpose)
+    }
+
+    #[test]
+    fn credential_round_trip() {
+        use secrecy::ExposeSecret;
+        let k = key(1);
+        let sealed = seal_credential(&k, &aad(CredentialPurpose::Read), "ghp_x");
+        assert_eq!(sealed.key_id, k.key_id());
+        assert!(!sealed.sealed.contains("ghp_x"));
+        let opened = open_credential(
+            &k,
+            &aad(CredentialPurpose::Read),
+            &sealed.sealed,
+            &sealed.key_id,
+        )
+        .unwrap();
+        assert_eq!(opened.expose_secret(), "ghp_x");
+    }
+
+    #[test]
+    fn credential_other_key_is_key_mismatch() {
+        let (a, b) = (key(1), key(2));
+        let sealed = seal_credential(&a, &aad(CredentialPurpose::Read), "ghp_x");
+        let err = open_credential(
+            &b,
+            &aad(CredentialPurpose::Read),
+            &sealed.sealed,
+            &sealed.key_id,
+        )
+        .unwrap_err();
+        assert_eq!(err, OpenError::KeyMismatch { stored: a.key_id() });
+    }
+
+    #[test]
+    fn credential_other_aad_is_corrupt() {
+        let k = key(1);
+        let sealed = seal_credential(&k, &aad(CredentialPurpose::Read), "ghp_x");
+        let err = open_credential(
+            &k,
+            &aad(CredentialPurpose::Merge),
+            &sealed.sealed,
+            &sealed.key_id,
+        )
+        .unwrap_err();
+        assert_eq!(err, OpenError::Corrupt);
+    }
+
+    #[test]
+    fn credential_tampered_is_corrupt() {
+        let k = key(1);
+        let a = aad(CredentialPurpose::Read);
+        let sealed = seal_credential(&k, &a, "ghp_x");
+        let mut bytes = STANDARD.decode(&sealed.sealed).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        let flipped = STANDARD.encode(&bytes);
+        assert_eq!(
+            open_credential(&k, &a, &flipped, &sealed.key_id).unwrap_err(),
+            OpenError::Corrupt
+        );
+        let cut = STANDARD.encode(&bytes[..10]);
+        assert_eq!(
+            open_credential(&k, &a, &cut, &sealed.key_id).unwrap_err(),
+            OpenError::Corrupt
+        );
+        assert_eq!(
+            open_credential(&k, &a, "not base64!", &sealed.key_id).unwrap_err(),
+            OpenError::Corrupt
+        );
+        assert_eq!(
+            open_credential(&k, &a, "", &sealed.key_id).unwrap_err(),
+            OpenError::Corrupt
+        );
+    }
+
+    #[test]
+    fn credential_nonces_differ() {
+        let k = key(1);
+        let a = aad(CredentialPurpose::Read);
+        assert_ne!(
+            seal_credential(&k, &a, "ghp_x").sealed,
+            seal_credential(&k, &a, "ghp_x").sealed
+        );
+    }
+
+    #[test]
+    fn key_id_is_stable_and_short() {
+        let id = key(1).key_id();
+        assert_eq!(id.len(), 8);
+        assert!(
+            id.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        assert_eq!(key(1).key_id(), id);
+        assert_ne!(key(2).key_id(), id);
+    }
+
+    #[test]
+    fn credential_aad_words() {
+        assert_eq!(
+            aad(CredentialPurpose::Read),
+            b"axl/forge-credential/v1|github|github.com|pat|read".to_vec()
+        );
+        assert_eq!(
+            credential_aad(
+                "github",
+                "ghe.acme.io",
+                ForgeCredentialKind::App,
+                CredentialPurpose::Any
+            ),
+            b"axl/forge-credential/v1|github|ghe.acme.io|app|any".to_vec()
+        );
+    }
+
+    #[test]
+    fn sealed_credential_debug_hides_value() {
+        let sealed = seal_credential(&key(1), &aad(CredentialPurpose::Read), "ghp_x");
+        let shown = format!("{sealed:?}");
+        assert!(!shown.contains(&sealed.sealed), "{shown}");
+        assert!(shown.contains(&sealed.key_id), "{shown}");
     }
 }
