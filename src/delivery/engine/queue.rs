@@ -1,0 +1,139 @@
+//! The engine's work queue triggers: which repos to read, the retry policy for a failed item,
+//! and the reconcile and nudge enqueues.
+
+use std::collections::BTreeSet;
+use std::str::FromStr;
+
+use time::OffsetDateTime;
+
+use super::forge::ObserveError;
+use super::model::{ForgeKind, ForgeRepo};
+use crate::delivery::links::RepoRef;
+use crate::store::{EngineWork, NewEngineWork, PrKey, REPO_WORK, Store, StoreResult, WorkReason};
+
+/// How long a worker holds a claimed item.
+pub const WORK_LEASE: time::Duration = time::Duration::minutes(5);
+
+/// When to try a failed item again. The limit classes wait for the forge's own time;
+/// credential and lookup problems wait `max(reconcile, 15 min)`; the rest back off
+/// exponentially from 60 s, capped at 30 min.
+pub fn retry_at(
+    err: &ObserveError,
+    attempts: i64,
+    now: OffsetDateTime,
+    reconcile: time::Duration,
+) -> OffsetDateTime {
+    if let Some(until) = err.until() {
+        return until;
+    }
+    match err {
+        ObserveError::MissingPermission { .. }
+        | ObserveError::InvalidCredential
+        | ObserveError::NotFound
+        | ObserveError::NoCredential => now + reconcile.max(time::Duration::minutes(15)),
+        _ => {
+            let exp = attempts.clamp(0, 20) as u32;
+            let secs = 60i64.saturating_mul(1i64 << exp).min(30 * 60);
+            now + time::Duration::seconds(secs)
+        }
+    }
+}
+
+/// The work item's repo and PR (`None` for `REPO_WORK`); `None` when its forge word is
+/// unknown.
+pub fn work_target(work: &EngineWork) -> Option<(ForgeRepo, Option<i64>)> {
+    let forge = ForgeKind::from_str(&work.key.forge).ok()?;
+    let repo = ForgeRepo {
+        forge,
+        host: work.key.host.clone(),
+        path: work.key.repo_path.clone(),
+    };
+    let pr = (work.key.number != REPO_WORK).then_some(work.key.number);
+    Some((repo, pr))
+}
+
+/// The repos to read: projects with enabled stages, `github_enabled` and a repo that parses
+/// (the old poller's filter), deduped.
+pub async fn qualifying_repos(store: &dyn Store, host: &str) -> StoreResult<Vec<ForgeRepo>> {
+    let mut paths = BTreeSet::new();
+    for d in store.list_project_delivery().await? {
+        if d.stages.is_empty() || !d.github_enabled {
+            continue;
+        }
+        if let Some(repo) = d.repo.as_deref().and_then(RepoRef::parse) {
+            paths.insert(repo.to_string());
+        }
+    }
+    Ok(paths
+        .into_iter()
+        .map(|path| ForgeRepo {
+            forge: ForgeKind::Github,
+            host: host.to_string(),
+            path,
+        })
+        .collect())
+}
+
+/// One `Reconcile` repo item per qualifying repo, `not_before = now`. How many.
+pub async fn enqueue_reconcile(
+    store: &dyn Store,
+    host: &str,
+    now: OffsetDateTime,
+) -> StoreResult<usize> {
+    let repos = qualifying_repos(store, host).await?;
+    for repo in &repos {
+        let key: PrKey = repo.key(REPO_WORK);
+        store
+            .enqueue_engine_work(&NewEngineWork {
+                key: &key,
+                reason: WorkReason::Reconcile,
+                not_before: now,
+                now,
+            })
+            .await?;
+    }
+    Ok(repos.len())
+}
+
+/// One `Nudge` repo item, `not_before = now`.
+pub async fn enqueue_nudge(
+    store: &dyn Store,
+    repo: &ForgeRepo,
+    now: OffsetDateTime,
+) -> StoreResult<EngineWork> {
+    let key = repo.key(REPO_WORK);
+    store
+        .enqueue_engine_work(&NewEngineWork {
+            key: &key,
+            reason: WorkReason::Nudge,
+            not_before: now,
+            now,
+        })
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use time::Duration;
+    use time::macros::datetime;
+
+    use super::*;
+
+    #[test]
+    fn retry_at_by_class() {
+        let now = datetime!(2026-12-09 12:00 UTC);
+        let until = datetime!(2026-12-09 12:42 UTC);
+        let rec = Duration::minutes(10);
+        let sec = ObserveError::SecondaryLimit { until };
+        assert_eq!(retry_at(&sec, 3, now, rec), until);
+        let perm = ObserveError::MissingPermission { permission: None };
+        assert_eq!(retry_at(&perm, 0, now, rec), now + Duration::minutes(15));
+        assert_eq!(
+            retry_at(&perm, 0, now, Duration::minutes(20)),
+            now + Duration::minutes(20)
+        );
+        let t = ObserveError::Transient("x".into());
+        assert_eq!(retry_at(&t, 0, now, rec), now + Duration::seconds(60));
+        assert_eq!(retry_at(&t, 10, now, rec), now + Duration::minutes(30));
+    }
+}

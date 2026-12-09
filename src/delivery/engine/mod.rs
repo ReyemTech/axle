@@ -5,6 +5,8 @@
 pub mod forge;
 pub mod github;
 pub mod model;
+pub mod observe;
+pub mod queue;
 
 pub use forge::{Forge, ObserveError};
 pub use model::{ForgeRepo, PrSnapshot};
