@@ -235,7 +235,9 @@ impl PostgresStore {
                  SELECT r.ctid AS rid, r.inbox_seq, m.seq AS message_seq FROM message_recipients r
                    JOIN messages m ON m.id = r.message_id
                   WHERE r.acked_at IS NULL
-                    AND (r.inbox_seq IS NOT NULL OR ($8::bigint IS NOT NULL AND r.inbox_seq IS NULL)) AND ",
+                    AND (r.inbox_seq IS NOT NULL OR (r.inbox_seq IS NULL
+                         AND ($3::uuid IS NOT NULL OR $4::uuid IS NOT NULL
+                              OR $5::text IS NOT NULL OR $8::bigint IS NOT NULL))) AND ",
             inbox_rows!(),
             "     AND ($3::uuid IS NULL OR m.project_id = $3)
                   AND ($4::uuid IS NULL OR m.task_id = $4)

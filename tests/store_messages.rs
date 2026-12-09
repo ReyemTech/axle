@@ -171,6 +171,99 @@ store_matrix!(
 );
 
 store_matrix!(
+    exact_filtered_inbox_rows_beyond_sequence_assignment_batch_still_surface,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let sender = env.session(INFRA, "sender").await;
+        let receiver = env.session(INFRA, "receiver").await;
+        let task_worker = env.session(INFRA, "task-worker").await;
+        let task = env
+            .tasks
+            .create(
+                Caller::Agent(&receiver),
+                NewTask {
+                    project_id: project_of(&receiver),
+                    title: "filtered thread".into(),
+                    body: "first post".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            env.tasks.claim(&task_worker, task.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+
+        let mut last_filler = None;
+        for i in 0..1000 {
+            last_filler = Some(
+                env.send(
+                    &sender,
+                    Address::Agent(receiver.agent.id),
+                    &format!("filler-{i}"),
+                )
+                .await,
+            );
+        }
+        let urgent = env
+            .msgs
+            .send(
+                &actor(&sender),
+                NewMessage {
+                    to: Address::Agent(receiver.agent.id),
+                    subject: None,
+                    body: "urgent target".into(),
+                    importance: Importance::Urgent,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        let project_message = env
+            .send(&sender, Address::Agent(receiver.agent.id), "project target")
+            .await;
+        let task_message = env
+            .send(&task_worker, Address::Task(task.id), "task target")
+            .await;
+
+        for (filter, expected) in [
+            (
+                InboxFilter {
+                    importance: Some(Importance::Urgent),
+                    after: last_filler,
+                    ..InboxFilter::default()
+                },
+                urgent,
+            ),
+            (
+                InboxFilter {
+                    project: Some(project_of(&receiver)),
+                    after: last_filler,
+                    ..InboxFilter::default()
+                },
+                project_message,
+            ),
+            (
+                InboxFilter {
+                    task: Some(task.id),
+                    after: last_filler,
+                    ..InboxFilter::default()
+                },
+                task_message,
+            ),
+        ] {
+            let items = env.msgs.inbox(&receiver, filter.clone()).await.unwrap();
+            assert!(
+                items.iter().any(|item| item.message.id == expected),
+                "filtered inbox {filter:?} should find {expected}: {items:?}"
+            );
+        }
+    }
+);
+
+store_matrix!(
     urgent_bypass_does_not_reorder_the_contiguous_inbox_cursor,
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);

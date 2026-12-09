@@ -214,7 +214,8 @@ impl SqliteStore {
             ", r.rowid AS r_rowid, r.delivered_at AS r_delivered_at, r.read_at AS r_read_at
              FROM message_recipients r JOIN messages m ON m.scope_id = ?1 AND m.id = r.message_id
              WHERE r.scope_id = ?1 AND r.acked_at IS NULL
-               AND (r.inbox_seq IS NOT NULL OR (?8 IS NOT NULL AND r.inbox_seq IS NULL)) AND ",
+               AND (r.inbox_seq IS NOT NULL OR (r.inbox_seq IS NULL
+                    AND (?4 IS NOT NULL OR ?5 IS NOT NULL OR ?6 IS NOT NULL OR ?8 IS NOT NULL))) AND ",
             inbox_rows!(),
             " AND (?4 IS NULL OR m.project_id = ?4)
               AND (?5 IS NULL OR m.task_id = ?5)
