@@ -21,13 +21,12 @@
 //! Every write is a guarded store write (`Store::mark_review`) made before anything is sent,
 //! so a lost race posts nothing; a request whose post fails gives its claim back.
 
-use sha2::{Digest, Sha256};
-
 use super::auto_complete::Verdict;
 use super::{DeliveryError, DeliveryService};
 use crate::delivery::github::api::PrFile;
 use crate::delivery::github::client::GithubClient;
 use crate::delivery::links::RepoRef;
+use crate::delivery::patch;
 use crate::domain::{CiState, PrState, Task, TaskPr, WakeTrigger, merge_commits};
 use crate::store::{ReviewMark, ReviewMarkWrite};
 
@@ -118,53 +117,17 @@ pub fn decide(pr: &TaskPr, v: &Verdict, max_rounds: i64) -> RoundAction {
     }
 }
 
-/// One changed file's part of a head's patch hash: its names, status and patch with every
-/// hunk header (`@@ … @@`, whose line numbers move on a rebase) and `index` line left out.
-/// Empty when GitHub left out the file's patch, whatever the reason (binary, too large, a
-/// diff cut at GitHub's limits, even a pure rename): what changed is unknown, so the head
-/// has no hash (`patch_hash`) and always gets its round.
+/// One changed file's part of a head's patch hash; see `crate::delivery::patch`.
 pub fn file_digest(f: &PrFile) -> String {
-    if f.patch.is_none() {
-        return String::new();
-    }
-    let mut h = Sha256::new();
-    for part in [
-        f.filename.as_str(),
-        f.previous_filename.as_deref().unwrap_or_default(),
-        f.status.as_deref().unwrap_or_default(),
-    ] {
-        h.update(part.as_bytes());
-        h.update([0]);
-    }
-    for line in f.patch.as_deref().unwrap_or_default().lines() {
-        if line.starts_with("@@") || line.starts_with("index ") {
-            continue;
-        }
-        h.update(line.as_bytes());
-        h.update(b"\n");
-    }
-    hex(&h.finalize())
+    patch::file_digest(&patch::FilePatch {
+        filename: &f.filename,
+        previous_filename: f.previous_filename.as_deref(),
+        status: f.status.as_deref(),
+        patch: f.patch.as_deref(),
+    })
 }
 
-/// A head's patch hash from its files' digests (in any order); `None` when one file's
-/// patch is unknown, so no review is ever carried forward over it.
-pub fn patch_hash(digests: &[String]) -> Option<String> {
-    if digests.iter().any(String::is_empty) {
-        return None;
-    }
-    let mut sorted: Vec<&String> = digests.iter().collect();
-    sorted.sort();
-    let mut h = Sha256::new();
-    for d in sorted {
-        h.update(d.as_bytes());
-        h.update(b"\n");
-    }
-    Some(hex(&h.finalize()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+pub use crate::delivery::patch::patch_hash;
 
 /// What `request_round` did.
 #[derive(Debug, Clone, PartialEq, Eq)]

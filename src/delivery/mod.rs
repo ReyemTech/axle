@@ -4,6 +4,7 @@
 pub mod engine;
 pub mod github;
 pub mod links;
+pub mod patch;
 pub mod seal;
 pub mod signal;
 pub mod stages;

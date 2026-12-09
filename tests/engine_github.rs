@@ -8,10 +8,13 @@ mod common;
 use std::sync::Arc;
 
 use axle::clock::TestClock;
-use axle::delivery::engine::ObserveError;
+use axle::delivery::engine::forge::{KnownHead, KnownHeads};
 use axle::delivery::engine::github::{GithubForge, GithubForgeOptions};
+use axle::delivery::engine::model::{CrState, ForgeKind, ForgeRepo, MergeMethod};
+use axle::delivery::engine::{Forge, ObserveError};
 use axle::delivery::github::credentials::{SecretToken, StaticToken};
 use axle::delivery::links::RepoRef;
+use axle::delivery::patch::{FilePatch, file_digest, patch_hash};
 use common::github_stub::{GithubStub, StubResponse};
 use serde_json::{Value, json};
 use time::macros::datetime;
@@ -268,4 +271,235 @@ async fn token_never_in_error_text() {
         assert!(!format!("{e}").contains("SECRETX"));
         assert!(!format!("{e:?}").contains("SECRETX"));
     }
+}
+
+// ---- observe ----
+
+fn forge_repo(stub: &GithubStub) -> ForgeRepo {
+    ForgeRepo {
+        forge: ForgeKind::Github,
+        host: format!("127.0.0.1:{}", stub.url.rsplit(':').next().unwrap()),
+        path: "acme/web".into(),
+    }
+}
+
+fn gql_pr(number: i64, head: &str) -> Value {
+    json!({
+        "id": format!("PR_{number}"), "number": number, "title": "t", "state": "OPEN",
+        "isDraft": false, "author": {"__typename": "User", "login": "octo"},
+        "headRefName": "feat", "headRefOid": head, "baseRefName": "main", "baseRefOid": "bbb",
+        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"
+    })
+}
+
+fn page(prs: Vec<Value>, next: bool) -> StubResponse {
+    StubResponse::ok(json!({"data": {
+        "rateLimit": {"cost": 1, "remaining": 4999, "resetAt": "2026-12-09T10:00:00Z"},
+        "repository": {"defaultBranchRef": {"name": "main"},
+            "pullRequests": {"pageInfo": {"hasNextPage": next, "endCursor": "c"}, "nodes": prs}}}}))
+}
+
+fn files_path(n: i64, page: u32) -> String {
+    format!("/repos/acme/web/pulls/{n}/files?per_page=100&page={page}")
+}
+
+fn file(name: &str, patch: Option<&str>) -> Value {
+    let mut v = json!({"filename": name, "status": "modified"});
+    if let Some(p) = patch {
+        v["patch"] = json!(p);
+    }
+    v
+}
+
+fn posts(stub: &GithubStub) -> usize {
+    stub.requests()
+        .iter()
+        .filter(|r| r.method == "POST")
+        .count()
+}
+
+fn file_gets(stub: &GithubStub) -> usize {
+    stub.paths()
+        .iter()
+        .filter(|p| p.contains("/files?"))
+        .count()
+}
+
+#[tokio::test]
+async fn observe_repo_pages_and_maps() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![
+            page(vec![gql_pr(1, "a1")], true),
+            page(vec![gql_pr(2, "a2")], false),
+        ],
+    );
+    stub.get(
+        &files_path(1, 1),
+        vec![StubResponse::ok(json!([file("a", Some("+x"))]))],
+    );
+    stub.get(
+        &files_path(2, 1),
+        vec![StubResponse::ok(json!([file("b", Some("+y"))]))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+    let obs = f.observe_repo(&repo, &KnownHeads::new()).await.unwrap();
+    assert_eq!(obs.snapshots.len(), 2);
+    assert!(!obs.truncated);
+    assert_eq!(obs.snapshots[0].repo.host, repo.host);
+    assert_eq!(obs.snapshots[1].change.number, 2);
+    assert_eq!(obs.snapshots[0].observed_with, "env:AXL_GITHUB_TOKEN");
+    assert_eq!(
+        obs.snapshots[0].change.default_branch.as_deref(),
+        Some("main")
+    );
+    assert!(obs.snapshots[0].change.patch_hash.is_some());
+    assert_eq!(posts(&stub), 2);
+    assert_eq!(file_gets(&stub), 2);
+    assert!(
+        stub.requests()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .all(|r| r.body.contains("rateLimit { cost remaining resetAt }"))
+    );
+}
+
+#[tokio::test]
+async fn observe_repo_stops_at_page_cap() {
+    let stub = GithubStub::start().await;
+    stub.on("POST", "/graphql", vec![page(vec![], true)]);
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f
+        .observe_repo(&forge_repo(&stub), &KnownHeads::new())
+        .await
+        .unwrap();
+    assert_eq!(posts(&stub), 5);
+    assert!(obs.truncated);
+}
+
+#[tokio::test]
+async fn patch_hash_only_when_head_moved() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+    let mut known = KnownHeads::new();
+    known.insert(
+        7,
+        KnownHead {
+            head_sha: "aaa".into(),
+            patch_hash: Some("h".into()),
+        },
+    );
+    let obs = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(file_gets(&stub), 0);
+    assert_eq!(obs.snapshots[0].change.patch_hash.as_deref(), Some("h"));
+
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "bbb")], false)],
+    );
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([file("a", Some("+x"))])).header(
+            "link",
+            "<http://x/repos/acme/web/pulls/7/files?per_page=100&page=2>; rel=\"next\"",
+        )],
+    );
+    stub.get(
+        &files_path(7, 2),
+        vec![StubResponse::ok(json!([file("b", Some("+y"))]))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+    let obs = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(file_gets(&stub), 2);
+    let digest = |n: &str, p: &str| {
+        file_digest(&FilePatch {
+            filename: n,
+            previous_filename: None,
+            status: Some("modified"),
+            patch: Some(p),
+        })
+    };
+    assert_eq!(
+        obs.snapshots[0].change.patch_hash,
+        patch_hash(&[digest("a", "+x"), digest("b", "+y")])
+    );
+}
+
+#[tokio::test]
+async fn patch_hash_none_when_a_patch_is_missing() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([file("bin", None)]))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f
+        .observe_repo(&forge_repo(&stub), &KnownHeads::new())
+        .await
+        .unwrap();
+    assert_eq!(obs.snapshots[0].change.patch_hash, None);
+}
+
+#[tokio::test]
+async fn observe_one_absent_pr_is_none() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(
+            json!({"data": {"repository": {"pullRequest": null}}}),
+        )],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    assert_eq!(
+        f.observe_one(&forge_repo(&stub), 9, None).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn observe_merged_pr() {
+    let stub = GithubStub::start().await;
+    let mut pr = gql_pr(7, "aaa");
+    pr["state"] = json!("MERGED");
+    pr["mergedAt"] = json!("2026-12-09T11:00:00Z");
+    pr["mergeCommit"] = json!({"oid": "ccc", "parents": {"totalCount": 2}});
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({"data": {"repository": {
+            "defaultBranchRef": {"name": "main"}, "pullRequest": pr}}}))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let known = KnownHead {
+        head_sha: "aaa".into(),
+        patch_hash: Some("h".into()),
+    };
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, Some(&known))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.change.state, CrState::Merged);
+    assert_eq!(s.change.merge_method, Some(MergeMethod::MergeCommit));
+    assert_eq!(s.change.patch_hash.as_deref(), Some("h"));
+    assert_eq!(file_gets(&stub), 0);
+    assert!(!f.capabilities().exact_merge_method);
 }
