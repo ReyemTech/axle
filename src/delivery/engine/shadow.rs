@@ -56,7 +56,6 @@ impl ShadowEngine {
             GithubForgeOptions {
                 concurrency: SHADOW_CONCURRENCY,
                 budget_percent: Some(SHADOW_BUDGET_PERCENT),
-                credential_label: "env:AXL_GITHUB_TOKEN".into(),
             },
         ));
         let host = forge.host().to_string();

@@ -376,7 +376,10 @@ store_matrix!(permission_error_stops_only_that_repo, |store: Arc<
         let mut r = f.forge.repos.lock().unwrap();
         r.insert(
             "acme/a".into(),
-            Err(ObserveError::MissingPermission { permission: None }),
+            Err(ObserveError::MissingPermission {
+                credential: String::new(),
+                permission: None,
+            }),
         );
         r.insert(
             "acme/b".into(),

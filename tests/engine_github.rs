@@ -12,7 +12,10 @@ use axle::delivery::engine::forge::{KnownHead, KnownHeads};
 use axle::delivery::engine::github::{GithubForge, GithubForgeOptions};
 use axle::delivery::engine::model::{CrState, ForgeKind, ForgeRepo, MergeMethod};
 use axle::delivery::engine::{Forge, ObserveError};
-use axle::delivery::github::credentials::{SecretToken, StaticToken};
+use axle::delivery::github::credentials::{
+    CredentialError, CredentialSource, GithubCredentials, PurposeTokens, Resolved, SecretToken,
+    StaticToken, TokenPurpose,
+};
 use axle::delivery::links::RepoRef;
 use axle::delivery::patch::{FilePatch, file_digest, patch_hash};
 use common::github_stub::{GithubStub, StubResponse};
@@ -32,12 +35,14 @@ fn repo(name: &str) -> RepoRef {
 fn forge(stub: &GithubStub, token: Option<&str>, concurrency: usize) -> GithubForge {
     GithubForge::new(
         stub.url.clone(),
-        Arc::new(StaticToken(token.map(|t| SecretToken::new(t.into())))),
+        Arc::new(PurposeTokens {
+            read: token.map(|t| SecretToken::new(t.into())),
+            merge: None,
+        }),
         Arc::new(TestClock::new(T0)),
         GithubForgeOptions {
             concurrency,
             budget_percent: None,
-            credential_label: "env:AXL_GITHUB_TOKEN".into(),
         },
     )
 }
@@ -86,8 +91,12 @@ async fn graphql_forbidden_is_missing_permission() {
         .unwrap_err();
     match err {
         ObserveError::MissingPermission {
+            credential,
             permission: Some(p),
-        } => assert!(p.contains("repository.pullRequests"), "{p}"),
+        } => {
+            assert!(p.contains("repository.pullRequests"), "{p}");
+            assert_eq!(credential, "AXL_GITHUB_TOKEN");
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -185,7 +194,6 @@ async fn budget_caps_the_share() {
         GithubForgeOptions {
             concurrency: 4,
             budget_percent: Some(20),
-            credential_label: "l".into(),
         },
     );
     // The first answer opens the window at remaining 10 (share 2); two more requests spend
@@ -225,7 +233,6 @@ async fn concurrent_requests_reserve_the_budget() {
         GithubForgeOptions {
             concurrency: 4,
             budget_percent: Some(20),
-            credential_label: "l".into(),
         },
     ));
     // The first answer opens the window at remaining 5 (share 1, nothing spent in it yet):
@@ -280,7 +287,6 @@ async fn failed_answers_are_charged_to_the_budget() {
         GithubForgeOptions {
             concurrency: 4,
             budget_percent: Some(20),
-            credential_label: "l".into(),
         },
     );
     // The first 404 opens the window (share 2); two more spend it; then it is capped.
@@ -644,7 +650,6 @@ async fn cold_repo_completes_across_budget_windows() {
         GithubForgeOptions {
             concurrency: 1,
             budget_percent: Some(20),
-            credential_label: "l".into(),
         },
     );
     let repo = forge_repo(&stub);
@@ -987,4 +992,232 @@ async fn live_queries_validate_against_github() {
             .expect("GitHub answers JSON");
         assert!(resp.get("errors").is_none(), "errors: {}", resp["errors"]);
     }
+}
+
+// ---------------------------------------------------------------- lanes per credential
+
+/// Answers per repository name: an App installation for `acme/a`, the env token for
+/// `acme/b`, a key mismatch for `acme/bad`. Records each `report_unauthorized`.
+#[derive(Default)]
+struct FakeCreds {
+    reports: std::sync::Mutex<Vec<CredentialSource>>,
+}
+
+#[async_trait::async_trait]
+impl GithubCredentials for FakeCreds {
+    async fn token_for(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+    ) -> Result<Option<SecretToken>, CredentialError> {
+        Ok(self.resolve(repo, purpose).await?.map(|r| r.token))
+    }
+
+    async fn resolve(
+        &self,
+        repo: &RepoRef,
+        _purpose: TokenPurpose,
+    ) -> Result<Option<Resolved>, CredentialError> {
+        match repo.name.as_str() {
+            "a" => Ok(Some(Resolved {
+                token: SecretToken::new("ghs_app".into()),
+                source: CredentialSource::App {
+                    installation_id: 7,
+                    account: "acme".into(),
+                },
+            })),
+            "bad" => Err(CredentialError::KeyMismatch {
+                what: "stored read token …abcd".into(),
+                key_id: "1a2b3c4d".into(),
+            }),
+            _ => Ok(Some(Resolved {
+                token: SecretToken::new("ghp_env".into()),
+                source: CredentialSource::Env {
+                    var: "AXL_GITHUB_TOKEN",
+                },
+            })),
+        }
+    }
+
+    async fn report_unauthorized(&self, source: &CredentialSource) {
+        self.reports.lock().unwrap().push(source.clone());
+    }
+}
+
+fn lane_forge(
+    stub: &GithubStub,
+    creds: Arc<FakeCreds>,
+    concurrency: usize,
+    budget: Option<u8>,
+) -> GithubForge {
+    GithubForge::new(
+        stub.url.clone(),
+        creds,
+        Arc::new(TestClock::new(T0)),
+        GithubForgeOptions {
+            concurrency,
+            budget_percent: budget,
+        },
+    )
+}
+
+#[tokio::test]
+async fn lanes_per_credential() {
+    let stub = GithubStub::start().await;
+    stub.on_as(
+        "POST",
+        "/graphql",
+        "Bearer ghs_app",
+        vec![StubResponse::json(403, json!({ "message": "slow" })).header("retry-after", "120")],
+    );
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({ "data": { "ok": true } }))],
+    );
+    let f = lane_forge(&stub, Arc::default(), 4, None);
+    assert!(matches!(
+        query(&f, "a").await,
+        Err(ObserveError::SecondaryLimit { .. })
+    ));
+    // The App's lane is backed off: nothing is sent for it.
+    assert!(matches!(
+        query(&f, "a").await,
+        Err(ObserveError::SecondaryLimit { .. })
+    ));
+    // The env token's lane is not.
+    assert!(query(&f, "b").await.is_ok());
+    assert_eq!(stub.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn budget_per_credential() {
+    let stub = GithubStub::start().await;
+    let reset = "2026-12-09T10:00:00Z";
+    stub.on_as(
+        "POST",
+        "/graphql",
+        "Bearer ghs_app",
+        vec![StubResponse::ok(json!({ "data": {
+            "rateLimit": { "cost": 1, "remaining": 5, "resetAt": reset } } }))],
+    );
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({ "data": {
+            "rateLimit": { "cost": 1, "remaining": 5000, "resetAt": reset } } }))],
+    );
+    let f = lane_forge(&stub, Arc::default(), 4, Some(20));
+    // remaining 5 at 20 % is a share of 1: the App's lane caps within a few requests.
+    let mut capped = false;
+    for _ in 0..5 {
+        if matches!(query(&f, "a").await, Err(ObserveError::BudgetCapped { .. })) {
+            capped = true;
+            break;
+        }
+    }
+    assert!(capped, "the App's share runs out");
+    let sent = stub.requests().len();
+    // The env token's lane has its own budget.
+    assert!(query(&f, "b").await.is_ok());
+    assert!(query(&f, "b").await.is_ok());
+    assert_eq!(stub.requests().len(), sent + 2);
+}
+
+#[tokio::test]
+async fn credential_error_is_named_class() {
+    let stub = GithubStub::start().await;
+    let f = lane_forge(&stub, Arc::default(), 4, None);
+    let err = query(&f, "bad").await.unwrap_err();
+    assert_eq!(err.class(), "key_mismatch");
+    assert!(err.to_string().contains("1a2b3c4d"), "{err}");
+    assert!(stub.requests().is_empty());
+}
+
+#[tokio::test]
+async fn unauthorized_reports_to_credentials() {
+    let stub = GithubStub::start().await;
+    stub.on("POST", "/graphql", vec![StubResponse::status(401)]);
+    let creds = Arc::new(FakeCreds::default());
+    let f = lane_forge(&stub, creds.clone(), 4, None);
+    let err = query(&f, "a").await.unwrap_err();
+    assert_eq!(
+        err,
+        ObserveError::InvalidCredential {
+            credential: "App".into()
+        }
+    );
+    assert_eq!(
+        *creds.reports.lock().unwrap(),
+        vec![CredentialSource::App {
+            installation_id: 7,
+            account: "acme".into()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn missing_permission_names_the_credential() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![
+            StubResponse::json(403, json!({ "message": "no" }))
+                .header("x-accepted-github-permissions", "pull_requests=read"),
+        ],
+    );
+    let f = lane_forge(&stub, Arc::default(), 4, None);
+    let err = query(&f, "a").await.unwrap_err();
+    assert_eq!(err.to_string(), "App missing Pull requests: read");
+}
+
+#[tokio::test]
+async fn concurrency_is_bounded_per_lane() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({ "data": { "ok": true } })).delay(60)],
+    );
+    let f = Arc::new(lane_forge(&stub, Arc::default(), 2, None));
+    let mut tasks = Vec::new();
+    for name in ["a", "a", "a", "a", "a", "b", "b", "b", "b", "b"] {
+        let f = f.clone();
+        tasks.push(tokio::spawn(async move { query(&f, name).await.is_ok() }));
+    }
+    for t in tasks {
+        assert!(t.await.unwrap());
+    }
+    // Two lanes of two permits each.
+    assert!(stub.max_in_flight() <= 4, "{}", stub.max_in_flight());
+    assert!(stub.max_in_flight() > 2, "{}", stub.max_in_flight());
+}
+
+#[tokio::test]
+async fn observed_with_is_resolved_label() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({ "data": { "repository": {
+            "defaultBranchRef": { "name": "main" },
+            "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null },
+                              "nodes": [] } } } }))],
+    );
+    let f = lane_forge(&stub, Arc::default(), 4, None);
+    let repo = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: f.host().to_string(),
+        path: "acme/a".into(),
+    };
+    f.observe_repo(&repo, &KnownHeads::new()).await.unwrap();
+    assert_eq!(
+        f.transport().served_by(&repo_ref("acme/a")),
+        "app:installation/7"
+    );
+}
+
+fn repo_ref(path: &str) -> RepoRef {
+    RepoRef::parse(path).unwrap()
 }

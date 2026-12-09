@@ -27,16 +27,24 @@ pub fn retry_at(
         return until;
     }
     match err {
+        ObserveError::Credential {
+            class: "token_mint_failed" | "credentials_unavailable",
+            ..
+        } => backoff(attempts, now),
         ObserveError::MissingPermission { .. }
-        | ObserveError::InvalidCredential
+        | ObserveError::InvalidCredential { .. }
+        | ObserveError::Credential { .. }
         | ObserveError::NotFound
         | ObserveError::NoCredential => now + reconcile.max(time::Duration::minutes(15)),
-        _ => {
-            let exp = attempts.clamp(0, 20) as u32;
-            let secs = 60i64.saturating_mul(1i64 << exp).min(30 * 60);
-            now + time::Duration::seconds(secs)
-        }
+        _ => backoff(attempts, now),
     }
+}
+
+/// `now + min(60 s * 2^attempts, 30 min)`.
+fn backoff(attempts: i64, now: OffsetDateTime) -> OffsetDateTime {
+    let exp = attempts.clamp(0, 20) as u32;
+    let secs = 60i64.saturating_mul(1i64 << exp).min(30 * 60);
+    now + time::Duration::seconds(secs)
 }
 
 /// The work item's repo and PR (`None` for `REPO_WORK`); `None` when its forge word is
@@ -126,7 +134,10 @@ mod tests {
         let rec = Duration::minutes(10);
         let sec = ObserveError::SecondaryLimit { until };
         assert_eq!(retry_at(&sec, 3, now, rec), until);
-        let perm = ObserveError::MissingPermission { permission: None };
+        let perm = ObserveError::MissingPermission {
+            credential: String::new(),
+            permission: None,
+        };
         assert_eq!(retry_at(&perm, 0, now, rec), now + Duration::minutes(15));
         assert_eq!(
             retry_at(&perm, 0, now, Duration::minutes(20)),
@@ -135,5 +146,31 @@ mod tests {
         let t = ObserveError::Transient("x".into());
         assert_eq!(retry_at(&t, 0, now, rec), now + Duration::seconds(60));
         assert_eq!(retry_at(&t, 10, now, rec), now + Duration::minutes(30));
+    }
+
+    #[test]
+    fn retry_at_credential_classes() {
+        let now = datetime!(2026-12-09 12:00 UTC);
+        let rec = Duration::minutes(10);
+        let mismatch = ObserveError::Credential {
+            class: "key_mismatch",
+            message: "x".into(),
+        };
+        assert_eq!(
+            retry_at(&mismatch, 0, now, rec),
+            now + Duration::minutes(15)
+        );
+        let mint = ObserveError::Credential {
+            class: "token_mint_failed",
+            message: "HTTP 502".into(),
+        };
+        assert_eq!(retry_at(&mint, 0, now, rec), now + Duration::seconds(60));
+        let rejected = ObserveError::InvalidCredential {
+            credential: "App".into(),
+        };
+        assert_eq!(
+            retry_at(&rejected, 0, now, rec),
+            now + Duration::minutes(15)
+        );
     }
 }

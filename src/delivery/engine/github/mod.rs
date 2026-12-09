@@ -33,16 +33,14 @@ pub struct GithubForgeOptions {
     /// The share of the remaining rate budget the engine may spend per window; `None` is
     /// no cap.
     pub budget_percent: Option<u8>,
-    /// A label for the credential (`env:AXL_GITHUB_TOKEN`), never token text.
-    pub credential_label: String,
 }
 
-/// The GitHub adapter. DE 1/8 has one read credential per scope, so one forge is one
-/// transport.
+/// The GitHub adapter. Each repository is read with the credential its provider resolves
+/// for it (an App installation, a stored or env token); the transport keeps one lane of
+/// permits, backoff and budget per credential.
 pub struct GithubForge {
     transport: Transport,
     host: String,
-    label: String,
     clock: Arc<dyn Clock>,
     /// Where the next `observe_repo` of a repository (keyed by its lowercased path) goes on
     /// from, after a pass stopped at the page cap. In memory: a restart only restarts the
@@ -68,7 +66,6 @@ impl GithubForge {
         Self {
             transport,
             host,
-            label: opts.credential_label,
             clock,
             cursors: Mutex::new(HashMap::new()),
         }
@@ -81,11 +78,6 @@ impl GithubForge {
     /// The host this forge's repositories carry.
     pub fn host(&self) -> &str {
         &self.host
-    }
-
-    /// The label of the credential this forge reads with.
-    pub fn credential_label(&self) -> &str {
-        &self.label
     }
 }
 
@@ -207,7 +199,7 @@ impl GithubForge {
             default_branch,
             hash,
             self.clock.now(),
-            &self.label,
+            &self.transport.served_by(r),
         ))
     }
 }
