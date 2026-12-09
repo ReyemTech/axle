@@ -1680,6 +1680,31 @@ impl Store for PostgresStore {
     async fn engine_work(&self, key: &super::PrKey) -> StoreResult<Option<super::EngineWork>> {
         PostgresStore::engine_work(self, key).await
     }
+
+    async fn upsert_pr_snapshot(&self, s: &super::SnapshotWrite<'_>) -> StoreResult<bool> {
+        PostgresStore::upsert_pr_snapshot(self, s).await
+    }
+
+    async fn pr_snapshot(&self, key: &super::PrKey) -> StoreResult<Option<super::StoredSnapshot>> {
+        PostgresStore::pr_snapshot(self, key).await
+    }
+
+    async fn repo_pr_snapshots(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<super::StoredSnapshot>> {
+        PostgresStore::repo_pr_snapshots(self, forge, host, repo_path).await
+    }
+
+    async fn prune_engine_log(
+        &self,
+        before: OffsetDateTime,
+        batch: u32,
+    ) -> StoreResult<super::EnginePruned> {
+        PostgresStore::prune_engine_log(self, before, batch).await
+    }
 }
 
 #[cfg(test)]

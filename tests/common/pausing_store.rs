@@ -1923,4 +1923,33 @@ impl Store for PausingStore {
         self.before("engine_work").await;
         self.inner.engine_work(key).await
     }
+
+    async fn upsert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool> {
+        self.before("upsert_pr_snapshot").await;
+        self.inner.upsert_pr_snapshot(s).await
+    }
+
+    async fn pr_snapshot(&self, key: &PrKey) -> StoreResult<Option<StoredSnapshot>> {
+        self.before("pr_snapshot").await;
+        self.inner.pr_snapshot(key).await
+    }
+
+    async fn repo_pr_snapshots(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<StoredSnapshot>> {
+        self.before("repo_pr_snapshots").await;
+        self.inner.repo_pr_snapshots(forge, host, repo_path).await
+    }
+
+    async fn prune_engine_log(
+        &self,
+        before: OffsetDateTime,
+        batch: u32,
+    ) -> StoreResult<EnginePruned> {
+        self.before("prune_engine_log").await;
+        self.inner.prune_engine_log(before, batch).await
+    }
 }

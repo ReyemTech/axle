@@ -132,3 +132,46 @@ pub enum WorkEnd<'a> {
         error: &'a str,
     },
 }
+
+/// Rows deleted per batch by `Store::prune_engine_log`.
+pub const ENGINE_PRUNE_BATCH: u32 = 5_000;
+
+/// The last observed state of a PR, to write (`Store::upsert_pr_snapshot`). `credential` is a
+/// label such as `env:AXL_GITHUB_TOKEN`, never token text.
+#[derive(Debug, Clone)]
+pub struct SnapshotWrite<'a> {
+    pub key: &'a PrKey,
+    pub head_sha: &'a str,
+    pub base_sha: &'a str,
+    pub state: &'a str,
+    pub draft: bool,
+    pub ci: &'a str,
+    pub merge_state: &'a str,
+    pub patch_hash: Option<&'a str>,
+    pub snapshot: &'a serde_json::Value,
+    pub credential: &'a str,
+    pub taken_at: OffsetDateTime,
+}
+
+/// A stored PR snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredSnapshot {
+    pub key: PrKey,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub state: String,
+    pub draft: bool,
+    pub ci: String,
+    pub merge_state: String,
+    pub patch_hash: Option<String>,
+    pub snapshot: serde_json::Value,
+    pub credential: String,
+    pub taken_at: OffsetDateTime,
+}
+
+/// What `Store::prune_engine_log` deleted.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EnginePruned {
+    pub actions: u64,
+    pub snapshots: u64,
+}

@@ -1664,6 +1664,31 @@ impl Store for SqliteStore {
     async fn engine_work(&self, key: &super::PrKey) -> StoreResult<Option<super::EngineWork>> {
         SqliteStore::engine_work(self, key).await
     }
+
+    async fn upsert_pr_snapshot(&self, s: &super::SnapshotWrite<'_>) -> StoreResult<bool> {
+        SqliteStore::upsert_pr_snapshot(self, s).await
+    }
+
+    async fn pr_snapshot(&self, key: &super::PrKey) -> StoreResult<Option<super::StoredSnapshot>> {
+        SqliteStore::pr_snapshot(self, key).await
+    }
+
+    async fn repo_pr_snapshots(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<super::StoredSnapshot>> {
+        SqliteStore::repo_pr_snapshots(self, forge, host, repo_path).await
+    }
+
+    async fn prune_engine_log(
+        &self,
+        before: OffsetDateTime,
+        batch: u32,
+    ) -> StoreResult<super::EnginePruned> {
+        SqliteStore::prune_engine_log(self, before, batch).await
+    }
 }
 
 #[cfg(test)]

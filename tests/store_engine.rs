@@ -7,7 +7,10 @@ mod common;
 
 use std::sync::Arc;
 
-use axle::store::{EngineWork, NewEngineWork, PrKey, Store, WorkEnd, WorkReason, WorkState};
+use axle::store::{
+    ENGINE_PRUNE_BATCH, EnginePruned, EngineWork, NewEngineWork, PrKey, SnapshotWrite, Store,
+    StoredSnapshot, WorkEnd, WorkReason, WorkState,
+};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -214,5 +217,150 @@ store_matrix!(
         assert_eq!(row.last_error_class.as_deref(), Some("missing_permission"));
         assert_eq!(row.last_error.as_deref(), Some("pull_requests=read"));
         assert!(row.lease_token.is_none() && row.lease_until.is_none());
+    }
+);
+
+fn snapshot_json(head: &str) -> serde_json::Value {
+    serde_json::json!({ "head": head, "labels": ["a", "b"], "n": 3 })
+}
+
+fn write<'a>(
+    key: &'a PrKey,
+    head: &'a str,
+    snapshot: &'a serde_json::Value,
+    taken_at: OffsetDateTime,
+) -> SnapshotWrite<'a> {
+    SnapshotWrite {
+        key,
+        head_sha: head,
+        base_sha: "base0",
+        state: "open",
+        draft: true,
+        ci: "pending",
+        merge_state: "behind",
+        patch_hash: None,
+        snapshot,
+        credential: "env:AXL_GITHUB_TOKEN",
+        taken_at,
+    }
+}
+
+store_matrix!(
+    upsert_snapshot_round_trips,
+    |store: Arc<dyn Store>| async move {
+        let k = key(7);
+        let json = snapshot_json("aaa");
+        assert!(
+            store
+                .upsert_pr_snapshot(&write(&k, "aaa", &json, T0))
+                .await
+                .unwrap()
+        );
+        let got = store.pr_snapshot(&k).await.unwrap().expect("stored");
+        assert_eq!(
+            got,
+            StoredSnapshot {
+                key: k.clone(),
+                head_sha: "aaa".into(),
+                base_sha: "base0".into(),
+                state: "open".into(),
+                draft: true,
+                ci: "pending".into(),
+                merge_state: "behind".into(),
+                patch_hash: None,
+                snapshot: json.clone(),
+                credential: "env:AXL_GITHUB_TOKEN".into(),
+                taken_at: T0,
+            }
+        );
+
+        // A later write replaces the row, and a patch hash is kept.
+        let json2 = snapshot_json("bbb");
+        let mut w = write(&k, "bbb", &json2, T0 + Duration::minutes(1));
+        w.patch_hash = Some("ph1");
+        w.draft = false;
+        assert!(store.upsert_pr_snapshot(&w).await.unwrap());
+        let got = store.pr_snapshot(&k).await.unwrap().unwrap();
+        assert_eq!(got.head_sha, "bbb");
+        assert_eq!(got.patch_hash.as_deref(), Some("ph1"));
+        assert!(!got.draft);
+        assert_eq!(got.snapshot, json2);
+        assert!(store.pr_snapshot(&key(8)).await.unwrap().is_none());
+    }
+);
+
+store_matrix!(
+    upsert_snapshot_keeps_newer,
+    |store: Arc<dyn Store>| async move {
+        let k = key(7);
+        let json = snapshot_json("new");
+        assert!(
+            store
+                .upsert_pr_snapshot(&write(&k, "new", &json, T0 + Duration::minutes(2)))
+                .await
+                .unwrap()
+        );
+        let older = snapshot_json("old");
+        assert!(
+            !store
+                .upsert_pr_snapshot(&write(&k, "old", &older, T0 + Duration::minutes(1)))
+                .await
+                .unwrap()
+        );
+        let got = store.pr_snapshot(&k).await.unwrap().unwrap();
+        assert_eq!(got.head_sha, "new");
+        assert_eq!(got.taken_at, T0 + Duration::minutes(2));
+    }
+);
+
+store_matrix!(
+    repo_snapshots_by_number,
+    |store: Arc<dyn Store>| async move {
+        let json = snapshot_json("x");
+        let (k7, k3) = (key(7), key(3));
+        let other = PrKey {
+            repo_path: "reyemtech/other".into(),
+            ..key(1)
+        };
+        for k in [&k7, &k3, &other] {
+            store
+                .upsert_pr_snapshot(&write(k, "x", &json, T0))
+                .await
+                .unwrap();
+        }
+        let got = store
+            .repo_pr_snapshots("github", "github.com", "reyemtech/axle")
+            .await
+            .unwrap();
+        let numbers: Vec<i64> = got.iter().map(|s| s.key.number).collect();
+        assert_eq!(numbers, vec![3, 7]);
+    }
+);
+
+store_matrix!(
+    prune_engine_log_by_age,
+    |store: Arc<dyn Store>| async move {
+        let json = snapshot_json("x");
+        store
+            .upsert_pr_snapshot(&write(&key(1), "x", &json, T0))
+            .await
+            .unwrap();
+        store
+            .upsert_pr_snapshot(&write(&key(2), "x", &json, T0 + Duration::days(40)))
+            .await
+            .unwrap();
+        let pruned = store
+            .prune_engine_log(T0 + Duration::days(30), ENGINE_PRUNE_BATCH)
+            .await
+            .unwrap();
+        assert_eq!(
+            pruned,
+            EnginePruned {
+                actions: 0,
+                snapshots: 1
+            }
+        );
+        assert!(store.pr_snapshot(&key(1)).await.unwrap().is_none());
+        assert!(store.pr_snapshot(&key(2)).await.unwrap().is_some());
     }
 );

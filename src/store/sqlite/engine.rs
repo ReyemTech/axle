@@ -5,7 +5,10 @@ use sqlx::sqlite::SqliteRow;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::store::{EngineWork, NewEngineWork, PrKey, StoreResult, WorkEnd};
+use crate::store::{
+    EnginePruned, EngineWork, NewEngineWork, PrKey, SnapshotWrite, StoreError, StoreResult,
+    StoredSnapshot, WorkEnd,
+};
 
 use super::SqliteStore;
 use super::common::{opt_uuid, parse_text, ts, uuid_of};
@@ -206,5 +209,155 @@ impl SqliteStore {
         .as_ref()
         .map(work_from)
         .transpose()
+    }
+}
+
+macro_rules! snapshot_cols {
+    () => {
+        "forge, host, repo_path, number, head_sha, base_sha, state, draft, ci, merge_state, \
+         patch_hash, snapshot, credential, taken_at"
+    };
+}
+
+fn snapshot_from(r: &SqliteRow) -> StoreResult<StoredSnapshot> {
+    let snapshot: &str = r.try_get("snapshot")?;
+    Ok(StoredSnapshot {
+        key: PrKey {
+            forge: r.try_get("forge")?,
+            host: r.try_get("host")?,
+            repo_path: r.try_get("repo_path")?,
+            number: r.try_get("number")?,
+        },
+        head_sha: r.try_get("head_sha")?,
+        base_sha: r.try_get("base_sha")?,
+        state: r.try_get("state")?,
+        draft: r.try_get::<i64, _>("draft")? != 0,
+        ci: r.try_get("ci")?,
+        merge_state: r.try_get("merge_state")?,
+        patch_hash: r.try_get("patch_hash")?,
+        snapshot: serde_json::from_str(snapshot)
+            .map_err(|e| StoreError::Corrupt(format!("snapshot: {e}")))?,
+        credential: r.try_get("credential")?,
+        taken_at: ts::dec(r.try_get("taken_at")?)?,
+    })
+}
+
+impl SqliteStore {
+    pub(super) async fn upsert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        // One statement: the `WHERE` on the conflict branch is the rule, so an older
+        // observation never replaces a newer one.
+        let n = sqlx::query(
+            "INSERT INTO pr_snapshots
+                 (scope_id, forge, host, repo_path, number, head_sha, base_sha, state, draft,
+                  ci, merge_state, patch_hash, snapshot, credential, taken_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT (scope_id, forge, host, repo_path, number) DO UPDATE SET
+                 head_sha = excluded.head_sha, base_sha = excluded.base_sha,
+                 state = excluded.state, draft = excluded.draft, ci = excluded.ci,
+                 merge_state = excluded.merge_state, patch_hash = excluded.patch_hash,
+                 snapshot = excluded.snapshot, credential = excluded.credential,
+                 taken_at = excluded.taken_at
+             WHERE excluded.taken_at >= pr_snapshots.taken_at",
+        )
+        .bind(in_scope)
+        .bind(&s.key.forge)
+        .bind(&s.key.host)
+        .bind(&s.key.repo_path)
+        .bind(s.key.number)
+        .bind(s.head_sha)
+        .bind(s.base_sha)
+        .bind(s.state)
+        .bind(i64::from(s.draft))
+        .bind(s.ci)
+        .bind(s.merge_state)
+        .bind(s.patch_hash)
+        .bind(s.snapshot.to_string())
+        .bind(s.credential)
+        .bind(ts::enc(s.taken_at))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
+    pub(super) async fn pr_snapshot(&self, key: &PrKey) -> StoreResult<Option<StoredSnapshot>> {
+        let in_scope = self.db.scope();
+        sqlx::query(concat!(
+            "SELECT ",
+            snapshot_cols!(),
+            " FROM pr_snapshots
+              WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND repo_path = ?4
+                AND number = ?5"
+        ))
+        .bind(in_scope)
+        .bind(&key.forge)
+        .bind(&key.host)
+        .bind(&key.repo_path)
+        .bind(key.number)
+        .fetch_optional(&mut *self.db.read().await?)
+        .await?
+        .as_ref()
+        .map(snapshot_from)
+        .transpose()
+    }
+
+    pub(super) async fn repo_pr_snapshots(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<StoredSnapshot>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            snapshot_cols!(),
+            " FROM pr_snapshots
+              WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND repo_path = ?4
+              ORDER BY number"
+        ))
+        .bind(in_scope)
+        .bind(forge)
+        .bind(host)
+        .bind(repo_path)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(snapshot_from).collect()
+    }
+
+    pub(super) async fn prune_engine_log(
+        &self,
+        before: OffsetDateTime,
+        batch: u32,
+    ) -> StoreResult<EnginePruned> {
+        let in_scope = self.db.scope();
+        let batch = i64::from(batch.max(1));
+        let mut tx = self.db.write().await?;
+        let actions = sqlx::query(
+            "DELETE FROM engine_actions WHERE scope_id = ?1 AND rowid IN (
+                 SELECT rowid FROM engine_actions
+                  WHERE scope_id = ?1 AND last_seen_at < ?2 LIMIT ?3)",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(before))
+        .bind(batch)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let snapshots = sqlx::query(
+            "DELETE FROM pr_snapshots WHERE scope_id = ?1 AND rowid IN (
+                 SELECT rowid FROM pr_snapshots
+                  WHERE scope_id = ?1 AND taken_at < ?2 LIMIT ?3)",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(before))
+        .bind(batch)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(EnginePruned { actions, snapshots })
     }
 }

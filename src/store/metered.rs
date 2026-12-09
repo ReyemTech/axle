@@ -2113,4 +2113,38 @@ impl Store for MeteredStore {
     async fn engine_work(&self, key: &PrKey) -> StoreResult<Option<EngineWork>> {
         self.timed("engine_work", self.inner.engine_work(key)).await
     }
+
+    async fn upsert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool> {
+        self.timed("upsert_pr_snapshot", self.inner.upsert_pr_snapshot(s))
+            .await
+    }
+
+    async fn pr_snapshot(&self, key: &PrKey) -> StoreResult<Option<StoredSnapshot>> {
+        self.timed("pr_snapshot", self.inner.pr_snapshot(key)).await
+    }
+
+    async fn repo_pr_snapshots(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<StoredSnapshot>> {
+        self.timed(
+            "repo_pr_snapshots",
+            self.inner.repo_pr_snapshots(forge, host, repo_path),
+        )
+        .await
+    }
+
+    async fn prune_engine_log(
+        &self,
+        before: OffsetDateTime,
+        batch: u32,
+    ) -> StoreResult<EnginePruned> {
+        self.timed(
+            "prune_engine_log",
+            self.inner.prune_engine_log(before, batch),
+        )
+        .await
+    }
 }

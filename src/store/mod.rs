@@ -1683,6 +1683,26 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<bool>;
     /// The queue row of `key`, if any.
     async fn engine_work(&self, key: &PrKey) -> StoreResult<Option<EngineWork>>;
+    /// Upserts the one snapshot row per PR, only when `s.taken_at` is at least the stored
+    /// `taken_at` (`ON CONFLICT … DO UPDATE … WHERE`). Whether it wrote.
+    async fn upsert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool>;
+    /// The stored snapshot of `key`, if any.
+    async fn pr_snapshot(&self, key: &PrKey) -> StoreResult<Option<StoredSnapshot>>;
+    /// Every stored snapshot of one repo, by number.
+    async fn repo_pr_snapshots(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<StoredSnapshot>>;
+    /// Deletes up to `batch` `engine_actions` rows with `last_seen_at < before`, and up to
+    /// `batch` `pr_snapshots` rows with `taken_at < before` (a PR still in flight is re-read
+    /// every reconcile, so only gone or closed PRs age out).
+    async fn prune_engine_log(
+        &self,
+        before: OffsetDateTime,
+        batch: u32,
+    ) -> StoreResult<EnginePruned>;
 }
 
 /// Connects to the configured backend and runs its migrations.
