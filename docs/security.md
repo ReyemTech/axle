@@ -210,9 +210,11 @@ The [GitHub delivery source](delivery.md#github) reads with one token,
 `AXL_GITHUB_TOKEN`: a fine-grained, read-only token limited to your repositories (the
 permission table is in [delivery](delivery.md#the-token)).
 
-Merging from the task page uses a second token, `AXL_GITHUB_MERGE_TOKEN`, with the **Contents**
-repository permission set to **write**. It is kept apart by purpose in the one credential
-seam: the poller can never ask for it, and without it nothing merges. Everything below holds
+Every write to GitHub (merging from the task page, `@codex review` requests and retargeting
+stacked PRs) uses a second token, `AXL_GITHUB_MERGE_TOKEN`, with **Contents** and **Pull
+requests** read and write (permission table in [delivery](delivery.md#the-merge-token)). It
+is kept apart by purpose in the one credential seam: reads never use it, and without it
+nothing is written. Everything below holds
 for both tokens. A merge is a CSRF-checked POST from the signed-in owner only, behind the
 per-project `delivery.allow_ui_merge` setting (off by default); the server re-reads the PR
 from GitHub and sends only the head commit whose CI it read (`sha`) to the async merge API.

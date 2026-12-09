@@ -75,6 +75,8 @@ pub struct ProjectRow {
     pub adopt_exists: bool,
     /// "GitHub: ok, checked 40s ago" or the failure, for a project using the GitHub source.
     pub health: Option<String>,
+    /// Why Axle cannot request review rounds on the project's PRs (no merge token).
+    pub no_writes: Option<&'static str>,
     /// Sources, required environment, webhook and signal log.
     pub signals: super::signals::SignalPanel,
     /// The autonomy panel.
@@ -281,6 +283,7 @@ pub async fn render_projects(
             key: p.key.clone(),
             created: Stamp::new(now, p.created_at),
             health: health.line(p.id, now),
+            no_writes: health.no_writes(p.id),
             signals,
             autonomy: AutonomyView::of(&state, p.id).await?,
             stages: DeliveryStage::ALL

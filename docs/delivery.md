@@ -334,9 +334,33 @@ use, with these repository permissions, all **Read-only**:
 | Contents | Releases, tags, commits and compare (the releases and tags sources) |
 | Deployments | Deployments and their statuses (the deployments source) |
 
-The poller only reads. **Merge PR** on the task page
-([merging from the task page](#merging-from-the-task-page)) writes with a second token,
-`AXL_GITHUB_MERGE_TOKEN`, so this one can stay read-only. In Kubernetes, put each token in a
+This token (`AXL_GITHUB_TOKEN`) is only ever used to read. Every write to GitHub goes
+through a second token, `AXL_GITHUB_MERGE_TOKEN`, so this one can stay read-only.
+
+#### The merge token
+
+`AXL_GITHUB_MERGE_TOKEN` is optional: a second fine-grained token for the same repositories.
+Axle uses it for every write: **Merge PR** on the task page, the poller's `@codex review`
+requests and review-cap note ([review rounds](#review-rounds-and-findings)), and
+retargeting stacked child PRs ([stacked pull requests](#stacked-pull-requests)). It needs
+these repository permissions:
+
+| Permission | Access | Used for |
+|---|---|---|
+| Metadata | Read-only | Required by GitHub for every fine-grained token |
+| Contents | Read and write | Merging a PR (also through the merge queue) |
+| Pull requests | Read and write | Posting `@codex review` and the review-cap note on a PR, and changing a stacked child PR's base branch |
+| Workflows | Read and write | Only if your PRs change files under `.github/workflows/`: GitHub refuses to merge those with a token that lacks it |
+
+Without it nothing merges from the UI, no review round is requested (the owner's agent is
+asked to post the request, and the project page says "Review rounds not requested"), and a
+stacked child gets a manual retarget command instead. A permission it lacks shows up as a
+refused request in the server log and, for **Merge PR**, as an error on the task page.
+
+**Checklist for both tokens:** create each one at GitHub → Settings → Developer settings →
+Fine-grained tokens, with the resource owner that holds your repositories and **Only select
+repositories** set to the repositories of your projects. A token needs a restart of
+`axl serve` to take effect. In Kubernetes, put each token in a
 Secret and set `github.tokenSecret.name` (and `github.mergeTokenSecret.name`) in the
 [Helm values](deploy/kubernetes.md#values-summary). The code reaches the token only through one
 credential seam (`GithubCredentials`, asked per repository and purpose), so a GitHub App or
@@ -530,7 +554,9 @@ rules; the server counts and shows what they act on.
 - **No write token.** Without `AXL_GITHUB_MERGE_TOKEN` nothing is posted: the owner's agent
   gets a high-importance note "Review round needed on PR #12" and a wake asking it to
   comment `@codex review` itself (once per head), and **Needs you** shows "Review round
-  needed" until Codex reviews the head.
+  needed" until Codex reviews the head. The Projects page says so under each project that
+  uses GitHub ("Review rounds not requested"). The poller writes only with the merge
+  token, never with `AXL_GITHUB_TOKEN`, so a read-only `AXL_GITHUB_TOKEN` is enough.
 - **The cap.** When a round would be due at `review.max_rounds` rounds, Axle stops and
   never auto-completes the task (with or without a write token): the owner decides. With
   `AXL_GITHUB_MERGE_TOKEN` it also posts one comment on the PR, "Review cap reached (5 of 5
@@ -555,9 +581,8 @@ rules; the server counts and shows what they act on.
 
 With the [`delivery.allow_ui_merge`](web-ui.md#settings) setting on for a project and both
 `AXL_GITHUB_TOKEN` and `AXL_GITHUB_MERGE_TOKEN` set ([configuration](configuration.md)), the
-task page of an open task with an open GitHub PR shows **Merge PR**. The merge token is a
-fine-grained token for the same repositories with the **Contents** repository permission set
-to **write**; Axle uses it for the merge request and nothing else.
+task page of an open task with an open GitHub PR shows **Merge PR**. It uses the merge token
+([permissions](#the-merge-token)).
 
 A new request requires the PR to be ready based on what the poller last read. It requires CI
 `passing`, GitHub's mergeable state `clean` (so not a draft, no conflicts, branch rules met,
@@ -597,7 +622,7 @@ The page also reports refusals.
 | head moved (before sending, or GitHub reports a head mismatch) | Wait for the poller to read the new commit, then try again. |
 | an async response is missing its request UUID | Axle could not read GitHub's response. Try again shortly. |
 | `400` (not mergeable), `405`, or `422` | Open the PR on GitHub to see what it needs. |
-| `403` | Give the merge token the **Contents** repository permission set to **write**. |
+| `403` | Give the merge token the permissions in [the merge token](#the-merge-token): **Contents** read and write, and **Workflows** read and write if the PR changes workflow files. |
 | conflicts, draft, closed, or an unknown mergeable state | GitHub says the PR is not ready; nothing was merged. |
 | async merge result is `failed` | Open the PR on GitHub to see what needs attention. |
 

@@ -1,0 +1,125 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "state": "OPEN",
+        "isDraft": false,
+        "mergeable": "MERGEABLE",
+        "headRefOid": "dade332282e67dba74e3b718714ed7a68e28b57d",
+        "author": {
+          "login": "mariomeyer"
+        },
+        "reviews": {
+          "nodes": [
+            {
+              "state": "COMMENTED",
+              "author": {
+                "login": "chatgpt-codex-connector"
+              },
+              "commit": {
+                "oid": "d5f9ae6470011ab3be69497edede54ba88f96a29"
+              },
+              "submittedAt": "2026-12-09T16:38:17Z",
+              "comments": {
+                "totalCount": 3
+              }
+            },
+            {
+              "state": "COMMENTED",
+              "author": {
+                "login": "mariomeyer"
+              },
+              "commit": {
+                "oid": "d5f9ae6470011ab3be69497edede54ba88f96a29"
+              },
+              "submittedAt": "2026-12-09T16:57:23Z",
+              "comments": {
+                "totalCount": 1
+              }
+            },
+            {
+              "state": "COMMENTED",
+              "author": {
+                "login": "mariomeyer"
+              },
+              "commit": {
+                "oid": "dade332282e67dba74e3b718714ed7a68e28b57d"
+              },
+              "submittedAt": "2026-12-09T16:57:26Z",
+              "comments": {
+                "totalCount": 1
+              }
+            },
+            {
+              "state": "COMMENTED",
+              "author": {
+                "login": "mariomeyer"
+              },
+              "commit": {
+                "oid": "dade332282e67dba74e3b718714ed7a68e28b57d"
+              },
+              "submittedAt": "2026-12-09T16:57:28Z",
+              "comments": {
+                "totalCount": 1
+              }
+            }
+          ]
+        },
+        "comments": {
+          "nodes": [
+            {
+              "author": {
+                "__typename": "Bot",
+                "login": "chatgpt-codex-connector"
+              },
+              "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"d5f9ae6470011ab3be69497edede54ba88f96a29\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-12-09T16:38:20.841569Z\">2026-12-09T16:38:20.841569Z</relative-time> | `d5f9ae6` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>",
+              "createdAt": "2026-12-09T16:35:23Z"
+            }
+          ]
+        },
+        "reviewThreads": {
+          "totalCount": 3,
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": null
+          },
+          "nodes": [
+            {
+              "isResolved": true,
+              "isOutdated": false,
+              "comments": {
+                "nodes": [
+                  {
+                    "createdAt": "2026-12-09T16:38:17Z"
+                  }
+                ]
+              }
+            },
+            {
+              "isResolved": true,
+              "isOutdated": true,
+              "comments": {
+                "nodes": [
+                  {
+                    "createdAt": "2026-12-09T16:38:17Z"
+                  }
+                ]
+              }
+            },
+            {
+              "isResolved": true,
+              "isOutdated": false,
+              "comments": {
+                "nodes": [
+                  {
+                    "createdAt": "2026-12-09T16:38:17Z"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}
