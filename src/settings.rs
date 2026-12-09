@@ -319,7 +319,7 @@ pub static KEYS: [KeySpec; 35] = [
     KeySpec {
         key: "delivery.retarget_stacked",
         label: "Retarget stacked PRs after merge",
-        help: "When a parent PR merges, change an open stacked child to target the parent's base branch if GitHub has not retargeted it already. Requires the write-capable GitHub merge token.",
+        help: "When a parent PR merges, change an open stacked child to target the parent's base branch if GitHub has not retargeted it already. Requires a write credential: the GitHub App installed on the repository, a stored merge token, or AXL_GITHUB_MERGE_TOKEN.",
         kind: Kind::Bool,
         per_project: true,
         enforced: true,

@@ -746,7 +746,9 @@ pub async fn recheck(
         .filter(|pr| pr.number.is_some())
         .and_then(|pr| crate::delivery::links::RepoRef::parse(&pr.repo));
     let refusal = match (&state.poller, repo) {
-        (None, _) => "The GitHub source is off: set AXL_GITHUB_TOKEN and restart the server.",
+        (None, _) => {
+            "The GitHub source is off: set AXL_GITHUB_TOKEN (or a GitHub App) and restart the server."
+        }
         (Some(_), None) => "This task has no GitHub pull request to recheck.",
         (Some(poller), Some(repo)) => {
             poller.nudge(repo);

@@ -271,7 +271,7 @@ impl DeliveryService {
             format!(
                 "Review round needed on PR #{number}{at} ({}): Codex's last round had findings, \
                  they are resolved, and the head `{short}` has not been reviewed (round {rounds} \
-                 of {max}). Axle has no write token (AXL_GITHUB_MERGE_TOKEN) to ask for it, so \
+                 of {max}). Axle has no write credential (a GitHub App or AXL_GITHUB_MERGE_TOKEN) to ask for it, so \
                  comment `@codex review` on the PR yourself, once.",
                 pr.url
             ),

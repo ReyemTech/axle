@@ -77,6 +77,10 @@ pub struct AppState {
     /// This scope's GitHub credentials (see `with_github`); `None` turns the GitHub source
     /// off.
     pub github: Option<crate::delivery::github::credentials::GithubProviders>,
+    /// This scope's GitHub credential resolver (App, stored token, env token per repo);
+    /// `None` when no GitHub credential can exist (no env token, no env App, no
+    /// `AXL_SECRET_KEY`).
+    pub credentials: Option<Arc<crate::delivery::github::resolver::CredentialResolver>>,
     /// The GitHub poller's handle (Recheck now, link candidates); `None` without a token.
     pub poller: Option<crate::delivery::github::poller::PollerHandle>,
     /// The client the task page's **Merge PR** uses: set only with both a read provider (it
@@ -231,16 +235,7 @@ impl AppState {
                 .with_tasks(tasks.clone())
                 .with_metrics(metrics.clone()),
         );
-        let github = config.github.token.clone().map(|read| {
-            use crate::delivery::github::credentials::{GithubCredentials, StaticToken};
-            let read: Arc<dyn GithubCredentials> = Arc::new(StaticToken(Some(read)));
-            let merge = config
-                .github
-                .merge_token
-                .clone()
-                .map(|merge| Arc::new(StaticToken(Some(merge))) as Arc<dyn GithubCredentials>);
-            (read, merge)
-        });
+        let (credentials, github) = credentials_from_config(&config, &store, &clock);
         let state = Self {
             auth: Arc::new(AuthService::new(store.clone(), clock.clone())),
             messages: Arc::new(
@@ -285,6 +280,7 @@ impl AppState {
                 config.public_url.as_deref(),
             ))),
             github: None,
+            credentials,
             poller: None,
             merger: None,
             admin_grants: Arc::new(admin::AdminGrants::default()),
@@ -329,6 +325,29 @@ impl AppState {
         }
         self.tasks.renew_if_due(session).await?;
         Ok(())
+    }
+
+    /// Turns the GitHub source on from stored credentials: when `github` is `None` and a
+    /// stored App or token exists, installs the resolver; when `merger` is `None` and a
+    /// stored App or merge token exists, adds the merge provider. Reads the store once. Call
+    /// it before starting the poller (it replaces the poller handle when it installs).
+    pub async fn adopt_stored_credentials(self) -> Self {
+        use crate::delivery::github::credentials::GithubCredentials;
+        let Some(resolver) = self.credentials.clone() else {
+            return self;
+        };
+        let as_creds = || resolver.clone() as Arc<dyn GithubCredentials>;
+        match &self.github {
+            None if resolver.has_any_source().await => {
+                let merge = resolver.may_merge().await.then(as_creds);
+                self.with_github(as_creds(), merge)
+            }
+            Some(g) if g.merge.is_none() && resolver.may_merge().await => {
+                let read = g.read.clone();
+                self.with_github(read, Some(as_creds()))
+            }
+            _ => self,
+        }
     }
 
     /// Replaces the GitHub credentials of this scope's state: sets `github`, a fresh `poller`
@@ -579,6 +598,51 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, Json(json!({ "error": self.message }))).into_response()
     }
+}
+
+/// The resolver `AppState::new` installs, and the providers it starts with. The resolver is
+/// built when a GitHub credential can exist (an env token, an env App, or `AXL_SECRET_KEY`
+/// for stored ones); the source starts on with an env token or App. `AXL_SECRET_KEY` alone
+/// turns nothing on: it is set wherever delivery webhooks are, so stored credentials are
+/// adopted later (`adopt_stored_credentials`). Writes start on with an env merge token or
+/// App only, so a token-only server behaves as before.
+#[allow(clippy::type_complexity)]
+fn credentials_from_config(
+    config: &ServerConfig,
+    store: &Arc<dyn crate::store::Store>,
+    clock: &Arc<dyn crate::clock::Clock>,
+) -> (
+    Option<Arc<crate::delivery::github::resolver::CredentialResolver>>,
+    Option<(
+        Arc<dyn crate::delivery::github::credentials::GithubCredentials>,
+        Option<Arc<dyn crate::delivery::github::credentials::GithubCredentials>>,
+    )>,
+) {
+    use crate::delivery::github::credentials::{GithubCredentials, PurposeTokens};
+    use crate::delivery::github::resolver::CredentialResolver;
+    let gh = &config.github;
+    if gh.token.is_none() && gh.app.is_none() && config.secret_key.is_none() {
+        return (None, None);
+    }
+    let resolver = Arc::new(CredentialResolver::new(
+        store.clone(),
+        clock.clone(),
+        gh.api_url.clone(),
+        PurposeTokens {
+            read: gh.token.clone(),
+            merge: gh.merge_token.clone(),
+        },
+        gh.app.clone(),
+        gh.webhook_secret.clone(),
+        config.secret_key.clone(),
+    ));
+    let github = (gh.token.is_some() || gh.app.is_some()).then(|| {
+        let read = resolver.clone() as Arc<dyn GithubCredentials>;
+        let merge = (gh.merge_token.is_some() || gh.app.is_some())
+            .then(|| resolver.clone() as Arc<dyn GithubCredentials>);
+        (read, merge)
+    });
+    (Some(resolver), github)
 }
 
 #[cfg(test)]

@@ -333,17 +333,18 @@ impl ForgeCredentialService {
         Ok(account)
     }
 
-    /// Syncs installations now and every `ACCOUNTS_REFRESH` until `shutdown`; a failure is
-    /// logged and the next round tries again. Does nothing while no App is configured.
+    /// Syncs installations every `ACCOUNTS_REFRESH` until `shutdown` (the caller syncs
+    /// once at start); a failure is logged and the next round tries again. Does nothing
+    /// while no App is configured.
     pub async fn run_refresh(self: Arc<Self>, shutdown: Shutdown) {
         loop {
-            match self.sync_installations().await {
-                Ok(_) | Err(ForgeCredentialError::NoApp) => {}
-                Err(e) => eprintln!("axl: GitHub App: sync: {}: {e}", error_class(&e)),
-            }
             tokio::select! {
                 _ = tokio::time::sleep(ACCOUNTS_REFRESH) => {}
                 _ = shutdown.wait() => return,
+            }
+            match self.sync_installations().await {
+                Ok(_) | Err(ForgeCredentialError::NoApp) => {}
+                Err(e) => eprintln!("axl: GitHub App: sync: {}: {e}", error_class(&e)),
             }
         }
     }

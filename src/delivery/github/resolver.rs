@@ -84,7 +84,7 @@ pub struct CredentialResolver {
     secret_key: Option<SecretKey>,
     client: AppClient,
     tokens: TokenCache,
-    binding: Binding,
+    binding: Mutex<Binding>,
     caches: Mutex<Caches>,
     touched: Mutex<HashMap<Uuid, OffsetDateTime>>,
 }
@@ -111,19 +111,24 @@ impl CredentialResolver {
             secret_key,
             client: AppClient::new(api_url),
             tokens: TokenCache::new(),
-            binding: Binding::SignedState,
+            binding: Mutex::new(Binding::SignedState),
             caches: Mutex::new(Caches::default()),
             touched: Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn with_binding(mut self, binding: Binding) -> Self {
-        self.binding = binding;
+    pub fn with_binding(self, binding: Binding) -> Self {
+        self.set_binding(binding);
         self
     }
 
+    /// Sets how installations bind. `axl serve`, which serves one scope, sets `Auto`.
+    pub fn set_binding(&self, binding: Binding) {
+        *self.binding.lock().unwrap_or_else(|e| e.into_inner()) = binding;
+    }
+
     pub fn binding(&self) -> Binding {
-        self.binding
+        *self.binding.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The host this resolver's credentials and accounts are keyed by.

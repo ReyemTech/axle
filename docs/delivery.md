@@ -363,10 +363,46 @@ repositories** set to the repositories of your projects. A token needs a restart
 `axl serve` to take effect. In Kubernetes, put each token in a
 Secret and set `github.tokenSecret.name` (and `github.mergeTokenSecret.name`) in the
 [Helm values](deploy/kubernetes.md#values-summary). The code reaches the token only through one
-credential seam (`GithubCredentials`, asked per repository and purpose), so a GitHub App or
-OAuth grant can replace it later: an embedder passes its own read and merge providers to
+credential seam (`GithubCredentials`, asked per repository and purpose), which also serves
+the GitHub App and stored tokens ([GitHub credentials](#github-credentials)): an embedder
+can pass its own read and merge providers to
 `AppState::with_github`, and the poller and **Merge PR** use them instead of the tokens
 (see [architecture](architecture.md#extension-points)).
+
+### GitHub credentials
+
+Besides the two env tokens, Axle can read and write as a **GitHub App**, and can keep
+tokens **stored** in its database. For each repository and purpose (read, or write and
+merge) it picks one credential, in this order:
+
+1. **The GitHub App**, when an installation of it bound to this server covers the
+   repository. It reads and writes, merges included. For writes, a project can opt out with
+   [`delivery.write_credential`](web-ui.md#settings) set to `pat`, for branch rules that let
+   only named people merge; merges then appear as the token's user.
+2. **A stored token** of that purpose (read or merge), sealed with `AXL_SECRET_KEY`.
+3. **The env token**: `AXL_GITHUB_TOKEN` to read, `AXL_GITHUB_MERGE_TOKEN` to write.
+
+A credential is chosen because it exists and covers the repository. **If the chosen one
+fails, Axle reports that failure by name and does not try the next one**: a suspended or
+removed App installation, a stored token GitHub rejected (it is marked invalid until you
+store a new one), a stored token sealed under another `AXL_SECRET_KEY` (`key_mismatch`,
+naming the key it was stored under), a stored token without `AXL_SECRET_KEY`
+(`no_secret_key`), or a permission the credential lacks ("App missing Pull requests: write
+on acme/web"). A server with only the env tokens behaves exactly as before.
+
+**The App.** Set `AXL_GITHUB_APP_ID` and `AXL_GITHUB_APP_PRIVATE_KEY`
+([configuration](configuration.md)), or store the App (the `axl github app create`
+command comes in a later release). Axle signs a short-lived token with the App's key and
+mints an installation token from it, kept until five minutes before it expires. It reads
+the App's installations at start and hourly: `axl serve` binds every installation to its
+one scope; a hosted server binds one only through a signed install link that names the
+scope. The App's bot (`<slug>[bot]`) is the identity Axle writes as.
+
+**Stored tokens and secrets** are sealed with `AXL_SECRET_KEY` (XChaCha20-Poly1305), never
+returned by any API, never logged, and wiped when revoked. Storing one is refused without
+the key. Archives (`axl move`) carry them sealed only; restoring under another key needs each
+one stored again. The startup log line `axl: GitHub credentials: …` says which ones the
+server has, never their text.
 
 ### What it reads
 

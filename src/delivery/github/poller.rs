@@ -2726,7 +2726,7 @@ impl Poller {
                 self.health(TOKEN_SCOPE, HealthState::Missing, None).await;
                 Flow::Stop
             }
-            GhError::Unauthorized => {
+            GhError::Unauthorized | GhError::Credential(_) => {
                 st.backoff.on_until(now + RETRY);
                 self.health(TOKEN_SCOPE, HealthState::Rejected, Some(now + RETRY))
                     .await;

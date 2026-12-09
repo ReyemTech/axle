@@ -848,6 +848,12 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
     let store = axle::store::only_store(storage.as_ref()).await?;
     let addr = config.bind;
     let state = AppState::new(store, Arc::new(SystemClock), config).with_prices(prices);
+    // `axl serve` serves one scope, so every installation of the App is this scope's.
+    if let Some(resolver) = &state.credentials {
+        resolver.set_binding(axle::delivery::github::resolver::Binding::Auto);
+    }
+    let state = state.adopt_stored_credentials().await;
+    start_github_credentials(&state).await;
     state.wake.clone().spawn_ticker(state.shutdown.clone());
     state.handoff.clone().spawn_ticker(state.shutdown.clone());
     state
@@ -897,13 +903,98 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
     Ok(())
 }
 
+/// Says which GitHub credentials the server has (never their text), reads the App's
+/// installations once (15 s at most, so a slow GitHub cannot hold up startup) and keeps
+/// them fresh hourly.
+async fn start_github_credentials(state: &AppState) {
+    use axle::delivery::github::resolver::Binding;
+    use axle::service::forge_credentials::{ForgeCredentialService, error_class};
+    let Some(resolver) = state.credentials.clone() else {
+        eprintln!("axl: GitHub credentials: none");
+        return;
+    };
+    let mut parts = Vec::new();
+    let app = resolver.app().await;
+    let stored = resolver
+        .store()
+        .list_forge_credentials()
+        .await
+        .unwrap_or_default();
+    match &app {
+        Ok(Some(a)) => {
+            let from = if resolver.env_app() { "env" } else { "stored" };
+            let binding = match resolver.binding() {
+                Binding::Auto => "binding auto",
+                Binding::SignedState => "binding signed state",
+            };
+            parts.push(format!("App {} ({from}, {binding})", a.app_id));
+        }
+        Ok(None) => {}
+        Err(e) => parts.push(format!("App: {e}")),
+    }
+    let pats: Vec<&str> = stored
+        .iter()
+        .filter(|c| c.kind == axle::store::ForgeCredentialKind::Pat)
+        .map(|c| c.purpose.as_str())
+        .collect();
+    if !pats.is_empty() {
+        if resolver.secret_key().is_some() {
+            parts.push(format!("stored tokens: {}", pats.join(", ")));
+        } else {
+            parts.push("stored tokens: present but AXL_SECRET_KEY is not set".to_string());
+        }
+    }
+    let env = resolver.env_tokens();
+    let vars: Vec<&str> = [
+        env.read.as_ref().map(|_| "AXL_GITHUB_TOKEN"),
+        env.merge.as_ref().map(|_| "AXL_GITHUB_MERGE_TOKEN"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !vars.is_empty() {
+        parts.push(format!("env: {}", vars.join(", ")));
+    }
+    if parts.is_empty() {
+        parts.push("none".to_string());
+    }
+    eprintln!("axl: GitHub credentials: {}", parts.join(" · "));
+    if !matches!(app, Ok(Some(_))) {
+        return;
+    }
+    let service = Arc::new(ForgeCredentialService::new(
+        state.store.clone(),
+        state.clock.clone(),
+        resolver,
+    ));
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        service.sync_installations(),
+    )
+    .await
+    {
+        Ok(Ok(r)) => eprintln!(
+            "axl: GitHub App: {} installation(s) bound{}",
+            r.bound + r.refreshed,
+            if r.unbound.is_empty() {
+                String::new()
+            } else {
+                format!(", {} unbound", r.unbound.len())
+            }
+        ),
+        Ok(Err(e)) => eprintln!("axl: GitHub App: sync: {}: {e}", error_class(&e)),
+        Err(_) => eprintln!("axl: GitHub App: sync: timed out; retrying hourly"),
+    }
+    tokio::spawn(service.run_refresh(state.shutdown.clone()));
+}
+
 /// Starts the GitHub poller when `AXL_GITHUB_TOKEN` is set. Without one the GitHub source
 /// is off; the UI says so wherever a project with stages would use it.
 fn start_github_poller(state: &AppState) {
     use axle::delivery::github::poller::{Poller, stderr_log};
     let github = &state.config.github;
     let Some(poller) = Poller::from_state(state, stderr_log()) else {
-        eprintln!("axl: GitHub source: off (no AXL_GITHUB_TOKEN)");
+        eprintln!("axl: GitHub source: off (no GitHub credential)");
         return;
     };
     eprintln!(
@@ -920,7 +1011,7 @@ fn start_engine_shadow(state: &AppState) {
     use axle::delivery::engine::shadow::ShadowEngine;
     let Some(engine) = ShadowEngine::from_state(state) else {
         if state.config.engine_shadow {
-            eprintln!("axl: delivery engine: off (AXL_ENGINE_SHADOW set but no AXL_GITHUB_TOKEN)");
+            eprintln!("axl: delivery engine: off (AXL_ENGINE_SHADOW set but no GitHub credential)");
         } else {
             eprintln!("axl: delivery engine: off");
         }

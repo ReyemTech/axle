@@ -18,7 +18,7 @@ use super::api::{
     GqlThreadsResponse, MERGE_QUEUE_ENTRY_QUERY, MERGE_QUEUE_QUERY, MergeQueueEntry, MergeResult,
     REVIEW_STATE_QUERY, REVIEW_THREADS_QUERY,
 };
-use super::credentials::{GithubCredentials, TokenPurpose};
+use super::credentials::{CredentialError, CredentialSource, GithubCredentials, TokenPurpose};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
 pub use crate::domain::MergeMethod;
@@ -68,6 +68,9 @@ pub enum GhError {
     NoToken,
     #[error("GitHub credentials are unavailable")]
     Credentials,
+    /// The chosen credential could not be used; the error names it.
+    #[error("{0}")]
+    Credential(CredentialError),
     #[error("GitHub token rejected")]
     Unauthorized,
     #[error("GitHub: no access to the repository")]
@@ -148,10 +151,22 @@ pub enum MergeRefused {
     QueueRefused,
     #[error("GitHub refused the merge (403): the merge token may not merge in this repository")]
     Forbidden,
+    /// `Forbidden` for a credential other than the env merge token, named.
+    #[error("GitHub refused the merge (403): {credential} may not merge in this repository")]
+    ForbiddenBy { credential: String },
     #[error("GitHub: no access to the repository or pull request")]
     NoAccess,
     #[error("{0}")]
     Gh(GhError),
+}
+
+/// A credential failure in our words: an unreachable provider stays `Credentials`, a named
+/// failure (a key mismatch, a refused App mint) keeps its name.
+fn cred_err(e: CredentialError) -> GhError {
+    match e {
+        CredentialError::Unavailable => GhError::Credentials,
+        named => GhError::Credential(named),
+    }
 }
 
 /// `HH:MM` UTC, for error and banner words.
@@ -329,7 +344,7 @@ impl GithubClient {
             .creds
             .token_for(repo, TokenPurpose::Merge)
             .await
-            .map_err(|_| GhError::Credentials)?
+            .map_err(cred_err)?
             .ok_or(GhError::NoToken)?;
         let path = format!("/repos/{}/{}/pulls/{number}", repo.owner, repo.name);
         let req = self
@@ -365,7 +380,7 @@ impl GithubClient {
             .creds
             .token_for(repo, TokenPurpose::Merge)
             .await
-            .map_err(|_| GhError::Credentials)?
+            .map_err(cred_err)?
             .ok_or(GhError::NoToken)?;
         let path = format!(
             "/repos/{}/{}/issues/{number}/comments",
@@ -426,7 +441,7 @@ impl GithubClient {
             .creds
             .token_for(repo, purpose)
             .await
-            .map_err(|_| GhError::Credentials)?
+            .map_err(cred_err)?
             .ok_or(GhError::NoToken)?;
         let path = format!("/repos/{}/{}{}", repo.owner, repo.name, path_and_query);
         let key = format!("GET {path}");
@@ -602,6 +617,16 @@ impl GithubClient {
         node_id: &str,
         expected_head_oid: &str,
     ) -> Result<MergeQueueEntry, MergeRefused> {
+        let r = self.enqueue_once(repo, node_id, expected_head_oid).await;
+        self.name_refusal(repo, r).await
+    }
+
+    async fn enqueue_once(
+        &self,
+        repo: &RepoRef,
+        node_id: &str,
+        expected_head_oid: &str,
+    ) -> Result<MergeQueueEntry, MergeRefused> {
         if node_id.is_empty() {
             return Err(MergeRefused::QueueRefused);
         }
@@ -635,6 +660,17 @@ impl GithubClient {
     /// that the endpoint is unsupported. Return the accepted UUID before polling so the caller
     /// can save it even if the result check fails or the server restarts.
     pub async fn merge_async(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        sha: &str,
+        method: MergeMethod,
+    ) -> Result<AsyncMergeResult, MergeRefused> {
+        let r = self.merge_async_once(repo, number, sha, method).await;
+        self.name_refusal(repo, r).await
+    }
+
+    async fn merge_async_once(
         &self,
         repo: &RepoRef,
         number: i64,
@@ -801,7 +837,7 @@ impl GithubClient {
         self.creds
             .token_for(repo, TokenPurpose::Merge)
             .await
-            .map_err(|_| MergeRefused::Gh(GhError::Credentials))?
+            .map_err(|e| MergeRefused::Gh(cred_err(e)))?
             .ok_or(MergeRefused::NoMergeToken)
     }
 
@@ -822,7 +858,7 @@ impl GithubClient {
             .creds
             .token_for(repo, purpose)
             .await
-            .map_err(|_| GhError::Credentials)?
+            .map_err(cred_err)?
             .ok_or(GhError::NoToken)?;
         let req = self
             .http
@@ -845,16 +881,51 @@ impl GithubClient {
 
     /// Whether a merge token is configured for `repo` (it is not checked against GitHub until
     /// a merge is sent).
+    /// Whether a merge credential exists for `repo`, without minting or opening one.
     pub async fn can_merge(&self, repo: &RepoRef) -> bool {
         matches!(
-            self.creds.token_for(repo, TokenPurpose::Merge).await,
+            self.creds.source_for(repo, TokenPurpose::Merge).await,
             Ok(Some(_))
         )
+    }
+
+    /// A 403 refusal names the credential when it is not the env merge token (whose words
+    /// stay as they were).
+    async fn name_refusal<T>(
+        &self,
+        repo: &RepoRef,
+        result: Result<T, MergeRefused>,
+    ) -> Result<T, MergeRefused> {
+        match result {
+            Err(MergeRefused::Forbidden) => {
+                match self.creds.source_for(repo, TokenPurpose::Merge).await {
+                    Ok(Some(
+                        source
+                        @ (CredentialSource::App { .. } | CredentialSource::StoredPat { .. }),
+                    )) => Err(MergeRefused::ForbiddenBy {
+                        credential: source.describe(),
+                    }),
+                    _ => Err(MergeRefused::Forbidden),
+                }
+            }
+            other => other,
+        }
     }
 
     /// `PUT /repos/{o}/{r}/pulls/{number}/merge` with the merge token, merging only while the
     /// head is still `sha`. Nothing is retried; a refusal comes back in our own words.
     pub async fn merge_sync(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        sha: &str,
+        method: MergeMethod,
+    ) -> Result<MergeResult, MergeRefused> {
+        let r = self.merge_sync_once(repo, number, sha, method).await;
+        self.name_refusal(repo, r).await
+    }
+
+    async fn merge_sync_once(
         &self,
         repo: &RepoRef,
         number: i64,
@@ -868,7 +939,7 @@ impl GithubClient {
             .creds
             .token_for(repo, TokenPurpose::Merge)
             .await
-            .map_err(|_| MergeRefused::Gh(GhError::Credentials))?
+            .map_err(|e| MergeRefused::Gh(cred_err(e)))?
             .ok_or(MergeRefused::NoMergeToken)?;
         let path = format!("/repos/{}/{}/pulls/{number}/merge", repo.owner, repo.name);
         let req = self

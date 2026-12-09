@@ -5,7 +5,8 @@ messages, settings and token hashes. Back up the database and you can rebuild th
 What is not in the database is configuration you keep yourself: the environment
 (`AXL_ADMIN_SECRET`, `AXL_SECRET_KEY`, the GitHub token, `AXL_PUBLIC_URL`, …) and, for
 Helm, your values file and Secrets. Keep those with the backup, or a restore comes back
-with sealed webhook secrets it cannot open and a UI nobody can sign in to.
+with sealed webhook secrets and stored GitHub credentials it cannot open and a UI nobody can
+sign in to.
 
 | Backend | Back up with | Restore |
 |---|---|---|
@@ -286,6 +287,9 @@ Run one before you need it, against a throwaway copy, never the live database.
 ## Security
 
 A backup holds everything the server does: every message and task body in plain text, the
-SHA-256 hash of every agent token, and sealed webhook secrets. Store backups encrypted,
+SHA-256 hash of every agent token, sealed webhook secrets and sealed GitHub credentials
+(stored tokens and the GitHub App's secrets; `axl move` archives carry them sealed too, and a
+server with another `AXL_SECRET_KEY` reports each as `key_mismatch` until it is stored
+again). Store backups encrypted,
 restrict who can read them as tightly as the database itself, and expire old ones. See
 [security](../security.md).

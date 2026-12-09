@@ -103,8 +103,9 @@ pub enum MergeError {
     #[error("Merging from the UI is off for this project (delivery.allow_ui_merge).")]
     Off,
     #[error(
-        "Merging from the UI needs AXL_GITHUB_TOKEN and AXL_GITHUB_MERGE_TOKEN; restart the \
-         server with both set."
+        "Merging from the UI needs a write credential: the GitHub App installed on this \
+         repository, a stored merge token, or AXL_GITHUB_TOKEN and AXL_GITHUB_MERGE_TOKEN (set \
+         both and restart the server)."
     )]
     NoCredential,
     #[error("This task has no open GitHub pull request to merge.")]
@@ -147,7 +148,14 @@ fn refusal_hint(r: &MergeRefused) -> &'static str {
         MergeRefused::Forbidden => {
             "give AXL_GITHUB_MERGE_TOKEN the Contents repository permission set to write here."
         }
-        MergeRefused::NoMergeToken => "set AXL_GITHUB_MERGE_TOKEN and restart the server.",
+        MergeRefused::ForbiddenBy { .. } => {
+            "give that credential the Contents repository permission set to write here, or set \
+             delivery.write_credential to pat for this project."
+        }
+        MergeRefused::NoMergeToken => {
+            "install the GitHub App on this repository, store a merge token, or set \
+             AXL_GITHUB_MERGE_TOKEN and restart the server."
+        }
         MergeRefused::NoAccess => "check the merge token's repository access.",
         MergeRefused::Gh(_) => "try again shortly.",
     }
