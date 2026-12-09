@@ -257,6 +257,12 @@ impl Transport {
             .header(USER_AGENT, "axle")
             .header(AUTHORIZATION, auth);
         let resp = req.send().await.map_err(|e| {
+            // A request that may have reached GitHub (a timeout, a dropped connection) is
+            // charged, so failures cannot free the share they may have spent; one that never
+            // connected is not.
+            if !e.is_connect() {
+                self.charge(api, 1);
+            }
             // The reqwest error can carry the URL; keep only its kind.
             ObserveError::Transient(
                 if e.is_timeout() {
@@ -278,10 +284,13 @@ impl Transport {
             self.charge(api, 1);
             self.observe_headers(api, &headers);
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|_| ObserveError::Transient("response body failed".into()))?;
+        let bytes = resp.bytes().await.map_err(|_| {
+            // A GraphQL success is charged from its body, which is lost: charge one here.
+            if matches!(api, Api::Graphql) && status.is_success() {
+                self.charge(api, 1);
+            }
+            ObserveError::Transient("response body failed".into())
+        })?;
         if !status.is_success() {
             let err = classify(status.as_u16(), &headers, &bytes, self.clock.now());
             self.note_limit(&err);
@@ -516,6 +525,59 @@ mod tests {
         assert_eq!(
             err,
             ObserveError::Transient("credentials unavailable".into())
+        );
+    }
+
+    /// A request whose connection drops after it was sent is charged: the share it may have
+    /// spent is not freed for the next one.
+    #[tokio::test]
+    async fn a_dropped_request_is_charged() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let reset = (T0 + Duration::hours(1)).unix_timestamp();
+        tokio::spawn(async move {
+            let mut first = true;
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                if first {
+                    first = false;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         x-ratelimit-remaining: 5\r\nx-ratelimit-reset: {reset}\r\n\
+                         connection: close\r\ncontent-length: 2\r\n\r\n[]"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                // Later requests: closed without an answer.
+            }
+        });
+        let t = Transport::new(
+            url,
+            Arc::new(crate::delivery::github::credentials::StaticToken(Some(
+                crate::delivery::github::credentials::SecretToken::new("t".into()),
+            ))),
+            Arc::new(crate::clock::TestClock::new(T0)),
+            4,
+            Some(20),
+        );
+        let repo = RepoRef {
+            owner: "a".into(),
+            name: "b".into(),
+        };
+        // The answer opens the window at remaining 5: a share of 1, none of it spent yet.
+        t.rest_get::<serde_json::Value>(&repo, "/x").await.unwrap();
+        let dropped = t.rest_get::<serde_json::Value>(&repo, "/x").await;
+        assert!(
+            matches!(dropped, Err(ObserveError::Transient(_))),
+            "{dropped:?}"
+        );
+        let capped = t.rest_get::<serde_json::Value>(&repo, "/x").await;
+        assert!(
+            matches!(capped, Err(ObserveError::BudgetCapped { .. })),
+            "{capped:?}"
         );
     }
 
