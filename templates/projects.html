@@ -16,6 +16,7 @@
       <code class="row-key">{% if let Some(url) = p.repo_url %}<a href="{{ url }}" rel="noopener noreferrer" target="_blank">{{ p.key }}<span class="visually-hidden"> (open repository in a new tab)</span></a>{% else %}{{ p.key }}{% endif %}</code>
       <span class="muted">since <time datetime="{{ p.created.iso }}" title="{{ p.created.text }}">{{ p.created.text }}</time></span>
     </div>
+    {% if let Some(w) = p.no_writes %}<p class="source-health" data-source="github-writes"><span class="chip" data-chip="stalled">Review rounds not requested</span> {{ w }}</p>{% endif %}
     {% if let Some(token) = csrf %}
     <form class="inline-form" method="post" action="/ui/projects/{{ p.id }}/rename">
       <input type="hidden" name="csrf" value="{{ token }}">

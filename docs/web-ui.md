@@ -717,6 +717,9 @@ many tasks moved and when, so a mistyped environment is visible. See
 [generic signals](delivery.md#released-and-deployed-generic-signals).
 For a project using the GitHub source, the panel ends with a health line: "GitHub: ok,
 checked 40s ago" or the failure in words, and the token's expiry when GitHub reports one.
+Without `AXL_GITHUB_MERGE_TOKEN`, each project using the GitHub source shows a line under its
+name, "Review rounds not requested", saying that Axle cannot post `@codex review` and that
+each PR's agent is asked instead (see [review rounds](delivery.md#review-rounds-and-findings)).
 
 When the GitHub source is unhealthy for a project with stages, a warn banner under the top
 bar says so ("GitHub token rejected since 10:02 — delivery stages are paused.") until the

@@ -738,3 +738,29 @@ async fn merge_needs_the_signed_in_owner_and_csrf() {
         .await;
     assert_eq!(wrong.status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn the_projects_page_says_when_review_rounds_cannot_be_requested() {
+    let note = "[data-source=github-writes]";
+    // A read token only: the project that uses GitHub says Axle cannot ask for rounds.
+    let app = with_token().await;
+    let cookie = app.login().await;
+    linked(&app).await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let lines = texts(&page, note);
+    assert_eq!(lines.len(), 1, "{}", page.body);
+    assert!(
+        lines[0].contains("Review rounds not requested"),
+        "{lines:?}"
+    );
+    assert!(lines[0].contains("AXL_GITHUB_MERGE_TOKEN"), "{lines:?}");
+    assert!(!page.body.contains("ghp_SECRET123"));
+
+    // With a merge token, nothing to say.
+    let app = with_merge_token().await;
+    let cookie = app.login().await;
+    linked(&app).await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    assert!(texts(&page, note).is_empty(), "{}", page.body);
+}

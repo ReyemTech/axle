@@ -25,13 +25,19 @@ use crate::store::{Store, StoreResult};
 /// The GitHub source's health as the UI words it.
 pub struct SourceHealth {
     token_configured: bool,
+    /// `AXL_GITHUB_MERGE_TOKEN` is set: Axle can post on PRs (review requests, the cap note).
+    merge_configured: bool,
     rows: HashMap<String, GithubHealth>,
     /// Projects with enabled stages and the GitHub source on, with their repo.
     projects: HashMap<ProjectId, String>,
 }
 
 impl SourceHealth {
-    pub async fn load(store: &dyn Store, token_configured: bool) -> StoreResult<Self> {
+    pub async fn load(
+        store: &dyn Store,
+        token_configured: bool,
+        merge_configured: bool,
+    ) -> StoreResult<Self> {
         let rows = store
             .github_health()
             .await?
@@ -47,13 +53,19 @@ impl SourceHealth {
             .collect();
         Ok(Self {
             token_configured,
+            merge_configured,
             rows,
             projects,
         })
     }
 
     pub async fn of(state: &AppState) -> StoreResult<Self> {
-        Self::load(&*state.store, state.github.is_some()).await
+        Self::load(
+            &*state.store,
+            state.github.is_some(),
+            state.github.as_ref().is_some_and(|g| g.merge.is_some()),
+        )
+        .await
     }
 
     fn token_problem(&self) -> Option<&GithubHealth> {
@@ -106,6 +118,17 @@ impl SourceHealth {
             .into_iter()
             .map(|r| format!("GitHub: no access to {r} — its delivery stages are paused."))
             .collect()
+    }
+
+    /// The projects page's warning for `project` when Axle reads its GitHub repo but has no
+    /// merge token to write there: review rounds are not requested by Axle, only asked of the
+    /// agents. `None` when it does not use GitHub, or nothing reads it at all.
+    pub fn no_writes(&self, project: ProjectId) -> Option<&'static str> {
+        (self.projects.contains_key(&project) && self.token_configured && !self.merge_configured)
+            .then_some(
+                "No merge token (AXL_GITHUB_MERGE_TOKEN): Axle cannot post @codex review for \
+                 review rounds; each PR's agent is asked to, and Needs you lists the PRs waiting.",
+            )
     }
 
     /// The projects page's health line for `project`, or `None` when it does not use GitHub.
