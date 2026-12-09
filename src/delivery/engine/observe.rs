@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
-use futures_util::stream;
+use futures_util::stream::FuturesUnordered;
 
 use super::forge::{Forge, KnownHead, KnownHeads, ObserveError};
 use super::model::PrSnapshot;
@@ -20,6 +20,8 @@ pub enum ItemError {
     Observe(ObserveError),
     #[error(transparent)]
     Store(StoreError),
+    #[error("unknown forge `{0}`")]
+    UnknownForge(String),
 }
 
 impl ItemError {
@@ -27,6 +29,7 @@ impl ItemError {
         match self {
             Self::Observe(e) => e.class(),
             Self::Store(_) => "store",
+            Self::UnknownForge(_) => "unknown_forge",
         }
     }
 }
@@ -96,7 +99,7 @@ impl Observer {
     /// `observe_one`. Nothing is written when any read fails.
     pub async fn run(&self, work: &EngineWork) -> Result<ItemReport, ItemError> {
         let Some((repo, pr)) = work_target(work) else {
-            return Ok(ItemReport::default());
+            return Err(ItemError::UnknownForge(work.key.forge.clone()));
         };
         let mut report = ItemReport::default();
         let mut snaps: Vec<PrSnapshot> = Vec::new();
@@ -188,6 +191,9 @@ impl Observer {
                 let message = e.to_string();
                 let not_before = match &e {
                     ItemError::Observe(o) => retry_at(o, work.attempts, now, reconcile),
+                    ItemError::UnknownForge(_) => {
+                        retry_at(&ObserveError::NotFound, work.attempts, now, reconcile)
+                    }
                     ItemError::Store(_) => retry_at(
                         &ObserveError::Transient(String::new()),
                         work.attempts,
@@ -224,26 +230,30 @@ impl Observer {
 
     /// Claims due items and runs them, up to `parallel` at once. Returns (finished, failed).
     pub async fn drain(&self, parallel: usize, reconcile: time::Duration) -> (usize, usize) {
-        let mut claimed = Vec::new();
+        let parallel = parallel.max(1);
+        let mut running = FuturesUnordered::new();
+        let mut results: Vec<bool> = Vec::new();
+        let mut more = true;
         loop {
-            match self
-                .store
-                .claim_engine_work(self.clock.now(), WORK_LEASE)
-                .await
-            {
-                Ok(Some(w)) => claimed.push(w),
-                Ok(None) => break,
-                Err(e) => {
-                    (self.log)(format!("engine: observe: store: {e}"));
-                    break;
+            while more && running.len() < parallel {
+                match self
+                    .store
+                    .claim_engine_work(self.clock.now(), WORK_LEASE)
+                    .await
+                {
+                    Ok(Some(w)) => running.push(self.run_and_finish(w, reconcile)),
+                    Ok(None) => more = false,
+                    Err(e) => {
+                        (self.log)(format!("engine: observe: store: {e}"));
+                        more = false;
+                    }
                 }
             }
+            match running.next().await {
+                Some(ok) => results.push(ok),
+                None => break,
+            }
         }
-        let results: Vec<bool> = stream::iter(claimed)
-            .map(|w| self.run_and_finish(w, reconcile))
-            .buffer_unordered(parallel.max(1))
-            .collect()
-            .await;
         let failed = results.iter().filter(|ok| !**ok).count();
         (results.len() - failed, failed)
     }

@@ -26,6 +26,10 @@ use time::{Duration, OffsetDateTime};
 const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
 
 fn repo(path: &str) -> ForgeRepo {
+    forge_repo(path)
+}
+
+fn forge_repo(path: &str) -> ForgeRepo {
     ForgeRepo {
         forge: ForgeKind::Github,
         host: "github.com".into(),
@@ -77,12 +81,17 @@ fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
     }
 }
 
+type Probe = (Arc<dyn Store>, Vec<String>);
+
 #[derive(Default)]
 struct FakeForge {
     repos: Mutex<HashMap<String, Result<Vec<PrSnapshot>, ObserveError>>>,
     ones: Mutex<HashMap<i64, PrSnapshot>>,
     known_seen: Mutex<Vec<(String, KnownHeads)>>,
     one_calls: Mutex<Vec<i64>>,
+    /// On every `observe_repo`: the states of these queue rows at that moment.
+    probe: Mutex<Option<Probe>>,
+    probed: Mutex<Vec<Vec<WorkState>>>,
 }
 
 #[async_trait]
@@ -106,6 +115,16 @@ impl Forge for FakeForge {
         repo: &ForgeRepo,
         known: &KnownHeads,
     ) -> Result<RepoObservation, ObserveError> {
+        let probe = self.probe.lock().unwrap().clone();
+        if let Some((store, paths)) = probe {
+            let mut states = vec![];
+            for p in &paths {
+                if let Some(w) = store.engine_work(&forge_repo(p).key(0)).await.unwrap() {
+                    states.push(w.state);
+                }
+            }
+            self.probed.lock().unwrap().push(states);
+        }
         self.known_seen
             .lock()
             .unwrap()
@@ -424,3 +443,47 @@ store_matrix_raw!(
         }
     }
 );
+
+store_matrix!(drain_claims_lazily, |store: Arc<dyn Store>| async move {
+    let f = fx(store.clone());
+    *f.forge.probe.lock().unwrap() = Some((store.clone(), vec!["acme/a".into(), "acme/b".into()]));
+    enqueue_nudge(&*store, &repo("acme/a"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/b"), T0 + Duration::seconds(1))
+        .await
+        .unwrap();
+    f.clock.advance(Duration::seconds(2));
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (2, 0));
+    let probed = f.forge.probed.lock().unwrap();
+    // First run: only its own row exists leased; the second is still queued.
+    assert_eq!(probed[0], vec![WorkState::Leased, WorkState::Queued]);
+    // Second run: the first is gone (done), so only one row is left, leased.
+    assert_eq!(probed[1], vec![WorkState::Leased]);
+});
+
+store_matrix!(unknown_forge_is_retried_not_dropped, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store.clone());
+    let key = axle::store::PrKey {
+        forge: "gitlab".into(),
+        host: "gitlab.com".into(),
+        repo_path: "acme/web".into(),
+        number: 0,
+    };
+    store
+        .enqueue_engine_work(&axle::store::NewEngineWork {
+            key: &key,
+            reason: WorkReason::Nudge,
+            not_before: T0,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
+    let w = store.engine_work(&key).await.unwrap().expect("kept");
+    assert_eq!(w.last_error_class.as_deref(), Some("unknown_forge"));
+    assert_eq!(w.not_before, T0 + Duration::minutes(15));
+    assert!(
+        f.logs.lock().unwrap()[0].starts_with("engine: observe gitlab.com/acme/web: unknown_forge")
+    );
+});
