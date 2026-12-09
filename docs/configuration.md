@@ -471,125 +471,149 @@ frames, and RSS growing under 5% once warm (judged on the 15-minute soaks only; 
 step is all warm-up).
 
 **Limits per machine** (the highest ladder step that met the target on a fresh server, then
-a 15-minute soak at that step):
+a 15-minute soak):
 
 | Machine | SQLite | Postgres | 15-minute soak |
 |---|---|---|---|
-| Apple M4, 10 cores, 24 GB RAM, macOS 27.2 | **250** agents for short bursts, **150** sustained | **50** agents; 100 borderline | SQLite 150 passes, SQLite 250 fails; Postgres 50 passes (before #234) |
-| Intel N95, 4 cores, 14 GiB RAM, Ubuntu 26.04.1 LTS, NVMe SSD (before #234) | **below 50** (50 fails) | **50** agents | Postgres passes (no SQLite soak: no step passed) |
+| Apple M4, 10 cores, 24 GB RAM, macOS 27.2 | **400** agents for short bursts, **150** sustained | **150** agents (250 just misses: p95 213 ms) | SQLite 150 passes, SQLite 250 and 400 drift and fail; Postgres 150 passes |
+| Intel N95, 4 cores, 14 GiB RAM, Ubuntu 26.04.1 LTS, NVMe SSD | **50** agents for short bursts; none sustained | **50** agents, borderline sustained | SQLite 50 fails (two runs); Postgres 50 borderline (p95 232 ms) |
 
-The M4 numbers are a release build of `main` at `62bc4fb9`, with
-[#234](https://github.com/ReyemTech/axle/pull/234), which filters task changes
-on `/v1/events` without store reads. The N95 numbers, and the M4 Postgres soak, were measured
-before #234 on a release build of v0.1.13 (with the per-project wake routing and the scoped
-wake-log indexes). Every run used default settings and 120 s per step on a fresh server and
-database. The M4 ladder was 150, 250, 400 on SQLite and 50, 100, 150 on Postgres; the N95
-ladder was 50, 100, 150, 250, 500 and stopped at the first step that missed the target. Each
-real limit lies somewhere between the last passing step and the failing one. No step logged a
-SQLite busy or locked error, an internal error or a pool timeout.
+Both machines ran a release build of `main` at `dd4c4913`, after v0.1.14, which adds to
+[#234](https://github.com/ReyemTech/axle/pull/234) (task events filtered without store
+reads) the settings and limits cache ([#236](https://github.com/ReyemTech/axle/pull/236)),
+the per-session touch and renewal throttle
+([#237](https://github.com/ReyemTech/axle/pull/237)), the token check as a read
+([#238](https://github.com/ReyemTech/axle/pull/238)), read-first upserts
+([#239](https://github.com/ReyemTech/axle/pull/239)) and outbox retention
+([#240](https://github.com/ReyemTech/axle/pull/240)). Every run used default settings and
+120 s per step on a fresh server and database. The ladder was 250, 400, 600 on SQLite and
+50, 100, 150 on Postgres on the M4 (plus one extra Postgres step at 250, since 150 passed),
+and 50, 100, 150, 250 on SQLite and 50, 100, 150 on Postgres on the N95; each stopped at the
+first step that missed the target. Each real limit lies somewhere between the last passing
+step and the failing one.
+
+Neither machine was idle. The N95 also runs Home Assistant, a media stack and another
+agent's builds (load average 2 to 7 on 4 cores). The M4 numbers below come from a second
+pass, at a load average of 2 to 6; a first pass, while other agents' dev servers, builds and
+databases loaded the machine (load average 5 to 16, about 10 GB of swap in use), failed
+SQLite 400 (p95 1,090 ms), Postgres 100 (p95 1,339 ms), and all of its soaks, with stalls of
+several seconds in some minutes and normal latency in the others. The build from before these
+changes (`62bc4fb9`) failed the same SQLite 150 soak in that window too (p95 1,032 ms), so
+those failures say more about the machine than about Axle. Run the harness on a quiet
+machine.
 
 **Apple M4** (10 cores, 24 GB RAM, macOS 27.2). The server, the load generator (4 worker
-threads) and Postgres 16.15 (in a Docker VM, OrbStack) share it. After #234:
+threads) and Postgres 16.15 (in a Docker VM, OrbStack) share it:
 
 | Backend | Agents | Calls/s | p50 ms | p95 ms | p99 ms | Errors + timeouts | Wake lag p95 ms | Event lag p95 ms | RSS at end MB | Open fds | Lost frames | Meets target |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| SQLite | 150 | 102 | 5.6 | 31 | 77 | 0 | 207 | 19 | 140 | 360 | 0 | yes |
-| SQLite | **250** | 170 | 4.0 | 25 | 74 | 0 | 50 | 16 | 192 | 559 | 0 | **yes** |
-| SQLite | 400 | 267 | 14 | 235 | 642 | 0 | 668 | 111 | 267 | 994 | 0 | no: p95 |
-| Postgres | **50** | 34 | 14 | 54 | 81 | 0 | 75 | 22 | 46 | 139 | 0 | **yes** |
-| Postgres | 100 | 68 | 15 | 76 | 192 | 0 | 289 | 34 | 69 | 259 | 0 | borderline: 1 of 3 runs |
-| Postgres | 150 | 100 | 30 | 279 | 957 | 0 | 1,198 | 99 | 92 | 441 | 0 | no: p95 |
+| SQLite | 250 | 171 | 3.4 | 15 | 34 | 0 | 24 | 8 | 194 | 566 | 0 | yes |
+| SQLite | **400** | 270 | 6.1 | 90 | 277 | 0 | 361 | 47 | 274 | 923 | 0 | **yes** |
+| SQLite | 600 | 329 | 214 | 2,955 | 4,173 | 0 | 3,104 | 478 | 380 | 2,100 | 0 | no: p95, wake lag |
+| Postgres | 50 | 34 | 11 | 43 | 62 | 0 | 55 | 19 | 58 | 134 | 0 | yes |
+| Postgres | 100 | 68 | 9.2 | 40 | 58 | 0 | 77 | 13 | 83 | 240 | 0 | yes |
+| Postgres | **150** | 102 | 9.1 | 44 | 112 | 0 | 218 | 14 | 109 | 354 | 0 | **yes** |
+| Postgres | 250 (extra) | 167 | 17 | 213 | 915 | 0 | 681 | 98 | 163 | 620 | 0 | no: p95 |
 
-Postgres at 100 agents passed one run of three; the row shows the passing run. The two
-failing runs reached a p95 of 528 ms and 2,445 ms, with the slow calls in bursts at each
-new-task burst. At SQLite 400 the server held all 10 pool connections and ran at about 190%
-CPU; at Postgres 150 it ran at only about 45% CPU, so it waits on the database rather than
-computing.
+At SQLite 600 the server held all 10 pool connections (mean pool wait 11 ms) and ran at
+about 350% CPU. At Postgres 250 it ran at about 53% CPU with the pool mostly idle, so it
+waits on the database rather than computing.
 
 **Intel N95 mini-PC** (4 cores and threads, 14 GiB RAM, Ubuntu 26.04.1 LTS, kernel 7.0,
-512 GB NVMe SSD), measured before #234:
+512 GB NVMe SSD), Postgres 16.16 in Docker on the same box:
 
-| Backend | Agents | Calls/s | p95 ms | p99 ms | Errors + timeouts | Wake lag p95 ms | RSS MB | Lost frames | Meets target |
-|---|---:|---:|---:|---:|---:|---:|---|---:|---|
-| SQLite | 50 | 33 | 343 | 1,047 | 0 | 1,729 | 45 → 80 | 0 | no: p95 |
-| Postgres | **50** | 33 | 192 | 271 | 0 | 244 | 37 → 55 | 0 | **yes** |
-| Postgres | 100 | 57 | 2,237 | 3,890 | 1 error | 1,890 | 44 → 75 | 0 | no |
+| Backend | Agents | Calls/s | p50 ms | p95 ms | p99 ms | Errors + timeouts | Wake lag p95 ms | Event lag p95 ms | RSS MB | Open fds | Lost frames | Meets target |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---|
+| SQLite | **50** | 34 | 9.4 | 72 | 192 | 0 | 82 | 30 | 51 → 88 | 158 | 0 | **yes** |
+| SQLite | 100 | 67 | 14 | 319 | 1,309 | 0 | 1,147 | 112 | 56 → 114 | 292 | 0 | no: p95 |
+| Postgres | **50** | 34 | 19 | 89 | 128 | 0 | 136 | 34 | 40 → 56 | 139 | 0 | **yes** |
+| Postgres | 100 | 67 | 31 | 305 | 892 | 0 | 945 | 94 | 46 → 77 | 273 | 0 | no: p95 |
 
-On a small 4-core box, **Postgres beats SQLite**: it carries 50 busy agents, while SQLite
-misses the target already at 50. SQLite's limit there came from the calls that route wakes,
-not from busy or locked errors.
+On the N95 both backends now carry 50 busy agents in a two-minute step; before, SQLite
+missed at 50 (p95 343 ms) and Postgres passed at 192 ms.
 
-**15-minute soaks:** no errors, timeouts or lost frames in any of them.
+**15-minute soaks:** no timeouts or lost frames in any of them.
 
 | Soak, 15 minutes | Calls/s | p95 ms | p95 per minute | Wake lag p95 ms | RSS | Open fds | Meets target |
 |---|---|---:|---|---:|---|---|---|
-| M4, SQLite, 150 agents | 101, steady | 86 (p99 530) | about 18 in minutes 0 to 4, then spikes of 220 to 430 | 328 | 66 → 136 MB, −3.9% once warm | 401 at most | yes |
-| M4, SQLite, 250 agents (two runs) | 141 and 132, falling | 2,475 and 3,159 | 19 in minute 1, up to 4.5 s by the end | 2,793 and 3,519 | 87 → 189 MB | 951 at most | no: p95 drifts |
-| M4, Postgres, 50 agents (before #234) | 34, steady | 63 | 61 to 69 in every minute | 104 | 40 → 53 MB (peak 59), −3.0% once warm | 146 at most | yes |
-| N95, Postgres, 50 agents (before #234) | 33, steady | 197 (p99 295) | not reported | 275 | 37 → 56 MB, +1.9% once warm | not reported | yes |
+| M4, SQLite, 150 agents | 103, steady | 21 (p99 48) | 14 in minute 0, rising slowly to 35 to 44 by the end | 44 | 69 → 145 MB, −6.2% once warm | 358 at most | yes |
+| M4, SQLite, 250 agents | 166, steady | 400 (p99 1,450) | 14 in minute 0, 143 in minute 8, 1.8 s in minute 14 | 1,111 | 88 → 208 MB, +4.0% once warm | 746 at most | no: p95 drifts |
+| M4, SQLite, 400 agents | 194, falling | 6,274 (p99 9,500) | 76 to 250 in minutes 0 to 2, 3.2 s by minute 5, 7.5 to 9.5 s from minute 8 | 4,425 | 119 → 235 MB | 1,468 at most | no: p95 drifts |
+| M4, Postgres, 150 agents | 102, steady | 56 (p99 93) | 40 to 47 in minutes 0 to 8, then 60 to 81 | 124 | 62 → 95 MB (peak 112), −22% once warm | 350 at most | yes |
+| N95, SQLite, 50 agents (two runs) | 27 and 26, falling | 4,011 and 5,035 | first run 66 to 83 in minutes 0 to 2, then 4 to 5.5 s; second run over 1.6 s from minute 2 | 3,960 and 5,555 | 49 → 100 MB | 218 at most | no: p95, 1 and 3 errors |
+| N95, Postgres, 50 agents | 34, steady | 232 (p99 444) | 213 to 354 in every minute | 429 | 39 → 58 MB, +1.0% once warm | 160 at most | borderline: p95 just over |
 
-Memory does not leak and file descriptors stay flat. Postgres holds flat for the whole soak
-on the M4; on the N95 it passes with little room (p95 197 ms against the 200 ms target).
-SQLite still slows as history accumulates. At 150 agents its per-minute p95 stays flat for
-five minutes, then spikes now and then while the whole soak stays under the target. At 250
-agents it drifts in both runs: the pool sits at all 10 connections from minute 6, write
-transactions get 25 to 60 times slower, and p95 climbs from 19 ms to 4.5 s. So 250 holds for
-a two-minute burst, while 150 is the sustained limit. A SQLite server that stays this busy
-for hours may drift further; that was not measured.
+Memory does not leak and file descriptors stay flat. Postgres holds flat on both machines.
+On the M4 it now sustains 150 agents with a wide margin; on the N95 it sits just over the
+target for the whole soak (the old build passed at 197 ms), so 50 is the edge there.
+SQLite still slows as history accumulates: at 150 agents on the M4 per-minute p95 creeps
+from 14 to 44 ms over the soak, still far under the target, while at 400 the pool fills from
+minute 3, every store call waits on it (mean pool wait 35 ms), and p95 climbs to 9.5 s.
+At 250 the drift is slower than before (p95 400 ms over the soak against 2,475 and
+3,159 ms, crossing 200 ms per minute only in minute 9), but it still fails, so 150 stays the
+sustained limit. On the N95, SQLite at 50 agents holds for the first few minutes at most,
+then write transactions (`claim_task`, `insert_message`, `report_turn_at`,
+`extend_session_leases`) take 150 to 250 ms each on average, calls queue on the writer until
+SQLite's 5 s busy timeout, and a few fail with `database is locked`. The build from before
+these changes fails that soak too, later but worse (p95 5.8 s, up to 14.6 s per minute). A
+SQLite server that stays this busy for hours may drift further; that was not measured.
 
-**Before and after #234** on the M4 (the "before" column was re-measured on the same machine
-just before the change):
+**Before and after** (the old numbers are the previous version of this section: `62bc4fb9`
+with #234 on the M4, v0.1.13 on the N95):
 
 | Run | Before | After |
 |---|---|---|
-| SQLite, 150 agents | pass, p95 31.5 ms | pass, p95 31.3 ms |
-| SQLite, 250 agents | fail, p95 214 ms | pass, p95 24.5 ms |
-| SQLite, 400 agents | not run | fail, p95 235 ms |
-| Postgres, 50 agents | pass, p95 65 ms | pass, p95 54 ms |
-| Postgres, 100 agents | fail, p95 498 ms | passes 1 of 3 runs (p95 76 ms when it passes) |
-| Postgres, 150 agents | not run | fail, p95 279 ms |
+| M4, SQLite, 250 agents | pass, p95 25 ms | pass, p95 15 ms |
+| M4, SQLite, 400 agents | fail, p95 235 ms | pass, p95 90 ms |
+| M4, SQLite, 600 agents | not run | fail, p95 2,955 ms |
+| M4, SQLite, 15-minute soak | 150 passes, 250 fails | 150 passes (p95 21 ms, was 86), 250 fails (p95 400 ms, was 2,475 and 3,159) |
+| M4, Postgres, 50 agents | pass, p95 54 ms | pass, p95 43 ms |
+| M4, Postgres, 100 agents | passes 1 of 3 runs | pass, p95 40 ms |
+| M4, Postgres, 150 agents | fail, p95 279 ms | pass, p95 44 ms; 15-minute soak passes at 56 ms |
+| N95, SQLite, 50 agents | fail, p95 343 ms | pass, p95 72 ms; 15-minute soak fails |
+| N95, Postgres, 50 agents | pass, p95 192 ms; soak 197 ms | pass, p95 89 ms; soak 232 ms (borderline) |
+| N95, Postgres, 100 agents | fail, p95 2,237 ms, 1 error | fail, p95 305 ms, no errors |
 
-Before #234 every task change read the store once per open event stream to decide who should
-see it, so the cost grew with agents times task changes. Without those reads the SQLite
-short-step limit rises from 150 to 250, and Postgres at 100 moves from a clear fail to
-borderline. The earlier wake fixes (per-project wake routing, index-friendly wake caps and a
-wake-log retention sweep) had already cut the knee from seconds to hundreds of milliseconds.
+The identity and session writes were the largest cost before: 4 to 5 write transactions per
+MCP call, serialised on SQLite's single writer. With the settings cache, the throttled
+touches and renewals, the token check as a read and read-first upserts they became mostly
+reads. On the M4 that triples Postgres's limit (50 to 150) and moves SQLite's short-step
+limit from 250 to 400. On the N95 the two-minute numbers improve on both backends, but the
+15-minute SQLite soak still fails.
 
-**What breaks first now.** The largest cost is the identity and session
-writes every request makes: `use_token`, `upsert_agent`, `create_session`, `touch_tool_call`
-and `extend_session_leases` take 46 to 62% of store time. That is 4 to 5 write transactions
-per MCP call, and on SQLite they serialize on the single writer. Next come the calls that
-route wakes (`defer_wake`, `insert_wake_attempt`, `count_wake_attempts`: 12 to 26% of store
-time), then settings reads (`list_settings`, called several times per request). The harness
-shares one token across every simulated machine, so `use_token` updates a single hot row;
-a real fleet with a token per machine is lighter. Over a long run the outbox and wake-log
-tables grow and every write slows with them, which is the SQLite soak drift above. Event
-delivery holds up at every passing step (message event lag p95 under 40 ms), the task
-lifecycle races that failed earlier runs did not recur, and memory and file descriptors are
-not the limit (about 2.5 fds per agent).
+**What breaks first now.** A call still makes about 27 store calls, but the identity and
+session work is now mostly reads. At SQLite 400 on the M4 the calls that route wakes
+(`defer_wake`, `insert_wake_attempt`, `count_wake_attempts`) take 20% of store time,
+`list_sessions` 11% and `insert_outbox` 5%; at Postgres 250 the wake routing takes 23% and
+the identity reads (`get_agent`, `check_token`, `get_project`, `get_session`) about as much.
+Past the SQLite knee every method slows together because the 10-connection pool is full,
+and the first query of a request (`check_token`) absorbs the wait. On the N95 the identity
+calls fall below 10% of store time on SQLite; the wake routing (26 to 29%), `insert_outbox`
+(7 to 10%) and the write transactions above take the rest, and they slow down over the soak
+(the disk there is shared with other services; whether that causes it was not isolated).
+Outbox retention (#240)
+keeps 30 days by default and sweeps hourly, so it cannot change a 15-minute soak; the
+outbox, task-event and wake-log tables grow throughout every soak. Event delivery holds up
+at every passing step (message event lag p95 under 50 ms), and memory and file descriptors
+are not the limit (about 2.3 fds per agent).
 
-Planned work on both: an identity cache that throttles the per-request writes, and retention
-for the outbox and the wake log so the slowdown over time stops.
-
-On the **N95** (before #234), SQLite at 50 agents failed on the calls that route wakes:
-`/v1/wake/result` p95 1,428 ms, `task_create` 1,070 ms, `/v1/turn` 911 ms, with no busy,
-locked or pool lines. Postgres at 100 agents failed on latency across the board, plus one
-`cannot move a done task to done` error from a task-lifecycle race.
+On the **N95**, Postgres at 100 agents failed on latency (p95 305 ms) with no errors; the
+task-lifecycle race seen before did not recur.
 
 In real terms: agents call tools far less often than this harness, so a server carries more
 real agents than these numbers.
 
 **Sizing, as a rule of thumb from two machines** (not a model):
 
-- **Postgres carried 50 busy agents on both machines**, a fast 10-core desktop chip and a
-  4-core mini-PC, though the mini-PC had almost no room left (p95 192 ms, before #234). On
-  the M4, 100 is borderline. Plan on about 50 busy agents per Postgres server.
-- **SQLite moved with the CPU**: on the M4, 250 busy agents for short bursts and 150
-  sustained; under 50 on the N95 before #234. On a fast multi-core machine it is the better
-  choice (three times Postgres's sustained count on the M4); on a small, low-power box choose
-  Postgres.
-- Two points do not show where between them a given machine falls. Run the harness on your
-  own hardware before you plan near either number.
+- **Postgres carried 150 busy agents on the M4 for 15 minutes**, and 50 on the 4-core
+  mini-PC, where it sits right at the target. Plan on about 50 busy agents per Postgres
+  server on small hardware and 150 on a fast desktop-class machine.
+- **SQLite moves with the CPU and the disk**: on the M4, 400 busy agents for short bursts and
+  150 sustained; on the N95, 50 for short bursts and not even 50 for 15
+  minutes. On a fast multi-core machine it carries the most for short bursts; on a small,
+  low-power box, or one whose disk other services share, choose Postgres.
+- Two points do not show where between them a given machine falls, and a busy host moves
+  them a lot. Run the harness on your own hardware before you plan near either number.
 
 **Knobs:**
 
@@ -597,12 +621,13 @@ real agents than these numbers.
 |---|---|
 | `work.wake_on_new_task` (per project) | Off removes the new-task fan-out, the router's most expensive pass; agents then find new work with `fetch_inbox` or `task_claim` `next`. |
 | `work.autonomy` (per project) | `off` skips autonomy's routing; pickup and chain add router work for idle agents. |
-| `AXL_DB_POOL_SIZE` | The runtime pool's connections (default 10 on both backends). Postgres at 100 agents (before #234), SQLite at 400 and the failing SQLite soaks at 250 held all 10; a larger pool was not measured. |
-| `AXL_SQLITE_BUSY_TIMEOUT_SECS` | How long a SQLite connection waits for the writer (default 5 s). No step hit it. |
+| `AXL_DB_POOL_SIZE` | The runtime pool's connections (default 10 on both backends). SQLite at 600 and the failing SQLite 400 soak held all 10; a larger pool was not measured. |
+| `AXL_SQLITE_BUSY_TIMEOUT_SECS` | How long a SQLite connection waits for the writer (default 5 s). The N95 SQLite soaks hit it (`database is locked`), and so did the M4 SQLite 150 soak on the loaded machine; no quiet M4 run did. |
 | `AXL_WAKE_LOG_RETENTION_DAYS` | Days of wake log kept (default 30, swept hourly). The wake caps read only an hour or a day back through an index, so the log's length no longer drives routing cost; a shorter retention keeps the table small. |
+| `AXL_OUTBOX_RETENTION_DAYS` | Days of event outbox kept (default 30, swept hourly). A shorter retention keeps the table small on a busy server; it does not act within a single soak. |
 | `AXL_RATE_LIMIT_PER_SEC`, `AXL_RATE_LIMIT_BURST` | Per token. The defaults (20/s, burst 100) cap one machine's agents together; raise them for a machine that runs many busy sessions. The harness lifts them, since one token stands in for every simulated machine. |
 | Database placement | Postgres on the same host or a low-latency link: each routing pass runs its queries one after another, so round-trip time sets its throughput. |
-| Open-file limit | About 2.5 descriptors per live agent; raise `ulimit -n` (or the container's `nofile`) above 4 × agents + 100 for headroom. |
+| Open-file limit | About 2.3 descriptors per live agent; raise `ulimit -n` (or the container's `nofile`) above 4 × agents + 100 for headroom. |
 
 SQLite runs in WAL mode with one writer; see [`DATABASE_URL`](#database_url) for the pool
 and busy-timeout settings.
