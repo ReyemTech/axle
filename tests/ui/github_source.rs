@@ -883,3 +883,121 @@ async fn task_page_lists_receipts_and_pauses_auto_merge_per_pr() {
         .await;
     assert_eq!(other.status, StatusCode::CONFLICT);
 }
+
+/// A GitHub stand-in for the pause button: answers the PR id query, the auto-merge
+/// cancellation (`ok`: or refuses it) and `axle/gate` statuses, recording every body.
+async fn pause_github(ok: bool) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let (g, st) = (seen.clone(), seen.clone());
+    let app = axum::Router::new()
+        .route(
+            "/graphql",
+            axum::routing::post(move |body: String| {
+                let seen = g.clone();
+                async move {
+                    seen.lock().unwrap().push(body.clone());
+                    if body.contains("disablePullRequestAutoMerge") {
+                        if ok {
+                            axum::Json(serde_json::json!({ "data": {
+                                "disablePullRequestAutoMerge": { "pullRequest": { "id": "PR_1" } }
+                            } }))
+                        } else {
+                            axum::Json(serde_json::json!({ "data": null, "errors": [
+                                { "type": "UNPROCESSABLE", "message": "nope" }
+                            ] }))
+                        }
+                    } else {
+                        axum::Json(serde_json::json!({ "data": { "repository": {
+                            "pullRequest": { "id": "PR_1", "headRefOid": "aa1" }
+                        } } }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/repos/acme/web/statuses/aa1",
+            axum::routing::post(move |body: String| {
+                let seen = st.clone();
+                async move {
+                    seen.lock().unwrap().push(format!("status {body}"));
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({ "id": 1 })),
+                    )
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (api_url, seen)
+}
+
+#[tokio::test]
+async fn pausing_turns_off_github_auto_merge_first() {
+    for ok in [false, true] {
+        let (api_url, seen) = pause_github(ok).await;
+        let app = app_with(|c| {
+            c.github.token = Some(SecretToken::new("ghp_READ".into()));
+            c.github.merge_token = Some(SecretToken::new("ghp_WRITE".into()));
+            c.github.api_url = api_url;
+        })
+        .await;
+        let cookie = app.login().await;
+        let (agent, task) = linked(&app).await;
+        read_by_github(&app, &task, "change", CiState::Pending).await;
+        set_setting(
+            &app,
+            &agent,
+            "delivery.auto_merge",
+            serde_json::json!("all"),
+        )
+        .await;
+        // Axle turned GitHub's auto-merge on at the head.
+        let store = &app.state.store;
+        assert!(
+            store
+                .mark_auto_merge(task.id, 12, "aa1", &axle::store::AutoMergeMark::Native)
+                .await
+                .unwrap()
+        );
+        let csrf = csrf_for(&app, &cookie).await;
+        let page = app
+            .post_form(
+                &format!("/ui/tasks/{}/prs/12/auto-merge", task.id),
+                Some(&cookie),
+                &form(&csrf, &[("paused", "true")]),
+            )
+            .await;
+        let row = store.auto_merge_rows(task.id).await.unwrap().remove(0);
+        let bodies = seen.lock().unwrap().clone();
+        assert!(
+            bodies
+                .iter()
+                .any(|b| b.contains("disablePullRequestAutoMerge")),
+            "{bodies:?}"
+        );
+        if ok {
+            // Turned off on GitHub, `axle/gate` failure on the head, then paused.
+            assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+            assert!(row.paused);
+            assert!(row.native_error.unwrap().contains("paused"));
+            assert!(
+                bodies
+                    .iter()
+                    .any(|b| b.starts_with("status ") && b.contains("\"failure\"")),
+                "{bodies:?}"
+            );
+        } else {
+            // GitHub refused: nothing changed, and the page says GitHub may still merge it.
+            assert_eq!(page.status, StatusCode::CONFLICT);
+            assert!(
+                page.text()
+                    .contains("Could not turn off GitHub's auto-merge")
+            );
+            assert!(page.text().contains("auto-merge is not paused"));
+            assert!(!row.paused);
+            assert_eq!(row.native_error, None);
+        }
+    }
+}

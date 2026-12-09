@@ -745,7 +745,9 @@ commit status, **`axle/gate`**:
   other than the checks still running, Axle turns it off (`disablePullRequestAutoMerge`),
   says so in the thread ("PR #12: GitHub's auto-merge turned off") and checks the PR again.
 
-The merge token needs `statuses: write` for `axle/gate`. If GitHub refuses to turn
+**Pause auto-merge** on the task page turns GitHub's auto-merge off first; if GitHub
+refuses, the PR is not paused and the page says so. The merge token needs `statuses: write`
+for `axle/gate`. If GitHub refuses to turn
 auto-merge on, Axle merges by itself once CI passes, as with the setting off.
 
 #### The merge token's rights

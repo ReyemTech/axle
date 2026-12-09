@@ -534,7 +534,9 @@ The task page shows, top to bottom:
   [auto-merge](delivery.md#auto-merge)), the reviews it counted for the head ("Reviews
   counted for PR #12's head": source, reviewer, commit and an **Open on GitHub** link), and
   a **Pause auto-merge** button per open PR (**Resume auto-merge** once paused); a paused
-  PR is never merged by the poller. **Recheck now** asks the poller to read the
+  PR is never merged by the poller. Pausing a PR whose GitHub auto-merge Axle turned on turns
+  that off first (and sets `axle/gate` to failure); if GitHub refuses, nothing changes and
+  the page says GitHub may still merge it. **Recheck now** asks the poller to read the
   repository immediately. When
   several PRs mention the task's short id, each is listed with a **Link** button.
   [Merge queue state](delivery.md#merge-queue-state)

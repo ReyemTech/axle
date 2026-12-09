@@ -815,8 +815,10 @@ pub struct PauseAutoMergeForm {
 }
 
 /// **Pause auto-merge** / **Resume auto-merge** on one of the task's open PRs: the poller's
-/// gate blocks a paused PR (`delivery.auto_merge`). Refused for a PR the task does not hold
-/// open, `409`.
+/// gate blocks a paused PR (`delivery.auto_merge`). Pausing a PR whose GitHub auto-merge Axle
+/// turned on turns it off first (`disablePullRequestAutoMerge`, and `axle/gate` failure on
+/// the head); if GitHub refuses, nothing changes and the page says so, `409`, since GitHub
+/// would still merge it. Refused for a PR the task does not hold open, `409`.
 pub async fn pause_auto_merge(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
@@ -824,23 +826,90 @@ pub async fn pause_auto_merge(
     Form(form): Form<PauseAutoMergeForm>,
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
-    let held = state
+    let pr = state
         .store
         .task_prs(&[id])
         .await?
-        .iter()
-        .any(|p| p.number == Some(number) && p.state == crate::domain::PrState::Open);
-    if held {
-        state
+        .into_iter()
+        .find(|p| p.number == Some(number) && p.state == crate::domain::PrState::Open);
+    let Some(pr) = pr else {
+        let refusal = format!("This task has no open pull request #{number} to pause or resume.");
+        let page =
+            render_task_page(&state, session, id, TaskQuery::default(), Some(refusal)).await?;
+        return Ok((StatusCode::CONFLICT, page).into_response());
+    };
+    if form.paused {
+        let armed = state
             .store
-            .set_auto_merge_paused(id, number, form.paused)
-            .await?;
-        let word = if form.paused { "paused" } else { "resumed" };
-        return Ok(see_other(&format!("/ui/tasks/{id}?auto_merge={word}")));
+            .auto_merge_rows(id)
+            .await?
+            .into_iter()
+            .find(|r| r.url == pr.url)
+            .filter(|r| r.native_error.is_none())
+            .and_then(|r| r.native_head);
+        if let Some(armed) = armed {
+            if let Err(why) = cancel_native(&state, &pr, number).await {
+                let refusal = format!(
+                    "Could not turn off GitHub's auto-merge for PR #{number} ({why}). Nothing \
+                     changed: auto-merge is not paused, and GitHub may still merge the PR. \
+                     Turn auto-merge off on GitHub, then press Pause auto-merge again."
+                );
+                let page =
+                    render_task_page(&state, session, id, TaskQuery::default(), Some(refusal))
+                        .await?;
+                return Ok((StatusCode::CONFLICT, page).into_response());
+            }
+            let off = crate::store::AutoMergeMark::NativeFailed(
+                "turned off: paused on the task page".into(),
+            );
+            state
+                .store
+                .mark_auto_merge(id, number, &armed, &off)
+                .await?;
+        }
     }
-    let refusal = format!("This task has no open pull request #{number} to pause or resume.");
-    let page = render_task_page(&state, session, id, TaskQuery::default(), Some(refusal)).await?;
-    Ok((StatusCode::CONFLICT, page).into_response())
+    state
+        .store
+        .set_auto_merge_paused(id, number, form.paused)
+        .await?;
+    let word = if form.paused { "paused" } else { "resumed" };
+    Ok(see_other(&format!("/ui/tasks/{id}?auto_merge={word}")))
+}
+
+/// Turns off GitHub's auto-merge on `pr` (number `number`) with the merge token, then sets
+/// `axle/gate` to failure on its head. Why it could not, in words.
+async fn cancel_native(
+    state: &AppState,
+    pr: &crate::domain::TaskPr,
+    number: i64,
+) -> Result<(), String> {
+    let merger = state
+        .merger
+        .as_deref()
+        .ok_or("no merge token is configured (AXL_GITHUB_MERGE_TOKEN)")?;
+    let repo = crate::delivery::links::RepoRef::parse(&pr.repo).ok_or("unknown repository")?;
+    let node = merger
+        .pr_node_id(&repo, number)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("GitHub does not know the pull request")?;
+    merger
+        .disable_auto_merge(&repo, &node)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(head) = pr.head_sha.as_deref()
+        && let Err(e) = merger
+            .post_gate_status(
+                &repo,
+                head,
+                "failure",
+                "Auto-merge is paused on the task page.",
+            )
+            .await
+    {
+        eprintln!("axl: cannot set axle/gate on PR #{number}: {e}");
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
