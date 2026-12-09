@@ -139,10 +139,34 @@
       <span class="review-line">{{ r.line }}</span>
     </div>
     {% endif %}
-    {% for (number, why) in delivery.auto_merge %}
-    <div class="auto-merge-why" aria-label="Auto-merge">
-      <h3>Why PR #{{ number }} did not auto-merge</h3>
-      <ul class="merge-why">{% for w in why %}<li>{{ w }}</li>{% endfor %}</ul>
+    {% for a in delivery.auto_merge %}
+    <div class="auto-merge" data-pr="{{ a.number }}" aria-label="Auto-merge for PR #{{ a.number }}">
+      {% if !a.why.is_empty() %}
+      <div class="auto-merge-why">
+        <h3>Why PR #{{ a.number }} did not auto-merge</h3>
+        <ul class="merge-why">{% for w in a.why %}<li>{{ w }}</li>{% endfor %}</ul>
+      </div>
+      {% endif %}
+      {% if let Some(receipts) = a.receipts %}
+      <div class="auto-merge-receipts">
+        <h3>Reviews counted for PR #{{ a.number }}'s head <span class="count">{{ receipts.len() }}</span></h3>
+        {% if receipts.is_empty() %}<p class="empty">No qualifying review counts for the head yet.</p>{% else %}
+        <ul class="receipts">
+        {% for r in receipts %}
+          <li><span class="chip">{{ r.source }}</span> by <span class="peer-text">{{ r.reviewer }}</span> on <code title="Commit">{{ r.short }}</code>{% if let Some(u) = r.url %} <a href="{{ u }}" rel="noopener noreferrer" target="_blank">Open on GitHub</a>{% endif %}</li>
+        {% endfor %}
+        </ul>
+        {% endif %}
+      </div>
+      {% endif %}
+      {% if let Some(token) = csrf %}
+      <form class="auto-merge-pause" method="post" action="/ui/tasks/{{ task.id }}/prs/{{ a.number }}/auto-merge">
+        <input type="hidden" name="csrf" value="{{ token }}">
+        <input type="hidden" name="paused" value="{% if a.paused %}false{% else %}true{% endif %}">
+        <button type="submit">{% if a.paused %}Resume auto-merge{% else %}Pause auto-merge{% endif %}</button>
+        <span class="muted" role="status">{% if a.paused %}Paused: Axle does not merge PR #{{ a.number }} by itself.{% else %}On: Axle merges PR #{{ a.number }} by itself once nothing blocks it.{% endif %}</span>
+      </form>
+      {% endif %}
     </div>
     {% endfor %}
     {% if let Some(q) = delivery.queue_state %}<p class="merge-queue-state" role="status">Merge queue: <span>{{ q }}</span></p>{% endif %}

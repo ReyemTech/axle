@@ -780,3 +780,106 @@ async fn task_page_says_why_a_pr_did_not_auto_merge() {
     let page = app.get(&path, Some(&cookie)).await;
     assert!(texts(&page, ".auto-merge-why").is_empty());
 }
+
+#[tokio::test]
+async fn task_page_lists_receipts_and_pauses_auto_merge_per_pr() {
+    let app = with_token().await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    let path = format!("/ui/tasks/{}", task.id);
+    let pause = format!("/ui/tasks/{}/prs/12/auto-merge", task.id);
+    // Off (the default): no auto-merge controls.
+    let page = app.get(&path, Some(&cookie)).await;
+    assert!(texts(&page, ".auto-merge-pause button").is_empty());
+    set_setting(
+        &app,
+        &agent,
+        "delivery.auto_merge",
+        serde_json::json!("all"),
+    )
+    .await;
+    // Not checked yet: the button, no receipts list.
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        texts(&page, ".auto-merge-pause button"),
+        ["Pause auto-merge"]
+    );
+    assert!(texts(&page, ".auto-merge-receipts").is_empty());
+    // Checked with nothing counted: said so.
+    app.state
+        .store
+        .set_auto_merge_receipts(task.id, 12, Some(&[]))
+        .await
+        .unwrap();
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        texts(&page, ".auto-merge-receipts .empty"),
+        ["No qualifying review counts for the head yet."]
+    );
+    // The proofs the gate counted: source, reviewer, commit and link.
+    let receipts = [
+        axle::store::AutoMergeReceipt {
+            source: "GitHub review".into(),
+            reviewer: "coderabbitai".into(),
+            sha: "aa11bb22cc33".into(),
+            url: Some("https://github.com/acme/web-app/pull/12#pullrequestreview-9".into()),
+        },
+        axle::store::AutoMergeReceipt {
+            source: "check run".into(),
+            reviewer: "review-bot".into(),
+            sha: "aa11bb22cc33".into(),
+            url: None,
+        },
+    ];
+    app.state
+        .store
+        .set_auto_merge_receipts(task.id, 12, Some(&receipts))
+        .await
+        .unwrap();
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(
+        texts(&page, ".auto-merge-receipts h3"),
+        ["Reviews counted for PR #12's head 2"]
+    );
+    assert_eq!(
+        texts(&page, ".auto-merge-receipts li"),
+        [
+            "GitHub review by coderabbitai on aa11bb2 Open on GitHub",
+            "check run by review-bot on aa11bb2",
+        ]
+    );
+    // CSRF guards the button.
+    let no_csrf = app.post_form(&pause, Some(&cookie), "paused=true").await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+    // Pause: the store says so, the page offers Resume.
+    let csrf = csrf_for(&app, &cookie).await;
+    let paused = app
+        .post_form(&pause, Some(&cookie), &form(&csrf, &[("paused", "true")]))
+        .await;
+    assert_eq!(paused.status, StatusCode::SEE_OTHER, "{}", paused.body);
+    assert!(app.state.store.auto_merge_rows(task.id).await.unwrap()[0].paused);
+    let page = app
+        .get(paused.location.as_deref().unwrap(), Some(&cookie))
+        .await;
+    assert_eq!(
+        texts(&page, ".auto-merge-pause button"),
+        ["Resume auto-merge"]
+    );
+    assert!(texts(&page, ".notice")[0].starts_with("Auto-merge paused"));
+    // Resume.
+    let resumed = app
+        .post_form(&pause, Some(&cookie), &form(&csrf, &[("paused", "false")]))
+        .await;
+    assert_eq!(resumed.status, StatusCode::SEE_OTHER);
+    assert!(!app.state.store.auto_merge_rows(task.id).await.unwrap()[0].paused);
+    // A PR the task does not hold: refused.
+    let other = app
+        .post_form(
+            &format!("/ui/tasks/{}/prs/99/auto-merge", task.id),
+            Some(&cookie),
+            &form(&csrf, &[("paused", "true")]),
+        )
+        .await;
+    assert_eq!(other.status, StatusCode::CONFLICT);
+}

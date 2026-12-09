@@ -809,6 +809,41 @@ pub async fn merge_pr(
 }
 
 #[derive(Deserialize)]
+pub struct PauseAutoMergeForm {
+    /// `true` pauses, `false` resumes.
+    paused: bool,
+}
+
+/// **Pause auto-merge** / **Resume auto-merge** on one of the task's open PRs: the poller's
+/// gate blocks a paused PR (`delivery.auto_merge`). Refused for a PR the task does not hold
+/// open, `409`.
+pub async fn pause_auto_merge(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    Path((id, number)): Path<(String, i64)>,
+    Form(form): Form<PauseAutoMergeForm>,
+) -> UiResult<Response> {
+    let id = task_id(&id)?;
+    let held = state
+        .store
+        .task_prs(&[id])
+        .await?
+        .iter()
+        .any(|p| p.number == Some(number) && p.state == crate::domain::PrState::Open);
+    if held {
+        state
+            .store
+            .set_auto_merge_paused(id, number, form.paused)
+            .await?;
+        let word = if form.paused { "paused" } else { "resumed" };
+        return Ok(see_other(&format!("/ui/tasks/{id}?auto_merge={word}")));
+    }
+    let refusal = format!("This task has no open pull request #{number} to pause or resume.");
+    let page = render_task_page(&state, session, id, TaskQuery::default(), Some(refusal)).await?;
+    Ok((StatusCode::CONFLICT, page).into_response())
+}
+
+#[derive(Deserialize)]
 pub struct MarkDoneForm {
     /// Recorded with the `done` event (not for a `delivering` task).
     #[serde(default)]

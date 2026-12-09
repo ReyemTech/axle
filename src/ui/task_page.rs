@@ -439,6 +439,25 @@ pub struct PrLink {
     pub text: String,
 }
 
+/// Auto-merge on one open PR, for the Delivery panel.
+pub struct AutoMergeView {
+    pub number: i64,
+    /// Why it did not auto-merge at the last check (empty: nothing blocks it, or not checked).
+    pub why: Vec<String>,
+    /// The reviews the gate counted for the head (`None`: not checked yet).
+    pub receipts: Option<Vec<ReceiptView>>,
+    pub paused: bool,
+}
+
+/// One review the auto-merge gate counted.
+pub struct ReceiptView {
+    pub source: String,
+    pub reviewer: String,
+    /// The head's first 7 characters.
+    pub short: String,
+    pub url: Option<String>,
+}
+
 /// The Delivery panel: the short id, the timeline and the actions that apply now.
 pub struct DeliveryPanel {
     pub short_id: String,
@@ -463,9 +482,9 @@ pub struct DeliveryPanel {
     pub merge: Option<crate::service::delivery::merge::MergeOffer>,
     /// Current GitHub merge-queue entry state, when this PR is in a queue.
     pub queue_state: Option<String>,
-    /// Why the poller did not auto-merge (`delivery.auto_merge` on, an open PR checked):
-    /// the PR's number and each reason. Empty: nothing to show.
-    pub auto_merge: Vec<(i64, Vec<String>)>,
+    /// Auto-merge on each open PR (`delivery.auto_merge` on): why it did not merge, the
+    /// reviews it counted, and the pause button. Empty: nothing to show.
+    pub auto_merge: Vec<AutoMergeView>,
     /// Several PRs mention the short id: "2 PRs mention axl-… — link one".
     pub candidates: Vec<crate::service::delivery::github::CandidatePr>,
     /// The GitHub source can be asked to read this task's PR now.
@@ -602,13 +621,27 @@ async fn delivery_panel(
     let auto_merge = if open && effective.auto_merge() != "off" {
         let rows = state.store.auto_merge_rows(task.id).await?;
         let stack = state.store.task_prs(&[task.id]).await?;
-        rows.into_iter()
-            .filter(|r| {
-                stack
-                    .iter()
-                    .any(|p| p.url == r.url && p.state == crate::domain::PrState::Open)
+        stack
+            .iter()
+            .filter(|p| p.state == crate::domain::PrState::Open)
+            .filter_map(|p| {
+                let row = rows.iter().find(|r| r.url == p.url)?;
+                Some(AutoMergeView {
+                    number: p.number?,
+                    why: row.blockers.clone().unwrap_or_default(),
+                    receipts: row.receipts.as_ref().map(|list| {
+                        list.iter()
+                            .map(|r| ReceiptView {
+                                source: r.source.clone(),
+                                reviewer: r.reviewer.clone(),
+                                short: r.sha.chars().take(7).collect(),
+                                url: r.url.clone().filter(|u| u.starts_with("https://")),
+                            })
+                            .collect()
+                    }),
+                    paused: row.paused,
+                })
             })
-            .filter_map(|r| Some((r.number?, r.blockers.filter(|b| !b.is_empty())?)))
             .collect()
     } else {
         Vec::new()
@@ -812,6 +845,9 @@ pub struct TaskQuery {
     /// Set when GitHub finished the background merge without merging or enqueuing.
     #[serde(default)]
     pub merge_failed: Option<String>,
+    /// `paused` or `resumed` after **Pause auto-merge** / **Resume auto-merge**.
+    #[serde(default)]
+    pub auto_merge: Option<String>,
 }
 
 /// The Delivery panel's notice after an action redirected back.
@@ -827,6 +863,10 @@ fn notice_of(q: &TaskQuery) -> Option<&'static str> {
         Some("GitHub could not merge this PR. Open the pull request on GitHub to see why.")
     } else if q.rechecked.is_some() {
         Some("Recheck requested: GitHub is read on the poller's next turn.")
+    } else if q.auto_merge.as_deref() == Some("paused") {
+        Some("Auto-merge paused for this PR: Axle does not merge it by itself until you resume.")
+    } else if q.auto_merge.as_deref() == Some("resumed") {
+        Some("Auto-merge resumed for this PR: the poller checks it on its next turn.")
     } else {
         None
     }

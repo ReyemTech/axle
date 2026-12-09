@@ -1428,8 +1428,12 @@ a.chip:hover { text-decoration: underline; }
 .review-status .review-line { font-size: 13px; }
 .merge-pr { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; margin-top: 6px; }
 .merge-pr .merge-why { margin: 0; padding-left: 18px; font-size: 13px; }
-.auto-merge-why { margin-top: 6px; }
+.auto-merge { margin-top: 6px; display: grid; gap: 6px; }
+.auto-merge h3 { font-size: 13px; margin: 0 0 4px; }
 .auto-merge-why .merge-why { margin: 0; padding-left: 18px; font-size: 13px; }
+.auto-merge-receipts .receipts { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; font-size: 13px; }
+.auto-merge-receipts code { font-size: 12px; }
+.auto-merge-pause { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
 .review-findings h3 { font-size: 13px; margin: 8px 0 4px; }
 .review-findings .findings { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; font-size: 13px; }
 .review-findings .findings code { font-size: 12px; }

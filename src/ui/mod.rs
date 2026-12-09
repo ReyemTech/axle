@@ -220,6 +220,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/tasks/{id}/mark-done", post(actions::mark_done))
         .route("/ui/tasks/{id}/recheck", post(actions::recheck))
         .route("/ui/tasks/{id}/merge", post(actions::merge_pr))
+        .route(
+            "/ui/tasks/{id}/prs/{number}/auto-merge",
+            post(actions::pause_auto_merge),
+        )
         .route("/ui/delivery/banner", get(delivery::banner))
         .route("/ui/tasks/{id}/ack", post(actions::ack_task))
         .route("/ui/done/ack", post(actions::ack_done))
