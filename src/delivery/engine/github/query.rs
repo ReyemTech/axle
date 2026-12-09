@@ -4,7 +4,8 @@ use serde::Deserialize;
 
 /// Pull requests per GraphQL page.
 pub(crate) const PR_PAGE: u32 = 20;
-/// Pages read per repository and reconcile: 100 open PRs.
+/// Pages read per repository and reconcile: 100 open PRs. A larger repository is read in
+/// turns, each reconcile going on from where the last one stopped.
 pub(crate) const MAX_PAGES: u32 = 5;
 
 /// The `Cr` fragment, shared by both queries. Required checks come from the base branch's
@@ -31,13 +32,15 @@ macro_rules! fragment {
     };
 }
 
-/// Open pull requests of one repository, newest update first.
+/// Open pull requests of one repository, newest first. The order is by creation, which a
+/// PR's activity does not change, so a cursor kept between reconciles (see
+/// `GithubForge::observe_repo`) still marks the same place in the list.
 pub const OPEN_PRS_QUERY: &str = concat!(
     "query($owner: String!, $name: String!, $first: Int!, $after: String) { ",
     "rateLimit { cost remaining resetAt } ",
     "repository(owner: $owner, name: $name) { defaultBranchRef { name } ",
     "pullRequests(states: OPEN, first: $first, after: $after, ",
-    "orderBy: {field: UPDATED_AT, direction: DESC}) { ",
+    "orderBy: {field: CREATED_AT, direction: DESC}) { ",
     "pageInfo { hasNextPage endCursor } nodes { ...Cr } } } } ",
     fragment!()
 );

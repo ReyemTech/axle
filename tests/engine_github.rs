@@ -446,6 +446,111 @@ async fn observe_repo_stops_at_page_cap() {
     assert!(obs.truncated);
 }
 
+/// A page of open PRs `first..first + count` whose end cursor is `end`.
+fn rotation_page(first: i64, count: i64, next: bool, end: &str) -> StubResponse {
+    let prs: Vec<Value> = (first..first + count).map(|n| gql_pr(n, "h")).collect();
+    StubResponse::ok(json!({"data": {
+        "rateLimit": {"cost": 1, "remaining": 4999, "resetAt": "2026-12-09T10:00:00Z"},
+        "repository": {"defaultBranchRef": {"name": "main"},
+            "pullRequests": {"pageInfo": {"hasNextPage": next, "endCursor": end}, "nodes": prs}}}}))
+}
+
+/// 120 open PRs in six pages of 20, keyed by the request's `after`: page `k` follows
+/// cursor `c{k}`, the first follows `null`. Known heads match, so no files are read.
+fn script_rotation(stub: &GithubStub) -> KnownHeads {
+    for k in 0..6i64 {
+        let after = if k == 0 {
+            "\"after\":null".to_string()
+        } else {
+            format!("\"after\":\"c{k}\"")
+        };
+        stub.on_body(
+            "POST",
+            "/graphql",
+            &after,
+            vec![rotation_page(k * 20 + 1, 20, k < 5, &format!("c{}", k + 1))],
+        );
+    }
+    (1..=120)
+        .map(|n| {
+            (
+                n,
+                KnownHead {
+                    head_sha: "h".into(),
+                    patch_hash: Some("p".into()),
+                },
+            )
+        })
+        .collect()
+}
+
+fn numbers(obs: &axle::delivery::engine::forge::RepoObservation) -> Vec<i64> {
+    obs.snapshots.iter().map(|s| s.change.number).collect()
+}
+
+fn post_bodies(stub: &GithubStub) -> Vec<String> {
+    stub.requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| r.body)
+        .collect()
+}
+
+#[tokio::test]
+async fn observe_repo_rotates_past_the_page_cap() {
+    let stub = GithubStub::start().await;
+    let known = script_rotation(&stub);
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+
+    let first = f.observe_repo(&repo, &known).await.unwrap();
+    assert!(first.truncated);
+    assert_eq!(numbers(&first), (1..=100).collect::<Vec<_>>());
+
+    stub.clear();
+    let second = f.observe_repo(&repo, &known).await.unwrap();
+    assert!(!second.truncated, "the pass reached the last page");
+    assert_eq!(numbers(&second), (101..=120).collect::<Vec<_>>());
+    let bodies = post_bodies(&stub);
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains("\"after\":\"c5\""), "{}", bodies[0]);
+
+    // The last page cleared the cursor: the next pass starts at the top again.
+    stub.clear();
+    let third = f.observe_repo(&repo, &known).await.unwrap();
+    assert!(third.truncated);
+    assert_eq!(numbers(&third), (1..=100).collect::<Vec<_>>());
+    assert!(post_bodies(&stub)[0].contains("\"after\":null"));
+}
+
+#[tokio::test]
+async fn observe_repo_drops_a_rejected_cursor() {
+    let stub = GithubStub::start().await;
+    let known = script_rotation(&stub);
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+    assert!(f.observe_repo(&repo, &known).await.unwrap().truncated);
+
+    // GitHub no longer accepts the kept cursor.
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "\"after\":\"c5\"",
+        vec![StubResponse::ok(json!({"data": null,
+            "errors": [{"message": "`c5` does not appear to be a valid cursor."}]}))],
+    );
+    stub.clear();
+    let obs = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(numbers(&obs), (1..=100).collect::<Vec<_>>());
+    let bodies = post_bodies(&stub);
+    assert_eq!(
+        bodies.len(),
+        6,
+        "the rejected read, then five pages from the top"
+    );
+    assert!(bodies[1].contains("\"after\":null"));
+}
+
 #[tokio::test]
 async fn patch_hash_only_when_head_moved() {
     let stub = GithubStub::start().await;

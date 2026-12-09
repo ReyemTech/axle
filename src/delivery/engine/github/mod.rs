@@ -1,7 +1,8 @@
 //! The GitHub adapter. This is the only place GitHub's HTTP details live; the engine's
 //! neutral types never name them.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -43,6 +44,10 @@ pub struct GithubForge {
     host: String,
     label: String,
     clock: Arc<dyn Clock>,
+    /// Where the next `observe_repo` of a repository (keyed by its lowercased path) goes on
+    /// from, after a pass stopped at the page cap. In memory: a restart only restarts the
+    /// rotation.
+    cursors: Mutex<HashMap<String, String>>,
 }
 
 impl GithubForge {
@@ -65,6 +70,7 @@ impl GithubForge {
             host,
             label: opts.credential_label,
             clock,
+            cursors: Mutex::new(HashMap::new()),
         }
     }
 
@@ -196,17 +202,25 @@ impl Forge for GithubForge {
         }
     }
 
+    /// Reads up to `MAX_PAGES` pages of open PRs, newest first. A pass that stops at the cap
+    /// is `truncated` and keeps its end cursor, so the next pass of the repository goes on
+    /// from there; a pass that reaches the last page clears it, so the next one starts at
+    /// the top. Over a few passes every open PR is read. A kept cursor GitHub rejects is
+    /// dropped and the pass starts at the top. A failed pass leaves the cursor as it was.
     async fn observe_repo(
         &self,
         repo: &ForgeRepo,
         known: &KnownHeads,
     ) -> Result<RepoObservation, ObserveError> {
         let r = Self::repo_ref(repo)?;
+        let key = repo.path.to_ascii_lowercase();
+        let mut cursor = self.cursors.lock().unwrap().get(&key).cloned();
+        let mut from_kept = cursor.is_some();
         let mut snapshots = Vec::new();
-        let mut cursor: Option<String> = None;
         let mut truncated = false;
-        for page in 1..=query::MAX_PAGES {
-            let data: query::OpenData = self
+        let mut page = 1;
+        while page <= query::MAX_PAGES {
+            let read = self
                 .transport
                 .graphql(
                     &r,
@@ -214,7 +228,17 @@ impl Forge for GithubForge {
                     json!({"owner": r.owner, "name": r.name,
                            "first": query::PR_PAGE, "after": cursor}),
                 )
-                .await?;
+                .await;
+            let data: query::OpenData = match read {
+                // A stale kept cursor: start this pass at the top instead.
+                Err(ObserveError::Query { .. }) if from_kept => {
+                    from_kept = false;
+                    cursor = None;
+                    continue;
+                }
+                other => other?,
+            };
+            from_kept = false;
             let repo_data = data.repository.ok_or(ObserveError::NotFound)?;
             let default_branch = repo_data.default_branch_ref.map(|b| b.name);
             let prs = repo_data.pull_requests;
@@ -231,12 +255,21 @@ impl Forge for GithubForge {
                 );
             }
             if !prs.page_info.has_next_page {
+                cursor = None;
                 break;
             }
             if page == query::MAX_PAGES {
                 truncated = true;
             }
             cursor = prs.page_info.end_cursor;
+            page += 1;
+        }
+        {
+            let mut kept = self.cursors.lock().unwrap();
+            match cursor.filter(|_| truncated) {
+                Some(c) => kept.insert(key, c),
+                None => kept.remove(&key),
+            };
         }
         Ok(RepoObservation {
             snapshots,
