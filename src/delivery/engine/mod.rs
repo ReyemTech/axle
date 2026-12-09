@@ -3,6 +3,7 @@
 //! modules.
 
 pub mod forge;
+pub mod github;
 pub mod model;
 
 pub use forge::{Forge, ObserveError};
