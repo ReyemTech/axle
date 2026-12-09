@@ -86,7 +86,7 @@ pub struct InboxFilter {
     /// Only messages whose `project_id` is this.
     pub project: Option<ProjectId>,
     pub task: Option<TaskId>,
-    /// Only messages after this inbox-visible message, in sequence order. An unknown cursor
+    /// Only messages after this inbox-visible message, in delivery order. An unknown cursor
     /// or one outside the recipient's scope/inbox restarts from the beginning.
     pub after: Option<MessageId>,
     /// Only messages of exactly this importance.

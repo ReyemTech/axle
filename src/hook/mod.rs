@@ -2124,7 +2124,19 @@ async fn mail(
     client: &reqwest::Client,
     busy_at: Option<time::OffsetDateTime>,
 ) -> Result<Option<String>, String> {
-    mail_inner(event, stdin, file, info, token, client, busy_at, None).await
+    mail_inner(
+        event,
+        stdin,
+        file,
+        info,
+        token,
+        client,
+        MailOptions {
+            busy_at,
+            cursor_path: None,
+        },
+    )
+    .await
 }
 
 /// The Hermes hook uses a durable cursor so its stable conversation can page beyond the
@@ -2145,10 +2157,17 @@ pub(super) async fn mail_with_cursor(
         info,
         token,
         client,
-        None,
-        Some(cursor_path),
+        MailOptions {
+            busy_at: None,
+            cursor_path: Some(cursor_path),
+        },
     )
     .await
+}
+
+struct MailOptions<'a> {
+    busy_at: Option<time::OffsetDateTime>,
+    cursor_path: Option<&'a Path>,
 }
 
 async fn mail_inner(
@@ -2158,9 +2177,12 @@ async fn mail_inner(
     info: &SessionInfo,
     token: &str,
     client: &reqwest::Client,
-    busy_at: Option<time::OffsetDateTime>,
-    cursor_path: Option<&Path>,
+    options: MailOptions<'_>,
 ) -> Result<Option<String>, String> {
+    let MailOptions {
+        busy_at,
+        cursor_path,
+    } = options;
     let nudged_path = session_file::nudged_path(file, info.session_id);
     let cache_path = session_file::lease_cache_path(file, info.session_id);
     // Only a work tool in a session not nudged yet, and not recently seen holding a lease,
@@ -2294,10 +2316,10 @@ async fn mail_inner(
         }
         write_seen(&seen_path, &seen).map_err(|e| format!("cannot write seen file: {e}"))?;
     }
-    if let Some(path) = cursor_path {
+    let mut next = cursor.clone();
+    if cursor_path.is_some() {
         let surfaced: HashSet<&str> = surfaced.iter().map(|item| item.id.as_str()).collect();
         let seen: HashSet<&str> = seen.iter().map(String::as_str).collect();
-        let mut next = cursor.clone();
         for item in &page {
             if surfaced.contains(item.id.as_str()) || seen.contains(item.id.as_str()) {
                 next = Some(item.id.clone());
@@ -2305,13 +2327,13 @@ async fn mail_inner(
                 break;
             }
         }
-        if next != cursor {
-            if let Some(next) = next {
-                // The surfaced-id file is authoritative if this atomic checkpoint fails:
-                // a later hook can still advance through every message it actually showed.
-                let _ = write_cursor(path, &next);
-            }
-        }
+    }
+    if let (Some(path), Some(next)) = (cursor_path, next)
+        && cursor.as_ref() != Some(&next)
+    {
+        // The surfaced-id file is authoritative if this atomic checkpoint fails:
+        // a later hook can still advance through every message it actually showed.
+        let _ = write_cursor(path, &next);
     }
     Ok(output.map(|v| v.to_string()))
 }

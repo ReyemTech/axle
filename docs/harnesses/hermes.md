@@ -21,6 +21,8 @@ hook returns no context. It never asks the model to provide identity values.
 At the beginning of a turn, Axle adds a short preview of unread messages to the user
 message. A private per-conversation cursor lets later turns continue beyond the first 100
 messages; it advances only through the contiguous messages actually included in hook output.
+The server orders pages by recipient delivery order, so task-thread mail that becomes eligible
+after a claim and messages that commit late in PostgreSQL are still picked up on a later turn.
 High and urgent messages beyond the current page may be surfaced early without skipping
 ordinary messages. This hook does not provide an Axle MCP tool connection, so the full inbox
 is not available through Hermes' shared gateway. Hermes hooks cannot wake an idle session;

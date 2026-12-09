@@ -4,11 +4,15 @@ Hermes receives Axle mail through one `pre_llm_call` hook per turn. Keep a priva
 each stable Hermes session so each turn can fetch the next unread inbox page instead of
 re-reading only the first 100 items.
 
-`GET /v1/inbox/summary` accepts an optional `after=<message-id>`. The store orders by message
-sequence and applies the cursor only when that message belongs to the request's scope and
-recipient; an unknown, foreign-scope, or foreign-recipient cursor restarts at the first inbox
-message. This keeps cursor validation inside both backend queries and prevents a cursor from
-another inbox from changing the page boundary or stalling a session on a stale checkpoint.
+`GET /v1/inbox/summary` accepts an optional `after=<message-id>`. The store orders by a
+recipient delivery sequence assigned only after an inbox row is visible. This order differs
+from message creation sequence: task-thread messages can become eligible later, and concurrent
+PostgreSQL inserts can commit out of message-sequence order. A per-scope counter row serializes
+inbox reads while each page assigns sequence numbers to at most 1000 visible rows and reads its
+page in the same transaction. Unsequenced rows remain out of the result until a later
+poll assigns them after the checkpoint. The cursor resolves only when the ID belongs to the
+request's scope and recipient; an unknown or foreign cursor restarts at the first inbox
+message.
 
 Hermes persists the last contiguous item actually included in hook output, in a private file
 beside its stable session record. The normal page and the high/urgent bypass query use the same

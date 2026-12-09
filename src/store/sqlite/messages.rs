@@ -207,12 +207,13 @@ impl SqliteStore {
         let now = ts::enc(now);
         let mut tx = self.db.write().await?;
         materialize(&mut tx, in_scope, to).await?;
+        assign_inbox_sequences(&mut tx, in_scope, &agent, &session).await?;
         let rows = sqlx::query(concat!(
             "SELECT ",
             message_cols!(),
             ", r.rowid AS r_rowid, r.delivered_at AS r_delivered_at, r.read_at AS r_read_at
              FROM message_recipients r JOIN messages m ON m.scope_id = ?1 AND m.id = r.message_id
-             WHERE r.scope_id = ?1 AND r.acked_at IS NULL AND ",
+             WHERE r.scope_id = ?1 AND r.acked_at IS NULL AND r.inbox_seq IS NOT NULL AND ",
             inbox_rows!(),
             " AND (?4 IS NULL OR m.project_id = ?4)
               AND (?5 IS NULL OR m.task_id = ?5)
@@ -220,15 +221,15 @@ impl SqliteStore {
               AND (?8 IS NULL
                    OR (CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
                       >= ?8)
-              AND (?9 IS NULL OR m.seq > COALESCE((
-                   SELECT m.seq FROM messages m
+              AND (?9 IS NULL OR r.inbox_seq > COALESCE((
+                   SELECT r.inbox_seq FROM messages m
                     JOIN message_recipients r
                       ON r.scope_id = ?1 AND r.message_id = m.id
-                   WHERE m.scope_id = ?1 AND m.id = ?9 AND ",
+                   WHERE m.scope_id = ?1 AND m.id = ?9 AND r.inbox_seq IS NOT NULL AND ",
             inbox_rows!(),
             " LIMIT 1
               ), 0))
-             ORDER BY m.seq LIMIT ?7"
+             ORDER BY r.inbox_seq LIMIT ?7"
         ))
         .bind(in_scope)
         .bind(&agent)
@@ -586,4 +587,55 @@ impl SqliteStore {
         }
         Ok(out)
     }
+}
+
+/// Assign recipient delivery order after materialization. The scope row write lock serializes
+/// inbox reads until they commit the sequence assignments and read their page. Messages that
+/// commit after this statement keep a NULL sequence and join a later page after this cursor.
+async fn assign_inbox_sequences(
+    tx: &mut SqliteConnection,
+    scope: &str,
+    agent: &Option<String>,
+    session: &Option<String>,
+) -> StoreResult<()> {
+    const BATCH: i64 = 1000;
+    sqlx::query("UPDATE scopes SET inbox_seq = inbox_seq WHERE id = ?1")
+        .bind(scope)
+        .execute(&mut *tx)
+        .await?;
+    let start: i64 = sqlx::query_scalar("SELECT inbox_seq FROM scopes WHERE id = ?1")
+        .bind(scope)
+        .fetch_one(&mut *tx)
+        .await?;
+    let assigned = sqlx::query(concat!(
+        "WITH candidates AS MATERIALIZED (
+             SELECT r.rowid AS rid,
+                    ROW_NUMBER() OVER (ORDER BY m.seq, r.rowid) AS ordinal
+               FROM message_recipients r JOIN messages m
+                 ON m.scope_id = ?1 AND m.id = r.message_id
+              WHERE r.scope_id = ?1 AND r.inbox_seq IS NULL AND r.acked_at IS NULL AND ",
+        inbox_rows!(),
+        " ORDER BY m.seq LIMIT ?5
+         )
+         UPDATE message_recipients
+            SET inbox_seq = ?4 + (SELECT c.ordinal FROM candidates c
+                                  WHERE c.rid = message_recipients.rowid)
+          WHERE rowid IN (SELECT rid FROM candidates)"
+    ))
+    .bind(scope)
+    .bind(agent)
+    .bind(session)
+    .bind(start)
+    .bind(BATCH)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as i64;
+    if assigned > 0 {
+        sqlx::query("UPDATE scopes SET inbox_seq = inbox_seq + ?2 WHERE id = ?1")
+            .bind(scope)
+            .bind(assigned)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
 }

@@ -469,6 +469,155 @@ store_matrix!(task_thread_delivery, |store: Arc<dyn Store>| async move {
 });
 
 store_matrix!(
+    inbox_cursor_includes_messages_that_become_eligible_later,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let creator = env.session(INFRA, "creator").await;
+        let worker = env.session(INFRA, "worker").await;
+
+        let task = env
+            .tasks
+            .create(
+                Caller::Agent(&creator),
+                NewTask {
+                    project_id: project_of(&creator),
+                    title: "late thread delivery".into(),
+                    body: "older thread item".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let thread_message = env.msgs.thread(task.id).await.unwrap()[0].id;
+        let later_message = env
+            .send(&creator, Address::Agent(worker.agent.id), "already visible")
+            .await;
+
+        let before_claim = env
+            .msgs
+            .inbox(&worker, InboxFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            before_claim
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![later_message]
+        );
+
+        assert!(matches!(
+            env.tasks.claim(&worker, task.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        let after_claim = env
+            .msgs
+            .inbox(
+                &worker,
+                InboxFilter {
+                    after: Some(later_message),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_claim
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![thread_message]
+        );
+    }
+);
+
+#[cfg(feature = "pg-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbox_cursor_keeps_a_lower_postgres_sequence_committed_late() {
+    let (store, schema) = common::pg_store().await;
+    let raw = schema.pool().await;
+    let raw_for_test = raw.clone();
+    let outcome = common::catch_body(async move {
+        let env = Env::new(store);
+        let sender = env.session(INFRA, "sender").await;
+        let recipient = env.session(WEB_APP, "recipient").await;
+        let mut late_tx = raw_for_test.begin().await.unwrap();
+        let late_id = MessageId::new();
+
+        // Reserve the lower PostgreSQL identity value without publishing it yet.
+        sqlx::query(
+            "INSERT INTO messages
+                 (id, project_id, from_agent_id, from_session_id, to_kind, to_id,
+                  subject, body, importance, created_at)
+             VALUES ($1, $2, $3, $4, 'session', $5, 'late', 'lower sequence', 'normal', $6)",
+        )
+        .bind(late_id.as_uuid())
+        .bind(project_of(&sender).as_uuid())
+        .bind(sender.agent.id.as_uuid())
+        .bind(sender.session.id.as_uuid())
+        .bind(recipient.session.id.as_uuid())
+        .bind(T0)
+        .execute(&mut *late_tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO message_recipients (message_id, recipient_session_id)
+             VALUES ($1, $2)",
+        )
+        .bind(late_id.as_uuid())
+        .bind(recipient.session.id.as_uuid())
+        .execute(&mut *late_tx)
+        .await
+        .unwrap();
+
+        let committed_later_id = env
+            .send(
+                &sender,
+                Address::Session(recipient.session.id),
+                "higher sequence",
+            )
+            .await;
+        let first_page = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    limit: Some(1),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_page.len(), 1);
+        assert_eq!(first_page[0].message.id, committed_later_id);
+
+        late_tx.commit().await.unwrap();
+        let second_page = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    after: Some(committed_later_id),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            second_page
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![late_id]
+        );
+    })
+    .await;
+    raw.close().await;
+    schema.drop().await;
+    common::resume(outcome);
+}
+
+store_matrix!(
     human_task_thread_and_promotion,
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);
@@ -695,6 +844,58 @@ store_matrix!(
                 .collect::<Vec<_>>(),
             vec![second, third]
         );
+    }
+);
+
+store_matrix!(
+    inbox_cursor_pages_across_more_than_one_hundred_messages,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let sender = env.session(INFRA, "sender").await;
+        let recipient = env.session(WEB_APP, "recipient").await;
+        let mut ids = Vec::new();
+        for index in 0..125 {
+            ids.push(
+                env.send(
+                    &sender,
+                    Address::Session(recipient.session.id),
+                    &format!("message-{index}"),
+                )
+                .await,
+            );
+        }
+
+        let first_page = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    limit: Some(100),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        let cursor = first_page.last().unwrap().message.id;
+        let second_page = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    after: Some(cursor),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_page.len(), 100);
+        assert_eq!(second_page.len(), 25);
+        let all: Vec<_> = first_page
+            .iter()
+            .chain(second_page.iter())
+            .map(|item| item.message.id)
+            .collect();
+        assert_eq!(all, ids);
     }
 );
 

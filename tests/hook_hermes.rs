@@ -81,7 +81,7 @@ async fn presence_server(requests: Arc<PresenceRequests>) -> String {
                         .iter()
                         .skip(start)
                         .filter(|item| {
-                            query.get("min_importance").map_or(true, |_| {
+                            query.get("min_importance").is_none_or(|_| {
                                 matches!(item["importance"].as_str(), Some("high" | "urgent"))
                             })
                         })
