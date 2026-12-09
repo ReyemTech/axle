@@ -175,6 +175,7 @@ async fn seed_store(store: &dyn Store, raw: &RawDb) {
         ts(27)
     ))
     .await;
+    seed_forge(raw).await;
     for kind in ["TaskChanged", "MessageCreated", "TaskChanged"] {
         store
             .insert_outbox(
@@ -1020,7 +1021,7 @@ impl Drop for MigrationsUpTo {
 async fn check_backfill(raw: &RawDb) {
     // Scoped tables created after the scope migrations: born scoped and empty here.
     const LATER: &str = "'review_jobs', 'review_receipts', 'engine_work', 'pr_snapshots', \
-         'engine_marks', 'engine_actions'";
+         'engine_marks', 'engine_actions', 'forge_accounts', 'forge_credentials'";
     let scope = raw
         .text("SELECT CAST(id AS TEXT) FROM scopes WHERE name = 'default'")
         .await;

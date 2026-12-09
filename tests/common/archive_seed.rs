@@ -410,6 +410,48 @@ pub async fn seed(raw: &RawDb) {
     }
 }
 
+/// Rows in the forge tables, created after the scope migrations (so `seed`, which the
+/// backfill test runs on an older schema, cannot write them): an App installation bound to
+/// the scope, a current stored token and a revoked one (sealed values travel as they are;
+/// revoked rows hold none).
+pub async fn seed_forge(raw: &RawDb) {
+    let stmts = [
+        format!(
+            "INSERT INTO forge_accounts (id, forge, host, external_id, account_login, \
+             account_kind, app_id, repo_selection, repositories, permissions, events, status, \
+             binding, bound_at, refreshed_at, created_at, updated_at) VALUES \
+             ('01900000-0000-7000-8000-000000001e01', 'github', 'github.com', '7', 'acme', \
+             'organization', '123', 'selected', '[\"acme/web\"]', \
+             '{{\"pull_requests\":\"write\"}}', '[\"pull_request\"]', 'active', 'auto', {}, \
+             {}, {}, {})",
+            ts(30),
+            ts(31),
+            ts(30),
+            ts(31)
+        ),
+        format!(
+            "INSERT INTO forge_credentials (id, forge, host, kind, purpose, sealed, key_id, \
+             last4, account_login, permissions, expires_at, last_used_at, status, \
+             status_reason, created_by, created_at, updated_at) VALUES \
+             ('01900000-0000-7000-8000-000000001e02', 'github', 'github.com', 'pat', 'read', \
+             '', 'k1', 'abcd', 'mario', NULL, NULL, NULL, 'revoked', NULL, 'owner', \
+             {}, {}), \
+             ('01900000-0000-7000-8000-000000001e03', 'github', 'github.com', 'pat', 'read', \
+             'c2VhbGVkMg==', 'k1', 'wxyz', 'mario', '{{\"contents\":\"read\"}}', {}, {}, \
+             'active', NULL, 'owner', {}, {})",
+            ts(30),
+            ts(31),
+            ts(45),
+            ts(32),
+            ts(31),
+            ts(32)
+        ),
+    ];
+    for s in stmts {
+        raw.execute(&s).await;
+    }
+}
+
 /// Rows in the five tables `seed` leaves empty, so every scoped table holds one.
 pub async fn seed_rest(raw: &RawDb) {
     let blob = if raw.is_sqlite() {
@@ -509,9 +551,10 @@ pub async fn seed_later(raw: &RawDb) {
     }
 }
 
-/// `seed`, `seed_rest` and `seed_later`: a row in every scoped table.
+/// `seed`, `seed_rest`, `seed_later` and `seed_forge`: a row in every scoped table.
 pub async fn seed_all(raw: &RawDb) {
     seed(raw).await;
     seed_rest(raw).await;
     seed_later(raw).await;
+    seed_forge(raw).await;
 }
