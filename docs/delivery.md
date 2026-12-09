@@ -468,11 +468,11 @@ the poller finishes work its agent left `claimed`:
   `delivering`, with a `done` event whose summary links its PRs, and delivery tracking going
   on as usual), once all of these hold on **every open PR** of its stack, each on its
   **current head** (merged PRs count as done, closed unmerged ones are ignored): CI is `passing`; the
-  head was reviewed (a review left on that commit by someone other than the PR's author, a
-  bot's receipt for a clean round on it in the conversation, such as Codex's "Reviewed
-  commit" comment, or a review [carried forward](#review-rounds-and-findings) to it after a
-  rebase-only push; Codex's summary counts only when its round had no findings, and a
-  review request still unanswered on the head keeps it pending); no reviewer's latest
+  head was reviewed by a [qualifying reviewer](#who-counts-as-a-reviewer) (a review left on
+  that commit, Codex's receipt for a clean round on it in the conversation, such as its
+  "Reviewed commit" comment, or a review [carried forward](#review-rounds-and-findings) to it
+  after a push that left the diff unchanged; Codex's summary counts only when its round had
+  no findings, and a review request still unanswered on the head keeps it pending); no reviewer's latest
   decision is a change request; every review thread is resolved, outdated ones included;
   the PR is open, not a draft and not conflicting; and the PR has not stopped at the
   review cap.
@@ -570,7 +570,9 @@ For a new merge request, Axle checks the setting, the token, the stored
 readiness, then GitHub's own view of the PR (still open, not a draft, `clean` or `blocked`,
 and its head still the commit whose CI Axle read). It reads the repository's merge settings
 with the merge token and selects the first allowed method (merge commit, then squash, then
-rebase). If GitHub omits the settings, Axle uses the same order. Axle tries the next
+rebase), or the one [`delivery.merge_method`](configuration.md#settings-in-the-database)
+names; a named method the repository does not allow merges nothing. If GitHub omits the
+settings, Axle uses the same order. Axle tries the next
 candidate only if GitHub returns a structured validation error naming `merge_method`.
 The request sends the head commit in `sha` and sets
 `merge_action: default` to `PUT /pulls/{number}/merge-async`. GitHub decides whether to merge
@@ -617,6 +619,71 @@ merge queue; a clean PR without a required queue uses the synchronous merge endp
 endpoint returns a `405` explicitly naming the merge queue, Axle enqueues with
 `expectedHeadOid` set to the head it checked. Other failures, including unrelated `404` and
 `405` responses, do not trigger enqueueing.
+
+### Auto-merge
+
+With [`delivery.auto_merge`](configuration.md#settings-in-the-database) set (it is `off` by
+default), the poller merges a clean pull request by itself, through the same path as
+**Merge PR** (`delivery.allow_ui_merge` is not needed). It needs `AXL_GITHUB_MERGE_TOKEN`.
+
+#### Who counts as a reviewer
+
+A review round counts only if it can be proven. It is a PR review (`APPROVED` or
+`COMMENTED`) on the head commit, or Codex's receipt for a clean round on it, by a reviewer
+who:
+
+- is a GitHub App (GitHub reports it as a `Bot`), or has write access to the repository
+  (its association is `OWNER`, `MEMBER` or `COLLABORATOR`);
+- is not the PR's author, not a GitHub user on its last 20 commits, and not one of
+  [`delivery.agent_identity`](configuration.md#settings-in-the-database);
+- is not `github-actions` (a workflow can approve with the repository token);
+- is on `review.reviewers`, when that list is set.
+
+Codex counts only as the GitHub App `chatgpt-codex-connector`, not as any account whose name
+contains "codex". While agents push as your own account, your own reviews do not count (you
+are the author); once agents push as their own GitHub App, list it in
+`delivery.agent_identity` and your reviews count like anyone else's. This rule applies to
+[auto-complete](#auto-complete) too.
+
+A review on an earlier head carries over to the current one when the PR's diff is identical
+at both (the patch hash of [review rounds](#review-rounds-and-findings)): a rebase, a merge
+from the base, or a restack after a squashed parent keeps its reviews; any changed line
+drops them.
+
+#### The gate
+
+Axle merges the **first open PR of the task's stack** only when every one of these holds,
+and shows the ones that do not on the task page, under "Why PR #12 did not auto-merge":
+
+- the PR is in the project's class (`docs_test_ci`: every changed path is documentation,
+  a test or CI configuration; `all`: any PR; `small` is not available yet);
+- it is open, not a draft, and its read is of the stored head;
+- CI is `passing`;
+- at least `review.min_rounds` distinct qualifying reviewers;
+- every review thread is resolved, no reviewer's latest decision is a change request, and no
+  review request on the head is unanswered;
+- the PR below it in the stack has merged;
+- the review cap was not reached;
+- it does not change `migrations/` (unless `delivery.auto_merge_migrations` is on), and its
+  changed files fit one read (100);
+- the repository allows a merge method (`delivery.merge_method`);
+- **GitHub's own rules pass.** GitHub's `mergeStateStatus` must be `CLEAN` or `HAS_HOOKS`.
+  `BLOCKED` (a required approval, code owners, required checks), `DIRTY` (conflicts),
+  `BEHIND` (the repository requires branches to be up to date), `UNSTABLE` and `UNKNOWN`
+  each stop the merge with their reason. A `BLOCKED` PR whose base requires a merge queue,
+  with no review requirement left, goes to the queue. Axle never bypasses branch protection
+  and does not update a branch that is behind yet.
+
+Each head is tried **once**: a guarded write claims it before the merge request goes out,
+so a lost race merges nothing, and only a new push gets a new attempt. The merge request
+sends the head in `sha`, so a push in between is refused. The history records
+`auto_merged` (or `auto_queued`, `auto_merge_failed`) with the receipts relied on, and the
+thread gets "PR #12 auto-merged" listing them. A refusal is shown on the task page and not
+retried on that head.
+
+The gate reads the same GraphQL request as auto-complete, which also returns the
+repository's merge settings and GitHub's merge state. For a task under auto-merge it is read
+each cycle while the PR has passing CI and something moved, and at least every 10 minutes.
 
 ### Fallback match by short id
 

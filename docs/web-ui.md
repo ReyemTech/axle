@@ -528,7 +528,11 @@ The task page shows, top to bottom:
   refusal is shown above the panel. GitHub applies its branch rules and may add the PR to
   the merge queue. The panel reports a queued or pending request and shows any known
   queue state. While a request is pending, **Merge PR** checks that request, including
-  after a reload. **Recheck now** asks the poller to read the repository immediately. When
+  after a reload. With [`delivery.auto_merge`](#settings) on, the panel lists why the poller
+  did not merge the PR by itself ("Why PR #12 did not auto-merge": too few qualifying
+  reviews, CI, unresolved threads, GitHub's own branch rules, …; see
+  [auto-merge](delivery.md#auto-merge)). **Recheck now** asks the poller to read the
+  repository immediately. When
   several PRs mention the task's short id, each is listed with a **Link** button.
   [Merge queue state](delivery.md#merge-queue-state)
 - **Subtasks**: children with their status and progress; a subtask a release reached
@@ -835,6 +839,14 @@ that project's row on **Projects**, where they are set.
 | `review.local_reviewer` | Auto, Codex, Claude | Who reviews locally. Auto uses the other vendor when this machine has a reading for it under `work.autonomy_limit_percent`, else the agent's own. |
 | `delivery.auto_complete` | on, off | The GitHub poller completes a `claimed` task by itself once its PR's head has passing CI, a review and no unresolved review threads, or once the PR is merged (a `blocked` task too), and sends a `delivering` task back to its owner when a later review leaves new findings before merge. See [Auto-complete](delivery.md#auto-complete). |
 | `delivery.allow_ui_merge` | off, on | Show **Merge PR** on the task page (needs `AXL_GITHUB_MERGE_TOKEN`). It can be pressed only for a ready PR: CI passing, mergeable and clean (or `blocked` with passing CI and no review blockers), not a draft, no open finding at or above `review.blocking_severity`. For a blocked PR, the page says GitHub may still queue or reject the request under branch rules. On a branch with a merge queue it adds the PR to the queue. |
+| `delivery.auto_merge` | Off, docs/tests/CI only, small (not available yet), every clean PR | The GitHub poller merges a clean PR by itself, after proven review rounds and only when GitHub's branch rules allow it. Off by default. See [Auto-merge](delivery.md#auto-merge). |
+| `delivery.auto_merge_migrations` | off, on | Let auto-merge take a PR that changes `migrations/`. |
+| `delivery.merge_method` | Auto, merge commit, squash, rebase | How Axle merges (Merge PR and auto-merge): Auto uses the repository's default first; a fixed method the repository does not allow merges nothing. |
+| `delivery.agent_identity` | GitHub logins, comma-separated | Accounts your agents push or comment as: their reviews never count. |
+| `review.min_rounds` | 1 to 5, default 1 | Distinct qualifying reviewers needed on the head before auto-merge. |
+| `review.reviewers` | GitHub logins, comma-separated | When set, only these reviewers count toward auto-merge and auto-complete. |
+| `review.source` | GitHub then the local reviewer, GitHub only, local reviewer only | Where a review round may come from. The local reviewer is not built yet. |
+| `review.github_wait_minutes` | 5 to 1440, default 30 | Minutes to wait for a GitHub review before asking the local reviewer (takes effect with it). |
 | `delivery.retarget_stacked` | on, off; default on | After a parent PR merges, let the GitHub poller retarget its open stacked children to the parent's base (needs `AXL_GITHUB_MERGE_TOKEN`). Off, or without a write token: the child task gets a `gh pr edit` command. |
 | `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** panel on Projects shows it and links here. |
 | `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, messages, replies, plan decisions, **Start now** and approved requests still wake agents. |
@@ -858,8 +870,9 @@ that project's row on **Projects**, where they are set.
 | `handoff.on_task_done` | off, on | Ask for a handoff when a session finishes a task and holds no other; only where herdr or tmux can clear the session in place. |
 | `handoff.driver` | herdr, tmux, none | What clears a session in place after its handoff is saved: herdr; tmux as well (opt-in, unverified); or nothing, and Axle asks you to type `/clear`. Any doubt (the pane holds another session, is blocked, the driver fails) also falls back to you. |
 
-The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
-`delivery.retarget_stacked`,
+The `ui.*`, `review.*` (except `review.github_wait_minutes`), `delivery.auto_complete`,
+`delivery.allow_ui_merge`, `delivery.auto_merge*`, `delivery.merge_method`,
+`delivery.agent_identity`, `delivery.retarget_stacked`,
 `work.auto_start_peer_requests`,
 `work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`, the `work.autonomy*`
 keys, `done.auto_ack_days`, `needs_you.min_importance`, `needs_you.escalate_after_hours`,

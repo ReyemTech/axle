@@ -219,6 +219,14 @@ from GitHub and sends only the head commit whose CI it read (`sha`) to the async
 GitHub applies branch rules, merging directly or adding the PR to its merge queue. GitHub's
 error text is never shown.
 
+Auto-merge (`delivery.auto_merge`, per project, off by default) lets the poller merge through
+the same path with the merge token, once per head, only after review rounds it can prove: a
+review or Codex receipt on the head by a GitHub App or an account with write access that is
+not the PR's author, a user on its commits, `github-actions`, or one of
+`delivery.agent_identity`. It never bypasses branch protection: a PR GitHub reports as
+`BLOCKED`, `BEHIND` or `DIRTY` is left to the owner. See
+[auto-merge](delivery.md#auto-merge).
+
 - It is read once into a secret type with no `Display` and a redacted `Debug`. It is never
   logged, returned over MCP or HTTP, rendered in the UI or put in an error: GitHub failures
   are mapped to Axle's own words ("GitHub token rejected", "GitHub unreachable") without the

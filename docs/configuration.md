@@ -89,6 +89,24 @@ agent's machine. The other vendor counts as available only when that machine has
 reading for it under the limit; the agent's own vendor, or a reviewer named outright, fails
 open: no usable reading allows it, and only a reading at the limit holds it.
 
+**Auto-merge** (per project, off by default): the GitHub poller merges a clean pull request by
+itself, only after review rounds it can prove and only when GitHub's own branch rules allow
+it. See [auto-merge](delivery.md#auto-merge).
+
+| Key | Values | Default | What it does |
+|---|---|---|---|
+| `delivery.auto_merge` | `off`, `docs_test_ci`, `small`, `all` | `off` | Which clean pull requests the poller merges: none; only those whose every changed path is documentation, a test or CI configuration; small ones (not available yet: it blocks and says so); or every one. |
+| `delivery.auto_merge_migrations` | on / off | off | Let auto-merge take a pull request that changes `migrations/`. |
+| `delivery.merge_method` | `auto`, `merge`, `squash`, `rebase` | `auto` | How Axle merges, from the task page or by itself. `auto` uses the repository's default method first, then merge commit, squash and rebase among those it allows. A fixed method the repository does not allow stops the merge; Axle never falls back to another. |
+| `delivery.agent_identity` | GitHub logins, at most 32 | none | The accounts your agents push or comment as. Their reviews never count. |
+| `review.min_rounds` | 1 to 5 | 1 | Distinct qualifying reviewers needed on the head (or on an earlier head with the identical diff). |
+| `review.reviewers` | GitHub logins, at most 32 | none | When set, only these reviewers count. |
+| `review.source` | `either`, `github`, `local` | `either` | Where a review may come from: GitHub, Axle's local reviewer service, or GitHub then the local reviewer. The local reviewer is not built yet, so `local` never merges in this release. |
+| `review.github_wait_minutes` | 5 to 1440 | 30 | Under `either`, minutes to wait for a GitHub review before the local reviewer is asked. Stored now; takes effect with the local reviewer. |
+
+A login list is entered comma-separated on the Settings page. Logins are stored lowercase,
+without a leading `@` or a `[bot]` suffix.
+
 **New tasks wake agents.** `work.wake_on_new_task` (per project, on by default) makes a new
 open task that nobody is routed to wake every live session that may claim it, except its
 creator's; busy sessions get it when their turn ends, and the first claim wins (see
