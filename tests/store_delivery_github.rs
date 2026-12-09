@@ -1001,53 +1001,56 @@ store_matrix!(
     }
 );
 
-store_matrix!(
-    auto_merge_is_claimed_once_per_head,
-    |store: Arc<dyn Store>| async move {
-        let g = Gx::new(store.clone(), "github.com/acme/web").await;
-        let t = g.linked(12).await;
-        store
-            .update_pr_snapshot(&g.snap(12, "aa11"), T1)
-            .await
-            .unwrap();
-        // Never a head the PR is not at.
-        assert!(!store.claim_auto_merge(t.id, 12, "bb22").await.unwrap());
-        assert!(store.claim_auto_merge(t.id, 12, "aa11").await.unwrap());
-        assert!(
-            !store.claim_auto_merge(t.id, 12, "aa11").await.unwrap(),
-            "one attempt per head: a lost race merges nothing"
-        );
-        // A push makes a new head, and a new attempt.
-        store
-            .update_pr_snapshot(&g.snap(12, "cc33"), T2)
-            .await
-            .unwrap();
-        assert!(store.claim_auto_merge(t.id, 12, "cc33").await.unwrap());
-        // Another task's PR of the same number is never touched.
-        let other = g.linked(13).await;
-        assert!(!store.claim_auto_merge(other.id, 12, "cc33").await.unwrap());
+store_matrix!(auto_merge_is_claimed_once_per_head, |store: Arc<
+    dyn Store,
+>| async move {
+    let g = Gx::new(store.clone(), "github.com/acme/web").await;
+    let t = g.linked(12).await;
+    store
+        .update_pr_snapshot(&g.snap(12, "aa11"), T1)
+        .await
+        .unwrap();
+    // Never a head the PR is not at.
+    assert!(!store.claim_auto_merge(t.id, 12, "bb22").await.unwrap());
+    assert!(store.claim_auto_merge(t.id, 12, "aa11").await.unwrap());
+    assert!(
+        !store.claim_auto_merge(t.id, 12, "aa11").await.unwrap(),
+        "one attempt per head: a lost race merges nothing"
+    );
+    // A push makes a new head, and a new attempt.
+    store
+        .update_pr_snapshot(&g.snap(12, "cc33"), T2)
+        .await
+        .unwrap();
+    assert!(store.claim_auto_merge(t.id, 12, "cc33").await.unwrap());
+    // Another task's PR of the same number is never touched.
+    let other = g.linked(13).await;
+    assert!(!store.claim_auto_merge(other.id, 12, "cc33").await.unwrap());
 
-        // The blockers: written when they change, read back in order, cleared.
-        let why = vec!["CI is failing.".to_string(), "GitHub: behind.".to_string()];
-        assert!(
-            store
-                .set_auto_merge_blockers(t.id, 12, Some(&why))
-                .await
-                .unwrap()
-        );
-        assert!(
-            !store
-                .set_auto_merge_blockers(t.id, 12, Some(&why))
-                .await
-                .unwrap()
-        );
-        let rows = store.auto_merge_rows(t.id).await.unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].number, Some(12));
-        assert_eq!(rows[0].attempted_head.as_deref(), Some("cc33"));
-        assert_eq!(rows[0].blockers.as_deref(), Some(&why[..]));
-        assert!(store.set_auto_merge_blockers(t.id, 12, None).await.unwrap());
-        assert_eq!(store.auto_merge_rows(t.id).await.unwrap()[0].blockers, None);
-        assert!(store.auto_merge_rows(other.id).await.unwrap()[0].blockers.is_none());
-    }
-);
+    // The blockers: written when they change, read back in order, cleared.
+    let why = vec!["CI is failing.".to_string(), "GitHub: behind.".to_string()];
+    assert!(
+        store
+            .set_auto_merge_blockers(t.id, 12, Some(&why))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .set_auto_merge_blockers(t.id, 12, Some(&why))
+            .await
+            .unwrap()
+    );
+    let rows = store.auto_merge_rows(t.id).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].number, Some(12));
+    assert_eq!(rows[0].attempted_head.as_deref(), Some("cc33"));
+    assert_eq!(rows[0].blockers.as_deref(), Some(&why[..]));
+    assert!(store.set_auto_merge_blockers(t.id, 12, None).await.unwrap());
+    assert_eq!(store.auto_merge_rows(t.id).await.unwrap()[0].blockers, None);
+    assert!(
+        store.auto_merge_rows(other.id).await.unwrap()[0]
+            .blockers
+            .is_none()
+    );
+});

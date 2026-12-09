@@ -792,8 +792,7 @@ fn logins(v: &Value) -> Result<Value, String> {
         let raw = item
             .as_str()
             .ok_or_else(|| "must be a list of GitHub logins".to_string())?;
-        let login =
-            normalize_login(raw).ok_or_else(|| format!("{raw:?} is not a GitHub login"))?;
+        let login = normalize_login(raw).ok_or_else(|| format!("{raw:?} is not a GitHub login"))?;
         if !out.contains(&login) {
             out.push(login);
         }

@@ -161,7 +161,8 @@ pub struct AutoMergeRow {
 /// `task_prs.auto_merge_blockers` as stored (a JSON list of sentences).
 pub fn parse_blockers(text: Option<String>) -> StoreResult<Option<Vec<String>>> {
     text.map(|t| {
-        serde_json::from_str(&t).map_err(|e| StoreError::Corrupt(format!("auto_merge_blockers: {e}")))
+        serde_json::from_str(&t)
+            .map_err(|e| StoreError::Corrupt(format!("auto_merge_blockers: {e}")))
     })
     .transpose()
 }

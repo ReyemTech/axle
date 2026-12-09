@@ -20,9 +20,9 @@
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::auto_merge::MergeView;
 use super::{DeliveryError, DeliveryService};
 use crate::delivery::github::api::{GqlPull, parse_time};
-use super::auto_merge::MergeView;
 use crate::delivery::github::findings::{is_codex, is_review_request};
 use crate::delivery::github::review_sources::{self, ReviewPolicy, ReviewProof};
 use crate::domain::{

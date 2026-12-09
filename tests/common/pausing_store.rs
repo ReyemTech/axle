@@ -1505,10 +1505,7 @@ impl Store for PausingStore {
             .await
     }
 
-    async fn auto_merge_rows(
-        &self,
-        task: TaskId,
-    ) -> StoreResult<Vec<axle::store::AutoMergeRow>> {
+    async fn auto_merge_rows(&self, task: TaskId) -> StoreResult<Vec<axle::store::AutoMergeRow>> {
         self.before("auto_merge_rows").await;
         self.inner.auto_merge_rows(task).await
     }

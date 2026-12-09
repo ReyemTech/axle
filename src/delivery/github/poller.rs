@@ -35,6 +35,7 @@ use super::budget::{
     Backoff, PRIORITY_MOVED, PRIORITY_REST, PRIORITY_UNCLEAN, WorkItem, WorkKind, cycle_cap, plan,
 };
 use super::client::{Fetched, GhError, GithubClient};
+use super::review_sources::ReviewPolicy;
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
 use crate::domain::{
@@ -43,12 +44,11 @@ use crate::domain::{
 };
 use crate::http::{AppState, Shutdown};
 use crate::service::delivery::DeliveryService;
-use super::review_sources::ReviewPolicy;
 use crate::service::delivery::auto_complete::{AutoOutcome, Verdict, verdict_with};
 use crate::service::delivery::auto_merge::{self, AutoMergeDecision, GateInput, GatePolicy};
-use crate::service::delivery::merge::MergeCaller;
 use crate::service::delivery::github::{CandidatePr, ci_state};
 use crate::service::delivery::landing::{Landing, landing};
+use crate::service::delivery::merge::MergeCaller;
 use crate::service::delivery::review_rounds::{self, Requested, RoundAction, decide};
 use crate::store::{InFlight, MAX_PR_FILES, PrSnapshot, Store};
 
@@ -1620,11 +1620,9 @@ impl Poller {
             return;
         };
         let (pr, read) = &reads[i];
-        let (Some(n), Some(head), Some(repo)) = (
-            pr.number,
-            pr.head_sha.as_deref(),
-            RepoRef::parse(&pr.repo),
-        ) else {
+        let (Some(n), Some(head), Some(repo)) =
+            (pr.number, pr.head_sha.as_deref(), RepoRef::parse(&pr.repo))
+        else {
             return;
         };
         // Only a read of this cycle counts: GitHub's merge state is never carried.
@@ -1722,7 +1720,11 @@ impl Poller {
                 "Auto-merge was tried on this head and did not merge: {e} Axle tries again \
                  after the next push."
             )];
-            if let Err(e) = self.store.set_auto_merge_blockers(t.id, n, Some(&why)).await {
+            if let Err(e) = self
+                .store
+                .set_auto_merge_blockers(t.id, n, Some(&why))
+                .await
+            {
                 (self.log)(format!("cannot apply a GitHub result: {e}"));
             }
         }
@@ -1736,7 +1738,11 @@ impl Poller {
         i: usize,
         pr: &crate::domain::TaskPr,
     ) -> Option<Option<i64>> {
-        if let Some((p, _)) = reads[..i].iter().rev().find(|(p, _)| p.state == PrState::Open) {
+        if let Some((p, _)) = reads[..i]
+            .iter()
+            .rev()
+            .find(|(p, _)| p.state == PrState::Open)
+        {
             return Some(p.number);
         }
         let (parent_task, parent_number) = pr.stacked_on?;
@@ -2297,9 +2303,7 @@ impl Poller {
             if !seen.insert(f.task.project_id) {
                 continue;
             }
-            match crate::service::settings::effective(&*self.store, Some(f.task.project_id))
-                .await
-            {
+            match crate::service::settings::effective(&*self.store, Some(f.task.project_id)).await {
                 Ok(e) => {
                     if e.auto_complete() {
                         on.insert(f.task.project_id);
@@ -3446,7 +3450,10 @@ fn review_work(
     verdicts_seen: &HashMap<PrId, String>,
     auto: &HashSet<ProjectId>,
     rounds_seen: &HashMap<PrId, (String, OffsetDateTime)>,
-    (merge, merge_seen): (&HashSet<ProjectId>, &HashMap<PrId, (String, OffsetDateTime)>),
+    (merge, merge_seen): (
+        &HashSet<ProjectId>,
+        &HashMap<PrId, (String, OffsetDateTime)>,
+    ),
     now: OffsetDateTime,
 ) -> Vec<WorkItem> {
     // Claimed tasks whose every open PR could complete them: only then is any of their

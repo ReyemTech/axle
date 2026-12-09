@@ -381,11 +381,7 @@ fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
         }
         Kind::Logins => {
             let list = logins_text(v);
-            if list.is_empty() {
-                "None".into()
-            } else {
-                list
-            }
+            if list.is_empty() { "None".into() } else { list }
         }
     }
 }
@@ -393,7 +389,12 @@ fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
 /// A `Kind::Logins` value as the comma-separated text its form field holds.
 fn logins_text(v: &Value) -> String {
     v.as_array()
-        .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
         .unwrap_or_default()
 }
 

@@ -175,8 +175,9 @@ impl Blocker {
                                    requires branches to be up to date (Axle does not update \
                                    branches yet)."
                 .into(),
-            Self::GithubUnstable => "GitHub reports checks on the head that are not passing."
-                .into(),
+            Self::GithubUnstable => {
+                "GitHub reports checks on the head that are not passing.".into()
+            }
             Self::GithubDraft => "GitHub: the PR is a draft.".into(),
             Self::GithubUnknown => "GitHub has not finished working out whether the PR can \
                                     merge."
@@ -698,16 +699,10 @@ mod tests {
         );
         let mut capped = pr();
         capped.review_marks.cap_reached = true;
-        assert_eq!(
-            gate(&p, &capped, &verdict(), &proofs),
-            [Blocker::ReviewCap]
-        );
+        assert_eq!(gate(&p, &capped, &verdict(), &proofs), [Blocker::ReviewCap]);
         let mut moved = pr();
         moved.head_sha = Some("ffff0000".into());
-        assert_eq!(
-            gate(&p, &moved, &verdict(), &proofs),
-            [Blocker::StaleRead]
-        );
+        assert_eq!(gate(&p, &moved, &verdict(), &proofs), [Blocker::StaleRead]);
     }
 
     #[test]
@@ -758,7 +753,12 @@ mod tests {
         ] {
             assert!(docs_test_ci_title(t), "{t}");
         }
-        for t in ["feat: x", "fix(docs): y", "chore(deps): z", "docs without colon"] {
+        for t in [
+            "feat: x",
+            "fix(docs): y",
+            "chore(deps): z",
+            "docs without colon",
+        ] {
             assert!(!docs_test_ci_title(t), "{t}");
         }
         let view = MergeView {
@@ -782,7 +782,10 @@ mod tests {
             source: "local",
             ..policy("all")
         };
-        assert_eq!(decide(&local, &input, false), AutoMergeDecision::WaitForLocal);
+        assert_eq!(
+            decide(&local, &input, false),
+            AutoMergeDecision::WaitForLocal
+        );
         assert!(matches!(
             decide(&policy("all"), &input, false),
             AutoMergeDecision::Blocked(_)
@@ -805,7 +808,10 @@ mod tests {
             proofs: &proofs,
             ..input
         };
-        assert_eq!(decide(&local, &input, false), AutoMergeDecision::WaitForLocal);
+        assert_eq!(
+            decide(&local, &input, false),
+            AutoMergeDecision::WaitForLocal
+        );
         assert_eq!(
             decide(&policy("all"), &input, false),
             AutoMergeDecision::Merge

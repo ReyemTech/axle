@@ -113,7 +113,10 @@ pub fn excluded(p: &GqlPull, policy: &ReviewPolicy) -> Vec<String> {
         add(&a.login);
     }
     for c in p.commits.iter().flat_map(|c| &c.nodes) {
-        for who in [&c.commit.author, &c.commit.committer].into_iter().flatten() {
+        for who in [&c.commit.author, &c.commit.committer]
+            .into_iter()
+            .flatten()
+        {
             if let Some(u) = &who.user {
                 add(&u.login);
             }
@@ -164,8 +167,7 @@ pub fn proofs(p: &GqlPull, policy: &ReviewPolicy) -> Vec<ReviewProof> {
             source: ProofSource::Review,
             reviewer: normalize_login(&author.login).unwrap_or_default(),
             head_sha: commit.oid.to_ascii_lowercase(),
-            clean: r.state == "APPROVED"
-                || r.comments.as_ref().is_some_and(|c| c.total_count == 0),
+            clean: r.state == "APPROVED" || r.comments.as_ref().is_some_and(|c| c.total_count == 0),
             at: parse_time(r.submitted_at.as_deref()),
         });
     }
@@ -360,9 +362,7 @@ mod tests {
     #[test]
     fn codex_is_the_bot_with_its_exact_login() {
         let receipt = format!("**Reviewed commit:** `{}`", &HEAD[..10]);
-        let comment = |kind: &str, login: &str| {
-            json!({ "author": { "__typename": kind, "login": login }, "body": receipt })
-        };
+        let comment = |kind: &str, login: &str| json!({ "author": { "__typename": kind, "login": login }, "body": receipt });
         let p = pull(
             json!([]),
             json!([
@@ -404,7 +404,10 @@ mod tests {
         );
         let all = proofs(&p, &ReviewPolicy::default());
         let mut marks = ReviewMarks::default();
-        assert!(effective(&all, HEAD, &marks).is_empty(), "no hash: no carry");
+        assert!(
+            effective(&all, HEAD, &marks).is_empty(),
+            "no hash: no carry"
+        );
         // A rebase, a merge from the base or a restack after a squashed parent, with the same
         // patch: the head is in the same hash's list.
         marks.diff_head = Some(HEAD.into());

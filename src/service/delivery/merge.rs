@@ -438,15 +438,8 @@ impl DeliveryService {
                         !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
                     }),
                 };
-                self.record_ui_merge(
-                    &task,
-                    &pr,
-                    &head,
-                    &merged,
-                    pending_uuid.as_deref(),
-                    &caller,
-                )
-                .await?;
+                self.record_ui_merge(&task, &pr, &head, &merged, pending_uuid.as_deref(), &caller)
+                    .await?;
                 self.refresh_merged(merger, &repo, number).await;
                 Ok(MergeOutcome::Merged(merged))
             }
@@ -569,7 +562,9 @@ impl DeliveryService {
                 TaskEventKind::MergeFailedFromUi
             },
             note: Some(format!("GitHub's merge request for PR #{number} expired")),
-            payload: Some(caller.payload(serde_json::json!({ "number": number, "head_sha": head }))),
+            payload: Some(
+                caller.payload(serde_json::json!({ "number": number, "head_sha": head })),
+            ),
         };
         self.record_merge_outcome(task, &event, None, Some(uuid))
             .await?;
@@ -717,7 +712,10 @@ impl DeliveryService {
                 TaskEventKind::QueuedFromUi
             },
             note: Some(if caller.auto() {
-                format!("Auto-merge added PR #{} to the merge queue{place}", q.number)
+                format!(
+                    "Auto-merge added PR #{} to the merge queue{place}",
+                    q.number
+                )
             } else {
                 format!(
                     "Added PR #{} to the merge queue from the task page{place}",

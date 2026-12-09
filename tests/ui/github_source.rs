@@ -758,7 +758,13 @@ async fn task_page_says_why_a_pr_did_not_auto_merge() {
     // Off (the default): nothing is said.
     let page = app.get(&path, Some(&cookie)).await;
     assert!(texts(&page, ".auto-merge-why li").is_empty());
-    set_setting(&app, &agent, "delivery.auto_merge", serde_json::json!("all")).await;
+    set_setting(
+        &app,
+        &agent,
+        "delivery.auto_merge",
+        serde_json::json!("all"),
+    )
+    .await;
     let page = app.get(&path, Some(&cookie)).await;
     assert_eq!(
         texts(&page, ".auto-merge-why h3"),
