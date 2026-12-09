@@ -157,6 +157,35 @@ Pull requests run `dist plan` to catch breakage early. The arm64 Linux binary bu
 on `ubuntu-22.04-arm`, so aws-lc-rs needs no cross toolchain. Both Linux binaries build on
 Ubuntu 22.04 (glibc 2.35), so they run on older distros and in the distroless Debian 12 image.
 
+### macOS builds run on the MacMini
+
+Both macOS archives (`aarch64-apple-darwin` and `x86_64-apple-darwin`) build on the owner's
+self-hosted MacMini (Apple M4), not on GitHub's macOS runners: a cold release build takes
+about 136 s there against about 451 s on `macos-15`. `[dist.github-custom-runners]` in
+`dist-workspace.toml` sends both targets to the runner label `macmini` with
+`host = "aarch64-apple-darwin"`, so dist knows the runner is arm64 and cross-compiles the
+x86_64 binary there (`dist build` runs `rustup target add` for it). `release.yml` needs no
+edit: the matrix comes from `dist plan` at run time. The Linux binaries stay on GitHub-hosted
+Ubuntu 22.04 runners (glibc 2.35, see above).
+
+- **Runner.** Labels `self-hosted`, `macOS`, `ARM64`, `home`, `macmini`; it runs as the
+  user `github-runner`. One runner takes one job at a time, so the two macOS jobs run one
+  after the other.
+- **The runner user needs** rustup with `stable` as the default toolchain, the
+  `aarch64-apple-darwin` and `x86_64-apple-darwin` targets, and the Xcode command line tools
+  (the linker). Each release installs dist and cargo-auditable into that user's
+  `~/.cargo/bin`, overwriting the previous copies.
+- **Runner group.** The runner is in the **Home** group, which only the `ReyemTech/axle`
+  repository may use. `release.yml` also runs on pull requests, but with
+  `pr-run-mode = "plan"` only the hosted `plan` job runs there; keep fork pull requests
+  behind "Require approval for all external contributors" (Settings, Actions), since a fork
+  could otherwise edit a workflow to run on the runner.
+- **Fall back to hosted runners** (MacMini offline, or a release must not wait on it): delete
+  the `aarch64-apple-darwin` and `x86_64-apple-darwin` lines from
+  `[dist.github-custom-runners]`. dist then picks `macos-15` and `macos-15-intel` again;
+  check with `dist plan --output-format=json | jq -c '.ci.github.artifacts_matrix.include[] | {targets, runner}'`.
+  Also drop the self-hosted note in [security.md](security.md#verifying-a-release).
+
 ## CI
 
 `ci.yml` runs on every pull request, every merge queue group and every push to `main`. Its

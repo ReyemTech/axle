@@ -50,6 +50,11 @@ publish-jobs = ["homebrew"]
 [dist.github-custom-runners]
 # 22.04 keeps glibc at 2.35, so the binary also runs in the distroless (Debian 12) image.
 aarch64-unknown-linux-gnu = "ubuntu-22.04-arm"
+# macOS builds run on the owner's self-hosted MacMini (Apple M4, label `macmini`; see
+# docs/releasing.md). `host` tells dist the runner is arm64, so x86_64-apple-darwin is
+# cross-compiled there. Remove both tables to go back to GitHub-hosted macOS runners.
+aarch64-apple-darwin = { runner = "macmini", host = "aarch64-apple-darwin" }
+x86_64-apple-darwin = { runner = "macmini", host = "aarch64-apple-darwin" }
 
 # The commit each action in release.yml is pinned to, so a moved tag can't change a release.
 # Must match the `uses:` lines in release.yml, which is pinned by hand (allow-dirty above);
