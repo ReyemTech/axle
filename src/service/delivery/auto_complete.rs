@@ -22,7 +22,9 @@ use uuid::Uuid;
 
 use super::{DeliveryError, DeliveryService};
 use crate::delivery::github::api::{GqlPull, parse_time};
+use super::auto_merge::MergeView;
 use crate::delivery::github::findings::{is_codex, is_review_request};
+use crate::delivery::github::review_sources::{self, ReviewPolicy, ReviewProof};
 use crate::domain::{
     Actor, CiState, DeliveryStage, PrState, Task, TaskEvent, TaskEventKind, TaskPr, TaskStatus,
     WakeTrigger,
@@ -32,16 +34,22 @@ use crate::service::tasks::TaskError;
 use crate::store::{CompleteRequest, LeaseUpdate, TransitionRequest, completes_into_delivering};
 
 /// What one GraphQL read says of a PR's review state, reduced to what the rules need.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Verdict {
     pub head_sha: String,
     pub open: bool,
     pub draft: bool,
     /// GitHub says the PR conflicts with its base (`UNKNOWN` is not a conflict).
     pub conflicting: bool,
-    /// A review on the head by someone other than the PR's author, or a bot's receipt for a
-    /// clean round on it (a carried-forward review is the caller's, see `pr_clean`).
+    /// `!proofs.is_empty()`: a qualifying reviewer's review or Codex receipt is on the head
+    /// (`review_sources`; a carried-over review is the caller's, see `reviewed_on_head`).
     pub reviewed_on_head: bool,
+    /// The proofs on the head (`review_sources::proofs`).
+    pub proofs: Vec<ReviewProof>,
+    /// The proofs on other heads, which may carry over (`review_sources::effective`).
+    pub prior_proofs: Vec<ReviewProof>,
+    /// GitHub's own view of whether the PR can merge, for `delivery.auto_merge`.
+    pub github: MergeView,
     /// Codex's review rounds as this read shows them, oldest first.
     pub codex_rounds: Vec<CodexRound>,
     /// Someone (not a bot) asked for a review after Codex's last round: Codex has not
@@ -57,7 +65,7 @@ pub struct Verdict {
 }
 
 /// One commit Codex reviewed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodexRound {
     /// Lowercase; a receipt may give a prefix.
     pub sha: String,
@@ -117,24 +125,20 @@ impl Verdict {
     }
 }
 
-/// The verdict of `p`.
+/// The verdict of `p` under the default review policy (no allow-list, no agent accounts).
 pub fn verdict(p: &GqlPull) -> Verdict {
+    verdict_with(p, &ReviewPolicy::default())
+}
+
+/// The verdict of `p`: who may prove a review round is `policy`'s (`review_sources`).
+pub fn verdict_with(p: &GqlPull, policy: &ReviewPolicy) -> Verdict {
     use std::collections::HashMap;
     let head = p.head_ref_oid.to_ascii_lowercase();
-    let author = p.author.as_ref().map(|a| a.login.as_str());
-    let reviewed_by_review = p.reviews.nodes.iter().any(|r| {
-        let who = r.author.as_ref().map(|a| a.login.as_str());
-        matches!(r.state.as_str(), "APPROVED" | "COMMENTED")
-            && who.is_some()
-            && who != author
-            && r.commit
-                .as_ref()
-                .is_some_and(|c| c.oid.eq_ignore_ascii_case(&head))
-    });
+    let (proofs, prior_proofs): (Vec<ReviewProof>, Vec<ReviewProof>) =
+        review_sources::proofs(p, policy)
+            .into_iter()
+            .partition(|r| r.on(&head));
     let rounds = codex_rounds(p);
-    let reviewed_by_receipt = rounds
-        .iter()
-        .any(|r| r.clean && head.starts_with(r.sha.as_str()));
     let last_at = rounds.iter().filter_map(|r| r.at).max();
     let is_bot = |c: &crate::delivery::github::api::GqlComment| {
         c.author
@@ -182,12 +186,29 @@ pub fn verdict(p: &GqlPull) -> Verdict {
                 .and_then(|c| parse_time(c.created_at.as_deref())),
         })
         .collect();
+    let github = MergeView {
+        merge_state: p.merge_state_status.clone(),
+        review_decision: p.review_decision.clone(),
+        title: p.title.clone(),
+        paths: p
+            .files
+            .as_ref()
+            .filter(|f| f.nodes.len() as i64 >= f.total_count)
+            .map(|f| f.nodes.iter().map(|n| n.path.clone()).collect()),
+        lines: p.additions.zip(p.deletions).map(|(a, d)| a + d),
+        merge_queue: p.is_merge_queue_enabled,
+        repo: p.repo.clone(),
+        base_sha: p.base_ref_oid.clone(),
+    };
     Verdict {
         head_sha: head,
         open: p.state == "OPEN",
         draft: p.is_draft,
         conflicting: p.mergeable.as_deref() == Some("CONFLICTING"),
-        reviewed_on_head: reviewed_by_review || reviewed_by_receipt,
+        reviewed_on_head: !proofs.is_empty(),
+        proofs,
+        prior_proofs,
+        github,
         codex_rounds: rounds,
         request_pending,
         cap_marker,
@@ -333,16 +354,24 @@ pub enum StackVerdict {
     Pending(Option<i64>),
 }
 
-/// Whether `pr`'s head counts as reviewed by `v` (read on that head): a review or a clean
-/// round's receipt on it, or a review Axle carried forward to it after a rebase-only push
-/// (`ReviewMarks::diff_head`), and no review request on it still unanswered (one Axle
-/// posted, or anyone's after Codex's last round).
+/// The proofs that count for `v`'s head on `pr`: those on it, and those on an earlier head
+/// with the identical diff (`review_sources::effective`).
+pub fn head_proofs(pr: &TaskPr, v: &Verdict) -> Vec<ReviewProof> {
+    let mut all = v.proofs.clone();
+    all.extend(v.prior_proofs.iter().cloned());
+    review_sources::effective(&all, &v.head_sha, &pr.review_marks)
+}
+
+/// Whether `pr`'s head counts as reviewed by `v` (read on that head): a qualifying review or
+/// a clean round's receipt on it, or one on an earlier head with the same diff
+/// (`head_proofs`), and no review request on it still unanswered (one Axle posted, or
+/// anyone's after Codex's last round).
 pub fn reviewed_on_head(pr: &TaskPr, v: &Verdict) -> bool {
     let head = v.head_sha.as_str();
     let marks = &pr.review_marks;
     let same = |h: &Option<String>| h.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(head));
     let pending = (same(&marks.requested_head) && !v.codex_reviewed(head)) || v.request_pending;
-    !pending && (v.reviewed_on_head || same(&marks.diff_head))
+    !pending && (v.reviewed_on_head || !head_proofs(pr, v).is_empty())
 }
 
 /// Whether the open PR `pr` is clean by `v`: read on the head whose CI Axle read, CI
@@ -811,8 +840,16 @@ mod tests {
 
     use serde_json::Value;
 
+    /// A review by a GitHub App (`Bot`).
     fn review(who: &str, state: &str, sha: &str) -> Value {
-        json!({ "state": state, "author": { "login": who }, "commit": { "oid": sha } })
+        json!({ "state": state, "author": { "__typename": "Bot", "login": who },
+                "commit": { "oid": sha } })
+    }
+
+    /// A review by a user with `assoc` to the repository.
+    fn user_review(who: &str, assoc: &str, state: &str, sha: &str) -> Value {
+        json!({ "state": state, "authorAssociation": assoc,
+                "author": { "__typename": "User", "login": who }, "commit": { "oid": sha } })
     }
 
     fn thread(resolved: bool, outdated: bool, at: &str) -> Value {
@@ -845,6 +882,53 @@ mod tests {
             false,
         ));
         assert!(!v.clean());
+    }
+
+    #[test]
+    fn only_a_qualifying_reviewer_counts() {
+        // Write access counts; a drive-by account, or one named like Codex, does not.
+        let member = verdict(&pull(
+            json!([user_review("alice", "MEMBER", "APPROVED", HEAD)]),
+            json!([]),
+            json!([]),
+            false,
+        ));
+        assert!(member.reviewed_on_head && member.proofs.len() == 1);
+        for who in [
+            user_review("stranger", "NONE", "APPROVED", HEAD),
+            user_review("my-codex", "CONTRIBUTOR", "COMMENTED", HEAD),
+            review("github-actions", "APPROVED", HEAD),
+            user_review("agent", "OWNER", "APPROVED", HEAD),
+        ] {
+            let v = verdict(&pull(json!([who]), json!([]), json!([]), false));
+            assert!(!v.reviewed_on_head, "{v:?}");
+        }
+        // An agent account named in the policy never counts.
+        let p = pull(
+            json!([review("agent-app", "APPROVED", HEAD)]),
+            json!([]),
+            json!([]),
+            false,
+        );
+        let policy = ReviewPolicy {
+            agent_identity: vec!["agent-app".into()],
+            ..ReviewPolicy::default()
+        };
+        assert!(verdict(&p).reviewed_on_head);
+        assert!(!verdict_with(&p, &policy).reviewed_on_head);
+        // A review of an older head is a prior proof, carried only with the same diff.
+        let old = verdict(&pull(
+            json!([review("coderabbitai", "APPROVED", "e2c79055aaaa")]),
+            json!([]),
+            json!([]),
+            false,
+        ));
+        assert!(!old.reviewed_on_head && old.prior_proofs.len() == 1);
+        let mut pr = pr(12, PrState::Open, CiState::Passing);
+        assert!(!reviewed_on_head(&pr, &old));
+        pr.review_marks.diff_head = Some(HEAD.into());
+        pr.review_marks.diff_heads = vec!["e2c79055aaaa".into(), HEAD.into()];
+        assert!(reviewed_on_head(&pr, &old));
     }
 
     #[test]

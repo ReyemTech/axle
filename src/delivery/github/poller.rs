@@ -3322,6 +3322,7 @@ mod tests {
             codex_rounds: Vec::new(),
             request_pending: false,
             cap_marker: false,
+            ..Verdict::default()
         };
         let entry = (verdict_read_key(&pr), v.clone(), t0);
         let minutes = |m: i64| t0 + time::Duration::minutes(m);

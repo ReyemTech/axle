@@ -1142,7 +1142,13 @@ pub struct ReviewMarks {
     /// carried forward to after a rebase-only push.
     pub diff_head: Option<String>,
     pub diff_hash: Option<String>,
+    /// Every head known to share `diff_hash` (lowercase, oldest first, at most
+    /// `MAX_DIFF_HEADS`): a review on any of them carries over to `diff_head`.
+    pub diff_heads: Vec<String>,
 }
+
+/// The most heads `ReviewMarks::diff_heads` keeps.
+pub const MAX_DIFF_HEADS: usize = 20;
 
 impl ReviewMarks {
     /// Whether Codex reviewed `sha` (a stored prefix of it counts, and the other way round).

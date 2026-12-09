@@ -136,7 +136,12 @@ pub enum ReviewMark {
     CapUnnoted,
     /// The patch hash of `head` (the last reviewed head, or one a review is carried forward
     /// to): only while the PR is open at `head` and the stored one differs.
-    Diff { head: String, hash: String },
+    /// `heads` is the new `review_diff_heads` (every head known to share `hash`).
+    Diff {
+        head: String,
+        hash: String,
+        heads: Vec<String>,
+    },
 }
 
 /// A guarded write of one `ReviewMark` on `task`'s linked PR `number`, with the thread note

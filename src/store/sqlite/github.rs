@@ -554,9 +554,10 @@ impl SqliteStore {
                 .execute(&mut *tx)
                 .await?
             }
-            ReviewMark::Diff { head, hash } => {
+            ReviewMark::Diff { head, hash, heads } => {
                 sqlx::query(
-                    "UPDATE task_prs SET review_diff_head = ?4, review_diff_hash = ?5
+                    "UPDATE task_prs SET review_diff_head = ?4, review_diff_hash = ?5,
+                            review_diff_heads = ?6
                       WHERE scope_id = ?1 AND task_id = ?2 AND number = ?3 AND state = 'open' AND head_sha = ?4
                         AND (review_diff_head IS NOT ?4 OR review_diff_hash IS NOT ?5)",
                 )
@@ -565,6 +566,7 @@ impl SqliteStore {
                 .bind(w.number)
                 .bind(head)
                 .bind(hash)
+                .bind(heads.join(" "))
                 .execute(&mut *tx)
                 .await?
             }

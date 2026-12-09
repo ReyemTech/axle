@@ -217,15 +217,30 @@ pub struct CompareResult {
     pub behind_by: u64,
 }
 
-/// The GraphQL read of one PR's review state (`GithubClient::pr_review_state`): what
-/// `delivery.auto_complete_on_clean_pr` decides from. GraphQL is needed because the REST API
-/// does not say whether a review thread is resolved.
-pub const REVIEW_STATE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
+/// The GraphQL read of one PR's review state, with `$queue` where the PR's
+/// `isMergeQueueEnabled` goes (left out for GitHub Enterprise Server, which may not know it).
+macro_rules! review_state_query {
+    ($queue:literal) => {
+        concat!(
+            "query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
+    mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed autoMergeAllowed
+    viewerDefaultMergeMethod
     pullRequest(number: $number) {
-      state isDraft mergeable headRefOid author { login }
+      state isDraft mergeable mergeStateStatus reviewDecision headRefOid baseRefOid title
+      additions deletions ",
+            $queue,
+            "
+      author { __typename login }
+      files(first: 100) { totalCount nodes { path } }
+      commits(last: 20) {
+        nodes { commit { author { user { login } } committer { user { login } } } }
+      }
       reviews(last: 100) {
-        nodes { state author { login } commit { oid } submittedAt comments { totalCount } }
+        nodes {
+          state authorAssociation author { __typename login } commit { oid } submittedAt
+          comments { totalCount }
+        }
       }
       comments(last: 50) { nodes { author { __typename login } body createdAt } }
       reviewThreads(first: 100) {
@@ -234,7 +249,20 @@ pub const REVIEW_STATE_QUERY: &str = "query($owner: String!, $name: String!, $nu
       }
     }
   }
-}";
+}"
+        )
+    };
+}
+
+/// The GraphQL read of one PR's review state (`GithubClient::pr_review_state`): what
+/// `delivery.auto_complete_on_clean_pr` and the auto-merge gate decide from, with the
+/// repository's merge settings. GraphQL is needed because the REST API does not say whether a
+/// review thread is resolved.
+pub const REVIEW_STATE_QUERY: &str = review_state_query!("isMergeQueueEnabled");
+
+/// `REVIEW_STATE_QUERY` for GitHub Enterprise Server: without `isMergeQueueEnabled`, which
+/// older servers reject (the merge path asks `MERGE_QUEUE_QUERY` there instead).
+pub const REVIEW_STATE_QUERY_GHES: &str = review_state_query!("");
 
 /// A further page of one PR's review threads, after `REVIEW_STATE_QUERY`'s first 100.
 pub const REVIEW_THREADS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, \
@@ -396,6 +424,26 @@ pub struct GqlData {
 #[serde(rename_all = "camelCase")]
 pub struct GqlRepository {
     pub pull_request: Option<GqlPull>,
+    #[serde(flatten)]
+    pub merge: RepoMergeSettings,
+}
+
+/// The repository's merge settings as GraphQL reports them (`None`: not said, for a token
+/// that may not read them, or an older server).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoMergeSettings {
+    #[serde(default)]
+    pub merge_commit_allowed: Option<bool>,
+    #[serde(default)]
+    pub squash_merge_allowed: Option<bool>,
+    #[serde(default)]
+    pub rebase_merge_allowed: Option<bool>,
+    #[serde(default)]
+    pub auto_merge_allowed: Option<bool>,
+    /// `MERGE`, `SQUASH` or `REBASE`: the method the reader's merge button offers first.
+    #[serde(default)]
+    pub viewer_default_merge_method: Option<String>,
 }
 
 /// One PR's review state as GraphQL reports it.
@@ -414,6 +462,68 @@ pub struct GqlPull {
     pub reviews: GqlNodes<GqlReview>,
     pub comments: GqlNodes<GqlComment>,
     pub review_threads: GqlThreads,
+    /// `CLEAN`, `BLOCKED`, `BEHIND`, `UNSTABLE`, `DIRTY`, `HAS_HOOKS`, `DRAFT` or `UNKNOWN`:
+    /// whether GitHub's own rules let the PR merge now.
+    #[serde(default)]
+    pub merge_state_status: Option<String>,
+    /// `APPROVED`, `CHANGES_REQUESTED` or `REVIEW_REQUIRED` (`None`: no review is required).
+    #[serde(default)]
+    pub review_decision: Option<String>,
+    #[serde(default)]
+    pub base_ref_oid: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub additions: Option<i64>,
+    #[serde(default)]
+    pub deletions: Option<i64>,
+    /// Whether the base branch merges through a queue (`None`: not asked, on GHES).
+    #[serde(default)]
+    pub is_merge_queue_enabled: Option<bool>,
+    /// The first 100 changed paths (`None` when GitHub left them out).
+    #[serde(default)]
+    pub files: Option<GqlFiles>,
+    /// The last 20 commits, with the GitHub users who wrote and committed them.
+    #[serde(default)]
+    pub commits: Option<GqlNodes<GqlPrCommit>>,
+    /// The repository's merge settings, copied in from the enclosing `repository` by
+    /// `GithubClient::pr_review_state`.
+    #[serde(skip)]
+    pub repo: RepoMergeSettings,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GqlFiles {
+    pub total_count: i64,
+    #[serde(default = "Vec::new")]
+    pub nodes: Vec<GqlFile>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlFile {
+    pub path: String,
+}
+
+/// One of the PR's commits.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlPrCommit {
+    pub commit: GqlCommitPeople,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlCommitPeople {
+    #[serde(default)]
+    pub author: Option<GqlGitActor>,
+    #[serde(default)]
+    pub committer: Option<GqlGitActor>,
+}
+
+/// A git author or committer, with the GitHub user it maps to (`None`: no account).
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlGitActor {
+    #[serde(default)]
+    pub user: Option<User>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -422,7 +532,7 @@ pub struct GqlNodes<T> {
     pub nodes: Vec<T>,
 }
 
-/// A login, and for an issue comment's author whether it is a `Bot`.
+/// A login, and whether it is a `Bot` (a GitHub App), a `User`, …
 #[derive(Debug, Clone, Deserialize)]
 pub struct GqlActor {
     #[serde(rename = "__typename", default)]
@@ -435,6 +545,9 @@ pub struct GqlReview {
     /// `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED` or `PENDING`.
     pub state: String,
     pub author: Option<GqlActor>,
+    /// `OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, `NONE`, … (`None`: not said).
+    #[serde(default, rename = "authorAssociation")]
+    pub author_association: Option<String>,
     /// The commit the review was left on.
     pub commit: Option<GqlCommit>,
     #[serde(default, rename = "submittedAt")]

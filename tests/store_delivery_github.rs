@@ -954,6 +954,7 @@ store_matrix!(
         let diff = |head: &str, hash: &str| ReviewMark::Diff {
             head: head.into(),
             hash: hash.into(),
+            heads: vec!["0ld1".into(), head.into()],
         };
         assert!(
             !store
@@ -983,6 +984,7 @@ store_matrix!(
             ),
             (Some("aa11"), Some("h1"))
         );
+        assert_eq!(now.review_marks.diff_heads, ["0ld1", "aa11"]);
         // Another task's PR of the same number is never touched.
         let other = g.linked(13).await;
         assert!(

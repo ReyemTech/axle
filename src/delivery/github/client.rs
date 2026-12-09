@@ -16,7 +16,7 @@ use super::api::{
     AsyncMergeResponse, CompareResult, ENQUEUE_PULL_REQUEST, GqlEnqueueResponse, GqlError,
     GqlMergeQueueEntryResponse, GqlMergeQueueResponse, GqlPull, GqlResponse, GqlThreads,
     GqlThreadsResponse, MERGE_QUEUE_ENTRY_QUERY, MERGE_QUEUE_QUERY, MergeQueueEntry, MergeResult,
-    REVIEW_STATE_QUERY, REVIEW_THREADS_QUERY,
+    REVIEW_STATE_QUERY, REVIEW_STATE_QUERY_GHES, REVIEW_THREADS_QUERY,
 };
 use super::credentials::{GithubCredentials, TokenPurpose};
 use crate::clock::Clock;
@@ -494,14 +494,20 @@ impl GithubClient {
             .graphql(
                 repo,
                 TokenPurpose::Read,
-                REVIEW_STATE_QUERY,
+                if self.is_github_enterprise_server() {
+                    REVIEW_STATE_QUERY_GHES
+                } else {
+                    REVIEW_STATE_QUERY
+                },
                 serde_json::json!({ "owner": repo.owner, "name": repo.name, "number": number }),
             )
             .await?;
-        Ok(body
-            .data
-            .and_then(|d| d.repository)
-            .and_then(|r| r.pull_request))
+        Ok(body.data.and_then(|d| d.repository).and_then(|r| {
+            r.pull_request.map(|mut p| {
+                p.repo = r.merge;
+                p
+            })
+        }))
     }
 
     /// The page of PR `number`'s review threads after cursor `after`

@@ -519,9 +519,10 @@ impl PostgresStore {
                 .execute(&mut *tx)
                 .await?
             }
-            ReviewMark::Diff { head, hash } => {
+            ReviewMark::Diff { head, hash, heads } => {
                 sqlx::query(
-                    "UPDATE task_prs SET review_diff_head = $3, review_diff_hash = $4
+                    "UPDATE task_prs SET review_diff_head = $3, review_diff_hash = $4,
+                            review_diff_heads = $5
                       WHERE task_id = $1 AND number = $2 AND state = 'open' AND head_sha = $3
                         AND (review_diff_head IS DISTINCT FROM $3
                              OR review_diff_hash IS DISTINCT FROM $4)",
@@ -530,6 +531,7 @@ impl PostgresStore {
                 .bind(w.number)
                 .bind(head)
                 .bind(hash)
+                .bind(heads.join(" "))
                 .execute(&mut *tx)
                 .await?
             }

@@ -28,7 +28,9 @@ use super::{DeliveryError, DeliveryService};
 use crate::delivery::github::api::PrFile;
 use crate::delivery::github::client::GithubClient;
 use crate::delivery::links::RepoRef;
-use crate::domain::{CiState, PrState, Task, TaskPr, WakeTrigger, merge_commits};
+use crate::domain::{
+    CiState, MAX_DIFF_HEADS, PrState, ReviewMarks, Task, TaskPr, WakeTrigger, merge_commits,
+};
 use crate::store::{ReviewMark, ReviewMarkWrite};
 
 /// The hidden marker in Axle's `@codex review` comments.
@@ -79,21 +81,28 @@ pub fn decide(pr: &TaskPr, v: &Verdict, max_rounds: i64) -> RoundAction {
         return RoundAction::Nothing;
     }
     let marks = &pr.review_marks;
-    if v.codex_reviewed(head) || marks.codex_reviewed(head) {
+    // Reviewed on the head: by Codex, or by any qualifying reviewer (`Verdict::proofs`),
+    // whose review a later push with the same patch carries over.
+    if v.codex_reviewed(head) || marks.codex_reviewed(head) || !v.proofs.is_empty() {
         return if same(marks.diff_head.as_deref(), head) {
             RoundAction::Nothing
         } else {
             RoundAction::RecordDiff
         };
     }
-    let Some(last) = v.last_round() else {
-        // Codex has not reviewed anything yet: round 1 is its own.
-        return RoundAction::Nothing;
-    };
     if same(marks.diff_head.as_deref(), head) {
         // Carried forward to this head already.
         return RoundAction::Nothing;
     }
+    let Some(last) = v.last_round() else {
+        // Codex has not reviewed anything yet: round 1 is its own. Another reviewer's review
+        // of an earlier head may still carry over.
+        return if marks.diff_hash.is_some() {
+            RoundAction::Carry
+        } else {
+            RoundAction::Nothing
+        };
+    };
     if last.clean
         || !v.threads_settled()
         || same(marks.requested_head.as_deref(), head)
@@ -115,6 +124,22 @@ pub fn decide(pr: &TaskPr, v: &Verdict, max_rounds: i64) -> RoundAction {
         }
     } else {
         RoundAction::Request { rounds: rounds + 1 }
+    }
+}
+
+/// `decide` for a PR whose task is not asking for review rounds (a delivering task under
+/// `delivery.auto_merge`): only records a reviewed head's patch hash or carries an earlier
+/// review over to a head with the same patch, never requests a round or caps.
+pub fn decide_diff(pr: &TaskPr, v: &Verdict) -> RoundAction {
+    match decide(pr, v, i64::MAX) {
+        RoundAction::RecordDiff => RoundAction::RecordDiff,
+        RoundAction::Carry => RoundAction::Carry,
+        RoundAction::Request { .. } | RoundAction::Cap { .. }
+            if pr.review_marks.diff_hash.is_some() =>
+        {
+            RoundAction::Carry
+        }
+        _ => RoundAction::Nothing,
     }
 }
 
@@ -160,6 +185,30 @@ pub fn patch_hash(digests: &[String]) -> Option<String> {
         h.update(b"\n");
     }
     Some(hex(&h.finalize()))
+}
+
+/// `marks.diff_heads` once `head`'s patch hash `hash` is stored: `head` joins the heads of
+/// the same hash (the stored `diff_head` among them, for a row written before the list
+/// existed), or starts a new list for a new hash. The newest `MAX_DIFF_HEADS` are kept.
+pub fn diff_heads(marks: &ReviewMarks, head: &str, hash: &str) -> Vec<String> {
+    let mut heads: Vec<String> = if marks.diff_hash.as_deref() == Some(hash) {
+        marks
+            .diff_heads
+            .iter()
+            .chain(marks.diff_head.as_ref())
+            .map(|h| h.to_ascii_lowercase())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    heads.push(head.to_ascii_lowercase());
+    let mut out: Vec<String> = Vec::new();
+    for h in heads {
+        out.retain(|o| *o != h);
+        out.push(h);
+    }
+    let cut = out.len().saturating_sub(MAX_DIFF_HEADS);
+    out.split_off(cut)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -333,8 +382,10 @@ impl DeliveryService {
         Ok(told)
     }
 
-    /// Stores `hash` as the patch hash of `head` of `task`'s PR `pr`: the head Codex reviewed,
-    /// or one its last review is carried forward to (a rebase-only push). Whether it changed.
+    /// Stores `hash` as the patch hash of `head` of `task`'s PR `pr`: a head reviewed there,
+    /// or one its last review is carried forward to (a rebase-only push). The heads known to
+    /// share the hash (`ReviewMarks::diff_heads`) gain `head`; a new hash starts them again.
+    /// Whether it changed.
     pub async fn set_review_diff(
         &self,
         task: &Task,
@@ -353,6 +404,7 @@ impl DeliveryService {
                 mark: ReviewMark::Diff {
                     head: head.to_string(),
                     hash: hash.to_string(),
+                    heads: diff_heads(&pr.review_marks, head, hash),
                 },
                 note: None,
             })
@@ -429,6 +481,7 @@ mod tests {
                 .collect(),
             request_pending: false,
             cap_marker: false,
+            ..Verdict::default()
         }
     }
 

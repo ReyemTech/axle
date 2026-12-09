@@ -11,6 +11,7 @@ pub mod contain;
 pub mod credentials;
 pub mod findings;
 pub mod poller;
+pub mod review_sources;
 
 use std::time::Duration;
 
