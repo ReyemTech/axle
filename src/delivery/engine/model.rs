@@ -123,7 +123,7 @@ pub struct ChangeRequest {
     pub files_complete: bool,
     pub patch_hash: Option<String>,
     pub merge_commit_sha: Option<String>,
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "time::serde::rfc3339::option")]
     pub merged_at: Option<OffsetDateTime>,
     pub merge_method: Option<MergeMethod>,
 }
@@ -183,7 +183,7 @@ pub struct Review {
     pub access: Access,
     pub verdict: Verdict,
     pub head_sha: Option<String>,
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "time::serde::rfc3339::option")]
     pub submitted_at: Option<OffsetDateTime>,
 }
 
@@ -480,6 +480,19 @@ mod tests {
             (Access::None, "none", Access::None.as_str()),
             (Access::Unknown, "unknown", Access::Unknown.as_str()),
         ]);
+    }
+
+    #[test]
+    fn absent_optional_timestamps_decode_as_none() {
+        let mut json = snapshot().to_json();
+        json["change"].as_object_mut().unwrap().remove("merged_at");
+        json["reviews"]["items"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("submitted_at");
+        let back: PrSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(back.change.merged_at, None);
+        assert_eq!(back.reviews.items[0].submitted_at, None);
     }
 
     #[test]
