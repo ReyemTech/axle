@@ -4,12 +4,14 @@
 //! `merge_gate` is pure and lists every `Blocker` that holds: Axle's own rules (proven review
 //! rounds, CI, threads, the stack, the review cap, migrations, the project's class) **and**
 //! GitHub's (`mergeStateStatus`, the merge methods the repository allows). Axle never
-//! bypasses GitHub: a `BLOCKED`, `DIRTY` or `BEHIND` PR is reported with its reason and left
-//! to the owner. `decide` turns the list into what to do now.
+//! bypasses GitHub: a `BLOCKED` or `DIRTY` PR is reported with its reason and left to the
+//! owner. `decide` turns the list into what to do now: merge, ask GitHub to update a branch
+//! that is only behind (`delivery.update_branch`), turn GitHub's own auto-merge on while
+//! required checks run (`delivery.native_auto_merge`), or wait.
 
 use super::auto_complete::Verdict;
 use crate::delivery::github::api::{RepoMergeSettings, Repository};
-use crate::delivery::github::client::MergeMethod;
+use crate::delivery::github::client::{MergeMethod, UpdateMethod};
 use crate::delivery::github::review_sources::{ReviewProof, reviewers};
 use crate::domain::{CiState, PrState, TaskPr};
 use crate::settings::Effective;
@@ -32,6 +34,8 @@ pub struct MergeView {
     pub merge_queue: Option<bool>,
     pub repo: RepoMergeSettings,
     pub base_sha: Option<String>,
+    /// The PR's GraphQL node id, for the branch-update and auto-merge mutations.
+    pub node_id: Option<String>,
 }
 
 /// The project's auto-merge settings, read together.
@@ -47,6 +51,12 @@ pub struct GatePolicy {
     pub merge_method: &'static str,
     /// `review.source`: `either`, `github` or `local`.
     pub source: &'static str,
+    /// `delivery.auto_merge_max_lines`: the `small` class's limit.
+    pub max_lines: i64,
+    /// `delivery.update_branch`: `auto`, `rebase`, `merge` or `off`.
+    pub update_branch: &'static str,
+    /// `delivery.native_auto_merge`: `off` or `auto`.
+    pub native: &'static str,
 }
 
 impl GatePolicy {
@@ -57,6 +67,21 @@ impl GatePolicy {
             min_rounds: e.review_min_rounds(),
             merge_method: e.merge_method(),
             source: e.review_source(),
+            max_lines: e.auto_merge_max_lines(),
+            update_branch: e.update_branch(),
+            native: e.native_auto_merge(),
+        }
+    }
+
+    /// How a branch behind its base is updated (`None`: it is not). `auto` rebases: the
+    /// project's rule is to rebase onto the base and never merge it in, which also suits a
+    /// repository that requires linear history or allows no merge commits; `merge` only when
+    /// chosen.
+    pub fn update_method(&self) -> Option<UpdateMethod> {
+        match self.update_branch {
+            "off" => None,
+            "merge" => Some(UpdateMethod::Merge),
+            _ => Some(UpdateMethod::Rebase),
         }
     }
 
@@ -77,6 +102,43 @@ pub struct GateInput<'a> {
     pub proofs: &'a [ReviewProof],
     /// The PR below it in the stack has not merged yet: its number, when known.
     pub parent_unmerged: Option<Option<i64>>,
+    /// What the owner and auto-merge itself recorded on the PR for its head.
+    pub actions: PrActions,
+}
+
+/// What the owner and auto-merge itself recorded on one PR, as it bears on the current head
+/// (`store::AutoMergeRow`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrActions {
+    /// The owner paused auto-merge for the PR.
+    pub paused: bool,
+    /// Axle asked GitHub to update the branch at this head.
+    pub update_asked: bool,
+    /// Why that update failed.
+    pub update_error: Option<String>,
+    /// GitHub's own auto-merge was turned on at this head (and GitHub did not refuse).
+    pub native_on: bool,
+    /// Axle tried to turn GitHub's auto-merge on at this head (once per head; after a
+    /// refusal Axle merges by itself).
+    pub native_tried: bool,
+    /// GitHub refused Axle's merge token at this head, and why.
+    pub denied: Option<String>,
+}
+
+impl PrActions {
+    /// `row`'s actions as they bear on `head`.
+    pub fn at(row: &crate::store::AutoMergeRow, head: &str) -> Self {
+        let on = |h: &Option<String>| h.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(head));
+        let update_asked = on(&row.update_head);
+        Self {
+            paused: row.paused,
+            update_asked,
+            update_error: row.update_error.clone().filter(|_| update_asked),
+            native_on: on(&row.native_head) && row.native_error.is_none(),
+            native_tried: on(&row.native_head),
+            denied: row.denied.clone().filter(|_| on(&row.denied_head)),
+        }
+    }
 }
 
 /// One reason the poller did not auto-merge a PR.
@@ -86,8 +148,17 @@ pub enum Blocker {
     Off,
     /// The PR is outside `docs_test_ci`.
     OutsideDocsTestCi,
-    /// `small` is not built yet (step 2 of the design).
-    SmallNotYet,
+    /// The PR is larger than the `small` class allows.
+    TooLarge {
+        lines: i64,
+        max: i64,
+    },
+    /// GitHub did not say how many lines the PR changes.
+    LinesUnknown,
+    /// The owner paused auto-merge for this PR.
+    Paused,
+    /// GitHub refused Axle's merge token on this head: Axle stops trying it.
+    TokenRights(String),
     NotOpen,
     Draft,
     /// The review state was read on another head than the stored one.
@@ -119,8 +190,20 @@ pub enum Blocker {
     NoMethod,
     /// GitHub's `BLOCKED`, with why.
     GithubBlocked(&'static str),
+    /// GitHub's `BLOCKED` by branch rules Axle cannot name (required checks still running,
+    /// code owners, another rule).
+    GithubRules,
     GithubDirty,
-    GithubBehind,
+    /// GitHub's `BEHIND`; `updates`: `delivery.update_branch` is on.
+    GithubBehind {
+        updates: bool,
+    },
+    /// Axle asked GitHub to update the branch at this head and waits for the new head.
+    Updating,
+    /// The branch update Axle asked on this head failed.
+    UpdateFailed(String),
+    /// GitHub's own auto-merge is on for this head: GitHub merges it.
+    NativeOn,
     GithubUnstable,
     GithubDraft,
     GithubUnknown,
@@ -134,9 +217,20 @@ impl Blocker {
             Self::OutsideDocsTestCi => "Auto-merge takes only docs, tests and CI changes here, \
                                         and this PR changes other files."
                 .into(),
-            Self::SmallNotYet => "Auto-merge by size (small) is not available yet; merge it \
-                                  yourself or choose another class."
+            Self::TooLarge { lines, max } => format!(
+                "The PR changes {lines} lines, more than the {max} auto-merge takes as a small \
+                 change (delivery.auto_merge_max_lines)."
+            ),
+            Self::LinesUnknown => "GitHub did not say how many lines the PR changes, so Axle \
+                                   cannot tell whether it is small."
                 .into(),
+            Self::Paused => "Auto-merge is paused for this PR; press Resume auto-merge to let \
+                             Axle merge it."
+                .into(),
+            Self::TokenRights(why) => format!(
+                "Axle's merge token can't merge here: {why}. Axle does not try this head again; \
+                 merge it yourself or fix the token's rights and push."
+            ),
             Self::NotOpen => "The PR is not open.".into(),
             Self::Draft => "The PR is a draft.".into(),
             Self::StaleRead => "The PR's head moved since its review state was read.".into(),
@@ -179,10 +273,30 @@ impl Blocker {
             ),
             Self::NoMethod => "The repository allows no merge method Axle can use.".into(),
             Self::GithubBlocked(why) => format!("GitHub blocks the merge: {why}"),
+            Self::GithubRules => "GitHub blocks the merge: branch rules hold it (required \
+                                  checks, code owners or another rule); merge it on GitHub \
+                                  once they pass."
+                .into(),
             Self::GithubDirty => "GitHub: the PR has merge conflicts with its base.".into(),
-            Self::GithubBehind => "GitHub: the PR is behind its base and the repository \
-                                   requires branches to be up to date (Axle does not update \
-                                   branches yet)."
+            Self::GithubBehind { updates: true } => "GitHub: the PR is behind its base and the \
+                                                     repository requires branches to be up to \
+                                                     date; Axle updates it once nothing else \
+                                                     blocks."
+                .into(),
+            Self::GithubBehind { updates: false } => "GitHub: the PR is behind its base and the \
+                                                      repository requires branches to be up \
+                                                      to date; branch updates are off \
+                                                      (delivery.update_branch)."
+                .into(),
+            Self::Updating => "Axle asked GitHub to update the branch with its base; waiting \
+                               for the new head."
+                .into(),
+            Self::UpdateFailed(why) => format!(
+                "Axle could not update the branch with its base: {why}. The task's owner was \
+                 told; Axle tries again after the next push."
+            ),
+            Self::NativeOn => "GitHub's auto-merge is on for this head: GitHub merges it once \
+                               its required checks pass."
                 .into(),
             Self::GithubUnstable => {
                 "GitHub reports checks on the head that are not passing.".into()
@@ -199,6 +313,11 @@ impl Blocker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoMergeDecision {
     Merge,
+    /// Only GitHub's `BEHIND` holds it: ask GitHub to update the branch (once per head).
+    UpdateBranch(UpdateMethod),
+    /// Only required checks still running hold it, and the repository allows auto-merge:
+    /// turn GitHub's own auto-merge on with this method (once per head).
+    EnableNative(MergeMethod),
     Blocked(Vec<Blocker>),
     /// Only reviews are missing and the project wants Axle's local reviewer now
     /// (`review.source`). Acted on by the local reviewer (step 4 of the design); until
@@ -325,9 +444,21 @@ pub fn merge_gate(policy: &GatePolicy, input: &GateInput<'_>) -> Vec<Blocker> {
         "docs_test_ci" if in_docs_test_ci(view) == Some(false) => {
             out.push(Blocker::OutsideDocsTestCi)
         }
-        // TODO(AM 2/5): the `small` class (delivery.auto_merge_max_lines).
-        "small" => out.push(Blocker::SmallNotYet),
+        "small" => match view.lines {
+            None => out.push(Blocker::LinesUnknown),
+            Some(lines) if lines > policy.max_lines => out.push(Blocker::TooLarge {
+                lines,
+                max: policy.max_lines,
+            }),
+            Some(_) => {}
+        },
         _ => {}
+    }
+    if input.actions.paused {
+        out.push(Blocker::Paused);
+    }
+    if let Some(why) = &input.actions.denied {
+        out.push(Blocker::TokenRights(why.clone()));
     }
     if pr.state != PrState::Open || !v.open {
         out.push(Blocker::NotOpen);
@@ -432,18 +563,58 @@ pub fn merge_gate(policy: &GatePolicy, input: &GateInput<'_>) -> Vec<Blocker> {
             )),
             // A queue takes a PR its branch rules hold for the queue's own checks.
             _ if view.merge_queue == Some(true) => {}
-            _ => out.push(Blocker::GithubBlocked(
-                "branch rules hold the merge (required checks, code owners or another rule); \
-                 merge it on GitHub once they pass.",
-            )),
+            _ => out.push(Blocker::GithubRules),
         },
         Some("DIRTY") => out.push(Blocker::GithubDirty),
-        Some("BEHIND") => out.push(Blocker::GithubBehind),
+        Some("BEHIND") => out.push(match &input.actions {
+            a if a.update_asked && a.update_error.is_some() => {
+                Blocker::UpdateFailed(a.update_error.clone().unwrap_or_default())
+            }
+            a if a.update_asked => Blocker::Updating,
+            _ => Blocker::GithubBehind {
+                updates: policy.update_method().is_some(),
+            },
+        }),
         Some("UNSTABLE") => out.push(Blocker::GithubUnstable),
         Some("DRAFT") => out.push(Blocker::GithubDraft),
         _ => out.push(Blocker::GithubUnknown),
     }
+    if input.actions.native_on {
+        out.push(Blocker::NativeOn);
+    }
     out
+}
+
+/// The merge method to turn GitHub's auto-merge on with, when `blockers` are only required
+/// checks still running (Axle's CI word pending and GitHub's branch rules holding the merge),
+/// the repository allows auto-merge, no merge queue takes the PR and
+/// `delivery.native_auto_merge` is `auto`.
+fn native_method(
+    policy: &GatePolicy,
+    input: &GateInput<'_>,
+    blockers: &[Blocker],
+) -> Option<MergeMethod> {
+    let view = &input.verdict.github;
+    let only_checks = blockers.contains(&Blocker::Ci(CiState::Pending))
+        && blockers.contains(&Blocker::GithubRules)
+        && blockers
+            .iter()
+            .all(|b| matches!(b, Blocker::Ci(CiState::Pending) | Blocker::GithubRules));
+    if policy.native != "auto"
+        || input.actions.native_tried
+        || !only_checks
+        || view.repo.auto_merge_allowed != Some(true)
+        || view.merge_queue != Some(false)
+    {
+        return None;
+    }
+    methods(
+        &as_repository(&view.repo),
+        policy.merge_method,
+        view.repo.viewer_default_merge_method.as_deref(),
+    )
+    .into_iter()
+    .next()
 }
 
 /// What to do about the PR `input` under `policy`. `waited`: no GitHub review arrived within
@@ -452,6 +623,14 @@ pub fn decide(policy: &GatePolicy, input: &GateInput<'_>, waited: bool) -> AutoM
     let blockers = merge_gate(policy, input);
     if blockers.is_empty() {
         return AutoMergeDecision::Merge;
+    }
+    // Behind and nothing else: ask GitHub to bring the branch up to date.
+    if let ([Blocker::GithubBehind { .. }], Some(m)) = (blockers.as_slice(), policy.update_method())
+    {
+        return AutoMergeDecision::UpdateBranch(m);
+    }
+    if let Some(m) = native_method(policy, input, &blockers) {
+        return AutoMergeDecision::EnableNative(m);
     }
     let only_reviews = blockers
         .iter()
@@ -546,6 +725,7 @@ mod tests {
             head_sha: HEAD.into(),
             clean: true,
             at: None,
+            url: None,
         }
     }
 
@@ -556,6 +736,9 @@ mod tests {
             min_rounds: 1,
             merge_method: "auto",
             source: "either",
+            max_lines: 200,
+            update_branch: "auto",
+            native: "off",
         }
     }
 
@@ -567,6 +750,7 @@ mod tests {
                 verdict: v,
                 proofs,
                 parent_unmerged: None,
+                actions: PrActions::default(),
             },
         )
     }
@@ -624,10 +808,10 @@ mod tests {
         v.github.merge_queue = Some(true);
         assert!(gate(&policy("all"), &pr, &v, &proofs).is_empty());
         v.github.merge_queue = Some(false);
-        assert!(matches!(
-            gate(&policy("all"), &pr, &v, &proofs).as_slice(),
-            [Blocker::GithubBlocked(_)]
-        ));
+        assert_eq!(
+            gate(&policy("all"), &pr, &v, &proofs),
+            [Blocker::GithubRules]
+        );
     }
 
     #[test]
@@ -647,7 +831,7 @@ mod tests {
     fn behind_dirty_unstable_and_unknown_each_block() {
         let (pr, proofs) = (pr(), [proof("coderabbitai")]);
         for (state, want) in [
-            ("BEHIND", Blocker::GithubBehind),
+            ("BEHIND", Blocker::GithubBehind { updates: true }),
             ("DIRTY", Blocker::GithubDirty),
             ("UNSTABLE", Blocker::GithubUnstable),
             ("UNKNOWN", Blocker::GithubUnknown),
@@ -672,6 +856,7 @@ mod tests {
             verdict: &v,
             proofs: &proofs,
             parent_unmerged: parent,
+            actions: PrActions::default(),
         };
         assert!(merge_gate(&policy("all"), &input(None)).is_empty());
         assert_eq!(
@@ -786,10 +971,264 @@ mod tests {
             "web/src/app.test.ts".into(),
         ]);
         assert!(gate(&policy("docs_test_ci"), &pr, &v, &proofs).is_empty());
+    }
+
+    #[test]
+    fn small_counts_added_plus_deleted_lines() {
+        let (pr, proofs) = (pr(), [proof("coderabbitai")]);
+        let mut v = verdict();
+        v.github.paths = Some(vec!["src/a.rs".into()]);
+        v.github.lines = Some(200);
+        assert!(gate(&policy("small"), &pr, &v, &proofs).is_empty());
+        v.github.lines = Some(201);
+        let got = gate(&policy("small"), &pr, &v, &proofs);
+        assert_eq!(
+            got,
+            [Blocker::TooLarge {
+                lines: 201,
+                max: 200
+            }]
+        );
+        assert!(got[0].reason().contains("201 lines"), "{got:?}");
+        let tight = GatePolicy {
+            max_lines: 10,
+            ..policy("small")
+        };
+        v.github.lines = Some(11);
+        assert_eq!(
+            gate(&tight, &pr, &v, &proofs),
+            [Blocker::TooLarge { lines: 11, max: 10 }]
+        );
+        v.github.lines = None;
         assert_eq!(
             gate(&policy("small"), &pr, &v, &proofs),
-            [Blocker::SmallNotYet]
+            [Blocker::LinesUnknown]
         );
+        // `all` does not care about size.
+        assert!(gate(&policy("all"), &pr, &v, &proofs).is_empty());
+    }
+
+    fn input_with<'a>(
+        pr: &'a TaskPr,
+        v: &'a Verdict,
+        proofs: &'a [ReviewProof],
+        actions: PrActions,
+    ) -> GateInput<'a> {
+        GateInput {
+            pr,
+            verdict: v,
+            proofs,
+            parent_unmerged: None,
+            actions,
+        }
+    }
+
+    #[test]
+    fn paused_and_token_refusals_block() {
+        let (pr, v, proofs) = (pr(), verdict(), [proof("coderabbitai")]);
+        let paused = PrActions {
+            paused: true,
+            ..PrActions::default()
+        };
+        let got = merge_gate(&policy("all"), &input_with(&pr, &v, &proofs, paused));
+        assert_eq!(got, [Blocker::Paused]);
+        assert!(got[0].reason().contains("Resume auto-merge"));
+        let denied = PrActions {
+            denied: Some("GitHub answered 403 (forbidden)".into()),
+            ..PrActions::default()
+        };
+        let got = merge_gate(&policy("all"), &input_with(&pr, &v, &proofs, denied));
+        assert_eq!(got.len(), 1);
+        assert!(
+            got[0]
+                .reason()
+                .starts_with("Axle's merge token can't merge here: GitHub answered 403"),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_pr_only_behind_gets_its_branch_updated_once() {
+        let (pr, proofs) = (pr(), [proof("coderabbitai")]);
+        let mut v = verdict();
+        v.github.merge_state = Some("BEHIND".into());
+        let input = input_with(&pr, &v, &proofs, PrActions::default());
+        // `auto` rebases (the project's rule), in any repository shape.
+        assert_eq!(
+            decide(&policy("all"), &input, false),
+            AutoMergeDecision::UpdateBranch(UpdateMethod::Rebase)
+        );
+        let merge = GatePolicy {
+            update_branch: "merge",
+            ..policy("all")
+        };
+        assert_eq!(
+            decide(&merge, &input, false),
+            AutoMergeDecision::UpdateBranch(UpdateMethod::Merge)
+        );
+        let off = GatePolicy {
+            update_branch: "off",
+            ..policy("all")
+        };
+        let got = merge_gate(&off, &input);
+        assert_eq!(got, [Blocker::GithubBehind { updates: false }]);
+        assert!(got[0].reason().contains("delivery.update_branch"));
+        assert!(matches!(
+            decide(&off, &input, false),
+            AutoMergeDecision::Blocked(_)
+        ));
+        // Behind and red: nothing is updated yet.
+        let mut red = pr.clone();
+        red.ci_state = CiState::Failing;
+        assert!(matches!(
+            decide(
+                &policy("all"),
+                &input_with(&red, &v, &proofs, PrActions::default()),
+                false
+            ),
+            AutoMergeDecision::Blocked(_)
+        ));
+        // Asked on this head: wait for the new head; failed: say why, never again.
+        let asked = PrActions {
+            update_asked: true,
+            ..PrActions::default()
+        };
+        assert_eq!(
+            merge_gate(&policy("all"), &input_with(&pr, &v, &proofs, asked)),
+            [Blocker::Updating]
+        );
+        let failed = PrActions {
+            update_asked: true,
+            update_error: Some("the branch conflicts with its base".into()),
+            ..PrActions::default()
+        };
+        let input = input_with(&pr, &v, &proofs, failed);
+        assert!(matches!(
+            merge_gate(&policy("all"), &input).as_slice(),
+            [Blocker::UpdateFailed(_)]
+        ));
+        assert!(matches!(
+            decide(&policy("all"), &input, false),
+            AutoMergeDecision::Blocked(_)
+        ));
+    }
+
+    #[test]
+    fn native_auto_merge_only_while_required_checks_run() {
+        let proofs = [proof("coderabbitai")];
+        let mut pending = pr();
+        pending.ci_state = CiState::Pending;
+        let mut v = verdict();
+        v.github.merge_state = Some("BLOCKED".into());
+        v.github.repo = repo(false, true, false, "SQUASH");
+        v.github.repo.auto_merge_allowed = Some(true);
+        let native = GatePolicy {
+            native: "auto",
+            ..policy("all")
+        };
+        let input = input_with(&pending, &v, &proofs, PrActions::default());
+        assert_eq!(
+            decide(&native, &input, false),
+            AutoMergeDecision::EnableNative(MergeMethod::Squash)
+        );
+        // Off by default.
+        assert!(matches!(
+            decide(&policy("all"), &input, false),
+            AutoMergeDecision::Blocked(_)
+        ));
+        // Not when the repository does not allow it, nor with a merge queue.
+        let mut no = v.clone();
+        no.github.repo.auto_merge_allowed = Some(false);
+        assert!(matches!(
+            decide(
+                &native,
+                &input_with(&pending, &no, &proofs, PrActions::default()),
+                false
+            ),
+            AutoMergeDecision::Blocked(_)
+        ));
+        let mut queued = v.clone();
+        queued.github.merge_queue = None;
+        assert!(matches!(
+            decide(
+                &native,
+                &input_with(&pending, &queued, &proofs, PrActions::default()),
+                false
+            ),
+            AutoMergeDecision::Blocked(_)
+        ));
+        // Not when anything else is missing (a review, here).
+        assert!(matches!(
+            decide(
+                &native,
+                &input_with(&pending, &v, &[], PrActions::default()),
+                false
+            ),
+            AutoMergeDecision::Blocked(_)
+        ));
+        // Not when GitHub would merge at once (CLEAN while Axle's CI still runs).
+        let mut clean = v.clone();
+        clean.github.merge_state = Some("CLEAN".into());
+        assert!(matches!(
+            decide(
+                &native,
+                &input_with(&pending, &clean, &proofs, PrActions::default()),
+                false
+            ),
+            AutoMergeDecision::Blocked(_)
+        ));
+        // Once on for the head: GitHub merges it, Axle does not.
+        let on = PrActions {
+            native_on: true,
+            native_tried: true,
+            ..PrActions::default()
+        };
+        let input = input_with(&pending, &v, &proofs, on.clone());
+        assert!(merge_gate(&native, &input).contains(&Blocker::NativeOn));
+        assert!(matches!(
+            decide(&native, &input, false),
+            AutoMergeDecision::Blocked(_)
+        ));
+        assert!(matches!(
+            decide(&native, &input_with(&pr(), &v, &proofs, on), false),
+            AutoMergeDecision::Blocked(_)
+        ));
+    }
+
+    #[test]
+    fn actions_bear_on_their_own_head_only() {
+        let row = crate::store::AutoMergeRow {
+            url: "u".into(),
+            number: Some(12),
+            attempted_head: None,
+            blockers: None,
+            paused: true,
+            update_head: Some("OLD1".into()),
+            update_error: Some("conflict".into()),
+            native_head: Some(HEAD.into()),
+            native_error: None,
+            denied_head: Some("old1".into()),
+            denied: Some("403".into()),
+            receipts: None,
+        };
+        let at = PrActions::at(&row, HEAD);
+        assert_eq!(
+            at,
+            PrActions {
+                paused: true,
+                native_on: true,
+                native_tried: true,
+                ..PrActions::default()
+            }
+        );
+        let refused = crate::store::AutoMergeRow {
+            native_error: Some("refused".into()),
+            ..row.clone()
+        };
+        let at = PrActions::at(&refused, HEAD);
+        assert!(at.native_tried && !at.native_on);
+        let old = PrActions::at(&row, "old1");
+        assert!(old.update_asked && old.update_error.is_some() && old.denied.is_some());
     }
 
     #[test]
@@ -827,6 +1266,7 @@ mod tests {
             verdict: &v,
             proofs: &[],
             parent_unmerged: None,
+            actions: PrActions::default(),
         };
         let local = GatePolicy {
             source: "local",

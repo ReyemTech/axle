@@ -199,6 +199,7 @@ pub fn verdict_with(p: &GqlPull, policy: &ReviewPolicy) -> Verdict {
         merge_queue: p.is_merge_queue_enabled,
         repo: p.repo.clone(),
         base_sha: p.base_ref_oid.clone(),
+        node_id: p.id.clone(),
     };
     Verdict {
         head_sha: head,

@@ -34,23 +34,27 @@ use super::api::{
 use super::budget::{
     Backoff, PRIORITY_MOVED, PRIORITY_REST, PRIORITY_UNCLEAN, WorkItem, WorkKind, cycle_cap, plan,
 };
-use super::client::{Fetched, GhError, GithubClient};
+use super::client::{
+    BranchRefused, Fetched, GhError, GithubClient, MergeMethod, MergeRefused, UpdateMethod,
+};
 use super::review_sources::ReviewPolicy;
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
 use crate::domain::{
     CiState, DeliveryStage, FindingState, HealthState, PrState, ProjectDelivery, ProjectId,
-    ReviewState, TaskId, TaskStatus,
+    ReviewState, TaskId, TaskStatus, WakeTrigger,
 };
 use crate::http::{AppState, Shutdown};
 use crate::service::delivery::DeliveryService;
 use crate::service::delivery::auto_complete::{AutoOutcome, Verdict, verdict_with};
-use crate::service::delivery::auto_merge::{self, AutoMergeDecision, GateInput, GatePolicy};
+use crate::service::delivery::auto_merge::{
+    self, AutoMergeDecision, Blocker, GateInput, GatePolicy, PrActions,
+};
 use crate::service::delivery::github::{CandidatePr, ci_state};
 use crate::service::delivery::landing::{Landing, landing};
 use crate::service::delivery::merge::{MergeCaller, MergeError};
 use crate::service::delivery::review_rounds::{self, Requested, RoundAction, decide};
-use crate::store::{InFlight, MAX_PR_FILES, PrSnapshot, Store};
+use crate::store::{AutoMergeMark, AutoMergeReceipt, InFlight, MAX_PR_FILES, PrSnapshot, Store};
 
 /// Where the poller's log lines go (stderr in `axl serve`; tests capture them). Lines never
 /// hold the token: they are built from `GhError`'s own words.
@@ -227,6 +231,39 @@ struct PollState {
     /// last read for the auto-merge gate, so it is read again once something moved, or after
     /// `VERDICT_READ_TTL` (GitHub's merge state and thread resolution leave no REST trace).
     merge_seen: HashMap<PrId, (String, OffsetDateTime)>,
+}
+
+/// The projects in flight under `delivery.auto_merge`, each with whether
+/// `delivery.native_auto_merge` is `auto`.
+type MergeProjects = HashMap<ProjectId, bool>;
+
+/// The PR an auto-merge step acts on (`Poller::update_branch`, `enable_native`, `deny`).
+struct AutoMergeStep<'a> {
+    task: &'a crate::domain::Task,
+    number: i64,
+    head: &'a str,
+    repo: &'a RepoRef,
+    node_id: Option<&'a str>,
+    base: &'a str,
+}
+
+/// Why a merge failed for the merge token's rights (a `403`, branch protection, no access),
+/// in our words; `None`: another failure.
+fn token_denied(e: &MergeError) -> Option<String> {
+    let r = match e {
+        MergeError::Refused(r) | MergeError::PendingResult(r) => r,
+        MergeError::NoCredential => return Some("no merge token is configured".into()),
+        _ => return None,
+    };
+    match r {
+        MergeRefused::Forbidden => Some("GitHub answered 403 (forbidden) to the merge".into()),
+        MergeRefused::Protected => {
+            Some("branch protection does not let it merge into this branch".into())
+        }
+        MergeRefused::NoAccess => Some("it has no access to the repository".into()),
+        MergeRefused::NoMergeToken => Some("no merge token is configured".into()),
+        _ => None,
+    }
 }
 
 struct PartialPages {
@@ -1495,7 +1532,7 @@ impl Poller {
             let Some(repo) = RepoRef::parse(&pr.repo) else {
                 continue;
             };
-            let for_merge = gate.on() && merge_wanted(&t, pr);
+            let for_merge = gate.on() && merge_wanted(&t, pr, gate.native == "auto");
             if run.skip.contains(&pr.repo)
                 || !(verdict_wanted(&t, pr) || rounds_wanted(&t, pr) || for_merge)
             {
@@ -1638,7 +1675,7 @@ impl Poller {
         let Some(v) = read.as_ref().filter(|_| fresh.contains(&n)) else {
             return;
         };
-        if !merge_wanted(&t, pr) {
+        if !merge_wanted(&t, pr, gate.native == "auto") {
             return;
         }
         let parent_unmerged = self.parent_unmerged(reads, i, pr).await;
@@ -1655,19 +1692,52 @@ impl Poller {
                 v.github.merge_queue = Some(q);
             }
         }
+        let row = match self.store.auto_merge_rows(t.id).await {
+            Ok(rows) => rows.into_iter().find(|r| r.url == pr.url),
+            Err(e) => {
+                (self.log)(format!("cannot apply a GitHub result: {e}"));
+                return;
+            }
+        };
+        let actions = row
+            .as_ref()
+            .map(|r| PrActions::at(r, head))
+            .unwrap_or_default();
         let proofs = crate::service::delivery::auto_complete::head_proofs(pr, &v);
+        // The receipts the gate counts, for the task page (`review.source: local` counts no
+        // GitHub proof).
+        let counted: Vec<AutoMergeReceipt> = if gate.source == "local" {
+            Vec::new()
+        } else {
+            proofs
+                .iter()
+                .map(|p| AutoMergeReceipt {
+                    source: p.source.as_str().into(),
+                    reviewer: p.reviewer.clone(),
+                    sha: p.head_sha.clone(),
+                    url: p.url.clone(),
+                })
+                .collect()
+        };
+        if let Err(e) = self
+            .store
+            .set_auto_merge_receipts(t.id, n, Some(&counted))
+            .await
+        {
+            (self.log)(format!("cannot apply a GitHub result: {e}"));
+        }
         let input = GateInput {
             pr,
             verdict: &v,
             proofs: &proofs,
             parent_unmerged,
+            actions,
         };
-        let blockers = match auto_merge::decide(gate, &input, false) {
+        let decision = auto_merge::decide(gate, &input, false);
+        let blockers = match &decision {
             AutoMergeDecision::Merge => Vec::new(),
             // The local reviewer is step 4 of the design: until then the PR waits.
-            AutoMergeDecision::WaitForLocal | AutoMergeDecision::Blocked(_) => {
-                auto_merge::merge_gate(gate, &input)
-            }
+            _ => auto_merge::merge_gate(gate, &input),
         };
         let reasons: Vec<String> = blockers.iter().map(|b| b.reason()).collect();
         if let Err(e) = self
@@ -1677,8 +1747,32 @@ impl Poller {
         {
             (self.log)(format!("cannot apply a GitHub result: {e}"));
         }
-        if !blockers.is_empty() {
-            return;
+        let step = AutoMergeStep {
+            task: &t,
+            number: n,
+            head,
+            repo: &repo,
+            node_id: v.github.node_id.as_deref(),
+            base: pr.base_ref.as_deref().unwrap_or("its base"),
+        };
+        // The mutations act on the PR the gate passed, by its node id from this cycle's read
+        // of that PR, guarded by the head it judged (`expectedHeadOid`, and the store's marks
+        // only while the PR is open at it); the gate never passes a read of another head.
+        let bound = v.head_sha.eq_ignore_ascii_case(head);
+        match decision {
+            AutoMergeDecision::Merge => {}
+            AutoMergeDecision::UpdateBranch(_) | AutoMergeDecision::EnableNative(_) if !bound => {
+                return;
+            }
+            AutoMergeDecision::UpdateBranch(method) => {
+                self.update_branch(run, &step, method).await;
+                return;
+            }
+            AutoMergeDecision::EnableNative(method) => {
+                self.enable_native(run, &step, method, &blockers).await;
+                return;
+            }
+            AutoMergeDecision::WaitForLocal | AutoMergeDecision::Blocked(_) => return,
         }
         let pending = match self.store.pending_pr_merge(t.id).await {
             Ok(p) => p,
@@ -1732,6 +1826,10 @@ impl Poller {
             if matches!(e, MergeError::Moved) {
                 return;
             }
+            if let Some(why) = token_denied(&e) {
+                self.deny(&step, why).await;
+                return;
+            }
             let why = vec![format!(
                 "Auto-merge was tried on this head and did not merge: {e} Axle tries again \
                  after the next push."
@@ -1743,6 +1841,235 @@ impl Poller {
             {
                 (self.log)(format!("cannot apply a GitHub result: {e}"));
             }
+        }
+    }
+
+    /// `delivery.update_branch`: asks GitHub once per head to bring `step`'s PR up to date
+    /// with its base by `method`. A conflict or refusal is recorded on the head and told to
+    /// the task's owner; a refusal of the merge token's rights stops auto-merge for the head.
+    async fn update_branch(&self, run: &mut Run, step: &AutoMergeStep<'_>, method: UpdateMethod) {
+        if run.left() == 0 {
+            run.report.deferred += 1;
+            return;
+        }
+        let (t, n, head) = (step.task, step.number, step.head);
+        match self
+            .store
+            .mark_auto_merge(t.id, n, head, &AutoMergeMark::Update)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                (self.log)(format!("cannot apply a GitHub result: {e}"));
+                return;
+            }
+        }
+        run.report.requests += 1;
+        let result = match step.node_id {
+            Some(id) => self.client.update_branch(step.repo, id, head, method).await,
+            None => Err(BranchRefused::Refused),
+        };
+        let short = &head[..head.len().min(7)];
+        let base = crate::mcp::defuse(&step.base.replace('`', ""));
+        let (why, subject, body, wake) = match result {
+            Ok(()) => {
+                self.set_blockers(t.id, n, &[Blocker::Updating]).await;
+                self.note(
+                    t,
+                    format!("PR #{n} updated with {base}"),
+                    format!(
+                        "PR #{n} was behind `{base}` and ready to auto-merge otherwise, so Axle \
+                         asked GitHub to update it at `{short}` ({}). The branch on GitHub has \
+                         a new head: fetch it before you push again.",
+                        if method == UpdateMethod::Rebase {
+                            "rebased onto the base"
+                        } else {
+                            "the base merged in"
+                        }
+                    ),
+                    false,
+                    None,
+                )
+                .await;
+                return;
+            }
+            Err(BranchRefused::Denied(why)) => {
+                self.mark(step, AutoMergeMark::UpdateFailed(why.into()))
+                    .await;
+                self.deny(step, why.into()).await;
+                return;
+            }
+            // A push in between: the new head gets its own attempt.
+            Err(BranchRefused::HeadMoved) => return,
+            Err(BranchRefused::Conflict) => (
+                BranchRefused::Conflict.to_string(),
+                format!("PR #{n} conflicts with {base}"),
+                format!(
+                    "Auto-merge asked GitHub to update PR #{n} with `{base}` at `{short}`, and it \
+                     conflicts. Rebase it onto `{base}` (never merge `{base}` in), resolve the \
+                     conflicts, then push."
+                ),
+                Some(WakeTrigger::PrConflict),
+            ),
+            Err(e) => (
+                e.to_string(),
+                format!("PR #{n} could not be updated with {base}"),
+                format!(
+                    "Auto-merge asked GitHub to update PR #{n} with `{base}` at `{short}`, and \
+                     GitHub did not: {e}. Rebase it onto `{base}` yourself and push; Axle tries \
+                     again on the new head."
+                ),
+                None,
+            ),
+        };
+        if self
+            .mark(step, AutoMergeMark::UpdateFailed(why.clone()))
+            .await
+        {
+            self.set_blockers(t.id, n, &[Blocker::UpdateFailed(why)])
+                .await;
+            self.note(t, subject, body, true, wake).await;
+        }
+    }
+
+    /// `delivery.native_auto_merge`: turns GitHub's own auto-merge on once per head with
+    /// `method`, so GitHub merges the PR when its required checks pass. A refusal leaves the
+    /// merge to Axle (or, for the merge token's rights, stops auto-merge for the head).
+    /// `blockers`: what holds the PR now (the checks), shown with GitHub's auto-merge.
+    async fn enable_native(
+        &self,
+        run: &mut Run,
+        step: &AutoMergeStep<'_>,
+        method: MergeMethod,
+        blockers: &[Blocker],
+    ) {
+        if run.left() == 0 {
+            run.report.deferred += 1;
+            return;
+        }
+        let (t, n, head) = (step.task, step.number, step.head);
+        match self
+            .store
+            .mark_auto_merge(t.id, n, head, &AutoMergeMark::Native)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                (self.log)(format!("cannot apply a GitHub result: {e}"));
+                return;
+            }
+        }
+        run.report.requests += 1;
+        let result = match step.node_id {
+            Some(id) => {
+                self.client
+                    .enable_auto_merge(step.repo, id, head, method)
+                    .await
+            }
+            None => Err(BranchRefused::Refused),
+        };
+        let short = &head[..head.len().min(7)];
+        match result {
+            Ok(()) => {
+                let mut now = blockers.to_vec();
+                now.push(Blocker::NativeOn);
+                self.set_blockers(t.id, n, &now).await;
+                self.note(
+                    t,
+                    format!("PR #{n}: GitHub's auto-merge is on"),
+                    format!(
+                        "PR #{n} is ready except for required checks still running, so Axle \
+                         turned on GitHub's auto-merge ({}) at `{short}`: GitHub merges it \
+                         once they pass. A push turns it off.",
+                        method.as_str()
+                    ),
+                    false,
+                    None,
+                )
+                .await;
+            }
+            Err(BranchRefused::Denied(why)) => {
+                self.mark(step, AutoMergeMark::NativeFailed(why.into()))
+                    .await;
+                self.deny(step, why.into()).await;
+            }
+            Err(e) => {
+                (self.log)(format!(
+                    "cannot turn on GitHub's auto-merge for PR #{n}: {e}"
+                ));
+                self.mark(step, AutoMergeMark::NativeFailed(e.to_string()))
+                    .await;
+            }
+        }
+    }
+
+    /// The merge token was refused on `step`'s head: recorded once per head (Axle stops
+    /// trying it), shown as the PR's blocker and told to the task's owner.
+    async fn deny(&self, step: &AutoMergeStep<'_>, why: String) {
+        let (t, n) = (step.task, step.number);
+        if !self.mark(step, AutoMergeMark::Denied(why.clone())).await {
+            return;
+        }
+        self.set_blockers(t.id, n, &[Blocker::TokenRights(why.clone())])
+            .await;
+        self.note(
+            t,
+            format!("PR #{n}: Axle's merge token can't merge here"),
+            format!(
+                "Auto-merge stopped for PR #{n} at `{}`: Axle's merge token can't merge here: \
+                 {why}. Merge it yourself, or give the token the rights it needs (Contents: \
+                 write, and a place in the branch's push and merge rules); Axle tries again \
+                 after the next push.",
+                &step.head[..step.head.len().min(7)]
+            ),
+            true,
+            None,
+        )
+        .await;
+    }
+
+    /// `Store::mark_auto_merge` on `step`'s head; whether it was written.
+    async fn mark(&self, step: &AutoMergeStep<'_>, mark: AutoMergeMark) -> bool {
+        match self
+            .store
+            .mark_auto_merge(step.task.id, step.number, step.head, &mark)
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => {
+                (self.log)(format!("cannot apply a GitHub result: {e}"));
+                false
+            }
+        }
+    }
+
+    async fn set_blockers(&self, task: TaskId, number: i64, blockers: &[Blocker]) {
+        let reasons: Vec<String> = blockers.iter().map(|b| b.reason()).collect();
+        if let Err(e) = self
+            .store
+            .set_auto_merge_blockers(task, number, Some(&reasons))
+            .await
+        {
+            (self.log)(format!("cannot apply a GitHub result: {e}"));
+        }
+    }
+
+    async fn note(
+        &self,
+        t: &crate::domain::Task,
+        subject: String,
+        body: String,
+        high: bool,
+        wake: Option<WakeTrigger>,
+    ) {
+        if let Err(e) = self
+            .delivery
+            .auto_merge_note(t, subject, body, high, wake)
+            .await
+        {
+            (self.log)(format!("cannot apply a GitHub result: {e}"));
         }
     }
 
@@ -2308,12 +2635,9 @@ impl Poller {
     /// and reads as off).
     /// The projects in flight with `delivery.auto_complete` on, and those with
     /// `delivery.auto_merge` other than `off`.
-    async fn auto_projects(
-        &self,
-        in_flight: &[InFlight],
-    ) -> (HashSet<ProjectId>, HashSet<ProjectId>) {
+    async fn auto_projects(&self, in_flight: &[InFlight]) -> (HashSet<ProjectId>, MergeProjects) {
         let mut on = HashSet::new();
-        let mut merge = HashSet::new();
+        let mut merge = HashMap::new();
         let mut seen = HashSet::new();
         for f in in_flight {
             if !seen.insert(f.task.project_id) {
@@ -2325,7 +2649,7 @@ impl Poller {
                         on.insert(f.task.project_id);
                     }
                     if e.auto_merge() != "off" {
-                        merge.insert(f.task.project_id);
+                        merge.insert(f.task.project_id, e.native_auto_merge() == "auto");
                     }
                 }
                 Err(e) => (self.log)(format!("cannot read settings: {e}")),
@@ -3348,11 +3672,12 @@ fn rounds_ready(task: &crate::domain::Task, pr: &crate::domain::TaskPr) -> bool 
 }
 
 /// Whether `task`'s PR could auto-merge (`delivery.auto_merge`, the setting aside): open with
-/// a head and green CI, the task claimed, or delivering before Merged.
-fn merge_wanted(task: &crate::domain::Task, pr: &crate::domain::TaskPr) -> bool {
+/// a head and green CI (or CI still running, with `pending`: GitHub's auto-merge may wait on
+/// it), the task claimed, or delivering before Merged.
+fn merge_wanted(task: &crate::domain::Task, pr: &crate::domain::TaskPr, pending: bool) -> bool {
     pr.state == PrState::Open
         && pr.head_sha.as_deref().is_some_and(hex)
-        && pr.ci_state == CiState::Passing
+        && (pr.ci_state == CiState::Passing || (pending && pr.ci_state == CiState::Pending))
         && match task.status {
             TaskStatus::Claimed => true,
             TaskStatus::Delivering => task
@@ -3466,10 +3791,7 @@ fn review_work(
     verdicts_seen: &HashMap<PrId, String>,
     auto: &HashSet<ProjectId>,
     rounds_seen: &HashMap<PrId, (String, OffsetDateTime)>,
-    (merge, merge_seen): (
-        &HashSet<ProjectId>,
-        &HashMap<PrId, (String, OffsetDateTime)>,
-    ),
+    (merge, merge_seen): (&MergeProjects, &HashMap<PrId, (String, OffsetDateTime)>),
     now: OffsetDateTime,
 ) -> Vec<WorkItem> {
     // Claimed tasks whose every open PR could complete them: only then is any of their
@@ -3540,8 +3862,9 @@ fn review_work(
                 .is_none_or(|(key, at)| *key != rounds_key(&f.pr) || now - *at > VERDICT_READ_TTL);
         // And for the auto-merge gate (`delivery.auto_merge`): see `merge_wanted`, once
         // anything moved since its last read, or that read is `VERDICT_READ_TTL` old.
-        let for_merge = merge.contains(&f.task.project_id)
-            && merge_wanted(&f.task, &f.pr)
+        let for_merge = merge
+            .get(&f.task.project_id)
+            .is_some_and(|native| merge_wanted(&f.task, &f.pr, *native))
             && merge_seen
                 .get(&id)
                 .is_none_or(|(key, at)| *key != rounds_key(&f.pr) || now - *at > VERDICT_READ_TTL);

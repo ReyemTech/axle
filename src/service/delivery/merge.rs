@@ -152,6 +152,10 @@ fn refusal_hint(r: &MergeRefused) -> &'static str {
         MergeRefused::Forbidden => {
             "give AXL_GITHUB_MERGE_TOKEN the Contents repository permission set to write here."
         }
+        MergeRefused::Protected => {
+            "let the merge token's account merge under the branch's protection rules, or merge \
+             it on GitHub."
+        }
         MergeRefused::NoMergeToken => "set AXL_GITHUB_MERGE_TOKEN and restart the server.",
         MergeRefused::NoAccess => "check the merge token's repository access.",
         MergeRefused::Gh(_) => "try again shortly.",

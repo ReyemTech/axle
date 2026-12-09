@@ -5,6 +5,7 @@
 
 pub mod auto_complete;
 pub mod auto_merge;
+pub mod auto_merge_notes;
 pub mod conflict;
 pub mod github;
 pub mod hooks;

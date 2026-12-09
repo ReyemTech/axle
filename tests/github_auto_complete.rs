@@ -1365,11 +1365,23 @@ async fn at_the_cap_a_rebase_only_push_waits_for_its_files_and_carries_forward()
 /// GraphQL's review state of PR #12 at `HEAD` with GitHub's merge state, a merge-only
 /// repository and one changed doc: what the auto-merge gate reads.
 fn gql_merge(reviews: Value, merge_state: &str, decision: Option<&str>) -> StubResponse {
+    gql_merge_at(HEAD, reviews, merge_state, decision, false)
+}
+
+/// `gql_merge` at `head`; `auto_merge`: the repository allows GitHub's auto-merge.
+fn gql_merge_at(
+    head: &str,
+    reviews: Value,
+    merge_state: &str,
+    decision: Option<&str>,
+    auto_merge: bool,
+) -> StubResponse {
     StubResponse::ok(json!({ "data": { "repository": {
         "mergeCommitAllowed": true, "squashMergeAllowed": false, "rebaseMergeAllowed": false,
-        "autoMergeAllowed": false, "viewerDefaultMergeMethod": "MERGE",
+        "autoMergeAllowed": auto_merge, "viewerDefaultMergeMethod": "MERGE",
         "pullRequest": {
-            "state": "OPEN", "isDraft": false, "headRefOid": HEAD, "baseRefOid": OLD,
+            "id": "PR_node12",
+            "state": "OPEN", "isDraft": false, "headRefOid": head, "baseRefOid": "0123abcd",
             "mergeable": "MERGEABLE", "mergeStateStatus": merge_state,
             "reviewDecision": decision, "isMergeQueueEnabled": false,
             "title": "docs: explain auto-merge", "additions": 3, "deletions": 1,
@@ -1389,8 +1401,14 @@ fn gql_merge(reviews: Value, merge_state: &str, decision: Option<&str>) -> StubR
 
 /// A review on the head by a GitHub App that is not the author.
 fn bot_review() -> Value {
+    bot_review_on(HEAD)
+}
+
+/// `bot_review` on `sha`.
+fn bot_review_on(sha: &str) -> Value {
     json!([{ "state": "COMMENTED", "author": { "__typename": "Bot", "login": "coderabbitai" },
-             "commit": { "oid": HEAD }, "comments": { "totalCount": 0 } }])
+             "commit": { "oid": sha }, "comments": { "totalCount": 0 },
+             "url": "https://github.com/acme/web/pull/12#pullrequestreview-1" }])
 }
 
 impl Fx {
@@ -1535,4 +1553,261 @@ async fn the_authors_own_review_does_not_auto_merge() {
     let why = f.blockers(&t).await.expect("checked");
     assert_eq!(why.len(), 1, "{why:?}");
     assert!(why[0].starts_with("0 of 1 required review"), "{why:?}");
+}
+
+// ------------------------------------------------- auto-merge: updates, GitHub's auto-merge
+
+const UPDATE: &str = "updatePullRequestBranch";
+const NATIVE: &str = "enablePullRequestAutoMerge";
+
+impl Fx {
+    async fn set(&self, key: &str, value: Value) {
+        axle::service::settings::set(
+            &*self.store,
+            self.clock.now(),
+            SettingScope::Project(self.project.id),
+            key,
+            &value,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The GraphQL mutations Axle sent whose text holds `name`, as JSON bodies.
+    fn mutations(&self, name: &str) -> Vec<Value> {
+        self.stub
+            .requests()
+            .into_iter()
+            .filter(|r| r.path_and_query == "/graphql" && r.body.contains(name))
+            .map(|r| serde_json::from_str(&r.body).unwrap())
+            .collect()
+    }
+
+    fn mutation_answers(&self, name: &str, answer: StubResponse) {
+        self.stub.on_body("POST", "/graphql", name, vec![answer]);
+    }
+
+    async fn row(&self, t: &Task) -> axle::store::AutoMergeRow {
+        self.store.auto_merge_rows(t.id).await.unwrap().remove(0)
+    }
+}
+
+fn mutation_ok() -> StubResponse {
+    StubResponse::ok(json!({ "data": { "updatePullRequestBranch": { "pullRequest": {} } } }))
+}
+
+/// A PR behind its base at `OLD`, reviewed there, that Axle rebases; then GitHub's new head
+/// `HEAD` with `patch` as its diff.
+async fn rebased(f: &Fx, t: &Task, patch: &str) {
+    f.auto_merge("all").await;
+    f.mergeable();
+    f.mutation_answers(UPDATE, mutation_ok());
+    f.open_pr(
+        OLD,
+        vec![gql_merge_at(OLD, bot_review_on(OLD), "BEHIND", None, false)],
+    );
+    f.stub.get(
+        FILES,
+        vec![StubResponse::ok(file(
+            "@@ -1,2 +1,2 @@ fn a()\n ctx\n-old\n+new",
+        ))],
+    );
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    let sent = f.mutations(UPDATE);
+    assert_eq!(sent.len(), 1, "one update per head: {sent:?}");
+    assert_eq!(sent[0]["variables"]["method"], "REBASE", "auto rebases");
+    assert_eq!(sent[0]["variables"]["head"], OLD);
+    assert_eq!(sent[0]["variables"]["id"], "PR_node12");
+    assert!(f.merge_puts().is_empty(), "behind: never merged");
+    assert_eq!(f.count(t, "PR #12 updated with main").await, 1);
+    // GitHub rebased it: a new head, the review still on the old one.
+    f.open_pr(
+        HEAD,
+        vec![gql_merge_at(HEAD, bot_review_on(OLD), "CLEAN", None, false)],
+    );
+    f.mutation_answers(UPDATE, mutation_ok());
+    f.stub.get(FILES, vec![StubResponse::ok(file(patch))]);
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+}
+
+#[tokio::test]
+async fn a_rebased_branch_keeps_its_reviews_only_with_the_same_patch() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    // The same change, at other lines.
+    rebased(&f, &t, "@@ -31,2 +31,2 @@ fn a()\n ctx\n-old\n+new").await;
+    let puts = f.merge_puts();
+    assert_eq!(puts.len(), 1, "{:?}", f.blockers(&t).await);
+    let body: Value = serde_json::from_str(&puts[0].body).unwrap();
+    assert_eq!(body["sha"], HEAD);
+    let receipts = f.row(&t).await.receipts.unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].reviewer, "coderabbitai");
+    assert_eq!(receipts[0].sha, OLD, "carried over from the reviewed head");
+    assert_eq!(
+        receipts[0].url.as_deref(),
+        Some("https://github.com/acme/web/pull/12#pullrequestreview-1")
+    );
+}
+
+#[tokio::test]
+async fn a_rebased_branch_with_another_patch_needs_a_new_review() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    rebased(&f, &t, "@@ -1,2 +1,2 @@ fn a()\n ctx\n-old\n+other").await;
+    assert!(f.merge_puts().is_empty());
+    let why = f.blockers(&t).await.unwrap();
+    assert!(why[0].starts_with("0 of 1 required review"), "{why:?}");
+    assert_eq!(f.row(&t).await.receipts, Some(vec![]));
+}
+
+#[tokio::test]
+async fn a_conflicting_update_goes_back_to_the_owner_once() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    f.auto_merge("all").await;
+    f.mergeable();
+    f.mutation_answers(
+        UPDATE,
+        StubResponse::ok(json!({ "data": null, "errors": [
+            { "type": "UNPROCESSABLE", "message": "Merge conflict between base and head" }
+        ]})),
+    );
+    f.open_pr(HEAD, vec![gql_merge(bot_review(), "BEHIND", None)]);
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    assert_eq!(f.mutations(UPDATE).len(), 1, "never twice on one head");
+    assert_eq!(f.count(&t, "PR #12 conflicts with main").await, 1);
+    let why = f.blockers(&t).await.unwrap();
+    assert_eq!(why.len(), 1, "{why:?}");
+    assert!(
+        why[0].starts_with("Axle could not update the branch with its base: the branch conflicts"),
+        "{why:?}"
+    );
+    assert!(f.merge_puts().is_empty());
+}
+
+#[tokio::test]
+async fn updates_off_leaves_a_behind_pr_to_the_owner() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    f.auto_merge("all").await;
+    f.set("delivery.update_branch", json!("off")).await;
+    f.mergeable();
+    f.open_pr(HEAD, vec![gql_merge(bot_review(), "BEHIND", None)]);
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert!(f.mutations(UPDATE).is_empty());
+    let why = f.blockers(&t).await.unwrap();
+    assert!(why[0].contains("delivery.update_branch"), "{why:?}");
+}
+
+#[tokio::test]
+async fn a_merge_token_refusal_is_recorded_once_and_stops_the_head() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    f.auto_merge("all").await;
+    f.mergeable();
+    f.stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/12/merge-async",
+        vec![StubResponse::json(
+            403,
+            json!({ "message": "Resource not accessible by personal access token" }),
+        )],
+    );
+    f.open_pr(HEAD, vec![gql_merge(bot_review(), "CLEAN", None)]);
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    assert_eq!(f.merge_puts().len(), 1, "one attempt on the head");
+    let why = f.blockers(&t).await.unwrap();
+    assert_eq!(why.len(), 1, "{why:?}");
+    assert!(
+        why[0].starts_with("Axle's merge token can't merge here: GitHub answered 403"),
+        "{why:?}"
+    );
+    assert_eq!(
+        f.count(&t, "PR #12: Axle's merge token can't merge here")
+            .await,
+        1
+    );
+    let row = f.row(&t).await;
+    assert_eq!(row.denied_head.as_deref(), Some(HEAD));
+}
+
+#[tokio::test]
+async fn native_auto_merge_waits_on_required_checks_once_per_head() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    f.auto_merge("all").await;
+    f.set("delivery.native_auto_merge", json!("auto")).await;
+    f.mergeable();
+    f.mutation_answers(
+        NATIVE,
+        StubResponse::ok(json!({ "data": { "enablePullRequestAutoMerge": {
+            "pullRequest": { "autoMergeRequest": { "enabledAt": "2026-11-28T10:00:00Z" } }
+        } } })),
+    );
+    f.open_pr(
+        HEAD,
+        vec![gql_merge_at(HEAD, bot_review(), "BLOCKED", None, true)],
+    );
+    // A required check still running.
+    f.stub.get(
+        &format!("/repos/acme/web/commits/{HEAD}/check-runs?per_page=100"),
+        vec![StubResponse::ok(json!({ "check_runs": [
+            { "name": "test", "status": "in_progress", "conclusion": null }
+        ]}))],
+    );
+    for _ in 0..4 {
+        f.cycle().await;
+    }
+    let sent = f.mutations(NATIVE);
+    assert_eq!(sent.len(), 1, "{:?}", f.blockers(&t).await);
+    assert_eq!(sent[0]["variables"]["method"], "MERGE");
+    assert_eq!(sent[0]["variables"]["head"], HEAD);
+    assert!(f.merge_puts().is_empty(), "GitHub merges it, not Axle");
+    assert_eq!(f.count(&t, "PR #12: GitHub's auto-merge is on").await, 1);
+    let why = f.blockers(&t).await.unwrap();
+    assert!(
+        why.iter()
+            .any(|w| w.starts_with("GitHub's auto-merge is on")),
+        "{why:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_paused_pr_is_never_auto_merged() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    f.auto_merge("all").await;
+    f.mergeable();
+    f.open_pr(HEAD, vec![gql_merge(bot_review(), "CLEAN", None)]);
+    assert!(f.store.set_auto_merge_paused(t.id, 12, true).await.unwrap());
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert!(f.merge_puts().is_empty());
+    let why = f.blockers(&t).await.unwrap();
+    assert_eq!(why.len(), 1, "{why:?}");
+    assert!(why[0].starts_with("Auto-merge is paused"), "{why:?}");
+    // Resumed: merged on the next check.
+    assert!(
+        f.store
+            .set_auto_merge_paused(t.id, 12, false)
+            .await
+            .unwrap()
+    );
+    f.clock.advance(time::Duration::minutes(30));
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.merge_puts().len(), 1);
 }

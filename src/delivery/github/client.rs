@@ -13,10 +13,11 @@ use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 
 use super::api::{
-    AsyncMergeResponse, CompareResult, ENQUEUE_PULL_REQUEST, GqlEnqueueResponse, GqlError,
-    GqlMergeQueueEntryResponse, GqlMergeQueueResponse, GqlPull, GqlResponse, GqlThreads,
-    GqlThreadsResponse, MERGE_QUEUE_ENTRY_QUERY, MERGE_QUEUE_QUERY, MergeQueueEntry, MergeResult,
-    REVIEW_STATE_QUERY, REVIEW_STATE_QUERY_GHES, REVIEW_THREADS_QUERY,
+    AsyncMergeResponse, CompareResult, ENABLE_PULL_REQUEST_AUTO_MERGE, ENQUEUE_PULL_REQUEST,
+    GqlEnqueueResponse, GqlError, GqlMergeQueueEntryResponse, GqlMergeQueueResponse,
+    GqlMutationResponse, GqlPull, GqlResponse, GqlThreads, GqlThreadsResponse,
+    MERGE_QUEUE_ENTRY_QUERY, MERGE_QUEUE_QUERY, MergeQueueEntry, MergeResult, REVIEW_STATE_QUERY,
+    REVIEW_STATE_QUERY_GHES, REVIEW_THREADS_QUERY, UPDATE_PULL_REQUEST_BRANCH,
 };
 use super::credentials::{GithubCredentials, TokenPurpose};
 use crate::clock::Clock;
@@ -148,10 +149,56 @@ pub enum MergeRefused {
     QueueRefused,
     #[error("GitHub refused the merge (403): the merge token may not merge in this repository")]
     Forbidden,
+    /// Branch protection or a push restriction keeps the merge token out.
+    #[error("GitHub refused the merge: branch protection does not let the merge token merge here")]
+    Protected,
     #[error("GitHub: no access to the repository or pull request")]
     NoAccess,
     #[error("{0}")]
     Gh(GhError),
+}
+
+/// Why GitHub did not update a branch or turn its auto-merge on, in our own words.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BranchRefused {
+    #[error("no merge token is configured (AXL_GITHUB_MERGE_TOKEN)")]
+    NoMergeToken,
+    /// The merge token may not do this here (a `403`, branch protection, a push
+    /// restriction): why, in our words.
+    #[error("{0}")]
+    Denied(&'static str),
+    #[error("the branch conflicts with its base")]
+    Conflict,
+    #[error("the pull request's head moved since Axle read it")]
+    HeadMoved,
+    #[error("GitHub did not accept the request")]
+    Refused,
+    #[error("{0}")]
+    Gh(GhError),
+}
+
+/// How `updatePullRequestBranch` brings a branch up to date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateMethod {
+    Rebase,
+    Merge,
+}
+
+impl UpdateMethod {
+    /// GraphQL's `PullRequestBranchUpdateMethod`.
+    pub fn as_graphql(&self) -> &'static str {
+        match self {
+            Self::Rebase => "REBASE",
+            Self::Merge => "MERGE",
+        }
+    }
+
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::Rebase => "rebase",
+            Self::Merge => "merge",
+        }
+    }
 }
 
 /// `HH:MM` UTC, for error and banner words.
@@ -744,6 +791,14 @@ impl GithubClient {
         if method_rejected {
             return Err(MergeRefused::MethodNotAllowed);
         }
+        let protected = body
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .and_then(|value| value.get("message")?.as_str().map(str::to_lowercase))
+            .is_some_and(|m| m.contains("protected branch") || m.contains("not authorized"));
+        if protected {
+            return Err(MergeRefused::Protected);
+        }
         Err(match code {
             400 => MergeRefused::NotMergeable,
             405 => MergeRefused::NotMergeable,
@@ -849,6 +904,103 @@ impl GithubClient {
         serde_json::from_slice(&bytes).map_err(|_| GhError::Decode)
     }
 
+    /// `updatePullRequestBranch` with the merge token: brings PR `node_id` up to date with its
+    /// base by `method`, only while its head is `head`. Nothing is retried.
+    pub async fn update_branch(
+        &self,
+        repo: &RepoRef,
+        node_id: &str,
+        head: &str,
+        method: UpdateMethod,
+    ) -> Result<(), BranchRefused> {
+        self.mutate(
+            repo,
+            UPDATE_PULL_REQUEST_BRANCH,
+            serde_json::json!({ "id": node_id, "head": head, "method": method.as_graphql() }),
+        )
+        .await
+    }
+
+    /// `enablePullRequestAutoMerge` with the merge token: GitHub merges PR `node_id` by
+    /// `method` once its required checks pass, only while its head is `head`.
+    pub async fn enable_auto_merge(
+        &self,
+        repo: &RepoRef,
+        node_id: &str,
+        head: &str,
+        method: MergeMethod,
+    ) -> Result<(), BranchRefused> {
+        let method = match method {
+            MergeMethod::Merge => "MERGE",
+            MergeMethod::Squash => "SQUASH",
+            MergeMethod::Rebase => "REBASE",
+        };
+        self.mutate(
+            repo,
+            ENABLE_PULL_REQUEST_AUTO_MERGE,
+            serde_json::json!({ "id": node_id, "head": head, "method": method }),
+        )
+        .await
+    }
+
+    /// One GraphQL mutation with the merge token; GitHub's refusal comes back in our words.
+    async fn mutate(
+        &self,
+        repo: &RepoRef,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<(), BranchRefused> {
+        if variables["id"].as_str().is_none_or(str::is_empty) {
+            return Err(BranchRefused::Refused);
+        }
+        if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
+            return Err(BranchRefused::Gh(GhError::NotFound));
+        }
+        let token = self
+            .creds
+            .token_for(repo, TokenPurpose::Merge)
+            .await
+            .map_err(|_| BranchRefused::Gh(GhError::Credentials))?
+            .ok_or(BranchRefused::NoMergeToken)?;
+        let req = self
+            .http
+            .post(graphql_url(&self.api_url))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()))
+            .json(&serde_json::json!({ "query": query, "variables": variables }));
+        drop(token);
+        let resp = req
+            .send()
+            .await
+            .map_err(|_| BranchRefused::Gh(GhError::Unreachable))?;
+        self.count(crate::metrics::GithubResult::Sent);
+        let now = self.clock.now();
+        let status = resp.status();
+        if !status.is_success() {
+            let limited = resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .is_some_and(|v| v.as_bytes() == b"0")
+                || resp.headers().contains_key("retry-after");
+            return Err(match status.as_u16() {
+                403 if !limited => BranchRefused::Denied("GitHub answered 403 (forbidden)"),
+                _ => BranchRefused::Gh(classify(status, resp.headers(), now)),
+            });
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|_| BranchRefused::Gh(GhError::Unreachable))?;
+        let body: GqlMutationResponse =
+            serde_json::from_slice(&bytes).map_err(|_| BranchRefused::Gh(GhError::Decode))?;
+        if body.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(mutation_refusal(&body.errors))
+        }
+    }
+
     /// Whether a merge token is configured for `repo` (it is not checked against GitHub until
     /// a merge is sent).
     pub async fn can_merge(&self, repo: &RepoRef) -> bool {
@@ -911,6 +1063,9 @@ impl GithubClient {
                     .unwrap_or_default();
                 if message.contains("merge queue") {
                     MergeRefused::QueueRequired
+                } else if message.contains("protected branch") || message.contains("not authorized")
+                {
+                    MergeRefused::Protected
                 } else {
                     MergeRefused::NotMergeable
                 }
@@ -975,6 +1130,33 @@ fn valid_sha(value: &str) -> bool {
 }
 
 /// Classify GraphQL enqueue errors using only stable codes and expected-head wording.
+/// A mutation's GraphQL errors in our words: the token's rights first, then a conflict, a
+/// moved head, anything else.
+pub fn mutation_refusal(errors: &[GqlError]) -> BranchRefused {
+    let has = |needle: &str| {
+        errors
+            .iter()
+            .any(|e| e.message.to_ascii_lowercase().contains(needle))
+    };
+    if has("protected branch") {
+        BranchRefused::Denied("branch protection does not let it push to this branch")
+    } else if errors
+        .iter()
+        .any(|e| e.kind.as_deref() == Some("FORBIDDEN"))
+        || has("not authorized")
+        || has("resource not accessible")
+        || has("does not have permission")
+    {
+        BranchRefused::Denied("it is not authorized to do this in the repository")
+    } else if has("conflict") {
+        BranchRefused::Conflict
+    } else if has("expected head") || has("head oid") || has("expectedheadoid") {
+        BranchRefused::HeadMoved
+    } else {
+        BranchRefused::Refused
+    }
+}
+
 fn enqueue_refusal(errors: &[GqlError]) -> MergeRefused {
     if errors
         .iter()
@@ -1138,6 +1320,43 @@ fn classify(status: StatusCode, headers: &HeaderMap, now: OffsetDateTime) -> GhE
 mod tests {
     use super::*;
     use time::macros::datetime;
+
+    #[test]
+    fn mutation_refusals_in_our_words() {
+        let err = |kind: Option<&str>, message: &str| {
+            vec![GqlError {
+                kind: kind.map(str::to_string),
+                message: message.into(),
+            }]
+        };
+        assert!(matches!(
+            mutation_refusal(&err(
+                None,
+                "Protected branch update failed for refs/heads/x"
+            )),
+            BranchRefused::Denied(_)
+        ));
+        assert!(matches!(
+            mutation_refusal(&err(Some("FORBIDDEN"), "nope")),
+            BranchRefused::Denied(_)
+        ));
+        assert!(matches!(
+            mutation_refusal(&err(None, "Resource not accessible by integration")),
+            BranchRefused::Denied(_)
+        ));
+        assert_eq!(
+            mutation_refusal(&err(None, "Merge conflict between base and head")),
+            BranchRefused::Conflict
+        );
+        assert_eq!(
+            mutation_refusal(&err(None, "Expected head oid does not match")),
+            BranchRefused::HeadMoved
+        );
+        assert_eq!(
+            mutation_refusal(&err(None, "Something else")),
+            BranchRefused::Refused
+        );
+    }
 
     #[test]
     fn next_page_from_link() {
