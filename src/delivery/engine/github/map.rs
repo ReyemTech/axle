@@ -1,5 +1,7 @@
 //! GitHub's words onto the neutral model.
 
+use std::collections::HashSet;
+
 use time::OffsetDateTime;
 
 use super::query::{GqlActor, GqlComment, GqlPr};
@@ -41,7 +43,28 @@ fn access(word: Option<&str>) -> Access {
     }
 }
 
+/// Check names the base branch's protection rule requires; none without a rule.
+fn required_names(pr: &GqlPr) -> HashSet<&str> {
+    let Some(rule) = pr
+        .base_ref
+        .as_ref()
+        .and_then(|b| b.branch_protection_rule.as_ref())
+    else {
+        return HashSet::new();
+    };
+    rule.required_status_check_contexts
+        .iter()
+        .map(String::as_str)
+        .chain(
+            rule.required_status_checks
+                .iter()
+                .map(|c| c.context.as_str()),
+        )
+        .collect()
+}
+
 fn checks(pr: &GqlPr) -> Checks {
+    let required = required_names(pr);
     let rollup_node = pr
         .latest_head_check
         .items()
@@ -65,7 +88,7 @@ fn checks(pr: &GqlPr) -> Checks {
                     name: c.context.clone().unwrap_or_default(),
                     source: None,
                     state: check_state(None, c.state.as_deref()),
-                    required: c.is_required,
+                    required: required.contains(c.context.as_deref().unwrap_or_default()),
                     url: c.target_url.clone(),
                 }
             } else {
@@ -77,7 +100,7 @@ fn checks(pr: &GqlPr) -> Checks {
                         .and_then(|s| s.app.as_ref())
                         .and_then(|a| a.slug.clone()),
                     state: check_state(c.status.as_deref(), c.conclusion.as_deref()),
-                    required: c.is_required,
+                    required: required.contains(c.name.as_deref().unwrap_or_default()),
                     url: c.details_url.clone(),
                 }
             }
@@ -170,8 +193,18 @@ pub(crate) fn to_snapshot(
                     _ => return None,
                 };
                 Some(Review {
-                    reviewer: person(r.author.as_ref()?),
-                    access: access(r.author_association.as_deref()),
+                    reviewer: r.author.as_ref().map_or_else(
+                        || Person {
+                            login: "ghost".into(),
+                            bot: false,
+                        },
+                        person,
+                    ),
+                    access: if r.author.is_some() {
+                        access(r.author_association.as_deref())
+                    } else {
+                        Access::Unknown
+                    },
                     verdict,
                     head_sha: r.commit.as_ref().map(|c| c.oid.clone()),
                     submitted_at: parse_time(r.submitted_at.as_deref()),
@@ -193,9 +226,11 @@ pub(crate) fn to_snapshot(
             .collect(),
         complete: pr.review_threads.is_complete(),
     };
+    let comments: Vec<Comment> = pr.comments.items().filter_map(comment).collect();
+    let dropped = comments.len() < pr.comments.items().count();
     let conversation = Conversation {
-        comments: pr.comments.items().filter_map(comment).collect(),
-        complete: pr.comments.is_complete(),
+        comments,
+        complete: pr.comments.is_complete() && !dropped,
     };
     PrSnapshot {
         repo: repo.clone(),
@@ -340,14 +375,16 @@ mod tests {
         assert_eq!(rollup(None), CheckRollup::None);
 
         let p = pr(
-            json!({"latestHeadCheck": {"nodes": [{"commit": {"statusCheckRollup": {
+            json!({"baseRef": {"branchProtectionRule": {"requiredStatusCheckContexts": ["build"],
+                "requiredStatusChecks": []}},
+            "latestHeadCheck": {"nodes": [{"commit": {"statusCheckRollup": {
             "state": "FAILURE",
             "contexts": {"pageInfo": {"hasNextPage": false}, "nodes": [
                 {"__typename": "CheckRun", "name": "build", "status": "COMPLETED",
                  "conclusion": "TIMED_OUT", "detailsUrl": "https://x/1",
-                 "checkSuite": {"app": {"slug": "actions"}}, "isRequired": true},
+                 "checkSuite": {"app": {"slug": "actions"}}},
                 {"__typename": "StatusContext", "context": "ci/legacy", "state": "EXPECTED",
-                 "targetUrl": null, "isRequired": false}
+                 "targetUrl": null}
             ]}}}}]}}),
         );
         let s = snap(&p);
@@ -433,5 +470,60 @@ mod tests {
             (Access::Unknown, Verdict::Commented)
         );
         assert_eq!(items[0].head_sha.as_deref(), Some("aaa"));
+    }
+
+    #[test]
+    fn required_comes_from_the_protection_rule() {
+        let checks = json!({"latestHeadCheck": {"nodes": [{"commit": {"statusCheckRollup": {
+            "state": "SUCCESS",
+            "contexts": {"pageInfo": {"hasNextPage": false}, "nodes": [
+                {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "StatusContext", "context": "ci/legacy", "state": "SUCCESS"}]}}}}]}});
+        let mut protected = checks.clone();
+        protected["baseRef"] = json!({"branchProtectionRule": {
+            "requiredStatusCheckContexts": ["ci/legacy"], "requiredStatusChecks": [{"context": "build"}]}});
+        let req: Vec<bool> = snap(&pr(protected))
+            .checks
+            .items
+            .iter()
+            .map(|c| c.required)
+            .collect();
+        assert_eq!(req, [true, true]);
+        let mut unprotected = checks;
+        unprotected["baseRef"] = json!({"branchProtectionRule": null});
+        let req: Vec<bool> = snap(&pr(unprotected))
+            .checks
+            .items
+            .iter()
+            .map(|c| c.required)
+            .collect();
+        assert_eq!(req, [false, false]);
+    }
+
+    #[test]
+    fn dropped_comment_marks_conversation_incomplete() {
+        let p = pr(json!({"comments": {"totalCount": 1, "nodes": [{
+            "id": "c1", "body": "x", "createdAt": null}]}}));
+        let s = snap(&p);
+        assert!(s.conversation.comments.is_empty());
+        assert!(!s.conversation.complete);
+    }
+
+    #[test]
+    fn review_without_author_is_kept_as_ghost() {
+        let p = pr(json!({"latestReviews": {"nodes": [{
+            "author": null, "authorAssociation": "OWNER", "state": "CHANGES_REQUESTED",
+            "submittedAt": "2026-12-09T10:00:00Z", "commit": {"oid": "aaa"}}]}}));
+        let items = snap(&p).reviews.items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].reviewer,
+            Person {
+                login: "ghost".into(),
+                bot: false
+            }
+        );
+        assert_eq!(items[0].access, Access::Unknown);
+        assert_eq!(items[0].verdict, Verdict::ChangesRequested);
     }
 }

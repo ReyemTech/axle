@@ -7,28 +7,26 @@ pub(crate) const PR_PAGE: u32 = 20;
 /// Pages read per repository and reconcile: 100 open PRs.
 pub(crate) const MAX_PAGES: u32 = 5;
 
-/// The `Cr` fragment; `$req` is how `isRequired` names the pull request (the one-PR query
-/// has `$n`, the repository query reads the node's own `id`).
+/// The `Cr` fragment, shared by both queries. Required checks come from the base branch's
+/// protection rule (`baseRef`), not from `isRequired`, whose argument cannot name a node's
+/// own id in a batched query.
 macro_rules! fragment {
-    ($req:literal) => {
+    () => {
         concat!(
-            "fragment Cr on PullRequest { id number title state isDraft url createdAt updatedAt ",
-            "author { __typename login } headRefName headRefOid baseRefName baseRefOid ",
-            "mergeable mergeStateStatus mergedAt mergeCommit { oid parents { totalCount } } ",
-            "commits(last: 30) { totalCount nodes { commit { oid authors(first: 3) { user { login } email } } } } ",
-            "latestHeadCheck: commits(last: 1) { nodes { commit { statusCheckRollup { state ",
-            "contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ",
-            "... on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } isRequired(",
-            $req,
-            ") } ",
-            "... on StatusContext { context state targetUrl isRequired(",
-            $req,
-            ") } } } } } } } ",
-            "latestReviews(first: 50) { nodes { author { __typename login } authorAssociation state submittedAt commit { oid } } } ",
-            "reviewThreads(first: 50) { totalCount nodes { isResolved isOutdated path line ",
-            "comments(first: 1) { nodes { id author { __typename login } body createdAt url } } } } ",
-            "comments(last: 50) { totalCount nodes { id author { __typename login } body createdAt url } } ",
-            "files(first: 100) { totalCount nodes { path additions deletions changeType } } }"
+    "fragment Cr on PullRequest { id number title state isDraft url createdAt updatedAt ",
+    "author { __typename login } headRefName headRefOid baseRefName baseRefOid ",
+    "baseRef { branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } } } ",
+    "mergeable mergeStateStatus mergedAt mergeCommit { oid parents { totalCount } } ",
+    "commits(last: 30) { totalCount nodes { commit { oid authors(first: 3) { user { login } email } } } } ",
+    "latestHeadCheck: commits(last: 1) { nodes { commit { statusCheckRollup { state ",
+    "contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ",
+    "... on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } } ",
+    "... on StatusContext { context state targetUrl } } } } } } } ",
+    "latestReviews(first: 50) { nodes { author { __typename login } authorAssociation state submittedAt commit { oid } } } ",
+    "reviewThreads(first: 50) { totalCount nodes { isResolved isOutdated path line ",
+    "comments(first: 1) { nodes { id author { __typename login } body createdAt url } } } } ",
+    "comments(last: 50) { totalCount nodes { id author { __typename login } body createdAt url } } ",
+    "files(first: 100) { totalCount nodes { path additions deletions changeType } } }"
         )
     };
 }
@@ -41,7 +39,7 @@ pub(crate) const OPEN_PRS_QUERY: &str = concat!(
     "pullRequests(states: OPEN, first: $first, after: $after, ",
     "orderBy: {field: UPDATED_AT, direction: DESC}) { ",
     "pageInfo { hasNextPage endCursor } nodes { ...Cr } } } } ",
-    fragment!("pullRequestId: id")
+    fragment!()
 );
 
 /// One pull request in any state.
@@ -50,7 +48,7 @@ pub(crate) const ONE_PR_QUERY: &str = concat!(
     "rateLimit { cost remaining resetAt } ",
     "repository(owner: $owner, name: $name) { defaultBranchRef { name } ",
     "pullRequest(number: $n) { ...Cr } } } ",
-    fragment!("pullRequestNumber: $n")
+    fragment!()
 );
 
 #[derive(Debug, Deserialize)]
@@ -154,6 +152,7 @@ pub(crate) struct GqlPr {
     pub base_ref_name: String,
     #[serde(default)]
     pub base_ref_oid: String,
+    pub base_ref: Option<GqlBaseRef>,
     pub mergeable: Option<String>,
     pub merge_state_status: Option<String>,
     pub merged_at: Option<String>,
@@ -170,6 +169,27 @@ pub(crate) struct GqlPr {
     pub comments: Conn<GqlComment>,
     #[serde(default)]
     pub files: Conn<GqlFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlBaseRef {
+    pub branch_protection_rule: Option<GqlProtection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlProtection {
+    #[serde(default)]
+    pub required_status_check_contexts: Vec<String>,
+    #[serde(default)]
+    pub required_status_checks: Vec<GqlRequiredCheck>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlRequiredCheck {
+    #[serde(default)]
+    pub context: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -251,8 +271,6 @@ pub(crate) struct GqlContext {
     pub context: Option<String>,
     pub state: Option<String>,
     pub target_url: Option<String>,
-    #[serde(default)]
-    pub is_required: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -315,4 +333,19 @@ pub(crate) struct GqlFile {
     #[serde(default)]
     pub deletions: i64,
     pub change_type: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queries_have_no_is_required_and_no_bare_field_arguments() {
+        for q in [OPEN_PRS_QUERY, ONE_PR_QUERY] {
+            assert!(!q.contains("isRequired"));
+            assert!(!q.contains(": id)") && !q.contains(": id,"));
+            assert!(q.contains("rateLimit { cost remaining resetAt }"));
+            assert!(q.contains("branchProtectionRule"));
+        }
+    }
 }
