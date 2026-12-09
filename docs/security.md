@@ -298,6 +298,13 @@ gh attestation verify axle-mcp-x86_64-unknown-linux-gnu.tar.xz -R ReyemTech/axle
 gh attestation verify oci://ghcr.io/reyemtech/axle:X.Y.Z -R ReyemTech/axle
 ```
 
+- **Where it was built.** The macOS archives are built on a self-hosted runner (the
+  maintainer's Mac mini), so their provenance names a self-hosted build platform, which SLSA
+  treats as weaker than a GitHub-hosted one: the attestation still ties the archive to this
+  repository's workflow and commit, but the build machine is not GitHub's isolated,
+  single-use VM. The Linux archives and the container image are still built on GitHub-hosted
+  runners. `gh attestation verify --deny-self-hosted-runners` accepts only those.
+
 - **Helm chart.** The chart is signed keyless with cosign; verify it with
   `cosign verify ghcr.io/reyemtech/charts/axle:X.Y.Z` as
   [the Kubernetes guide](deploy/kubernetes.md#verify-the-chart-signature) shows.
