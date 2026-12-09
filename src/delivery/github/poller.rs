@@ -1704,13 +1704,14 @@ impl Poller {
             .map(|r| PrActions::at(r, head))
             .unwrap_or_default();
         let proofs = crate::service::delivery::auto_complete::head_proofs(pr, &v);
-        // The receipts the gate counts, for the task page (`review.source: local` counts no
-        // GitHub proof).
+        // The receipts the gate counts, for the task page: clean proofs only
+        // (`review.source: local` counts no GitHub proof).
         let counted: Vec<AutoMergeReceipt> = if gate.source == "local" {
             Vec::new()
         } else {
             proofs
                 .iter()
+                .filter(|p| p.clean)
                 .map(|p| AutoMergeReceipt {
                     source: p.source.as_str().into(),
                     reviewer: p.reviewer.clone(),
