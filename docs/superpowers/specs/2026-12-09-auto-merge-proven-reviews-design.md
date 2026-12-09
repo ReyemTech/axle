@@ -88,7 +88,7 @@ diff is identical at both. This reuses the patch hash of `review_rounds` (`file_
 | `delivery.merge_method` | `auto`, `merge`, `squash`, `rebase` | `auto` |
 | *(step 2)* `delivery.auto_merge_max_lines` | lines | 200 |
 | *(step 2)* `delivery.update_branch` | `off`, `rebase`, `merge`, `auto` | `auto` |
-| *(step 2)* `delivery.native_auto_merge` | `off`, `auto` | `auto` |
+| *(step 2)* `delivery.native_auto_merge` | `off`, `auto` | `off` |
 | *(step 2)* `review.check_apps` | app slugs | empty |
 
 `Kind::Logins` is a new setting kind: a list of GitHub logins, trimmed, lowercased, with a

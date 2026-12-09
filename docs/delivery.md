@@ -639,6 +639,11 @@ who:
 - is not `github-actions` (a workflow can approve with the repository token);
 - is on `review.reviewers`, when that list is set.
 
+A **check** counts too, when you name its app in
+[`review.check_apps`](configuration.md#settings-in-the-database): a successful check run on
+the head by that GitHub App (its slug), or a successful commit status by that account, is one
+review by it. The PR's author and the agents' accounts never count this way either.
+
 Codex counts only as the GitHub App `chatgpt-codex-connector`, not as any account whose name
 contains "codex". While agents push as your own account, your own reviews do not count (you
 are the author); once agents push as their own GitHub App, list it in
@@ -656,7 +661,10 @@ Axle merges the **first open PR of the task's stack** only when every one of the
 and shows the ones that do not on the task page, under "Why PR #12 did not auto-merge":
 
 - the PR is in the project's class (`docs_test_ci`: every changed path is documentation,
-  a test or CI configuration; `all`: any PR; `small` is not available yet);
+  a test or CI configuration; `small`: at most `delivery.auto_merge_max_lines` lines added
+  plus deleted, default 200; `all`: any PR);
+- it is not paused (**Pause auto-merge** on the task page), and GitHub has not refused
+  Axle's merge token on this head (below);
 - it is open, not a draft, and its read is of the stored head;
 - CI is `passing`;
 - at least `review.min_rounds` distinct qualifying reviewers with a clean review (an
@@ -673,8 +681,7 @@ and shows the ones that do not on the task page, under "Why PR #12 did not auto-
   `BLOCKED` (a required approval, code owners, required checks), `DIRTY` (conflicts),
   `BEHIND` (the repository requires branches to be up to date), `UNSTABLE` and `UNKNOWN`
   each stop the merge with their reason. A `BLOCKED` PR whose base requires a merge queue,
-  with no review requirement left, goes to the queue. Axle never bypasses branch protection
-  and does not update a branch that is behind yet.
+  with no review requirement left, goes to the queue. Axle never bypasses branch protection.
 
 Each head is tried **once**: a guarded write claims it before the merge request goes out,
 so a lost race merges nothing, and only a new push gets a new attempt. The merge request
@@ -685,7 +692,50 @@ retried on that head.
 
 The gate reads the same GraphQL request as auto-complete, which also returns the
 repository's merge settings and GitHub's merge state. For a task under auto-merge it is read
-each cycle while the PR has passing CI and something moved, and at least every 10 minutes.
+each cycle while the PR has passing CI (or CI still running, under
+`delivery.native_auto_merge: auto`) and something moved, and at least every 10 minutes.
+
+The task page lists, next to the blockers, the reviews the gate counted for the head:
+source (GitHub review, Codex receipt, check run, commit status), reviewer, the commit it was
+made on (an earlier head with the identical diff counts) and a link to it on GitHub.
+
+#### Branches behind their base
+
+When `BEHIND` is the only thing in the way, Axle asks GitHub to update the branch
+(`updatePullRequestBranch`, guarded by the head it read), once per head, by
+[`delivery.update_branch`](configuration.md#settings-in-the-database):
+
+- `auto` (the default) and `rebase` rebase the branch onto its base. This project's rule is
+  "rebase onto the base, never merge it in"; a rebase also works where the repository
+  requires linear history or allows no merge commits. So `auto` always rebases;
+- `merge` merges the base into the branch, only when you choose it;
+- `off` leaves the branch to you, and the blocker says so.
+
+The rebased head keeps its reviews only through the carry-over above: the same patch keeps
+them, a different one needs a new review. The thread gets "PR #12 updated with main" (fetch
+before pushing again). A conflict sends "PR #12 conflicts with main" to the task's owner and
+wakes it, like a conflict GitHub reports; any other refusal is told too. Either is shown on
+the task page and not retried on that head.
+
+#### GitHub's auto-merge
+
+With [`delivery.native_auto_merge`](configuration.md#settings-in-the-database) set to `auto`
+(it is `off` by default), a PR held only by required checks still running (Axle's CI word is
+pending and GitHub says `BLOCKED` by branch rules) in a repository that allows auto-merge
+gets GitHub's own auto-merge (`enablePullRequestAutoMerge`, guarded by the head), once per
+head, with the method Axle would merge with. GitHub then merges it the moment its required
+checks pass; the thread gets "PR #12: GitHub's auto-merge is on" and the task page says so.
+Axle does not merge that head itself. It is never used with a merge queue (the queue
+already waits on the checks). If GitHub refuses, Axle merges by itself once CI passes, as
+with the setting off.
+
+#### The merge token's rights
+
+When GitHub refuses Axle's merge token while merging, updating a branch or turning
+auto-merge on (a `403`, branch protection or a push restriction, "not authorized"), the
+task page says "Axle's merge token can't merge here: …", the thread gets one note for the
+head, and Axle stops trying that head. A new push gets a new attempt; give the token
+`contents: write` and a place in the branch's rules, or merge it yourself.
 
 ### Fallback match by short id
 

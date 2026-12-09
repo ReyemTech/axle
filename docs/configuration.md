@@ -95,12 +95,16 @@ it. See [auto-merge](delivery.md#auto-merge).
 
 | Key | Values | Default | What it does |
 |---|---|---|---|
-| `delivery.auto_merge` | `off`, `docs_test_ci`, `small`, `all` | `off` | Which clean pull requests the poller merges: none; only those whose every changed path is documentation, a test or CI configuration; small ones (not available yet: it blocks and says so); or every one. |
+| `delivery.auto_merge` | `off`, `docs_test_ci`, `small`, `all` | `off` | Which clean pull requests the poller merges: none; only those whose every changed path is documentation, a test or CI configuration; small ones (at most `delivery.auto_merge_max_lines` lines added plus deleted); or every one. |
+| `delivery.auto_merge_max_lines` | 1 to 100000 | 200 | The `small` class's limit: lines added plus deleted, as GitHub counts them. |
+| `delivery.update_branch` | `auto`, `rebase`, `merge`, `off` | `auto` | When GitHub's `BEHIND` (the repository requires branches to be up to date) is the only thing holding an auto-merge, Axle asks GitHub once per head to update the branch (`updatePullRequestBranch`). `auto` and `rebase` rebase it onto the base: this project's rule is to rebase, never merge the base in, and a rebase also suits repositories that require linear history or allow no merge commits. `merge` merges the base in, only when you choose it. A conflict or refusal goes back to the task's owner. |
+| `delivery.native_auto_merge` | `off`, `auto` | `off` | With `auto`, when only required checks still running hold a PR (CI pending, GitHub `BLOCKED` by branch rules) and the repository allows auto-merge, Axle turns on GitHub's own auto-merge once per head with the merge method it would use, and GitHub merges when the checks pass. Never with a merge queue. |
 | `delivery.auto_merge_migrations` | on / off | off | Let auto-merge take a pull request that changes `migrations/`. |
 | `delivery.merge_method` | `auto`, `merge`, `squash`, `rebase` | `auto` | How Axle merges, from the task page or by itself. `auto` uses the repository's default method first, then merge commit, squash and rebase among those it allows. A fixed method the repository does not allow stops the merge; Axle never falls back to another. |
 | `delivery.agent_identity` | GitHub logins, at most 32 | none | The accounts your agents push or comment as. Their reviews never count. |
 | `review.min_rounds` | 1 to 5 | 1 | Distinct qualifying reviewers with a clean review needed on the head (or on an earlier head with the identical diff). |
 | `review.reviewers` | GitHub logins, at most 32 | none | When set, only these reviewers count. |
+| `review.check_apps` | GitHub App slugs or logins, at most 32 | none | A successful check run (by the app with this slug) or commit status (by this account) on the head counts as one review, as a review by that app would. Never the PR's author or an agent account. |
 | `review.source` | `either`, `github`, `local` | `either` | Where a review may come from: GitHub, Axle's local reviewer service, or GitHub then the local reviewer. The local reviewer is not built yet, so `local` never merges in this release. |
 | `review.github_wait_minutes` | 5 to 1440 | 30 | Under `either`, minutes to wait for a GitHub review before the local reviewer is asked. Stored now; takes effect with the local reviewer. |
 
