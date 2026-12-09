@@ -63,6 +63,12 @@ pub enum ConfigError {
          user, query or fragment, got {0:?}"
     )]
     GithubApiUrl(String),
+    #[error("AXL_GITHUB_APP_ID and AXL_GITHUB_APP_PRIVATE_KEY must be set together")]
+    GithubAppIncomplete,
+    #[error("AXL_GITHUB_APP_ID must be a positive integer, got {0:?}")]
+    GithubAppId(String),
+    #[error("AXL_GITHUB_APP_PRIVATE_KEY is not an RSA private key in PEM (PKCS#1 or PKCS#8)")]
+    GithubAppKey,
 }
 
 /// The requested UI sign-in mode (`AXL_UI_AUTH`).

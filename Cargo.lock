@@ -211,6 +211,7 @@ dependencies = [
  "proptest",
  "pulldown-cmark",
  "reqwest",
+ "ring",
  "rmcp",
  "schemars",
  "scraper",

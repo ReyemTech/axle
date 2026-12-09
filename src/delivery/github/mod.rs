@@ -5,6 +5,7 @@
 //! an adaptive cap (`budget`) and hands what it read to `DeliveryService`.
 
 pub mod api;
+pub mod app;
 pub mod budget;
 pub mod client;
 pub mod contain;
@@ -43,6 +44,11 @@ pub struct GithubConfig {
     pub max_requests: u32,
     /// `AXL_GITHUB_API_URL`, without a trailing `/`.
     pub api_url: String,
+    /// `AXL_GITHUB_APP_ID` with `AXL_GITHUB_APP_PRIVATE_KEY`: a GitHub App from env, which
+    /// overrides a stored one. `None` when neither is set.
+    pub app: Option<app::AppSecrets>,
+    /// `AXL_GITHUB_WEBHOOK_SECRET`: overrides a stored App's webhook secret.
+    pub webhook_secret: Option<SecretToken>,
 }
 
 impl Default for GithubConfig {
@@ -53,12 +59,14 @@ impl Default for GithubConfig {
             poll: Duration::from_secs(DEFAULT_POLL_SECS),
             max_requests: MAX_REQUESTS_CEILING,
             api_url: DEFAULT_API_URL.to_string(),
+            app: None,
+            webhook_secret: None,
         }
     }
 }
 
 impl GithubConfig {
-    /// Reads the five variables; an invalid value is an error naming its variable.
+    /// Reads the eight variables; an invalid value is an error naming its variable.
     pub fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let secret = |name: &str| {
             get(name)
@@ -86,12 +94,34 @@ impl GithubConfig {
             None => DEFAULT_API_URL.to_string(),
             Some(raw) => parse_api_url(&raw).ok_or(ConfigError::GithubApiUrl(raw))?,
         };
+        let webhook_secret = secret("AXL_GITHUB_WEBHOOK_SECRET");
+        let non_blank = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+        let app = match (
+            non_blank("AXL_GITHUB_APP_ID"),
+            non_blank("AXL_GITHUB_APP_PRIVATE_KEY"),
+        ) {
+            (None, None) => None,
+            (Some(id), Some(key)) => {
+                let id = id.trim().to_string();
+                if !id.parse::<u64>().is_ok_and(|n| n > 0) {
+                    return Err(ConfigError::GithubAppId(id));
+                }
+                let webhook = webhook_secret.as_ref().map(|s| s.expose().to_string());
+                Some(
+                    app::AppSecrets::new(id, key.trim(), webhook)
+                        .map_err(|_| ConfigError::GithubAppKey)?,
+                )
+            }
+            _ => return Err(ConfigError::GithubAppIncomplete),
+        };
         Ok(Self {
             token,
             merge_token,
             poll: Duration::from_secs(poll),
             max_requests,
             api_url,
+            app,
+            webhook_secret,
         })
     }
 }
@@ -212,6 +242,52 @@ mod tests {
             let e = cfg(&[("AXL_GITHUB_API_URL", bad)]).unwrap_err();
             assert!(e.to_string().contains("AXL_GITHUB_API_URL"), "{bad}: {e}");
         }
+    }
+
+    #[test]
+    fn github_app_config() {
+        let pem = app::test_pem();
+        let c = cfg(&[
+            ("AXL_GITHUB_APP_ID", " 123 "),
+            ("AXL_GITHUB_APP_PRIVATE_KEY", &pem),
+            ("AXL_GITHUB_WEBHOOK_SECRET", "whsec\n"),
+        ])
+        .unwrap();
+        let app = c.app.expect("app");
+        assert_eq!(app.app_id, "123");
+        assert!(app.webhook_secret().is_some());
+        assert!(c.webhook_secret.is_some());
+        assert!(cfg(&[]).unwrap().app.is_none());
+
+        let e = cfg(&[("AXL_GITHUB_APP_ID", "123")]).unwrap_err();
+        assert!(matches!(e, ConfigError::GithubAppIncomplete), "{e}");
+        let e = cfg(&[("AXL_GITHUB_APP_PRIVATE_KEY", &pem)]).unwrap_err();
+        assert!(matches!(e, ConfigError::GithubAppIncomplete), "{e}");
+        for bad in ["abc", "0", "-4"] {
+            let e = cfg(&[
+                ("AXL_GITHUB_APP_ID", bad),
+                ("AXL_GITHUB_APP_PRIVATE_KEY", &pem),
+            ])
+            .unwrap_err();
+            assert!(matches!(e, ConfigError::GithubAppId(_)), "{bad}: {e}");
+        }
+        let e = cfg(&[
+            ("AXL_GITHUB_APP_ID", "123"),
+            ("AXL_GITHUB_APP_PRIVATE_KEY", "not a key SECRETX"),
+        ])
+        .unwrap_err();
+        assert!(matches!(e, ConfigError::GithubAppKey), "{e}");
+        assert!(!e.to_string().contains("SECRETX"), "{e}");
+        // Neither the key nor the webhook secret shows in the config's Debug output.
+        let c = cfg(&[
+            ("AXL_GITHUB_APP_ID", "123"),
+            ("AXL_GITHUB_APP_PRIVATE_KEY", &pem),
+            ("AXL_GITHUB_WEBHOOK_SECRET", "whsecSECRET"),
+        ])
+        .unwrap();
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("PRIVATE KEY"), "{shown}");
+        assert!(!shown.contains("whsecSECRET"), "{shown}");
     }
 
     #[test]

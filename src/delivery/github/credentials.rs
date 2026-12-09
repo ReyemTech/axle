@@ -30,6 +30,15 @@ impl SecretToken {
     }
 }
 
+/// Equal when the token text is (for tests and caches; never printed).
+impl PartialEq for SecretToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.expose() == other.expose()
+    }
+}
+
+impl Eq for SecretToken {}
+
 impl fmt::Debug for SecretToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SecretToken(***)")
