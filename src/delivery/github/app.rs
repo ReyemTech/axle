@@ -408,14 +408,53 @@ impl AppClient {
         }
     }
 
-    /// One request: its status, body and the `Link` header's next page. Transport failures
-    /// keep only their kind, never the URL.
+    /// `GET /user` with a personal token: its login and expiry, `None` when GitHub refuses
+    /// the token (401). Checks a token before it is stored.
+    pub async fn token_user(
+        &self,
+        token: &SecretToken,
+    ) -> Result<Option<TokenUser>, CredentialError> {
+        let (status, body, headers) = self.send_full("GET", "/user", Auth::Token(token)).await?;
+        match status {
+            200..=299 => {
+                let user: WireUser = decode(&body)?;
+                let expires_at = headers
+                    .get("github-authentication-token-expiration")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_expiration);
+                Ok(Some(TokenUser {
+                    login: user.login,
+                    expires_at,
+                }))
+            }
+            401 => Ok(None),
+            s => Err(CredentialError::Mint(format!("HTTP {s}"))),
+        }
+    }
+
+    /// One request: its status, body and the `Link` header's next page.
     async fn send(
         &self,
         method: &str,
         path: &str,
         auth: Auth<'_>,
     ) -> Result<(u16, Vec<u8>, Option<u32>), CredentialError> {
+        let (status, body, headers) = self.send_full(method, path, auth).await?;
+        let next = headers
+            .get("link")
+            .and_then(|v| v.to_str().ok())
+            .and_then(next_page);
+        Ok((status, body, next))
+    }
+
+    /// One request: its status, body and headers. Transport failures keep only their kind,
+    /// never the URL.
+    async fn send_full(
+        &self,
+        method: &str,
+        path: &str,
+        auth: Auth<'_>,
+    ) -> Result<(u16, Vec<u8>, reqwest::header::HeaderMap), CredentialError> {
         let url = format!("{}{}", self.api_url, path);
         let bearer = match auth {
             Auth::App(app, now) => app.jwt(now),
@@ -448,17 +487,40 @@ impl AppClient {
                 )
             })?;
         let status = resp.status().as_u16();
-        let next = resp
-            .headers()
-            .get("link")
-            .and_then(|v| v.to_str().ok())
-            .and_then(next_page);
+        let headers = resp.headers().clone();
         let body = resp
             .bytes()
             .await
             .map_err(|_| CredentialError::Mint("response body failed".into()))?;
-        Ok((status, body.to_vec(), next))
+        Ok((status, body.to_vec(), headers))
     }
+}
+
+/// Who a personal token belongs to, and when it expires (fine-grained tokens say).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenUser {
+    pub login: String,
+    pub expires_at: Option<OffsetDateTime>,
+}
+
+#[derive(Deserialize)]
+struct WireUser {
+    login: String,
+}
+
+/// `github-authentication-token-expiration`: `2027-01-31 00:00:00 UTC` (an offset such as
+/// `+0100` is accepted too).
+fn parse_expiration(raw: &str) -> Option<OffsetDateTime> {
+    let raw = raw.trim();
+    let utc =
+        time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second] UTC");
+    if let Ok(t) = time::PrimitiveDateTime::parse(raw, utc) {
+        return Some(t.assume_utc());
+    }
+    let offset = time::macros::format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second] [offset_hour sign:mandatory][offset_minute]"
+    );
+    OffsetDateTime::parse(raw, offset).ok()
 }
 
 fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, CredentialError> {

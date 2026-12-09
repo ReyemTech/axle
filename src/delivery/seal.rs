@@ -39,6 +39,15 @@ impl SecretKey {
         XChaCha20Poly1305::new(&self.0.into())
     }
 
+    /// A 32-byte key for `purpose`, derived from this one (HMAC-SHA256 with the purpose as
+    /// the message), so each use of `AXL_SECRET_KEY` has its own key.
+    pub(crate) fn derive(&self, purpose: &[u8]) -> [u8; 32] {
+        let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&self.0)
+            .expect("HMAC takes a key of any length");
+        mac.update(purpose);
+        mac.finalize().into_bytes().into()
+    }
+
     /// The first 8 hex digits of SHA-256("axl secret key id v1" || key): stored with each
     /// sealed credential, so a row sealed under another key is named, not just unopenable.
     pub fn key_id(&self) -> String {
