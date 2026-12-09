@@ -978,7 +978,7 @@ async fn duplicate_turn_report_does_not_wait_for_sqlite_writer() {
     let (store, file) = common::sqlite_store().await;
     let s = session(&store).await;
     let id = s.session.id;
-    let reported_at = T0 - Duration::seconds(1);
+    let reported_at = T0 - Duration::seconds(1) + Duration::nanoseconds(123);
     store
         .report_turn_at(
             id,

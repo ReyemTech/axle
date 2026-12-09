@@ -19,6 +19,9 @@ impl SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<SessionId>> {
         let in_scope = self.db.scope();
+        // SQLite timestamps are encoded at microsecond precision. Compare and bind the same
+        // normalized value so nanosecond client reports can match their persisted copy.
+        let reported_at = reported_at.map(|at| ts::dec(&ts::enc(at))).transpose()?;
         // Heartbeats often repeat the exact same turn report. If the committed row already
         // has this state and an equal or newer client timestamp, the guarded update below
         // cannot change it. Read-only reports can return here without waiting for SQLite's
