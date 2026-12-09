@@ -584,7 +584,7 @@ the names and keys, call 10 the model additions).
   - `author { __typename login }`
   - `headRefName, headRefOid, baseRefName, baseRefOid`
   - `mergeable, mergeStateStatus, mergedAt, mergeCommit { oid parents { totalCount } }`
-  - `commits(last: 30) { totalCount nodes { commit { oid authors(first: 3) { user { login } email } } } }`
+  - `commits(last: 30) { totalCount nodes { commit { oid authors(first: 3) { nodes { user { login } email } } } } }`
   - `latestHeadCheck: commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } } ... on StatusContext { context state targetUrl } } } } } }`, plus `baseRef { branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } } }`. `Check.required` comes from the base branch's protection rule, not from `isRequired`: its `pullRequestId`/`pullRequestNumber` argument must be a literal or a request variable, so a batched repo query cannot give each PR its own value. Rulesets come in a later step.
   - `latestReviews(first: 50) { nodes { author { __typename login } authorAssociation state submittedAt commit { oid } } }`
   - `reviewThreads(first: 50) { totalCount nodes { isResolved isOutdated path line comments(first: 1) { nodes { id author { __typename login } body createdAt url } } } }`
@@ -708,6 +708,10 @@ the names and keys, call 10 the model additions).
       /// Then observe_one each in-flight linked PR of this repo (delivery_in_flight, same
       /// owner/name) missing from the open set whose stored state is not already merged or
       /// closed, and upsert it. PR item: observe_one → upsert. Writes nothing on Err.
+      /// Known limit (follow-up axl-214ee6b2): a pass is all-or-nothing, so one PR whose read
+      /// keeps failing, or a first observe that needs more REST requests than one budget
+      /// window allows (many PRs with many file pages), repeats without progress. The
+      /// follow-up persists each PR's snapshot as it completes, so later windows resume.
       pub async fn run(&self, work: &EngineWork) -> Result<ItemReport, ItemError>;
       /// Claims due items one at a time and runs them with up to `parallel` in flight. Each
       /// ends Done, or Retry at retry_at(…) with the error's class() and Display. A
