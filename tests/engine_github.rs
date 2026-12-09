@@ -203,6 +203,38 @@ async fn budget_caps_the_share() {
 }
 
 #[tokio::test]
+async fn failed_answers_are_charged_to_the_budget() {
+    let stub = GithubStub::start().await;
+    let reset = (T0 + Duration::hours(1)).unix_timestamp().to_string();
+    stub.get(
+        "/gone",
+        vec![
+            StubResponse::json(404, json!({ "message": "Not Found" }))
+                .header("x-ratelimit-remaining", "10")
+                .header("x-ratelimit-reset", &reset),
+        ],
+    );
+    let f = GithubForge::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("ghp_t".into())))),
+        Arc::new(TestClock::new(T0)),
+        GithubForgeOptions {
+            concurrency: 4,
+            budget_percent: Some(20),
+            credential_label: "l".into(),
+        },
+    );
+    // The first 404 opens the window (share 2); two more spend it; then it is capped.
+    for _ in 0..3 {
+        let err = f.transport().rest_get::<Value>(&repo("web"), "/gone").await;
+        assert_eq!(err.unwrap_err(), ObserveError::NotFound);
+    }
+    let err = f.transport().rest_get::<Value>(&repo("web"), "/gone").await;
+    assert_eq!(err.unwrap_err().class(), "budget_capped");
+    assert_eq!(stub.requests().len(), 3);
+}
+
+#[tokio::test]
 async fn token_never_in_error_text() {
     let stub = GithubStub::start().await;
     let mut errors = Vec::new();

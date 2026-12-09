@@ -25,7 +25,7 @@ pub use crate::domain::MergeMethod;
 use crate::store::Store;
 
 /// How long one request may take.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// A rate limit without a usable reset time pauses this long.
 const DEFAULT_PAUSE: time::Duration = time::Duration::minutes(1);
 /// Task pages refresh more often than this; cache successful queue-state reads briefly so

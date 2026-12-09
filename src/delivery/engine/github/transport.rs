@@ -4,7 +4,6 @@
 //! GitHub sent, never the `Authorization` header.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration as StdDuration;
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use serde::Deserialize;
@@ -14,11 +13,10 @@ use tokio::sync::Semaphore;
 
 use crate::clock::Clock;
 use crate::delivery::engine::ObserveError;
-use crate::delivery::github::client::{graphql_url, next_page};
+use crate::delivery::github::client::{REQUEST_TIMEOUT, graphql_url, next_page};
 use crate::delivery::github::credentials::{GithubCredentials, TokenPurpose};
 use crate::delivery::links::RepoRef;
 
-const REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(20);
 /// How long a secondary limit without a `Retry-After`, or a GraphQL `RATE_LIMITED`, waits.
 const DEFAULT_BACKOFF: Duration = Duration::seconds(60);
 const REST_API_VERSION: &str = "2022-11-28";
@@ -153,11 +151,17 @@ impl Transport {
         let (_, bytes) = self
             .send(repo, Api::Graphql, |http| http.post(&url).json(&body))
             .await?;
-        let envelope: GqlEnvelope<serde_json::Value> =
-            serde_json::from_slice(&bytes).map_err(|_| ObserveError::Decode)?;
+        let envelope: GqlEnvelope<serde_json::Value> = match serde_json::from_slice(&bytes) {
+            Ok(e) => e,
+            Err(_) => {
+                self.charge(Api::Graphql, 1);
+                return Err(ObserveError::Decode);
+            }
+        };
         let now = self.clock.now();
-        if let Some(rate) = envelope.data.as_ref().and_then(|d| d.get("rateLimit")) {
-            self.observe_graphql_rate(rate);
+        match envelope.data.as_ref().and_then(|d| d.get("rateLimit")) {
+            Some(rate) => self.observe_graphql_rate(rate),
+            None => self.charge(Api::Graphql, 1),
         }
         if !envelope.errors.is_empty() {
             let err = classify_graphql(&envelope.errors, now);
@@ -181,7 +185,6 @@ impl Transport {
                     .header("X-GitHub-Api-Version", REST_API_VERSION)
             })
             .await?;
-        self.observe_rest_rate(&headers);
         let next = headers
             .get("link")
             .and_then(|v| v.to_str().ok())
@@ -204,13 +207,11 @@ impl Transport {
             .await
             .map_err(|_| ObserveError::Transient("transport closed".into()))?;
         self.precheck(api)?;
-        let token = self
-            .creds
-            .token_for(repo, TokenPurpose::Read)
-            .await
-            .ok()
-            .flatten()
-            .ok_or(ObserveError::NoCredential)?;
+        let token = match self.creds.token_for(repo, TokenPurpose::Read).await {
+            Ok(Some(token)) => token,
+            Ok(None) => return Err(ObserveError::NoCredential),
+            Err(_) => return Err(ObserveError::Transient("credentials unavailable".into())),
+        };
         let mut auth = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
             .map_err(|_| ObserveError::InvalidCredential)?;
         auth.set_sensitive(true);
@@ -234,6 +235,13 @@ impl Transport {
         })?;
         let status = resp.status();
         let headers = resp.headers().clone();
+        // GitHub charges quota for every answer, failed or not.
+        if matches!(api, Api::Rest) {
+            self.observe_rest_rate(&headers);
+        } else if !status.is_success() {
+            self.charge(api, 1);
+            self.observe_headers(api, &headers);
+        }
         let bytes = resp
             .bytes()
             .await
@@ -291,17 +299,37 @@ impl Transport {
         }
     }
 
-    fn observe_rest_rate(&self, headers: &HeaderMap) {
-        let mut st = self.state.lock().unwrap();
-        if let Some(b) = st.rest.as_mut() {
-            b.spend(1);
-            if let (Some(remaining), Some(reset)) = (
-                header_num(headers, "x-ratelimit-remaining"),
-                header_num(headers, "x-ratelimit-reset").and_then(unix),
-            ) {
-                b.observe(u32::try_from(remaining).unwrap_or(u32::MAX), reset);
-            }
+    fn budget_mut(st: &mut CredState, api: Api) -> Option<&mut ShareBudget> {
+        match api {
+            Api::Graphql => st.graphql.as_mut(),
+            Api::Rest => st.rest.as_mut(),
         }
+    }
+
+    /// Spends `cost` of the share for `api`.
+    fn charge(&self, api: Api, cost: u32) {
+        if let Some(b) = Self::budget_mut(&mut self.state.lock().unwrap(), api) {
+            b.spend(cost);
+        }
+    }
+
+    /// Reads the window from `x-ratelimit-*` headers.
+    fn observe_headers(&self, api: Api, headers: &HeaderMap) {
+        let (Some(remaining), Some(reset)) = (
+            header_num(headers, "x-ratelimit-remaining"),
+            header_num(headers, "x-ratelimit-reset").and_then(unix),
+        ) else {
+            return;
+        };
+        if let Some(b) = Self::budget_mut(&mut self.state.lock().unwrap(), api) {
+            b.observe(u32::try_from(remaining).unwrap_or(u32::MAX), reset);
+        }
+    }
+
+    /// A REST answer costs one request; its headers say where the window stands.
+    fn observe_rest_rate(&self, headers: &HeaderMap) {
+        self.charge(Api::Rest, 1);
+        self.observe_headers(Api::Rest, headers);
     }
 }
 
@@ -403,6 +431,7 @@ mod tests {
 
     use super::*;
     use crate::delivery::engine::ObserveError;
+    use crate::delivery::github::credentials::CredentialError;
 
     const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
 
@@ -415,6 +444,43 @@ mod tests {
             );
         }
         h
+    }
+
+    struct Unavailable;
+
+    #[async_trait::async_trait]
+    impl GithubCredentials for Unavailable {
+        async fn token_for(
+            &self,
+            _repo: &RepoRef,
+            _purpose: TokenPurpose,
+        ) -> Result<Option<crate::delivery::github::credentials::SecretToken>, CredentialError>
+        {
+            Err(CredentialError::Unavailable)
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_credentials_are_transient_not_missing() {
+        let t = Transport::new(
+            "http://127.0.0.1:1".into(),
+            Arc::new(Unavailable),
+            Arc::new(crate::clock::TestClock::new(T0)),
+            1,
+            None,
+        );
+        let repo = RepoRef {
+            owner: "a".into(),
+            name: "b".into(),
+        };
+        let err = t
+            .rest_get::<serde_json::Value>(&repo, "/x")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ObserveError::Transient("credentials unavailable".into())
+        );
     }
 
     #[test]
