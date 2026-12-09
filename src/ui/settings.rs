@@ -234,7 +234,17 @@ fn choice_label(key: &str, value: &str) -> String {
     match (key, value) {
         ("delivery.auto_merge", "off") => "Off: you merge".into(),
         ("delivery.auto_merge", "docs_test_ci") => "Docs, tests and CI changes only".into(),
-        ("delivery.auto_merge", "small") => "Small changes (not available yet)".into(),
+        ("delivery.auto_merge", "small") => {
+            "Small changes (up to delivery.auto_merge_max_lines)".into()
+        }
+        ("delivery.update_branch", "auto") => "Auto: rebase onto the base".into(),
+        ("delivery.update_branch", "rebase") => "Rebase onto the base".into(),
+        ("delivery.update_branch", "merge") => "Merge the base in".into(),
+        ("delivery.update_branch", "off") => "Off: you update it".into(),
+        ("delivery.native_auto_merge", "off") => "Off: Axle merges itself".into(),
+        ("delivery.native_auto_merge", "auto") => {
+            "Auto: GitHub's auto-merge while checks run".into()
+        }
         ("delivery.auto_merge", "all") => "Every clean pull request".into(),
         ("delivery.merge_method", "auto") => "Auto: the repository's default first".into(),
         ("delivery.merge_method", "merge") => "Merge commit".into(),
@@ -319,6 +329,9 @@ fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             ("done.auto_ack_days", Some(0)) => "Off (never auto-ack)".into(),
             ("done.auto_ack_days", Some(n)) => format!("{n} day{}", if n == 1 { "" } else { "s" }),
             ("ui.board_column_cap", Some(n)) => format!("{n} cards"),
+            ("delivery.auto_merge_max_lines", Some(n)) => {
+                format!("{n} line{}", if n == 1 { "" } else { "s" })
+            }
             ("review.min_rounds", Some(n)) => {
                 format!("{n} reviewer{}", if n == 1 { "" } else { "s" })
             }
@@ -493,7 +506,11 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
         ],
         Kind::Logins => vec![Field {
             name: "value",
-            label: "GitHub logins (comma-separated)",
+            label: if e.spec.key == "review.check_apps" {
+                "GitHub App slugs or logins (comma-separated)"
+            } else {
+                "GitHub logins (comma-separated)"
+            },
             control: "text",
             options: vec![],
             value: logins_text(v),

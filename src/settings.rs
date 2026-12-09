@@ -184,6 +184,11 @@ pub const REVIEW_SOURCES: &[&str] = &["either", "github", "local"];
 pub const AUTO_MERGE_SCOPES: &[&str] = &["off", "docs_test_ci", "small", "all"];
 /// `delivery.merge_method`: `auto` uses the repository's default, then what it allows.
 pub const MERGE_METHODS: &[&str] = &["auto", "merge", "squash", "rebase"];
+/// `delivery.update_branch`: how Axle brings a PR that is behind its base up to date. `auto`
+/// rebases (the project's rule: rebase onto the base, never merge it in).
+pub const UPDATE_BRANCH: &[&str] = &["auto", "rebase", "merge", "off"];
+/// `delivery.native_auto_merge`: whether Axle turns on GitHub's own auto-merge.
+pub const NATIVE_AUTO_MERGE: &[&str] = &["off", "auto"];
 /// The most logins a `Kind::Logins` key holds.
 pub const MAX_LOGINS: usize = 32;
 pub const IMPORTANCES: &[&str] = &["normal", "high", "urgent"];
@@ -199,7 +204,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 42] = [
+pub static KEYS: [KeySpec; 46] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -335,6 +340,17 @@ pub static KEYS: [KeySpec; 42] = [
         default: || json!([]),
     },
     KeySpec {
+        key: "review.check_apps",
+        label: "Review check apps",
+        help: "GitHub App slugs (or logins) whose successful check run or commit status on the \
+               head counts as one review toward auto-merge, as a review would. Empty: checks \
+               never count as reviews.",
+        kind: Kind::Logins,
+        per_project: true,
+        enforced: true,
+        default: || json!([]),
+    },
+    KeySpec {
         key: "review.github_wait_minutes",
         label: "Wait for a GitHub review",
         help: "Minutes after CI passes to wait for a review on GitHub before Axle's local \
@@ -407,6 +423,43 @@ pub static KEYS: [KeySpec; 42] = [
         per_project: true,
         enforced: true,
         default: || json!("auto"),
+    },
+    KeySpec {
+        key: "delivery.auto_merge_max_lines",
+        label: "Small change limit",
+        help: "Most changed lines (added plus deleted) a pull request may have to auto-merge \
+               when auto-merge takes small changes.",
+        kind: Kind::Int {
+            min: 1,
+            max: 100000,
+        },
+        per_project: true,
+        enforced: true,
+        default: || json!(200),
+    },
+    KeySpec {
+        key: "delivery.update_branch",
+        label: "Update branches behind their base",
+        help: "When a pull request is ready except that GitHub requires it to be up to date with \
+               its base, Axle asks GitHub to update it once per head: auto and rebase rebase \
+               it onto the base, merge merges the base in, off leaves it to you. A conflict \
+               goes back to the task's owner.",
+        kind: Kind::Choice(UPDATE_BRANCH),
+        per_project: true,
+        enforced: true,
+        default: || json!("auto"),
+    },
+    KeySpec {
+        key: "delivery.native_auto_merge",
+        label: "Use GitHub's auto-merge",
+        help: "When a pull request is ready except for checks still running, and the repository \
+               allows auto-merge, Axle turns on GitHub's own auto-merge with its merge method, \
+               so GitHub merges it the moment the required checks pass. Not used with a merge \
+               queue.",
+        kind: Kind::Choice(NATIVE_AUTO_MERGE),
+        per_project: true,
+        enforced: true,
+        default: || json!("off"),
     },
     KeySpec {
         key: "delivery.agent_identity",
@@ -1095,6 +1148,28 @@ impl Effective {
     /// `delivery.merge_method`: `auto`, `merge`, `squash` or `rebase`.
     pub fn merge_method(&self) -> &'static str {
         self.one_of("delivery.merge_method", MERGE_METHODS)
+    }
+
+    /// `delivery.auto_merge_max_lines`.
+    pub fn auto_merge_max_lines(&self) -> i64 {
+        self.value("delivery.auto_merge_max_lines")
+            .as_i64()
+            .unwrap_or(200)
+    }
+
+    /// `delivery.update_branch`: `auto`, `rebase`, `merge` or `off`.
+    pub fn update_branch(&self) -> &'static str {
+        self.one_of("delivery.update_branch", UPDATE_BRANCH)
+    }
+
+    /// `delivery.native_auto_merge`: `off` or `auto`.
+    pub fn native_auto_merge(&self) -> &'static str {
+        self.one_of("delivery.native_auto_merge", NATIVE_AUTO_MERGE)
+    }
+
+    /// `review.check_apps`, normalised.
+    pub fn review_check_apps(&self) -> Vec<String> {
+        self.login_list("review.check_apps")
     }
 
     /// `delivery.agent_identity`, normalised.
@@ -1790,6 +1865,26 @@ mod tests {
         assert!(check(p, "delivery.merge_method", &json!("squash")).is_ok());
         assert!(check(p, "review.min_rounds", &json!(0)).is_err());
         assert!(check(p, "review.source", &json!("local")).is_ok());
+    }
+
+    #[test]
+    fn auto_merge_scope_keys_validate_and_default() {
+        let e = Effective::defaults();
+        assert_eq!(e.auto_merge_max_lines(), 200);
+        assert_eq!(e.update_branch(), "auto");
+        assert_eq!(e.native_auto_merge(), "off");
+        assert!(e.review_check_apps().is_empty());
+        let p = SettingScope::Project(ProjectId::new());
+        assert!(check(p, "delivery.auto_merge_max_lines", &json!(0)).is_err());
+        assert!(check(p, "delivery.auto_merge_max_lines", &json!(50)).is_ok());
+        for v in ["auto", "rebase", "merge", "off"] {
+            assert!(check(p, "delivery.update_branch", &json!(v)).is_ok(), "{v}");
+        }
+        assert!(check(p, "delivery.update_branch", &json!("squash")).is_err());
+        assert!(check(p, "delivery.native_auto_merge", &json!("auto")).is_ok());
+        assert!(check(p, "delivery.native_auto_merge", &json!("on")).is_err());
+        let (_, v) = check(p, "review.check_apps", &json!(["Review-Bot[bot]"])).unwrap();
+        assert_eq!(v, json!(["review-bot"]));
     }
 
     #[test]
