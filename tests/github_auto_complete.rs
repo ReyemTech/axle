@@ -1894,6 +1894,39 @@ async fn native_auto_merge_is_never_armed_without_a_required_gate_check() {
 }
 
 #[tokio::test]
+async fn classic_protection_alone_can_require_the_gate_check() {
+    let f = stages_fx().await;
+    let t = f.delivering().await;
+    f.native().await;
+    // The read cannot see the rule, and no ruleset (unscripted) requires `axle/gate`.
+    f.running(HEAD, gql_native(HEAD, bot_review(), false, false));
+    f.stub.get(
+        "/repos/acme/web/branches/main/protection/required_status_checks",
+        vec![StubResponse::json(
+            403,
+            json!({ "message": "Must have admin rights" }),
+        )],
+    );
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert!(f.mutations(NATIVE).is_empty(), "403 does not confirm it");
+    // Classic protection says so: armed.
+    f.stub.get(
+        "/repos/acme/web/branches/main/protection/required_status_checks",
+        vec![StubResponse::ok(
+            json!({ "strict": false, "contexts": ["test"],
+            "checks": [{ "context": "axle/gate", "app_id": null }] }),
+        )],
+    );
+    f.clock.advance(time::Duration::minutes(30));
+    for _ in 0..3 {
+        f.cycle().await;
+    }
+    assert_eq!(f.mutations(NATIVE).len(), 1, "{:?}", f.blockers(&t).await);
+}
+
+#[tokio::test]
 async fn a_new_head_turns_native_auto_merge_off_and_fails_the_gate() {
     let f = stages_fx().await;
     let t = f.delivering().await;

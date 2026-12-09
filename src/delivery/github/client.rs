@@ -18,7 +18,7 @@ use super::api::{
     GqlError, GqlMergeQueueEntryResponse, GqlMergeQueueResponse, GqlMutationResponse, GqlPull,
     GqlResponse, GqlThreads, GqlThreadsResponse, MERGE_QUEUE_ENTRY_QUERY, MERGE_QUEUE_QUERY,
     MergeQueueEntry, MergeResult, PR_NODE_QUERY, REVIEW_STATE_QUERY, REVIEW_STATE_QUERY_GHES,
-    REVIEW_THREADS_QUERY, UPDATE_PULL_REQUEST_BRANCH,
+    REVIEW_THREADS_QUERY, RequiredStatusChecks, UPDATE_PULL_REQUEST_BRANCH,
 };
 use super::credentials::{GithubCredentials, TokenPurpose};
 use crate::clock::Clock;
@@ -1047,6 +1047,28 @@ impl GithubClient {
             Fetched::NotModified => return Err(GhError::Unexpected(304)),
         };
         Ok(rules_require_gate(&rules))
+    }
+
+    /// Whether `branch`'s classic protection requires the `axle/gate` status check
+    /// (`GET /repos/{o}/{r}/branches/{b}/protection/required_status_checks`; a `404` is no
+    /// such requirement). The merge token reads it, as a read-only token may not.
+    pub async fn protection_requires_gate(
+        &self,
+        repo: &RepoRef,
+        branch: &str,
+    ) -> Result<bool, GhError> {
+        let path = format!(
+            "/branches/{}/protection/required_status_checks",
+            encode_ref(branch)
+        );
+        let checks: RequiredStatusChecks = match self.get_fresh_for_merge(repo, &path).await {
+            Ok(Fetched::Fresh { body, .. }) => body,
+            Ok(Fetched::NotModified) => return Err(GhError::Unexpected(304)),
+            Err(GhError::NotFound) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        Ok(checks.contexts.iter().any(|c| c == GATE_CONTEXT)
+            || checks.checks.iter().any(|c| c.context == GATE_CONTEXT))
     }
 
     /// One GraphQL mutation with the merge token; GitHub's refusal comes back in our words.

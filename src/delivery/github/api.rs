@@ -233,7 +233,9 @@ macro_rules! review_state_query {
             "
       author { __typename login }
       autoMergeRequest { enabledAt }
-      baseRef { branchProtectionRule { requiredStatusCheckContexts } }
+      baseRef { branchProtectionRule {
+        requiredStatusCheckContexts requiredStatusChecks { context }
+      } }
       files(first: 100) { totalCount nodes { path } }
       commits(last: 20) {
         nodes { commit { author { user { login } } committer { user { login } } } }
@@ -583,6 +585,38 @@ pub struct GqlBaseRef {
 pub struct GqlProtection {
     #[serde(default)]
     pub required_status_check_contexts: Option<Vec<String>>,
+    #[serde(default)]
+    pub required_status_checks: Option<Vec<GqlRequiredCheck>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GqlRequiredCheck {
+    #[serde(default)]
+    pub context: String,
+}
+
+impl GqlProtection {
+    /// Whether the rule requires the `axle/gate` status check.
+    pub fn requires_gate(&self) -> bool {
+        self.required_status_check_contexts
+            .iter()
+            .flatten()
+            .any(|c| c == GATE_CONTEXT)
+            || self
+                .required_status_checks
+                .iter()
+                .flatten()
+                .any(|c| c.context == GATE_CONTEXT)
+    }
+}
+
+/// `GET /repos/{o}/{r}/branches/{b}/protection/required_status_checks` (classic protection).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RequiredStatusChecks {
+    #[serde(default)]
+    pub contexts: Vec<String>,
+    #[serde(default)]
+    pub checks: Vec<GqlRequiredCheck>,
 }
 
 /// One rule of `GET /repos/{o}/{r}/rules/branches/{branch}` (rulesets).

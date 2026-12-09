@@ -205,11 +205,7 @@ pub fn verdict_with(p: &GqlPull, policy: &ReviewPolicy) -> Verdict {
             .base_ref
             .as_ref()
             .and_then(|b| b.branch_protection_rule.as_ref())
-            .and_then(|r| r.required_status_check_contexts.as_ref())
-            .filter(|c| {
-                c.iter()
-                    .any(|c| c == crate::delivery::github::api::GATE_CONTEXT)
-            })
+            .filter(|r| r.requires_gate())
             .map(|_| true),
     };
     Verdict {

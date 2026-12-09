@@ -731,8 +731,9 @@ GitHub's auto-merge stays on after a push by someone with write access, so on it
 could merge a later head Axle never checked. Axle therefore binds it to the head with a
 commit status, **`axle/gate`**:
 
-- **Make `axle/gate` a required status check** on the base branch (branch protection or a
-  ruleset). Axle turns GitHub's auto-merge on only when it can see that requirement; when it
+- **Make `axle/gate` a required status check** on the base branch (classic branch
+  protection or a ruleset; either is enough). Axle turns GitHub's auto-merge on only when it
+  can see that requirement (a source it may not read, `403` or `404`, does not count); when it
   cannot, the task page says "GitHub's auto-merge needs `axle/gate` as a required check on
   the base branch; Axle merges directly instead once the checks pass", and Axle merges by
   itself (bound to the head it checked).

@@ -1696,19 +1696,30 @@ impl Poller {
                 v.github.merge_queue = Some(q);
             }
         }
-        // GitHub's auto-merge needs `axle/gate` required on the base: the classic rule (in
-        // the read) or, when it does not say, the rulesets. Unknown is not required.
+        // GitHub's auto-merge needs `axle/gate` required on the base, by either source: the
+        // classic rule (in the read, or its REST endpoint when the read cannot see it) or a
+        // ruleset. A source Axle cannot read (403, 404) does not confirm it.
         if gate.native == "auto"
             && v.github.gate_required.is_none()
             && pr.ci_state == CiState::Pending
             && v.github.repo.auto_merge_allowed == Some(true)
             && let Some(base) = pr.base_ref.as_deref()
-            && run.left() > 0
         {
-            run.report.requests += 1;
-            match self.client.ruleset_requires_gate(&repo, base).await {
-                Ok(required) => v.github.gate_required = Some(required),
-                Err(e) => (self.log)(format!("cannot read {base}'s rulesets: {e}")),
+            if run.left() > 0 {
+                run.report.requests += 1;
+                match self.client.ruleset_requires_gate(&repo, base).await {
+                    Ok(true) => v.github.gate_required = Some(true),
+                    Ok(false) => {}
+                    Err(e) => (self.log)(format!("cannot read {base}'s rulesets: {e}")),
+                }
+            }
+            if v.github.gate_required.is_none() && run.left() > 0 {
+                run.report.requests += 1;
+                match self.client.protection_requires_gate(&repo, base).await {
+                    Ok(true) => v.github.gate_required = Some(true),
+                    Ok(false) => {}
+                    Err(e) => (self.log)(format!("cannot read {base}'s protection: {e}")),
+                }
             }
         }
         let row = match self.store.auto_merge_rows(t.id).await {
