@@ -1924,6 +1924,11 @@ impl Store for PausingStore {
         self.inner.engine_work(key).await
     }
 
+    async fn next_engine_work_due(&self) -> StoreResult<Option<OffsetDateTime>> {
+        self.before("next_engine_work_due").await;
+        self.inner.next_engine_work_due().await
+    }
+
     async fn upsert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool> {
         self.before("upsert_pr_snapshot").await;
         self.inner.upsert_pr_snapshot(s).await

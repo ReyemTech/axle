@@ -205,6 +205,16 @@ impl PostgresStore {
         .map(work_from)
         .transpose()
     }
+
+    pub(super) async fn next_engine_work_due(&self) -> StoreResult<Option<OffsetDateTime>> {
+        let due: Option<OffsetDateTime> = sqlx::query_scalar(
+            "SELECT MIN(CASE WHEN state = 'queued' THEN not_before ELSE lease_until END)
+               FROM engine_work",
+        )
+        .fetch_one(&mut *self.db.read().await?)
+        .await?;
+        Ok(due)
+    }
 }
 
 macro_rules! snapshot_cols {

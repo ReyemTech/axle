@@ -20,6 +20,9 @@ pub const SHADOW_BUDGET_PERCENT: u8 = 20;
 pub const SHADOW_CONCURRENCY: usize = 4;
 /// How often the engine log is pruned.
 pub const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+/// The shortest wait between ticks for queued work, so an item already due (one a drain
+/// could not finish, or a past-due retry) cannot spin the loop.
+pub const MIN_WAKE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ShadowReport {
@@ -127,6 +130,25 @@ impl ShadowEngine {
         }
     }
 
+    /// How long the loop sleeps: until the next reconcile (`until_reconcile` from now) or
+    /// until the earliest queued item becomes due (a retry's backoff, a lease running out),
+    /// whichever is first, and never less than `MIN_WAKE`. A failed queue read waits for
+    /// the reconcile.
+    pub async fn next_wake_in(&self, until_reconcile: Duration) -> Duration {
+        let due = match self.store.next_engine_work_due().await {
+            Ok(due) => due,
+            Err(e) => {
+                (self.log)(format!("engine: read next due: {e}"));
+                None
+            }
+        };
+        let until_due =
+            due.map(|at| Duration::try_from(at - self.clock.now()).unwrap_or(Duration::ZERO));
+        until_due
+            .map_or(until_reconcile, |d| d.min(until_reconcile))
+            .max(MIN_WAKE)
+    }
+
     /// A tick in its own task, so a panic is logged and the loop goes on.
     async fn guarded_tick(self: &Arc<Self>, reconcile: bool) {
         let me = self.clone();
@@ -136,8 +158,9 @@ impl ShadowEngine {
         }
     }
 
-    /// Ticks until `shutdown`: a reconcile at start and every interval, a drain on a nudge.
-    /// The prune runs at start and hourly in its own task.
+    /// Ticks until `shutdown`: a reconcile at start and every interval, a drain on a nudge
+    /// or when queued work becomes due (`next_wake_in`). The prune runs at start and hourly
+    /// in its own task.
     pub async fn run(self: Arc<Self>, shutdown: Shutdown) {
         let pruner = self.clone();
         let prune_stop = shutdown.clone();
@@ -162,8 +185,13 @@ impl ShadowEngine {
                 next_reconcile = tokio::time::Instant::now() + self.reconcile;
             }
             self.guarded_tick(reconcile).await;
+            let now = tokio::time::Instant::now();
+            let wake = now
+                + self
+                    .next_wake_in(next_reconcile.saturating_duration_since(now))
+                    .await;
             tokio::select! {
-                () = tokio::time::sleep_until(next_reconcile) => {}
+                () = tokio::time::sleep_until(wake) => {}
                 () = self.handle.engine_nudged() => {}
                 () = shutdown.wait() => return,
             }

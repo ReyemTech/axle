@@ -1683,6 +1683,9 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<bool>;
     /// The queue row of `key`, if any.
     async fn engine_work(&self, key: &PrKey) -> StoreResult<Option<EngineWork>>;
+    /// The earliest time `claim_engine_work` can return a row: the smallest `not_before` of a
+    /// queued row or `lease_until` of a leased one. `None` when the queue is empty.
+    async fn next_engine_work_due(&self) -> StoreResult<Option<OffsetDateTime>>;
     /// Upserts the one snapshot row per PR, only when `s.taken_at` is at least the stored
     /// `taken_at` (`ON CONFLICT … DO UPDATE … WHERE`). Whether it wrote.
     async fn upsert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool>;

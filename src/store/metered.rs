@@ -2114,6 +2114,11 @@ impl Store for MeteredStore {
         self.timed("engine_work", self.inner.engine_work(key)).await
     }
 
+    async fn next_engine_work_due(&self) -> StoreResult<Option<OffsetDateTime>> {
+        self.timed("next_engine_work_due", self.inner.next_engine_work_due())
+            .await
+    }
+
     async fn upsert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool> {
         self.timed("upsert_pr_snapshot", self.inner.upsert_pr_snapshot(s))
             .await

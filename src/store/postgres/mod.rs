@@ -1681,6 +1681,10 @@ impl Store for PostgresStore {
         PostgresStore::engine_work(self, key).await
     }
 
+    async fn next_engine_work_due(&self) -> StoreResult<Option<time::OffsetDateTime>> {
+        PostgresStore::next_engine_work_due(self).await
+    }
+
     async fn upsert_pr_snapshot(&self, s: &super::SnapshotWrite<'_>) -> StoreResult<bool> {
         PostgresStore::upsert_pr_snapshot(self, s).await
     }

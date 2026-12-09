@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axle::clock::TestClock;
 use axle::config::ServerConfig;
 use axle::delivery::engine::model::{ForgeKind, ForgeRepo};
-use axle::delivery::engine::shadow::ShadowEngine;
+use axle::delivery::engine::shadow::{MIN_WAKE, ShadowEngine};
 use axle::delivery::links::RepoRef;
 use axle::domain::{DeliveryStage, SessionId};
 use axle::http::AppState;
@@ -313,4 +313,41 @@ async fn prune_once_uses_retention() {
     e.tick_once(true).await;
     g.clock.advance(Duration::days(400));
     assert_eq!(e.prune_once().await.unwrap().snapshots, 0);
+}
+
+#[tokio::test]
+async fn a_queued_retry_wakes_the_loop_before_the_reconcile() {
+    let f = fx(&[("AXL_ENGINE_SHADOW", "true")], &["acme/web"]).await;
+    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    let interval = std::time::Duration::from_secs(600);
+    assert_eq!(
+        engine.next_wake_in(interval).await,
+        interval,
+        "an empty queue waits for the reconcile"
+    );
+
+    // The read fails: the repo item is queued again with a backoff.
+    f.stub
+        .on("POST", "/graphql", vec![StubResponse::json(502, json!({}))]);
+    let r = engine.tick_once(true).await;
+    assert_eq!((r.enqueued, r.failed), (1, 1));
+    let key = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: host_of(&f),
+        path: "acme/web".into(),
+    }
+    .key(REPO_WORK);
+    let retry_at = f.store.engine_work(&key).await.unwrap().unwrap().not_before;
+    let backoff = std::time::Duration::try_from(retry_at - T0).unwrap();
+    assert!(backoff < interval, "backoff {backoff:?}");
+    assert_eq!(engine.next_wake_in(interval).await, backoff.max(MIN_WAKE));
+
+    // Once due, the wait is the floor, and the next tick runs the retry.
+    f.clock.advance(retry_at - T0);
+    assert_eq!(engine.next_wake_in(interval).await, MIN_WAKE);
+    f.stub.on("POST", "/graphql", vec![page(vec![], 4999)]);
+    let r = engine.tick_once(false).await;
+    assert_eq!((r.finished, r.failed), (1, 0));
+    assert_eq!(f.store.engine_work(&key).await.unwrap(), None);
+    assert_eq!(engine.next_wake_in(interval).await, interval);
 }

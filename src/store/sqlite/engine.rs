@@ -210,6 +210,19 @@ impl SqliteStore {
         .map(work_from)
         .transpose()
     }
+
+    pub(super) async fn next_engine_work_due(&self) -> StoreResult<Option<OffsetDateTime>> {
+        let in_scope = self.db.scope();
+        // Timestamps are fixed-width text, so `MIN` orders them as `claim_engine_work` does.
+        let due: Option<String> = sqlx::query_scalar(
+            "SELECT MIN(CASE WHEN state = 'queued' THEN not_before ELSE lease_until END)
+               FROM engine_work WHERE scope_id = ?1",
+        )
+        .bind(in_scope)
+        .fetch_one(&mut *self.db.read().await?)
+        .await?;
+        due.as_deref().map(ts::dec).transpose()
+    }
 }
 
 macro_rules! snapshot_cols {

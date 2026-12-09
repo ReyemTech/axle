@@ -1665,6 +1665,10 @@ impl Store for SqliteStore {
         SqliteStore::engine_work(self, key).await
     }
 
+    async fn next_engine_work_due(&self) -> StoreResult<Option<time::OffsetDateTime>> {
+        SqliteStore::next_engine_work_due(self).await
+    }
+
     async fn upsert_pr_snapshot(&self, s: &super::SnapshotWrite<'_>) -> StoreResult<bool> {
         SqliteStore::upsert_pr_snapshot(self, s).await
     }

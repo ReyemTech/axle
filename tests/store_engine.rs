@@ -364,3 +364,49 @@ store_matrix!(
         assert!(store.pr_snapshot(&key(2)).await.unwrap().is_some());
     }
 );
+
+store_matrix!(next_due_is_the_earliest_claimable, |store: Arc<
+    dyn Store,
+>| async move {
+    assert_eq!(
+        store.next_engine_work_due().await.unwrap(),
+        None,
+        "empty queue"
+    );
+    let later = T0 + Duration::minutes(10);
+    let sooner = T0 + Duration::minutes(2);
+    enqueue(&store, &key(1), WorkReason::Reconcile, later, T0).await;
+    enqueue(&store, &key(2), WorkReason::Reconcile, sooner, T0).await;
+    assert_eq!(store.next_engine_work_due().await.unwrap(), Some(sooner));
+
+    // A leased row is claimable again when its lease runs out.
+    let claimed = store
+        .claim_engine_work(sooner, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.key, key(2));
+    assert_eq!(
+        store.next_engine_work_due().await.unwrap(),
+        Some(sooner + LEASE)
+    );
+
+    // A retry queues it with its backoff: the earliest is that backoff, not the lease.
+    let retry_at = sooner + Duration::minutes(1);
+    assert!(
+        store
+            .finish_engine_work(
+                claimed.id,
+                claimed.lease_token.unwrap(),
+                WorkEnd::Retry {
+                    not_before: retry_at,
+                    error_class: "transient",
+                    error: "x",
+                },
+                sooner,
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.next_engine_work_due().await.unwrap(), Some(retry_at));
+});
