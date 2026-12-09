@@ -1402,3 +1402,126 @@ async fn merging_a_stacks_bottom_pr_leaves_the_task_open_for_the_next() {
     let task = f.store.get_task(t.id).await.unwrap().unwrap();
     assert_eq!(task.delivery_stage, Some(DeliveryStage::Merged));
 }
+
+/// The poller's merge for PR `number` at `head`, its gate passed.
+fn auto(number: i64, head: &str) -> axle::service::delivery::merge::MergeCaller {
+    axle::service::delivery::merge::MergeCaller::Auto {
+        repo: "acme/web".into(),
+        number,
+        head_sha: head.into(),
+        receipts: vec!["coderabbitai (GitHub review) on `aa1`".into()],
+        default_method: None,
+    }
+}
+
+#[tokio::test]
+async fn an_auto_merge_whose_pr_changed_under_the_lock_merges_nothing() {
+    let f = fx().await;
+    let t = f.linked("clean", CiState::Passing).await;
+    // PR #13, stacked on #12, clean and green: the stack's next PR.
+    f.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&f.owner),
+            t.id,
+            "https://github.com/acme/web/pull/13",
+        )
+        .await
+        .unwrap();
+    let now = f.state.clock.now();
+    let snapshot = |number: i64, state: PrState, head: &str, base: &str| PrSnapshot {
+        repo: "acme/web".into(),
+        number,
+        state,
+        title: format!("Change {number}"),
+        head_ref: if number == 12 { "feat/x" } else { "feat/y" }.into(),
+        head_sha: head.into(),
+        base_ref: base.into(),
+        default_branch: Some("main".into()),
+        merged_at: (state == PrState::Merged).then_some(now),
+        merge_commit_sha: (state == PrState::Merged).then(|| "abc123".into()),
+        mergeable: Some("clean".into()),
+    };
+    f.store
+        .update_pr_snapshot(&snapshot(13, PrState::Open, "bb1", "feat/x"), now)
+        .await
+        .unwrap();
+    f.store
+        .set_ci(&CiWrite {
+            task: t.id,
+            repo: "acme/web".into(),
+            number: 13,
+            head_sha: "bb1".into(),
+            state: CiState::Passing,
+            failing: vec![],
+            note: None,
+            now,
+        })
+        .await
+        .unwrap();
+    f.stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/13/merge-async",
+        vec![merged()],
+    );
+    f.github("aa1", "clean", merged());
+
+    // The gated head is no longer #12's: nothing is sent.
+    let r = f
+        .state
+        .delivery
+        .merge_pr(t.id, f.state.merger.as_deref(), auto(12, "aa0"))
+        .await;
+    assert!(matches!(r, Err(MergeError::Moved)), "{r:?}");
+
+    // A UI merge finished #12 while the poller waited for the lock: the stack's next PR (#13)
+    // is selected, which never passed the gate.
+    f.store
+        .update_pr_snapshot(&snapshot(12, PrState::Merged, "aa1", "main"), now)
+        .await
+        .unwrap();
+    let r = f
+        .state
+        .delivery
+        .merge_pr(t.id, f.state.merger.as_deref(), auto(12, "aa1"))
+        .await;
+    assert!(matches!(r, Err(MergeError::Moved)), "{r:?}");
+    assert!(f.puts().is_empty(), "nothing is sent: {:?}", f.puts());
+    let kinds: Vec<TaskEventKind> = f
+        .store
+        .task_events(t.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| e.kind)
+        .collect();
+    assert!(
+        !kinds.contains(&TaskEventKind::AutoMerged),
+        "nothing is recorded as merged: {kinds:?}"
+    );
+
+    // Gated for #13 at its head, it merges #13 with that head as `sha`.
+    f.stub.get(
+        "/repos/acme/web/pulls/13",
+        vec![StubResponse::ok({
+            let mut v = live("bb1", "clean");
+            v["number"] = json!(13);
+            v["html_url"] = json!("https://github.com/acme/web/pull/13");
+            v["head"] = json!({ "ref": "feat/y", "sha": "bb1" });
+            v
+        })],
+    );
+    let r = f
+        .state
+        .delivery
+        .merge_pr(t.id, f.state.merger.as_deref(), auto(13, "bb1"))
+        .await;
+    assert!(
+        matches!(r, Ok(MergeOutcome::Merged(ref m)) if m.number == 13),
+        "{r:?}"
+    );
+    let puts = f.puts();
+    assert_eq!(puts.len(), 1);
+    let body: Value = serde_json::from_str(&puts[0].body).unwrap();
+    assert_eq!(body["sha"], "bb1");
+}

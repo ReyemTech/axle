@@ -48,7 +48,7 @@ use crate::service::delivery::auto_complete::{AutoOutcome, Verdict, verdict_with
 use crate::service::delivery::auto_merge::{self, AutoMergeDecision, GateInput, GatePolicy};
 use crate::service::delivery::github::{CandidatePr, ci_state};
 use crate::service::delivery::landing::{Landing, landing};
-use crate::service::delivery::merge::MergeCaller;
+use crate::service::delivery::merge::{MergeCaller, MergeError};
 use crate::service::delivery::review_rounds::{self, Requested, RoundAction, decide};
 use crate::store::{InFlight, MAX_PR_FILES, PrSnapshot, Store};
 
@@ -1707,6 +1707,9 @@ impl Poller {
             })
             .collect();
         let caller = MergeCaller::Auto {
+            repo: pr.repo.clone(),
+            number: n,
+            head_sha: head.to_string(),
             receipts,
             default_method: v.github.repo.viewer_default_merge_method.clone(),
         };
@@ -1716,6 +1719,10 @@ impl Poller {
             .await
         {
             (self.log)(format!("cannot auto-merge PR #{n}: {e}"));
+            // Another PR or head is up now: the next poll gates it; nothing to show on this one.
+            if matches!(e, MergeError::Moved) {
+                return;
+            }
             let why = vec![format!(
                 "Auto-merge was tried on this head and did not merge: {e} Axle tries again \
                  after the next push."

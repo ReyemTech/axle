@@ -130,6 +130,11 @@ pub enum MergeError {
     PendingResult(MergeRefused),
     #[error("A merge request is already pending for this task. Press Merge PR to check it.")]
     AlreadyPending,
+    #[error(
+        "The stack's PR or its head changed since auto-merge checked it; nothing was merged. \
+         The next poll checks it again."
+    )]
+    Moved,
     #[error(transparent)]
     Delivery(#[from] DeliveryError),
 }
@@ -183,10 +188,15 @@ pub struct Queued {
 pub enum MergeCaller {
     /// The human pressed **Merge PR** (`delivery.allow_ui_merge`).
     Ui,
-    /// The GitHub poller, its gate passed (`delivery.auto_merge`): `receipts` are the review
-    /// proofs it relied on, one line each, and `default_method` the repository's default
-    /// merge method as GitHub reported it (`MERGE`, `SQUASH` or `REBASE`).
+    /// The GitHub poller, its gate passed (`delivery.auto_merge`) for PR `number` of `repo`
+    /// (`owner/name`) at `head_sha`: only that PR at that head merges (`MergeError::Moved`
+    /// otherwise). `receipts` are the review proofs it relied on, one line each, and
+    /// `default_method` the repository's default merge method as GitHub reported it
+    /// (`MERGE`, `SQUASH` or `REBASE`).
     Auto {
+        repo: String,
+        number: i64,
+        head_sha: String,
         receipts: Vec<String>,
         default_method: Option<String>,
     },
@@ -195,6 +205,29 @@ pub enum MergeCaller {
 impl MergeCaller {
     fn auto(&self) -> bool {
         matches!(self, Self::Auto { .. })
+    }
+
+    /// Whether `pr` (with a merge request `pending` on it, or none) is the PR this caller may
+    /// merge: any for the UI; for the poller, the PR and head its gate passed. A pending
+    /// request already carries the head GitHub was asked to merge.
+    fn allows(&self, pr: &TaskPr, pending: bool) -> bool {
+        match self {
+            Self::Ui => true,
+            Self::Auto {
+                repo,
+                number,
+                head_sha,
+                ..
+            } => {
+                pr.repo.eq_ignore_ascii_case(repo)
+                    && pr.number == Some(*number)
+                    && (pending
+                        || pr
+                            .head_sha
+                            .as_deref()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(head_sha)))
+            }
+        }
     }
 
     /// The receipts' lines for a thread note, empty for the UI.
@@ -354,6 +387,12 @@ impl DeliveryService {
             .mergeable_pr(&task, pending.as_ref())
             .await?
             .ok_or(MergeError::NoPr)?;
+        // A merge finished while this waited for the lock selects the stack's next PR: the
+        // poller's gate passed for another PR or head, so this one is gated again next poll.
+        // The merge request then sends that head as `sha`, so GitHub refuses any other.
+        if !caller.allows(&pr, pending.is_some()) {
+            return Err(MergeError::Moved);
+        }
         let (Some(number), Some(repo)) = (pr.number, RepoRef::parse(&pr.repo)) else {
             return Err(MergeError::NoPr);
         };
