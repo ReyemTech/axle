@@ -1,6 +1,7 @@
 //! Delivery status: the pure rules for stages and PR links (no store, no IO; both stores'
 //! guarded writes and the services call these), and the GitHub source that reads PR state.
 
+pub mod engine;
 pub mod github;
 pub mod links;
 pub mod seal;
