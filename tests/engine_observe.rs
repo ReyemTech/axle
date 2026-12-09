@@ -87,6 +87,8 @@ type Probe = (Arc<dyn Store>, Vec<String>);
 struct FakeForge {
     repos: Mutex<HashMap<String, Result<Vec<PrSnapshot>, ObserveError>>>,
     truncated: Mutex<bool>,
+    /// `observe_repo` returns its snapshots stopped part-way on this error.
+    stopped: Mutex<Option<ObserveError>>,
     ones: Mutex<HashMap<i64, PrSnapshot>>,
     known_seen: Mutex<Vec<(String, KnownHeads)>>,
     one_calls: Mutex<Vec<i64>>,
@@ -135,11 +137,13 @@ impl Forge for FakeForge {
             Some(Ok(snapshots)) => Ok(RepoObservation {
                 snapshots,
                 truncated: *self.truncated.lock().unwrap(),
+                stopped: self.stopped.lock().unwrap().clone(),
             }),
             Some(Err(e)) => Err(e),
             None => Ok(RepoObservation {
                 snapshots: vec![],
                 truncated: false,
+                stopped: None,
             }),
         }
     }
@@ -422,6 +426,35 @@ store_matrix!(
         assert!(w.last_error.unwrap().contains("boom"));
     }
 );
+
+store_matrix!(observer_stores_a_stopped_pass_then_retries, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store.clone());
+    f.forge.repos.lock().unwrap().insert(
+        "acme/web".into(),
+        Ok(vec![
+            snap("acme/web", 1, "a1", CrState::Open),
+            snap("acme/web", 2, "a2", CrState::Open),
+        ]),
+    );
+    let until = T0 + Duration::minutes(30);
+    *f.forge.stopped.lock().unwrap() = Some(ObserveError::BudgetCapped { until });
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
+    let stored = store
+        .repo_pr_snapshots("github", "github.com", "acme/web")
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.iter().map(|s| s.key.number).collect::<Vec<_>>(),
+        vec![1, 2],
+        "the finished PRs are stored"
+    );
+    let w = queued(&store, "acme/web").await;
+    assert_eq!(w.last_error_class.as_deref(), Some("budget_capped"));
+    assert_eq!(w.not_before, until);
+});
 
 store_matrix_raw!(
     observer_never_writes_task_state,

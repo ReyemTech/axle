@@ -107,7 +107,9 @@ impl Observer {
 
     /// Repo item: known heads, `observe_repo`, then one-by-one reads of in-flight linked PRs
     /// of this repo that are not open and not already stored merged or closed. PR item:
-    /// `observe_one`. Nothing is written when any read fails.
+    /// `observe_one`. Nothing is written when any read fails, except that a repo read
+    /// stopped part-way (`RepoObservation::stopped`) stores the PRs it finished before the
+    /// item fails, so the retry does not read them again.
     pub async fn run(&self, work: &EngineWork) -> Result<ItemReport, ItemError> {
         let Some((repo, pr)) = work_target(work) else {
             return Err(ItemError::UnknownForge(work.key.forge.clone()));
@@ -140,6 +142,12 @@ impl Observer {
                     .observe_repo(&repo, &known)
                     .await
                     .map_err(ItemError::Observe)?;
+                if let Some(e) = obs.stopped {
+                    for s in &obs.snapshots {
+                        self.upsert(s).await?;
+                    }
+                    return Err(ItemError::Observe(e));
+                }
                 report.truncated = obs.truncated;
                 if obs.truncated {
                     (self.log)(format!(

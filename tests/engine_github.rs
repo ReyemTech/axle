@@ -560,6 +560,151 @@ async fn observe_repo_drops_a_rejected_cursor() {
 }
 
 #[tokio::test]
+async fn observe_repo_keeps_finished_pages_when_a_page_fails() {
+    let stub = GithubStub::start().await;
+    let known = script_rotation(&stub);
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "\"after\":\"c2\"",
+        vec![StubResponse::json(502, json!({}))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+    let first = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(numbers(&first), (1..=40).collect::<Vec<_>>());
+    assert_eq!(first.stopped.map(|e| e.class()), Some("transient"));
+    assert!(!first.truncated);
+
+    // The next pass goes on from the first unfinished page and reaches the end.
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "\"after\":\"c2\"",
+        vec![rotation_page(41, 20, true, "c3")],
+    );
+    stub.clear();
+    let second = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(numbers(&second), (41..=120).collect::<Vec<_>>());
+    assert_eq!(second.stopped, None);
+    assert!(post_bodies(&stub)[0].contains("\"after\":\"c2\""));
+}
+
+/// One page of `count` open PRs (heads `h{n}`), each with one file, every REST answer
+/// carrying a rate window of `remaining` that resets at `reset`.
+fn script_cold(stub: &GithubStub, count: i64, remaining: u32, reset: OffsetDateTime) {
+    let prs: Vec<Value> = (1..=count).map(|n| gql_pr(n, &format!("h{n}"))).collect();
+    stub.on("POST", "/graphql", vec![page(prs, false)]);
+    let rate = |r: StubResponse| {
+        r.header("x-ratelimit-remaining", &remaining.to_string())
+            .header("x-ratelimit-reset", &reset.unix_timestamp().to_string())
+    };
+    for n in 1..=count {
+        stub.get(
+            &files_path(n, 1),
+            vec![rate(StubResponse::ok(json!([file(
+                &format!("f{n}"),
+                Some("+x")
+            )])))],
+        );
+        stub.get(
+            &format!("/repos/acme/web/pulls/{n}"),
+            vec![rate(StubResponse::ok(json!({
+                "number": n, "head": {"sha": format!("h{n}")}, "base": {"ref": "main"}
+            })))],
+        );
+    }
+}
+
+fn files_read_for(stub: &GithubStub) -> Vec<i64> {
+    stub.paths()
+        .iter()
+        .filter(|p| p.contains("/files?"))
+        .map(|p| {
+            p.trim_start_matches("/repos/acme/web/pulls/")
+                .split('/')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect()
+}
+
+/// A cold repository that needs about 2.5 windows of the budget share is read across
+/// passes: each pass keeps what it finished, and no stored PR's files are read again.
+#[tokio::test]
+async fn cold_repo_completes_across_budget_windows() {
+    let stub = GithubStub::start().await;
+    let clock = Arc::new(TestClock::new(T0));
+    let f = GithubForge::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("ghp_t".into())))),
+        clock.clone(),
+        GithubForgeOptions {
+            concurrency: 1,
+            budget_percent: Some(20),
+            credential_label: "l".into(),
+        },
+    );
+    let repo = forge_repo(&stub);
+    // 13 cold PRs cost 26 REST requests; a window of 50 gives a share of 10 (plus the
+    // request that opens it).
+    let mut known = KnownHeads::new();
+    let mut passes = 0;
+    loop {
+        passes += 1;
+        assert!(passes <= 5, "the repo never completed");
+        script_cold(&stub, 13, 50, T0 + Duration::hours(passes));
+        stub.clear();
+        let obs = f.observe_repo(&repo, &known).await.unwrap();
+        for n in files_read_for(&stub) {
+            assert!(!known.contains_key(&n), "PR {n}'s files read again");
+        }
+        for s in &obs.snapshots {
+            known.insert(
+                s.change.number,
+                KnownHead {
+                    head_sha: s.change.head_sha.clone(),
+                    target_branch: Some(s.change.target_branch.clone()),
+                    patch_hash: s.change.patch_hash.clone(),
+                },
+            );
+        }
+        match obs.stopped {
+            None => break,
+            Some(e) => assert_eq!(e.class(), "budget_capped"),
+        }
+        clock.advance(Duration::hours(1));
+    }
+    assert_eq!(passes, 3);
+    assert_eq!(known.len(), 13);
+    assert!(known.values().all(|k| k.patch_hash.is_some()));
+}
+
+#[tokio::test]
+async fn a_failing_files_read_leaves_only_that_hash_unknown() {
+    let stub = GithubStub::start().await;
+    script_cold(&stub, 3, 5000, T0 + Duration::hours(1));
+    stub.get(
+        &files_path(2, 1),
+        vec![StubResponse::json(500, json!({"message": "boom"}))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f
+        .observe_repo(&forge_repo(&stub), &KnownHeads::new())
+        .await
+        .unwrap();
+    assert_eq!(obs.stopped, None);
+    let hashes: Vec<bool> = obs
+        .snapshots
+        .iter()
+        .map(|s| s.change.patch_hash.is_some())
+        .collect();
+    assert_eq!(hashes, vec![true, false, true]);
+}
+
+#[tokio::test]
 async fn patch_hash_only_when_head_moved() {
     let stub = GithubStub::start().await;
     stub.on(

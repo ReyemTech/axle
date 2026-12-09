@@ -167,7 +167,9 @@ impl GithubForge {
     /// A PR whose head and target branch are the recorded ones carries the recorded patch
     /// hash. An open PR whose head moved or that was retargeted (or was never recorded)
     /// reads its files; a closed or merged one leaves the hash unknown, since the recorded
-    /// hash describes another patch. The base SHA is not compared: it is the target
+    /// hash describes another patch. A files read that fails for this PR alone (`NotFound`,
+    /// `Transient`, `Query`, `Decode`) leaves the hash unknown, so one bad PR does not stall
+    /// its repository; a limit, the budget or a credential error fails the snapshot. The base SHA is not compared: it is the target
     /// branch's tip, which moves on every merge into it without changing the PR's
     /// merge-base diff, so comparing it would re-read every open PR's files after each merge.
     async fn snapshot(
@@ -184,10 +186,19 @@ impl GithubForge {
         });
         let hash = match recorded {
             Some(k) => k.patch_hash.clone(),
-            None if pr.state == "OPEN" => {
-                self.fetch_patch_hash(r, pr.number, &pr.head_ref_oid, &pr.base_ref_name)
-                    .await?
-            }
+            None if pr.state == "OPEN" => match self
+                .fetch_patch_hash(r, pr.number, &pr.head_ref_oid, &pr.base_ref_name)
+                .await
+            {
+                Ok(hash) => hash,
+                Err(
+                    ObserveError::NotFound
+                    | ObserveError::Transient(_)
+                    | ObserveError::Query { .. }
+                    | ObserveError::Decode,
+                ) => None,
+                Err(e) => return Err(e),
+            },
             None => None,
         };
         Ok(map::to_snapshot(
@@ -224,7 +235,12 @@ impl Forge for GithubForge {
     /// is `truncated` and keeps its end cursor, so the next pass of the repository goes on
     /// from there; a pass that reaches the last page clears it, so the next one starts at
     /// the top. Over a few passes every open PR is read. A kept cursor GitHub rejects is
-    /// dropped and the pass starts at the top. A failed pass leaves the cursor as it was.
+    /// dropped and the pass starts at the top.
+    ///
+    /// A pass that fails part-way (a limit, the budget, a failed page) returns the PRs it
+    /// finished with the error in `stopped`, and keeps the cursor past the last page it
+    /// finished, so the next pass re-reads only the unfinished page and on. It returns the
+    /// error itself when it finished no PR.
     async fn observe_repo(
         &self,
         repo: &ForgeRepo,
@@ -233,66 +249,83 @@ impl Forge for GithubForge {
         let r = Self::repo_ref(repo)?;
         let key = repo.path.to_ascii_lowercase();
         let mut cursor = self.cursors.lock().unwrap().get(&key).cloned();
-        let mut from_kept = cursor.is_some();
+        // The cursor past the last page whose PRs are all in `snapshots`.
+        let mut done = cursor.clone();
         let mut snapshots = Vec::new();
         let mut truncated = false;
-        let mut page = 1;
-        while page <= query::MAX_PAGES {
-            let read = self
-                .transport
-                .graphql(
-                    &r,
-                    query::OPEN_PRS_QUERY,
-                    json!({"owner": r.owner, "name": r.name,
-                           "first": query::PR_PAGE, "after": cursor}),
-                )
-                .await;
-            let data: query::OpenData = match read {
-                // A stale kept cursor: start this pass at the top instead.
-                Err(ObserveError::Query { .. }) if from_kept => {
-                    from_kept = false;
-                    cursor = None;
-                    continue;
-                }
-                other => other?,
-            };
-            from_kept = false;
-            let repo_data = data.repository.ok_or(ObserveError::NotFound)?;
-            let default_branch = repo_data.default_branch_ref.map(|b| b.name);
-            let prs = repo_data.pull_requests;
-            for pr in prs.nodes.iter().flatten() {
-                snapshots.push(
-                    self.snapshot(
+        let pass: Result<(), ObserveError> = async {
+            let mut from_kept = cursor.is_some();
+            let mut page = 1;
+            while page <= query::MAX_PAGES {
+                let read = self
+                    .transport
+                    .graphql(
                         &r,
-                        repo,
-                        pr,
-                        default_branch.as_deref(),
-                        known.get(&pr.number),
+                        query::OPEN_PRS_QUERY,
+                        json!({"owner": r.owner, "name": r.name,
+                               "first": query::PR_PAGE, "after": cursor}),
                     )
-                    .await?,
-                );
+                    .await;
+                let data: query::OpenData = match read {
+                    // A stale kept cursor: start this pass at the top instead.
+                    Err(ObserveError::Query { .. }) if from_kept => {
+                        from_kept = false;
+                        cursor = None;
+                        done = None;
+                        continue;
+                    }
+                    other => other?,
+                };
+                from_kept = false;
+                let repo_data = data.repository.ok_or(ObserveError::NotFound)?;
+                let default_branch = repo_data.default_branch_ref.map(|b| b.name);
+                let prs = repo_data.pull_requests;
+                for pr in prs.nodes.iter().flatten() {
+                    snapshots.push(
+                        self.snapshot(
+                            &r,
+                            repo,
+                            pr,
+                            default_branch.as_deref(),
+                            known.get(&pr.number),
+                        )
+                        .await?,
+                    );
+                }
+                if !prs.page_info.has_next_page {
+                    done = None;
+                    return Ok(());
+                }
+                if page == query::MAX_PAGES {
+                    truncated = true;
+                }
+                cursor = prs.page_info.end_cursor;
+                done = cursor.clone();
+                page += 1;
             }
-            if !prs.page_info.has_next_page {
-                cursor = None;
-                break;
-            }
-            if page == query::MAX_PAGES {
-                truncated = true;
-            }
-            cursor = prs.page_info.end_cursor;
-            page += 1;
+            Ok(())
         }
+        .await;
         {
             let mut kept = self.cursors.lock().unwrap();
-            match cursor.filter(|_| truncated) {
+            match done {
                 Some(c) => kept.insert(key, c),
                 None => kept.remove(&key),
             };
         }
-        Ok(RepoObservation {
-            snapshots,
-            truncated,
-        })
+        match pass {
+            Ok(()) => Ok(RepoObservation {
+                snapshots,
+                truncated,
+                stopped: None,
+            }),
+            Err(e) if snapshots.is_empty() => Err(e),
+            Err(e) => Ok(RepoObservation {
+                snapshots,
+                truncated: false,
+                stopped: Some(e),
+            }),
+        }
     }
 
     async fn observe_one(

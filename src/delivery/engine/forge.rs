@@ -27,6 +27,9 @@ pub struct RepoObservation {
     pub snapshots: Vec<PrSnapshot>,
     /// The forge had more than the adapter read.
     pub truncated: bool,
+    /// The pass stopped part-way on this error; `snapshots` are the change requests it
+    /// finished before it. The engine stores them, then retries the item.
+    pub stopped: Option<ObserveError>,
 }
 
 /// What an adapter can do; the engine plans around the gaps.
