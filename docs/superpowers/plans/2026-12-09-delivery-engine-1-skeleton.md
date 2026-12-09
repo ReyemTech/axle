@@ -561,7 +561,13 @@ the names and keys, call 10 the model additions).
   pub(crate) const PR_PAGE: u32 = 20;          // PRs per GraphQL page
   pub(crate) const MAX_PAGES: u32 = 5;         // 100 open PRs per repo per reconcile
   pub(crate) const OPEN_PRS_QUERY: &str;       // repository.pullRequests(states: OPEN, first, after,
-                                               //   orderBy: {field: UPDATED_AT, direction: DESC})
+                                               //   orderBy: {field: CREATED_AT, direction: DESC})
+  // A pass that stops at MAX_PAGES keeps its endCursor in memory, per repo; the next pass
+  // resumes from it, and a pass that reaches the last page clears it, so every open PR is
+  // read across a few passes. A cursor GitHub rejects is dropped and the pass restarts at the
+  // top. Creation order, not update order: activity reorders PRs by update time, so a kept
+  // cursor would skip PRs that move across it between passes. Capped passes still report
+  // `truncated`.
   pub(crate) const ONE_PR_QUERY: &str;         // repository.pullRequest(number)
   // both share one `fragment Cr on PullRequest` and select rateLimit { cost remaining resetAt }
   pub(crate) struct GqlPr { … }                // serde mirror of the fragment
