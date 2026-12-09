@@ -1510,6 +1510,39 @@ impl Store for PausingStore {
         self.inner.auto_merge_rows(task).await
     }
 
+    async fn set_auto_merge_paused(
+        &self,
+        task: TaskId,
+        number: i64,
+        paused: bool,
+    ) -> StoreResult<bool> {
+        self.before("set_auto_merge_paused").await;
+        self.inner.set_auto_merge_paused(task, number, paused).await
+    }
+
+    async fn mark_auto_merge(
+        &self,
+        task: TaskId,
+        number: i64,
+        head: &str,
+        mark: &axle::store::AutoMergeMark,
+    ) -> StoreResult<bool> {
+        self.before("mark_auto_merge").await;
+        self.inner.mark_auto_merge(task, number, head, mark).await
+    }
+
+    async fn set_auto_merge_receipts(
+        &self,
+        task: TaskId,
+        number: i64,
+        receipts: Option<&[axle::store::AutoMergeReceipt]>,
+    ) -> StoreResult<bool> {
+        self.before("set_auto_merge_receipts").await;
+        self.inner
+            .set_auto_merge_receipts(task, number, receipts)
+            .await
+    }
+
     async fn upsert_untracked_pr(
         &self,
         seen: &axle::store::UntrackedSeen,

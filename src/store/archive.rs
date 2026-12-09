@@ -334,7 +334,11 @@ pub const TABLES: &[TableSpec] = &[
         "closed_at" => Ts, "codex_commits" => Text, "review_requested_head" => Text,
         "review_wanted_head" => Text, "review_cap_reached" => Bool, "review_cap_noted" => Bool, "review_diff_head" => Text,
         "review_diff_hash" => Text, "review_diff_heads" => Text, "auto_merge_head" => Text,
-        "auto_merge_blockers" => Text,
+        "auto_merge_blockers" => Text, "auto_merge_paused" => Bool,
+        "auto_merge_update_head" => Text, "auto_merge_update_error" => Text,
+        "auto_merge_native_head" => Text, "auto_merge_native_error" => Text,
+        "auto_merge_denied_head" => Text,
+        "auto_merge_denied" => Text, "auto_merge_receipts" => Text,
     ]),
     export!("pending_pr_merges", key: ["task_id"], order: "task_id", deferred: [],
         identity: None, columns: [

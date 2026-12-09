@@ -788,7 +788,10 @@ impl PostgresStore {
         task: TaskId,
     ) -> StoreResult<Vec<crate::store::AutoMergeRow>> {
         sqlx::query(
-            "SELECT url, number, auto_merge_head, auto_merge_blockers FROM task_prs
+            "SELECT url, number, auto_merge_head, auto_merge_blockers, auto_merge_paused,
+                    auto_merge_update_head, auto_merge_update_error, auto_merge_native_head,
+                    auto_merge_native_error, auto_merge_denied_head, auto_merge_denied, auto_merge_receipts
+               FROM task_prs
               WHERE task_id = $1 ORDER BY url",
         )
         .bind(task.as_uuid())
@@ -801,8 +804,112 @@ impl PostgresStore {
                 number: row.try_get("number")?,
                 attempted_head: row.try_get("auto_merge_head")?,
                 blockers: crate::store::parse_blockers(row.try_get("auto_merge_blockers")?)?,
+                paused: row.try_get::<bool, _>("auto_merge_paused")?,
+                update_head: row.try_get("auto_merge_update_head")?,
+                update_error: row.try_get("auto_merge_update_error")?,
+                native_head: row.try_get("auto_merge_native_head")?,
+                native_error: row.try_get("auto_merge_native_error")?,
+                denied_head: row.try_get("auto_merge_denied_head")?,
+                denied: row.try_get("auto_merge_denied")?,
+                receipts: crate::store::parse_receipts(row.try_get("auto_merge_receipts")?)?,
             })
         })
         .collect()
+    }
+
+    pub(super) async fn set_auto_merge_paused(
+        &self,
+        task: TaskId,
+        number: i64,
+        paused: bool,
+    ) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let done = sqlx::query(
+            "UPDATE task_prs SET auto_merge_paused = $3
+              WHERE task_id = $1 AND number = $2 AND auto_merge_paused <> $3",
+        )
+        .bind(task.as_uuid())
+        .bind(number)
+        .bind(paused)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
+    }
+
+    pub(super) async fn mark_auto_merge(
+        &self,
+        task: TaskId,
+        number: i64,
+        head: &str,
+        mark: &crate::store::AutoMergeMark,
+    ) -> StoreResult<bool> {
+        use crate::store::AutoMergeMark;
+        let (sql, reason) = match mark {
+            AutoMergeMark::Update => (
+                "UPDATE task_prs SET auto_merge_update_head = $3, auto_merge_update_error = NULL
+                  WHERE task_id = $1 AND number = $2 AND state = 'open' AND head_sha = $3
+                    AND auto_merge_update_head IS DISTINCT FROM $3",
+                None,
+            ),
+            AutoMergeMark::UpdateFailed(why) => (
+                "UPDATE task_prs SET auto_merge_update_error = $4
+                  WHERE task_id = $1 AND number = $2 AND auto_merge_update_head = $3
+                    AND auto_merge_update_error IS DISTINCT FROM $4",
+                Some(why.as_str()),
+            ),
+            AutoMergeMark::Native => (
+                "UPDATE task_prs SET auto_merge_native_head = $3, auto_merge_native_error = NULL
+                  WHERE task_id = $1 AND number = $2 AND state = 'open' AND head_sha = $3
+                    AND auto_merge_native_head IS DISTINCT FROM $3",
+                None,
+            ),
+            AutoMergeMark::NativeFailed(why) => (
+                "UPDATE task_prs SET auto_merge_native_error = $4
+                  WHERE task_id = $1 AND number = $2 AND auto_merge_native_head = $3
+                    AND auto_merge_native_error IS DISTINCT FROM $4",
+                Some(why.as_str()),
+            ),
+            AutoMergeMark::Denied(why) => (
+                "UPDATE task_prs SET auto_merge_denied_head = $3, auto_merge_denied = $4
+                  WHERE task_id = $1 AND number = $2 AND head_sha = $3
+                    AND auto_merge_denied_head IS DISTINCT FROM $3",
+                Some(why.as_str()),
+            ),
+        };
+        let mut tx = begin(&self.db).await?;
+        let mut q = sqlx::query(sql)
+            .bind(task.as_uuid())
+            .bind(number)
+            .bind(head);
+        if let Some(why) = reason {
+            q = q.bind(why);
+        }
+        let done = q.execute(&mut *tx).await?.rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
+    }
+
+    pub(super) async fn set_auto_merge_receipts(
+        &self,
+        task: TaskId,
+        number: i64,
+        receipts: Option<&[crate::store::AutoMergeReceipt]>,
+    ) -> StoreResult<bool> {
+        let text = crate::store::receipts_text(receipts)?;
+        let mut tx = begin(&self.db).await?;
+        let done = sqlx::query(
+            "UPDATE task_prs SET auto_merge_receipts = $3
+              WHERE task_id = $1 AND number = $2 AND auto_merge_receipts IS DISTINCT FROM $3",
+        )
+        .bind(task.as_uuid())
+        .bind(number)
+        .bind(text)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
     }
 }

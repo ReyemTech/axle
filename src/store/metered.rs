@@ -1669,6 +1669,46 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn set_auto_merge_paused(
+        &self,
+        task: TaskId,
+        number: i64,
+        paused: bool,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "set_auto_merge_paused",
+            self.inner.set_auto_merge_paused(task, number, paused),
+        )
+        .await
+    }
+
+    async fn mark_auto_merge(
+        &self,
+        task: TaskId,
+        number: i64,
+        head: &str,
+        mark: &crate::store::AutoMergeMark,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "mark_auto_merge",
+            self.inner.mark_auto_merge(task, number, head, mark),
+        )
+        .await
+    }
+
+    async fn set_auto_merge_receipts(
+        &self,
+        task: TaskId,
+        number: i64,
+        receipts: Option<&[crate::store::AutoMergeReceipt]>,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "set_auto_merge_receipts",
+            self.inner.set_auto_merge_receipts(task, number, receipts),
+        )
+        .await
+    }
+
     async fn upsert_untracked_pr(
         &self,
         seen: &crate::store::UntrackedSeen,

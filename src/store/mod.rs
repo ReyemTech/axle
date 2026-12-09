@@ -630,6 +630,30 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<bool>;
     /// Where `delivery.auto_merge` stands on each of `task`'s linked PRs, by URL.
     async fn auto_merge_rows(&self, task: TaskId) -> StoreResult<Vec<AutoMergeRow>>;
+    /// Pauses (or resumes) auto-merge for `task`'s PR `number`. Whether the row changed.
+    async fn set_auto_merge_paused(
+        &self,
+        task: TaskId,
+        number: i64,
+        paused: bool,
+    ) -> StoreResult<bool>;
+    /// A guarded once-per-head write of `mark` on `task`'s PR `number` at `head`
+    /// (`AutoMergeMark`). `true` for the single winner.
+    async fn mark_auto_merge(
+        &self,
+        task: TaskId,
+        number: i64,
+        head: &str,
+        mark: &AutoMergeMark,
+    ) -> StoreResult<bool>;
+    /// Stores the review proofs the gate counted for `task`'s PR `number` (`None`: clears
+    /// them), only when they differ. Whether the row changed.
+    async fn set_auto_merge_receipts(
+        &self,
+        task: TaskId,
+        number: i64,
+        receipts: Option<&[AutoMergeReceipt]>,
+    ) -> StoreResult<bool>;
     /// Records a sighting of an open PR no task holds: inserts it, or updates its text,
     /// refs, trouble and `last_seen_at`; a new head SHA clears `dismissed_at`. `None` (nothing
     /// written) when a task holds the PR's URL or `(repo, number)`.

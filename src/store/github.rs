@@ -156,6 +156,68 @@ pub struct AutoMergeRow {
     /// Why it did not auto-merge at its last check, one sentence each; `None`: not checked,
     /// or auto-merge is off.
     pub blockers: Option<Vec<String>>,
+    /// The owner paused auto-merge for this PR.
+    pub paused: bool,
+    /// The head Axle asked GitHub to update (once per head), and why that failed.
+    pub update_head: Option<String>,
+    pub update_error: Option<String>,
+    /// The head Axle turned GitHub's own auto-merge on for, and why GitHub refused.
+    pub native_head: Option<String>,
+    pub native_error: Option<String>,
+    /// The head on which GitHub refused Axle's merge token, and why.
+    pub denied_head: Option<String>,
+    pub denied: Option<String>,
+    /// The review proofs the gate counted for the head at its last check; `None`: not
+    /// checked.
+    pub receipts: Option<Vec<AutoMergeReceipt>>,
+}
+
+/// One review proof the auto-merge gate counted, as the task page lists it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AutoMergeReceipt {
+    /// "GitHub review", "Codex receipt", "check run" or "commit status".
+    pub source: String,
+    pub reviewer: String,
+    /// The head it was made on (an earlier head with the same diff counts too).
+    pub sha: String,
+    /// Where GitHub shows it, when known.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// A guarded once-per-head write of auto-merge's own actions on a PR
+/// (`Store::mark_auto_merge`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoMergeMark {
+    /// Axle is asking GitHub to update the branch at this head: only while the PR is open
+    /// at it and no update was asked on it. Clears an earlier update error.
+    Update,
+    /// The update asked on this head failed (a conflict, a refusal), with why.
+    UpdateFailed(String),
+    /// Axle turns GitHub's auto-merge on at this head: only while open at it, once. Clears
+    /// an earlier error.
+    Native,
+    /// GitHub did not turn its auto-merge on at this head, with why.
+    NativeFailed(String),
+    /// GitHub refused Axle's merge token at this head, with why: once per head.
+    Denied(String),
+}
+
+/// `task_prs.auto_merge_receipts` as stored (a JSON list).
+pub fn parse_receipts(text: Option<String>) -> StoreResult<Option<Vec<AutoMergeReceipt>>> {
+    text.map(|t| {
+        serde_json::from_str(&t)
+            .map_err(|e| StoreError::Corrupt(format!("auto_merge_receipts: {e}")))
+    })
+    .transpose()
+}
+
+/// `receipts` as `task_prs.auto_merge_receipts` stores them.
+pub fn receipts_text(receipts: Option<&[AutoMergeReceipt]>) -> StoreResult<Option<String>> {
+    receipts
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| StoreError::Corrupt(format!("auto_merge_receipts: {e}")))
 }
 
 /// `task_prs.auto_merge_blockers` as stored (a JSON list of sentences).

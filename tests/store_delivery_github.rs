@@ -1054,3 +1054,155 @@ store_matrix!(auto_merge_is_claimed_once_per_head, |store: Arc<
             .is_none()
     );
 });
+
+store_matrix!(auto_merge_pause_marks_and_receipts, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::store::{AutoMergeMark, AutoMergeReceipt};
+    let g = Gx::new(store.clone(), "github.com/acme/web").await;
+    let t = g.linked(12).await;
+    store
+        .update_pr_snapshot(&g.snap(12, "aa11"), T1)
+        .await
+        .unwrap();
+    let row =
+        |store: Arc<dyn Store>| async move { store.auto_merge_rows(t.id).await.unwrap().remove(0) };
+    // Pause and resume: written only when they change.
+    assert!(!row(store.clone()).await.paused);
+    assert!(store.set_auto_merge_paused(t.id, 12, true).await.unwrap());
+    assert!(!store.set_auto_merge_paused(t.id, 12, true).await.unwrap());
+    assert!(row(store.clone()).await.paused);
+    assert!(store.set_auto_merge_paused(t.id, 12, false).await.unwrap());
+    assert!(!row(store.clone()).await.paused);
+    assert!(!store.set_auto_merge_paused(t.id, 13, true).await.unwrap());
+
+    // A branch update: once per head, never on a head the PR is not at.
+    let update = AutoMergeMark::Update;
+    assert!(
+        !store
+            .mark_auto_merge(t.id, 12, "bb22", &update)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .mark_auto_merge(t.id, 12, "aa11", &update)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_auto_merge(t.id, 12, "aa11", &update)
+            .await
+            .unwrap()
+    );
+    let failed = AutoMergeMark::UpdateFailed("conflict".into());
+    assert!(
+        store
+            .mark_auto_merge(t.id, 12, "aa11", &failed)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_auto_merge(t.id, 12, "aa11", &failed)
+            .await
+            .unwrap()
+    );
+    // Only for the head an update was asked on.
+    assert!(
+        !store
+            .mark_auto_merge(t.id, 12, "bb22", &failed)
+            .await
+            .unwrap()
+    );
+    let r = row(store.clone()).await;
+    assert_eq!(r.update_head.as_deref(), Some("aa11"));
+    assert_eq!(r.update_error.as_deref(), Some("conflict"));
+
+    // GitHub's auto-merge and the token refusal: once per head.
+    assert!(
+        store
+            .mark_auto_merge(t.id, 12, "aa11", &AutoMergeMark::Native)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_auto_merge(t.id, 12, "aa11", &AutoMergeMark::Native)
+            .await
+            .unwrap()
+    );
+    let refused = AutoMergeMark::NativeFailed("refused".into());
+    assert!(
+        store
+            .mark_auto_merge(t.id, 12, "aa11", &refused)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_auto_merge(t.id, 12, "bb22", &refused)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        row(store.clone()).await.native_error.as_deref(),
+        Some("refused")
+    );
+    let denied = AutoMergeMark::Denied("403".into());
+    assert!(
+        store
+            .mark_auto_merge(t.id, 12, "aa11", &denied)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_auto_merge(t.id, 12, "aa11", &AutoMergeMark::Denied("again".into()))
+            .await
+            .unwrap()
+    );
+    let r = row(store.clone()).await;
+    assert_eq!(r.native_head.as_deref(), Some("aa11"));
+    assert_eq!(r.denied_head.as_deref(), Some("aa11"));
+    assert_eq!(r.denied.as_deref(), Some("403"));
+
+    // A new head: a new update, which clears the old error.
+    store
+        .update_pr_snapshot(&g.snap(12, "cc33"), T2)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .mark_auto_merge(t.id, 12, "cc33", &update)
+            .await
+            .unwrap()
+    );
+    let r = row(store.clone()).await;
+    assert_eq!(r.update_head.as_deref(), Some("cc33"));
+    assert_eq!(r.update_error, None);
+
+    // The receipts: written when they change, read back, cleared.
+    let receipts = vec![AutoMergeReceipt {
+        source: "GitHub review".into(),
+        reviewer: "coderabbitai".into(),
+        sha: "cc33".into(),
+        url: Some("https://github.com/acme/web/pull/12#pullrequestreview-1".into()),
+    }];
+    assert!(
+        store
+            .set_auto_merge_receipts(t.id, 12, Some(&receipts))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .set_auto_merge_receipts(t.id, 12, Some(&receipts))
+            .await
+            .unwrap()
+    );
+    assert_eq!(row(store.clone()).await.receipts, Some(receipts));
+    assert!(store.set_auto_merge_receipts(t.id, 12, None).await.unwrap());
+    assert_eq!(row(store.clone()).await.receipts, None);
+});

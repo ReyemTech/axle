@@ -620,6 +620,34 @@ impl Store for SqliteStore {
         SqliteStore::auto_merge_rows(self, task).await
     }
 
+    async fn set_auto_merge_paused(
+        &self,
+        task: TaskId,
+        number: i64,
+        paused: bool,
+    ) -> StoreResult<bool> {
+        SqliteStore::set_auto_merge_paused(self, task, number, paused).await
+    }
+
+    async fn mark_auto_merge(
+        &self,
+        task: TaskId,
+        number: i64,
+        head: &str,
+        mark: &crate::store::AutoMergeMark,
+    ) -> StoreResult<bool> {
+        SqliteStore::mark_auto_merge(self, task, number, head, mark).await
+    }
+
+    async fn set_auto_merge_receipts(
+        &self,
+        task: TaskId,
+        number: i64,
+        receipts: Option<&[crate::store::AutoMergeReceipt]>,
+    ) -> StoreResult<bool> {
+        SqliteStore::set_auto_merge_receipts(self, task, number, receipts).await
+    }
+
     async fn upsert_untracked_pr(
         &self,
         seen: &crate::store::UntrackedSeen,
