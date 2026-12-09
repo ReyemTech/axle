@@ -1922,6 +1922,9 @@ pub struct InboxQuery {
     /// Page size (default 20, at most 100).
     #[serde(default)]
     pub limit: Option<u32>,
+    /// The inbox-visible message before the next page, in message sequence order.
+    #[serde(default)]
+    pub after: Option<MessageId>,
     /// Only messages at least this important (`high` or `urgent`), filtered before the page
     /// limit so they are never hidden behind older ordinary mail.
     #[serde(default)]
@@ -1962,6 +1965,7 @@ async fn inbox_summary(
             &r,
             InboxFilter {
                 limit: Some(limit),
+                after: q.after,
                 min_importance: q.min_importance,
                 ..InboxFilter::default()
             },

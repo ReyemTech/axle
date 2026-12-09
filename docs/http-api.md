@@ -475,6 +475,7 @@ it marks them delivered. The hooks use it.
 |---|---|
 | `session` | Required. |
 | `limit` | Default 20, at most 100. |
+| `after` | Optional message ID from the prior page; pages by recipient delivery order. Unknown or foreign IDs restart from the beginning. |
 | `min_importance` | `high` or `urgent`: only messages at least this important, filtered before the limit. |
 
 ```sh

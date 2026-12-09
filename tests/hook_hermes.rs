@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use axle::bridge::session_file::SessionInfo;
 use axle::hook::hermes::{
-    context_output, parse_session_id, session_file, stable_session, workspace_for_session,
+    context_output, inbox_cursor_path, parse_session_id, session_file, stable_session,
+    workspace_for_session,
 };
 use axle::hook::{Event, Harness, run};
 use axum::Json;
@@ -19,6 +20,8 @@ use sqlx::Connection;
 struct PresenceRequests {
     registrations: Mutex<Vec<(String, serde_json::Value)>>,
     heartbeats: Mutex<Vec<(String, serde_json::Value)>>,
+    inbox: Mutex<Vec<serde_json::Value>>,
+    cursor_queries: Mutex<Vec<Option<String>>>,
 }
 
 async fn presence_server(requests: Arc<PresenceRequests>) -> String {
@@ -58,8 +61,34 @@ async fn presence_server(requests: Arc<PresenceRequests>) -> String {
         .route(
             "/v1/inbox/summary",
             get(
-                |Query(_query): Query<std::collections::HashMap<String, String>>| async {
-                    Json(Vec::<serde_json::Value>::new())
+                |State(requests): State<Arc<PresenceRequests>>,
+                 Query(query): Query<std::collections::HashMap<String, String>>| async move {
+                    let after = query.get("after").cloned();
+                    requests.cursor_queries.lock().unwrap().push(after.clone());
+                    let inbox = requests.inbox.lock().unwrap();
+                    let start = match after {
+                        Some(after) => inbox
+                            .iter()
+                            .position(|item| item["id"].as_str() == Some(after.as_str()))
+                            .map_or(inbox.len(), |index| index + 1),
+                        None => 0,
+                    };
+                    let limit = query
+                        .get("limit")
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(100);
+                    let messages: Vec<_> = inbox
+                        .iter()
+                        .skip(start)
+                        .filter(|item| {
+                            query.get("min_importance").is_none_or(|_| {
+                                matches!(item["importance"].as_str(), Some("high" | "urgent"))
+                            })
+                        })
+                        .take(limit)
+                        .cloned()
+                        .collect();
+                    Json(messages)
                 },
             ),
         )
@@ -184,6 +213,137 @@ async fn each_hook_invocation_authenticates_and_refreshes_session_presence() {
         assert_eq!(heartbeat["session_id"], registration["session_id"]);
     }
 
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn hermes_cursor_pages_past_100_and_waits_for_emitted_prefix() {
+    let home = std::env::temp_dir().join(format!("axl-hermes-cursor-{}", uuid::Uuid::now_v7()));
+    let hermes_home = home.join(".hermes");
+    let workspace = home.join("workspace");
+    std::fs::create_dir_all(&hermes_home).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    let db = hermes_home.join("state.db");
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db)
+        .create_if_missing(true);
+    let mut conn = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sessions (id, cwd) VALUES (?, ?)")
+        .bind("hermes-cursor-session")
+        .bind(workspace.to_string_lossy().as_ref())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let inbox: Vec<_> = (0..121)
+        .map(|index| {
+            serde_json::json!({
+                "id": uuid::Uuid::now_v7().to_string(),
+                "from": "human",
+                "from_human": true,
+                "subject_from": null,
+                "subject": format!("mail-{index:03}"),
+                "project": "github.com/example/repo",
+                "importance": if index == 120 { "urgent" } else { "normal" },
+                "preview": format!("body-{index:03}-{}", "x".repeat(110)),
+            })
+        })
+        .collect();
+    let ids: Vec<String> = inbox
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_string())
+        .collect();
+    let requests = Arc::new(PresenceRequests::default());
+    *requests.inbox.lock().unwrap() = inbox;
+    let server = presence_server(requests.clone()).await;
+    let env = |key: &str| match key {
+        "HOME" => Some(home.to_string_lossy().into_owned()),
+        "HERMES_HOME" => Some(hermes_home.to_string_lossy().into_owned()),
+        "AXL_HOST" => Some("hermes-host".into()),
+        "AXL_PROJECT" => Some("github.com/example/repo".into()),
+        "AXL_SERVER_URL" => Some(server.clone()),
+        "AXL_TOKEN" => Some("axl_test_token".into()),
+        _ => None,
+    };
+    let input = serde_json::json!({"session_id":"hermes-cursor-session"}).to_string();
+    let state_file = session_file(&home, "hermes-cursor-session").unwrap();
+    let cursor_path = inbox_cursor_path(&state_file);
+
+    let first = run(
+        Event::UserPromptSubmit,
+        Harness::Hermes,
+        &input,
+        Some(&home),
+        &env,
+    )
+    .await;
+    assert_eq!(first.stderr, None);
+    let first_context = serde_json::from_str::<serde_json::Value>(first.stdout.as_deref().unwrap())
+        .unwrap()["context"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(first_context.contains("mail-120"), "{first_context}");
+    assert!(!first_context.contains("mail-000"), "{first_context}");
+    assert!(
+        !cursor_path.exists(),
+        "cursor must stop before a truncated prefix"
+    );
+
+    let mut surfaced = first_context;
+    for _ in 0..12 {
+        let output = run(
+            Event::UserPromptSubmit,
+            Harness::Hermes,
+            &input,
+            Some(&home),
+            &env,
+        )
+        .await;
+        assert_eq!(output.stderr, None);
+        if let Some(output) = output.stdout {
+            let context = serde_json::from_str::<serde_json::Value>(&output).unwrap()["context"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            surfaced.push_str(&context);
+        }
+        if std::fs::read_to_string(&cursor_path).ok().as_deref() == Some(ids[120].as_str()) {
+            break;
+        }
+    }
+
+    let cursor_queries = requests.cursor_queries.lock().unwrap();
+    assert!(
+        cursor_queries
+            .iter()
+            .flatten()
+            .any(|after| after == &ids[99]),
+        "cursor queries: {cursor_queries:?}"
+    );
+    drop(cursor_queries);
+    assert_eq!(std::fs::read_to_string(&cursor_path).unwrap(), ids[120]);
+    assert_eq!(
+        std::fs::metadata(&cursor_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    for index in 0..121 {
+        assert!(
+            surfaced.contains(&format!("mail-{index:03}")),
+            "mail-{index:03} was never surfaced"
+        );
+    }
     std::fs::remove_dir_all(home).unwrap();
 }
 

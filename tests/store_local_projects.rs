@@ -413,6 +413,62 @@ store_matrix!(adopt_merges_into_an_existing_project, |store: Arc<
     assert_eq!(next.agent.id, twin.agent.id);
 });
 
+store_matrix!(
+    merged_agent_receipts_are_visible_after_the_survivors_cursor,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let target = env.session(GIT, Some(OTHER_FOLDER), "mac").await;
+        let source = env.session(LOCAL, Some(FOLDER), "mac").await;
+        let source_project = source.project.clone().unwrap();
+        let sender = env.session("github.com/acme/other", None, "other").await;
+
+        let source_mail = env
+            .send_to(
+                &target,
+                Address::Agent(source.agent.id),
+                "sequenced for folded agent",
+            )
+            .await;
+        assert_eq!(
+            env.inbox_bodies(&source).await,
+            vec![source_mail.body.clone()]
+        );
+
+        let checkpoint_mail = env
+            .send_to(
+                &sender,
+                Address::Agent(target.agent.id),
+                "survivor checkpoint",
+            )
+            .await;
+        assert_eq!(
+            env.inbox_bodies(&target).await,
+            vec![checkpoint_mail.body.clone()]
+        );
+
+        env.session(GIT, Some(FOLDER), "mac").await;
+        env.adopt_merged(source_project.id).await;
+        let after_checkpoint = env
+            .msgs
+            .inbox(
+                &target,
+                InboxFilter {
+                    after: Some(checkpoint_mail.id),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_checkpoint
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![source_mail.id]
+        );
+    }
+);
+
 impl Env {
     /// A session of the agent `(key, mac, harness)` from `folder`.
     async fn harness(&self, key: &str, folder: Option<&str>, harness: &str) -> Resolved {

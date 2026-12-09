@@ -119,6 +119,206 @@ store_matrix!(agent_message_acked_once_for_all_sessions, |store: Arc<
     assert_eq!(env.msgs.ack(Caller::Agent(&x2), &[m]).await.unwrap(), 0);
 });
 
+store_matrix!(
+    urgent_beyond_sequence_assignment_batch_still_surfaces,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let sender = env.session(INFRA, "mac").await;
+        let receiver = env.session(WEB_APP, "laptop-01").await;
+        // Fill the first sequence-assignment batch with ordinary messages. The high/urgent
+        // bypass is a separate filtered inbox read and must still find the urgent row after it.
+        for i in 0..1001 {
+            env.clock.advance(Duration::seconds(1));
+            env.msgs
+                .send(
+                    &actor(&sender),
+                    msg(Address::Agent(receiver.agent.id), &format!("normal-{i}")),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("send normal {i}: {e}"));
+        }
+        let urgent = env
+            .msgs
+            .send(
+                &actor(&sender),
+                NewMessage {
+                    to: Address::Agent(receiver.agent.id),
+                    subject: Some("urgent".into()),
+                    body: "urgent body".into(),
+                    importance: Importance::Urgent,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+
+        let items = env
+            .msgs
+            .inbox(
+                &receiver,
+                InboxFilter {
+                    min_importance: Some(Importance::High),
+                    limit: Some(1),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].message.id, urgent);
+    }
+);
+
+store_matrix!(
+    exact_filtered_inbox_rows_beyond_sequence_assignment_batch_still_surface,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let sender = env.session(INFRA, "sender").await;
+        let receiver = env.session(INFRA, "receiver").await;
+        let task_worker = env.session(INFRA, "task-worker").await;
+        let task = env
+            .tasks
+            .create(
+                Caller::Agent(&receiver),
+                NewTask {
+                    project_id: project_of(&receiver),
+                    title: "filtered thread".into(),
+                    body: "first post".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            env.tasks.claim(&task_worker, task.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+
+        let mut last_filler = None;
+        for i in 0..1000 {
+            last_filler = Some(
+                env.send(
+                    &sender,
+                    Address::Agent(receiver.agent.id),
+                    &format!("filler-{i}"),
+                )
+                .await,
+            );
+        }
+        let urgent = env
+            .msgs
+            .send(
+                &actor(&sender),
+                NewMessage {
+                    to: Address::Agent(receiver.agent.id),
+                    subject: None,
+                    body: "urgent target".into(),
+                    importance: Importance::Urgent,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        let project_message = env
+            .send(&sender, Address::Agent(receiver.agent.id), "project target")
+            .await;
+        let task_message = env
+            .send(&task_worker, Address::Task(task.id), "task target")
+            .await;
+
+        for (filter, expected) in [
+            (
+                InboxFilter {
+                    importance: Some(Importance::Urgent),
+                    after: last_filler,
+                    ..InboxFilter::default()
+                },
+                urgent,
+            ),
+            (
+                InboxFilter {
+                    project: Some(project_of(&receiver)),
+                    after: last_filler,
+                    ..InboxFilter::default()
+                },
+                project_message,
+            ),
+            (
+                InboxFilter {
+                    task: Some(task.id),
+                    after: last_filler,
+                    ..InboxFilter::default()
+                },
+                task_message,
+            ),
+        ] {
+            let items = env.msgs.inbox(&receiver, filter.clone()).await.unwrap();
+            assert!(
+                items.iter().any(|item| item.message.id == expected),
+                "filtered inbox {filter:?} should find {expected}: {items:?}"
+            );
+        }
+    }
+);
+
+store_matrix!(
+    urgent_bypass_does_not_reorder_the_contiguous_inbox_cursor,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let sender = env.session(INFRA, "mac").await;
+        let receiver = env.session(WEB_APP, "laptop-01").await;
+        let older_normal = env
+            .send(&sender, Address::Agent(receiver.agent.id), "older normal")
+            .await;
+        let urgent = env
+            .msgs
+            .send(
+                &actor(&sender),
+                NewMessage {
+                    to: Address::Agent(receiver.agent.id),
+                    subject: Some("urgent".into()),
+                    body: "urgent body".into(),
+                    importance: Importance::Urgent,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+
+        let urgent_page = env
+            .msgs
+            .inbox(
+                &receiver,
+                InboxFilter {
+                    min_importance: Some(Importance::High),
+                    limit: Some(1),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(urgent_page.len(), 1);
+        assert_eq!(urgent_page[0].message.id, urgent);
+
+        let first_contiguous_page = env
+            .msgs
+            .inbox(
+                &receiver,
+                InboxFilter {
+                    limit: Some(1),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_contiguous_page.len(), 1);
+        assert_eq!(first_contiguous_page[0].message.id, older_normal);
+    }
+);
+
 store_matrix!(session_message_only_that_session, |store: Arc<
     dyn Store,
 >| async move {
@@ -469,6 +669,155 @@ store_matrix!(task_thread_delivery, |store: Arc<dyn Store>| async move {
 });
 
 store_matrix!(
+    inbox_cursor_includes_messages_that_become_eligible_later,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let creator = env.session(INFRA, "creator").await;
+        let worker = env.session(INFRA, "worker").await;
+
+        let task = env
+            .tasks
+            .create(
+                Caller::Agent(&creator),
+                NewTask {
+                    project_id: project_of(&creator),
+                    title: "late thread delivery".into(),
+                    body: "older thread item".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let thread_message = env.msgs.thread(task.id).await.unwrap()[0].id;
+        let later_message = env
+            .send(&creator, Address::Agent(worker.agent.id), "already visible")
+            .await;
+
+        let before_claim = env
+            .msgs
+            .inbox(&worker, InboxFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            before_claim
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![later_message]
+        );
+
+        assert!(matches!(
+            env.tasks.claim(&worker, task.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        let after_claim = env
+            .msgs
+            .inbox(
+                &worker,
+                InboxFilter {
+                    after: Some(later_message),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_claim
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![thread_message]
+        );
+    }
+);
+
+#[cfg(feature = "pg-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbox_cursor_keeps_a_lower_postgres_sequence_committed_late() {
+    let (store, schema) = common::pg_store().await;
+    let raw = schema.pool().await;
+    let raw_for_test = raw.clone();
+    let outcome = common::catch_body(async move {
+        let env = Env::new(store);
+        let sender = env.session(INFRA, "sender").await;
+        let recipient = env.session(WEB_APP, "recipient").await;
+        let mut late_tx = raw_for_test.begin().await.unwrap();
+        let late_id = MessageId::new();
+
+        // Reserve the lower PostgreSQL identity value without publishing it yet.
+        sqlx::query(
+            "INSERT INTO messages
+                 (id, project_id, from_agent_id, from_session_id, to_kind, to_id,
+                  subject, body, importance, created_at)
+             VALUES ($1, $2, $3, $4, 'session', $5, 'late', 'lower sequence', 'normal', $6)",
+        )
+        .bind(late_id.as_uuid())
+        .bind(project_of(&sender).as_uuid())
+        .bind(sender.agent.id.as_uuid())
+        .bind(sender.session.id.as_uuid())
+        .bind(recipient.session.id.as_uuid())
+        .bind(T0)
+        .execute(&mut *late_tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO message_recipients (message_id, recipient_session_id)
+             VALUES ($1, $2)",
+        )
+        .bind(late_id.as_uuid())
+        .bind(recipient.session.id.as_uuid())
+        .execute(&mut *late_tx)
+        .await
+        .unwrap();
+
+        let committed_later_id = env
+            .send(
+                &sender,
+                Address::Session(recipient.session.id),
+                "higher sequence",
+            )
+            .await;
+        let first_page = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    limit: Some(1),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_page.len(), 1);
+        assert_eq!(first_page[0].message.id, committed_later_id);
+
+        late_tx.commit().await.unwrap();
+        let second_page = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    after: Some(committed_later_id),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            second_page
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![late_id]
+        );
+    })
+    .await;
+    raw.close().await;
+    schema.drop().await;
+    common::resume(outcome);
+}
+
+store_matrix!(
     human_task_thread_and_promotion,
     |store: Arc<dyn Store>| async move {
         let env = Env::new(store);
@@ -595,6 +944,160 @@ store_matrix!(inbox_filters_and_unknown_recipients, |store: Arc<
         .unwrap_err();
     assert!(matches!(err, MessageError::NotFound("message")));
 });
+
+store_matrix!(
+    inbox_cursor_is_bound_to_scope_and_recipient,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let sender = env.session(INFRA, "mac").await;
+        let recipient = env.session(WEB_APP, "recipient").await;
+        let other = env.session(INFRA, "other").await;
+
+        let first = env
+            .send(&sender, Address::Agent(recipient.agent.id), "first")
+            .await;
+        let second = env
+            .send(&sender, Address::Agent(recipient.agent.id), "second")
+            .await;
+        let third = env
+            .send(&sender, Address::Agent(recipient.agent.id), "third")
+            .await;
+        let foreign = env
+            .send(&sender, Address::Session(other.session.id), "foreign")
+            .await;
+
+        let after_first = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    after: Some(first),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_first
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![second, third]
+        );
+        env.msgs
+            .ack(Caller::Agent(&recipient), &[first])
+            .await
+            .unwrap();
+        let after_acked = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    after: Some(first),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_acked
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![second, third]
+        );
+
+        let after_foreign = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    after: Some(foreign),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_foreign
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![second, third]
+        );
+
+        let after_unknown = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    after: Some(MessageId::new()),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_unknown
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![second, third]
+        );
+    }
+);
+
+store_matrix!(
+    inbox_cursor_pages_across_more_than_one_hundred_messages,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let sender = env.session(INFRA, "sender").await;
+        let recipient = env.session(WEB_APP, "recipient").await;
+        let mut ids = Vec::new();
+        for index in 0..125 {
+            ids.push(
+                env.send(
+                    &sender,
+                    Address::Session(recipient.session.id),
+                    &format!("message-{index}"),
+                )
+                .await,
+            );
+        }
+
+        let first_page = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    limit: Some(100),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        let cursor = first_page.last().unwrap().message.id;
+        let second_page = env
+            .msgs
+            .inbox(
+                &recipient,
+                InboxFilter {
+                    after: Some(cursor),
+                    ..InboxFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_page.len(), 100);
+        assert_eq!(second_page.len(), 25);
+        let all: Vec<_> = first_page
+            .iter()
+            .chain(second_page.iter())
+            .map(|item| item.message.id)
+            .collect();
+        assert_eq!(all, ids);
+    }
+);
 
 store_matrix!(
     concurrent_sessions_ack_once,

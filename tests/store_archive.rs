@@ -182,6 +182,17 @@ async fn seed_store(store: &dyn Store, raw: &RawDb) {
 /// Every table the migrations create has an export decision, and every exported table's
 /// columns match the spec exactly: a new table or column without a decision fails here.
 async fn coverage(store: Arc<dyn Store>) {
+    let recipients = table_spec("message_recipients")
+        .and_then(|spec| spec.exported())
+        .expect("message_recipients export spec");
+    assert!(recipients.generated.contains(&"inbox_seq"));
+    assert!(
+        !recipients
+            .columns
+            .iter()
+            .any(|(column, _)| *column == "inbox_seq")
+    );
+
     let schema = store.archive_schema().await.unwrap();
     let undecided: Vec<&String> = schema
         .tables

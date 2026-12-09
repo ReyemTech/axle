@@ -461,7 +461,7 @@ struct ToolInput {
     tool_name: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Item {
     id: String,
     from: String,
@@ -2124,6 +2124,65 @@ async fn mail(
     client: &reqwest::Client,
     busy_at: Option<time::OffsetDateTime>,
 ) -> Result<Option<String>, String> {
+    mail_inner(
+        event,
+        stdin,
+        file,
+        info,
+        token,
+        client,
+        MailOptions {
+            busy_at,
+            cursor_path: None,
+        },
+    )
+    .await
+}
+
+/// The Hermes hook uses a durable cursor so its stable conversation can page beyond the
+/// server's first inbox summary page.
+pub(super) async fn mail_with_cursor(
+    event: Event,
+    stdin: &str,
+    file: &Path,
+    info: &SessionInfo,
+    token: &str,
+    client: &reqwest::Client,
+    cursor_path: &Path,
+) -> Result<Option<String>, String> {
+    mail_inner(
+        event,
+        stdin,
+        file,
+        info,
+        token,
+        client,
+        MailOptions {
+            busy_at: None,
+            cursor_path: Some(cursor_path),
+        },
+    )
+    .await
+}
+
+struct MailOptions<'a> {
+    busy_at: Option<time::OffsetDateTime>,
+    cursor_path: Option<&'a Path>,
+}
+
+async fn mail_inner(
+    event: Event,
+    stdin: &str,
+    file: &Path,
+    info: &SessionInfo,
+    token: &str,
+    client: &reqwest::Client,
+    options: MailOptions<'_>,
+) -> Result<Option<String>, String> {
+    let MailOptions {
+        busy_at,
+        cursor_path,
+    } = options;
     let nudged_path = session_file::nudged_path(file, info.session_id);
     let cache_path = session_file::lease_cache_path(file, info.session_id);
     // Only a work tool in a session not nudged yet, and not recently seen holding a lease,
@@ -2132,9 +2191,18 @@ async fn mail(
         && is_work_tool(stdin)
         && !nudged_path.exists()
         && !fresh(&cache_path);
+    let cursor = cursor_path.and_then(read_cursor);
     let (items, leases, ()) = budget(async {
         tokio::join!(
-            fetch(client, info, token),
+            async {
+                if cursor_path.is_some() {
+                    fetch_after(client, info, token, cursor.as_deref()).await
+                } else {
+                    fetch(client, info, token)
+                        .await
+                        .map(|items| (items, Vec::new()))
+                }
+            },
             async {
                 if may_nudge {
                     Some(fetch_leases(client, info, token).await)
@@ -2150,7 +2218,7 @@ async fn mail(
         )
     })
     .await?;
-    let items = items?;
+    let (items, page) = items?;
     let nudge = match leases {
         Some(Ok(Some(l))) if l.is_empty() => true,
         // Holding a lease, or a server with no lease list: ask again only after a while.
@@ -2205,13 +2273,14 @@ async fn mail(
                 parts.push(NUDGE.to_string());
             }
             if parts.is_empty() {
-                return Ok(None);
+                (None, listed)
+            } else {
+                let out = json!({"hookSpecificOutput": {
+                    "hookEventName": event.name(),
+                    "additionalContext": parts.join("\n\n"),
+                }});
+                (Some(out), listed)
             }
-            let out = json!({"hookSpecificOutput": {
-                "hookEventName": event.name(),
-                "additionalContext": parts.join("\n\n"),
-            }});
-            (Some(out), listed)
         }
         Event::Stop => {
             // Name every urgent message this block covers; only those count as surfaced,
@@ -2246,6 +2315,25 @@ async fn mail(
             seen.push(item.id.clone());
         }
         write_seen(&seen_path, &seen).map_err(|e| format!("cannot write seen file: {e}"))?;
+    }
+    let mut next = cursor.clone();
+    if cursor_path.is_some() {
+        let surfaced: HashSet<&str> = surfaced.iter().map(|item| item.id.as_str()).collect();
+        let seen: HashSet<&str> = seen.iter().map(String::as_str).collect();
+        for item in &page {
+            if surfaced.contains(item.id.as_str()) || seen.contains(item.id.as_str()) {
+                next = Some(item.id.clone());
+            } else {
+                break;
+            }
+        }
+    }
+    if let (Some(path), Some(next)) = (cursor_path, next)
+        && cursor.as_ref() != Some(&next)
+    {
+        // The surfaced-id file is authoritative if this atomic checkpoint fails:
+        // a later hook can still advance through every message it actually showed.
+        let _ = write_cursor(path, &next);
     }
     Ok(output.map(|v| v.to_string()))
 }
@@ -2424,19 +2512,37 @@ async fn fetch(
     info: &SessionInfo,
     token: &str,
 ) -> Result<Vec<Item>, String> {
-    let page = format!(
+    fetch_after(client, info, token, None)
+        .await
+        .map(|(items, _)| items)
+}
+
+/// Fetches one contiguous page plus the high/urgent bypass page. Only the contiguous page
+/// may move a durable cursor; high/urgent items outside it can be surfaced early.
+async fn fetch_after(
+    client: &reqwest::Client,
+    info: &SessionInfo,
+    token: &str,
+    after: Option<&str>,
+) -> Result<(Vec<Item>, Vec<Item>), String> {
+    let mut page = format!(
         "inbox/summary?session={}&limit={SUMMARY_LIMIT}",
         info.session_id
     );
+    if let Some(after) = after {
+        page.push_str("&after=");
+        page.push_str(after);
+    }
     let important = format!("{page}&min_importance=high");
     let (items, important) = tokio::join!(
         get::<Vec<Item>>(client, info, token, &page, "inbox summary"),
         get::<Vec<Item>>(client, info, token, &important, "inbox summary"),
     );
     let (mut items, important) = (items?, important?);
+    let contiguous = items.clone();
     let have: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
     items.extend(important.into_iter().filter(|i| !have.contains(&i.id)));
-    Ok(items)
+    Ok((items, contiguous))
 }
 
 /// The tasks this session holds.
@@ -2979,6 +3085,30 @@ fn read_seen(path: &Path) -> Vec<String> {
         seen.retain(|s| keep.insert(s.clone()));
     }
     seen
+}
+
+fn read_cursor(path: &Path) -> Option<String> {
+    let value = std::fs::read_to_string(path).ok()?;
+    let id = uuid::Uuid::parse_str(value.trim()).ok()?;
+    Some(id.to_string())
+}
+
+fn write_cursor(path: &Path, cursor: &str) -> Result<(), String> {
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::now_v7()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        file.write_all(cursor.as_bytes())?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result.map_err(|error| format!("cannot save Hermes inbox cursor: {error}"))
 }
 
 fn write_seen(path: &PathBuf, seen: &[String]) -> std::io::Result<()> {

@@ -121,6 +121,19 @@ async fn merge_project(
             .await?;
             continue;
         };
+        // Folded mail becomes visible to the survivor after its cursor may have advanced
+        // beyond these receipts. Re-sequence every pending receipt in this fold lineage so
+        // the survivor receives it after its current checkpoint; acknowledged history stays
+        // unchanged. The exclusive merge lock serializes this with inbox assignment.
+        sqlx::query(
+            "UPDATE message_recipients SET inbox_seq = NULL
+              WHERE acked_at IS NULL AND recipient_session_id IS NULL
+                AND recipient_agent_id IN (SELECT id FROM agents
+                    WHERE id = $1 OR merged_into = $1)",
+        )
+        .bind(from)
+        .execute(&mut *c)
+        .await?;
         for sql in [
             // The folded id keeps resolving to the survivor (and so do ids folded into it).
             "UPDATE agents SET merged_into = $2 WHERE id = $1 OR merged_into = $1",

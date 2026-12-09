@@ -73,6 +73,11 @@ pub fn session_file(home: &Path, hermes_session: &str) -> Option<PathBuf> {
     Some(home.join(".axl").join("hermes").join(format!("{key}.json")))
 }
 
+/// The persisted inbox cursor sits beside the private stable session identity.
+pub fn inbox_cursor_path(session_file: &Path) -> PathBuf {
+    session_file.with_extension("cursor")
+}
+
 /// Reuse a prior registered identity, or persist the new one before its first register.
 /// The file is private and the full Hermes id is checked on read to defend against hash
 /// collisions or a replaced file.
@@ -211,14 +216,15 @@ pub async fn run(
         };
     }
 
-    let mail = match super::mail(
+    let cursor = inbox_cursor_path(&file);
+    let mail = match super::mail_with_cursor(
         super::Event::UserPromptSubmit,
         input,
         &file,
         &info,
         &token,
         &http,
-        None,
+        &cursor,
     )
     .await
     {

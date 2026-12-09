@@ -124,6 +124,50 @@ fn count(n: i64) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
+async fn assign_inbox_sequences(
+    tx: &mut PgConnection,
+    agent: Option<Uuid>,
+    session: Option<Uuid>,
+) -> StoreResult<()> {
+    const BATCH: i64 = 1000;
+    // Keep this lock through the caller's SELECT and commit. A message row committed after
+    // the assignment query remains unsequenced and will be appended on the next poll.
+    let start: i64 = sqlx::query_scalar(
+        "SELECT inbox_seq FROM scopes WHERE id = axl_current_scope() FOR UPDATE",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let assigned = sqlx::query(concat!(
+        "WITH candidates AS MATERIALIZED (
+             SELECT r.ctid AS rid,
+                    ROW_NUMBER() OVER (ORDER BY m.seq, r.ctid) AS ordinal
+               FROM message_recipients r JOIN messages m ON m.id = r.message_id
+              WHERE r.scope_id = axl_current_scope() AND r.inbox_seq IS NULL
+                AND r.acked_at IS NULL AND ",
+        inbox_rows!(),
+        " ORDER BY m.seq LIMIT $3
+         )
+         UPDATE message_recipients AS r
+            SET inbox_seq = $4 + (SELECT c.ordinal FROM candidates c
+                                  WHERE c.rid = r.ctid)
+          WHERE r.ctid IN (SELECT rid FROM candidates)"
+    ))
+    .bind(agent)
+    .bind(session)
+    .bind(BATCH)
+    .bind(start)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as i64;
+    if assigned > 0 {
+        sqlx::query("UPDATE scopes SET inbox_seq = inbox_seq + $1 WHERE id = axl_current_scope()")
+            .bind(assigned)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
+
 impl PostgresStore {
     pub(super) async fn insert_message(
         &self,
@@ -183,13 +227,17 @@ impl PostgresStore {
         let (agent, session) = recipient_binds(to);
         let mut tx = begin(&self.db).await?;
         materialize(&mut tx, to).await?;
+        assign_inbox_sequences(&mut tx, agent, session).await?;
         // Stamp first delivery and read the rows back in one statement: the CTE picks the
         // rows, the UPDATE stamps the unstamped ones, and the join returns every picked row.
         let rows = sqlx::query(concat!(
             "WITH picked AS (
-                 SELECT r.ctid AS rid, m.seq FROM message_recipients r
+                 SELECT r.ctid AS rid, r.inbox_seq, m.seq AS message_seq FROM message_recipients r
                    JOIN messages m ON m.id = r.message_id
-                  WHERE r.acked_at IS NULL AND ",
+                  WHERE r.acked_at IS NULL
+                    AND (r.inbox_seq IS NOT NULL OR (r.inbox_seq IS NULL
+                         AND ($3::uuid IS NOT NULL OR $4::uuid IS NOT NULL
+                              OR $5::text IS NOT NULL OR $8::bigint IS NOT NULL))) AND ",
             inbox_rows!(),
             "     AND ($3::uuid IS NULL OR m.project_id = $3)
                   AND ($4::uuid IS NULL OR m.task_id = $4)
@@ -197,7 +245,15 @@ impl PostgresStore {
                   AND ($8::bigint IS NULL
                        OR (CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
                           >= $8)
-                  ORDER BY m.seq LIMIT $6
+                  AND ($9::uuid IS NULL OR r.inbox_seq IS NULL OR r.inbox_seq > COALESCE((
+                       SELECT r.inbox_seq FROM messages m
+                        JOIN message_recipients r ON r.message_id = m.id
+                       WHERE m.scope_id = axl_current_scope() AND m.id = $9::uuid
+                         AND r.inbox_seq IS NOT NULL AND ",
+            inbox_rows!(),
+            " LIMIT 1
+                  ), 0))
+                  ORDER BY r.inbox_seq NULLS LAST, m.seq LIMIT $6
              ),
              stamped AS (
                  UPDATE message_recipients r SET delivered_at = $7
@@ -210,7 +266,7 @@ impl PostgresStore {
                FROM picked p
                JOIN message_recipients r ON r.ctid = p.rid
                JOIN messages m ON m.id = r.message_id
-              ORDER BY p.seq"
+              ORDER BY p.inbox_seq NULLS LAST, p.message_seq"
         ))
         .bind(agent)
         .bind(session)
@@ -220,6 +276,7 @@ impl PostgresStore {
         .bind(filter.limit.map(i64::from))
         .bind(now)
         .bind(filter.min_importance.map(|i| i.rank()))
+        .bind(filter.after.map(|id| id.as_uuid()))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
