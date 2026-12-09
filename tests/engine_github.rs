@@ -503,3 +503,38 @@ async fn observe_merged_pr() {
     assert_eq!(file_gets(&stub), 0);
     assert!(!f.capabilities().exact_merge_method);
 }
+
+/// Guard: the stub does not validate GraphQL, so this posts both query texts to real GitHub.
+/// Runs with `cargo test --test engine_github -- --ignored` and `AXL_LIVE_GITHUB_TOKEN` set.
+#[tokio::test]
+#[ignore]
+async fn live_queries_validate_against_github() {
+    let Ok(token) = std::env::var("AXL_LIVE_GITHUB_TOKEN") else {
+        return;
+    };
+    let client = reqwest::Client::new();
+    let cases = [
+        (
+            axle::delivery::engine::github::OPEN_PRS_QUERY,
+            json!({"owner": "ReyemTech", "name": "axle", "first": 20, "after": null}),
+        ),
+        (
+            axle::delivery::engine::github::ONE_PR_QUERY,
+            json!({"owner": "ReyemTech", "name": "axle", "n": 257}),
+        ),
+    ];
+    for (query, variables) in cases {
+        let resp: Value = client
+            .post("https://api.github.com/graphql")
+            .header("authorization", format!("Bearer {token}"))
+            .header("user-agent", "axle-live-query-check")
+            .json(&json!({"query": query, "variables": variables}))
+            .send()
+            .await
+            .expect("GitHub answers")
+            .json()
+            .await
+            .expect("GitHub answers JSON");
+        assert!(resp.get("errors").is_none(), "errors: {}", resp["errors"]);
+    }
+}

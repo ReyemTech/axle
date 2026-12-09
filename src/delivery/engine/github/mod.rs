@@ -18,6 +18,9 @@ mod map;
 mod query;
 pub mod transport;
 
+#[doc(hidden)]
+pub use query::{ONE_PR_QUERY, OPEN_PRS_QUERY};
+
 use transport::Transport;
 
 /// How one `GithubForge` talks to GitHub.

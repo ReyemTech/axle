@@ -17,7 +17,7 @@ macro_rules! fragment {
     "author { __typename login } headRefName headRefOid baseRefName baseRefOid ",
     "baseRef { branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } } } ",
     "mergeable mergeStateStatus mergedAt mergeCommit { oid parents { totalCount } } ",
-    "commits(last: 30) { totalCount nodes { commit { oid authors(first: 3) { user { login } email } } } } ",
+    "commits(last: 30) { totalCount nodes { commit { oid authors(first: 3) { nodes { user { login } email } } } } } ",
     "latestHeadCheck: commits(last: 1) { nodes { commit { statusCheckRollup { state ",
     "contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ",
     "... on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } } ",
@@ -32,7 +32,7 @@ macro_rules! fragment {
 }
 
 /// Open pull requests of one repository, newest update first.
-pub(crate) const OPEN_PRS_QUERY: &str = concat!(
+pub const OPEN_PRS_QUERY: &str = concat!(
     "query($owner: String!, $name: String!, $first: Int!, $after: String) { ",
     "rateLimit { cost remaining resetAt } ",
     "repository(owner: $owner, name: $name) { defaultBranchRef { name } ",
@@ -43,7 +43,7 @@ pub(crate) const OPEN_PRS_QUERY: &str = concat!(
 );
 
 /// One pull request in any state.
-pub(crate) const ONE_PR_QUERY: &str = concat!(
+pub const ONE_PR_QUERY: &str = concat!(
     "query($owner: String!, $name: String!, $n: Int!) { ",
     "rateLimit { cost remaining resetAt } ",
     "repository(owner: $owner, name: $name) { defaultBranchRef { name } ",
@@ -346,6 +346,7 @@ mod tests {
             assert!(!q.contains(": id)") && !q.contains(": id,"));
             assert!(q.contains("rateLimit { cost remaining resetAt }"));
             assert!(q.contains("branchProtectionRule"));
+            assert!(q.contains("authors(first: 3) { nodes { user { login } email } }"));
         }
     }
 }
