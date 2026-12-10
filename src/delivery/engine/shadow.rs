@@ -1,6 +1,8 @@
-//! The shadow engine: the reconcile loop, nudges and the hourly prune. It reads through the
-//! forge and writes only its own queue and `pr_snapshots`; it never writes a task, message,
-//! note, mark or action, and never sends a forge write.
+//! The shadow engine: the reconcile loop, nudges, the rule pass and the hourly prune. It
+//! reads through the forge and writes only its own queue, `pr_snapshots`, the decisions its
+//! rules would make (`engine_actions`) and how they compare with the old poller
+//! (`engine_shadow_diffs`); it never writes a task, message, note or mark, and never sends a
+//! forge write.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,6 +11,8 @@ use super::github::{GithubForge, GithubForgeOptions};
 use super::model::{ForgeKind, ForgeRepo};
 use super::observe::Observer;
 use super::queue::{enqueue_nudge, enqueue_reconcile};
+use super::review::Codex;
+use super::rules::RulePass;
 use crate::clock::Clock;
 use crate::delivery::github::poller::{LogSink, PollerHandle, stderr_log};
 use crate::http::{AppState, Shutdown};
@@ -29,12 +33,15 @@ pub struct ShadowReport {
     pub enqueued: usize,
     pub finished: usize,
     pub failed: usize,
+    /// PRs the rule pass decided on.
+    pub decided: usize,
 }
 
 pub struct ShadowEngine {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     observer: Observer,
+    rules: RulePass,
     host: String,
     reconcile: Duration,
     /// The reconcile interval while webhooks are not healthy (`AXL_GITHUB_POLL_SECS`).
@@ -64,7 +71,19 @@ impl ShadowEngine {
         let handle = state.poller.clone().unwrap_or_default();
         handle.listen_engine();
         let log = stderr_log();
+        let write: Arc<dyn crate::delivery::github::credentials::GithubCredentials> = Arc::new(
+            crate::delivery::github::credentials::ByPurpose(github.clone()),
+        );
+        let rules = RulePass::new(
+            state.store.clone(),
+            state.clock.clone(),
+            host.clone(),
+            Some(write),
+            Arc::new(Codex),
+            log.clone(),
+        );
         Some(Self {
+            rules,
             store: state.store.clone(),
             clock: state.clock.clone(),
             observer: Observer::new(state.store.clone(), state.clock.clone(), forge, log.clone()),
@@ -98,7 +117,8 @@ impl ShadowEngine {
         time::Duration::try_from(self.reconcile).unwrap_or(time::Duration::minutes(10))
     }
 
-    /// Enqueues a reconcile when `reconcile`, enqueues each pending nudge, then drains.
+    /// Enqueues a reconcile when `reconcile`, enqueues each pending nudge, drains, then runs
+    /// the rule pass.
     pub async fn tick_once(&self, reconcile: bool) -> ShadowReport {
         let mut report = ShadowReport::default();
         let now = self.clock.now();
@@ -125,6 +145,7 @@ impl ShadowEngine {
             .await;
         report.finished = finished;
         report.failed = failed;
+        report.decided = self.rules.run().await.prs;
         report
     }
 

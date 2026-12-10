@@ -243,8 +243,8 @@ pub const ENGINE_ACTIONS_LIMIT: u32 = 200;
 /// The most rows one engine log read returns, whatever the caller asks.
 pub const ENGINE_LIST_MAX: u32 = 500;
 
-/// One decision to record (`Store::record_engine_action`). `credential` is a label such as
-/// `env:AXL_GITHUB_MERGE_TOKEN`, never token text.
+/// One decision to record (`Store::record_engine_action`). `credential` is a
+/// `CredentialSource::key` such as `env:AXL_GITHUB_MERGE_TOKEN`, never token text.
 #[derive(Debug, Clone)]
 pub struct EngineActionWrite<'a> {
     pub key: &'a PrKey,

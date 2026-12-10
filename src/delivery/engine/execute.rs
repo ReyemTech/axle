@@ -19,7 +19,7 @@ pub struct PrDecisions<'a> {
     pub key: &'a PrKey,
     pub head_sha: &'a str,
     pub task_id: Option<Uuid>,
-    /// The label of the write credential an action would use (`None`: no write credential).
+    /// The key (`CredentialSource::key`) of the write credential an action would use (`None`: no write credential).
     pub credential: Option<&'a str>,
     pub decisions: &'a [Decision],
 }

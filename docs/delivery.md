@@ -804,6 +804,27 @@ reads the current state. Cards of affected projects show `stalled · GitHub toke
 within 7 days). **Recheck now** on the task page asks the poller to read the task's
 repository at once.
 
+### Shadow decisions (delivery engine)
+
+With `AXL_ENGINE_SHADOW=true` the new delivery engine runs beside the poller above and only
+records what it would do. After each read it runs its first three rules for every in-flight
+PR it has a snapshot of, whatever the task's status:
+
+| Rule | Acts when | Would do |
+|---|---|---|
+| `ci_note` | CI is failing on the head | note the failing checks in the task's thread and wake the owner |
+| `findings_note` | review threads not opened by the PR's author are unresolved, or someone asked for changes | note the open feedback and wake the owner |
+| `review_round` | Codex's last round had findings, every thread is settled, the head is not reviewed and no request is pending (a request lapses after 30 minutes) | comment `@codex review` (with a write credential), or tell the owner to (without one); at `review.max_rounds`, the cap note |
+
+Every rule records a decision on every run, an action or a skip with its reason, in
+`engine_actions` (one row per PR, head, rule and decision; a repeat only counts). Nothing is
+sent: shadow actions show as "not sent (shadow)". The engine then compares each decision with
+what the poller did (its notes in the task's thread, and the review marks it keeps) and stores
+the result in `engine_shadow_diffs` as **match**, **engine only** or **old only**, with both
+sides' reasons; a one-sided result waits 15 minutes for the other side first. Both are kept
+for `AXL_ENGINE_LOG_RETENTION_DAYS`. See them on the **Engine** page (`/ui/engine`) and, per PR,
+under "What Axle did and why" on the task page.
+
 ## Stacked pull requests
 
 Axle recognizes a stack when an open PR targets the head branch of another open PR linked to

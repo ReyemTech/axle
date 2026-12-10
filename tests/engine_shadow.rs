@@ -141,7 +141,7 @@ fn host_of(f: &Fx) -> String {
     format!("127.0.0.1:{}", f.stub.url.rsplit(':').next().unwrap())
 }
 
-const TABLES: [&str; 4] = ["task_events", "messages", "engine_actions", "engine_marks"];
+const TABLES: [&str; 3] = ["task_events", "messages", "engine_marks"];
 
 async fn counts(raw: &common::RawDb) -> Vec<i64> {
     let mut v = vec![];
@@ -178,6 +178,9 @@ async fn shadow_tick_writes_only_snapshots() {
     let before = counts(&f.raw).await;
     let r = engine.tick_once(true).await;
     assert_eq!((r.enqueued, r.finished, r.failed), (1, 1, 0));
+    // The linked PR #7 went through the rules: one decision per rule, recorded only.
+    assert_eq!(r.decided, 1);
+    assert_eq!(f.raw.count("SELECT count(*) FROM engine_actions").await, 3);
     assert!(
         f.store
             .pr_snapshot(&key7(&host_of(&f)))

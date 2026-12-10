@@ -7,11 +7,24 @@ mod common;
 
 use std::sync::Arc;
 
+use axle::clock::TestClock;
 use axle::delivery::engine::decide::{Action, ActionKind, Decision, RuleId};
 use axle::delivery::engine::execute::{Executor, PrDecisions};
-use axle::store::{
-    ActionMode, ActionOutcome, DecisionKind, EngineActionFilter, EngineActionWrite, PrKey, Store,
+use axle::delivery::engine::model::PrSnapshot;
+use axle::delivery::engine::review::Codex;
+use axle::delivery::engine::rules::RulePass;
+use axle::delivery::github::poller::LogSink;
+use axle::domain::{
+    Actor, Address, DeliveryStage, Importance, Message, MessageId, MessageKind, SessionId, TaskId,
 };
+use axle::service::delivery::DeliveryService;
+use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::tasks::{Caller, NewTask, TaskService};
+use axle::store::{
+    ActionMode, ActionOutcome, DecisionKind, EngineActionFilter, EngineActionWrite, PrKey,
+    ShadowDiffFilter, ShadowVerdict, SnapshotWrite, Store,
+};
+use time::Duration;
 use time::OffsetDateTime;
 use time::macros::datetime;
 
@@ -144,5 +157,257 @@ store_matrix!(
             .unwrap();
         assert_eq!(rows[0].outcome, ActionOutcome::Skipped);
         assert_eq!(rows[0].reason, "already done (ci_note:acme/web#7@aaa)");
+    }
+);
+
+// ---------------------------------------------------------------- the rule pass
+
+/// A project `acme/web` with stages, a claimed task with PR #9 linked; returns the task.
+async fn linked(store: &Arc<dyn Store>, clock: &Arc<TestClock>) -> TaskId {
+    let tasks = TaskService::new(
+        store.clone(),
+        clock.clone(),
+        Duration::minutes(15),
+        Duration::hours(2),
+        Duration::seconds(90),
+    );
+    let delivery = DeliveryService::new(store.clone(), clock.clone());
+    let owner = IdentityService::resolve(
+        &**store,
+        &**clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&**store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let p = owner.project.clone().unwrap();
+    delivery
+        .set_stages(&p, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+        .await
+        .unwrap();
+    let t = tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: p.id,
+                title: "t".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    tasks.claim(&owner, t.id).await.unwrap();
+    delivery
+        .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/9")
+        .await
+        .unwrap();
+    t.id
+}
+
+fn pr9() -> PrKey {
+    PrKey { number: 9, ..key() }
+}
+
+/// An open PR #9 on head `aaaaaaaa1` with CI `rollup` and a failing `lint` check.
+fn snapshot(rollup: &str) -> PrSnapshot {
+    serde_json::from_value(serde_json::json!({
+        "repo": {"forge": "github", "host": "github.com", "path": "acme/web"},
+        "change": {
+            "number": 9, "state": "open", "draft": false, "title": "t",
+            "author": {"login": "octo", "bot": false},
+            "source_branch": "feat", "target_branch": "main", "default_branch": "main",
+            "head_sha": "aaaaaaaa1", "base_sha": "base", "mergeable": true,
+            "merge_state": "clean", "commits": [], "commits_complete": true, "files": [],
+            "files_complete": true, "patch_hash": null, "merge_commit_sha": null,
+            "merged_at": null, "merge_method": null
+        },
+        "checks": {"rollup": rollup, "complete": true, "items": [
+            {"name": "lint", "source": null, "state": "failing", "required": true, "url": null}
+        ]},
+        "reviews": {"items": []},
+        "threads": {"items": [], "complete": true},
+        "conversation": {"comments": [], "complete": true},
+        "taken_at": "2026-12-09T09:00:00Z",
+        "observed_with": "env:AXL_GITHUB_TOKEN"
+    }))
+    .unwrap()
+}
+
+async fn store_snapshot(store: &Arc<dyn Store>, s: &PrSnapshot) {
+    let k = s.key();
+    let json = s.to_json();
+    store
+        .upsert_pr_snapshot(&SnapshotWrite {
+            key: &k,
+            head_sha: &s.change.head_sha,
+            base_sha: &s.change.base_sha,
+            state: s.change.state.as_str(),
+            draft: s.change.draft,
+            ci: s.checks.rollup.as_str(),
+            merge_state: s.change.merge_state.as_str(),
+            patch_hash: None,
+            snapshot: &json,
+            credential: &s.observed_with,
+            taken_at: s.taken_at,
+        })
+        .await
+        .unwrap();
+}
+
+fn pass(store: &Arc<dyn Store>, clock: &Arc<TestClock>) -> RulePass {
+    let log: LogSink = Arc::new(|_| {});
+    RulePass::new(
+        store.clone(),
+        clock.clone(),
+        "github.com".into(),
+        None,
+        Arc::new(Codex),
+        log,
+    )
+}
+
+async fn old_note(store: &Arc<dyn Store>, task: TaskId, subject: &str, at: OffsetDateTime) {
+    let m = Message {
+        id: MessageId::new(),
+        project_id: None,
+        from: Actor::Human,
+        to: Address::Task(task),
+        subject: Some(subject.into()),
+        body: "b".into(),
+        importance: Importance::High,
+        task_id: Some(task),
+        reply_to: None,
+        created_at: at,
+        kind: MessageKind::System,
+        options: Vec::new(),
+    };
+    store.insert_message(&m, None).await.unwrap();
+}
+
+store_matrix!(pass_records_ci_note_for_linked_failing_pr, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(T0));
+    let task = linked(&store, &clock).await;
+    store_snapshot(&store, &snapshot("failing")).await;
+    let r = pass(&store, &clock).run().await;
+    assert_eq!((r.prs, r.decisions), (1, 3));
+    let rows = store
+        .list_engine_actions(&EngineActionFilter {
+            rule: Some("ci_note".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let ci = &rows[0];
+    assert_eq!(ci.key, pr9());
+    assert_eq!(ci.task_id, Some(task.as_uuid()));
+    assert_eq!(ci.action_kind.as_deref(), Some("note_ci_failing"));
+    assert_eq!(
+        (ci.mode, ci.outcome),
+        (ActionMode::Shadow, ActionOutcome::Pending)
+    );
+    assert_eq!(ci.credential, None, "no write provider");
+    // The engine-only result waits for the window.
+    assert_eq!(r.diffs, 2, "the two skips match the old poller's silence");
+    clock.advance(Duration::minutes(16));
+    pass(&store, &clock).run().await;
+    let diffs = store
+        .list_shadow_diffs(&ShadowDiffFilter {
+            rule: Some("ci_note".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].verdict, ShadowVerdict::EngineOnly);
+    assert_eq!(diffs[0].engine_reason, "CI failing on head aaaaaaa: lint");
+    assert!(
+        diffs[0]
+            .old_reason
+            .starts_with("no \"CI failing on PR #9\" note since")
+    );
+});
+
+store_matrix!(
+    pass_matches_old_ci_note,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let task = linked(&store, &clock).await;
+        store_snapshot(&store, &snapshot("failing")).await;
+        old_note(
+            &store,
+            task,
+            "CI failing on PR #9",
+            T0 - Duration::minutes(2),
+        )
+        .await;
+        pass(&store, &clock).run().await;
+        let diffs = store
+            .list_shadow_diffs(&ShadowDiffFilter {
+                rule: Some("ci_note".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].verdict, ShadowVerdict::Match);
+        assert!(
+            diffs[0]
+                .old_reason
+                .starts_with("noted \"CI failing on PR #9\"")
+        );
+        assert_eq!(store.shadow_diff_counts().await.unwrap().matches, 3);
+    }
+);
+
+store_matrix_raw!(
+    pass_writes_no_message_or_mark,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        linked(&store, &clock).await;
+        store_snapshot(&store, &snapshot("failing")).await;
+        let count = |t: &'static str| {
+            let raw = &raw;
+            async move { raw.count(&format!("SELECT count(*) FROM {t}")).await }
+        };
+        let before = (
+            count("messages").await,
+            count("task_events").await,
+            count("engine_marks").await,
+        );
+        pass(&store, &clock).run().await;
+        pass(&store, &clock).run().await;
+        let after = (
+            count("messages").await,
+            count("task_events").await,
+            count("engine_marks").await,
+        );
+        assert_eq!(before, after);
+        assert_eq!(count("engine_actions").await, 3, "repeats only count");
+    }
+);
+
+store_matrix!(
+    pass_skips_prs_without_snapshot,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        linked(&store, &clock).await;
+        let r = pass(&store, &clock).run().await;
+        assert_eq!(r.prs, 0);
+        assert!(
+            store
+                .list_engine_actions(&EngineActionFilter::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 );

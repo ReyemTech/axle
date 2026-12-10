@@ -12,6 +12,7 @@ pub mod model;
 pub mod observe;
 pub mod queue;
 pub mod review;
+pub mod rules;
 pub mod shadow;
 pub mod webhook;
 
