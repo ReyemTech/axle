@@ -16,6 +16,10 @@ pub struct KnownHead {
     /// retarget changes the patch without a push.
     pub target_branch: Option<String>,
     pub patch_hash: Option<String>,
+    /// When the patch read for this head last failed; `None` when the hash was read, or is
+    /// unknown by nature. A failed hash is carried only until it is `PATCH_RETRY_AFTER`
+    /// old, then the files are read again.
+    pub patch_failed_at: Option<OffsetDateTime>,
 }
 
 /// Known heads by change request number.

@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use super::forge::{Forge, KnownHead, KnownHeads, ObserveError};
 use super::model::{CrState, PrSnapshot};
@@ -65,6 +67,11 @@ fn known_of(s: &crate::store::StoredSnapshot) -> KnownHead {
             .and_then(|v| v.as_str())
             .map(str::to_string),
         patch_hash: s.patch_hash.clone(),
+        patch_failed_at: s
+            .snapshot
+            .pointer("/change/patch_failed_at")
+            .and_then(|v| v.as_str())
+            .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok()),
     }
 }
 

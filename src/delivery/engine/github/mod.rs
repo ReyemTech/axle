@@ -81,6 +81,11 @@ impl GithubForge {
     }
 }
 
+/// How long a failed patch read is carried before an open PR at the same head reads its
+/// files again. About one reconcile interval, so a PR whose files read keeps failing costs
+/// one read per interval, not one per pass.
+pub const PATCH_RETRY_AFTER: time::Duration = time::Duration::minutes(10);
+
 /// Pages of a pull request's files read before the patch is called unknown (3 000 files).
 const MAX_FILE_PAGES: u32 = 30;
 
@@ -160,10 +165,15 @@ impl GithubForge {
     /// hash. An open PR whose head moved or that was retargeted (or was never recorded)
     /// reads its files; a closed or merged one leaves the hash unknown, since the recorded
     /// hash describes another patch. A files read that fails for this PR alone (`NotFound`,
-    /// `Transient`, `Query`, `Decode`) leaves the hash unknown, so one bad PR does not stall
-    /// its repository; a limit, the budget or a credential error fails the snapshot. The base SHA is not compared: it is the target
-    /// branch's tip, which moves on every merge into it without changing the PR's
-    /// merge-base diff, so comparing it would re-read every open PR's files after each merge.
+    /// `Transient`, `Query`, `Decode`) leaves the hash unknown and records when it failed
+    /// (`patch_failed_at`), so one bad PR does not stall its repository; a limit, the budget
+    /// or a credential error fails the snapshot. A recorded failure is carried for
+    /// `PATCH_RETRY_AFTER`, then an open PR reads its files again, so a hash lost to a
+    /// transient error comes back once the forge recovers. A hash unknown by nature (a
+    /// missing patch, too many files) records no failure and is carried like a read one.
+    /// The base SHA is not compared: it is the target branch's tip, which moves on every
+    /// merge into it without changing the PR's merge-base diff, so comparing it would
+    /// re-read every open PR's files after each merge.
     async fn snapshot(
         &self,
         r: &RepoRef,
@@ -172,35 +182,46 @@ impl GithubForge {
         default_branch: Option<&str>,
         known: Option<&KnownHead>,
     ) -> Result<PrSnapshot, ObserveError> {
+        let now = self.clock.now();
         let recorded = known.filter(|k| {
             k.head_sha == pr.head_ref_oid
                 && k.target_branch.as_deref() == Some(pr.base_ref_name.as_str())
         });
-        let hash = match recorded {
-            Some(k) => k.patch_hash.clone(),
-            None if pr.state == "OPEN" => match self
+        let open = pr.state == "OPEN";
+        let carried = recorded.filter(|k| match (&k.patch_hash, k.patch_failed_at) {
+            (None, Some(failed)) => !open || now - failed < PATCH_RETRY_AFTER,
+            _ => true,
+        });
+        let (hash, failed_at) = match carried {
+            Some(k) => (
+                k.patch_hash.clone(),
+                k.patch_failed_at.filter(|_| k.patch_hash.is_none()),
+            ),
+            None if open => match self
                 .fetch_patch_hash(r, pr.number, &pr.head_ref_oid, &pr.base_ref_name)
                 .await
             {
-                Ok(hash) => hash,
+                Ok(hash) => (hash, None),
                 Err(
                     ObserveError::NotFound
                     | ObserveError::Transient(_)
                     | ObserveError::Query { .. }
                     | ObserveError::Decode,
-                ) => None,
+                ) => (None, Some(now)),
                 Err(e) => return Err(e),
             },
-            None => None,
+            None => (None, None),
         };
-        Ok(map::to_snapshot(
+        let mut snap = map::to_snapshot(
             repo,
             pr,
             default_branch,
             hash,
-            self.clock.now(),
+            now,
             &self.transport.served_by(r),
-        ))
+        );
+        snap.change.patch_failed_at = failed_at;
+        Ok(snap)
     }
 }
 

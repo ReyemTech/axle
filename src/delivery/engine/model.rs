@@ -122,6 +122,15 @@ pub struct ChangeRequest {
     pub files: Vec<ChangedFile>,
     pub files_complete: bool,
     pub patch_hash: Option<String>,
+    /// When reading this head's patch last failed (a transient or per-PR error, not a patch
+    /// unknown by nature such as a missing or truncated file list). Set only while
+    /// `patch_hash` is `None`; a later pass reads the files again once it is old enough.
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub patch_failed_at: Option<OffsetDateTime>,
     pub merge_commit_sha: Option<String>,
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub merged_at: Option<OffsetDateTime>,
@@ -312,6 +321,7 @@ mod tests {
                 }],
                 files_complete: true,
                 patch_hash: Some("deadbeef".into()),
+                patch_failed_at: None,
                 merge_commit_sha: Some("ccc".into()),
                 merged_at: Some(datetime!(2026-12-09 11:00 UTC)),
                 merge_method: Some(MergeMethod::Linear),

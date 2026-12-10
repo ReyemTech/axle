@@ -58,6 +58,7 @@ fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
             files: vec![],
             files_complete: true,
             patch_hash: Some("h".into()),
+            patch_failed_at: None,
             merge_commit_sha: None,
             merged_at: None,
             merge_method: None,
@@ -289,6 +290,31 @@ store_matrix!(
         assert_eq!(known[&1].patch_hash.as_deref(), Some("h"));
     }
 );
+
+store_matrix!(observer_passes_a_failed_patch_read_back, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store.clone());
+    let mut s = snap("acme/web", 1, "aaa", CrState::Open);
+    s.change.patch_hash = None;
+    s.change.patch_failed_at = Some(T0);
+    f.forge
+        .repos
+        .lock()
+        .unwrap()
+        .insert("acme/web".into(), Ok(vec![s]));
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    f.obs.drain(1, Duration::minutes(10)).await;
+    f.clock.advance(Duration::minutes(1));
+    enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+        .await
+        .unwrap();
+    f.obs.drain(1, Duration::minutes(10)).await;
+    let seen = f.forge.known_seen.lock().unwrap();
+    let (_, known) = &seen[1];
+    assert_eq!(known[&1].patch_hash, None);
+    assert_eq!(known[&1].patch_failed_at, Some(T0));
+});
 
 impl Fx {
     fn clock_now(&self) -> OffsetDateTime {

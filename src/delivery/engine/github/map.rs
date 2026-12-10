@@ -177,6 +177,7 @@ pub(crate) fn to_snapshot(
             .collect(),
         files_complete: pr.files.is_complete(),
         patch_hash,
+        patch_failed_at: None,
         merge_commit_sha: pr.merge_commit.as_ref().map(|m| m.oid.clone()),
         merged_at: parse_time(pr.merged_at.as_deref()),
         merge_method,

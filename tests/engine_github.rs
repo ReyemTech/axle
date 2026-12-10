@@ -492,6 +492,7 @@ fn script_rotation(stub: &GithubStub) -> KnownHeads {
                     head_sha: "h".into(),
                     target_branch: Some("main".into()),
                     patch_hash: Some("p".into()),
+                    patch_failed_at: None,
                 },
             )
         })
@@ -673,6 +674,7 @@ async fn cold_repo_completes_across_budget_windows() {
                     head_sha: s.change.head_sha.clone(),
                     target_branch: Some(s.change.target_branch.clone()),
                     patch_hash: s.change.patch_hash.clone(),
+                    patch_failed_at: None,
                 },
             );
         }
@@ -726,6 +728,7 @@ async fn patch_hash_only_when_head_moved() {
             head_sha: "aaa".into(),
             target_branch: Some("main".into()),
             patch_hash: Some("h".into()),
+            patch_failed_at: None,
         },
     );
     let obs = f.observe_repo(&repo, &known).await.unwrap();
@@ -855,6 +858,7 @@ async fn observe_merged_pr() {
         head_sha: "aaa".into(),
         target_branch: Some("main".into()),
         patch_hash: Some("h".into()),
+        patch_failed_at: None,
     };
     let s = f
         .observe_one(&forge_repo(&stub), 7, Some(&known))
@@ -886,6 +890,7 @@ async fn closed_pr_carries_hash_only_for_the_recorded_head() {
         head_sha: head.into(),
         target_branch: Some("main".into()),
         patch_hash: Some("h".into()),
+        patch_failed_at: None,
     };
     let moved = f
         .observe_one(&forge_repo(&stub), 7, Some(&known("aaa")))
@@ -920,6 +925,7 @@ async fn retargeted_pr_rereads_its_files() {
                 head_sha: "aaa".into(),
                 target_branch: Some("main".into()),
                 patch_hash: Some("h".into()),
+                patch_failed_at: None,
             },
         );
         k
@@ -957,6 +963,129 @@ async fn retargeted_pr_rereads_its_files() {
     let f = forge(&stub, Some("ghp_t"), 4);
     let obs = f.observe_repo(&forge_repo(&stub), &known()).await.unwrap();
     assert_eq!(obs.snapshots[0].change.patch_hash, None);
+}
+
+/// The engine's known head for `s`, as the observer reads it back from storage.
+fn known_from(s: &axle::delivery::engine::model::PrSnapshot) -> KnownHeads {
+    let mut k = KnownHeads::new();
+    k.insert(
+        s.change.number,
+        KnownHead {
+            head_sha: s.change.head_sha.clone(),
+            target_branch: Some(s.change.target_branch.clone()),
+            patch_hash: s.change.patch_hash.clone(),
+            patch_failed_at: s.change.patch_failed_at,
+        },
+    );
+    k
+}
+
+/// A transient files-read failure leaves the hash unknown and records when; the head is
+/// unchanged, so the failed hash is carried until `PATCH_RETRY_AFTER`, then the files are
+/// read again and the hash comes back.
+#[tokio::test]
+async fn failed_patch_read_is_retried_for_an_unchanged_head() {
+    use axle::delivery::engine::github::PATCH_RETRY_AFTER;
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    stub.get(
+        &files_path(7, 1),
+        vec![
+            StubResponse::json(502, json!({"message": "bad gateway"})),
+            StubResponse::ok(json!([file("a", Some("+x"))])),
+        ],
+    );
+    pr_head(&stub, 7, "aaa");
+    let clock = Arc::new(TestClock::new(T0));
+    let f = GithubForge::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("ghp_t".into())))),
+        clock.clone(),
+        GithubForgeOptions {
+            concurrency: 1,
+            budget_percent: None,
+        },
+    );
+    let repo = forge_repo(&stub);
+    let first = f.observe_repo(&repo, &KnownHeads::new()).await.unwrap();
+    let s = &first.snapshots[0];
+    assert_eq!(s.change.patch_hash, None);
+    assert_eq!(s.change.patch_failed_at, Some(T0));
+    assert_eq!(file_gets(&stub), 1);
+
+    // Within the backoff: carried, no read.
+    clock.advance(PATCH_RETRY_AFTER - Duration::seconds(1));
+    stub.clear();
+    let second = f.observe_repo(&repo, &known_from(s)).await.unwrap();
+    assert_eq!(file_gets(&stub), 0, "no re-read inside the backoff");
+    assert_eq!(second.snapshots[0].change.patch_hash, None);
+    assert_eq!(
+        second.snapshots[0].change.patch_failed_at,
+        Some(T0),
+        "the first failure time is kept"
+    );
+
+    // Past the backoff: read again, and GitHub has recovered.
+    clock.advance(Duration::seconds(1));
+    stub.clear();
+    let third = f
+        .observe_repo(&repo, &known_from(&second.snapshots[0]))
+        .await
+        .unwrap();
+    assert_eq!(file_gets(&stub), 1, "the failed hash is read again");
+    assert!(third.snapshots[0].change.patch_hash.is_some());
+    assert_eq!(third.snapshots[0].change.patch_failed_at, None);
+
+    // The failure survives a round trip through the stored snapshot JSON.
+    let json = s.to_json();
+    assert!(json.pointer("/change/patch_failed_at").is_some());
+    assert!(
+        third.snapshots[0]
+            .to_json()
+            .pointer("/change/patch_failed_at")
+            .is_none()
+    );
+}
+
+/// A hash unknown by nature (a file without a patch) records no failure and is carried for
+/// the unchanged head with no re-read, however long ago it was read.
+#[tokio::test]
+async fn hash_unknown_by_nature_is_carried_without_a_reread() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([file("bin", None)]))],
+    );
+    let clock = Arc::new(TestClock::new(T0));
+    let f = GithubForge::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("ghp_t".into())))),
+        clock.clone(),
+        GithubForgeOptions {
+            concurrency: 1,
+            budget_percent: None,
+        },
+    );
+    let repo = forge_repo(&stub);
+    let first = f.observe_repo(&repo, &KnownHeads::new()).await.unwrap();
+    let s = &first.snapshots[0];
+    assert_eq!(s.change.patch_hash, None);
+    assert_eq!(s.change.patch_failed_at, None);
+    clock.advance(Duration::days(1));
+    stub.clear();
+    let second = f.observe_repo(&repo, &known_from(s)).await.unwrap();
+    assert_eq!(file_gets(&stub), 0);
+    assert_eq!(second.snapshots[0].change.patch_hash, None);
+    assert_eq!(second.snapshots[0].change.patch_failed_at, None);
 }
 
 /// Guard: the stub does not validate GraphQL, so this posts both query texts to real GitHub.
