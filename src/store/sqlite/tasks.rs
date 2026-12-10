@@ -125,18 +125,22 @@ macro_rules! parent_above_rule {
     };
 }
 
-/// The statement `list_tasks` runs for `filter`. A literal `status = 'done'` lets the planner
-/// use the partial index `tasks_done`; `TaskOrder::DoneNewest` is only meaningful for done
-/// rows, so it always carries the literal. Public (hidden) so a test can `EXPLAIN` it.
+/// The statement `list_tasks` runs for `filter`. SQLite plans a statement once, so a filter
+/// written as `?5 IS NULL OR parent_id = ?5` can never use an index: each statement repeats
+/// the filter it was chosen for as a plain condition in front (`parent_id = ?5`, or
+/// `status = ?3`), which the planner can match to `tasks_parent` or `tasks_scope_status`.
+/// A literal `status = 'done'` lets the planner use the partial index `tasks_done`;
+/// `TaskOrder::DoneNewest` is only meaningful for done rows, so it always carries the
+/// literal. Public (hidden) so a test can `EXPLAIN` it.
 #[doc(hidden)]
 pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
     macro_rules! list_sql {
-        ($done_only:literal, $tail:expr) => {
+        ($lead:literal, $tail:expr) => {
             concat!(
                 "SELECT ",
                 task_cols!(),
                 " FROM tasks WHERE scope_id = ?1 AND ",
-                $done_only,
+                $lead,
                 task_where!(),
                 $tail
             )
@@ -151,10 +155,14 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
                  LIMIT ?13"
         };
     }
-    match (filter.order, filter.status == Some(TaskStatus::Done)) {
-        (TaskOrder::Created, false) => list_sql!("", created!()),
-        (TaskOrder::Created, true) => list_sql!("status = 'done' AND ", created!()),
-        (TaskOrder::DoneNewest, _) => list_sql!(
+    let done = filter.status == Some(TaskStatus::Done);
+    match (
+        filter.order,
+        done,
+        filter.parent.is_some(),
+        filter.status.is_some(),
+    ) {
+        (TaskOrder::DoneNewest, _, _, _) => list_sql!(
             "status = 'done' AND ",
             " AND (?12 IS NULL
                     OR (done_at, id) < (SELECT done_at, id FROM tasks
@@ -162,6 +170,10 @@ pub fn list_tasks_sql(filter: &TaskFilter) -> &'static str {
                  ORDER BY done_at DESC, id DESC
                  LIMIT ?13"
         ),
+        (TaskOrder::Created, _, true, _) => list_sql!("parent_id = ?5 AND ", created!()),
+        (TaskOrder::Created, true, false, _) => list_sql!("status = 'done' AND ", created!()),
+        (TaskOrder::Created, false, false, true) => list_sql!("status = ?3 AND ", created!()),
+        (TaskOrder::Created, false, false, false) => list_sql!("", created!()),
     }
 }
 

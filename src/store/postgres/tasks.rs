@@ -699,42 +699,50 @@ impl PostgresStore {
     pub(super) async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
         let (mode, cutoffs) = filter.done_parts(rfc3339);
         // A literal `status = 'done'` lets the planner use the partial index `tasks_done`;
-        // `DoneNewest` is only meaningful for done rows, so it always carries it.
+        // `DoneNewest` is only meaningful for done rows, so it always carries it. A plain
+        // `parent_id = $4` or `status = $2` in front keeps `tasks_parent` and
+        // `tasks_scope_status` usable even in a generic plan of the prepared statement, which
+        // cannot use `$4 IS NULL OR parent_id = $4`.
         macro_rules! list_sql {
-            ($done_only:literal, $tail:expr) => {
+            ($lead:literal, $tail:expr) => {
                 concat!(
                     "SELECT ",
                     task_cols!(),
                     " FROM tasks WHERE ",
-                    $done_only,
+                    $lead,
                     task_where!(),
                     $tail
                 )
             };
         }
+        macro_rules! created {
+            () => {
+                " AND ($11::uuid IS NULL
+                    OR (created_at, id) > (SELECT created_at, id FROM tasks WHERE id = $11))
+                 ORDER BY created_at, id
+                 LIMIT $12"
+            };
+        }
         let done_only = filter.status == Some(TaskStatus::Done);
-        let sql = match (filter.order, done_only) {
-            (TaskOrder::Created, false) => list_sql!(
-                "",
-                " AND ($11::uuid IS NULL
-                    OR (created_at, id) > (SELECT created_at, id FROM tasks WHERE id = $11))
-                 ORDER BY created_at, id
-                 LIMIT $12"
-            ),
-            (TaskOrder::Created, true) => list_sql!(
-                "status = 'done' AND ",
-                " AND ($11::uuid IS NULL
-                    OR (created_at, id) > (SELECT created_at, id FROM tasks WHERE id = $11))
-                 ORDER BY created_at, id
-                 LIMIT $12"
-            ),
-            (TaskOrder::DoneNewest, _) => list_sql!(
+        let sql = match (
+            filter.order,
+            done_only,
+            filter.parent.is_some(),
+            filter.status.is_some(),
+        ) {
+            (TaskOrder::DoneNewest, _, _, _) => list_sql!(
                 "status = 'done' AND ",
                 " AND ($11::uuid IS NULL
                     OR (done_at, id) < (SELECT done_at, id FROM tasks WHERE id = $11))
                  ORDER BY done_at DESC, id DESC
                  LIMIT $12"
             ),
+            (TaskOrder::Created, _, true, _) => list_sql!("parent_id = $4 AND ", created!()),
+            (TaskOrder::Created, true, false, _) => list_sql!("status = 'done' AND ", created!()),
+            (TaskOrder::Created, false, false, true) => {
+                list_sql!("status = $2 AND ", created!())
+            }
+            (TaskOrder::Created, false, false, false) => list_sql!("", created!()),
         };
         sqlx::query(sql)
             .bind(filter.project.map(|p| p.as_uuid()))

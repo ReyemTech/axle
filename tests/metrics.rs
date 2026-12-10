@@ -758,3 +758,81 @@ async fn pool_table_and_wal_gauges_appear_in_the_scrape() {
     let body = app.body().await;
     assert_eq!(sample(&body, "axl_table_rows{table=\"outbox\"}"), Some(2.0));
 }
+
+#[tokio::test]
+async fn http_requests_are_timed_by_route_pattern_and_ui_pages_carry_server_timing() {
+    let app = app(&[]).await;
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: app
+                    .state
+                    .store
+                    .upsert_project("github.com/acme/web", "web", app.clock.now())
+                    .await
+                    .unwrap()
+                    .id,
+                title: "timed".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let get = |path: String| {
+        Request::get(path)
+            .header(header::HOST, "localhost")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let board = app.call(get("/ui/board".into())).await;
+    assert_eq!(board.status(), StatusCode::OK);
+    let timing = board.headers()["server-timing"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(timing.starts_with("total;dur="), "{timing}");
+    assert!(timing.contains(", store;dur="), "{timing}");
+    let calls: u64 = timing
+        .split("desc=\"")
+        .nth(1)
+        .and_then(|d| d.strip_suffix(" calls\""))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(calls > 0, "the board reads the store: {timing}");
+    let page = app.call(get(format!("/ui/tasks/{}", task.id))).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(page.headers().contains_key("server-timing"));
+    // Probes are timed but not given the header.
+    let probe = app.call(get("/healthz".into())).await;
+    assert!(!probe.headers().contains_key("server-timing"));
+    let missing = app.call(get("/no-such-page".into())).await;
+    // The token-guarded MCP router's fallback answers a path no route matches.
+    let missing = missing.status().as_u16();
+
+    let body = app.body().await;
+    let count = |route: &str, status: u16| {
+        sample(
+            &body,
+            &format!(
+                "axl_http_request_seconds_count{{route=\"{route}\",method=\"GET\",status=\"{status}\"}}"
+            ),
+        )
+    };
+    assert_eq!(count("/ui/board", 200), Some(1.0));
+    assert_eq!(count("/ui/tasks/{id}", 200), Some(1.0));
+    assert_eq!(count("/healthz", 200), Some(1.0));
+    assert_eq!(count("unmatched", missing), Some(1.0));
+    // The raw path never becomes a label value.
+    assert!(!body.contains(&task.id.to_string()), "{body}");
+    assert!(!body.contains("no-such-page"), "{body}");
+    assert!(
+        parse_openmetrics(&body)
+            .iter()
+            .any(|(f, ty)| f == "axl_http_request_seconds" && ty == "histogram")
+    );
+}

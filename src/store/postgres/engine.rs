@@ -838,12 +838,15 @@ impl PostgresStore {
         let rows = sqlx::query(concat!(
             "SELECT ",
             observation_cols!(),
-            " FROM (SELECT o.*, ROW_NUMBER() OVER (
-                        PARTITION BY o.forge, o.host, o.repo_path
-                        ORDER BY o.finished_at DESC, o.id DESC) AS n_row
-                      FROM engine_observations o
-                     WHERE o.number = 0) latest
-              WHERE n_row = 1
+            // Each repo's newest row through `engine_observations_repo`, one probe per repo,
+            // instead of numbering every row the retention keeps.
+            " FROM (SELECT o.* FROM (SELECT DISTINCT forge, host, repo_path
+                                        FROM engine_observations WHERE number = 0) k
+                      CROSS JOIN LATERAL (
+                           SELECT i.* FROM engine_observations i
+                            WHERE i.forge = k.forge AND i.host = k.host
+                              AND i.repo_path = k.repo_path AND i.number = 0
+                            ORDER BY i.finished_at DESC, i.id DESC LIMIT 1) o) latest
               ORDER BY repo_path, host, forge"
         ))
         .fetch_all(&mut *self.db.read().await?)

@@ -171,6 +171,33 @@ store_matrix!(link_second_pr_appends, |store: Arc<dyn Store>| async move {
     assert_eq!(prs[1].linked_at, T0 + time::Duration::minutes(1));
 });
 
+// `task_prs` reads only the listed tasks' PRs, once each, whatever the list repeats.
+store_matrix!(
+    task_prs_of_several_tasks,
+    |store: Arc<dyn Store>| async move {
+        let sx = Sx::new(store).await;
+        let a = sx.task("a").await;
+        let b = sx.task("b").await;
+        let quiet = sx.task("no PR").await;
+        let other = sx.task("not listed").await;
+        sx.link_at(a.id, 1, 0).await;
+        sx.link_at(b.id, 2, 1).await;
+        sx.link_at(a.id, 3, 2).await;
+        sx.link_at(other.id, 4, 3).await;
+        let mut got: Vec<(TaskId, Option<i64>)> = sx
+            .store
+            .task_prs(&[b.id, a.id, quiet.id, a.id, TaskId::new()])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.task_id, p.number))
+            .collect();
+        got.sort_by_key(|(_, n)| *n);
+        assert_eq!(got, vec![(a.id, Some(1)), (b.id, Some(2)), (a.id, Some(3))]);
+        assert!(sx.store.task_prs(&[]).await.unwrap().is_empty());
+    }
+);
+
 store_matrix!(
     link_same_pr_is_unchanged,
     |store: Arc<dyn Store>| async move {

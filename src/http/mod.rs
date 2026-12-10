@@ -11,6 +11,7 @@ pub mod install_script;
 mod process_metrics;
 pub mod rate_limit;
 pub mod scope;
+pub mod timing;
 pub mod v1;
 
 use std::future::{Future, IntoFuture};
@@ -530,6 +531,10 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::ui::routes(state.clone()))
         .merge(mcp)
         .layer(middleware::from_fn(version_headers))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            timing::request_timing,
+        ))
         .with_state(state)
 }
 
