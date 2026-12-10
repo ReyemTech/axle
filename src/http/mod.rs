@@ -6,6 +6,7 @@ pub mod backup;
 pub mod delivery;
 pub mod enroll;
 pub mod forge;
+pub mod forge_admin;
 pub mod install_script;
 mod process_metrics;
 pub mod rate_limit;

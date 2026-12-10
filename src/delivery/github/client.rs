@@ -1196,28 +1196,47 @@ fn expiry_time(v: &str) -> Option<OffsetDateTime> {
     Some(date_time.assume_offset(offset))
 }
 
+/// The rate limit a 403 or 429 answer reports, if it reports one: the primary limit spent
+/// (`x-ratelimit-remaining: 0`, until `x-ratelimit-reset`), a `retry-after`, or a secondary
+/// limit named in the body (GitHub's message says "rate limit"). `None` for any other answer:
+/// a 403 that is a refusal. Token checks use it so a limit is never read as a missing
+/// permission.
+pub(crate) fn rate_limit(
+    status: u16,
+    headers: &HeaderMap,
+    body: &[u8],
+    now: OffsetDateTime,
+) -> Option<GhError> {
+    if !matches!(status, 403 | 429) {
+        return None;
+    }
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let exhausted = text("x-ratelimit-remaining").is_some_and(|v| v.trim() == "0");
+    let retry_after = text("retry-after").and_then(|v| v.trim().parse::<i64>().ok());
+    if exhausted {
+        let until = text("x-ratelimit-reset")
+            .and_then(unix_time)
+            .unwrap_or(now + DEFAULT_PAUSE);
+        return Some(GhError::RateLimited { until });
+    }
+    if let Some(secs) = retry_after {
+        return Some(GhError::RateLimited {
+            until: now + time::Duration::seconds(secs.max(1)),
+        });
+    }
+    let said = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if status == 429 || said.contains("rate limit") {
+        return Some(GhError::Secondary);
+    }
+    None
+}
+
 /// Our word for a failed status.
 fn classify(status: StatusCode, headers: &HeaderMap, now: OffsetDateTime) -> GhError {
-    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     match status.as_u16() {
         401 => GhError::Unauthorized,
         404 => GhError::NotFound,
-        403 | 429 => {
-            let exhausted = text("x-ratelimit-remaining").is_some_and(|v| v.trim() == "0");
-            let retry_after = text("retry-after").and_then(|v| v.trim().parse::<i64>().ok());
-            if exhausted {
-                let until = text("x-ratelimit-reset")
-                    .and_then(unix_time)
-                    .unwrap_or(now + DEFAULT_PAUSE);
-                GhError::RateLimited { until }
-            } else if let Some(secs) = retry_after {
-                GhError::RateLimited {
-                    until: now + time::Duration::seconds(secs.max(1)),
-                }
-            } else {
-                GhError::Secondary
-            }
-        }
+        403 | 429 => rate_limit(status.as_u16(), headers, &[], now).unwrap_or(GhError::Secondary),
         code @ 500..=599 => GhError::Server(code),
         code => GhError::Unexpected(code),
     }

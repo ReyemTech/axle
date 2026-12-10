@@ -61,6 +61,9 @@ impl HostHooks for SystemHostHooks {
 pub struct HostEnv<'a> {
     pub home: PathBuf,
     pub out: &'a mut dyn Write,
+    /// Where prompts for the person go (the owner approval): stderr, so stdout stays the
+    /// command's output.
+    pub err: &'a mut dyn Write,
     pub hooks: &'a dyn HostHooks,
 }
 
@@ -162,7 +165,23 @@ pub(crate) async fn owner_credential_for(
     no_browser: bool,
     ask: &GrantAsk,
 ) -> Result<Credential, ClientError> {
-    if let Some(secret) = env.hooks.admin_secret() {
+    owner_credential_with(env.err, env.hooks, client, base, host, no_browser, ask).await
+}
+
+/// [`owner_credential_for`] with its writer and hooks passed apart, for commands whose
+/// environment is not a [`HostEnv`] (`axl github`). The approval instructions go to
+/// `prompt` (stderr in the real process), never to the command's stdout, so `--json` and
+/// `--print` output stays machine-readable.
+pub(crate) async fn owner_credential_with(
+    prompt: &mut dyn Write,
+    hooks: &dyn HostHooks,
+    client: &reqwest::Client,
+    base: &str,
+    host: &str,
+    no_browser: bool,
+    ask: &GrantAsk,
+) -> Result<Credential, ClientError> {
+    if let Some(secret) = hooks.admin_secret() {
         return Ok(Credential::Secret(secret));
     }
     let (status, body) = post(
@@ -178,7 +197,7 @@ pub(crate) async fn owner_credential_for(
     let device_code = text(&body, "device_code");
     let verify_url = text(&body, "verify_url");
     let user_code = text(&body, "user_code");
-    let interval = env.hooks.poll_interval().unwrap_or_else(|| {
+    let interval = hooks.poll_interval().unwrap_or_else(|| {
         Duration::from_secs(
             body.get("interval")
                 .and_then(Value::as_u64)
@@ -187,13 +206,13 @@ pub(crate) async fn owner_credential_for(
         )
     });
     let _ = writeln!(
-        env.out,
+        prompt,
         "Approve {} as the owner of {base}: open {verify_url} and enter the code \
          {user_code}",
         ask.what
     );
-    let _ = env.out.flush();
-    env.hooks.approve(&verify_url, &user_code, no_browser);
+    let _ = prompt.flush();
+    hooks.approve(&verify_url, &user_code, no_browser);
     let deadline = Instant::now() + GRANT_WAIT;
     loop {
         tokio::time::sleep(interval).await;

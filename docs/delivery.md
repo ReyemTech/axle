@@ -393,8 +393,8 @@ naming the key it was stored under), a stored token without `AXL_SECRET_KEY`
 on acme/web"). A server with only the env tokens behaves exactly as before.
 
 **The App.** Set `AXL_GITHUB_APP_ID` and `AXL_GITHUB_APP_PRIVATE_KEY`
-([configuration](configuration.md)), or store the App (the `axl github app create`
-command comes in a later release). Axle signs a short-lived token with the App's key and
+([configuration](configuration.md)), or create and store it with `axl github app create`
+([below](#onboarding-with-an-app-or-a-token)). Axle signs a short-lived token with the App's key and
 mints an installation token from it, kept until five minutes before it expires. It reads
 the App's installations at start and hourly: `axl serve` binds every installation to its
 one scope; a hosted server binds one only through a signed install link that names the
@@ -405,6 +405,50 @@ returned by any API, never logged, and wiped when revoked. Storing one is refuse
 the key. Archives (`axl move`) carry them sealed only; restoring under another key needs each
 one stored again. The startup log line `axl: GitHub credentials: …` says which ones the
 server has, never their text.
+
+### Onboarding with an App or a token
+
+Run these from any machine connected to the server, as the owner (`AXL_ADMIN_SECRET` in your
+shell, or approve the code in the browser). The server needs `AXL_SECRET_KEY` to store what
+they send ([configuration](configuration.md)); `--print` prints the secrets for your own
+secret store instead. Full flags: [`axl github`](cli.md#axl-github).
+
+**With a GitHub App (recommended).** One App reads and writes for every repository it is
+installed on, with its own rate limit and its own bot identity:
+
+```sh
+axl github app create --org acme     # opens GitHub; click Create, then install the App
+axl github status                    # every repo now reads and writes as app:installation/…
+```
+
+The App gets Metadata read, Contents and Pull requests read and write, Checks read, Commit
+statuses read and write and Deployments read (add `--workflows` for Workflows read and
+write; without it the App cannot merge PRs that change `.github/workflows/`), and its webhook points at `/v1/forge/github/webhook` on the server. Install it on
+the repositories of your projects from the page the command opens; `axl serve` picks the
+installation up at its hourly refresh, or at once when you run `axl github status`. `axl github status` also shows each repository's webhook health over the last day:
+the deliveries of the App installation that reads it and of its projects' repository
+webhooks. A
+repository whose branch rules let only named people merge can keep merging with a token:
+set [`delivery.write_credential`](web-ui.md#settings) to `pat` and store a merge token.
+
+**With tokens.** Without an App, store a read token and, for merges and review requests, a
+merge token:
+
+```sh
+axl github token            # read token: Metadata, Pull requests, Checks, Commit statuses, Contents, Deployments (read)
+axl github token --merge    # merge token: Contents and Pull requests (read and write)
+```
+
+Each opens GitHub's token form already filled in (pick the repositories, click
+**Generate**), takes the token in a hidden prompt, and has the server check it on every
+project repository before storing it: `acme/api: lacks Checks: read` tells you what to add.
+A stored token comes before the env tokens and after the App
+([GitHub credentials](#github-credentials)).
+
+**Checking.** `axl github status` shows, per repository, which credential reads and which
+writes, the permissions each lacks, its rate limit and webhook health. A credential stored
+into a server that started with none of its kind is used from the next restart; the
+commands say so.
 
 ### Webhooks
 

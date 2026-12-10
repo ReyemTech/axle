@@ -33,6 +33,75 @@ pub fn missing_message(source_short: &str, permission: Option<&str>, repo: &str)
     }
 }
 
+/// What a read token needs on each repository (`docs/delivery.md`, "The token").
+pub const READ_PERMISSIONS: &[(&str, &str)] = &[
+    ("metadata", "read"),
+    ("pull_requests", "read"),
+    ("checks", "read"),
+    ("statuses", "read"),
+    ("contents", "read"),
+    ("deployments", "read"),
+];
+
+/// What a merge token needs on each repository (`docs/delivery.md`, "The merge token");
+/// [`WORKFLOWS`] is added when the operator opts in.
+pub const MERGE_PERMISSIONS: &[(&str, &str)] = &[
+    ("metadata", "read"),
+    ("contents", "write"),
+    ("pull_requests", "write"),
+];
+
+/// The GitHub App's permissions (spec §7): it reads and writes, so its set covers both.
+pub const APP_PERMISSIONS: &[(&str, &str)] = &[
+    ("metadata", "read"),
+    ("contents", "write"),
+    ("pull_requests", "write"),
+    ("checks", "read"),
+    ("statuses", "write"),
+    ("deployments", "read"),
+];
+
+/// Workflows: write, only when the operator opts in (PRs that change workflow files).
+pub const WORKFLOWS: (&str, &str) = ("workflows", "write");
+
+/// The webhook events the App subscribes to.
+pub const APP_EVENTS: &[&str] = &[
+    "pull_request",
+    "pull_request_review",
+    "pull_request_review_comment",
+    "pull_request_review_thread",
+    "check_run",
+    "check_suite",
+    "status",
+    "push",
+    "release",
+    "deployment",
+    "deployment_status",
+];
+
+/// `read` < `write` < `admin`; anything else ranks as none.
+fn rank(level: &str) -> u8 {
+    match level.trim() {
+        "read" => 1,
+        "write" => 2,
+        "admin" => 3,
+        _ => 0,
+    }
+}
+
+/// The permissions of `wanted` that `grants` (GitHub's `{"contents": "write", …}` object)
+/// does not give at that level or higher, in words ("Contents: write").
+pub fn missing_from_grants(grants: &serde_json::Value, wanted: &[(&str, &str)]) -> Vec<String> {
+    wanted
+        .iter()
+        .filter(|(name, level)| {
+            let have = grants.get(*name).and_then(|v| v.as_str()).unwrap_or("");
+            rank(have) < rank(level)
+        })
+        .map(|(name, level)| describe(&format!("{name}={level}")))
+        .collect()
+}
+
 /// One `name=level` pair in words.
 fn one(pair: &str) -> String {
     let (name, level) = match pair.split_once('=') {
@@ -91,6 +160,27 @@ mod tests {
             "graphql: repository.pullRequests"
         );
         assert_eq!(describe(""), "");
+    }
+
+    #[test]
+    fn missing_from_grants_levels() {
+        let grants = serde_json::json!({ "contents": "write", "metadata": "read" });
+        assert!(missing_from_grants(&grants, &[("contents", "read")]).is_empty());
+        assert!(missing_from_grants(&grants, &[("contents", "write")]).is_empty());
+        assert_eq!(
+            missing_from_grants(
+                &serde_json::json!({ "contents": "read" }),
+                &[("contents", "write"), ("metadata", "read")]
+            ),
+            vec!["Contents: write".to_string(), "Metadata: read".to_string()]
+        );
+        assert!(
+            missing_from_grants(
+                &serde_json::json!({ "statuses": "admin" }),
+                &[("statuses", "write")]
+            )
+            .is_empty()
+        );
     }
 
     #[test]

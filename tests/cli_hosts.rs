@@ -356,6 +356,7 @@ async fn host_rename_folds_this_machines_agents_and_saves_the_name() {
         &mut HostEnv {
             home: home.path().to_path_buf(),
             out: &mut out,
+            err: &mut io::sink(),
             hooks: &SecretHooks,
         },
         RenameArgs {
@@ -377,6 +378,7 @@ async fn host_rename_folds_this_machines_agents_and_saves_the_name() {
         &mut HostEnv {
             home: home.path().to_path_buf(),
             out: &mut out,
+            err: &mut io::sink(),
             hooks: &SecretHooks,
         },
         RenameArgs {
@@ -442,11 +444,12 @@ async fn host_rename_with_the_browser_grant() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
-    let mut out = Vec::new();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
     let done = rename(
         &mut HostEnv {
             home: home.path().to_path_buf(),
             out: &mut out,
+            err: &mut err,
             hooks: &hooks,
         },
         RenameArgs {
@@ -459,8 +462,11 @@ async fn host_rename_with_the_browser_grant() {
     .unwrap();
     approver.await.unwrap();
     assert_eq!(done.to, "MacMini");
+    // The approval instructions are a prompt for the person: stderr, never stdout.
+    let err = String::from_utf8(err).unwrap();
+    assert!(err.contains("Approve this rename as the owner"), "{err}");
     let out = String::from_utf8(out).unwrap();
-    assert!(out.contains("Approve this rename as the owner"), "{out}");
+    assert!(!out.contains("Approve this rename"), "{out}");
 }
 
 #[tokio::test]
@@ -497,15 +503,16 @@ async fn host_rename_reclaim_takes_back_a_renamed_away_name() {
     )
     .await
     .unwrap();
-    let env = |out| HostEnv {
+    let env = |out, err| HostEnv {
         home: home.path().to_path_buf(),
         out,
+        err,
         hooks: &SecretHooks,
     };
 
-    let mut out = Vec::new();
+    let (mut out, mut sink) = (Vec::new(), io::sink());
     let err = rename(
-        &mut env(&mut out),
+        &mut env(&mut out, &mut sink),
         RenameArgs {
             name: "Mac".into(),
             no_browser: true,
@@ -519,9 +526,9 @@ async fn host_rename_reclaim_takes_back_a_renamed_away_name() {
     };
     assert!(why.contains("axl host rename Mac --reclaim"), "{why}");
 
-    let mut out = Vec::new();
+    let (mut out, mut sink) = (Vec::new(), io::sink());
     let done = rename(
-        &mut env(&mut out),
+        &mut env(&mut out, &mut sink),
         RenameArgs {
             name: "Mac".into(),
             no_browser: true,
@@ -550,6 +557,7 @@ async fn host_rename_without_a_token_only_saves_the_name() {
         &mut HostEnv {
             home: home.path().to_path_buf(),
             out: &mut out,
+            err: &mut io::sink(),
             hooks: &SecretHooks,
         },
         RenameArgs {

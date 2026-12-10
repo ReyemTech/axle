@@ -261,6 +261,12 @@ enum Command {
         #[command(subcommand)]
         command: ProjectCommand,
     },
+    /// Connect the server to GitHub as the owner: create a GitHub App, store a token, see
+    /// which credential serves each repository
+    Github {
+        #[command(subcommand)]
+        command: GithubCommand,
+    },
     /// Manage agent bearer tokens (needs DATABASE_URL)
     Token {
         #[command(subcommand)]
@@ -452,6 +458,84 @@ enum ServiceCommand {
     Status,
     /// Print the end of ~/.axl/logs/axl.log
     Logs,
+}
+
+#[derive(Subcommand)]
+enum GithubCommand {
+    /// The GitHub App Axle reads and writes as
+    App {
+        #[command(subcommand)]
+        command: GithubAppCommand,
+    },
+    /// Per project repository: which credential reads and which writes, the permissions it
+    /// lacks, its rate limit, webhook health and the last observe
+    Status {
+        /// Print the server's answer as JSON
+        #[arg(long)]
+        json: bool,
+        /// Print the owner-approval URL instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Store a fine-grained token: opens GitHub's token form pre-filled with what Axle needs,
+    /// reads the token hidden (or from stdin), and has the server check it against every
+    /// project repository and store it sealed
+    Token {
+        /// The write token (merges, review requests, retargets) instead of the read token
+        #[arg(long)]
+        merge: bool,
+        /// With --merge: also ask for Workflows: write (PRs that change workflow files)
+        #[arg(long, requires = "merge")]
+        workflows: bool,
+        /// The organization that owns the repositories (the form's resource owner)
+        #[arg(long, value_name = "ORG")]
+        org: Option<String>,
+        /// Read the token from stdin instead of a hidden prompt (for scripts)
+        #[arg(long)]
+        token_stdin: bool,
+        /// Check the token, then print it as an env line instead of storing it
+        #[arg(long)]
+        print: bool,
+        /// Print the URLs instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Revoke a stored GitHub credential by id (see `axl github status`)
+    Revoke {
+        id: uuid::Uuid,
+        /// Print the owner-approval URL instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GithubAppCommand {
+    /// Register a GitHub App from Axle's manifest: opens GitHub with the permissions,
+    /// events and webhook URL filled in, stores the App's secrets on the server (or prints
+    /// them), then opens the App's Install page
+    Create {
+        /// Create the App under this organization instead of your user
+        #[arg(long, value_name = "ORG")]
+        org: Option<String>,
+        /// The App's name (unique on GitHub; default "Axle <org>" or "Axle bot")
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Where GitHub delivers webhooks (default: AXL_PUBLIC_URL, else this server's URL,
+        /// plus /v1/forge/github/webhook)
+        #[arg(long, value_name = "URL")]
+        webhook_url: Option<String>,
+        /// Also ask for Workflows: write (PRs that change workflow files)
+        #[arg(long)]
+        workflows: bool,
+        /// Print the App ID, private key and webhook secret as env lines instead of storing
+        /// them on the server
+        #[arg(long)]
+        print: bool,
+        /// Print the URLs instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -652,6 +736,7 @@ async fn main() -> ExitCode {
         Command::Migrate => migrate().await,
         Command::Db { command } => db(command).await,
         Command::Token { command } => token(command).await,
+        Command::Github { command } => github(command).await,
         Command::Project { command } => project(command),
         Command::Server { command } => server_cmd(command),
         Command::Scope { command } => scope_cmd(command).await,
@@ -1172,6 +1257,7 @@ async fn db(command: DbCommand) -> CliResult {
             let mut env = axle::cli::host::HostEnv {
                 home,
                 out: &mut stdout,
+                err: &mut std::io::stderr(),
                 hooks: &axle::cli::host::SystemHostHooks,
             };
             axle::cli::db::backup(
@@ -1188,6 +1274,89 @@ async fn db(command: DbCommand) -> CliResult {
             Ok(())
         }
     }
+}
+
+async fn github(command: GithubCommand) -> CliResult {
+    use axle::cli::github::{GithubEnv, StatusArgs, SystemGithubHooks};
+    let home = home_dir()?;
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    let mut env = GithubEnv {
+        home,
+        server_url: std::env::var("AXL_SERVER_URL").ok(),
+        out: &mut stdout,
+        err: &mut stderr,
+        hooks: &SystemGithubHooks,
+    };
+    match command {
+        GithubCommand::App {
+            command:
+                GithubAppCommand::Create {
+                    org,
+                    name,
+                    webhook_url,
+                    workflows,
+                    print,
+                    no_browser,
+                },
+        } => {
+            let flow = axle::cli::flow::select(axle::cli::flow::process_flow_kind(false));
+            flow.intro("axl github app create");
+            axle::cli::github::app_create(
+                &mut env,
+                axle::cli::github::AppCreateArgs {
+                    org,
+                    name,
+                    webhook_url,
+                    workflows,
+                    print,
+                    no_browser,
+                },
+            )
+            .await?;
+            flow.outro("Done");
+        }
+        GithubCommand::Status { json, no_browser } => {
+            axle::cli::github::status(
+                &mut env,
+                StatusArgs {
+                    json,
+                    no_browser,
+                    table: !json && axle::cli::ui::stdout_is_tty(),
+                    color: !json && axle::cli::ui::stdout_color(),
+                },
+            )
+            .await?;
+        }
+        GithubCommand::Token {
+            merge,
+            workflows,
+            org,
+            token_stdin,
+            print,
+            no_browser,
+        } => {
+            let flow = axle::cli::flow::select(axle::cli::flow::process_flow_kind(token_stdin));
+            flow.intro("axl github token");
+            axle::cli::github::token(
+                &mut env,
+                axle::cli::github::TokenArgs {
+                    merge,
+                    workflows,
+                    org,
+                    token_stdin,
+                    print,
+                    no_browser,
+                },
+            )
+            .await?;
+            flow.outro("Done");
+        }
+        GithubCommand::Revoke { id, no_browser } => {
+            axle::cli::github::revoke(&mut env, id, no_browser).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn host(command: HostCommand) -> CliResult {
@@ -1209,6 +1378,7 @@ async fn host(command: HostCommand) -> CliResult {
             let mut env = axle::cli::host::HostEnv {
                 home,
                 out: &mut stdout,
+                err: &mut std::io::stderr(),
                 hooks: &axle::cli::host::SystemHostHooks,
             };
             axle::cli::host::rename(
@@ -1845,6 +2015,46 @@ mod tests {
             }
             _ => panic!("not an install command"),
         }
+    }
+
+    #[test]
+    fn github_commands_parse() {
+        match Cli::try_parse_from(["axl", "github", "app", "create", "--org", "acme", "--print"])
+            .unwrap()
+            .command
+        {
+            Command::Github {
+                command:
+                    GithubCommand::App {
+                        command: GithubAppCommand::Create { org, print, .. },
+                    },
+            } => {
+                assert_eq!(org.as_deref(), Some("acme"));
+                assert!(print);
+            }
+            _ => panic!("not app create"),
+        }
+        match Cli::try_parse_from(["axl", "github", "token", "--merge", "--token-stdin"])
+            .unwrap()
+            .command
+        {
+            Command::Github {
+                command:
+                    GithubCommand::Token {
+                        merge, token_stdin, ..
+                    },
+            } => assert!(merge && token_stdin),
+            _ => panic!("not token"),
+        }
+        assert!(Cli::try_parse_from(["axl", "github", "token", "--workflows"]).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(["axl", "github", "status", "--json"])
+                .unwrap()
+                .command,
+            Command::Github {
+                command: GithubCommand::Status { json: true, .. }
+            }
+        ));
     }
 
     #[test]

@@ -87,6 +87,7 @@ async fn run(
     let mut env = HostEnv {
         home: home.to_path_buf(),
         out: &mut out,
+        err: &mut std::io::sink(),
         hooks: &Secret,
     };
     let r = backup(&mut env, args).await;

@@ -509,3 +509,61 @@ async fn broken_archives_are_refused_and_commit_nothing() {
     assert_eq!(info["empty"], true);
     assert_eq!(info["counts"]["tokens"], 0);
 }
+
+#[tokio::test]
+async fn github_grant_card_names_github() {
+    let app = app().await;
+    let start = app
+        .json_post(
+            "/v1/admin/grant/start",
+            json!({ "host": "mac", "purpose": "github" }),
+        )
+        .await
+        .json();
+    let user_code = start["user_code"].as_str().unwrap().to_string();
+    let login = app
+        .send(
+            Request::post("/ui/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("secret={SECRET}")))
+                .unwrap(),
+        )
+        .await;
+    let cookie = login.headers[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let page = app
+        .send(
+            Request::get("/ui/move-grant")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let csrf = page
+        .text()
+        .split("name=\"csrf-token\" content=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap()
+        .to_string();
+    let card = app
+        .send(
+            Request::post("/ui/move-grant/lookup")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(format!("csrf={csrf}&user_code={user_code}")))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(card.status, StatusCode::OK, "{}", card.text());
+    assert!(
+        card.text()
+            .contains("Allow these GitHub credential changes?")
+    );
+    assert!(card.text().contains("<code>axl github</code>"));
+}

@@ -3,7 +3,7 @@
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">Approve an owner request</h1>
-  <p class="muted"><code>axl move</code> copies every record on one Axle server to another, <code>axl db backup</code> downloads a copy of its database, and <code>axl host rename</code> renames a machine's agents. Each shows a short code. Type it here to let that run act as the owner for the next hour.</p>
+  <p class="muted"><code>axl move</code> copies every record on one Axle server to another, <code>axl db backup</code> downloads a copy of its database, and <code>axl host rename</code> renames a machine's agents, and <code>axl github</code> stores the credentials Axle uses with GitHub. Each shows a short code. Type it here to let that run act as the owner for the next hour.</p>
 </div>
 {% if let Some(approved) = outcome %}
 <section class="panel" role="status">
@@ -16,7 +16,7 @@
 </section>
 {% else if let Some(r) = request %}
 <section class="panel confirm" aria-labelledby="confirm-title">
-  <h2 class="panel-title" id="confirm-title">{% if r.rename %}Allow this host rename?{% else if r.backup %}Allow this database backup?{% else %}Allow this move?{% endif %}</h2>
+  <h2 class="panel-title" id="confirm-title">{% if r.rename %}Allow this host rename?{% else if r.backup %}Allow this database backup?{% else if r.github %}Allow these GitHub credential changes?{% else %}Allow this move?{% endif %}</h2>
   <dl class="facts">
     <div><dt>Host</dt><dd>{{ r.host }}</dd></div>
     <div><dt>Requested from</dt><dd>{% if let Some(ip) = r.ip %}{{ ip }}{% else %}unknown address{% endif %}</dd></div>
@@ -27,6 +27,8 @@
   <p class="muted">Approve only if you started <code>axl host rename</code> yourself, on the host shown. For one hour it can rename that machine's agents to a new host name, keeping their history. It cannot export data or use the agent tools.</p>
   {% else if r.backup %}
   <p class="muted">Approve only if you started <code>axl db backup</code> yourself, on the host shown. For one hour it can download a full copy of this server's database: every message and task, token hashes and sealed webhook secrets. It cannot change anything or use the agent tools.</p>
+  {% else if r.github %}
+  <p class="muted">Approve only if you started <code>axl github</code> yourself, on the host shown. For one hour it can store, check and revoke the GitHub App and tokens this server reads and writes GitHub with, and see which credential serves each repository. It never sees a stored secret, cannot export data and cannot use the agent tools.</p>
   {% else %}
   <p class="muted">Approve only if you started <code>axl move</code> yourself, on the host shown. For one hour it can export every record on this server (including token hashes), or load an archive into it if it is empty. It cannot use the agent tools.</p>
   {% endif %}
@@ -46,7 +48,7 @@
   {% if stale %}<p class="error" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>That request is no longer pending. It expired, or was already approved or denied.</p>{% endif %}
   <form class="stack" method="post" action="/ui/move-grant/lookup">
     {% if let Some(token) = csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
-    <label for="user-code">Code shown by axl move, axl db backup or axl host rename</label>
+    <label for="user-code">Code shown by axl move, axl db backup, axl host rename or axl github</label>
     <input id="user-code" name="user_code" type="text" placeholder="WXYZ-2345" autocomplete="off" autocapitalize="characters" spellcheck="false" required autofocus>
     {% if let Some(message) = error %}<p class="error" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>{{ message }}</p>{% endif %}
     <button type="submit">Look up code</button>
