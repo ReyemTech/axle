@@ -413,8 +413,8 @@ fn action_from(r: &PgRow) -> StoreResult<EngineAction> {
 macro_rules! diff_cols {
     () => {
         "id, forge, host, repo_path, number, head_sha, rule, task_id, verdict, \
-         engine_decision, engine_reason, old_reason, engine_action_id, first_seen_at, \
-         last_seen_at, seen_count"
+         engine_decision, engine_reason, old_reason, engine_kind, old_kind, engine_action_id, \
+         first_seen_at, last_seen_at, seen_count"
     };
 }
 
@@ -429,6 +429,8 @@ fn diff_from(r: &PgRow) -> StoreResult<ShadowDiff> {
         engine_decision: parse_text(r.try_get("engine_decision")?)?,
         engine_reason: r.try_get("engine_reason")?,
         old_reason: r.try_get("old_reason")?,
+        engine_kind: r.try_get("engine_kind")?,
+        old_kind: r.try_get("old_kind")?,
         engine_action_id: r.try_get("engine_action_id")?,
         first_seen_at: r.try_get("first_seen_at")?,
         last_seen_at: r.try_get("last_seen_at")?,
@@ -644,18 +646,22 @@ impl PostgresStore {
             "INSERT INTO engine_shadow_diffs
                  (id, forge, host, repo_path, number, head_sha, rule, task_id, verdict,
                   engine_decision, engine_reason, old_reason, engine_action_id, first_seen_at,
-                  last_seen_at, seen_count)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14, 1)
+                  last_seen_at, seen_count, engine_kind, old_kind)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14, 1, $15, $16)
              ON CONFLICT (scope_id, forge, host, repo_path, number, head_sha, rule) DO UPDATE SET
                  seen_count = CASE
                      WHEN engine_shadow_diffs.verdict = excluded.verdict
                       AND engine_shadow_diffs.engine_reason = excluded.engine_reason
                       AND engine_shadow_diffs.old_reason = excluded.old_reason
+                      AND engine_shadow_diffs.engine_kind IS NOT DISTINCT FROM excluded.engine_kind
+                      AND engine_shadow_diffs.old_kind IS NOT DISTINCT FROM excluded.old_kind
                      THEN engine_shadow_diffs.seen_count + 1 ELSE 1 END,
                  verdict = excluded.verdict,
                  engine_decision = excluded.engine_decision,
                  engine_reason = excluded.engine_reason,
                  old_reason = excluded.old_reason,
+                 engine_kind = excluded.engine_kind,
+                 old_kind = excluded.old_kind,
                  engine_action_id = excluded.engine_action_id,
                  task_id = COALESCE(excluded.task_id, engine_shadow_diffs.task_id),
                  last_seen_at = excluded.last_seen_at
@@ -676,6 +682,8 @@ impl PostgresStore {
         .bind(d.old_reason)
         .bind(d.engine_action_id)
         .bind(d.now)
+        .bind(d.engine_kind)
+        .bind(d.old_kind)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -715,6 +723,7 @@ impl PostgresStore {
                 "match" => c.matches = n,
                 "engine_only" => c.engine_only = n,
                 "old_only" => c.old_only = n,
+                "mismatch" => c.mismatch = n,
                 _ => {}
             }
         }

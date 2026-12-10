@@ -163,13 +163,14 @@ pub fn old_side(
 }
 
 /// The verdict, or `None` while a one-sided result is inside the window. Both acted with
-/// different action kinds counts as engine-only: the engine's action is not what the old
-/// poller did, and both reasons say so.
+/// different action kinds is a `Mismatch` right away: both sides acted, so there is nothing
+/// to wait for, and the diff keeps both kinds and reasons.
 pub fn verdict(e: &EngineSide, o: &OldSide, now: OffsetDateTime) -> Option<ShadowVerdict> {
     match (e.acted, o.acted) {
         (true, true) if e.kind.as_deref() == o.kind || o.kind.is_none() => {
             Some(ShadowVerdict::Match)
         }
+        (true, true) => Some(ShadowVerdict::Mismatch),
         (false, false) => Some(ShadowVerdict::Match),
         (true, _) => (now >= e.first_seen + SHADOW_WINDOW).then_some(ShadowVerdict::EngineOnly),
         (false, true) => {
@@ -352,15 +353,18 @@ mod tests {
         let o = old_side(RuleId::ReviewRound, 7, &marks, &[], "bbbbbbbb2", T0);
         assert_eq!(o.reason, "requested a round for head bbbbbbb");
         assert_eq!(verdict(&e, &o, T0), Some(ShadowVerdict::Match));
-        // Different kinds are a difference, not a match.
+        // Both acted with different kinds: a mismatch at once, keeping both kinds.
         let wanted = ReviewMarks {
             wanted_head: Some("bbbbbbbb2".into()),
             ..ReviewMarks::default()
         };
         let o = old_side(RuleId::ReviewRound, 7, &wanted, &[], "bbbbbbbb2", T0);
+        assert_eq!(o.kind, Some("note_review_wanted"));
+        assert_eq!(e.kind.as_deref(), Some("request_review"));
+        assert_eq!(verdict(&e, &o, T0), Some(ShadowVerdict::Mismatch));
         assert_eq!(
             verdict(&e, &o, T0 + SHADOW_WINDOW),
-            Some(ShadowVerdict::EngineOnly)
+            Some(ShadowVerdict::Mismatch)
         );
     }
 

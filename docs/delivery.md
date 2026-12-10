@@ -817,11 +817,12 @@ PR it has a snapshot of, whatever the task's status:
 | `review_round` | Codex's last round had findings, every thread is settled, the head is not reviewed and no request is pending (a request lapses after 30 minutes) | comment `@codex review` (with a write credential), or tell the owner to (without one); at `review.max_rounds`, the cap note |
 
 Every rule records a decision on every run, an action or a skip with its reason, in
-`engine_actions` (one row per PR, head, rule and decision; a repeat only counts). Nothing is
+`engine_actions` (one row per PR, head, rule, task and decision; a repeat only counts). Nothing is
 sent: shadow actions show as "not sent (shadow)". The engine then compares each decision with
 what the poller did (its notes in the task's thread, and the review marks it keeps) and stores
-the result in `engine_shadow_diffs` as **match**, **engine only** or **old only**, with both
-sides' reasons; a one-sided result waits 15 minutes for the other side first. Both are kept
+the result in `engine_shadow_diffs` as **match**, **both acted, differently** (both acted, with different
+actions), **engine only** or **old only**, with both sides' reasons and actions; a one-sided
+result waits 15 minutes for the other side first. Both are kept
 for `AXL_ENGINE_LOG_RETENTION_DAYS`. See them on the **Engine** page (`/ui/engine`) and, per PR,
 under "What Axle did and why" on the task page.
 

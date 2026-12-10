@@ -36,7 +36,11 @@ pub struct RulePass {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     host: String,
-    /// The provider writes would use; `None` means no write credential anywhere.
+    /// The provider writes would use; `None` means no write credential anywhere. Shadow mode
+    /// resolves it as live mode would, so `review_round` decides on the same write-credential
+    /// availability as the old poller (which requests rounds with the merge token). Nothing is
+    /// sent: each action is recorded as pending, "not sent (shadow)", with the key of the
+    /// credential it would use.
     write: Option<Arc<dyn GithubCredentials>>,
     reviewer: Arc<dyn ReviewService>,
     executor: Executor,
@@ -236,6 +240,8 @@ impl RulePass {
                     engine_decision: e.decision,
                     engine_reason: &e.reason,
                     old_reason: &o.reason,
+                    engine_kind: e.kind.as_deref(),
+                    old_kind: o.kind,
                     engine_action_id: e.action_id,
                     now,
                 })

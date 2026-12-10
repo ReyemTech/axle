@@ -53,7 +53,7 @@ which is built on top of this branch and adds the Health tab.
   read-only pages (GET only, no new POST); peer text escaped by askama.
 - Rule names (stored words): `ci_note`, `findings_note`, `review_round`. Action kinds:
   `note_ci_failing`, `note_findings`, `request_review`, `note_review_wanted`,
-  `note_review_cap`. Verdicts: `match`, `engine_only`, `old_only`.
+  `note_review_cap`. Verdicts: `match`, `mismatch`, `engine_only`, `old_only`.
 
 ## Review Focus
 
@@ -88,8 +88,8 @@ which is built on top of this branch and adds the Health tab.
   (nullable, a label such as `env:AXL_GITHUB_MERGE_TOKEN`, never token text); index
   `engine_actions_task (scope_id, task_id, last_seen_at)`. New table `engine_shadow_diffs`:
   `scope_id, id, forge, host, repo_path, number, head_sha, rule, task_id (nullable), verdict
-  CHECK IN ('match','engine_only','old_only'), engine_decision CHECK IN ('action','skip'),
-  engine_reason, old_reason, engine_action_id (nullable), first_seen_at, last_seen_at,
+  CHECK IN ('match','engine_only','old_only','mismatch'), engine_decision CHECK IN ('action','skip'),
+  engine_reason, old_reason, engine_kind (nullable), old_kind (nullable), engine_action_id (nullable), first_seen_at, last_seen_at,
   seen_count`, `UNIQUE (scope_id, forge, host, repo_path, number, head_sha, rule)`, index
   `engine_shadow_diffs_seen (scope_id, last_seen_at)`.
 - `pub enum DecisionKind { Action, Skip }`, `pub enum ActionMode { Shadow, Live }`,
@@ -113,7 +113,7 @@ which is built on top of this branch and adds the Health tab.
   `pub struct ShadowDiff { id, key, head_sha, rule, task_id, verdict, engine_decision,
   engine_reason, old_reason, engine_action_id, first_seen_at, last_seen_at, seen_count }`,
   `pub struct ShadowDiffFilter { verdict: Option<ShadowVerdict>, repo_path, rule, limit }`,
-  `pub struct ShadowCounts { matches: i64, engine_only: i64, old_only: i64 }`.
+  `pub struct ShadowCounts { matches: i64, engine_only: i64, old_only: i64, mismatch: i64 }`.
 - `EnginePruned` gains `pub shadow_diffs: u64`.
 - Trait methods:
   - `record_engine_action(&EngineActionWrite) -> StoreResult<EngineAction>`: in one write
@@ -288,8 +288,8 @@ binary, `#[macro_use] mod common;`).
   PR #{n}` or `Changes requested on PR #{n}` at or after `since`; `review_round`:
   `review_marks.requested_head`, `wanted_head` equal to the head, or `cap_noted`. Each reason
   names what was found or "no … since {time}".
-- `pub fn verdict(e: &EngineSide, o: &OldSide, now) -> Option<ShadowVerdict>`: both acted or
-  both not → `Match`; engine only → `EngineOnly` once `now >= e.first_seen + SHADOW_WINDOW`
+- `pub fn verdict(e: &EngineSide, o: &OldSide, now) -> Option<ShadowVerdict>`: both acted with the same kind (or the old kind unknown), or both not → `Match`; both acted
+  with different kinds → `Mismatch` at once (both kinds and reasons kept); engine only → `EngineOnly` once `now >= e.first_seen + SHADOW_WINDOW`
   (else `None`, still waiting); old only → `OldOnly` once `now >= (o.at or e.first_seen) + SHADOW_WINDOW`.
   `since` passed to `old_side` is `e.first_seen - SHADOW_WINDOW`.
 
@@ -348,8 +348,8 @@ gains `engine_actions` and `engine_shadow_diffs` in its allowed list).
   seen, PR, Head, Rule, Decision ("Action: request_review" / "Skip"), Reason, Outcome (chip
   word; `pending` shows "not sent (shadow)"), Credential (mono, "none"), Seen (count). Empty:
   "No engine decisions yet. They appear once the shadow engine has a snapshot of an in-flight PR."
-- Shadow: `Query<ShadowQuery { verdict, repo, rule }>`; `.counters` "Match", "Engine only",
-  "Old only"; `.segmented` links per verdict; table PR, Head, Rule, Verdict chip, Engine
+- Shadow: `Query<ShadowQuery { verdict, repo, rule }>`; `.counters` "Match", "Both acted, differently",
+  "Engine only", "Old only"; `.segmented` links per verdict; table PR, Head, Rule, Verdict chip, Engine
   (decision and reason), Old poller (reason), Last seen. Bad verdict → 400.
 
 - [ ] **Step 1:** Tests: `engine_page_needs_sign_in_and_sits_in_the_nav`,
@@ -399,7 +399,10 @@ Test: `tests/ui/engine.rs`.
 5. **Comparator equivalence.** Per (PR, head, rule): "the engine acted on this head at any
    time" vs "the old poller acted": CI and findings by the old poller's note subjects in the
    task thread within the window; review rounds by `requested_head`, `wanted_head` or
-   `cap_noted`. Window 15 min; a one-sided result is written only after it passes.
+   `cap_noted`. Window 15 min; a one-sided result is written only after it passes. Both
+   acted with different action kinds is `mismatch` ("both acted, differently"), written at once
+   with both kinds and reasons; it is not folded into engine-only, which would hide that the old
+   poller acted.
 6. **Findings without cursors.** The engine names the open feedback set (unresolved threads
    not opened by the PR author, plus change requests); its idempotency key is a hash of the
    item ids, so a new comment is a new decision. The old poller's per-comment cursors are

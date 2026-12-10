@@ -797,10 +797,55 @@ fn diff<'a>(
         engine_decision: DecisionKind::Action,
         engine_reason: engine,
         old_reason: "no note",
+        engine_kind: None,
+        old_kind: None,
         engine_action_id: None,
         now,
     }
 }
+
+store_matrix!(shadow_diff_mismatch_round_trips_both_kinds, |store: Arc<
+    dyn Store,
+>| async move {
+    let k = key(7);
+    let mut w = diff(&k, ShadowVerdict::Mismatch, "request round 2", T0);
+    w.rule = "review_round";
+    w.engine_kind = Some("request_review");
+    w.old_kind = Some("note_review_wanted");
+    w.old_reason = "told the owner a round is needed";
+    let first = store.upsert_shadow_diff(&w).await.unwrap();
+    assert_eq!(first.verdict, ShadowVerdict::Mismatch);
+    assert_eq!(first.engine_kind.as_deref(), Some("request_review"));
+    assert_eq!(first.old_kind.as_deref(), Some("note_review_wanted"));
+    assert_eq!(first.old_reason, "told the owner a round is needed");
+    w.now = T0 + Duration::minutes(1);
+    let again = store.upsert_shadow_diff(&w).await.unwrap();
+    assert_eq!((again.id, again.seen_count), (first.id, 2));
+    // The old poller's kind changing is a new comparison: counting starts again.
+    w.old_kind = Some("note_review_cap");
+    w.now = T0 + Duration::minutes(2);
+    let changed = store.upsert_shadow_diff(&w).await.unwrap();
+    assert_eq!((changed.id, changed.seen_count), (first.id, 1));
+    assert_eq!(changed.old_kind.as_deref(), Some("note_review_cap"));
+    assert_eq!(
+        store.shadow_diff_counts().await.unwrap(),
+        ShadowCounts {
+            matches: 0,
+            engine_only: 0,
+            old_only: 0,
+            mismatch: 1
+        }
+    );
+    let rows = store
+        .list_shadow_diffs(&ShadowDiffFilter {
+            verdict: Some(ShadowVerdict::Mismatch),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0], changed);
+});
 
 store_matrix!(
     shadow_diff_upsert_and_counts,
@@ -845,7 +890,8 @@ store_matrix!(
             ShadowCounts {
                 matches: 1,
                 engine_only: 0,
-                old_only: 1
+                old_only: 1,
+                mismatch: 0
             }
         );
         let olds = store

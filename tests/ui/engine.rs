@@ -125,7 +125,12 @@ async fn engine_pages_are_empty_safe() {
     assert!(text.contains("AXL_ENGINE_SHADOW=true"));
     let text = app.get("/ui/engine/shadow", Some(&cookie)).await.text();
     assert!(text.contains("No comparisons yet"));
-    for label in ["Match", "Engine only", "Old only"] {
+    for label in [
+        "Match",
+        "Both acted, differently",
+        "Engine only",
+        "Old only",
+    ] {
         assert!(text.contains(label), "missing {label}");
     }
 }
@@ -251,6 +256,8 @@ async fn diff(app: &App, number: i64, verdict: ShadowVerdict, engine: &str, old:
             engine_decision: DecisionKind::Action,
             engine_reason: engine,
             old_reason: old,
+            engine_kind: None,
+            old_kind: None,
             engine_action_id: None,
             now: datetime!(2026-11-27 09:00 UTC),
         })
@@ -291,7 +298,7 @@ async fn engine_shadow_shows_counts_and_both_reasons() {
         assert!(text.contains(want), "missing {want}");
     }
     let counters = select_texts(&page, ".counter .value");
-    assert_eq!(counters, ["1", "1", "0"]);
+    assert_eq!(counters, ["1", "0", "1", "0"]);
     let text = app
         .get("/ui/engine/shadow?verdict=engine_only", Some(&cookie))
         .await
@@ -303,6 +310,47 @@ async fn engine_shadow_shows_counts_and_both_reasons() {
         .await
         .text();
     assert!(text.contains("No comparisons match this filter"));
+}
+
+#[tokio::test]
+async fn engine_shadow_shows_mismatch_with_both_kinds() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let k = key("acme/web", 9);
+    app.state
+        .store
+        .upsert_shadow_diff(&ShadowDiffWrite {
+            key: &k,
+            head_sha: "aaaaaaaa1",
+            rule: "review_round",
+            task_id: None,
+            verdict: ShadowVerdict::Mismatch,
+            engine_decision: DecisionKind::Action,
+            engine_reason: "request round 2 of 3",
+            old_reason: "told the owner a round is needed on head aaaaaaa",
+            engine_kind: Some("request_review"),
+            old_kind: Some("note_review_wanted"),
+            engine_action_id: None,
+            now: datetime!(2026-11-27 09:00 UTC),
+        })
+        .await
+        .unwrap();
+    let page = app
+        .get("/ui/engine/shadow?verdict=mismatch", Some(&cookie))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    let rows = select_texts(&page, ".engine-table tbody tr");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    for want in [
+        "both acted, differently",
+        "request_review",
+        "request round 2 of 3",
+        "note_review_wanted",
+        "told the owner a round is needed on head aaaaaaa",
+    ] {
+        assert!(rows[0].contains(want), "missing {want}: {rows:?}");
+    }
+    assert_eq!(select_texts(&page, ".counter .value"), ["0", "1", "0", "0"]);
 }
 
 #[tokio::test]

@@ -162,6 +162,8 @@ pg_scope_matrix!(
             engine_decision: DecisionKind::Action,
             engine_reason: "failing",
             old_reason: "noted",
+            engine_kind: None,
+            old_kind: None,
             engine_action_id: None,
             now: T0,
         })

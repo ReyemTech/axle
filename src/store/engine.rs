@@ -235,6 +235,7 @@ stored_word!(
         Match => "match",
         EngineOnly => "engine_only",
         OldOnly => "old_only",
+        Mismatch => "mismatch",
     }
 );
 
@@ -342,6 +343,10 @@ pub struct ShadowDiffWrite<'a> {
     pub engine_decision: DecisionKind,
     pub engine_reason: &'a str,
     pub old_reason: &'a str,
+    /// The engine's action kind, when it acted.
+    pub engine_kind: Option<&'a str>,
+    /// The engine action kind matching what the old poller did, when it acted.
+    pub old_kind: Option<&'a str>,
     pub engine_action_id: Option<Uuid>,
     pub now: OffsetDateTime,
 }
@@ -358,6 +363,8 @@ pub struct ShadowDiff {
     pub engine_decision: DecisionKind,
     pub engine_reason: String,
     pub old_reason: String,
+    pub engine_kind: Option<String>,
+    pub old_kind: Option<String>,
     pub engine_action_id: Option<Uuid>,
     pub first_seen_at: OffsetDateTime,
     pub last_seen_at: OffsetDateTime,
@@ -389,4 +396,5 @@ pub struct ShadowCounts {
     pub matches: i64,
     pub engine_only: i64,
     pub old_only: i64,
+    pub mismatch: i64,
 }

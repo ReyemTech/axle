@@ -71,6 +71,8 @@ impl ShadowEngine {
         let handle = state.poller.clone().unwrap_or_default();
         handle.listen_engine();
         let log = stderr_log();
+        // The write credential is resolved only to decide as live mode would (see
+        // `RulePass::write`); shadow mode never sends with it.
         let write: Arc<dyn crate::delivery::github::credentials::GithubCredentials> = Arc::new(
             crate::delivery::github::credentials::ByPurpose(github.clone()),
         );

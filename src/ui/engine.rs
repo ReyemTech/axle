@@ -32,8 +32,9 @@ const OUTCOMES: [ActionOutcome; 4] = [
     ActionOutcome::Skipped,
 ];
 
-const VERDICTS: [ShadowVerdict; 3] = [
+const VERDICTS: [ShadowVerdict; 4] = [
     ShadowVerdict::Match,
+    ShadowVerdict::Mismatch,
     ShadowVerdict::EngineOnly,
     ShadowVerdict::OldOnly,
 ];
@@ -101,7 +102,7 @@ struct EnginePage {
     tabs: &'static [(&'static str, &'static str, &'static str)],
     rules: [RuleId; 3],
     outcomes: [ActionOutcome; 4],
-    verdicts: [ShadowVerdict; 3],
+    verdicts: [ShadowVerdict; 4],
     activity: Option<ActivityView>,
     shadow: Option<ShadowView>,
 }
@@ -146,6 +147,7 @@ impl EnginePage {
             ShadowVerdict::Match => "match",
             ShadowVerdict::EngineOnly => "engine only",
             ShadowVerdict::OldOnly => "old only",
+            ShadowVerdict::Mismatch => "both acted, differently",
         }
     }
 
@@ -232,13 +234,12 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
 }
 
 async fn shadow_view(state: &AppState, q: &ShadowQuery) -> UiResult<ShadowView> {
-    let verdict =
-        match given(&q.verdict) {
-            Some(v) => Some(v.parse::<ShadowVerdict>().map_err(|_| {
-                UiError::BadRequest("Verdict must be match, engine_only or old_only.")
-            })?),
-            None => None,
-        };
+    let verdict = match given(&q.verdict) {
+        Some(v) => Some(v.parse::<ShadowVerdict>().map_err(|_| {
+            UiError::BadRequest("Verdict must be match, mismatch, engine_only or old_only.")
+        })?),
+        None => None,
+    };
     let rule = given(&q.rule);
     if rule.as_deref().is_some_and(|r| RuleId::parse(r).is_none()) {
         return Err(UiError::BadRequest("Unknown rule."));

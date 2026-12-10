@@ -255,8 +255,9 @@ only reads; nothing on it changes a task or a pull request. It has two tabs:
   use (`none` without a write credential) and how many runs reached the same decision. Filter
   by repository (`owner/name`), PR number, rule, outcome and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or `pat:stored/merge/<full id>` for a stored token).
 - **Shadow** (`/ui/engine/shadow`): how each decision compares with what the GitHub poller
-  did, per pull request, head and rule: counts of **match**, **engine only** and **old only**,
-  a filter by verdict, and both sides' reasons on every row. A one-sided result appears only
+  did, per pull request, head and rule: counts of **match**, **both acted, differently** (both acted with different
+  actions), **engine only** and **old only**, a filter by verdict, and both sides' reasons on
+  every row, with each side's action when it acted. A one-sided result appears only
   after both sides had 15 minutes to act.
 
 Rows follow `AXL_ENGINE_LOG_RETENTION_DAYS` (30 days by default). Reasons can quote check

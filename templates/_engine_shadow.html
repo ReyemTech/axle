@@ -5,6 +5,7 @@
   </div>
   <dl class="counters">
     <div class="counter" data-counter="match"><dt class="label">Match</dt><dd class="value">{{ s.counts.matches }}</dd></div>
+    <div class="counter" data-counter="mismatch"><dt class="label">Both acted, differently</dt><dd class="value">{{ s.counts.mismatch }}</dd></div>
     <div class="counter" data-counter="engine-only"><dt class="label">Engine only</dt><dd class="value">{{ s.counts.engine_only }}</dd></div>
     <div class="counter" data-counter="old-only"><dt class="label">Old only</dt><dd class="value">{{ s.counts.old_only }}</dd></div>
   </dl>
@@ -36,8 +37,8 @@
           <td class="mono" title="{{ row.head_sha }}">{{ self.short(row.head_sha) }}</td>
           <td>{{ self.rule_label(row.rule) }}</td>
           <td><span class="chip" data-chip="verdict-{{ row.verdict.as_str() }}">{{ self.verdict_label(row.verdict) }}</span></td>
-          <td class="engine-reason"><strong>{{ self.decision_word(row.engine_decision) }}:</strong> {{ row.engine_reason }}</td>
-          <td class="engine-reason">{{ row.old_reason }}</td>
+          <td class="engine-reason"><strong>{{ self.decision_word(row.engine_decision) }}{% if let Some(k) = row.engine_kind %} <code>{{ k }}</code>{% endif %}:</strong> {{ row.engine_reason }}</td>
+          <td class="engine-reason">{% if let Some(k) = row.old_kind %}<strong>Acted <code>{{ k }}</code>:</strong> {% endif %}{{ row.old_reason }}</td>
         </tr>
         {% endfor %}
       </tbody>
