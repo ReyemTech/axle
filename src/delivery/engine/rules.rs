@@ -763,24 +763,6 @@ impl RulePass {
         }
         Ok(())
     }
-
-    /// The task's system notes as the comparator reads them.
-    async fn system_notes(&self, task: crate::domain::TaskId) -> StoreResult<Vec<NoteSeen>> {
-        Ok(self
-            .store
-            .task_thread(task)
-            .await?
-            .into_iter()
-            .filter(|m| m.kind == MessageKind::System)
-            .filter_map(|m| {
-                m.subject.map(|subject| NoteSeen {
-                    subject,
-                    body: m.body,
-                    at: m.created_at,
-                })
-            })
-            .collect())
-    }
 }
 
 #[cfg(test)]

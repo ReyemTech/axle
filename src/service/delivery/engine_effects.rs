@@ -232,7 +232,10 @@ impl DeliveryService {
     }
 
     /// Asks for review round `round` on `head` with the write credential (the poller's
-    /// `request_round`, guarded by the same review mark).
+    /// `request_round`, guarded by the same review mark). `again`: the replacement for a
+    /// request on this head that went unanswered (the engine's timeout re-request), which
+    /// the once-per-head mark would refuse; the engine's send key for that lapse keeps it to
+    /// one post.
     pub async fn engine_request_review(
         &self,
         client: &GithubClient,
@@ -240,16 +243,18 @@ impl DeliveryService {
         pr: &TaskPr,
         head: &str,
         round: i64,
+        again: bool,
     ) -> Result<Effect, DeliveryError> {
-        Ok(
-            match self.request_round(client, task, pr, head, round).await? {
-                Requested::Posted => Effect::Done(format!("requested review round {round}")),
-                Requested::Lost => {
-                    Effect::Already("a request for this head is marked already".into())
-                }
-                Requested::Failed(e) => Effect::Forge(e),
-            },
-        )
+        let requested = if again {
+            self.rerequest_round(client, task, pr, head, round).await?
+        } else {
+            self.request_round(client, task, pr, head, round).await?
+        };
+        Ok(match requested {
+            Requested::Posted => Effect::Done(format!("requested review round {round}")),
+            Requested::Lost => Effect::Already("a request for this head is marked already".into()),
+            Requested::Failed(e) => Effect::Forge(e),
+        })
     }
 
     /// Tells the owner's agent to ask for round `round` (no write credential).
@@ -343,7 +348,7 @@ impl DeliveryService {
     pub async fn engine_complete_clean(
         &self,
         task: &Task,
-        decided: &[(i64, &str)],
+        decided: &[(&str, i64, &str)],
     ) -> Result<Effect, DeliveryError> {
         let Some(task) = self.store.get_task(task.id).await? else {
             return Ok(Effect::Already("the task is gone".into()));
@@ -540,11 +545,14 @@ impl DeliveryService {
     }
 }
 
-/// Why the clean decision `decided` (open PR number, head) no longer matches Axle's PR rows
-/// `rows`, or `None` when every open row is a decided PR at its decided head and every
-/// decided PR is an open row.
-fn stale_clean(rows: &[TaskPr], decided: &[(i64, &str)]) -> Option<String> {
+/// Why the clean decision `decided` (open PR repository, number, head) no longer matches
+/// Axle's PR rows `rows`, or `None` when every open row is a decided PR at its decided head
+/// and every decided PR is an open row. A PR is its repository and number together: two PRs
+/// of a task can share a number in different repositories.
+fn stale_clean(rows: &[TaskPr], decided: &[(&str, i64, &str)]) -> Option<String> {
     let short = |h: &str| h[..h.len().min(7)].to_string();
+    let same =
+        |p: &TaskPr, repo: &str, n: i64| p.number == Some(n) && p.repo.eq_ignore_ascii_case(repo);
     let open: Vec<&TaskPr> = rows
         .iter()
         .filter(|p| p.state == crate::domain::PrState::Open)
@@ -556,15 +564,17 @@ fn stale_clean(rows: &[TaskPr], decided: &[(i64, &str)]) -> Option<String> {
                 p.url
             ));
         };
-        let Some((_, want)) = decided.iter().find(|(d, _)| *d == n) else {
+        let Some((_, _, want)) = decided.iter().find(|(r, d, _)| same(p, r, *d)) else {
             return Some(format!(
-                "PR #{n} is open in Axle's records but was not in the clean decision"
+                "PR {}#{n} is open in Axle's records but was not in the clean decision",
+                p.repo
             ));
         };
         let at = p.head_sha.as_deref().unwrap_or_default();
         if !at.eq_ignore_ascii_case(want) {
             return Some(format!(
-                "Axle's records show PR #{n} at {}, not at {}, the head the clean decision read",
+                "Axle's records show PR {}#{n} at {}, not at {}, the head the clean decision read",
+                p.repo,
                 if at.is_empty() {
                     "no head".into()
                 } else {
@@ -574,10 +584,10 @@ fn stale_clean(rows: &[TaskPr], decided: &[(i64, &str)]) -> Option<String> {
             ));
         }
     }
-    for (n, _) in decided {
-        if !open.iter().any(|p| p.number == Some(*n)) {
+    for (r, n, _) in decided {
+        if !open.iter().any(|p| same(p, r, *n)) {
             return Some(format!(
-                "PR #{n} is no longer open in Axle's records since the clean decision"
+                "PR {r}#{n} is no longer open in Axle's records since the clean decision"
             ));
         }
     }
@@ -593,4 +603,65 @@ fn engine_signal_id(task: &Task, stage: DeliveryStage) -> Uuid {
         &NS,
         format!("engine-stage/{}/{}", task.id, stage.as_str()).as_bytes(),
     )
+}
+
+#[cfg(test)]
+mod stale_clean_tests {
+    use super::*;
+
+    fn row(repo: &str, number: i64, head: &str) -> TaskPr {
+        use crate::domain::{CiState, PrLinkedBy, PrState, ProjectId, ReviewState, TaskId};
+        TaskPr {
+            task_id: TaskId::new(),
+            project_id: ProjectId::new(),
+            repo: repo.into(),
+            number: Some(number),
+            url: format!("https://github.com/{repo}/pull/{number}"),
+            linked_by: PrLinkedBy::Agent,
+            head_ref: Some(format!("feat/{number}")),
+            base_ref: Some("main".into()),
+            head_sha: Some(head.into()),
+            title: None,
+            state: PrState::Open,
+            merged_at: None,
+            merge_commit_sha: None,
+            ci_state: CiState::Passing,
+            ci_failing: Vec::new(),
+            checked_at: None,
+            mergeable: Some("clean".into()),
+            review_state: ReviewState::None,
+            review_comment_cursor: 0,
+            review_cursor: 0,
+            review_rounds: 0,
+            review_marks: Default::default(),
+            linked_at: time::macros::datetime!(2026-11-28 10:00 UTC),
+            position: 1,
+            of: 2,
+            stacked_on: None,
+            restack_sha: None,
+            default_branch: None,
+            ci_failing_since: None,
+            closed_at: None,
+        }
+    }
+
+    #[test]
+    fn same_number_in_two_repos_is_two_prs() {
+        // acme/web#7 and acme/api#7 are both open; the clean decision read both.
+        let rows = [
+            row("acme/web", 7, "aaaa1111"),
+            row("acme/api", 7, "bbbb2222"),
+        ];
+        let both = [("acme/web", 7, "aaaa1111"), ("acme/API", 7, "bbbb2222")];
+        assert_eq!(stale_clean(&rows, &both), None);
+        // Each PR checked at its own head: api#7 is not taken for web#7's head.
+        let swapped = [("acme/web", 7, "bbbb2222"), ("acme/api", 7, "aaaa1111")];
+        assert!(stale_clean(&rows, &swapped).is_some());
+        // An open api#7 the decision did not read makes it stale, though web#7 was read.
+        let only_web = [("acme/web", 7, "aaaa1111")];
+        assert_eq!(
+            stale_clean(&rows, &only_web).as_deref(),
+            Some("PR acme/api#7 is open in Axle's records but was not in the clean decision")
+        );
+    }
 }

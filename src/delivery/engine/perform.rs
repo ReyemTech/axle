@@ -178,7 +178,9 @@ impl ServicePerformer {
                 let Some(client) = &self.write else {
                     return Ok(None);
                 };
-                d.engine_request_review(client, task, pr, head, *round)
+                // A key scoped `:after:<ts>` is the replacement for a lapsed request.
+                let again = action.idempotency_key.contains(":after:");
+                d.engine_request_review(client, task, pr, head, *round, again)
                     .await?
             }
             ActionKind::NoteReviewWanted { round } => {
@@ -205,11 +207,13 @@ impl ServicePerformer {
                 d.engine_conflict_note(task, pr, head, base, *parent, since)
                     .await?
             }
-            ActionKind::CompleteClean { prs, heads } => {
-                let decided: Vec<(i64, &str)> = prs
+            ActionKind::CompleteClean { prs, heads, repos } => {
+                let decided: Vec<(&str, i64, &str)> = repos
                     .iter()
-                    .copied()
+                    .map(String::as_str)
+                    .zip(prs.iter().copied())
                     .zip(heads.iter().map(String::as_str))
+                    .map(|((r, n), h)| (r, n, h))
                     .collect();
                 d.engine_complete_clean(task, &decided).await?
             }

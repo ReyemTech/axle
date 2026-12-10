@@ -915,6 +915,15 @@ store_matrix!(
         let now = pr().await;
         assert_eq!(now.review_marks.requested_head.as_deref(), Some("aa11"));
         assert_eq!(now.review_rounds, 3, "the pending request counts");
+        // A replacement for that request after it went unanswered (the engine's timeout
+        // re-request) claims the head again; never a head the PR is not at.
+        let again = |head: &str| ReviewMark::Rerequest {
+            head: head.into(),
+            rounds: 3,
+        };
+        assert!(store.mark_review(&mark(again("aa11"), None)).await.unwrap());
+        assert!(!store.mark_review(&mark(again("bb22"), None)).await.unwrap());
+        assert_eq!(pr().await.review_rounds, 3);
         // A failed post gives the claim back, with the count from before it.
         let back = ReviewMark::Unrequest {
             head: "aa11".into(),

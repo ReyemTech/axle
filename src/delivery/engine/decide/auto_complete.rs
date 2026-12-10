@@ -362,7 +362,7 @@ fn clean_stack(
     s: &PrSnapshot,
     marks: &[EngineMark],
     ctx: &RuleContext,
-) -> Result<Vec<(i64, String)>, String> {
+) -> Result<Vec<(String, i64, String)>, String> {
     let mut prs = Vec::new();
     for Member {
         number: n,
@@ -378,7 +378,7 @@ fn clean_stack(
                 if let Some(why) = unclean(p, own, ctx) {
                     return Err(why);
                 }
-                prs.push((n, p.change.head_sha.clone()));
+                prs.push((p.repo.path.clone(), n, p.change.head_sha.clone()));
             }
         }
     }
@@ -470,7 +470,10 @@ pub fn rule(
                     match clean_stack(s, marks, ctx) {
                         Err(why) => skip(format!("not clean: {why}")),
                         Ok(open) => {
-                            let (prs, heads): (Vec<i64>, Vec<String>) = open.into_iter().unzip();
+                            let repos: Vec<String> =
+                                open.iter().map(|(r, _, _)| r.clone()).collect();
+                            let prs: Vec<i64> = open.iter().map(|(_, n, _)| *n).collect();
+                            let heads: Vec<String> = open.into_iter().map(|(_, _, h)| h).collect();
                             let names = prs
                                 .iter()
                                 .map(|p| format!("#{p}"))
@@ -492,7 +495,7 @@ pub fn rule(
                                     "every open PR is clean (CI green, reviewed, no unresolved \
                                      threads): {names}; complete the task"
                                 ),
-                                kind: ActionKind::CompleteClean { prs, heads },
+                                kind: ActionKind::CompleteClean { prs, heads, repos },
                             })
                         }
                     }
@@ -867,7 +870,8 @@ mod tests {
             a.kind,
             ActionKind::CompleteClean {
                 prs: vec![7],
-                heads: vec!["aaaaaaaa1".into()]
+                heads: vec!["aaaaaaaa1".into()],
+                repos: vec!["acme/web".into()],
             }
         );
         assert!(a.idempotency_key.ends_with(":clean@aaaaaaaa1"));
@@ -919,7 +923,8 @@ mod tests {
             a.kind,
             ActionKind::CompleteClean {
                 prs: vec![7, 8],
-                heads: vec!["aaaaaaaa1".into(), "aaaaaaaa1".into()]
+                heads: vec!["aaaaaaaa1".into(), "aaaaaaaa1".into()],
+                repos: vec!["acme/web".into(), "acme/web".into()],
             }
         );
     }
@@ -977,7 +982,8 @@ mod tests {
             a.kind,
             ActionKind::CompleteClean {
                 prs: vec![7, 8],
-                heads: vec!["aaaaaaaa1".into(), "bbbbbbbb2".into()]
+                heads: vec!["aaaaaaaa1".into(), "bbbbbbbb2".into()],
+                repos: vec!["acme/web".into(), "acme/web".into()],
             }
         );
     }

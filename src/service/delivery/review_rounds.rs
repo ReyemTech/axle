@@ -198,6 +198,39 @@ impl DeliveryService {
         }
     }
 
+    /// `request_round` for the replacement of an unanswered request on `head`: claims
+    /// `head` again (`ReviewMark::Rerequest`), then posts. A failed post leaves the earlier
+    /// request's mark as it was.
+    pub async fn rerequest_round(
+        &self,
+        client: &GithubClient,
+        task: &Task,
+        pr: &TaskPr,
+        head: &str,
+        rounds: i64,
+    ) -> Result<Requested, DeliveryError> {
+        let (Some(number), Some(repo)) = (pr.number, RepoRef::parse(&pr.repo)) else {
+            return Ok(Requested::Lost);
+        };
+        let claim = ReviewMarkWrite {
+            task: task.id,
+            number,
+            mark: ReviewMark::Rerequest {
+                head: head.to_string(),
+                rounds,
+            },
+            note: None,
+        };
+        if !self.store.mark_review(&claim).await? {
+            return Ok(Requested::Lost);
+        }
+        let body = format!("@codex review\n\n{REQUEST_MARKER}");
+        match client.post_comment(&repo, number, &body).await {
+            Ok(()) => Ok(Requested::Posted),
+            Err(e) => Ok(Requested::Failed(e)),
+        }
+    }
+
     /// A round is due on `task`'s PR `pr` at the cap: marks it, so the PR never auto-completes
     /// whether or not the cap comment can be posted. Whether it was marked now.
     pub async fn reach_review_cap(&self, task: &Task, pr: &TaskPr) -> Result<bool, DeliveryError> {

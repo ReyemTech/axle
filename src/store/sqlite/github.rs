@@ -524,6 +524,20 @@ impl SqliteStore {
                 .execute(&mut *tx)
                 .await?
             }
+            ReviewMark::Rerequest { head, rounds } => {
+                sqlx::query(
+                    "UPDATE task_prs SET review_requested_head = ?4,
+                            review_rounds = MAX(review_rounds, ?5)
+                      WHERE scope_id = ?1 AND task_id = ?2 AND number = ?3 AND state = 'open' AND head_sha = ?4",
+                )
+                .bind(in_scope)
+                .bind(&task)
+                .bind(w.number)
+                .bind(head)
+                .bind(rounds)
+                .execute(&mut *tx)
+                .await?
+            }
             ReviewMark::Unrequest { head, rounds } => {
                 sqlx::query(
                     "UPDATE task_prs SET review_requested_head = NULL, review_rounds = ?5

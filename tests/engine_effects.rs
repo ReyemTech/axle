@@ -233,7 +233,7 @@ store_matrix!(engine_effect_completes_and_reopens, |store: Arc<
 >| async move {
     let f = fx(store).await;
     let t = f.task().await;
-    let at = [(9, "aaaaaaaa1")];
+    let at = [("acme/web", 9, "aaaaaaaa1")];
     let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
     assert!(matches!(e, Effect::Done(_)), "{e:?}");
     assert_eq!(f.task().await.status, TaskStatus::Delivering);
@@ -568,7 +568,10 @@ store_matrix!(
         let t = f.task().await;
         let e = f
             .delivery
-            .engine_complete_clean(&t, &[(9, "bbbbbbbb2"), (10, "cccccccc3")])
+            .engine_complete_clean(
+                &t,
+                &[("acme/web", 9, "bbbbbbbb2"), ("acme/web", 10, "cccccccc3")],
+            )
             .await
             .unwrap();
         assert!(matches!(e, Effect::Moved(_)), "{e:?}");

@@ -654,6 +654,7 @@ store_matrix!(
                 ActionKind::CompleteClean {
                     prs: vec![9],
                     heads: vec![HEAD.into()],
+                    repos: vec!["acme/web".into()],
                 },
                 completed,
             ),
