@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::compare::{NoteSeen, SHADOW_WINDOW, engine_side, old_side, verdict};
+use super::compare::{CAP_COMMENT, NoteSeen, SHADOW_WINDOW, engine_side, old_side, verdict};
 use super::decide::marks::{PATCH_HASH, REVIEWED_COMMITS, REVIEWED_HEAD};
 use super::decide::{REVIEW_REQUEST_TIMEOUT, RULES, RuleContext, TaskLink, decide};
 use super::execute::{Executor, PrDecisions};
@@ -74,6 +74,21 @@ pub fn virtual_marks(key: &PrKey, pr: &TaskPr, now: time::OffsetDateTime) -> Vec
         });
     }
     out
+}
+
+/// The review-cap comment on `s`'s PR, as the comparator's `CAP_COMMENT` evidence entry.
+fn cap_comment(s: &PrSnapshot, reviewer: &dyn ReviewService) -> Option<NoteSeen> {
+    s.conversation
+        .comments
+        .iter()
+        .filter(|c| reviewer.is_cap_note(&c.body))
+        .map(|c| c.created_at)
+        .min()
+        .map(|at| NoteSeen {
+            subject: CAP_COMMENT.to_string(),
+            body: String::new(),
+            at,
+        })
 }
 
 impl RulePass {
@@ -219,7 +234,16 @@ impl RulePass {
                     .collect();
                 slot.insert(notes);
             }
-            let notes = &notes_of[&task];
+            let mut notes = notes_of[&task].clone();
+            if let Some(snap) = self
+                .store
+                .pr_snapshot(&key)
+                .await?
+                .and_then(|s| PrSnapshot::from_stored(&s).ok())
+            {
+                notes.extend(cap_comment(&snap, &*self.reviewer));
+            }
+            let notes = &notes;
             let o = old_side(
                 rule,
                 &pr.repo,
@@ -322,6 +346,8 @@ impl RulePass {
                 })
             })
             .collect();
+        let mut notes = notes;
+        notes.extend(cap_comment(&snap, &*self.reviewer));
         for rule in RULES {
             let rows = self
                 .store
