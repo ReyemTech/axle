@@ -141,3 +141,12 @@ async fn rate_limit_reads_core() {
         Some("Bearer ghp_test1234")
     );
 }
+
+#[tokio::test]
+async fn reserved_characters_stay_in_the_repo_segment() {
+    let stub = GithubStub::start().await;
+    let _ = TokenVerifier::new(stub.url.clone())
+        .check(&token(), "acme/we b#1", TokenPurpose::Read)
+        .await;
+    assert_eq!(stub.requests()[0].path_and_query, "/repos/acme/we%20b%231");
+}

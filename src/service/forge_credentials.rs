@@ -24,6 +24,9 @@ use crate::store::{
     RepoSelection, Store, StoreError,
 };
 
+/// How many repositories `check_pat` probes at once.
+pub const CHECK_CONCURRENCY: usize = 4;
+
 /// How often installations are read again from GitHub.
 pub const ACCOUNTS_REFRESH: std::time::Duration = std::time::Duration::from_secs(3600);
 
@@ -139,9 +142,13 @@ impl ForgeCredentialService {
             .await?
             .ok_or(ForgeCredentialError::Rejected)?;
         let verifier = TokenVerifier::new(self.resolver.api_url().to_string());
-        let mut checks = Vec::with_capacity(repos.len());
-        for repo in repos {
-            checks.push(verifier.check(&secret, repo, purpose).await);
+        // A few repos at a time, in their order, so many repos stay quick without a burst.
+        let mut checks: Vec<RepoCheck> = Vec::with_capacity(repos.len());
+        for chunk in repos.chunks(CHECK_CONCURRENCY) {
+            let batch = chunk
+                .iter()
+                .map(|repo| verifier.check(&secret, repo, purpose));
+            checks.extend(futures_util::future::join_all(batch).await);
         }
         Ok(TokenCheck {
             login: user.login,

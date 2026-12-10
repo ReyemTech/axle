@@ -62,6 +62,16 @@ pub fn web_url(api_url: &str) -> String {
     }
 }
 
+/// `owner/name` as URL path segments, each percent-encoded, so a name with a reserved
+/// character (`#`, `?`, a space) names that repository and nothing else.
+fn repo_path(repo: &str) -> String {
+    repo.splitn(2, '/')
+        .map(|seg| url::form_urlencoded::byte_serialize(seg.as_bytes()).collect::<String>())
+        .map(|seg| seg.replace('+', "%20"))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// A method, path and the permission the probe stands for.
 struct Probe {
     method: reqwest::Method,
@@ -154,8 +164,10 @@ impl TokenVerifier {
     /// What `token` may do on `repo` for `purpose`. Never fails: problems land in
     /// `error`, refusals in `missing`.
     pub async fn check(&self, token: &SecretToken, repo: &str, purpose: TokenPurpose) -> RepoCheck {
+        let shown = repo.to_string();
+        let repo = &repo_path(repo);
         let mut check = RepoCheck {
-            repo: repo.to_string(),
+            repo: shown,
             visible: false,
             missing: Vec::new(),
             error: None,
@@ -172,6 +184,11 @@ impl TokenVerifier {
             Ok((200..=299, _, body)) => serde_json::from_slice::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|v| v["default_branch"].as_str().map(str::to_string))
+                .map(|b| {
+                    url::form_urlencoded::byte_serialize(b.as_bytes())
+                        .collect::<String>()
+                        .replace('+', "%20")
+                })
                 .unwrap_or_else(|| "main".to_string()),
             Ok((404, _, _)) => {
                 check.error = Some("not visible to this token".into());
@@ -290,5 +307,12 @@ mod tests {
         assert_eq!(web_url("https://api.github.com/"), "https://github.com");
         assert_eq!(web_url("https://ghe.acme.io/api/v3"), "https://ghe.acme.io");
         assert_eq!(web_url("http://127.0.0.1:9000"), "http://127.0.0.1:9000");
+    }
+
+    #[test]
+    fn repo_path_encodes_each_segment() {
+        assert_eq!(repo_path("acme/web"), "acme/web");
+        assert_eq!(repo_path("acme/we b#1"), "acme/we%20b%231");
+        assert_eq!(repo_path("ac?me/x/y"), "ac%3Fme/x%2Fy");
     }
 }

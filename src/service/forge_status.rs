@@ -22,6 +22,10 @@ use crate::delivery::links::RepoRef;
 use crate::service::forge_credentials::{ForgeCredentialError, ForgeCredentialService};
 use crate::store::{ForgeAccount, ForgeCredentialInfo, Store, StoreError};
 
+/// How long one credential's rate-limit read may take before status reports it unknown.
+/// Status reads no repository: sources come from the store, so this is its only wait.
+pub const RATE_LIMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The path GitHub delivers webhooks to on this server (spec call 9).
 pub const WEBHOOK_PATH: &str = "/v1/forge/github/webhook";
 
@@ -308,14 +312,19 @@ pub async fn status(
             None => (None, None),
             Some(label) => {
                 if !limits.contains_key(label) {
-                    let got = match resolver.resolve(&repo, TokenPurpose::Read).await {
-                        Ok(Some(r)) => verifier
-                            .rate_limit(&r.token)
-                            .await
-                            .map_err(|e| e.to_string()),
-                        Ok(None) => Err("no credential".to_string()),
-                        Err(e) => Err(e.to_string()),
+                    let read = async {
+                        match resolver.resolve(&repo, TokenPurpose::Read).await {
+                            Ok(Some(r)) => verifier
+                                .rate_limit(&r.token)
+                                .await
+                                .map_err(|e| e.to_string()),
+                            Ok(None) => Err("no credential".to_string()),
+                            Err(e) => Err(e.to_string()),
+                        }
                     };
+                    let got = tokio::time::timeout(RATE_LIMIT_WAIT, read)
+                        .await
+                        .unwrap_or_else(|_| Err("GitHub did not answer in time".to_string()));
                     limits.insert(label.clone(), got);
                 }
                 match &limits[label] {
