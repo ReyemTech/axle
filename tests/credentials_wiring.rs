@@ -18,7 +18,7 @@ use axle::delivery::seal::{self, SecretKey};
 use axle::http::AppState;
 use axle::store::{
     AccountBinding, AccountStatus, CredentialPurpose, ForgeAccountWrite, ForgeCredentialKind,
-    NewForgeCredential, RepoSelection, Store,
+    ForgeCredentialStatus, NewForgeCredential, RepoSelection, Store,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -352,4 +352,115 @@ async fn merge_credential_error_is_named() {
         other => panic!("{other:?}"),
     }
     assert!(fx.stub.requests().is_empty());
+}
+
+/// A 401 on a cached App installation token drops it: the next request mints again
+/// instead of reusing the revoked token until its refresh margin.
+#[tokio::test]
+async fn app_token_rejected_is_minted_again() {
+    let fx = Fx::new().await;
+    fx.account().await;
+    fx.mint_ok();
+    fx.stub.get(
+        "/repos/acme/web/pulls/1",
+        vec![
+            StubResponse::status(401),
+            StubResponse::ok(json!({ "number": 1 })),
+        ],
+    );
+    let state = fx.state(&app_vars());
+    let creds = state.github.as_ref().unwrap().read.clone();
+    let client = GithubClient::new(
+        fx.stub.url.clone(),
+        creds,
+        fx.store.clone(),
+        fx.clock.clone(),
+    );
+    let mints = || {
+        fx.stub
+            .paths()
+            .iter()
+            .filter(|p| p.ends_with("/access_tokens"))
+            .count()
+    };
+    let err = client
+        .get_fresh::<serde_json::Value>(&web(), "/pulls/1")
+        .await
+        .unwrap_err();
+    assert_eq!(err, GhError::Unauthorized);
+    assert_eq!(mints(), 1);
+    client
+        .get_fresh::<serde_json::Value>(&web(), "/pulls/1")
+        .await
+        .unwrap();
+    assert_eq!(mints(), 2, "the rejected token was dropped");
+}
+
+/// A 401 on a stored token marks it invalid, so the next request names it instead of
+/// sending it again.
+#[tokio::test]
+async fn stored_token_rejected_is_marked_invalid() {
+    let fx = Fx::new().await;
+    let k = SecretKey::from_base64(&key_b64(1)).unwrap();
+    fx.put_pat(&k, CredentialPurpose::Read, "ghp_storedREAD")
+        .await;
+    fx.stub
+        .get("/repos/acme/web/pulls/1", vec![StubResponse::status(401)]);
+    let state = fx
+        .state(&[("AXL_SECRET_KEY", key_b64(1))])
+        .adopt_stored_credentials()
+        .await;
+    let creds = state.github.as_ref().unwrap().read.clone();
+    let client = GithubClient::new(
+        fx.stub.url.clone(),
+        creds,
+        fx.store.clone(),
+        fx.clock.clone(),
+    );
+    let err = client
+        .get_fresh::<serde_json::Value>(&web(), "/pulls/1")
+        .await
+        .unwrap_err();
+    assert_eq!(err, GhError::Unauthorized);
+    let rows = fx.store.list_forge_credentials().await.unwrap();
+    assert_eq!(rows[0].status, ForgeCredentialStatus::Invalid);
+    let sent = fx.stub.requests().len();
+    let err = client
+        .get_fresh::<serde_json::Value>(&web(), "/pulls/1")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        GhError::Credential(CredentialError::Invalid {
+            what: "stored read token …READ".into(),
+            reason: Some("GitHub answered 401".into()),
+        })
+    );
+    assert_eq!(fx.stub.requests().len(), sent, "nothing more is sent");
+}
+
+/// The env token is unchanged by a 401: the next request sends it again.
+#[tokio::test]
+async fn env_token_rejected_is_sent_again() {
+    let fx = Fx::new().await;
+    fx.stub
+        .get("/repos/acme/web/pulls/1", vec![StubResponse::status(401)]);
+    let state = fx.state(&[("AXL_GITHUB_TOKEN", "t0k".into())]);
+    let creds = state.github.as_ref().unwrap().read.clone();
+    let client = GithubClient::new(
+        fx.stub.url.clone(),
+        creds,
+        fx.store.clone(),
+        fx.clock.clone(),
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            client
+                .get_fresh::<serde_json::Value>(&web(), "/pulls/1")
+                .await
+                .unwrap_err(),
+            GhError::Unauthorized
+        );
+    }
+    assert_eq!(fx.stub.requests().len(), 2);
 }
