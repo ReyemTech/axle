@@ -1,6 +1,8 @@
 use super::*;
 use axle::store::{
-    ENGINE_PRUNE_BATCH, NewEngineWork, PrKey, SnapshotWrite, WorkEnd, WorkReason, WorkState,
+    ActionMode, ActionOutcome, DecisionKind, ENGINE_PRUNE_BATCH, EngineActionFilter,
+    EngineActionWrite, EngineMarkWrite, NewEngineWork, PrKey, ShadowDiffFilter, ShadowDiffWrite,
+    ShadowVerdict, SnapshotWrite, WorkEnd, WorkReason, WorkState,
 };
 
 pg_scope_matrix!(
@@ -108,5 +110,95 @@ pg_scope_matrix!(
         assert_eq!(pruned.snapshots, 1);
         assert!(a.pr_snapshot(&key).await.unwrap().is_none());
         assert!(b.pr_snapshot(&key).await.unwrap().is_some());
+    }
+);
+
+pg_scope_matrix!(
+    scope_isolation_engine_decisions,
+    |a: Arc<dyn Store>, b: Arc<dyn Store>| async move {
+        let key = PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/isolated".into(),
+            number: 7,
+        };
+        let task = uuid::Uuid::now_v7();
+        let detail = serde_json::json!({});
+        a.record_engine_action(&EngineActionWrite {
+            key: &key,
+            head_sha: "aaa",
+            rule: "ci_note",
+            task_id: Some(task),
+            decision: DecisionKind::Action,
+            action_kind: Some("note_ci_failing"),
+            idempotency_key: Some("ci_note:k"),
+            reason: "failing",
+            mode: ActionMode::Shadow,
+            outcome: ActionOutcome::Done,
+            error_class: None,
+            credential: None,
+            detail: &detail,
+            now: T0,
+        })
+        .await
+        .unwrap();
+        assert!(
+            a.put_engine_mark(&EngineMarkWrite {
+                key: &key,
+                head_sha: "aaa",
+                rule: "review_round",
+                detail: &detail,
+                now: T0,
+            })
+            .await
+            .unwrap()
+        );
+        a.upsert_shadow_diff(&ShadowDiffWrite {
+            key: &key,
+            head_sha: "aaa",
+            rule: "ci_note",
+            task_id: Some(task),
+            verdict: ShadowVerdict::Match,
+            engine_decision: DecisionKind::Action,
+            engine_reason: "failing",
+            old_reason: "noted",
+            engine_action_id: None,
+            now: T0,
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            b.list_engine_actions(&EngineActionFilter::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            b.latest_engine_actions_for_task(task)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!b.engine_action_done("ci_note:k").await.unwrap());
+        assert!(b.engine_marks(&key).await.unwrap().is_empty());
+        assert!(
+            b.list_shadow_diffs(&ShadowDiffFilter::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(b.shadow_diff_counts().await.unwrap().matches, 0);
+        let pruned = b
+            .prune_engine_log(T0 + Duration::days(365), ENGINE_PRUNE_BATCH)
+            .await
+            .unwrap();
+        assert_eq!((pruned.actions, pruned.shadow_diffs), (0, 0));
+        // A still sees its own.
+        assert_eq!(
+            a.latest_engine_actions_for_task(task).await.unwrap().len(),
+            1
+        );
+        assert_eq!(a.shadow_diff_counts().await.unwrap().matches, 1);
     }
 );

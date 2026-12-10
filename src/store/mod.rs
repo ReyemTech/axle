@@ -1702,14 +1702,40 @@ pub trait Store: Send + Sync {
         host: &str,
         repo_path: &str,
     ) -> StoreResult<Vec<StoredSnapshot>>;
-    /// Deletes up to `batch` `engine_actions` rows with `last_seen_at < before`, and up to
+    /// Deletes up to `batch` `engine_actions` rows with `last_seen_at < before`, up to
     /// `batch` `pr_snapshots` rows with `taken_at < before` (a PR still in flight is re-read
-    /// every reconcile, so only gone or closed PRs age out).
+    /// every reconcile, so only gone or closed PRs age out), and up to `batch`
+    /// `engine_shadow_diffs` rows with `last_seen_at < before`.
     async fn prune_engine_log(
         &self,
         before: OffsetDateTime,
         batch: u32,
     ) -> StoreResult<EnginePruned>;
+    /// Records one decision in one write transaction: when the newest row of (PR, head, rule)
+    /// holds the same decision, action kind, idempotency key, reason, mode, outcome, error
+    /// class and credential, it only moves `last_seen_at` to `now` and adds one to
+    /// `seen_count`; otherwise a new row goes in. Returns the row as stored.
+    async fn record_engine_action(&self, w: &EngineActionWrite<'_>) -> StoreResult<EngineAction>;
+    /// Whether a row with `idempotency_key` has outcome `done`.
+    async fn engine_action_done(&self, idempotency_key: &str) -> StoreResult<bool>;
+    /// Rows matching `f`, newest `last_seen_at` first, at most `f.row_limit()`.
+    async fn list_engine_actions(&self, f: &EngineActionFilter) -> StoreResult<Vec<EngineAction>>;
+    /// The newest row per (PR number, rule) of `task`, ordered by number and rule.
+    async fn latest_engine_actions_for_task(
+        &self,
+        task: uuid::Uuid,
+    ) -> StoreResult<Vec<EngineAction>>;
+    /// Stores a mark; `false` when (PR, head, rule) has one already (it is kept).
+    async fn put_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool>;
+    /// Every mark of the PR, oldest first.
+    async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>>;
+    /// Writes the comparison of (PR, head, rule): a write with the same verdict and both
+    /// reasons moves `last_seen_at` and adds one to `seen_count`; a changed one replaces the
+    /// verdict, decision, reasons and action id and starts `seen_count` at 1 again.
+    async fn upsert_shadow_diff(&self, d: &ShadowDiffWrite<'_>) -> StoreResult<ShadowDiff>;
+    /// Diffs matching `f`, newest `last_seen_at` first, at most `f.row_limit()`.
+    async fn list_shadow_diffs(&self, f: &ShadowDiffFilter) -> StoreResult<Vec<ShadowDiff>>;
+    async fn shadow_diff_counts(&self) -> StoreResult<ShadowCounts>;
 
     // ---- forge accounts and credentials (`store::forge`) ----
 

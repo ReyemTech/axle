@@ -174,4 +174,219 @@ pub struct StoredSnapshot {
 pub struct EnginePruned {
     pub actions: u64,
     pub snapshots: u64,
+    pub shadow_diffs: u64,
+}
+
+/// Defines a stored word enum: `as_str`, `Display` and `FromStr` over the same words.
+macro_rules! stored_word {
+    ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident => $word:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name { $($(#[$vmeta])* $variant),+ }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $word),+ }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = String;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s {
+                    $($word => Ok(Self::$variant),)+
+                    other => Err(format!(concat!("unknown ", stringify!($name), " {:?}"), other)),
+                }
+            }
+        }
+    };
+}
+
+stored_word!(
+    /// Whether a rule decided to act or to skip.
+    DecisionKind { Action => "action", Skip => "skip" }
+);
+
+stored_word!(
+    /// `shadow`: recorded, never sent. `live`: the executor performs it (DE 7/8).
+    ActionMode { Shadow => "shadow", Live => "live" }
+);
+
+stored_word!(
+    /// What happened to a decision. `pending`: decided and not sent (every shadow action).
+    ActionOutcome {
+        Pending => "pending",
+        Done => "done",
+        Failed => "failed",
+        Skipped => "skipped",
+    }
+);
+
+stored_word!(
+    /// How an engine decision compares with what the old poller did.
+    ShadowVerdict {
+        Match => "match",
+        EngineOnly => "engine_only",
+        OldOnly => "old_only",
+    }
+);
+
+/// The most `engine_actions` rows the Engine page lists.
+pub const ENGINE_ACTIONS_LIMIT: u32 = 200;
+/// The most rows one engine log read returns, whatever the caller asks.
+pub const ENGINE_LIST_MAX: u32 = 500;
+
+/// One decision to record (`Store::record_engine_action`). `credential` is a label such as
+/// `env:AXL_GITHUB_MERGE_TOKEN`, never token text.
+#[derive(Debug, Clone)]
+pub struct EngineActionWrite<'a> {
+    pub key: &'a PrKey,
+    pub head_sha: &'a str,
+    pub rule: &'a str,
+    pub task_id: Option<Uuid>,
+    pub decision: DecisionKind,
+    pub action_kind: Option<&'a str>,
+    pub idempotency_key: Option<&'a str>,
+    pub reason: &'a str,
+    pub mode: ActionMode,
+    pub outcome: ActionOutcome,
+    pub error_class: Option<&'a str>,
+    pub credential: Option<&'a str>,
+    pub detail: &'a serde_json::Value,
+    pub now: OffsetDateTime,
+}
+
+/// A row of the engine's decision log: one per (PR, head, rule, decision). A repeat of the
+/// same decision bumps `last_seen_at` and `seen_count`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineAction {
+    pub id: Uuid,
+    pub key: PrKey,
+    pub head_sha: String,
+    pub rule: String,
+    pub task_id: Option<Uuid>,
+    pub decision: DecisionKind,
+    pub action_kind: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub reason: String,
+    pub mode: ActionMode,
+    pub outcome: ActionOutcome,
+    pub error_class: Option<String>,
+    pub credential: Option<String>,
+    pub detail: serde_json::Value,
+    pub first_seen_at: OffsetDateTime,
+    pub last_seen_at: OffsetDateTime,
+    pub seen_count: i64,
+    pub finished_at: Option<OffsetDateTime>,
+}
+
+/// Which `engine_actions` rows to list (`Store::list_engine_actions`); `None` matches any.
+/// `limit` 0 means `ENGINE_ACTIONS_LIMIT`; it is capped at `ENGINE_LIST_MAX`.
+#[derive(Debug, Clone, Default)]
+pub struct EngineActionFilter {
+    pub repo_path: Option<String>,
+    pub number: Option<i64>,
+    pub head_sha: Option<String>,
+    pub rule: Option<String>,
+    pub outcome: Option<ActionOutcome>,
+    pub credential: Option<String>,
+    pub task_id: Option<Uuid>,
+    pub limit: u32,
+}
+
+impl EngineActionFilter {
+    /// The row cap a backend applies.
+    pub fn row_limit(&self) -> i64 {
+        i64::from(match self.limit {
+            0 => ENGINE_ACTIONS_LIMIT,
+            n => n.min(ENGINE_LIST_MAX),
+        })
+    }
+}
+
+/// A mark to store (`Store::put_engine_mark`): something Axle did that the forge cannot
+/// give back, keyed by (PR, head, rule).
+#[derive(Debug, Clone)]
+pub struct EngineMarkWrite<'a> {
+    pub key: &'a PrKey,
+    pub head_sha: &'a str,
+    pub rule: &'a str,
+    pub detail: &'a serde_json::Value,
+    pub now: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineMark {
+    pub key: PrKey,
+    pub head_sha: String,
+    pub rule: String,
+    pub detail: serde_json::Value,
+    pub created_at: OffsetDateTime,
+}
+
+/// One comparison to store (`Store::upsert_shadow_diff`).
+#[derive(Debug, Clone)]
+pub struct ShadowDiffWrite<'a> {
+    pub key: &'a PrKey,
+    pub head_sha: &'a str,
+    pub rule: &'a str,
+    pub task_id: Option<Uuid>,
+    pub verdict: ShadowVerdict,
+    pub engine_decision: DecisionKind,
+    pub engine_reason: &'a str,
+    pub old_reason: &'a str,
+    pub engine_action_id: Option<Uuid>,
+    pub now: OffsetDateTime,
+}
+
+/// The comparison of one (PR, head, rule).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadowDiff {
+    pub id: Uuid,
+    pub key: PrKey,
+    pub head_sha: String,
+    pub rule: String,
+    pub task_id: Option<Uuid>,
+    pub verdict: ShadowVerdict,
+    pub engine_decision: DecisionKind,
+    pub engine_reason: String,
+    pub old_reason: String,
+    pub engine_action_id: Option<Uuid>,
+    pub first_seen_at: OffsetDateTime,
+    pub last_seen_at: OffsetDateTime,
+    pub seen_count: i64,
+}
+
+/// Which shadow diffs to list (`Store::list_shadow_diffs`); `limit` as in
+/// `EngineActionFilter`.
+#[derive(Debug, Clone, Default)]
+pub struct ShadowDiffFilter {
+    pub verdict: Option<ShadowVerdict>,
+    pub repo_path: Option<String>,
+    pub rule: Option<String>,
+    pub limit: u32,
+}
+
+impl ShadowDiffFilter {
+    pub fn row_limit(&self) -> i64 {
+        i64::from(match self.limit {
+            0 => ENGINE_ACTIONS_LIMIT,
+            n => n.min(ENGINE_LIST_MAX),
+        })
+    }
+}
+
+/// Shadow diffs by verdict.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShadowCounts {
+    pub matches: i64,
+    pub engine_only: i64,
+    pub old_only: i64,
 }

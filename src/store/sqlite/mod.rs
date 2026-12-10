@@ -1696,6 +1696,57 @@ impl Store for SqliteStore {
         SqliteStore::prune_engine_log(self, before, batch).await
     }
 
+    async fn record_engine_action(
+        &self,
+        w: &super::EngineActionWrite<'_>,
+    ) -> StoreResult<super::EngineAction> {
+        SqliteStore::record_engine_action(self, w).await
+    }
+
+    async fn engine_action_done(&self, idempotency_key: &str) -> StoreResult<bool> {
+        SqliteStore::engine_action_done(self, idempotency_key).await
+    }
+
+    async fn list_engine_actions(
+        &self,
+        f: &super::EngineActionFilter,
+    ) -> StoreResult<Vec<super::EngineAction>> {
+        SqliteStore::list_engine_actions(self, f).await
+    }
+
+    async fn latest_engine_actions_for_task(
+        &self,
+        task: uuid::Uuid,
+    ) -> StoreResult<Vec<super::EngineAction>> {
+        SqliteStore::latest_engine_actions_for_task(self, task).await
+    }
+
+    async fn put_engine_mark(&self, m: &super::EngineMarkWrite<'_>) -> StoreResult<bool> {
+        SqliteStore::put_engine_mark(self, m).await
+    }
+
+    async fn engine_marks(&self, key: &super::PrKey) -> StoreResult<Vec<super::EngineMark>> {
+        SqliteStore::engine_marks(self, key).await
+    }
+
+    async fn upsert_shadow_diff(
+        &self,
+        d: &super::ShadowDiffWrite<'_>,
+    ) -> StoreResult<super::ShadowDiff> {
+        SqliteStore::upsert_shadow_diff(self, d).await
+    }
+
+    async fn list_shadow_diffs(
+        &self,
+        f: &super::ShadowDiffFilter,
+    ) -> StoreResult<Vec<super::ShadowDiff>> {
+        SqliteStore::list_shadow_diffs(self, f).await
+    }
+
+    async fn shadow_diff_counts(&self) -> StoreResult<super::ShadowCounts> {
+        SqliteStore::shadow_diff_counts(self).await
+    }
+
     async fn put_forge_credential(
         &self,
         c: &super::NewForgeCredential<'_>,

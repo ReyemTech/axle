@@ -8,11 +8,14 @@ mod common;
 use std::sync::Arc;
 
 use axle::store::{
-    ENGINE_PRUNE_BATCH, EnginePruned, EngineWork, NewEngineWork, PrKey, SnapshotWrite, Store,
+    ActionMode, ActionOutcome, DecisionKind, ENGINE_PRUNE_BATCH, EngineActionFilter,
+    EngineActionWrite, EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey,
+    ShadowCounts, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, SnapshotWrite, Store,
     StoredSnapshot, WorkEnd, WorkReason, WorkState,
 };
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
 const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
 const LEASE: Duration = Duration::minutes(5);
@@ -357,7 +360,8 @@ store_matrix!(
             pruned,
             EnginePruned {
                 actions: 0,
-                snapshots: 1
+                snapshots: 1,
+                shadow_diffs: 0,
             }
         );
         assert!(store.pr_snapshot(&key(1)).await.unwrap().is_none());
@@ -409,4 +413,430 @@ store_matrix!(next_due_is_the_earliest_claimable, |store: Arc<
             .unwrap()
     );
     assert_eq!(store.next_engine_work_due().await.unwrap(), Some(retry_at));
+});
+
+// ---------------------------------------------------------------- decisions (DE 3/8)
+
+fn on_repo(repo: &str, number: i64) -> PrKey {
+    PrKey {
+        repo_path: repo.into(),
+        ..key(number)
+    }
+}
+
+struct Act<'a> {
+    key: &'a PrKey,
+    head: &'a str,
+    rule: &'a str,
+    task: Option<Uuid>,
+    decision: DecisionKind,
+    reason: &'a str,
+    outcome: ActionOutcome,
+    credential: Option<&'a str>,
+    idem: Option<&'a str>,
+}
+
+impl<'a> Act<'a> {
+    fn new(key: &'a PrKey, rule: &'a str, reason: &'a str) -> Self {
+        Self {
+            key,
+            head: "aaa",
+            rule,
+            task: None,
+            decision: DecisionKind::Skip,
+            reason,
+            outcome: ActionOutcome::Skipped,
+            credential: None,
+            idem: None,
+        }
+    }
+}
+
+async fn record(
+    store: &Arc<dyn Store>,
+    a: &Act<'_>,
+    now: OffsetDateTime,
+) -> axle::store::EngineAction {
+    let detail = serde_json::json!({});
+    store
+        .record_engine_action(&EngineActionWrite {
+            key: a.key,
+            head_sha: a.head,
+            rule: a.rule,
+            task_id: a.task,
+            decision: a.decision,
+            action_kind: (a.decision == DecisionKind::Action).then_some("note_ci_failing"),
+            idempotency_key: a.idem,
+            reason: a.reason,
+            mode: ActionMode::Shadow,
+            outcome: a.outcome,
+            error_class: None,
+            credential: a.credential,
+            detail: &detail,
+            now,
+        })
+        .await
+        .unwrap()
+}
+
+store_matrix!(record_engine_action_repeats_bump_count, |store: Arc<
+    dyn Store,
+>| async move {
+    let k = key(7);
+    let a = Act::new(&k, "ci_note", "CI is passing on head aaa");
+    let first = record(&store, &a, T0).await;
+    assert_eq!(first.seen_count, 1);
+    assert_eq!(first.finished_at, Some(T0));
+    let again = record(&store, &a, T0 + Duration::minutes(1)).await;
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.seen_count, 2);
+    assert_eq!(again.first_seen_at, T0);
+    assert_eq!(again.last_seen_at, T0 + Duration::minutes(1));
+
+    let changed = Act::new(&k, "ci_note", "CI is failing on head aaa");
+    let other = record(&store, &changed, T0 + Duration::minutes(2)).await;
+    assert_ne!(other.id, first.id);
+    assert_eq!(other.seen_count, 1);
+    // Back to the first decision: a new row, since the newest row differs.
+    let back = record(&store, &a, T0 + Duration::minutes(3)).await;
+    assert_ne!(back.id, first.id);
+    let all = store
+        .list_engine_actions(&EngineActionFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].id, back.id, "newest last_seen_at first");
+});
+
+store_matrix!(engine_action_pending_has_no_finish, |store: Arc<
+    dyn Store,
+>| async move {
+    let k = key(7);
+    let mut a = Act::new(&k, "ci_note", "would note");
+    a.decision = DecisionKind::Action;
+    a.outcome = ActionOutcome::Pending;
+    let row = record(&store, &a, T0).await;
+    assert_eq!(row.finished_at, None);
+    assert_eq!(row.decision, DecisionKind::Action);
+    assert_eq!(row.action_kind.as_deref(), Some("note_ci_failing"));
+    assert_eq!(row.mode, ActionMode::Shadow);
+});
+
+store_matrix!(engine_action_filters, |store: Arc<dyn Store>| async move {
+    let web = on_repo("acme/web", 1);
+    let api = on_repo("acme/api", 2);
+    let task = Uuid::now_v7();
+    let mut a = Act::new(&web, "ci_note", "r1");
+    a.task = Some(task);
+    a.credential = Some("env:AXL_GITHUB_MERGE_TOKEN");
+    record(&store, &a, T0).await;
+    let mut b = Act::new(&api, "review_round", "r2");
+    b.decision = DecisionKind::Action;
+    b.outcome = ActionOutcome::Pending;
+    b.head = "bbb";
+    record(&store, &b, T0).await;
+    let list = |f: EngineActionFilter| {
+        let store = store.clone();
+        async move { store.list_engine_actions(&f).await.unwrap() }
+    };
+    let only = |rows: Vec<axle::store::EngineAction>| {
+        rows.into_iter()
+            .map(|r| r.key.repo_path)
+            .collect::<Vec<_>>()
+    };
+    let web_only = vec!["acme/web".to_string()];
+    let api_only = vec!["acme/api".to_string()];
+    assert_eq!(
+        only(
+            list(EngineActionFilter {
+                repo_path: Some("acme/web".into()),
+                ..Default::default()
+            })
+            .await
+        ),
+        web_only
+    );
+    assert_eq!(
+        only(
+            list(EngineActionFilter {
+                number: Some(2),
+                ..Default::default()
+            })
+            .await
+        ),
+        api_only
+    );
+    assert_eq!(
+        only(
+            list(EngineActionFilter {
+                head_sha: Some("bbb".into()),
+                ..Default::default()
+            })
+            .await
+        ),
+        api_only
+    );
+    assert_eq!(
+        only(
+            list(EngineActionFilter {
+                rule: Some("ci_note".into()),
+                ..Default::default()
+            })
+            .await
+        ),
+        web_only
+    );
+    assert_eq!(
+        only(
+            list(EngineActionFilter {
+                outcome: Some(ActionOutcome::Pending),
+                ..Default::default()
+            })
+            .await
+        ),
+        api_only
+    );
+    assert_eq!(
+        only(
+            list(EngineActionFilter {
+                credential: Some("env:AXL_GITHUB_MERGE_TOKEN".into()),
+                ..Default::default()
+            })
+            .await
+        ),
+        web_only
+    );
+    assert_eq!(
+        only(
+            list(EngineActionFilter {
+                task_id: Some(task),
+                ..Default::default()
+            })
+            .await
+        ),
+        web_only
+    );
+    assert_eq!(
+        list(EngineActionFilter {
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .len(),
+        1
+    );
+});
+
+store_matrix!(latest_engine_actions_for_task_one_per_rule, |store: Arc<
+    dyn Store,
+>| async move {
+    let k = key(7);
+    let task = Uuid::now_v7();
+    let mut old = Act::new(&k, "ci_note", "old");
+    old.task = Some(task);
+    record(&store, &old, T0).await;
+    let mut new = Act::new(&k, "ci_note", "new");
+    new.task = Some(task);
+    record(&store, &new, T0 + Duration::minutes(1)).await;
+    let mut rr = Act::new(&k, "review_round", "rr");
+    rr.task = Some(task);
+    record(&store, &rr, T0).await;
+    let mut other = Act::new(&k, "ci_note", "other task");
+    other.task = Some(Uuid::now_v7());
+    record(&store, &other, T0 + Duration::minutes(5)).await;
+
+    let rows = store.latest_engine_actions_for_task(task).await.unwrap();
+    let got: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|r| (r.rule.as_str(), r.reason.as_str()))
+        .collect();
+    assert_eq!(got, [("ci_note", "new"), ("review_round", "rr")]);
+});
+
+store_matrix!(
+    engine_action_done_by_key,
+    |store: Arc<dyn Store>| async move {
+        let k = key(7);
+        let mut a = Act::new(&k, "ci_note", "would note");
+        a.decision = DecisionKind::Action;
+        a.outcome = ActionOutcome::Pending;
+        a.idem = Some("ci_note:acme/web#7@aaa");
+        record(&store, &a, T0).await;
+        assert!(
+            !store
+                .engine_action_done("ci_note:acme/web#7@aaa")
+                .await
+                .unwrap()
+        );
+        a.outcome = ActionOutcome::Done;
+        record(&store, &a, T0).await;
+        assert!(
+            store
+                .engine_action_done("ci_note:acme/web#7@aaa")
+                .await
+                .unwrap()
+        );
+        assert!(!store.engine_action_done("other").await.unwrap());
+    }
+);
+
+store_matrix!(
+    engine_marks_put_once_and_list,
+    |store: Arc<dyn Store>| async move {
+        let k = key(7);
+        let d1 = serde_json::json!({"requested_head": "aaa"});
+        let d2 = serde_json::json!({"other": 1});
+        let mark = |head: &'static str, detail: &'static serde_json::Value, at| EngineMarkWrite {
+            key: &k,
+            head_sha: head,
+            rule: "review_round",
+            detail,
+            now: at,
+        };
+        let d1: &'static serde_json::Value = Box::leak(Box::new(d1));
+        let d2: &'static serde_json::Value = Box::leak(Box::new(d2));
+        assert!(store.put_engine_mark(&mark("aaa", d1, T0)).await.unwrap());
+        assert!(
+            !store.put_engine_mark(&mark("aaa", d2, T0)).await.unwrap(),
+            "kept"
+        );
+        assert!(
+            store
+                .put_engine_mark(&mark("bbb", d2, T0 + Duration::minutes(1)))
+                .await
+                .unwrap()
+        );
+        let marks = store.engine_marks(&k).await.unwrap();
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0].head_sha, "aaa");
+        assert_eq!(marks[0].detail, *d1);
+        assert!(store.engine_marks(&key(8)).await.unwrap().is_empty());
+    }
+);
+
+fn diff<'a>(
+    k: &'a PrKey,
+    verdict: ShadowVerdict,
+    engine: &'a str,
+    now: OffsetDateTime,
+) -> ShadowDiffWrite<'a> {
+    ShadowDiffWrite {
+        key: k,
+        head_sha: "aaa",
+        rule: "ci_note",
+        task_id: None,
+        verdict,
+        engine_decision: DecisionKind::Action,
+        engine_reason: engine,
+        old_reason: "no note",
+        engine_action_id: None,
+        now,
+    }
+}
+
+store_matrix!(
+    shadow_diff_upsert_and_counts,
+    |store: Arc<dyn Store>| async move {
+        let k = key(7);
+        let first = store
+            .upsert_shadow_diff(&diff(&k, ShadowVerdict::EngineOnly, "failing", T0))
+            .await
+            .unwrap();
+        assert_eq!(first.seen_count, 1);
+        let again = store
+            .upsert_shadow_diff(&diff(
+                &k,
+                ShadowVerdict::EngineOnly,
+                "failing",
+                T0 + Duration::minutes(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!((again.id, again.seen_count), (first.id, 2));
+        let changed = store
+            .upsert_shadow_diff(&diff(
+                &k,
+                ShadowVerdict::Match,
+                "failing",
+                T0 + Duration::minutes(2),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(changed.id, first.id);
+        assert_eq!(changed.seen_count, 1);
+        assert_eq!(changed.verdict, ShadowVerdict::Match);
+        assert_eq!(changed.first_seen_at, T0);
+        assert_eq!(changed.last_seen_at, T0 + Duration::minutes(2));
+        let k2 = key(8);
+        store
+            .upsert_shadow_diff(&diff(&k2, ShadowVerdict::OldOnly, "skip", T0))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.shadow_diff_counts().await.unwrap(),
+            ShadowCounts {
+                matches: 1,
+                engine_only: 0,
+                old_only: 1
+            }
+        );
+        let olds = store
+            .list_shadow_diffs(&ShadowDiffFilter {
+                verdict: Some(ShadowVerdict::OldOnly),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(olds.len(), 1);
+        assert_eq!(olds[0].key.number, 8);
+        assert_eq!(
+            store
+                .list_shadow_diffs(&ShadowDiffFilter::default())
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+);
+
+store_matrix!(prune_engine_log_prunes_shadow_diffs, |store: Arc<
+    dyn Store,
+>| async move {
+    let (k1, k2) = (key(1), key(2));
+    store
+        .upsert_shadow_diff(&diff(&k1, ShadowVerdict::Match, "x", T0))
+        .await
+        .unwrap();
+    store
+        .upsert_shadow_diff(&diff(
+            &k2,
+            ShadowVerdict::Match,
+            "x",
+            T0 + Duration::days(40),
+        ))
+        .await
+        .unwrap();
+    let a = Act::new(&k1, "ci_note", "old");
+    record(&store, &a, T0).await;
+    let pruned = store
+        .prune_engine_log(T0 + Duration::days(30), ENGINE_PRUNE_BATCH)
+        .await
+        .unwrap();
+    assert_eq!(
+        pruned,
+        EnginePruned {
+            actions: 1,
+            snapshots: 0,
+            shadow_diffs: 1
+        }
+    );
+    assert_eq!(
+        store
+            .list_shadow_diffs(&ShadowDiffFilter::default())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 });

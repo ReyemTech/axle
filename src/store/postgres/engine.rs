@@ -6,8 +6,9 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::store::{
-    EnginePruned, EngineWork, NewEngineWork, PrKey, SnapshotWrite, StoreResult, StoredSnapshot,
-    WorkEnd,
+    ActionOutcome, EngineAction, EngineActionFilter, EngineActionWrite, EngineMark,
+    EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey, ShadowCounts, ShadowDiff,
+    ShadowDiffFilter, ShadowDiffWrite, SnapshotWrite, StoreResult, StoredSnapshot, WorkEnd,
 };
 
 use super::PostgresStore;
@@ -350,7 +351,371 @@ impl PostgresStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        let shadow_diffs = sqlx::query(
+            "DELETE FROM engine_shadow_diffs WHERE ctid IN (
+                 SELECT ctid FROM engine_shadow_diffs
+                  WHERE scope_id = axl_current_scope() AND last_seen_at < $1 LIMIT $2)",
+        )
+        .bind(before)
+        .bind(batch)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         tx.commit().await?;
-        Ok(EnginePruned { actions, snapshots })
+        Ok(EnginePruned {
+            actions,
+            snapshots,
+            shadow_diffs,
+        })
+    }
+}
+
+macro_rules! action_cols {
+    () => {
+        "id, forge, host, repo_path, number, head_sha, rule, task_id, decision, action_kind, \
+         idempotency_key, reason, mode, outcome, error_class, credential, detail, \
+         first_seen_at, last_seen_at, seen_count, finished_at"
+    };
+}
+
+fn key_from(r: &PgRow) -> StoreResult<PrKey> {
+    Ok(PrKey {
+        forge: r.try_get("forge")?,
+        host: r.try_get("host")?,
+        repo_path: r.try_get("repo_path")?,
+        number: r.try_get("number")?,
+    })
+}
+
+fn action_from(r: &PgRow) -> StoreResult<EngineAction> {
+    Ok(EngineAction {
+        id: r.try_get("id")?,
+        key: key_from(r)?,
+        head_sha: r.try_get("head_sha")?,
+        rule: r.try_get("rule")?,
+        task_id: r.try_get("task_id")?,
+        decision: parse_text(r.try_get("decision")?)?,
+        action_kind: r.try_get("action_kind")?,
+        idempotency_key: r.try_get("idempotency_key")?,
+        reason: r.try_get("reason")?,
+        mode: parse_text(r.try_get("mode")?)?,
+        outcome: parse_text(r.try_get("outcome")?)?,
+        error_class: r.try_get("error_class")?,
+        credential: r.try_get("credential")?,
+        detail: r.try_get("detail")?,
+        first_seen_at: r.try_get("first_seen_at")?,
+        last_seen_at: r.try_get("last_seen_at")?,
+        seen_count: i64::from(r.try_get::<i32, _>("seen_count")?),
+        finished_at: r.try_get("finished_at")?,
+    })
+}
+
+macro_rules! diff_cols {
+    () => {
+        "id, forge, host, repo_path, number, head_sha, rule, task_id, verdict, \
+         engine_decision, engine_reason, old_reason, engine_action_id, first_seen_at, \
+         last_seen_at, seen_count"
+    };
+}
+
+fn diff_from(r: &PgRow) -> StoreResult<ShadowDiff> {
+    Ok(ShadowDiff {
+        id: r.try_get("id")?,
+        key: key_from(r)?,
+        head_sha: r.try_get("head_sha")?,
+        rule: r.try_get("rule")?,
+        task_id: r.try_get("task_id")?,
+        verdict: parse_text(r.try_get("verdict")?)?,
+        engine_decision: parse_text(r.try_get("engine_decision")?)?,
+        engine_reason: r.try_get("engine_reason")?,
+        old_reason: r.try_get("old_reason")?,
+        engine_action_id: r.try_get("engine_action_id")?,
+        first_seen_at: r.try_get("first_seen_at")?,
+        last_seen_at: r.try_get("last_seen_at")?,
+        seen_count: i64::from(r.try_get::<i32, _>("seen_count")?),
+    })
+}
+
+impl PostgresStore {
+    pub(super) async fn record_engine_action(
+        &self,
+        w: &EngineActionWrite<'_>,
+    ) -> StoreResult<EngineAction> {
+        let mut tx = begin(&self.db).await?;
+        // One writer per (PR, head, rule) at a time, so the newest-row check and the change
+        // see one state.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(format!(
+                "engine_actions/{}/{}/{}/{}/{}/{}",
+                w.key.forge, w.key.host, w.key.repo_path, w.key.number, w.head_sha, w.rule
+            ))
+            .execute(&mut *tx)
+            .await?;
+        let bumped = sqlx::query(concat!(
+            "UPDATE engine_actions
+                SET last_seen_at = $13, seen_count = seen_count + 1
+              WHERE id = (
+                    SELECT e.id FROM engine_actions e
+                     WHERE e.forge = $1 AND e.host = $2 AND e.repo_path = $3
+                       AND e.number = $4 AND e.head_sha = $5 AND e.rule = $6
+                     ORDER BY e.first_seen_at DESC, e.id DESC LIMIT 1)
+                AND decision = $7 AND action_kind IS NOT DISTINCT FROM $8
+                AND idempotency_key IS NOT DISTINCT FROM $9 AND reason = $10 AND mode = $11
+                AND outcome = $12 AND error_class IS NOT DISTINCT FROM $14
+                AND credential IS NOT DISTINCT FROM $15
+             RETURNING ",
+            action_cols!()
+        ))
+        .bind(&w.key.forge)
+        .bind(&w.key.host)
+        .bind(&w.key.repo_path)
+        .bind(w.key.number)
+        .bind(w.head_sha)
+        .bind(w.rule)
+        .bind(w.decision.as_str())
+        .bind(w.action_kind)
+        .bind(w.idempotency_key)
+        .bind(w.reason)
+        .bind(w.mode.as_str())
+        .bind(w.outcome.as_str())
+        .bind(w.now)
+        .bind(w.error_class)
+        .bind(w.credential)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let row = match bumped {
+            Some(row) => row,
+            None => {
+                let finished = (w.outcome != ActionOutcome::Pending).then_some(w.now);
+                sqlx::query(concat!(
+                    "INSERT INTO engine_actions
+                         (id, forge, host, repo_path, number, head_sha, rule, task_id,
+                          decision, action_kind, idempotency_key, reason, mode, outcome,
+                          error_class, credential, detail, first_seen_at, last_seen_at,
+                          seen_count, finished_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                             $15, $16, $17, $18, $18, 1, $19)
+                     RETURNING ",
+                    action_cols!()
+                ))
+                .bind(Uuid::now_v7())
+                .bind(&w.key.forge)
+                .bind(&w.key.host)
+                .bind(&w.key.repo_path)
+                .bind(w.key.number)
+                .bind(w.head_sha)
+                .bind(w.rule)
+                .bind(w.task_id)
+                .bind(w.decision.as_str())
+                .bind(w.action_kind)
+                .bind(w.idempotency_key)
+                .bind(w.reason)
+                .bind(w.mode.as_str())
+                .bind(w.outcome.as_str())
+                .bind(w.error_class)
+                .bind(w.credential)
+                .bind(w.detail)
+                .bind(w.now)
+                .bind(finished)
+                .fetch_one(&mut *tx)
+                .await?
+            }
+        };
+        tx.commit().await?;
+        action_from(&row)
+    }
+
+    pub(super) async fn engine_action_done(&self, idempotency_key: &str) -> StoreResult<bool> {
+        let found: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM engine_actions
+                             WHERE idempotency_key = $1 AND outcome = 'done')",
+        )
+        .bind(idempotency_key)
+        .fetch_one(&mut *self.db.read().await?)
+        .await?;
+        Ok(found)
+    }
+
+    pub(super) async fn list_engine_actions(
+        &self,
+        f: &EngineActionFilter,
+    ) -> StoreResult<Vec<EngineAction>> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            action_cols!(),
+            " FROM engine_actions
+              WHERE ($1::text IS NULL OR repo_path = $1) AND ($2::bigint IS NULL OR number = $2)
+                AND ($3::text IS NULL OR head_sha = $3) AND ($4::text IS NULL OR rule = $4)
+                AND ($5::text IS NULL OR outcome = $5) AND ($6::text IS NULL OR credential = $6)
+                AND ($7::uuid IS NULL OR task_id = $7)
+              ORDER BY last_seen_at DESC, id DESC
+              LIMIT $8"
+        ))
+        .bind(f.repo_path.as_deref())
+        .bind(f.number)
+        .bind(f.head_sha.as_deref())
+        .bind(f.rule.as_deref())
+        .bind(f.outcome.map(ActionOutcome::as_str))
+        .bind(f.credential.as_deref())
+        .bind(f.task_id)
+        .bind(f.row_limit())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(action_from).collect()
+    }
+
+    pub(super) async fn latest_engine_actions_for_task(
+        &self,
+        task: Uuid,
+    ) -> StoreResult<Vec<EngineAction>> {
+        let rows = sqlx::query(concat!(
+            "SELECT DISTINCT ON (number, rule) ",
+            action_cols!(),
+            " FROM engine_actions
+              WHERE task_id = $1
+              ORDER BY number, rule, last_seen_at DESC, id DESC"
+        ))
+        .bind(task)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(action_from).collect()
+    }
+
+    pub(super) async fn put_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let n = sqlx::query(
+            "INSERT INTO engine_marks
+                 (id, forge, host, repo_path, number, head_sha, rule, detail, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (scope_id, forge, host, repo_path, number, head_sha, rule) DO NOTHING",
+        )
+        .bind(Uuid::now_v7())
+        .bind(&m.key.forge)
+        .bind(&m.key.host)
+        .bind(&m.key.repo_path)
+        .bind(m.key.number)
+        .bind(m.head_sha)
+        .bind(m.rule)
+        .bind(m.detail)
+        .bind(m.now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
+    pub(super) async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>> {
+        let rows = sqlx::query(
+            "SELECT forge, host, repo_path, number, head_sha, rule, detail, created_at
+               FROM engine_marks
+              WHERE forge = $1 AND host = $2 AND repo_path = $3 AND number = $4
+              ORDER BY created_at, id",
+        )
+        .bind(&key.forge)
+        .bind(&key.host)
+        .bind(&key.repo_path)
+        .bind(key.number)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(EngineMark {
+                    key: key_from(r)?,
+                    head_sha: r.try_get("head_sha")?,
+                    rule: r.try_get("rule")?,
+                    detail: r.try_get("detail")?,
+                    created_at: r.try_get("created_at")?,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn upsert_shadow_diff(
+        &self,
+        d: &ShadowDiffWrite<'_>,
+    ) -> StoreResult<ShadowDiff> {
+        let mut tx = begin(&self.db).await?;
+        // One upsert: the `CASE` is the rule. The same comparison only counts; a changed one
+        // replaces the row's verdict and reasons and starts counting again.
+        let row = sqlx::query(concat!(
+            "INSERT INTO engine_shadow_diffs
+                 (id, forge, host, repo_path, number, head_sha, rule, task_id, verdict,
+                  engine_decision, engine_reason, old_reason, engine_action_id, first_seen_at,
+                  last_seen_at, seen_count)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14, 1)
+             ON CONFLICT (scope_id, forge, host, repo_path, number, head_sha, rule) DO UPDATE SET
+                 seen_count = CASE
+                     WHEN engine_shadow_diffs.verdict = excluded.verdict
+                      AND engine_shadow_diffs.engine_reason = excluded.engine_reason
+                      AND engine_shadow_diffs.old_reason = excluded.old_reason
+                     THEN engine_shadow_diffs.seen_count + 1 ELSE 1 END,
+                 verdict = excluded.verdict,
+                 engine_decision = excluded.engine_decision,
+                 engine_reason = excluded.engine_reason,
+                 old_reason = excluded.old_reason,
+                 engine_action_id = excluded.engine_action_id,
+                 task_id = COALESCE(excluded.task_id, engine_shadow_diffs.task_id),
+                 last_seen_at = excluded.last_seen_at
+             RETURNING ",
+            diff_cols!()
+        ))
+        .bind(Uuid::now_v7())
+        .bind(&d.key.forge)
+        .bind(&d.key.host)
+        .bind(&d.key.repo_path)
+        .bind(d.key.number)
+        .bind(d.head_sha)
+        .bind(d.rule)
+        .bind(d.task_id)
+        .bind(d.verdict.as_str())
+        .bind(d.engine_decision.as_str())
+        .bind(d.engine_reason)
+        .bind(d.old_reason)
+        .bind(d.engine_action_id)
+        .bind(d.now)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        diff_from(&row)
+    }
+
+    pub(super) async fn list_shadow_diffs(
+        &self,
+        f: &ShadowDiffFilter,
+    ) -> StoreResult<Vec<ShadowDiff>> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            diff_cols!(),
+            " FROM engine_shadow_diffs
+              WHERE ($1::text IS NULL OR verdict = $1) AND ($2::text IS NULL OR repo_path = $2)
+                AND ($3::text IS NULL OR rule = $3)
+              ORDER BY last_seen_at DESC, id DESC
+              LIMIT $4"
+        ))
+        .bind(f.verdict.map(|v| v.as_str()))
+        .bind(f.repo_path.as_deref())
+        .bind(f.rule.as_deref())
+        .bind(f.row_limit())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(diff_from).collect()
+    }
+
+    pub(super) async fn shadow_diff_counts(&self) -> StoreResult<ShadowCounts> {
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT verdict, COUNT(*) FROM engine_shadow_diffs GROUP BY verdict")
+                .fetch_all(&mut *self.db.read().await?)
+                .await?;
+        let mut c = ShadowCounts::default();
+        for (verdict, n) in rows {
+            match verdict.as_str() {
+                "match" => c.matches = n,
+                "engine_only" => c.engine_only = n,
+                "old_only" => c.old_only = n,
+                _ => {}
+            }
+        }
+        Ok(c)
     }
 }

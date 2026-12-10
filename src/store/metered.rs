@@ -2153,6 +2153,60 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn record_engine_action(&self, w: &EngineActionWrite<'_>) -> StoreResult<EngineAction> {
+        self.timed("record_engine_action", self.inner.record_engine_action(w))
+            .await
+    }
+
+    async fn engine_action_done(&self, idempotency_key: &str) -> StoreResult<bool> {
+        self.timed(
+            "engine_action_done",
+            self.inner.engine_action_done(idempotency_key),
+        )
+        .await
+    }
+
+    async fn list_engine_actions(&self, f: &EngineActionFilter) -> StoreResult<Vec<EngineAction>> {
+        self.timed("list_engine_actions", self.inner.list_engine_actions(f))
+            .await
+    }
+
+    async fn latest_engine_actions_for_task(
+        &self,
+        task: uuid::Uuid,
+    ) -> StoreResult<Vec<EngineAction>> {
+        self.timed(
+            "latest_engine_actions_for_task",
+            self.inner.latest_engine_actions_for_task(task),
+        )
+        .await
+    }
+
+    async fn put_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool> {
+        self.timed("put_engine_mark", self.inner.put_engine_mark(m))
+            .await
+    }
+
+    async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>> {
+        self.timed("engine_marks", self.inner.engine_marks(key))
+            .await
+    }
+
+    async fn upsert_shadow_diff(&self, d: &ShadowDiffWrite<'_>) -> StoreResult<ShadowDiff> {
+        self.timed("upsert_shadow_diff", self.inner.upsert_shadow_diff(d))
+            .await
+    }
+
+    async fn list_shadow_diffs(&self, f: &ShadowDiffFilter) -> StoreResult<Vec<ShadowDiff>> {
+        self.timed("list_shadow_diffs", self.inner.list_shadow_diffs(f))
+            .await
+    }
+
+    async fn shadow_diff_counts(&self) -> StoreResult<ShadowCounts> {
+        self.timed("shadow_diff_counts", self.inner.shadow_diff_counts())
+            .await
+    }
+
     async fn put_forge_credential(
         &self,
         c: &NewForgeCredential<'_>,

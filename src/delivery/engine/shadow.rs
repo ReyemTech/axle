@@ -142,8 +142,9 @@ impl ShadowEngine {
                 .await?;
             total.actions += p.actions;
             total.snapshots += p.snapshots;
+            total.shadow_diffs += p.shadow_diffs;
             let batch = u64::from(ENGINE_PRUNE_BATCH);
-            if p.actions < batch && p.snapshots < batch {
+            if p.actions < batch && p.snapshots < batch && p.shadow_diffs < batch {
                 return Ok(total);
             }
         }
