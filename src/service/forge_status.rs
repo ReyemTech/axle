@@ -261,7 +261,7 @@ async fn lane(
     purpose: TokenPurpose,
     accounts: &[ForgeAccount],
     stored: &[ForgeCredentialInfo],
-) -> LaneStatus {
+) -> (LaneStatus, Option<String>) {
     let wanted = match purpose {
         TokenPurpose::Read => READ_PERMISSIONS,
         TokenPurpose::Merge => MERGE_PERMISSIONS,
@@ -270,19 +270,23 @@ async fn lane(
         Ok(Some(source)) => {
             let (missing, error, unverified) =
                 lane_missing(&source, &repo.to_string(), accounts, stored, wanted);
-            LaneStatus {
+            let lane = LaneStatus {
                 source: Some(source.label()),
                 credential: Some(source.describe()),
                 missing,
                 error,
                 unverified,
-            }
+            };
+            (lane, Some(source.key()))
         }
-        Ok(None) => LaneStatus::default(),
-        Err(e) => LaneStatus {
-            error: Some(e.to_string()),
-            ..LaneStatus::default()
-        },
+        Ok(None) => (LaneStatus::default(), None),
+        Err(e) => (
+            LaneStatus {
+                error: Some(e.to_string()),
+                ..LaneStatus::default()
+            },
+            None,
+        ),
     }
 }
 
@@ -306,12 +310,15 @@ pub async fn status(
         let Some(repo) = RepoRef::parse(&path) else {
             continue;
         };
-        let read = lane(resolver, &repo, TokenPurpose::Read, &accounts, &stored).await;
-        let write = lane(resolver, &repo, TokenPurpose::Merge, &accounts, &stored).await;
-        let (rate_limit, rate_limit_error) = match &read.source {
+        let (read, read_key) =
+            lane(resolver, &repo, TokenPurpose::Read, &accounts, &stored).await;
+        let (write, _) = lane(resolver, &repo, TokenPurpose::Merge, &accounts, &stored).await;
+        // One rate-limit read per credential, by its full key: two stored tokens can share
+        // the short label's id prefix.
+        let (rate_limit, rate_limit_error) = match &read_key {
             None => (None, None),
-            Some(label) => {
-                if !limits.contains_key(label) {
+            Some(key) => {
+                if !limits.contains_key(key) {
                     let read = async {
                         match resolver.resolve(&repo, TokenPurpose::Read).await {
                             Ok(Some(r)) => verifier
@@ -325,9 +332,9 @@ pub async fn status(
                     let got = tokio::time::timeout(RATE_LIMIT_WAIT, read)
                         .await
                         .unwrap_or_else(|_| Err("GitHub did not answer in time".to_string()));
-                    limits.insert(label.clone(), got);
+                    limits.insert(key.clone(), got);
                 }
-                match &limits[label] {
+                match &limits[key] {
                     Ok(rl) => (Some(rl.clone()), None),
                     Err(e) => (None, Some(e.clone())),
                 }
