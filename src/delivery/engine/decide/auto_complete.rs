@@ -82,10 +82,19 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
         let sha = sha.to_ascii_lowercase();
         !sha.is_empty() && head.to_ascii_lowercase().starts_with(&sha)
     };
+    // A review carried forward to this head (a rebase-only push after a reviewed head)
+    // answers too: the request was for the patch it carries.
+    let carried = marks.iter().any(|m| {
+        m.detail
+            .get(REVIEWED_HEAD)
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| h.eq_ignore_ascii_case(head))
+    });
     let answered = |t: OffsetDateTime| {
-        rounds
-            .iter()
-            .any(|r| on_head(&r.sha) && r.at.is_none_or(|a| a > t))
+        carried
+            || rounds
+                .iter()
+                .any(|r| on_head(&r.sha) && r.at.is_none_or(|a| a > t))
     };
     let pending = s
         .conversation
@@ -116,12 +125,6 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
             let sha = r.sha.to_ascii_lowercase();
             head.to_ascii_lowercase().starts_with(&sha)
         }
-    });
-    let carried = marks.iter().any(|m| {
-        m.detail
-            .get(REVIEWED_HEAD)
-            .and_then(|v| v.as_str())
-            .is_some_and(|h| h.eq_ignore_ascii_case(head))
     });
     if !(by_review || by_round || carried) {
         return Some(format!("PR #{n} has no review on head {}", short(head)));
@@ -574,6 +577,82 @@ mod tests {
             unclean(&clean(), &[cap], &ctx(TaskStatus::Claimed)).as_deref(),
             Some("the review cap was reached on PR #7")
         );
+    }
+
+    #[test]
+    fn a_request_is_pending_only_for_this_head_until_it_is_reviewed_or_carried() {
+        // Head aaaaaaaa1 is current; 0ld00000 the earlier head.
+        let codex = |sha: &str, at: OffsetDateTime| Review {
+            reviewer: person("chatgpt-codex-connector[bot]", true),
+            access: Access::None,
+            verdict: Verdict::Commented,
+            head_sha: Some(sha.into()),
+            submitted_at: Some(at),
+            comments: Some(0),
+        };
+        let request = |at| comment("c1", person("octo", false), "@codex review", at);
+        let carried = || EngineMark {
+            key: crate::store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 7,
+            },
+            head_sha: "aaaaaaaa1".into(),
+            rule: "review_round".into(),
+            detail: serde_json::json!({ REVIEWED_HEAD: "aaaaaaaa1", "patch_hash": "h" }),
+            created_at: NOW,
+        };
+        let t = |m| datetime!(2026-12-09 10:00 UTC) + time::Duration::minutes(m);
+        let pending = Some("a review request on PR #7 is not answered yet");
+        // (case, request at, Codex round (head, at), carried mark, pending?)
+        type Case<'a> = (
+            &'a str,
+            Option<i64>,
+            Option<(&'a str, i64)>,
+            bool,
+            Option<&'a str>,
+        );
+        let cases: [Case; 4] = [
+            (
+                "request on A answered, then a rebase-only push to B",
+                Some(1),
+                Some(("0ld00000", 2)),
+                true,
+                None,
+            ),
+            (
+                "request on B unanswered, a late review of A",
+                Some(5),
+                Some(("0ld00000", 10)),
+                false,
+                pending,
+            ),
+            (
+                "request on B answered on B",
+                Some(5),
+                Some(("aaaaaaaa1", 10)),
+                false,
+                None,
+            ),
+            ("no request, B carries the review", None, None, true, None),
+        ];
+        for (case, req, round, carry, want) in cases {
+            let mut s = clean();
+            if let Some(m) = req {
+                s.conversation.comments.push(request(t(m)));
+            }
+            if let Some((sha, m)) = round {
+                s.reviews.items.push(codex(sha, t(m)));
+            }
+            let marks = if carry { vec![carried()] } else { vec![] };
+            let got = unclean(&s, &marks, &ctx(TaskStatus::Claimed));
+            if want.is_some() {
+                assert_eq!(got.as_deref(), want, "{case}");
+            } else {
+                assert_ne!(got.as_deref(), pending, "{case}");
+            }
+        }
     }
 
     #[test]
