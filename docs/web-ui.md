@@ -260,7 +260,8 @@ It has three tabs:
 
 - **Health** (`/ui/engine`, also `/ui/engine/health`): one status line, then four sections.
   - The status line: **Engine** (`off`; `on, not running` and why, such as no
-    `AXL_GITHUB_TOKEN`; or `shadow · reading only`), **Reconcile** (the interval in use and
+    `AXL_GITHUB_TOKEN`; `shadow · reading only`; or, once a rule is set to engine in
+    `delivery.engine_rules`, `running · acts for the rules set to engine, records the rest`), **Reconcile** (the interval in use and
     whether [webhooks](delivery.md#webhooks) are healthy: while they are not, it is at most
     `AXL_GITHUB_POLL_SECS`), **Last reconcile** (when, how many repos, when the next is due),
     **Started** and **Log kept** (`AXL_ENGINE_LOG_RETENTION_DAYS`). Last reconcile and Started

@@ -839,3 +839,32 @@ async fn engine_page_lists_rule_owners() {
     let text = page.text();
     assert!(text.contains("review_round=engine"), "{text}");
 }
+
+#[tokio::test]
+async fn health_says_when_the_engine_acts_for_a_rule() {
+    let app = app_with(|c| c.engine_shadow = true).await;
+    app.state.engine.attach(
+        NOW - time::Duration::hours(2),
+        "github.com".into(),
+        Arc::new(FakeBudget),
+    );
+    app.state.delivery.cutover().set_engine_running(true);
+    let cookie = app.login().await;
+    let status = |page: &Page| select_texts(page, "dl.engine-status div:first-child dd");
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    assert_eq!(status(&page), ["shadow · reading only"]);
+    axle::service::settings::set(
+        &*app.state.store,
+        time::OffsetDateTime::now_utc(),
+        axle::settings::SettingScope::User,
+        "delivery.engine_rules",
+        &serde_json::json!({"ci_note": "engine"}),
+    )
+    .await
+    .unwrap();
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    assert_eq!(
+        status(&page),
+        ["running · acts for the rules set to engine, records the rest"]
+    );
+}

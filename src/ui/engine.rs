@@ -435,7 +435,26 @@ async fn health_panel_html(state: &AppState, window: HealthWindow) -> UiResult<S
         state.clock.now(),
     )
     .await;
-    Ok(HealthPanel { h }.render()?)
+    let acting = if h.mode == EngineMode::Running {
+        engine_acts(state).await
+    } else {
+        Some(false)
+    };
+    Ok(HealthPanel { h, acting }.render()?)
+}
+
+/// Whether the engine acts for any rule: one set to engine in the owner's defaults or in a
+/// project's own value, unless the kill switch is on. `None`: the settings could not be read.
+async fn engine_acts(state: &AppState) -> Option<bool> {
+    if state.delivery.cutover().force_poller() {
+        return Some(false);
+    }
+    let defaults = settings::effective_or_defaults(&*state.store, None).await;
+    let (rows, overrides) = owners(state, &defaults).await.ok()?;
+    Some(
+        rows.iter().any(|r| r.word == "engine")
+            || overrides.iter().any(|o| o.rules.contains("=engine")),
+    )
 }
 
 /// The Health tab's panel. Figures from memory (start, reconcile, budget) say "this
@@ -444,6 +463,8 @@ async fn health_panel_html(state: &AppState, window: HealthWindow) -> UiResult<S
 #[template(path = "_engine_health.html")]
 struct HealthPanel {
     h: EngineHealth,
+    /// While it runs: whether it acts for any rule (`None`: unknown).
+    acting: Option<bool>,
 }
 
 /// `90s`, `10m`, `2h`.
@@ -519,7 +540,11 @@ impl HealthPanel {
         match &self.h.mode {
             EngineMode::Off => "off".into(),
             EngineMode::NotRunning { reason } => format!("on, not running: {reason}"),
-            EngineMode::Running => "shadow · reading only".into(),
+            EngineMode::Running => match self.acting {
+                Some(false) => "shadow · reading only".into(),
+                Some(true) => "running · acts for the rules set to engine, records the rest".into(),
+                None => "running (rule owners unavailable)".into(),
+            },
         }
     }
 
