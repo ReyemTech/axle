@@ -109,6 +109,8 @@ pub enum Kind {
     UsageDisplay,
     /// `{"ranges": [{"start", "end"}], "human_mail_only"}`.
     QuietHours,
+    /// `{"<rule id>": "poller" | "shadow" | "engine"}`: who acts for each delivery rule.
+    EngineRules,
 }
 
 /// One registered key.
@@ -159,6 +161,7 @@ impl KeySpec {
             Kind::DefaultView => default_view(v),
             Kind::UsageDisplay => usage_display(v),
             Kind::QuietHours => quiet_hours(v),
+            Kind::EngineRules => engine_rules(v),
         }
     }
 }
@@ -190,7 +193,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 35] = [
+pub static KEYS: [KeySpec; 36] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -335,6 +338,21 @@ pub static KEYS: [KeySpec; 35] = [
         per_project: true,
         enforced: true,
         default: || json!("app"),
+    },
+    KeySpec {
+        key: "delivery.engine_rules",
+        label: "Delivery engine rules",
+        help: "Which system acts for each delivery rule: poller (the old GitHub poller acts \
+               and the engine only records what it would do), shadow (the engine records \
+               only) or engine (the engine acts and the poller skips that rule). Rules not \
+               listed stay with the poller (an embedder's own rules: shadow). Takes effect \
+               only while the engine runs (AXL_ENGINE_SHADOW); AXL_ENGINE_RULES_FORCE_POLLER=1 \
+               hands every rule back to the poller. Enter rule=owner pairs, such as \
+               ci_note=engine, review_round=shadow.",
+        kind: Kind::EngineRules,
+        per_project: true,
+        enforced: true,
+        default: || json!({}),
     },
     KeySpec {
         key: "work.auto_start_peer_requests",
@@ -693,6 +711,40 @@ fn usage_display(v: &Value) -> Result<Value, String> {
     Ok(json!({"show": show, "currency": currency}))
 }
 
+/// The owners `delivery.engine_rules` accepts.
+pub const ENGINE_OWNERS: &[&str] = &["poller", "shadow", "engine"];
+/// The most rules `delivery.engine_rules` may name.
+pub const MAX_ENGINE_RULES: usize = 64;
+/// The longest rule id `delivery.engine_rules` accepts.
+const MAX_RULE_ID: usize = 64;
+
+/// Whether `id` looks like a rule id: lowercase ASCII letters, digits, `_`, `.` and `-`.
+pub fn rule_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_RULE_ID
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn engine_rules(v: &Value) -> Result<Value, String> {
+    let o = v
+        .as_object()
+        .ok_or_else(|| "must be an object of rule ids to poller, shadow or engine".to_string())?;
+    if o.len() > MAX_ENGINE_RULES {
+        return Err(format!("may name at most {MAX_ENGINE_RULES} rules"));
+    }
+    let mut out = Map::new();
+    for (rule, owner) in o {
+        if !rule_id_ok(rule) {
+            return Err(format!("has a rule id {rule:?} that is not a rule id"));
+        }
+        let owner = choice(owner, ENGINE_OWNERS).map_err(|why| format!("{rule} {why}"))?;
+        out.insert(rule.clone(), owner);
+    }
+    Ok(Value::Object(out))
+}
+
 /// `HH:MM` (24-hour) as minutes after midnight.
 pub fn parse_clock(s: &str) -> Option<u16> {
     let (h, m) = s.split_once(':')?;
@@ -978,6 +1030,19 @@ impl Effective {
             .copied()
             .find(|w| v.as_str() == Some(*w))
             .unwrap_or("app")
+    }
+
+    /// `delivery.engine_rules`: the owner word set for each rule named (see
+    /// `delivery::engine::owners` for what an unnamed rule gets).
+    pub fn engine_rules(&self) -> std::collections::BTreeMap<String, String> {
+        self.value("delivery.engine_rules")
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// `work.stall_minutes`.
@@ -1621,5 +1686,33 @@ mod tests {
         assert_eq!(h.driver, None);
         let tmux = Effective::resolve(&[row("handoff.driver", json!("tmux"))], None);
         assert_eq!(tmux.handoff().driver, Some(PaneDriver::Tmux));
+    }
+
+    #[test]
+    fn engine_rules_validation() {
+        let spec = spec("delivery.engine_rules").unwrap();
+        assert_eq!(spec.default_value(), json!({}));
+        assert_eq!(
+            spec.validate(&json!({"ci_note": "engine", "acme.ping": "shadow"}))
+                .unwrap(),
+            json!({"ci_note": "engine", "acme.ping": "shadow"})
+        );
+        assert!(spec.validate(&json!({"ci_note": "maybe"})).is_err());
+        assert!(spec.validate(&json!({"CI note": "engine"})).is_err());
+        assert!(spec.validate(&json!({"": "engine"})).is_err());
+        assert!(spec.validate(&json!(["ci_note"])).is_err());
+        let many: Map<String, Value> = (0..=MAX_ENGINE_RULES)
+            .map(|i| (format!("r{i}"), json!("engine")))
+            .collect();
+        assert!(spec.validate(&Value::Object(many)).is_err());
+        let e = Effective::resolve(
+            &[row("delivery.engine_rules", json!({"ci_note": "engine"}))],
+            Some(&[row("delivery.engine_rules", json!({"review_round": "engine"}))]),
+        );
+        // A project's map replaces the defaults' map as a whole.
+        assert_eq!(
+            e.engine_rules().into_iter().collect::<Vec<_>>(),
+            vec![("review_round".to_string(), "engine".to_string())]
+        );
     }
 }

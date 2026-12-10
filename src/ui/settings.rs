@@ -346,7 +346,27 @@ fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
                 format!("{ranges} · no wake-ups at all")
             }
         }
+        Kind::EngineRules => {
+            let pairs = engine_rules_text(v);
+            if pairs.is_empty() {
+                "Every rule on the poller (the engine records only)".into()
+            } else {
+                pairs
+            }
+        }
     }
+}
+
+/// `delivery.engine_rules` as `rule=owner` pairs, in rule order.
+fn engine_rules_text(v: &Value) -> String {
+    v.as_object()
+        .map(|o| {
+            o.iter()
+                .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
 }
 
 /// The form controls for `e`, filled with its effective value.
@@ -438,6 +458,17 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                 placeholder: "",
             },
         ],
+        Kind::EngineRules => vec![Field {
+            name: "rules",
+            label: "Rules (rule=poller, shadow or engine)",
+            control: "text",
+            options: vec![],
+            value: engine_rules_text(v),
+            min: 0,
+            max: 0,
+            checked: false,
+            placeholder: "ci_note=engine, findings_note=engine",
+        }],
     }
 }
 
@@ -533,6 +564,25 @@ fn form_value(kind: Kind, form: &HashMap<String, String>) -> UiResult<Value> {
                 ranges.push(json!({"start": start, "end": end}));
             }
             json!({"ranges": ranges, "human_mail_only": get("human_mail_only") == "on"})
+        }
+        Kind::EngineRules => {
+            let mut rules = serde_json::Map::new();
+            for part in get("rules")
+                .split([',', ';', '\n'])
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                let Some((rule, owner)) = part
+                    .split_once(['=', ':'])
+                    .map(|(a, b)| (a.trim(), b.trim()))
+                else {
+                    return Err(UiError::Invalid(format!(
+                        "Not saved: {part:?} is not a pair like ci_note=engine."
+                    )));
+                };
+                rules.insert(rule.to_string(), json!(owner));
+            }
+            Value::Object(rules)
         }
     })
 }
