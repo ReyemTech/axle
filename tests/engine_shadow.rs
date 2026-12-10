@@ -475,3 +475,83 @@ async fn prune_once_drops_old_webhook_rows() {
         2
     );
 }
+
+#[tokio::test]
+async fn shadow_attaches_runtime_and_notes_reconcile() {
+    use axle::delivery::engine::status::ReconcileMark;
+    let f = fx(&[("AXL_ENGINE_SHADOW", "true")], &["acme/web"]).await;
+    assert!(f.state.engine.view().is_none());
+    f.stub
+        .on("POST", "/graphql", vec![page(vec![gql_pr(7)], 1000)]);
+    f.stub.get(
+        "/repos/acme/web/pulls/7/files?per_page=100&page=1",
+        vec![StubResponse::ok(json!([]))],
+    );
+    f.stub.get(
+        "/repos/acme/web/pulls/7",
+        vec![StubResponse::ok(
+            json!({"head": {"sha": "aaa"}, "base": {"ref": "main"}}),
+        )],
+    );
+    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    let v = f.state.engine.view().expect("attached");
+    assert_eq!(v.started_at, T0);
+    assert_eq!(v.last_reconcile, None);
+    assert!(v.budgets.is_empty(), "no lane before the first request");
+    engine.tick_once(true).await;
+    let v = f.state.engine.view().unwrap();
+    assert_eq!(v.last_reconcile, Some(ReconcileMark { at: T0, repos: 1 }));
+    assert_eq!(v.budgets.len(), 1);
+    let b = &v.budgets[0];
+    assert_eq!(b.credential, "env:AXL_GITHUB_TOKEN");
+    assert!(!format!("{b:?}").contains("ghp_t"), "never token text");
+    let g = b.shares.iter().find(|s| s.api == "graphql").unwrap();
+    assert_eq!((g.window_start, g.share, g.reserved), (Some(1000), Some(200), 0));
+    // The window starts from the remaining GitHub reported after the first answer, so
+    // that answer's cost is already outside it.
+    assert!(g.spent < 200);
+    assert_eq!(b.backoff, None);
+}
+
+#[tokio::test]
+async fn shadow_off_leaves_runtime_detached() {
+    let f = fx(&[], &["acme/web"]).await;
+    assert!(ShadowEngine::from_state(&f.state).is_none());
+    assert!(f.state.engine.view().is_none());
+}
+
+#[tokio::test]
+async fn shadow_tick_emits_one_activity_event() {
+    let f = fx(&[("AXL_ENGINE_SHADOW", "true")], &["acme/web"]).await;
+    f.stub
+        .on("POST", "/graphql", vec![page(vec![gql_pr(7)], 4999)]);
+    f.stub.get(
+        "/repos/acme/web/pulls/7/files?per_page=100&page=1",
+        vec![StubResponse::ok(json!([]))],
+    );
+    f.stub.get(
+        "/repos/acme/web/pulls/7",
+        vec![StubResponse::ok(
+            json!({"head": {"sha": "aaa"}, "base": {"ref": "main"}}),
+        )],
+    );
+    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    let mut rx = f.state.bus.subscribe();
+    engine.tick_once(true).await;
+    let mut seen = vec![];
+    while let Ok(e) = rx.try_recv() {
+        if let axle::events::Event::EngineActivity { .. } = e {
+            seen.push(e);
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![axle::events::Event::EngineActivity {
+            enqueued: 1,
+            finished: 1,
+            failed: 0
+        }]
+    );
+    engine.tick_once(false).await;
+    assert!(rx.try_recv().is_err(), "an idle tick sends nothing");
+}

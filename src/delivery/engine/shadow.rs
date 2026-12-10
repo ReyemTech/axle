@@ -1,9 +1,9 @@
 //! The shadow engine: the reconcile loop, nudges, the rule pass and the hourly prune. It
 //! reads through the forge and writes only its own queue, `pr_snapshots`, its observe log
-//! (`engine_observations`), the decisions its
-//! rules would make (`engine_actions`) and how they compare with the old poller
-//! (`engine_shadow_diffs`); it never writes a task, message, note or mark, and never sends a
-//! forge write.
+//! (`engine_observations`), the decisions its rules would make (`engine_actions`) and how
+//! they compare with the old poller (`engine_shadow_diffs`); it never writes a task, message,
+//! note or mark, and never sends a forge write. It attaches the state's `EngineRuntime`
+//! (start, last reconcile, budgets) and sends one `EngineActivity` hint per busy tick.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +14,7 @@ use super::observe::Observer;
 use super::queue::{enqueue_nudge, enqueue_reconcile};
 use super::review::Codex;
 use super::rules::RulePass;
+use super::status::EngineRuntime;
 use crate::clock::Clock;
 use crate::delivery::github::poller::{LogSink, PollerHandle, stderr_log};
 use crate::http::{AppState, Shutdown};
@@ -50,6 +51,8 @@ pub struct ShadowEngine {
     retention_days: u32,
     handle: PollerHandle,
     log: LogSink,
+    runtime: EngineRuntime,
+    bus: crate::events::EventBus,
 }
 
 impl ShadowEngine {
@@ -69,6 +72,9 @@ impl ShadowEngine {
             },
         ));
         let host = forge.host().to_string();
+        state
+            .engine
+            .attach(state.clock.now(), host.clone(), forge.clone());
         let handle = state.poller.clone().unwrap_or_default();
         handle.listen_engine();
         let log = stderr_log();
@@ -99,6 +105,8 @@ impl ShadowEngine {
             retention_days: state.config.engine_log_retention_days,
             handle,
             log,
+            runtime: state.engine.clone(),
+            bus: state.bus.clone(),
         })
     }
 
@@ -130,7 +138,10 @@ impl ShadowEngine {
         let now = self.clock.now();
         if reconcile {
             match enqueue_reconcile(&*self.store, &self.host, now).await {
-                Ok(n) => report.enqueued += n,
+                Ok(n) => {
+                    report.enqueued += n;
+                    self.runtime.note_reconcile(now, n);
+                }
                 Err(e) => (self.log)(format!("engine: enqueue reconcile: {e}")),
             }
         }
@@ -152,6 +163,16 @@ impl ShadowEngine {
         report.finished = finished;
         report.failed = failed;
         report.decided = self.rules.run().await.prs;
+        if (report.enqueued, report.finished, report.failed) != (0, 0, 0) {
+            let hint = crate::events::Event::EngineActivity {
+                enqueued: report.enqueued,
+                finished: report.finished,
+                failed: report.failed,
+            };
+            if let Err(e) = self.bus.publish(hint).await {
+                (self.log)(format!("engine: publish activity: {e}"));
+            }
+        }
         report
     }
 
@@ -234,7 +255,11 @@ impl ShadowEngine {
         loop {
             let reconcile = tokio::time::Instant::now() >= next_reconcile;
             if reconcile {
-                next_reconcile = tokio::time::Instant::now() + self.reconcile_every().await;
+                let every = self.reconcile_every().await;
+                next_reconcile = tokio::time::Instant::now() + every;
+                self.runtime.note_next_reconcile(
+                    self.clock.now() + time::Duration::try_from(every).unwrap_or_default(),
+                );
             }
             self.guarded_tick(reconcile).await;
             let now = tokio::time::Instant::now();

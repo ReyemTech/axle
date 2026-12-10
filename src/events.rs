@@ -133,6 +133,13 @@ pub enum Event {
         /// Unique to this request (`reset-<uuid>`), so a bridge acts on it once.
         id: String,
     },
+    /// A shadow engine tick did something: queued, finished or failed work items. At most
+    /// one per tick. Only the Engine page re-reads on it; no agent stream gets it.
+    EngineActivity {
+        enqueued: usize,
+        finished: usize,
+        failed: usize,
+    },
     /// The human set or reset a setting. Each process clears its settings cache on it (see
     /// `service::settings::spawn_cache_subscriber`); no page or agent stream gets it.
     /// `scope` is the settings scope as stored: `user` or a project id. Last of the
@@ -217,6 +224,7 @@ impl Event {
             Event::DeliveryHealthChanged { .. } => "DeliveryHealthChanged",
             Event::HandoffChanged { .. } => "HandoffChanged",
             Event::ResetRequested { .. } => "ResetRequested",
+            Event::EngineActivity { .. } => "EngineActivity",
             Event::SettingsChanged { .. } => "SettingsChanged",
         }
     }
@@ -249,6 +257,7 @@ impl Event {
             | Event::WakeCancelled { .. }
             | Event::WakeResult { .. }
             | Event::ResetRequested { .. }
+            | Event::EngineActivity { .. }
             | Event::DeliveryHealthChanged { .. } => None,
         }
     }
@@ -293,6 +302,20 @@ impl EventBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_activity_round_trips_and_has_no_project() {
+        let e = Event::EngineActivity {
+            enqueued: 2,
+            finished: 1,
+            failed: 1,
+        };
+        let back =
+            Event::from_outbox("EngineActivity", serde_json::to_value(&e).unwrap()).unwrap();
+        assert_eq!(back, e);
+        assert_eq!(e.project_id(), None);
+        assert_eq!(e.name(), "EngineActivity");
+    }
 
     #[test]
     fn events_serialise_as_their_fields_and_round_trip() {

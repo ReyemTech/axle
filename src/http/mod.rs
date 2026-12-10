@@ -87,6 +87,10 @@ pub struct AppState {
     /// Extensions that attach an embedder's facts to each PR snapshot the engine observes
     /// (`with_observer_extensions`; none by default).
     pub observer_extensions: crate::delivery::engine::extend::ObserverExtensions,
+    /// What this process knows about the scope's shadow engine (start, last reconcile,
+    /// budget use), attached by `ShadowEngine::from_state`; detached when the engine does
+    /// not run here. In memory, per state: `with_scope_id` gives a state its own.
+    pub engine: crate::delivery::engine::status::EngineRuntime,
     /// This state's scope, when the embedder says (`with_scope_id`); the install callback
     /// compares a signed state with it when there is no `forge_scopes`.
     pub scope_id: Option<crate::domain::ScopeId>,
@@ -298,6 +302,7 @@ impl AppState {
             engine_rules: Arc::new(crate::delivery::engine::registry::RuleRegistry::builtin()),
             action_handlers: Arc::new(crate::delivery::engine::registry::ActionHandlers::new()),
             observer_extensions: Vec::new(),
+            engine: crate::delivery::engine::status::EngineRuntime::default(),
             scope_id: None,
             ui: Arc::new(UiState::new(crate::ui::cookie_name(
                 config.bind,
@@ -473,9 +478,12 @@ impl AppState {
         self
     }
 
-    /// Records which scope this state serves.
+    /// Records which scope this state serves. The state gets its own, detached engine
+    /// runtime, so a state cloned from another scope's never shows that scope's engine; call
+    /// it before `ShadowEngine::from_state`.
     pub fn with_scope_id(mut self, scope: crate::domain::ScopeId) -> Self {
         self.scope_id = Some(scope);
+        self.engine = crate::delivery::engine::status::EngineRuntime::detached();
         self
     }
 

@@ -98,6 +98,12 @@ impl GithubForge {
     }
 }
 
+impl super::status::BudgetSource for GithubForge {
+    fn budgets(&self) -> Vec<super::status::CredentialBudget> {
+        self.transport.budgets()
+    }
+}
+
 /// How long a failed patch read is carried before an open PR at the same head reads its
 /// files again. About one reconcile interval, so a PR whose files read keeps failing costs
 /// one read per interval, not one per pass.
