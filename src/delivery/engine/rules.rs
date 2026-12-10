@@ -15,7 +15,7 @@ use super::compare::{
     SETTLED_FOLLOW, SHADOW_WINDOW, engine_reopen_side, engine_side, old_completed_at,
     old_reopen_side, old_side, split_lifecycle, verdict,
 };
-use super::decide::auto_complete::stack_landing;
+use super::decide::auto_complete::{parent_rank, stack_landing};
 use super::decide::marks::{CAP_REACHED, PATCH_HASH, REVIEWED_COMMITS, REVIEWED_HEAD};
 use super::decide::{
     DeliveryContext, Extensions, MAX_PARENTS, REVIEW_REQUEST_TIMEOUT, RuleContext, RuleId,
@@ -226,7 +226,10 @@ impl RulePass {
             marks.extend(virtual_marks(&k, &pr, now));
             let snapshot = self.snapshot_of(&k, number).await?;
             let parents = match &snapshot {
-                Some(s) if s.change.state == CrState::Merged => self.parents(&repo, s).await?,
+                Some(s) if s.change.state == CrState::Merged => {
+                    self.parents(&repo, s, pr.stacked_on.map(|(_, p)| p))
+                        .await?
+                }
                 _ => Vec::new(),
             };
             out.push(StackMember {
@@ -242,16 +245,24 @@ impl RulePass {
 
     /// Stored snapshots of the PRs whose source branch `snap` targets, then theirs, nearest
     /// first: linked PRs of any task, at most `MAX_PARENTS`.
-    async fn parents(&self, repo: &RepoRef, snap: &PrSnapshot) -> StoreResult<Vec<PrSnapshot>> {
+    /// `recorded`: the parent number the child's row records (`stacked_on`), which ranks
+    /// first (`parent_rank`); each parent's own row gives the next level's.
+    async fn parents(
+        &self,
+        repo: &RepoRef,
+        snap: &PrSnapshot,
+        recorded: Option<i64>,
+    ) -> StoreResult<Vec<PrSnapshot>> {
         let key = snap.key();
         let mut out: Vec<PrSnapshot> = Vec::new();
         let mut branch = snap.change.target_branch.clone();
+        let mut want = recorded;
         while out.len() < MAX_PARENTS {
             let rows = self
                 .store
                 .prs_by_branch(&repo.to_string(), &branch, BranchSide::Head)
                 .await?;
-            let mut found = None;
+            let mut found: Option<(PrSnapshot, Option<i64>)> = None;
             for pr in rows {
                 let Some(n) = pr.number else { continue };
                 if n == snap.change.number || out.iter().any(|p| p.change.number == n) {
@@ -260,23 +271,17 @@ impl RulePass {
                 if let Some(s) = self.snapshot_of(&key, n).await?
                     && s.change.source_branch == branch
                 {
-                    // An open parent wins over an older merged PR from the same branch.
-                    let better = match &found {
-                        None => true,
-                        Some(f) => {
-                            let f: &PrSnapshot = f;
-                            f.change.state != CrState::Open && s.change.state == CrState::Open
-                                || (f.change.state == s.change.state
-                                    && s.change.number > f.change.number)
-                        }
-                    };
+                    let better = found
+                        .as_ref()
+                        .is_none_or(|(f, _)| parent_rank(&s, want) > parent_rank(f, want));
                     if better {
-                        found = Some(s);
+                        found = Some((s, pr.stacked_on.map(|(_, p)| p)));
                     }
                 }
             }
-            let Some(parent) = found else { break };
+            let Some((parent, next)) = found else { break };
             branch = parent.change.target_branch.clone();
+            want = next;
             out.push(parent);
         }
         Ok(out)
@@ -364,7 +369,9 @@ impl RulePass {
             .find(|e| completes_into_delivering(e))
             .map(|e| e.at);
         let stack = self.stack(f, &key, now).await?;
-        let parents = self.parents(&repo, &snap).await?;
+        let parents = self
+            .parents(&repo, &snap, f.pr.stacked_on.map(|(_, p)| p))
+            .await?;
         let delivery = DeliveryContext::of(&f.delivery);
         let credential = self.write_key(&repo).await;
         let mut marks = self.store.engine_marks(&key).await?;

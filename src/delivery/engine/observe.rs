@@ -393,7 +393,14 @@ impl Observer {
             // else where this PR's work landed (a follower merged into its parent's branch,
             // and a squash or rebase merge of the parent rewrote it, so its own merge commit
             // is in no release).
-            let landed = landing_commit(&snap, &parent_chain(&snap, &candidates));
+            // The parent a linked PR's row records ranks first (`parent_rank`).
+            let recorded = |n: i64| {
+                linked
+                    .iter()
+                    .find(|g| g.pr.number == Some(n))
+                    .and_then(|g| g.pr.stacked_on.map(|(_, p)| p))
+            };
+            let landed = landing_commit(&snap, &parent_chain(&snap, &candidates, &recorded));
             let Some((merge_sha, merged_at)) =
                 containment_commit(f.merged_sha.as_deref(), landed, snap.change.merged_at)
             else {

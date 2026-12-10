@@ -234,21 +234,41 @@ pub fn landing_commit(s: &PrSnapshot, parents: &[PrSnapshot]) -> Result<Landed, 
 /// first and at most `MAX_PARENTS`: the PR whose source branch is the branch `s` targets,
 /// then its parent, as `RulePass` reads them from the store (an open PR wins over a merged
 /// one from the same branch, then the higher number).
-pub fn parent_chain(s: &PrSnapshot, candidates: &[PrSnapshot]) -> Vec<PrSnapshot> {
+pub fn parent_chain(
+    s: &PrSnapshot,
+    candidates: &[PrSnapshot],
+    recorded: &dyn Fn(i64) -> Option<i64>,
+) -> Vec<PrSnapshot> {
     let mut out: Vec<PrSnapshot> = Vec::new();
+    let mut child = s.change.number;
     let mut branch = s.change.target_branch.as_str();
     while out.len() < super::MAX_PARENTS {
+        let want = recorded(child);
         let found = candidates
             .iter()
             .filter(|p| p.change.source_branch == branch)
             .filter(|p| p.change.number != s.change.number)
             .filter(|p| !out.iter().any(|o| o.change.number == p.change.number))
-            .max_by_key(|p| (p.change.state == CrState::Open, p.change.number));
+            .max_by_key(|p| parent_rank(p, want));
         let Some(parent) = found else { break };
         out.push(parent.clone());
+        child = parent.change.number;
         branch = out.last().map_or("", |p| p.change.target_branch.as_str());
     }
     out
+}
+
+/// How a candidate stack parent (a PR whose source branch the child targets) ranks, highest
+/// first: the parent the child's row records (`stacked_on`, `recorded`), as the legacy
+/// `landing::parent_of` does, so a new PR on a reused branch never displaces it; then an
+/// open PR over a merged or closed one; then the higher number. Shared by the rule pass and
+/// the observer.
+pub fn parent_rank(p: &PrSnapshot, recorded: Option<i64>) -> (bool, bool, i64) {
+    (
+        recorded == Some(p.change.number),
+        p.change.state == CrState::Open,
+        p.change.number,
+    )
 }
 
 /// Whether `s` (merged) landed on the default branch, directly or through merged parents.
@@ -567,6 +587,41 @@ mod tests {
             unclean(&clean(), &[cap], &ctx(TaskStatus::Claimed)).as_deref(),
             Some("the review cap was reached on PR #7")
         );
+    }
+
+    #[test]
+    fn the_recorded_parent_ranks_first_on_a_reused_branch() {
+        // Child #9 merged into feat/p through its recorded parent #5 (merged); a new open #12
+        // was opened later on the reused branch feat/p. The chain follows #5, so the child's
+        // work landed with #5's merge, not "waiting on #12".
+        let mut child = snapshot("cccccccc3");
+        child.change.number = 9;
+        child.change.state = CrState::Merged;
+        child.change.source_branch = "feat/c".into();
+        child.change.target_branch = "feat/p".into();
+        child.change.merged_at = Some(datetime!(2026-12-09 09:00 UTC));
+        let mut old = snapshot("aaaaaaaa1");
+        old.change.number = 5;
+        old.change.state = CrState::Merged;
+        old.change.source_branch = "feat/p".into();
+        old.change.target_branch = "main".into();
+        old.change.merge_commit_sha = Some("m5".into());
+        old.change.merged_at = Some(datetime!(2026-12-09 10:00 UTC));
+        let mut new = snapshot("bbbbbbbb2");
+        new.change.number = 12;
+        new.change.source_branch = "feat/p".into();
+        new.change.target_branch = "main".into();
+        let all = [old.clone(), new];
+        let recorded = |n: i64| (n == 9).then_some(5);
+        let chain = parent_chain(&child, &all, &recorded);
+        assert_eq!(chain[0].change.number, 5);
+        assert_eq!(
+            landing_commit(&child, &chain).map(|l| l.sha),
+            Ok(Some("m5".to_string()))
+        );
+        // Without the record, the open PR on the branch ranks first (the child waits on it).
+        let chain = parent_chain(&child, &all, &|_| None);
+        assert_eq!(chain[0].change.number, 12);
     }
 
     #[test]
