@@ -13,6 +13,7 @@ use super::decide::findings_note;
 use super::decide::{Action, ActionKind};
 use super::model::PrSnapshot;
 use super::registry::{ActionHandlers, ActionTarget, HandlerOutcome};
+use super::restack::{merged_chain, restack_guidance};
 use crate::delivery::github::client::{GhError, GithubClient};
 use crate::domain::{Task, TaskPr};
 use crate::service::delivery::engine_effects::{Effect, Feedback};
@@ -131,6 +132,28 @@ impl ServicePerformer {
         }
     }
 
+    /// The restack guidance for a PR whose merged parent `parent`'s chain landed on `base`,
+    /// from the repository's stored snapshots (the merge method of each merged parent).
+    async fn guidance(
+        &self,
+        t: &PerformTarget<'_>,
+        parent: i64,
+        base: &str,
+    ) -> Result<String, DeliveryError> {
+        let all: Vec<PrSnapshot> = self
+            .delivery
+            .store()
+            .repo_pr_snapshots(&t.key.forge, &t.key.host, &t.key.repo_path)
+            .await?
+            .iter()
+            .filter_map(|s| PrSnapshot::from_stored(s).ok())
+            .collect();
+        Ok(match all.iter().find(|s| s.change.number == parent) {
+            Some(p) => restack_guidance(&merged_chain(&all, p), base),
+            None => restack_guidance(&[], base),
+        })
+    }
+
     async fn effect(
         &self,
         action: &Action,
@@ -197,11 +220,14 @@ impl ServicePerformer {
                 let Some(client) = &self.write else {
                     return Ok(None);
                 };
-                d.engine_retarget(Some(client), task, pr, *parent, base)
+                let guidance = self.guidance(t, *parent, base).await?;
+                d.engine_retarget(Some(client), task, pr, *parent, base, &guidance)
                     .await?
             }
             ActionKind::NoteRetargetCommand { parent, base } => {
-                d.engine_retarget(None, task, pr, *parent, base).await?
+                let guidance = self.guidance(t, *parent, base).await?;
+                d.engine_retarget(None, task, pr, *parent, base, &guidance)
+                    .await?
             }
             ActionKind::NoteConflict { base, parent } => {
                 d.engine_conflict_note(task, pr, head, base, *parent, since)

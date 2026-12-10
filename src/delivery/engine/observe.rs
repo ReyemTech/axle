@@ -415,6 +415,9 @@ impl Observer {
             }
         }
         self.extend(&mut snaps).await;
+        // Merged and closed PRs first: a stacked child read in the same pass then sees its
+        // parent's merge on the rows (`Projector::noticed_retarget`).
+        snaps.sort_by_key(|s| s.change.state == CrState::Open);
         for s in &snaps {
             if self.store_and_project(s, &stored).await? {
                 report.written += 1;
@@ -688,6 +691,16 @@ impl Observer {
             return false;
         };
         let ok = result.is_ok();
+        if let (Some(p), Some((repo, _))) = (&self.projector, work_target(&work)) {
+            let err = match &result {
+                Ok(_) => None,
+                Err(ItemError::Observe(e)) => Some(e),
+                Err(_) => Some(&ObserveError::Decode),
+            };
+            if let Err(e) = p.report_health(&repo, err).await {
+                (self.log)(format!("engine: record source health: {e}"));
+            }
+        }
         let failure = result.as_ref().err().map(|e| {
             let not_before = match e {
                 ItemError::Observe(o) => retry_at(o, work.attempts, now, reconcile),

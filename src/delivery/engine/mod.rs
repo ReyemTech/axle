@@ -19,6 +19,7 @@ pub mod perform;
 pub mod project;
 pub mod queue;
 pub mod registry;
+pub mod restack;
 pub mod review;
 pub mod rules;
 pub mod shadow;

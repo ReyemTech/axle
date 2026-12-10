@@ -129,12 +129,17 @@ impl ShadowEngine {
             rules,
             store: state.store.clone(),
             clock: state.clock.clone(),
-            observer: Observer::new(state.store.clone(), state.clock.clone(), forge, log.clone())
-                .with_extensions(state.observer_extensions.clone())
-                .with_projector(Arc::new(super::project::Projector::new(
-                    state.delivery.clone(),
-                    Arc::new(Codex),
-                ))),
+            observer: Observer::new(
+                state.store.clone(),
+                state.clock.clone(),
+                forge.clone(),
+                log.clone(),
+            )
+            .with_extensions(state.observer_extensions.clone())
+            .with_projector(Arc::new(
+                super::project::Projector::new(state.delivery.clone(), Arc::new(Codex))
+                    .with_forge(forge),
+            )),
             host,
             reconcile: state.config.engine_reconcile,
             fallback: state.config.github.poll,

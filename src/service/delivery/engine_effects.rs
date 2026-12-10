@@ -310,12 +310,9 @@ impl DeliveryService {
         pr: &TaskPr,
         parent: i64,
         base: &str,
+        guidance: &str,
     ) -> Result<Effect, DeliveryError> {
         let number = pr.number.unwrap_or_default();
-        let guidance = format!(
-            "Restack onto `origin/{}` with `gh stack rebase`.",
-            base.replace('`', "")
-        );
         let patched = match client {
             Some(client) => {
                 let repo = RepoRef::parse(&pr.repo).ok_or_else(|| {
@@ -330,7 +327,7 @@ impl DeliveryService {
             }
             None => false,
         };
-        self.notify_retarget(task, number, parent, base, !patched, &guidance, &pr.url)
+        self.notify_retarget(task, number, parent, base, !patched, guidance, &pr.url)
             .await?;
         Ok(Effect::Done(if patched {
             format!("retargeted PR #{number} onto `{base}`")

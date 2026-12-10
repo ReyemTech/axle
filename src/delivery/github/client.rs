@@ -1176,7 +1176,7 @@ fn unix_time(v: &str) -> Option<OffsetDateTime> {
 }
 
 /// `2026-12-31 00:00:00 UTC` or `2026-12-31 00:00:00 +0200`.
-fn expiry_time(v: &str) -> Option<OffsetDateTime> {
+pub(crate) fn expiry_time(v: &str) -> Option<OffsetDateTime> {
     let v = v.trim();
     let date_time = time::PrimitiveDateTime::parse(
         v.get(..19)?,

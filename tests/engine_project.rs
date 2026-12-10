@@ -164,6 +164,16 @@ impl Fx {
             .count()
     }
 
+    pub async fn events_of(&self, task: TaskId, kind: TaskEventKind) -> usize {
+        self.store
+            .task_events(task)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == kind)
+            .count()
+    }
+
     pub async fn events(&self, kind: TaskEventKind) -> usize {
         self.store
             .task_events(self.task)
@@ -520,10 +530,12 @@ impl Fx {
         Observer::new(
             self.store.clone(),
             self.clock.clone(),
-            forge,
+            forge.clone(),
             Arc::new(|_| {}),
         )
-        .with_projector(Arc::new(self.projector().with_handle(handle)))
+        .with_projector(Arc::new(
+            self.projector().with_handle(handle).with_forge(forge),
+        ))
     }
 
     pub async fn drain(&self, obs: &Observer) {
@@ -671,3 +683,179 @@ store_matrix!(
         assert_eq!(row.stacked_on, None);
     }
 );
+
+// ---------------------------------------------------------------- restack, retarget notices
+
+impl Fx {
+    async fn notes_titled(&self, task: TaskId, prefix: &str) -> Vec<String> {
+        self.store
+            .task_thread(task)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|m| m.subject.as_deref().is_some_and(|s| s.starts_with(prefix)))
+            .map(|m| m.body.clone())
+            .collect()
+    }
+
+    /// PR 9 (the fixture's task) on `feat/parent` and PR 12 (a second task) stacked on it.
+    async fn stack(&self) -> (TaskId, Arc<ScriptedForge>, PrSnapshot, PrSnapshot) {
+        let child = self.unlinked_task("child").await;
+        self.delivery
+            .link_pr(Caller::Human, child, "https://github.com/acme/web/pull/12")
+            .await
+            .unwrap();
+        let forge = Arc::new(ScriptedForge::default());
+        let mut parent = snap(9, "pppp1111");
+        parent.change.source_branch = "feat/parent".into();
+        let mut kid = snap(12, "kkkk1111");
+        kid.change.source_branch = "feat/child".into();
+        kid.change.target_branch = "feat/parent".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone()];
+        (child, forge, parent, kid)
+    }
+
+    async fn next_drain(&self, obs: &Observer) {
+        self.clock.advance(Duration::minutes(11));
+        self.drain(obs).await;
+    }
+}
+
+store_matrix!(
+    force_pushed_parent_notes_the_leaf_once,
+    |store| async move {
+        let f = fx(store).await;
+        let (child, forge, mut parent, kid) = f.stack().await;
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone()];
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        f.next_drain(&obs).await;
+        let notes = f.notes_titled(child, "Restack after parent PR #9").await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("git rebase --onto origin/feat/parent pppp1111"),
+            "{}",
+            notes[0]
+        );
+        assert_eq!(f.events_of(child, TaskEventKind::Restack).await, 1);
+        let row = &f.store.task_prs(&[child]).await.unwrap()[0];
+        assert_eq!(row.restack_sha.as_deref(), Some("pppp2222"));
+        // The parent's row moved on to the new head.
+        assert_eq!(f.pr().await.head_sha.as_deref(), Some("pppp2222"));
+    }
+);
+
+store_matrix!(fast_forward_parent_is_quiet, |store| async move {
+    let f = fx(store).await;
+    let (child, forge, mut parent, kid) = f.stack().await;
+    let obs = f.observer(forge.clone(), EngineHandle::new());
+    f.drain(&obs).await;
+    parent.change.head_sha = "pppp2222".into();
+    parent.change.commits = vec![
+        serde_json::from_value(serde_json::json!(
+            {"sha": "pppp1111", "authors": []}
+        ))
+        .unwrap(),
+    ];
+    *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone()];
+    f.next_drain(&obs).await;
+    // Not in the commits read, but the forge says the new head contains it.
+    parent.change.head_sha = "pppp3333".into();
+    parent.change.commits.clear();
+    *forge.open.lock().unwrap() = vec![parent, kid];
+    *forge.contains.lock().unwrap() = Some(true);
+    f.next_drain(&obs).await;
+    assert!(f.notes_titled(child, "Restack").await.is_empty());
+    assert_eq!(f.pr().await.head_sha.as_deref(), Some("pppp3333"));
+});
+
+store_matrix!(unreadable_containment_retries_later, |store| async move {
+    let f = fx(store).await;
+    let (child, forge, mut parent, kid) = f.stack().await;
+    let obs = f.observer(forge.clone(), EngineHandle::new());
+    f.drain(&obs).await;
+    parent.change.head_sha = "pppp2222".into();
+    *forge.open.lock().unwrap() = vec![parent, kid];
+    // `contains` unsupported: nothing is told and the row moves on.
+    *forge.contains.lock().unwrap() = None;
+    f.next_drain(&obs).await;
+    assert!(f.notes_titled(child, "Restack").await.is_empty());
+    assert_eq!(f.pr().await.head_sha.as_deref(), Some("pppp2222"));
+});
+
+store_matrix!(github_retargeted_child_is_told_once, |store| async move {
+    let f = fx(store).await;
+    let (child, forge, mut parent, mut kid) = f.stack().await;
+    let obs = f.observer(forge.clone(), EngineHandle::new());
+    f.drain(&obs).await;
+    parent.change.state = CrState::Merged;
+    parent.change.merge_commit_sha = Some("mmmm".into());
+    parent.change.merged_at = Some(T0);
+    parent.change.merge_method = Some(axle::delivery::engine::model::MergeMethod::MergeCommit);
+    kid.change.target_branch = "main".into();
+    *forge.open.lock().unwrap() = vec![kid.clone()];
+    *forge.ones.lock().unwrap() = vec![parent];
+    f.next_drain(&obs).await;
+    f.next_drain(&obs).await;
+    let notes = f
+        .notes_titled(child, "Stacked PR #12 retargeted after parent PR #9 merged")
+        .await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with("Parent PR merged; PR #12 now targets `main`."),
+        "{}",
+        notes[0]
+    );
+    assert!(notes[0].contains("no rebase is needed"), "{}", notes[0]);
+});
+
+store_matrix!(health_token_and_project_scopes, |store| async move {
+    use axle::delivery::engine::project::TOKEN_SCOPE;
+    use axle::domain::HealthState;
+    let f = fx(store).await;
+    let p = f.projector();
+    let health = |scope: String| {
+        let store = f.store.clone();
+        async move {
+            store
+                .github_health()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|h| h.scope == scope)
+                .map(|h| h.state)
+        }
+    };
+    p.report_health(
+        &repo(),
+        Some(&ObserveError::RateLimited {
+            until: T0 + Duration::minutes(5),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        health(TOKEN_SCOPE.into()).await,
+        Some(HealthState::RateLimited)
+    );
+    p.report_health(&repo(), Some(&ObserveError::NotFound))
+        .await
+        .unwrap();
+    assert_eq!(
+        health(f.project.id.to_string()).await,
+        Some(HealthState::NoAccess)
+    );
+    assert_eq!(
+        health(TOKEN_SCOPE.into()).await,
+        Some(HealthState::RateLimited)
+    );
+    p.report_health(&repo(), None).await.unwrap();
+    assert_eq!(health(TOKEN_SCOPE.into()).await, Some(HealthState::Ok));
+    assert_eq!(
+        health(f.project.id.to_string()).await,
+        Some(HealthState::Ok)
+    );
+});

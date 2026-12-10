@@ -252,6 +252,8 @@ pub struct Transport {
     served_by: Mutex<HashMap<String, String>>,
     /// The short name of that credential, for error words.
     served_names: Mutex<HashMap<String, String>>,
+    /// The credential's expiry, from the latest `github-authentication-token-expiration`.
+    token_expires: Mutex<Option<OffsetDateTime>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -277,6 +279,7 @@ impl Transport {
             lanes: Mutex::new(HashMap::new()),
             served_by: Mutex::new(HashMap::new()),
             served_names: Mutex::new(HashMap::new()),
+            token_expires: Mutex::new(None),
             clock,
         }
     }
@@ -298,6 +301,11 @@ impl Transport {
                 })
             })
             .clone()
+    }
+
+    /// When the credential expires, as GitHub last said (`None`: no expiry, or not read).
+    pub fn token_expires(&self) -> Option<OffsetDateTime> {
+        *self.token_expires.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The key (`CredentialSource::key`) of the credential that served `repo`'s latest
@@ -455,6 +463,11 @@ impl Transport {
         })?;
         let status = resp.status();
         let headers = resp.headers().clone();
+        if let Some(at) = header_str(&headers, "github-authentication-token-expiration")
+            .and_then(crate::delivery::github::client::expiry_time)
+        {
+            *self.token_expires.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+        }
         // GitHub charges quota for every answer, failed or not.
         if matches!(api, Api::Rest) {
             lane.observe_rest_rate(&headers);

@@ -8,16 +8,23 @@
 
 use std::sync::Arc;
 
-use super::forge::RecentChange;
+use super::forge::{Forge, ObserveError, RecentChange};
 use super::handle::EngineHandle;
 use super::model::{CheckRollup, CheckState, CrState, ForgeRepo, MergeState, PrSnapshot, Verdict};
+use super::restack;
 use super::review::ReviewService;
 use crate::delivery::github::findings::{finding_title, severity_badge};
 use crate::delivery::links::RepoRef;
-use crate::domain::{CiState, FindingState, PrState, ReviewState, Task, TaskPr, TaskStatus};
+use crate::domain::{
+    CiState, FindingState, HealthState, PrState, ReviewState, Task, TaskPr, TaskStatus,
+};
 use crate::service::delivery::github::{MAX_FAILING, ReviewFacts};
 use crate::service::delivery::{DeliveryError, DeliveryService};
+use crate::store::BranchSide;
 use crate::store::{FINDING_TEXT_MAX, NewFinding, cap_chars};
+
+/// The health scope of the read credential (project scopes are project ids).
+pub const TOKEN_SCOPE: &str = "token";
 
 /// The longest check name kept in a failing list.
 const CHECK_NAME_MAX: usize = 100;
@@ -27,6 +34,8 @@ pub struct Projector {
     reviewer: Arc<dyn ReviewService>,
     /// Where the fallback match's candidates go (the task page reads them).
     handle: Option<EngineHandle>,
+    /// Answers whether a force-pushed parent's new head contains its old one.
+    forge: Option<Arc<dyn Forge>>,
 }
 
 /// The old REST list rows as recent changes.
@@ -184,7 +193,218 @@ impl Projector {
             delivery,
             reviewer,
             handle: None,
+            forge: None,
         }
+    }
+
+    /// Records the GitHub source's health from one observation of `repo` (`err`: why it
+    /// failed): the read credential's scope (`token`) for credential and limit errors, each
+    /// project of the repo for access errors (the token stays healthy), and both back to
+    /// healthy on success. A failure to record is logged by the caller.
+    pub async fn report_health(
+        &self,
+        repo: &ForgeRepo,
+        err: Option<&ObserveError>,
+    ) -> Result<(), DeliveryError> {
+        let d = &self.delivery;
+        let projects = || async {
+            let want = row_repo(&repo.path);
+            Ok::<_, DeliveryError>(
+                d.store()
+                    .list_project_delivery()
+                    .await?
+                    .into_iter()
+                    .filter(|p| {
+                        p.github_enabled
+                            && !p.stages.is_empty()
+                            && p.repo.as_deref().map(row_repo).as_deref() == Some(want.as_str())
+                    })
+                    .map(|p| p.project_id.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let token = |state: HealthState, until| d.set_health(TOKEN_SCOPE, state, until);
+        match err {
+            None => {
+                token(HealthState::Ok, None).await?;
+                for p in projects().await? {
+                    d.set_health(&p, HealthState::Ok, None).await?;
+                }
+            }
+            Some(ObserveError::NoCredential) => {
+                token(HealthState::Missing, None).await?;
+            }
+            Some(ObserveError::InvalidCredential { .. } | ObserveError::Credential { .. }) => {
+                token(HealthState::Rejected, None).await?;
+            }
+            Some(
+                e @ (ObserveError::RateLimited { .. }
+                | ObserveError::SecondaryLimit { .. }
+                | ObserveError::BudgetCapped { .. }),
+            ) => {
+                token(HealthState::RateLimited, e.until()).await?;
+            }
+            Some(ObserveError::Transient(_)) => {
+                token(HealthState::Unreachable, None).await?;
+            }
+            Some(ObserveError::NotFound | ObserveError::MissingPermission { .. }) => {
+                for p in projects().await? {
+                    d.set_health(&p, HealthState::NoAccess, None).await?;
+                }
+            }
+            Some(ObserveError::Query { .. } | ObserveError::Decode) => {}
+        }
+        Ok(())
+    }
+
+    /// Asks `forge` whether a parent's head moved by a force-push (`restack`).
+    pub fn with_forge(mut self, forge: Arc<dyn Forge>) -> Self {
+        self.forge = Some(forge);
+        self
+    }
+
+    /// A parent PR force-pushed (its new head does not contain the head its row holds) with
+    /// open PRs stacked on it: each leaf's task gets the restack note, its markers and a
+    /// wake, once per new parent tip (`claim_restack`). `false` when that could not be done
+    /// in full (the containment could not be read, an owner could not be woken): the row is
+    /// then left at its old head, so the next observation tries again.
+    async fn restack(&self, snap: &PrSnapshot) -> Result<bool, DeliveryError> {
+        if snap.change.state != CrState::Open {
+            return Ok(true);
+        }
+        let store = self.delivery.store();
+        let repo = row_repo(&snap.repo.path);
+        let number = snap.change.number;
+        let new_head = snap.change.head_sha.as_str();
+        let rows = store.delivery_in_flight().await?;
+        let Some(parent) = rows.iter().find(|f| {
+            f.pr.repo == repo && f.pr.number == Some(number) && f.pr.state == PrState::Open
+        }) else {
+            return Ok(true);
+        };
+        let (Some(old_head), Some(parent_ref)) =
+            (parent.pr.head_sha.as_deref(), parent.pr.head_ref.as_deref())
+        else {
+            return Ok(true);
+        };
+        if old_head.eq_ignore_ascii_case(new_head) {
+            return Ok(true);
+        }
+        let children = restack::stack_descendants(&rows, parent, parent_ref);
+        if children.is_empty() {
+            return Ok(true);
+        }
+        // A fast-forward keeps the old head: nothing to restack.
+        if snap
+            .change
+            .commits
+            .iter()
+            .any(|c| c.sha.eq_ignore_ascii_case(old_head))
+        {
+            return Ok(true);
+        }
+        let contained = match &self.forge {
+            Some(f) => match f.contains(&snap.repo, old_head, new_head).await {
+                Ok(c) => c,
+                Err(_) => return Ok(false),
+            },
+            None => None,
+        };
+        if contained != Some(false) {
+            return Ok(true);
+        }
+        let mut complete = true;
+        for leaf in restack::leaves(&children) {
+            if leaf.pr.restack_sha.as_deref() == Some(new_head) {
+                continue;
+            }
+            let current = store.task_prs(&[leaf.task.id]).await?;
+            if current
+                .iter()
+                .any(|p| p.url == leaf.pr.url && p.restack_sha.as_deref() == Some(new_head))
+            {
+                continue;
+            }
+            let chain = restack::stack_chain(&rows, parent, parent_ref, leaf);
+            let tip = |n: i64| (n == number).then(|| new_head.to_string());
+            let markers = restack::markers(&rows, &children, &chain, (number, new_head), &tip);
+            self.delivery
+                .notify_restack(
+                    &leaf.task, number, parent_ref, old_head, new_head, &chain, &markers,
+                )
+                .await?;
+            if !self
+                .delivery
+                .wake_restack_owner(&leaf.task, new_head)
+                .await?
+            {
+                complete = false;
+                continue;
+            }
+            store.claim_restack(&leaf.pr.url, new_head).await?;
+        }
+        Ok(complete)
+    }
+
+    /// The forge retargeted a stacked PR itself after its parent merged (its row's base was
+    /// the merged parent's branch, and it now targets where that chain landed): its owner is
+    /// told once, with the restack guidance, and its cross-task stack parent is cleared.
+    async fn noticed_retarget(&self, snap: &PrSnapshot) -> Result<(), DeliveryError> {
+        if snap.change.state != CrState::Open {
+            return Ok(());
+        }
+        let store = self.delivery.store();
+        let repo = row_repo(&snap.repo.path);
+        let number = snap.change.number;
+        let rows = store.delivery_in_flight().await?;
+        let Some(child) = rows
+            .iter()
+            .find(|f| f.pr.repo == repo && f.pr.number == Some(number))
+        else {
+            return Ok(());
+        };
+        let Some(old_base) = child.pr.base_ref.as_deref() else {
+            return Ok(());
+        };
+        let target = snap.change.target_branch.as_str();
+        if old_base == target {
+            return Ok(());
+        }
+        let Some(parent) = store
+            .prs_by_branch(&repo, old_base, BranchSide::Head)
+            .await?
+            .into_iter()
+            .find(|p| p.state == PrState::Merged)
+        else {
+            return Ok(());
+        };
+        let Some(parent_number) = parent.number else {
+            return Ok(());
+        };
+        let all: Vec<PrSnapshot> = store
+            .repo_pr_snapshots(snap.repo.forge.as_str(), &snap.repo.host, &snap.repo.path)
+            .await?
+            .iter()
+            .filter_map(|s| PrSnapshot::from_stored(s).ok())
+            .collect();
+        let Some(parent_snap) = all.iter().find(|s| s.change.number == parent_number) else {
+            return Ok(());
+        };
+        let chain = restack::merged_chain(&all, parent_snap);
+        let landing = chain
+            .last()
+            .map_or(parent_snap.change.target_branch.as_str(), |p| {
+                p.change.target_branch.as_str()
+            });
+        if landing != target {
+            return Ok(());
+        }
+        let guidance = restack::restack_guidance(&chain, target);
+        self.delivery
+            .notify_retarget(&child.task, number, parent_number, target, false, &guidance)
+            .await?;
+        store.clear_pr_stack_parent(&child.pr.url).await?;
+        Ok(())
     }
 
     /// Hands the fallback match's candidates to `handle`.
@@ -268,6 +488,17 @@ impl Projector {
         previous: Option<&PrSnapshot>,
     ) -> Result<Option<Task>, DeliveryError> {
         let row = row_snapshot(snap);
+        // Stack upkeep reads the row before it moves; only a new head or target can need it.
+        let moved = previous.is_none_or(|p| {
+            p.change.head_sha != snap.change.head_sha
+                || p.change.target_branch != snap.change.target_branch
+        });
+        if moved {
+            if !self.restack(snap).await? {
+                return Ok(None);
+            }
+            self.noticed_retarget(snap).await?;
+        }
         let Some(task) = self.delivery.apply_change(&row).await? else {
             return Ok(None);
         };
