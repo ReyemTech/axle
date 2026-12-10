@@ -752,3 +752,44 @@ store_matrix!(
         assert_eq!(deployed().await, 1);
     }
 );
+
+store_matrix!(engine_merged_records_the_landing_commit, |store: Arc<
+    dyn Store,
+>| async move {
+    // #9 merged into its parent's branch (its own merge commit c0ffee01), and the parent was
+    // squash-merged into main as 1a2d1a2d: the Merged stage records the landing commit the
+    // rule passed, which is what Released and Deployed then follow.
+    let f = fx(store).await;
+    f.store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web".into(),
+                number: 9,
+                state: axle::domain::PrState::Merged,
+                title: "t".into(),
+                head_ref: "feat".into(),
+                head_sha: "aaaaaaaa1".into(),
+                base_ref: "feat/parent".into(),
+                default_branch: Some("main".into()),
+                merged_at: Some(T0),
+                merge_commit_sha: Some("c0ffee01".into()),
+                mergeable: Some("clean".into()),
+            },
+            T0,
+        )
+        .await
+        .unwrap();
+    let (t, pr) = (f.task().await, f.pr().await);
+    let e = f
+        .delivery
+        .engine_advance_merged(&t, &pr, Some("1a2d1a2d"))
+        .await
+        .unwrap();
+    assert!(matches!(e, Effect::Done(_)), "{e:?}");
+    let rows = f.store.delivery_in_flight().await.unwrap();
+    let row = rows
+        .iter()
+        .find(|r| r.task.id == f.task)
+        .expect("waiting for Released");
+    assert_eq!(row.merged_sha.as_deref(), Some("1a2d1a2d"));
+});
