@@ -1,0 +1,141 @@
+//! Checking a token's permissions per repository, and reading its rate limit, against a
+//! stubbed GitHub. Nothing here writes: merge checks probe PR #0, which never exists.
+
+#[macro_use]
+mod common;
+
+use axle::delivery::github::credentials::{SecretToken, TokenPurpose};
+use axle::delivery::github::verify::TokenVerifier;
+use common::github_stub::{GithubStub, StubResponse};
+use serde_json::json;
+
+fn token() -> SecretToken {
+    SecretToken::new("ghp_test1234".into())
+}
+
+/// Every read probe of `acme/web` answers 200.
+fn readable(stub: &GithubStub) {
+    stub.get(
+        "/repos/acme/web",
+        vec![StubResponse::ok(
+            json!({ "full_name": "acme/web", "default_branch": "main" }),
+        )],
+    );
+    for p in [
+        "/repos/acme/web/pulls?per_page=1",
+        "/repos/acme/web/commits?per_page=1",
+        "/repos/acme/web/deployments?per_page=1",
+        "/repos/acme/web/commits/main/check-runs?per_page=1",
+        "/repos/acme/web/commits/main/status",
+    ] {
+        stub.get(p, vec![StubResponse::ok(json!([]))]);
+    }
+}
+
+#[tokio::test]
+async fn read_token_all_permissions() {
+    let stub = GithubStub::start().await;
+    readable(&stub);
+    let check = TokenVerifier::new(stub.url.clone())
+        .check(&token(), "acme/web", TokenPurpose::Read)
+        .await;
+    assert!(check.visible);
+    assert!(check.missing.is_empty(), "{check:?}");
+    assert_eq!(check.error, None);
+    assert_eq!(check.repo, "acme/web");
+    // Reads only: no write probe for a read token.
+    assert!(stub.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[tokio::test]
+async fn refused_probe_names_permission() {
+    let stub = GithubStub::start().await;
+    readable(&stub);
+    stub.get(
+        "/repos/acme/web/pulls?per_page=1",
+        vec![
+            StubResponse::json(
+                403,
+                json!({ "message": "Resource not accessible by personal access token" }),
+            )
+            .header("x-accepted-github-permissions", "pull_requests=read"),
+        ],
+    );
+    let check = TokenVerifier::new(stub.url.clone())
+        .check(&token(), "acme/web", TokenPurpose::Read)
+        .await;
+    assert_eq!(check.missing, vec!["Pull requests: read".to_string()]);
+    assert!(check.visible);
+}
+
+#[tokio::test]
+async fn invisible_repo_is_not_a_missing_permission() {
+    let stub = GithubStub::start().await;
+    let check = TokenVerifier::new(stub.url.clone())
+        .check(&token(), "acme/secret", TokenPurpose::Read)
+        .await;
+    assert!(!check.visible);
+    assert!(check.missing.is_empty());
+    assert_eq!(check.error.as_deref(), Some("not visible to this token"));
+    assert_eq!(stub.requests().len(), 1, "stops after the repo read");
+}
+
+#[tokio::test]
+async fn merge_write_probes() {
+    let stub = GithubStub::start().await;
+    readable(&stub);
+    stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/0/merge",
+        vec![
+            StubResponse::json(403, json!({ "message": "Resource not accessible" }))
+                .header("x-accepted-github-permissions", "contents=write"),
+        ],
+    );
+    // PATCH /pulls/0 is unscripted: the stub's 404 is GitHub accepting the permission.
+    let check = TokenVerifier::new(stub.url.clone())
+        .check(&token(), "acme/web", TokenPurpose::Merge)
+        .await;
+    assert_eq!(check.missing, vec!["Contents: write".to_string()]);
+    let methods: Vec<String> = stub
+        .requests()
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path_and_query))
+        .collect();
+    assert!(methods.contains(&"PUT /repos/acme/web/pulls/0/merge".to_string()));
+    assert!(methods.contains(&"PATCH /repos/acme/web/pulls/0".to_string()));
+}
+
+#[tokio::test]
+async fn refused_without_header_is_named_generically() {
+    let stub = GithubStub::start().await;
+    readable(&stub);
+    stub.get(
+        "/repos/acme/web/deployments?per_page=1",
+        vec![StubResponse::json(403, json!({ "message": "nope" }))],
+    );
+    let check = TokenVerifier::new(stub.url.clone())
+        .check(&token(), "acme/web", TokenPurpose::Read)
+        .await;
+    assert_eq!(check.missing, vec!["Deployments: read".to_string()]);
+}
+
+#[tokio::test]
+async fn rate_limit_reads_core() {
+    let stub = GithubStub::start().await;
+    stub.get(
+        "/rate_limit",
+        vec![StubResponse::ok(json!({ "resources": { "core": {
+            "limit": 5000, "remaining": 4999, "reset": 1_796_810_400_i64 } } }))],
+    );
+    let rl = TokenVerifier::new(stub.url.clone())
+        .rate_limit(&token())
+        .await
+        .unwrap();
+    assert_eq!((rl.limit, rl.remaining), (5000, 4999));
+    assert_eq!(rl.reset_at.unix_timestamp(), 1_796_810_400);
+    assert_eq!(
+        stub.requests()[0].authorization.as_deref(),
+        Some("Bearer ghp_test1234")
+    );
+}

@@ -14,6 +14,7 @@ pub mod findings;
 pub mod permissions;
 pub mod poller;
 pub mod resolver;
+pub mod verify;
 
 use std::time::Duration;
 
