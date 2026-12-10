@@ -1026,6 +1026,21 @@ impl GithubCredentials for FakeCreds {
                     account: "acme".into(),
                 },
             })),
+            // Two stored tokens whose UUIDv7 ids share their first 8 hex digits (made
+            // within the same ~65 s).
+            n @ ("p1" | "p2") => Ok(Some(Resolved {
+                token: SecretToken::new(format!("ghp_{n}")),
+                source: CredentialSource::StoredPat {
+                    id: uuid::Uuid::parse_str(if n == "p1" {
+                        "01900000-0000-7000-8000-000000000001"
+                    } else {
+                        "01900000-0000-7000-8000-000000000002"
+                    })
+                    .unwrap(),
+                    purpose: TokenPurpose::Read,
+                    last4: n.into(),
+                },
+            })),
             "bad" => Err(CredentialError::KeyMismatch {
                 what: "stored read token …abcd".into(),
                 key_id: "1a2b3c4d".into(),
@@ -1088,6 +1103,35 @@ async fn lanes_per_credential() {
     // The env token's lane is not.
     assert!(query(&f, "b").await.is_ok());
     assert_eq!(stub.requests().len(), 2);
+}
+
+/// Stored tokens whose ids share the first 8 hex digits (and so their short label) still
+/// get separate lanes: a backoff on one does not hold the other, and snapshots name each.
+#[tokio::test]
+async fn stored_tokens_with_one_label_get_separate_lanes() {
+    let stub = GithubStub::start().await;
+    stub.on_as(
+        "POST",
+        "/graphql",
+        "Bearer ghp_p1",
+        vec![StubResponse::json(403, json!({ "message": "slow" })).header("retry-after", "120")],
+    );
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({ "data": { "ok": true } }))],
+    );
+    let f = lane_forge(&stub, Arc::default(), 4, None);
+    assert!(matches!(
+        query(&f, "p1").await,
+        Err(ObserveError::SecondaryLimit { .. })
+    ));
+    assert!(query(&f, "p2").await.is_ok(), "p2 has its own lane");
+    assert_eq!(stub.requests().len(), 2);
+    let p1 = f.transport().served_by(&repo("p1"));
+    let p2 = f.transport().served_by(&repo("p2"));
+    assert_ne!(p1, p2);
+    assert_eq!(p1, "pat:stored/read/01900000000070008000000000000001");
 }
 
 #[tokio::test]

@@ -88,9 +88,10 @@ pub enum CredentialSource {
 }
 
 impl CredentialSource {
-    /// A stable, secret-free key: `app:installation/7`, `pat:stored/read/<first 8 of id>`,
-    /// `env:AXL_GITHUB_TOKEN`, `static`. It keys the engine's per-credential lanes and fills
-    /// `pr_snapshots.credential`.
+    /// A short, secret-free label for people: `app:installation/7`,
+    /// `pat:stored/read/<first 8 of id>`, `env:AXL_GITHUB_TOKEN`, `static`. Two stored
+    /// tokens made within about a minute share a label (a UUIDv7's first 8 hex digits are
+    /// timestamp bits), so nothing is keyed by it: see `key`.
     pub fn label(&self) -> String {
         match self {
             Self::App {
@@ -102,6 +103,19 @@ impl CredentialSource {
             }
             Self::Env { var } => format!("env:{var}"),
             Self::Static => "static".to_string(),
+        }
+    }
+
+    /// A stable, secret-free key unique to the credential: `app:installation/7`,
+    /// `pat:stored/read/<full id>`, `env:AXL_GITHUB_TOKEN`, `static`. It keys the engine's
+    /// per-credential lanes and fills `pr_snapshots.credential`, so a replaced stored token
+    /// neither inherits the old one's backoff and budget nor reads as it in a snapshot.
+    pub fn key(&self) -> String {
+        match self {
+            Self::StoredPat { id, purpose, .. } => {
+                format!("pat:stored/{}/{}", purpose.as_str(), id.simple())
+            }
+            _ => self.label(),
         }
     }
 
@@ -481,6 +495,10 @@ mod tests {
             last4: "wxyz".into(),
         };
         assert_eq!(merge.label(), "pat:stored/merge/01900000");
+        assert_eq!(merge.key(), format!("pat:stored/merge/{}", id.simple()));
+        assert_eq!(app.key(), app.label());
+        assert_eq!(env.key(), env.label());
+        assert_eq!(CredentialSource::Static.key(), "static");
         assert_eq!(merge.describe(), "stored merge token …wxyz");
     }
 

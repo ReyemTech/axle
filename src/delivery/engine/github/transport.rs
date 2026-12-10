@@ -231,9 +231,9 @@ pub struct Transport {
     creds: Arc<dyn GithubCredentials>,
     concurrency: usize,
     budget_percent: Option<u8>,
-    /// One lane per resolved credential, keyed by its label.
+    /// One lane per resolved credential, keyed by its `CredentialSource::key`.
     lanes: Mutex<HashMap<String, Arc<Lane>>>,
-    /// The label of the credential that served each repository's latest request.
+    /// The key of the credential that served each repository's latest request.
     served_by: Mutex<HashMap<String, String>>,
     /// The short name of that credential, for error words.
     served_names: Mutex<HashMap<String, String>>,
@@ -266,12 +266,12 @@ impl Transport {
         }
     }
 
-    /// The lane of the credential labelled `label`, made on first use.
-    fn lane(&self, label: &str) -> Arc<Lane> {
+    /// The lane of the credential keyed `key`, made on first use.
+    fn lane(&self, key: &str) -> Arc<Lane> {
         self.lanes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(label.to_string())
+            .entry(key.to_string())
             .or_insert_with(|| {
                 Arc::new(Lane {
                     permits: Semaphore::new(self.concurrency),
@@ -285,8 +285,8 @@ impl Transport {
             .clone()
     }
 
-    /// The label of the credential that served `repo`'s latest request (`unknown` before
-    /// any): what a snapshot records as `observed_with`.
+    /// The key (`CredentialSource::key`) of the credential that served `repo`'s latest
+    /// request (`unknown` before any): what a snapshot records as `observed_with`.
     pub fn served_by(&self, repo: &RepoRef) -> String {
         self.served_by
             .lock()
@@ -389,20 +389,20 @@ impl Transport {
             }
         };
         let source = resolved.source;
-        let label = source.label();
+        let cred_key = source.key();
         let name = source.short();
         {
             let key = repo_key(repo);
             self.served_by
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(key.clone(), label.clone());
+                .insert(key.clone(), cred_key.clone());
             self.served_names
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(key, name.clone());
         }
-        let lane = self.lane(&label);
+        let lane = self.lane(&cred_key);
         let _permit = lane
             .permits
             .acquire()
