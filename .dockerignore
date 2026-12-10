@@ -1,4 +1,9 @@
 target
+!target/
+target/*
+!target/debug/
+target/debug/*
+!target/debug/axl
 .git
 .superpowers
 .concord

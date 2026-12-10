@@ -2,7 +2,14 @@ name: CodeQL
 
 on:
   pull_request:
-  merge_group:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - '.github/**'
+      - '.cargo/**'
+      - 'Cargo.*'
+      - 'build.rs'
+      - 'rust-toolchain*'
   push:
     branches: [main]
   schedule:
@@ -14,7 +21,7 @@ permissions:
 jobs:
   analyze:
     name: Analyze Rust and Actions
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    if: ${{ !startsWith(github.head_ref, 'release-plz-') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -38,7 +45,7 @@ jobs:
 
   analyze-fork:
     name: Analyze external PR without upload
-    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+    if: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release-plz-') && github.event.pull_request.head.repo.full_name != github.repository }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

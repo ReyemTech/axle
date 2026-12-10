@@ -130,16 +130,19 @@ rules, so renaming or sharding a job never leaves a required check waiting.
 
 ### What runs where
 
-| Event | Lint, build, tests | Helm | Docker smoke | cargo-deny (`supply-chain`) |
-|---|---|---|---|---|
-| Pull request | Test binaries its paths affect, plus all unit tests | If the chart changed | If code or the image changed | If `Cargo.toml`, `Cargo.lock` or `deny.toml` changed |
-| Pull request, docs only | Nothing (`ci-ok` passes) | No | No | No |
-| Pull request labelled `ci:full` | Everything | Yes | Yes | Yes |
-| Merge queue | Everything | Yes | Yes | No |
-| Push to `main` | Everything | Yes | Yes | No |
+| Event | Lint, build, tests | MSRV | Helm | Docker smoke / full image | cargo-deny | CodeQL / zizmor |
+|---|---|---|---|---|---|---|
+| Pull request | Affected test binaries plus unit tests; PR-scoped Rust cache | No | If the chart changed | Smoke from the compiled `axl` binary when code or image paths change; no full image build | If `Cargo.toml`, `Cargo.lock` or `deny.toml` changed | CodeQL for Rust/build/workflow paths; zizmor for `.github/**`; both skip release-plz PRs |
+| Pull request, docs only | Nothing (`ci-ok` passes) | No | No | No | No | No |
+| Pull request labelled `ci:full` | Everything | No | Yes | Smoke from the compiled `axl`; no full image build | Yes | The same path filters apply |
+| Merge queue | Everything | Yes | Yes | Smoke plus full production image build | No | No merge-queue scan |
+| Push to `main` | Everything | Yes | Yes | Smoke plus full production image build | No | Unfiltered push scans |
+| Nightly CI | Everything | Yes | Yes | Smoke plus full production image build | No | Weekly schedules run unfiltered |
 
-The merge queue and `main` skip cargo-deny so a new advisory never blocks unrelated work;
-`cargo-deny-advisories.yml` checks advisories daily and opens an issue when one appears.
+The merge queue, `main` and nightly CI skip cargo-deny so a new advisory never blocks
+unrelated work; `cargo-deny-advisories.yml` checks advisories daily and opens an issue when
+one appears. CodeQL and zizmor do not run in the merge queue: PR path-filtered scans and
+unfiltered main and weekly scans cover those changes.
 
 `scripts/ci/affected-tests.sh` holds the path map, in one place:
 
@@ -162,8 +165,10 @@ happens. `bash scripts/ci/affected-tests.test.sh` tests the map and runs in CI.
 
 Tests compile once into a nextest archive (`build-tests`) and run in four shards
 (`test (1/4)` … `test (4/4)`), each with its own Postgres, using the `ci` profile in
-`.config/nextest.toml`: no retries, so a flaky test fails visibly instead of bouncing queue
-entries at random.
+`.config/nextest.toml`. One retry is allowed; a recovered failure remains visible in the
+nextest summary and uploaded JUnit report. Rust build caches are saved in each PR's own cache
+scope, so later pushes to that PR can reuse cached dependency artifacts without writing to
+`main`'s cache.
 
 **Full run on a pull request:** add the `ci:full` label, then re-run the workflow (or push).
 The label is read when the run starts.

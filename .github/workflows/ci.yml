@@ -1,6 +1,6 @@
 name: ci
 
-# Every pull request, every merge queue group and every push to main runs this workflow; the
+# Pull requests, merge queue groups, main pushes and nightly runs use one workflow; the
 # `changes` job decides which jobs have work to do. `ci-ok` is the one check branch rules
 # require: it passes when no job failed or was cancelled, so a skipped job (a docs-only PR, a
 # release PR) never leaves a required check waiting. See CONTRIBUTING.md, "Merging".
@@ -10,12 +10,14 @@ on:
     types: [checks_requested]
   push:
     branches: [main]
+  schedule:
+    - cron: '15 5 * * *'
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -97,7 +99,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: clippy-pg-tests
+          save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --features pg-tests -- -D warnings
 
@@ -106,7 +109,8 @@ jobs:
   # they differ.
   msrv:
     needs: changes
-    if: ${{ needs.changes.outputs.code == 'true' }}
+    # Keep MSRV assurance on merge queue, main and nightly; it adds a third compile to PR CI.
+    if: ${{ needs.changes.outputs.code == 'true' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -122,13 +126,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --all-targets --locked
 
-  # One compile of every test binary (with pg-tests, so store_matrix! tests cover both
-  # backends), archived for the shards. A PR that runs a subset still builds everything:
-  # the compile is the cost, and the merge queue needs every binary anyway.
+  # Code changes compile every test binary once (with pg-tests, so store_matrix! tests cover
+  # both backends), archived for the shards. Docker-only changes build just axl for smoke.
   build-tests:
     needs: changes
-    if: ${{ needs.changes.outputs.code == 'true' }}
-    runs-on: ubuntu-latest
+    if: ${{ needs.changes.outputs.code == 'true' || needs.changes.outputs.docker == 'true' }}
+    runs-on: ubuntu-24.04
     env:
       # Every shard downloads the archive, so its size is the shards' start-up time. Strip
       # debug info (ours and the precompiled std's) from the ~100 test binaries; symbols
@@ -140,21 +143,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          # PRs and queue groups restore main's cache but never save their own, so it stays
-          # small and fresh.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Keys cover the stable toolchain, lockfile, test features, and stripped dev profile.
+          key: pg-tests-dev-debug-false
+          env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_DEV_STRIP
+          # PR caches are scoped to their merge ref and cannot write to main's cache.
+          save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
+        if: ${{ needs.changes.outputs.code == 'true' }}
         with:
           tool: nextest
       - run: cargo nextest archive --features pg-tests --archive-file nextest.tar.zst
+        if: ${{ needs.changes.outputs.code == 'true' }}
+      # Integration tests use CARGO_BIN_EXE_axl; export the same test-feature binary for smoke.
+      - run: cargo build --locked --features pg-tests --bin axl
+        if: ${{ needs.changes.outputs.docker == 'true' }}
       - run: ls -l nextest.tar.zst
+        if: ${{ needs.changes.outputs.code == 'true' }}
+      - run: ls -l target/debug/axl
+        if: ${{ needs.changes.outputs.docker == 'true' }}
       - uses: actions/upload-artifact@v4
+        if: ${{ needs.changes.outputs.code == 'true' }}
         with:
           name: nextest-archive
           path: nextest.tar.zst
           retention-days: 1
           # The archive is already zstd-compressed.
           compression-level: 0
+      - uses: actions/upload-artifact@v4
+        if: ${{ needs.changes.outputs.docker == 'true' }}
+        with:
+          name: smoke-binary
+          path: target/debug/axl
+          retention-days: 1
 
   test:
     needs: [changes, build-tests]
@@ -233,23 +253,37 @@ jobs:
         run: bash tests/helm.sh
 
   smoke:
-    needs: changes
+    needs: [changes, build-tests]
     if: ${{ needs.changes.outputs.docker == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - name: Build the image (layer cache)
-        uses: docker/build-push-action@v6
+      - uses: actions/download-artifact@v4
         with:
-          context: .
-          load: true
-          tags: axle-smoke:ci
-          cache-from: type=gha,scope=smoke
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=smoke' || '' }}
+          name: smoke-binary
+          path: target/debug
+      - name: Build thin smoke image from the test binary
+        run: |
+          chmod +x target/debug/axl
+          docker build --file Dockerfile --target smoke --tag axle-smoke:ci .
       - run: bash tests/smoke.sh
         env:
           AXL_SMOKE_IMAGE: axle-smoke:ci
+
+  # The full release Dockerfile build still gates the merge queue and runs on main/nightly.
+  docker:
+    needs: changes
+    if: ${{ needs.changes.outputs.docker == 'true' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the full production image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          cache-from: type=gha,scope=production
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=production' || '' }}
 
   # cargo-deny (deny.toml): advisories, licenses, bans and sources, on pull requests that
   # change Cargo.toml, Cargo.lock or deny.toml (see `deps` above).
@@ -267,7 +301,7 @@ jobs:
   # when any failed or was cancelled. Add new jobs to `needs`, never to the branch rules.
   ci-ok:
     if: ${{ always() }}
-    needs: [changes, lint, msrv, build-tests, test, helm, smoke, supply-chain]
+    needs: [changes, lint, msrv, build-tests, test, helm, smoke, docker, supply-chain]
     runs-on: ubuntu-latest
     steps:
       - name: Check every job

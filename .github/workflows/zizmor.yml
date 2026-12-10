@@ -2,8 +2,8 @@ name: zizmor
 
 on:
   pull_request:
-  merge_group:
-    types: [checks_requested]
+    paths:
+      - '.github/**'
   push:
     branches: [main]
   schedule:
@@ -16,7 +16,7 @@ jobs:
   audit:
     name: Audit GitHub Actions workflows
     # Never give a write token to code from another repository, including forks.
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    if: ${{ !startsWith(github.head_ref, 'release-plz-') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -36,7 +36,7 @@ jobs:
 
   audit-untrusted-pull-request:
     name: Audit external pull request (read only)
-    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+    if: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release-plz-') && github.event.pull_request.head.repo.full_name != github.repository }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
