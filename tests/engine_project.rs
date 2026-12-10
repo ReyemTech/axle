@@ -1041,3 +1041,41 @@ store_matrix!(
         assert_eq!(row.head_sha.as_deref(), Some("llll"));
     }
 );
+
+// A PR seen merged (a webhook) before it was linked: later passes do not read it again,
+// but the new link's row, still open, gets the stored merged state.
+store_matrix!(
+    cached_merge_is_projected_after_a_late_link,
+    |store| async move {
+        let f = fx(store).await;
+        let t = f.unlinked_task("late").await;
+        let forge = Arc::new(ScriptedForge::default());
+        let mut merged = snap(50, "mmmm");
+        merged.change.state = CrState::Merged;
+        merged.change.merge_commit_sha = Some("c50".into());
+        merged.change.merged_at = Some(T0);
+        *forge.ones.lock().unwrap() = vec![merged];
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        axle::delivery::engine::hints::enqueue_hints(
+            &*f.store,
+            &repo(),
+            &[axle::delivery::engine::webhook::WebhookHint::Pr(50)],
+            f.clock.now(),
+        )
+        .await
+        .unwrap();
+        obs.drain(2, Duration::minutes(10)).await;
+        f.delivery
+            .link_pr(Caller::Human, t, "https://github.com/acme/web/pull/50")
+            .await
+            .unwrap();
+        assert_eq!(
+            f.store.task_prs(&[t]).await.unwrap()[0].state,
+            PrState::Open
+        );
+        f.drain(&obs).await;
+        let row = &f.store.task_prs(&[t]).await.unwrap()[0];
+        assert_eq!(row.state, PrState::Merged);
+        assert_eq!(row.merge_commit_sha.as_deref(), Some("c50"));
+    }
+);

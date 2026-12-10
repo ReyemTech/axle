@@ -19,7 +19,7 @@ use super::model::{CrState, DeliveryView, DeployState, PrSnapshot};
 use super::queue::{WORK_LEASE, retry_at, work_target};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
-use crate::domain::{DeliveryStage, DeploySource, ReleaseSource};
+use crate::domain::{DeliveryStage, DeploySource, PrState, ReleaseSource};
 use crate::store::{
     EngineWork, InFlight, NewEngineObservation, ObserveOutcome, SnapshotWrite, Store, StoreError,
     StoredSnapshot, WorkEnd,
@@ -179,15 +179,18 @@ impl Observer {
 
     /// Projects the repo item's snapshots, merged and closed ones first (a stacked child
     /// read in the same pass then sees its parent's merge on the rows), then records the
-    /// cross-task stack parents.
+    /// cross-task stack parents. `cached` are stored merged or closed snapshots not read
+    /// again whose linked row is still open (linked after the PR closed, or a projection
+    /// that failed): they are projected first, like the terminal ones read now.
     async fn project_all(
         &self,
         repo: &super::model::ForgeRepo,
         snaps: &[PrSnapshot],
+        cached: &[PrSnapshot],
         stored: &[StoredSnapshot],
     ) {
         let Some(p) = &self.projector else { return };
-        let mut order: Vec<&PrSnapshot> = snaps.iter().collect();
+        let mut order: Vec<&PrSnapshot> = cached.iter().chain(snaps).collect();
         order.sort_by_key(|s| s.change.state == CrState::Open);
         for s in order {
             self.project_one(s, stored).await;
@@ -355,6 +358,9 @@ impl Observer {
                 // What is stored is projected whether the rest of the item succeeds or
                 // fails (a linked read, a store error after the upserts): the retry finds
                 // these heads already stored and would not project them again.
+                // Stored merged or closed snapshots of linked rows still open: projected
+                // with the rest, never read again.
+                let mut cached: Vec<PrSnapshot> = Vec::new();
                 let rest: Result<(), ItemError> = async {
                     // The fallback match links unreported PRs before the linked set is read, so
                     // a PR linked now is observed in this same item.
@@ -379,12 +385,23 @@ impl Observer {
                         {
                             continue;
                         }
-                        let done = stored.iter().find(|s| s.key.number == n).is_some_and(|s| {
+                        let done = stored.iter().find(|s| s.key.number == n).filter(|s| {
                             s.state == CrState::Merged.as_str()
                                 || s.state == CrState::Closed.as_str()
                         });
-                        if !done {
-                            wanted.push(n);
+                        match done {
+                            None => wanted.push(n),
+                            // Stored merged or closed (a webhook saw it before the link, or
+                            // its projection failed): not read again, but a row still open
+                            // gets the stored state.
+                            Some(s) if f.pr.state == PrState::Open => {
+                                if !cached.iter().any(|c| c.change.number == n)
+                                    && let Ok(snap) = PrSnapshot::from_stored(s)
+                                {
+                                    cached.push(snap);
+                                }
+                            }
+                            Some(_) => {}
                         }
                     }
                     for n in wanted {
@@ -442,7 +459,7 @@ impl Observer {
                     Ok(())
                 }
                 .await;
-                self.project_all(&repo, &snaps, &stored).await;
+                self.project_all(&repo, &snaps, &cached, &stored).await;
                 return rest;
             }
         }
