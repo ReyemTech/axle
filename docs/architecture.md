@@ -301,6 +301,9 @@ messages are never rewritten; an edit records the previous value.
 
 ## Delivery engine
 
+For running it (credentials, webhooks, failure classes, retention, upgrading), see the
+operator guide, [Delivery engine](engine.md).
+
 The forge-neutral delivery engine (design:
 `docs/superpowers/specs/2026-12-09-delivery-engine-design.md`) is the one system that tracks
 delivery; it runs whenever a GitHub credential is configured (DE 8/8 removed the old GitHub

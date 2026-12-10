@@ -348,9 +348,8 @@ their own `delivery.engine_rules` are listed under it with their value.
 It has three tabs:
 
 - **Health** (`/ui/engine`, also `/ui/engine/health`): one status line, then four sections.
-  - The status line: **Engine** (`off`; `on, not running` and why, such as no
-    `AXL_GITHUB_TOKEN`; `shadow · reading only`; or, once a rule is set to engine in
-    `delivery.engine_rules`, `running · acts for the rules set to engine, records the rest`), **Reconcile** (the interval in use and
+  - The status line: **Engine** (`off: no GitHub credential`; `not running: not started in
+    this process`; or `running · acts for every delivery rule`), **Reconcile** (the interval in use and
     whether [webhooks](delivery.md#webhooks) are healthy: while they are not, it is at most
     `AXL_GITHUB_POLL_SECS`), **Last reconcile** (when, how many repos, when the next is due),
     **Started**, **App settings** (once the server has checked its GitHub App: `in sync` or
@@ -377,7 +376,7 @@ It has three tabs:
   Off with nothing stored, it says how to turn the engine on. Off or not running with rows
   stored, it shows them under "Not running. Showing what it stored before." A section that
   cannot be read says so and leaves the others. The observe log (`engine_observations`)
-  follows `AXL_ENGINE_LOG_RETENTION_DAYS`. The panel re-renders when a shadow tick did work
+  follows `AXL_ENGINE_LOG_RETENTION_DAYS`. The panel re-renders when an engine tick did work
   and every 30 seconds.
 - **Activity** (`/ui/engine/activity`): each rule's decision per
   pull request and head, newest first, up to the latest 200. A row shows when it was last

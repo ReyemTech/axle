@@ -347,6 +347,9 @@ same trust as any agent on the server.
 
 ## GitHub
 
+Running the engine that does this (credentials, webhooks, failures, retention, upgrading):
+see the operator guide, [Delivery engine](engine.md).
+
 With `AXL_GITHUB_TOKEN` set ([configuration](configuration.md)), `axl serve` polls GitHub
 for the tasks in flight: tasks with a linked GitHub PR, in a project with stages on, whose
 furthest stage is before the project's last one, in any status but `done` and `cancelled`
@@ -897,6 +900,8 @@ within 7 days). **Recheck now** on the task page asks the engine to read the tas
 repository at once.
 
 ### The delivery engine
+
+How to turn it on, its guarantees and how to operate it: [Delivery engine](engine.md).
 
 The engine is the one system that tracks delivery. After each read it runs its rules for
 every in-flight PR it has a snapshot of, whatever the task's status, and for 30 minutes more
