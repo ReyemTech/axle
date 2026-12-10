@@ -491,6 +491,10 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "engine_observations",
+        decision: Decision::Skipped("operational log, rebuilt by the next observes"),
+    },
+    TableSpec {
         name: "engine_shadow_diffs",
         decision: Decision::Skipped("operational log, rebuilt by the next shadow pass"),
     },

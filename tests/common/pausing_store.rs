@@ -2012,6 +2012,34 @@ impl Store for PausingStore {
         self.inner.shadow_diff_counts().await
     }
 
+    async fn record_engine_observation(&self, o: &NewEngineObservation<'_>) -> StoreResult<()> {
+        self.before("record_engine_observation").await;
+        self.inner.record_engine_observation(o).await
+    }
+
+    async fn latest_engine_observations(&self) -> StoreResult<Vec<EngineObservation>> {
+        self.before("latest_engine_observations").await;
+        self.inner.latest_engine_observations().await
+    }
+
+    async fn engine_observation_tally(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<ObservationTally>> {
+        self.before("engine_observation_tally").await;
+        self.inner.engine_observation_tally(since).await
+    }
+
+    async fn list_engine_work(&self, limit: u32) -> StoreResult<Vec<EngineWork>> {
+        self.before("list_engine_work").await;
+        self.inner.list_engine_work(limit).await
+    }
+
+    async fn engine_snapshot_counts(&self) -> StoreResult<Vec<RepoSnapshotCount>> {
+        self.before("engine_snapshot_counts").await;
+        self.inner.engine_snapshot_counts().await
+    }
+
     async fn put_forge_credential(
         &self,
         c: &NewForgeCredential<'_>,

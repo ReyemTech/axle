@@ -1751,6 +1751,32 @@ impl Store for SqliteStore {
         SqliteStore::shadow_diff_counts(self).await
     }
 
+    async fn record_engine_observation(
+        &self,
+        o: &super::NewEngineObservation<'_>,
+    ) -> StoreResult<()> {
+        SqliteStore::record_engine_observation(self, o).await
+    }
+
+    async fn latest_engine_observations(&self) -> StoreResult<Vec<super::EngineObservation>> {
+        SqliteStore::latest_engine_observations(self).await
+    }
+
+    async fn engine_observation_tally(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<super::ObservationTally>> {
+        SqliteStore::engine_observation_tally(self, since).await
+    }
+
+    async fn list_engine_work(&self, limit: u32) -> StoreResult<Vec<super::EngineWork>> {
+        SqliteStore::list_engine_work(self, limit).await
+    }
+
+    async fn engine_snapshot_counts(&self) -> StoreResult<Vec<super::RepoSnapshotCount>> {
+        SqliteStore::engine_snapshot_counts(self).await
+    }
+
     async fn put_forge_credential(
         &self,
         c: &super::NewForgeCredential<'_>,

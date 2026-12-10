@@ -2212,6 +2212,46 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn record_engine_observation(
+        &self,
+        o: &super::NewEngineObservation<'_>,
+    ) -> StoreResult<()> {
+        self.timed(
+            "record_engine_observation",
+            self.inner.record_engine_observation(o),
+        )
+        .await
+    }
+
+    async fn latest_engine_observations(&self) -> StoreResult<Vec<super::EngineObservation>> {
+        self.timed(
+            "latest_engine_observations",
+            self.inner.latest_engine_observations(),
+        )
+        .await
+    }
+
+    async fn engine_observation_tally(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<super::ObservationTally>> {
+        self.timed(
+            "engine_observation_tally",
+            self.inner.engine_observation_tally(since),
+        )
+        .await
+    }
+
+    async fn list_engine_work(&self, limit: u32) -> StoreResult<Vec<super::EngineWork>> {
+        self.timed("list_engine_work", self.inner.list_engine_work(limit))
+            .await
+    }
+
+    async fn engine_snapshot_counts(&self) -> StoreResult<Vec<super::RepoSnapshotCount>> {
+        self.timed("engine_snapshot_counts", self.inner.engine_snapshot_counts())
+            .await
+    }
+
     async fn put_forge_credential(
         &self,
         c: &NewForgeCredential<'_>,

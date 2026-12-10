@@ -298,7 +298,9 @@ async fn prune_once_uses_retention() {
     engine.tick_once(true).await;
     assert_eq!(engine.prune_once().await.unwrap().snapshots, 0);
     f.clock.advance(Duration::days(40));
-    assert_eq!(engine.prune_once().await.unwrap().snapshots, 1);
+    let pruned = engine.prune_once().await.unwrap();
+    assert_eq!(pruned.snapshots, 1);
+    assert_eq!(pruned.observations, 1, "the observe log ages out with the rest");
 
     let g = fx(
         &[

@@ -1708,8 +1708,9 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<StoredSnapshot>>;
     /// Deletes up to `batch` `engine_actions` rows with `last_seen_at < before`, up to
     /// `batch` `pr_snapshots` rows with `taken_at < before` (a PR still in flight is re-read
-    /// every reconcile, so only gone or closed PRs age out), and up to `batch`
-    /// `engine_shadow_diffs` rows with `last_seen_at < before`.
+    /// every reconcile, so only gone or closed PRs age out), up to `batch`
+    /// `engine_shadow_diffs` rows with `last_seen_at < before`, and up to `batch`
+    /// `engine_observations` rows with `finished_at < before`.
     async fn prune_engine_log(
         &self,
         before: OffsetDateTime,
@@ -1740,6 +1741,24 @@ pub trait Store: Send + Sync {
     /// Diffs matching `f`, newest `last_seen_at` first, at most `f.row_limit()`.
     async fn list_shadow_diffs(&self, f: &ShadowDiffFilter) -> StoreResult<Vec<ShadowDiff>>;
     async fn shadow_diff_counts(&self) -> StoreResult<ShadowCounts>;
+    /// Logs one finished work item with id `o.id` (the claim's lease token); a second write
+    /// of the same id keeps the first row. `error` is cut to `OBSERVATION_ERROR_MAX` chars.
+    async fn record_engine_observation(&self, o: &NewEngineObservation<'_>) -> StoreResult<()>;
+    /// The newest observation (by `finished_at`, then `id`) of each repo-level item
+    /// (`number = REPO_WORK`) per (forge, host, repo_path), ordered by `repo_path`.
+    async fn latest_engine_observations(&self) -> StoreResult<Vec<EngineObservation>>;
+    /// Observations with `finished_at >= since` by (outcome, error class), most first, then
+    /// by outcome and error class.
+    async fn engine_observation_tally(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<ObservationTally>>;
+    /// Queue rows, leased first, then by `not_before`, `repo_path`, `number`; at most
+    /// `limit` (capped at `ENGINE_WORK_LIST_MAX`).
+    async fn list_engine_work(&self, limit: u32) -> StoreResult<Vec<EngineWork>>;
+    /// Snapshot counts per (forge, host, repo_path), `open` counting `state = 'open'`,
+    /// ordered by `repo_path`.
+    async fn engine_snapshot_counts(&self) -> StoreResult<Vec<RepoSnapshotCount>>;
 
     // ---- forge accounts and credentials (`store::forge`) ----
 

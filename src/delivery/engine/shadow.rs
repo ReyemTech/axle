@@ -1,5 +1,6 @@
 //! The shadow engine: the reconcile loop, nudges, the rule pass and the hourly prune. It
-//! reads through the forge and writes only its own queue, `pr_snapshots`, the decisions its
+//! reads through the forge and writes only its own queue, `pr_snapshots`, its observe log
+//! (`engine_observations`), the decisions its
 //! rules would make (`engine_actions`) and how they compare with the old poller
 //! (`engine_shadow_diffs`); it never writes a task, message, note or mark, and never sends a
 //! forge write.
@@ -169,8 +170,13 @@ impl ShadowEngine {
             total.actions += p.actions;
             total.snapshots += p.snapshots;
             total.shadow_diffs += p.shadow_diffs;
+            total.observations += p.observations;
             let batch = u64::from(ENGINE_PRUNE_BATCH);
-            if p.actions < batch && p.snapshots < batch && p.shadow_diffs < batch {
+            if p.actions < batch
+                && p.snapshots < batch
+                && p.shadow_diffs < batch
+                && p.observations < batch
+            {
                 return Ok(total);
             }
         }

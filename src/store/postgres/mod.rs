@@ -1767,6 +1767,32 @@ impl Store for PostgresStore {
         PostgresStore::shadow_diff_counts(self).await
     }
 
+    async fn record_engine_observation(
+        &self,
+        o: &super::NewEngineObservation<'_>,
+    ) -> StoreResult<()> {
+        PostgresStore::record_engine_observation(self, o).await
+    }
+
+    async fn latest_engine_observations(&self) -> StoreResult<Vec<super::EngineObservation>> {
+        PostgresStore::latest_engine_observations(self).await
+    }
+
+    async fn engine_observation_tally(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<super::ObservationTally>> {
+        PostgresStore::engine_observation_tally(self, since).await
+    }
+
+    async fn list_engine_work(&self, limit: u32) -> StoreResult<Vec<super::EngineWork>> {
+        PostgresStore::list_engine_work(self, limit).await
+    }
+
+    async fn engine_snapshot_counts(&self) -> StoreResult<Vec<super::RepoSnapshotCount>> {
+        PostgresStore::engine_snapshot_counts(self).await
+    }
+
     async fn put_forge_credential(
         &self,
         c: &super::NewForgeCredential<'_>,

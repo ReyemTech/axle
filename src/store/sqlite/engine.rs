@@ -11,6 +11,10 @@ use crate::store::{
     ShadowDiffFilter, ShadowDiffWrite, SnapshotWrite, StoreError, StoreResult, StoredSnapshot,
     WorkEnd,
 };
+use crate::store::{
+    ENGINE_WORK_LIST_MAX, EngineObservation, NewEngineObservation, ObservationTally,
+    RepoSnapshotCount, cut_observation_error,
+};
 
 use super::SqliteStore;
 use super::common::{opt_uuid, parse_text, ts, uuid_of};
@@ -383,11 +387,23 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        let observations = sqlx::query(
+            "DELETE FROM engine_observations WHERE scope_id = ?1 AND rowid IN (
+                 SELECT rowid FROM engine_observations
+                  WHERE scope_id = ?1 AND finished_at < ?2 LIMIT ?3)",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(before))
+        .bind(batch)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         tx.commit().await?;
         Ok(EnginePruned {
             actions,
             snapshots,
             shadow_diffs,
+            observations,
         })
     }
 }
@@ -786,4 +802,154 @@ fn counts_of(rows: &[(String, i64)]) -> ShadowCounts {
         }
     }
     c
+}
+
+macro_rules! observation_cols {
+    () => {
+        "id, forge, host, repo_path, number, reason, attempt, started_at, finished_at, \
+         duration_ms, outcome, error_class, error, prs_read, written, truncated"
+    };
+}
+
+fn observation_from(r: &SqliteRow) -> StoreResult<EngineObservation> {
+    Ok(EngineObservation {
+        id: uuid_of(r.try_get("id")?)?,
+        key: key_from(r)?,
+        reason: parse_text(r.try_get("reason")?)?,
+        attempt: r.try_get("attempt")?,
+        started_at: ts::dec(r.try_get("started_at")?)?,
+        finished_at: ts::dec(r.try_get("finished_at")?)?,
+        duration_ms: r.try_get("duration_ms")?,
+        outcome: parse_text(r.try_get("outcome")?)?,
+        error_class: r.try_get("error_class")?,
+        error: r.try_get("error")?,
+        prs_read: r.try_get("prs_read")?,
+        written: r.try_get("written")?,
+        truncated: r.try_get::<i64, _>("truncated")? != 0,
+    })
+}
+
+impl SqliteStore {
+    pub(super) async fn record_engine_observation(
+        &self,
+        o: &NewEngineObservation<'_>,
+    ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "INSERT INTO engine_observations
+                 (scope_id, id, forge, host, repo_path, number, reason, attempt, started_at,
+                  finished_at, duration_ms, outcome, error_class, error, prs_read, written,
+                  truncated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(in_scope)
+        .bind(o.id.to_string())
+        .bind(&o.key.forge)
+        .bind(&o.key.host)
+        .bind(&o.key.repo_path)
+        .bind(o.key.number)
+        .bind(o.reason.as_str())
+        .bind(o.attempt)
+        .bind(ts::enc(o.started_at))
+        .bind(ts::enc(o.finished_at))
+        .bind(o.duration_ms.max(0))
+        .bind(o.outcome.as_str())
+        .bind(o.error_class)
+        .bind(o.error.map(cut_observation_error))
+        .bind(o.prs_read)
+        .bind(o.written)
+        .bind(i64::from(o.truncated))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn latest_engine_observations(&self) -> StoreResult<Vec<EngineObservation>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            observation_cols!(),
+            " FROM (SELECT o.*, ROW_NUMBER() OVER (
+                        PARTITION BY o.forge, o.host, o.repo_path
+                        ORDER BY o.finished_at DESC, o.id DESC) AS n_row
+                      FROM engine_observations o
+                     WHERE o.scope_id = ?1 AND o.number = 0)
+              WHERE n_row = 1
+              ORDER BY repo_path, host, forge"
+        ))
+        .bind(in_scope)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(observation_from).collect()
+    }
+
+    pub(super) async fn engine_observation_tally(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<ObservationTally>> {
+        let in_scope = self.db.scope();
+        let rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+            "SELECT outcome, error_class, COUNT(*) AS n FROM engine_observations
+              WHERE scope_id = ?1 AND finished_at >= ?2
+              GROUP BY outcome, error_class
+              ORDER BY n DESC, outcome, COALESCE(error_class, '')",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(since))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.into_iter()
+            .map(|(outcome, error_class, count)| {
+                Ok(ObservationTally {
+                    outcome: parse_text(&outcome)?,
+                    error_class,
+                    count,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn list_engine_work(&self, limit: u32) -> StoreResult<Vec<EngineWork>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            work_cols!(),
+            " FROM engine_work WHERE scope_id = ?1
+              ORDER BY CASE WHEN state = 'leased' THEN 0 ELSE 1 END, not_before, repo_path,
+                       number, id
+              LIMIT ?2"
+        ))
+        .bind(in_scope)
+        .bind(i64::from(limit.min(ENGINE_WORK_LIST_MAX)))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(work_from).collect()
+    }
+
+    pub(super) async fn engine_snapshot_counts(&self) -> StoreResult<Vec<RepoSnapshotCount>> {
+        let in_scope = self.db.scope();
+        let rows: Vec<(String, String, String, i64, i64)> = sqlx::query_as(
+            "SELECT forge, host, repo_path, COUNT(*),
+                    SUM(CASE WHEN state = 'open' THEN 1 ELSE 0 END)
+               FROM pr_snapshots WHERE scope_id = ?1
+              GROUP BY forge, host, repo_path
+              ORDER BY repo_path, host, forge",
+        )
+        .bind(in_scope)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(forge, host, repo_path, total, open)| RepoSnapshotCount {
+                forge,
+                host,
+                repo_path,
+                total,
+                open,
+            })
+            .collect())
+    }
 }

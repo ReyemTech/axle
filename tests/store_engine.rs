@@ -13,6 +13,10 @@ use axle::store::{
     ShadowCounts, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, SnapshotWrite, Store,
     StoredSnapshot, WorkEnd, WorkReason, WorkState,
 };
+use axle::store::{
+    ENGINE_WORK_LIST_MAX, NewEngineObservation, OBSERVATION_ERROR_MAX, ObservationTally,
+    ObserveOutcome, RepoSnapshotCount,
+};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -362,6 +366,7 @@ store_matrix!(
                 actions: 0,
                 snapshots: 1,
                 shadow_diffs: 0,
+                observations: 0,
             }
         );
         assert!(store.pr_snapshot(&key(1)).await.unwrap().is_none());
@@ -942,7 +947,8 @@ store_matrix!(prune_engine_log_prunes_shadow_diffs, |store: Arc<
         EnginePruned {
             actions: 1,
             snapshots: 0,
-            shadow_diffs: 1
+            shadow_diffs: 1,
+            observations: 0,
         }
     );
     assert_eq!(
@@ -983,3 +989,238 @@ store_matrix!(
         assert_eq!(got, vec!["auto_complete", "auto_complete:reopen"]);
     }
 );
+
+fn repo_key(repo: &str, number: i64) -> PrKey {
+    PrKey {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: repo.into(),
+        number,
+    }
+}
+
+/// An observation of `key` finished at `at`; `failed` names the error class.
+fn obs<'a>(
+    key: &'a PrKey,
+    at: OffsetDateTime,
+    failed: Option<&'a str>,
+) -> NewEngineObservation<'a> {
+    NewEngineObservation {
+        id: Uuid::now_v7(),
+        key,
+        reason: WorkReason::Reconcile,
+        attempt: 0,
+        started_at: at - Duration::seconds(2),
+        finished_at: at,
+        duration_ms: 1_200,
+        outcome: if failed.is_some() {
+            ObserveOutcome::Failed
+        } else {
+            ObserveOutcome::Ok
+        },
+        error_class: failed,
+        error: failed.map(|_| "the credential lacks a permission: pull_requests=read"),
+        prs_read: 0,
+        written: 0,
+        truncated: false,
+    }
+}
+
+store_matrix!(
+    observations_record_and_latest_per_repo,
+    |store: Arc<dyn Store>| async move {
+        let web = repo_key("acme/web", 0);
+        let web_pr = repo_key("acme/web", 9);
+        let api = repo_key("acme/api", 0);
+        store
+            .record_engine_observation(&obs(&web, T0, None))
+            .await
+            .unwrap();
+        let mut failed = obs(&web, T0 + Duration::minutes(5), Some("missing_permission"));
+        failed.reason = WorkReason::Nudge;
+        failed.attempt = 2;
+        store.record_engine_observation(&failed).await.unwrap();
+        store
+            .record_engine_observation(&obs(&web_pr, T0 + Duration::minutes(9), None))
+            .await
+            .unwrap();
+        let mut api_ok = obs(&api, T0 + Duration::minutes(1), None);
+        api_ok.truncated = true;
+        api_ok.prs_read = 100;
+        api_ok.written = 97;
+        store.record_engine_observation(&api_ok).await.unwrap();
+
+        let latest = store.latest_engine_observations().await.unwrap();
+        assert_eq!(latest.len(), 2, "{latest:?}");
+        assert_eq!(latest[0].id, api_ok.id);
+        assert_eq!(latest[0].key, api);
+        assert!(latest[0].truncated);
+        assert_eq!((latest[0].prs_read, latest[0].written), (100, 97));
+        assert_eq!(latest[0].outcome, ObserveOutcome::Ok);
+        assert_eq!(latest[1].id, failed.id);
+        assert_eq!(latest[1].outcome, ObserveOutcome::Failed);
+        assert_eq!(latest[1].error_class.as_deref(), Some("missing_permission"));
+        assert!(
+            latest[1]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("pull_requests=read")
+        );
+        assert_eq!(latest[1].reason, WorkReason::Nudge);
+        assert_eq!(latest[1].attempt, 2);
+        assert_eq!(latest[1].duration_ms, 1_200);
+        assert_eq!(latest[1].finished_at, T0 + Duration::minutes(5));
+        assert_eq!(latest[1].started_at, T0 + Duration::minutes(5) - Duration::seconds(2));
+    }
+);
+
+store_matrix!(
+    observation_write_is_once_per_claim,
+    |store: Arc<dyn Store>| async move {
+        // The id is the claim's lease token: writing the same claim again keeps one row.
+        let web = repo_key("acme/web", 0);
+        let first = obs(&web, T0, None);
+        store.record_engine_observation(&first).await.unwrap();
+        let mut again = first.clone();
+        again.outcome = ObserveOutcome::Failed;
+        again.error_class = Some("transient");
+        store.record_engine_observation(&again).await.unwrap();
+        let tally = store
+            .engine_observation_tally(T0 - Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            tally,
+            vec![ObservationTally {
+                outcome: ObserveOutcome::Ok,
+                error_class: None,
+                count: 1
+            }]
+        );
+    }
+);
+
+store_matrix!(observation_tally_counts_since, |store: Arc<dyn Store>| async move {
+    let web = repo_key("acme/web", 0);
+    for (at, failed) in [
+        (T0 - Duration::hours(2), None),
+        (T0 - Duration::hours(1), Some("missing_permission")),
+        (T0 - Duration::minutes(10), Some("budget_capped")),
+        (T0 - Duration::minutes(10), Some("budget_capped")),
+        (T0 - Duration::minutes(5), None),
+    ] {
+        store
+            .record_engine_observation(&obs(&web, at, failed))
+            .await
+            .unwrap();
+    }
+    let tally = store
+        .engine_observation_tally(T0 - Duration::hours(1))
+        .await
+        .unwrap();
+    let t = |outcome, class: Option<&str>, count| ObservationTally {
+        outcome,
+        error_class: class.map(str::to_string),
+        count,
+    };
+    assert_eq!(
+        tally,
+        vec![
+            t(ObserveOutcome::Failed, Some("budget_capped"), 2),
+            t(ObserveOutcome::Failed, Some("missing_permission"), 1),
+            t(ObserveOutcome::Ok, None, 1),
+        ]
+    );
+});
+
+store_matrix!(observation_error_is_truncated, |store: Arc<dyn Store>| async move {
+    let web = repo_key("acme/web", 0);
+    let long = "é".repeat(2000);
+    let mut o = obs(&web, T0, Some("transient"));
+    o.error = Some(&long);
+    store.record_engine_observation(&o).await.unwrap();
+    let latest = store.latest_engine_observations().await.unwrap();
+    assert_eq!(
+        latest[0].error.as_deref().unwrap().chars().count(),
+        OBSERVATION_ERROR_MAX
+    );
+});
+
+store_matrix!(prune_drops_old_observations, |store: Arc<dyn Store>| async move {
+    let web = repo_key("acme/web", 0);
+    let api = repo_key("acme/api", 0);
+    store
+        .record_engine_observation(&obs(&web, T0 - Duration::days(31), None))
+        .await
+        .unwrap();
+    store
+        .record_engine_observation(&obs(&api, T0 - Duration::days(1), None))
+        .await
+        .unwrap();
+    let pruned = store
+        .prune_engine_log(T0 - Duration::days(30), ENGINE_PRUNE_BATCH)
+        .await
+        .unwrap();
+    assert_eq!(pruned.observations, 1);
+    let latest = store.latest_engine_observations().await.unwrap();
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].key, api);
+    // A batch of 1 deletes at most one row.
+    for d in [40, 41] {
+        store
+            .record_engine_observation(&obs(&web, T0 - Duration::days(d), None))
+            .await
+            .unwrap();
+    }
+    let pruned = store
+        .prune_engine_log(T0 - Duration::days(30), 1)
+        .await
+        .unwrap();
+    assert_eq!(pruned.observations, 1);
+});
+
+store_matrix!(list_engine_work_orders_leased_first, |store: Arc<dyn Store>| async move {
+    let (a, b, c) = (
+        repo_key("acme/a", 0),
+        repo_key("acme/b", 0),
+        repo_key("acme/c", 0),
+    );
+    enqueue(&store, &a, WorkReason::Reconcile, T0 + Duration::minutes(1), T0).await;
+    enqueue(&store, &b, WorkReason::Reconcile, T0, T0).await;
+    enqueue(&store, &c, WorkReason::Reconcile, T0 - Duration::minutes(1), T0).await;
+    let leased = store.claim_engine_work(T0, LEASE).await.unwrap().unwrap();
+    assert_eq!(leased.key, c);
+    let rows = store.list_engine_work(10).await.unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.key.clone()).collect::<Vec<_>>(),
+        vec![c, b, a]
+    );
+    assert_eq!(rows[0].state, WorkState::Leased);
+    assert_eq!(store.list_engine_work(2).await.unwrap().len(), 2);
+    assert!(ENGINE_WORK_LIST_MAX >= 200);
+});
+
+store_matrix!(snapshot_counts_per_repo, |store: Arc<dyn Store>| async move {
+    let json = snapshot_json("aaa");
+    for (repo, n, state) in [
+        ("acme/web", 1, "open"),
+        ("acme/web", 2, "merged"),
+        ("acme/web", 3, "open"),
+        ("acme/api", 9, "closed"),
+    ] {
+        let k = repo_key(repo, n);
+        let mut w = write(&k, "aaa", &json, T0);
+        w.state = state;
+        store.upsert_pr_snapshot(&w).await.unwrap();
+    }
+    let counts = store.engine_snapshot_counts().await.unwrap();
+    let c = |repo: &str, total, open| RepoSnapshotCount {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: repo.into(),
+        total,
+        open,
+    };
+    assert_eq!(counts, vec![c("acme/api", 1, 0), c("acme/web", 3, 2)]);
+});
