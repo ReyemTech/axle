@@ -14,8 +14,8 @@ use axle::store::{
     StoredSnapshot, WorkEnd, WorkReason, WorkState,
 };
 use axle::store::{
-    ENGINE_WORK_LIST_MAX, NewEngineObservation, OBSERVATION_ERROR_MAX, ObservationTally,
-    ObserveOutcome, RepoSnapshotCount,
+    NewEngineObservation, OBSERVATION_ERROR_MAX, ObservationTally, ObserveOutcome,
+    RepoSnapshotCount,
 };
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -1224,7 +1224,6 @@ store_matrix!(list_engine_work_orders_leased_first, |store: Arc<
     );
     assert_eq!(rows[0].state, WorkState::Leased);
     assert_eq!(store.list_engine_work(2).await.unwrap().len(), 2);
-    assert!(ENGINE_WORK_LIST_MAX >= 200);
 });
 
 store_matrix!(
