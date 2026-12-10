@@ -91,6 +91,8 @@ struct FakeForge {
     /// `observe_repo` returns its snapshots stopped part-way on this error.
     stopped: Mutex<Option<ObserveError>>,
     ones: Mutex<HashMap<i64, PrSnapshot>>,
+    /// `observe_one` of these numbers fails with the error.
+    one_errors: Mutex<HashMap<i64, ObserveError>>,
     known_seen: Mutex<Vec<(String, KnownHeads)>>,
     one_calls: Mutex<Vec<i64>>,
     /// On every `observe_repo`: the states of these queue rows at that moment.
@@ -155,6 +157,9 @@ impl Forge for FakeForge {
         _known: Option<&KnownHead>,
     ) -> Result<Option<PrSnapshot>, ObserveError> {
         self.one_calls.lock().unwrap().push(number);
+        if let Some(e) = self.one_errors.lock().unwrap().get(&number) {
+            return Err(e.clone());
+        }
         Ok(self.ones.lock().unwrap().get(&number).cloned())
     }
 }
@@ -393,6 +398,169 @@ store_matrix_raw!(
         assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9]);
     }
 );
+
+/// Links PR `numbers` of `Acme/Web` to in-flight tasks, one task each.
+async fn link_prs(store: &Arc<dyn Store>, numbers: &[i64]) {
+    let clock = Arc::new(TestClock::new(T0));
+    let tasks = TaskService::new(
+        store.clone(),
+        clock.clone(),
+        Duration::minutes(15),
+        Duration::hours(2),
+        Duration::seconds(90),
+    );
+    let delivery = DeliveryService::new(store.clone(), clock.clone());
+    let owner = IdentityService::resolve(
+        &**store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/Acme/Web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&**store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let p = owner.project.clone().unwrap();
+    delivery
+        .set_stages(&p, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+        .await
+        .unwrap();
+    for n in numbers {
+        let t = tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: p.id,
+                    title: format!("t{n}"),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        tasks.claim(&owner, t.id).await.unwrap();
+        delivery
+            .link_pr(
+                Caller::Human,
+                t.id,
+                &format!("https://github.com/Acme/Web/pull/{n}"),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+store_matrix!(
+    linked_pr_not_found_is_skipped,
+    |store: Arc<dyn Store>| async move {
+        link_prs(&store, &[9]).await;
+        let f = fx(store.clone());
+        f.forge.repos.lock().unwrap().insert(
+            "acme/web".into(),
+            Ok(vec![snap("acme/web", 1, "a1", CrState::Open)]),
+        );
+        f.forge
+            .one_errors
+            .lock()
+            .unwrap()
+            .insert(9, ObserveError::NotFound);
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9]);
+        assert!(
+            store
+                .pr_snapshot(&repo("acme/web").key(1))
+                .await
+                .unwrap()
+                .is_some(),
+            "the open PR is stored"
+        );
+        assert!(
+            store
+                .engine_work(&repo("acme/web").key(0))
+                .await
+                .unwrap()
+                .is_none(),
+            "the item completed"
+        );
+        assert!(
+            f.logs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("#9 not found"))
+        );
+    }
+);
+
+store_matrix!(linked_pr_failure_keeps_what_was_read, |store: Arc<
+    dyn Store,
+>| async move {
+    link_prs(&store, &[8, 9]).await;
+    let f = fx(store.clone());
+    f.forge.repos.lock().unwrap().insert(
+        "acme/web".into(),
+        Ok(vec![snap("acme/web", 1, "a1", CrState::Open)]),
+    );
+    f.forge
+        .ones
+        .lock()
+        .unwrap()
+        .insert(8, snap("acme/web", 8, "z8", CrState::Merged));
+    f.forge
+        .one_errors
+        .lock()
+        .unwrap()
+        .insert(9, ObserveError::Transient("502 Bad Gateway".into()));
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
+    assert!(
+        store
+            .pr_snapshot(&repo("acme/web").key(1))
+            .await
+            .unwrap()
+            .is_some(),
+        "the open PR is stored"
+    );
+    // Every linked PR read before the failing one is stored.
+    let calls = f.forge.one_calls.lock().unwrap().clone();
+    let failed_at = calls.iter().position(|n| *n == 9).unwrap();
+    for n in &calls[..failed_at] {
+        assert!(
+            store
+                .pr_snapshot(&repo("acme/web").key(*n))
+                .await
+                .unwrap()
+                .is_some(),
+            "linked PR {n} is stored"
+        );
+    }
+    let w = queued(&store, "acme/web").await;
+    assert_eq!(w.state, WorkState::Queued);
+    assert_eq!(w.last_error_class.as_deref(), Some("transient"));
+
+    // The retry reads 8 only if it was not stored yet, and 9 again; with 9 back, it completes.
+    f.forge.one_errors.lock().unwrap().clear();
+    f.forge
+        .ones
+        .lock()
+        .unwrap()
+        .insert(9, snap("acme/web", 9, "z9", CrState::Merged));
+    f.clock.advance(Duration::hours(1));
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+    for n in [8, 9] {
+        assert!(
+            store
+                .pr_snapshot(&repo("acme/web").key(n))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+});
 
 store_matrix!(permission_error_stops_only_that_repo, |store: Arc<
     dyn Store,
