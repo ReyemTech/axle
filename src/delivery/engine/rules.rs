@@ -478,6 +478,7 @@ impl RulePass {
         if on_engine {
             let notes = self.system_notes(f.task.id).await?;
             let evidence = OldEvidence {
+                repo: &f.pr.repo,
                 number,
                 head,
                 marks: &f.pr.review_marks,

@@ -17,7 +17,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::compare::{OldEvidence, old_side};
+use super::compare::{NoteSeen, OldEvidence, links_pr, names_pr, old_side};
 use super::decide::findings_note;
 use super::decide::marks::{AT, PATCH_HASH, REQUESTED_HEAD, REVIEWED_COMMITS, REVIEWED_HEAD};
 use super::decide::{Action, ActionKind, Decision};
@@ -92,16 +92,81 @@ fn review_marks(b: &BackfillPr<'_>) -> Vec<(String, &'static str, serde_json::Va
     out
 }
 
-/// Whether the old poller already made `a`'s effect (see the module comment).
+/// The time an idempotency key is scoped after (`…:after:<unix seconds>`): a timeout
+/// re-request, or a completion after a reopen. Evidence from before it belongs to an earlier
+/// attempt.
+fn after_of(key: &str) -> Option<OffsetDateTime> {
+    let (_, tail) = key.rsplit_once(":after:")?;
+    let secs: i64 = tail
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    OffsetDateTime::from_unix_timestamp(secs).ok()
+}
+
+/// Whether the old poller already made `a`'s effect (see the module comment). An action
+/// scoped after a time (`after_of`) counts only evidence of that attempt: events and notes
+/// after the time, and for a re-requested review round an Axle request comment after it
+/// (the poller's `requested_head` mark carries no time, so it never proves a re-request).
 pub fn done_by_poller(a: &Action, b: &BackfillPr<'_>) -> Option<String> {
-    let ev = b.evidence;
+    let Some(after) = after_of(&a.idempotency_key) else {
+        return done_with(a, b, b.evidence);
+    };
+    match &a.kind {
+        ActionKind::RequestReview { .. } => {
+            use crate::service::delivery::review_rounds::REQUEST_MARKER;
+            let asked = b
+                .snapshot
+                .conversation
+                .comments
+                .iter()
+                .any(|c| c.body.contains(REQUEST_MARKER) && c.created_at > after);
+            if !asked {
+                return None;
+            }
+        }
+        // Other review-round actions after a lapsed request: no evidence ties them to this
+        // attempt, so they are not backfilled.
+        _ if a.rule == super::decide::RuleId::REVIEW_ROUND => return None,
+        _ => {}
+    }
+    let events: Vec<_> = b
+        .evidence
+        .events
+        .iter()
+        .filter(|e| e.at > after)
+        .cloned()
+        .collect();
+    let notes: Vec<NoteSeen> = b
+        .evidence
+        .notes
+        .iter()
+        .filter(|n| n.at > after)
+        .cloned()
+        .collect();
+    let ev = OldEvidence {
+        events: &events,
+        notes: &notes,
+        ..*b.evidence
+    };
+    done_with(a, b, &ev)
+}
+
+fn done_with(a: &Action, b: &BackfillPr<'_>, ev: &OldEvidence<'_>) -> Option<String> {
     let number = ev.number;
     let head = ev.head;
-    let note_at_or_after = |prefixes: &[String], at: OffsetDateTime| {
+    let repo = ev.repo;
+    // A note for this PR: its subject names the number (`#7` is not `#71`); a CI or
+    // feedback note's body also links the PR in this repository (two PRs of a task can share
+    // a number). The conflict note links nothing; its event names the PR's head.
+    let note_at_or_after = |prefixes: &[String], at: OffsetDateTime, linked: bool| {
         ev.notes
             .iter()
             .filter(|n| n.at >= at)
-            .find(|n| prefixes.iter().any(|p| n.subject.starts_with(p.as_str())))
+            .filter(|n| !linked || links_pr(&n.body, repo, number))
+            .find(|n| prefixes.iter().any(|p| names_pr(&n.subject, p)))
             .map(|n| format!("the old poller noted \"{}\"", n.subject))
     };
     match &a.kind {
@@ -115,7 +180,7 @@ pub fn done_by_poller(a: &Action, b: &BackfillPr<'_>) -> Option<String> {
                     p["state"] == "failing" && p["head_sha"].as_str() == Some(head)
                 })
             })
-            .find_map(|e| note_at_or_after(&[format!("CI failing on PR #{number}")], e.at)),
+            .find_map(|e| note_at_or_after(&[format!("CI failing on PR #{number}")], e.at, true)),
         // A feedback note at or after the newest open item covers every item.
         ActionKind::NoteFindings { .. } => {
             let newest = findings_note::items(b.snapshot)
@@ -128,6 +193,7 @@ pub fn done_by_poller(a: &Action, b: &BackfillPr<'_>) -> Option<String> {
                     format!("Changes requested on PR #{number}"),
                 ],
                 newest,
+                true,
             )
         }
         // The poller records the episode either way; it noted only with it.
@@ -142,7 +208,7 @@ pub fn done_by_poller(a: &Action, b: &BackfillPr<'_>) -> Option<String> {
                         && p["head_sha"].as_str() == Some(head)
                 })
             })
-            .find_map(|e| note_at_or_after(&[format!("PR #{number} conflicts with")], e.at)),
+            .find_map(|e| note_at_or_after(&[format!("PR #{number} conflicts with")], e.at, false)),
         ActionKind::Custom { .. } => None,
         // Marks, task events and stages only the poller's action writes: the comparator's
         // evidence.

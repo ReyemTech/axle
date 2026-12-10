@@ -113,7 +113,7 @@ fn when(t: OffsetDateTime) -> String {
 }
 
 /// `subject` starts with `prefix` and the PR number ends there (`#7` is not `#71`).
-fn names_pr(subject: &str, prefix: &str) -> bool {
+pub(crate) fn names_pr(subject: &str, prefix: &str) -> bool {
     subject
         .strip_prefix(prefix)
         .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_ascii_digit()))
@@ -123,7 +123,7 @@ fn names_pr(subject: &str, prefix: &str) -> bool {
 /// with `/` before the owner and no digit after the number, ignoring ASCII case as GitHub
 /// does. Two PRs with the same number in different repositories of one task are told apart
 /// by this, since the note subjects name the number only.
-fn links_pr(body: &str, repo: &str, number: i64) -> bool {
+pub(crate) fn links_pr(body: &str, repo: &str, number: i64) -> bool {
     let needle = format!("/{}/pull/{number}", repo.to_ascii_lowercase());
     let hay = body.to_ascii_lowercase();
     hay.match_indices(&needle).any(|(i, m)| {

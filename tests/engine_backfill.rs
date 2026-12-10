@@ -159,12 +159,27 @@ fn act(rule: RuleId, kind: ActionKind) -> Decision {
     })
 }
 
+/// A note as the old poller writes it: its body links the PR in `acme/web`.
 fn note(subject: &str, at: OffsetDateTime) -> NoteSeen {
+    note_in("acme/web", subject, at)
+}
+
+fn note_in(repo: &str, subject: &str, at: OffsetDateTime) -> NoteSeen {
     NoteSeen {
         subject: subject.into(),
-        body: String::new(),
+        body: format!("{subject}: build\n\nChecks: https://github.com/{repo}/pull/9/checks"),
         at,
     }
+}
+
+/// `act`, its key scoped after `after` as a timeout re-request or a completion after a
+/// reopen is.
+fn act_after(rule: RuleId, kind: ActionKind, after: OffsetDateTime) -> Decision {
+    let Decision::Act(mut a) = act(rule, kind) else {
+        unreachable!()
+    };
+    a.idempotency_key = format!("{}:after:{}", a.idempotency_key, after.unix_timestamp());
+    Decision::Act(a)
 }
 
 fn event(f: &Fx, kind: TaskEventKind, payload: serde_json::Value) -> TaskEvent {
@@ -192,6 +207,7 @@ async fn backfill_then_run(
     let k = key();
     let ds = vec![decision];
     let evidence = OldEvidence {
+        repo: "acme/web",
         number: 9,
         head: HEAD,
         marks: &pr.review_marks,
@@ -569,3 +585,112 @@ store_matrix!(backfill_at_start_for_engine_rules, |store: Arc<
         "idempotent"
     );
 });
+
+store_matrix!(
+    backfill_does_not_count_an_old_request_for_a_re_request,
+    |store: Arc<dyn Store>| async move {
+        // The poller's request mark is on the head, but the engine's action is the re-request
+        // after that request lapsed: only an Axle request comment after the lapse proves it.
+        let f = fx(store).await;
+        assert!(
+            f.store
+                .mark_review(&ReviewMarkWrite {
+                    task: f.task.id,
+                    number: 9,
+                    mark: ReviewMark::Request {
+                        head: HEAD.into(),
+                        rounds: 2,
+                    },
+                    note: None,
+                })
+                .await
+                .unwrap()
+        );
+        let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
+        let snap = snapshot(serde_json::json!([]));
+        let (calls, _, seeded) = backfill_then_run(
+            &f,
+            &pr,
+            &snap,
+            act_after(
+                RuleId::REVIEW_ROUND,
+                ActionKind::RequestReview {
+                    service: "codex",
+                    round: 2,
+                },
+                T0 - Duration::hours(1),
+            ),
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!((calls, seeded), (1, 0));
+    }
+);
+
+store_matrix!(
+    backfill_does_not_count_a_completion_before_the_reopen,
+    |store: Arc<dyn Store>| async move {
+        // The task was completed clean at T0-2h and reopened; the engine's completion after the
+        // reopen is a new episode, so the earlier completion does not mark it done.
+        let f = fx(store).await;
+        let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
+        let snap = snapshot(serde_json::json!([]));
+        let completed = T0 - Duration::hours(2);
+        let done = TaskEvent {
+            at: completed,
+            ..event(
+                &f,
+                TaskEventKind::Done,
+                serde_json::json!({"auto": "clean_pr", "head_sha": HEAD}),
+            )
+        };
+        let (_, reason, seeded) = backfill_then_run(
+            &f,
+            &pr,
+            &snap,
+            act_after(
+                RuleId::AUTO_COMPLETE,
+                ActionKind::CompleteClean {
+                    prs: vec![9],
+                    heads: vec![HEAD.into()],
+                },
+                completed,
+            ),
+            &[],
+            std::slice::from_ref(&done),
+        )
+        .await;
+        assert_eq!(seeded, 0, "{reason}");
+    }
+);
+
+store_matrix!(
+    backfill_ignores_a_ci_note_for_the_same_number_in_another_repo,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
+        let snap = snapshot(serde_json::json!([]));
+        let failing = event(
+            &f,
+            TaskEventKind::CiChanged,
+            serde_json::json!({"state": "failing", "head_sha": HEAD, "number": 9}),
+        );
+        let (calls, _, seeded) = backfill_then_run(
+            &f,
+            &pr,
+            &snap,
+            act(
+                RuleId::CI_NOTE,
+                ActionKind::NoteCiFailing { failing: vec![] },
+            ),
+            &[
+                note_in("acme/api", "CI failing on PR #9", T0),
+                note("CI failing on PR #91", T0),
+            ],
+            &[failing],
+        )
+        .await;
+        assert_eq!((calls, seeded), (1, 0));
+    }
+);
