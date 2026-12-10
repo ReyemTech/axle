@@ -564,7 +564,8 @@ request.
   run is not completed or a status is pending; else `passing` when there is any run or
   status; else `none` (no CI). Up to five failing check names are kept. A new head commit
   starts with no CI word. When CI turns failing, Axle posts one note per head commit into
-  the task's thread, at high importance: "CI failing on PR #12: lint, test (sqlite)". In a
+  the task's thread, at high importance: "CI failing on PR #12: lint, test (sqlite)", with
+  a link to the checks and a `Head:` line naming the commit it is about. In a
   task with several PRs every note names the PR with its place in the stack: "CI failing on
   PR #99 (2 of 5)", "New review comments on PR #109 (5 of 5)".
 - **Reviews.** Each reviewer's latest approval or change request counts; one change

@@ -100,8 +100,16 @@ fn links_pr(body: &str, repo: &str, number: i64) -> bool {
     })
 }
 
+/// `body` names commit `head` (the CI note's `Head:` line, full SHA, ignoring ASCII case).
+fn names_head(body: &str, head: &str) -> bool {
+    let want = format!("head: {}", head.to_ascii_lowercase());
+    body.to_ascii_lowercase().lines().any(|l| l.trim() == want)
+}
+
 /// The old poller's side: `ci_note` and `findings_note` by its notes at or after `since`
-/// whose subject names PR `number` and whose body links that PR in `repo`; `review_round`
+/// whose subject names PR `number` and whose body links that PR in `repo` (a CI note also
+/// names the head it is for: one note per head, and a note for an earlier head written
+/// inside the window is not this head's); `review_round`
 /// by `requested_head` or `wanted_head` equal to `head`, or `cap_noted` (marks are per PR
 /// row, so already per repository).
 pub fn old_side(
@@ -113,11 +121,12 @@ pub fn old_side(
     head: &str,
     since: OffsetDateTime,
 ) -> OldSide {
-    let note = |prefixes: &[String], kind: &'static str, none: String| match notes
+    let note = |prefixes: &[String], kind: &'static str, none: String, by_head: bool| match notes
         .iter()
         .filter(|n| n.at >= since)
         .filter(|n| prefixes.iter().any(|p| names_pr(&n.subject, p)))
         .filter(|n| links_pr(&n.body, repo, number))
+        .filter(|n| !by_head || names_head(&n.body, head))
         .min_by_key(|n| n.at)
     {
         Some(n) => OldSide {
@@ -138,9 +147,11 @@ pub fn old_side(
             &[format!("CI failing on PR #{number}")],
             "note_ci_failing",
             format!(
-                "no \"CI failing on PR #{number}\" note since {}",
+                "no \"CI failing on PR #{number}\" note for head {} since {}",
+                &head[..head.len().min(7)],
                 when(since)
             ),
+            true,
         ),
         RuleId::FindingsNote => note(
             &[
@@ -152,6 +163,7 @@ pub fn old_side(
                 "no review-feedback note on PR #{number} since {}",
                 when(since)
             ),
+            false,
         ),
         RuleId::ReviewRound => {
             let on_head = |h: &Option<String>| {
@@ -264,7 +276,8 @@ mod tests {
         NoteSeen {
             subject: subject.into(),
             body: format!(
-                "{subject}: build\n\nChecks: https://github.com/{repo}/pull/{number}/checks"
+                "{subject}: build\n\nChecks: https://github.com/{repo}/pull/{number}/checks\n\n\
+                 Head: bbbbbbbb2"
             ),
             at,
         }
@@ -319,7 +332,7 @@ mod tests {
         );
         assert_eq!(
             o.reason,
-            "no \"CI failing on PR #7\" note since 2026-12-09T10:00:00Z"
+            "no \"CI failing on PR #7\" note for head bbbbbbb since 2026-12-09T10:00:00Z"
         );
         assert_eq!(e.reason, "CI is passing on head bbbbbbb");
         assert_eq!(verdict(&e, &o, T0), Some(ShadowVerdict::Match));
@@ -559,5 +572,33 @@ mod tests {
             verdict(&e, &o, acted + SHADOW_WINDOW),
             Some(ShadowVerdict::EngineOnly)
         );
+    }
+
+    #[test]
+    fn ci_note_for_an_earlier_head_is_not_this_heads() {
+        // A CI note for head aaaa written just before head bbbb appeared (inside the window)
+        // does not stand for bbbb.
+        let mut n = note("CI failing on PR #7", T0);
+        n.body = n.body.replace("Head: bbbbbbbb2", "Head: aaaaaaaa1");
+        let o = old_side(
+            RuleId::CiNote,
+            "acme/web",
+            7,
+            &ReviewMarks::default(),
+            std::slice::from_ref(&n),
+            "bbbbbbbb2",
+            T0 - SHADOW_WINDOW,
+        );
+        assert!(!o.acted, "{o:?}");
+        let o = old_side(
+            RuleId::CiNote,
+            "acme/web",
+            7,
+            &ReviewMarks::default(),
+            &[n],
+            "aaaaaaaa1",
+            T0 - SHADOW_WINDOW,
+        );
+        assert!(o.acted);
     }
 }
