@@ -263,8 +263,8 @@ pub struct EngineActionWrite<'a> {
     pub now: OffsetDateTime,
 }
 
-/// A row of the engine's decision log: one per (PR, head, rule, decision). A repeat of the
-/// same decision bumps `last_seen_at` and `seen_count`.
+/// A row of the engine's decision log: one per (PR, head, rule, decision, task). A repeat of
+/// the same decision for the same task bumps `last_seen_at` and `seen_count`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineAction {
     pub id: Uuid,

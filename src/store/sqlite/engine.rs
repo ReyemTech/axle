@@ -483,7 +483,7 @@ impl SqliteStore {
                     SELECT e.id FROM engine_actions e
                      WHERE e.scope_id = ?1 AND e.forge = ?2 AND e.host = ?3
                        AND e.repo_path = ?4 AND e.number = ?5 AND e.head_sha = ?6
-                       AND e.rule = ?7
+                       AND e.rule = ?7 AND e.task_id IS ?17
                      ORDER BY e.first_seen_at DESC, e.id DESC LIMIT 1)
                 AND decision = ?8 AND action_kind IS ?9 AND idempotency_key IS ?10
                 AND reason = ?11 AND mode = ?12 AND outcome = ?13 AND error_class IS ?15
@@ -507,6 +507,7 @@ impl SqliteStore {
         .bind(ts::enc(w.now))
         .bind(w.error_class)
         .bind(w.credential)
+        .bind(w.task_id.map(|t| t.to_string()))
         .fetch_optional(&mut *tx)
         .await?;
         let row = match bumped {

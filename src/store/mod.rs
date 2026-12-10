@@ -1711,7 +1711,7 @@ pub trait Store: Send + Sync {
         before: OffsetDateTime,
         batch: u32,
     ) -> StoreResult<EnginePruned>;
-    /// Records one decision in one write transaction: when the newest row of (PR, head, rule)
+    /// Records one decision in one write transaction: when the newest row of (PR, head, rule, task)
     /// holds the same decision, action kind, idempotency key, reason, mode, outcome, error
     /// class and credential, it only moves `last_seen_at` to `now` and adds one to
     /// `seen_count`; otherwise a new row goes in. Returns the row as stored.

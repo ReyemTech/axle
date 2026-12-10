@@ -368,6 +368,48 @@ store_matrix!(
     }
 );
 
+store_matrix!(pass_compares_only_this_tasks_decisions, |store: Arc<
+    dyn Store,
+>| async move {
+    // The PR was linked to another task, whose engine row would have noted CI. This task's
+    // pass skips (CI passing) and the old poller is silent: a match, not engine-only.
+    let clock = Arc::new(TestClock::new(T0));
+    let detail = serde_json::json!({});
+    let k = pr9();
+    store
+        .record_engine_action(&EngineActionWrite {
+            key: &k,
+            head_sha: "aaaaaaaa1",
+            rule: "ci_note",
+            task_id: Some(uuid::Uuid::now_v7()),
+            decision: DecisionKind::Action,
+            action_kind: Some("note_ci_failing"),
+            idempotency_key: None,
+            reason: "other task",
+            mode: ActionMode::Shadow,
+            outcome: ActionOutcome::Pending,
+            error_class: None,
+            credential: None,
+            detail: &detail,
+            now: T0 - Duration::hours(1),
+        })
+        .await
+        .unwrap();
+    linked(&store, &clock).await;
+    store_snapshot(&store, &snapshot("passing")).await;
+    pass(&store, &clock).run().await;
+    let diffs = store
+        .list_shadow_diffs(&ShadowDiffFilter {
+            rule: Some("ci_note".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(diffs.len(), 1, "{diffs:?}");
+    assert_eq!(diffs[0].verdict, ShadowVerdict::Match, "{diffs:?}");
+    assert_ne!(diffs[0].engine_reason, "other task");
+});
+
 store_matrix_raw!(
     pass_writes_no_message_or_mark,
     |store: Arc<dyn Store>, raw: common::RawDb| async move {

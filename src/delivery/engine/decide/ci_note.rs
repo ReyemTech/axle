@@ -68,7 +68,7 @@ mod tests {
                 failing: vec!["lint".into(), "test".into()]
             }
         );
-        assert_eq!(a.idempotency_key, "ci_note:acme/web#7@aaaaaaaa1");
+        assert_eq!(a.idempotency_key, "ci_note:github.com/acme/web#7@aaaaaaaa1");
         assert_eq!(a.reason, "CI failing on head aaaaaaa: lint, test");
     }
 

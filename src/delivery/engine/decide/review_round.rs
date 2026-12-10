@@ -255,7 +255,7 @@ mod tests {
         );
         assert_eq!(
             a.idempotency_key,
-            "review_round:acme/web#7@bbbbbbbb2:request_review"
+            "review_round:github.com/acme/web#7@bbbbbbbb2:request_review"
         );
         assert!(
             a.reason
@@ -344,7 +344,7 @@ mod tests {
         assert_eq!(
             a.idempotency_key,
             format!(
-                "review_round:acme/web#7@bbbbbbbb2:request_review:after:{}",
+                "review_round:github.com/acme/web#7@bbbbbbbb2:request_review:after:{}",
                 asked.unix_timestamp()
             )
         );

@@ -204,6 +204,7 @@ impl RulePass {
                     number: Some(number),
                     head_sha: Some(head.to_string()),
                     rule: Some(rule.as_str().to_string()),
+                    task_id: Some(task_id),
                     ..EngineActionFilter::default()
                 })
                 .await?;

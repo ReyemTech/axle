@@ -654,6 +654,46 @@ store_matrix!(latest_engine_actions_for_task_one_per_rule, |store: Arc<
 });
 
 store_matrix!(
+    record_engine_action_new_task_gets_its_own_row,
+    |store: Arc<dyn Store>| async move {
+        // The PR moves from task A to task B with the same head and decision: B gets a row of
+        // its own, and A keeps its history.
+        let k = key(7);
+        let (task_a, task_b) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut a = Act::new(&k, "ci_note", "CI is passing on head aaa");
+        a.task = Some(task_a);
+        let row_a = record(&store, &a, T0).await;
+        let mut b = Act::new(&k, "ci_note", "CI is passing on head aaa");
+        b.task = Some(task_b);
+        let row_b = record(&store, &b, T0 + Duration::minutes(1)).await;
+        assert_ne!(row_b.id, row_a.id);
+        assert_eq!(row_b.task_id, Some(task_b));
+        assert_eq!(row_b.seen_count, 1);
+        let again = record(&store, &b, T0 + Duration::minutes(2)).await;
+        assert_eq!(again.id, row_b.id, "a repeat under B bumps B's row");
+        assert_eq!(again.seen_count, 2);
+        // Linked to both tasks at once, each task coalesces on its own row: no row per pass.
+        let back = record(&store, &a, T0 + Duration::minutes(3)).await;
+        assert_eq!(back.id, row_a.id, "a repeat under A bumps A's row");
+        assert_eq!(back.seen_count, 2);
+
+        let all = store
+            .list_engine_actions(&EngineActionFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2);
+        let latest_b = store.latest_engine_actions_for_task(task_b).await.unwrap();
+        assert_eq!(latest_b.len(), 1);
+        assert_eq!(latest_b[0].id, row_b.id);
+        let latest_a = store.latest_engine_actions_for_task(task_a).await.unwrap();
+        assert_eq!(latest_a.len(), 1);
+        assert_eq!(latest_a[0].id, row_a.id);
+        assert_eq!(latest_a[0].seen_count, 2);
+        assert_eq!(latest_a[0].task_id, Some(task_a));
+    }
+);
+
+store_matrix!(
     engine_action_done_by_key,
     |store: Arc<dyn Store>| async move {
         let k = key(7);

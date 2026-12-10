@@ -179,9 +179,10 @@ pub fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
 }
 
-/// `owner/name#7`.
+/// `github.com/owner/name#7`: the host too, so two forges' same-named repositories never share
+/// an idempotency key.
 pub fn pr_label(s: &PrSnapshot) -> String {
-    format!("{}#{}", s.repo.path, s.change.number)
+    format!("{}/{}#{}", s.repo.host, s.repo.path, s.change.number)
 }
 
 /// The skip every rule shares, if one applies: no in-flight task, or the PR is not open.
@@ -195,7 +196,9 @@ fn common_skip(s: &PrSnapshot, ctx: &RuleContext) -> Option<String> {
     None
 }
 
-/// One decision per rule in `RULES`, in that order.
+/// One decision per rule in `RULES`, in that order. An action that writes to the task's
+/// thread (not to the forge) carries the task id in its idempotency key, so a PR moved to
+/// another task notes that task too instead of reading as already done.
 pub fn decide(
     s: &PrSnapshot,
     marks: &[EngineMark],
@@ -208,11 +211,17 @@ pub fn decide(
             if let Some(reason) = common_skip(s, ctx) {
                 return Decision::skip(rule, reason);
             }
-            match rule {
+            let mut d = match rule {
                 RuleId::CiNote => ci_note::rule(s),
                 RuleId::FindingsNote => findings_note::rule(s),
                 RuleId::ReviewRound => review_round::rule(s, marks, ctx, now),
+            };
+            if let (Decision::Act(a), Some(task)) = (&mut d, &ctx.task)
+                && !a.kind.forge_write()
+            {
+                a.idempotency_key = format!("{}:task:{}", a.idempotency_key, task.task_id);
             }
+            d
         })
         .collect()
 }
@@ -285,6 +294,43 @@ pub(crate) mod tests {
         }
         let out = decide(&merged, &[], &ctx(TaskStatus::Claimed), NOW);
         assert!(out.iter().all(|d| d.reason() == "PR is merged"));
+    }
+
+    #[test]
+    fn task_notes_key_on_the_task_and_forge_writes_do_not() {
+        let mut failing = snapshot("aaaaaaaa1");
+        failing.checks.rollup = crate::delivery::engine::model::CheckRollup::Failing;
+        let ci_key = |task_id: Uuid| {
+            let c = RuleContext {
+                task: Some(TaskLink {
+                    task_id,
+                    status: TaskStatus::Claimed,
+                }),
+                ..ctx(TaskStatus::Claimed)
+            };
+            match decide(&failing, &[], &c, NOW).remove(0) {
+                Decision::Act(a) => a.idempotency_key,
+                d => panic!("{d:?}"),
+            }
+        };
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        assert_eq!(
+            ci_key(a),
+            format!("ci_note:github.com/acme/web#7@aaaaaaaa1:task:{a}")
+        );
+        assert_ne!(ci_key(a), ci_key(b));
+        let mut forge = Action {
+            rule: RuleId::ReviewRound,
+            idempotency_key: "k".into(),
+            reason: "r".into(),
+            kind: ActionKind::NoteReviewCap { rounds: 3, max: 3 },
+        };
+        assert!(forge.kind.forge_write(), "the PR comment is keyed per PR");
+        forge.kind = ActionKind::NoteReviewWanted { round: 2 };
+        assert!(
+            !forge.kind.forge_write(),
+            "the owner note is keyed per task"
+        );
     }
 
     #[test]

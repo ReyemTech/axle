@@ -458,6 +458,7 @@ impl PostgresStore {
                     SELECT e.id FROM engine_actions e
                      WHERE e.forge = $1 AND e.host = $2 AND e.repo_path = $3
                        AND e.number = $4 AND e.head_sha = $5 AND e.rule = $6
+                       AND e.task_id IS NOT DISTINCT FROM $16
                      ORDER BY e.first_seen_at DESC, e.id DESC LIMIT 1)
                 AND decision = $7 AND action_kind IS NOT DISTINCT FROM $8
                 AND idempotency_key IS NOT DISTINCT FROM $9 AND reason = $10 AND mode = $11
@@ -481,6 +482,7 @@ impl PostgresStore {
         .bind(w.now)
         .bind(w.error_class)
         .bind(w.credential)
+        .bind(w.task_id)
         .fetch_optional(&mut *tx)
         .await?;
         let row = match bumped {

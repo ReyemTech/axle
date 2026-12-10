@@ -304,7 +304,7 @@ which one read the snapshot (a label such as `app:installation/7`, never token t
 After each drain the rule pass (`rules.rs`) runs the pure decider (`decide/`: one module per
 rule, `decide(snapshot, marks, ctx, now)` returns one `Action` or `Skip` per rule) for every
 in-flight PR with a snapshot. The record-only executor (`execute.rs`) writes each decision to
-`engine_actions`, one row per PR, head, rule and decision (a repeat only bumps `seen_count`),
+`engine_actions`, one row per PR, head, rule, task and decision (a repeat only bumps `seen_count`),
 and the comparator (`compare.rs`) writes how it compares with what the old poller did to
 `engine_shadow_diffs`. Reviewer specifics (Codex's trigger, receipts and badges) sit behind the
 `ReviewService` trait (`review.rs`).
