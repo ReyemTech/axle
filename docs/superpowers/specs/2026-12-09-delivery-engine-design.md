@@ -539,7 +539,7 @@ Steps 5–6 can run in parallel with 3–4.
   `AXL_ENGINE_RULES_FORCE_POLLER` and whether the engine runs; the old poller and the engine
   both ask it. A built-in rule in `shadow` stays on the poller; an embedder's rule defaults
   to `shadow`.
-- **Send ledger** `engine_sends` (scoped, unique per `<task id>/<idempotency key>`): claim in
+- **Send ledger** `engine_sends` (scoped, unique per action idempotency key, which carries the task for task-scoped actions): claim in
   one guarded write, perform, finish; a stale claim is taken over with the lost attempt's
   claim time so the effect is checked first; backoff 1 min doubling to 1 h, 6 attempts.
 - **Switch grace:** the engine records a rule for two poller intervals (at least 2 min)

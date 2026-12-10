@@ -48,8 +48,10 @@ after the builder review" 6 and 7).
    records "switching" in shadow. This covers a poller cycle that read the old value. The
    other direction needs none: the poller keeps every observation (CI state, review cursors,
    conflict episodes, review marks) while the engine owns a rule, so it resumes from them.
-5. **Send ledger:** `engine_sends` (scoped, unique `(scope_id, send_key)`), `send_key =
-   "<task id>/<idempotency key>"`. A claim is one guarded statement; a stale `sending` row
+5. **Send ledger:** `engine_sends` (scoped, unique `(scope_id, send_key)`), `send_key` = the
+   action's idempotency key, which already names the task for every task-scoped action
+   (`decide` adds it); a forge write about the PR alone stays sent once per PR. The task is
+   the row's own `task_id` column. A claim is one guarded statement; a stale `sending` row
    (lease expired: a crash between the action and its record) is re-claimed with the
    previous claim time, and every perform path is idempotent on its own guard (per-head CI
    events, review marks, guarded transitions and stage moves, note-subject checks since the

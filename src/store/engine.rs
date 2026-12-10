@@ -493,7 +493,7 @@ stored_word!(
 /// so an action the engine performs is claimed once, whatever retries or restarts follow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineSend {
-    /// `<task id>/<idempotency key>`.
+    /// The action's idempotency key (`execute::send_key`).
     pub send_key: String,
     pub key: PrKey,
     pub head_sha: String,

@@ -6,7 +6,7 @@
 //!   handler for action kind …"). A `Satisfied` decision is recorded as a skip with
 //!   `detail.satisfied = true`.
 //! - **Live** (a rule set to `engine`, `owners::Owner::Engine`, with `Executor::live`): the
-//!   action is claimed in the send ledger (`engine_sends`, key `<task id>/<idempotency key>`)
+//!   action is claimed in the send ledger (`engine_sends`, keyed by the action's idempotency key)
 //!   in one guarded write, performed, and the claim finished as sent, skipped or failed (with
 //!   a backoff), then recorded with `mode = live`. A claim that another attempt holds, that
 //!   waits for its retry, that gave up or that is finished is recorded and not performed. A
