@@ -135,6 +135,14 @@ fn names_head(body: &str, head: &str) -> bool {
     body.to_ascii_lowercase().lines().any(|l| l.trim() == want)
 }
 
+/// An event payload names `repo` (`owner/name`, ignoring ASCII case), or names no repo (an
+/// event recorded before it carried one; its head SHA still ties it to one PR).
+pub(crate) fn payload_repo_is(p: &serde_json::Value, repo: &str) -> bool {
+    p["repo"]
+        .as_str()
+        .is_none_or(|r| r.eq_ignore_ascii_case(repo))
+}
+
 /// The reason the old side carries for a rule the old poller does not have.
 pub const NO_LEGACY: &str = "no legacy rule";
 
@@ -193,10 +201,11 @@ pub fn old_side(rule: RuleId, ev: &OldEvidence) -> Option<OldSide> {
             ],
             "note_findings",
             format!(
-                "no review-feedback note on PR #{number} since {}",
+                "no review-feedback note on PR #{number} for head {} since {}",
+                &head[..head.len().min(7)],
                 when(since)
             ),
-            false,
+            true,
         ),
         RuleId::REVIEW_ROUND => {
             let on_head = |h: &Option<String>| {
@@ -235,6 +244,8 @@ pub fn old_side(rule: RuleId, ev: &OldEvidence) -> Option<OldSide> {
             match notes
                 .iter()
                 .filter(|n| n.subject.starts_with(&prefix))
+                // The note links the retargeted PR: two PRs of a task can share a number.
+                .filter(|n| links_pr(&n.body, repo, number))
                 .min_by_key(|n| n.at)
             {
                 Some(n) => OldSide {
@@ -262,6 +273,7 @@ pub fn old_side(rule: RuleId, ev: &OldEvidence) -> Option<OldSide> {
                     && e.payload.as_ref().is_some_and(|p| {
                         p["conflicting"] == true
                             && p["number"].as_i64() == Some(number)
+                            && payload_repo_is(p, repo)
                             && p["head_sha"].as_str() == Some(head)
                     })
             }) {
@@ -355,7 +367,9 @@ pub fn old_reopen_side(ev: &OldEvidence, after: Option<OffsetDateTime>) -> OldSi
         .filter(|e| after.is_none_or(|t| e.at > t))
         .filter(|e| {
             e.payload.as_ref().is_some_and(|p| {
-                p["number"].as_i64() == Some(ev.number) && p["head_sha"].as_str() == Some(ev.head)
+                p["number"].as_i64() == Some(ev.number)
+                    && payload_repo_is(p, ev.repo)
+                    && p["head_sha"].as_str() == Some(ev.head)
             })
         })
         .min_by_key(|e| e.at);
@@ -758,12 +772,15 @@ mod tests {
     fn retarget_note_matches_by_body() {
         let marks = ReviewMarks::default();
         let mut n = note("Stacked PR #7 retargeted after parent PR #5 merged", T0);
-        n.body = "Parent PR merged; PR #7 now targets `main`. ".into();
+        n.body = "Parent PR merged; PR #7 now targets `main`. \n\nPR: https://github.com/acme/web/pull/7"
+            .into();
         let notes = [n];
         let o = old_side(RuleId::STACK_RETARGET, &evidence(&notes, &[], &[], &marks)).unwrap();
         assert_eq!(o.kind, Some("retarget_pr"));
         let mut n = note("Stacked PR #7 retargeted after parent PR #5 merged", T0);
-        n.body = "Parent PR merged. Retarget this child with `gh pr edit 7 --base main`.".into();
+        n.body = "Parent PR merged. Retarget this child with `gh pr edit 7 --base main`.\n\nPR: \
+                  https://github.com/acme/web/pull/7"
+            .into();
         let notes = [n];
         let o = old_side(RuleId::STACK_RETARGET, &evidence(&notes, &[], &[], &marks)).unwrap();
         assert_eq!(o.kind, Some("note_retarget_command"));
@@ -1001,5 +1018,39 @@ mod tests {
         assert!(!old_side(RuleId::CI_NOTE, &ev).unwrap().acted);
         ev.head = "aaaaaaaa1";
         assert!(old_side(RuleId::CI_NOTE, &ev).unwrap().acted);
+    }
+
+    #[test]
+    fn retarget_conflict_and_reopen_evidence_is_per_repository() {
+        // acme/api#7's retarget note, conflict episode and reopen are not acme/web#7's.
+        let marks = ReviewMarks::default();
+        let mut n = note("Stacked PR #7 retargeted after parent PR #5 merged", T0);
+        n.body = "Parent PR merged; PR #7 now targets `main`. \n\nPR: https://github.com/acme/api/pull/7"
+            .into();
+        let notes = [n];
+        assert!(
+            !old_side(RuleId::STACK_RETARGET, &evidence(&notes, &[], &[], &marks))
+                .unwrap()
+                .acted
+        );
+        let events = [
+            event(
+                TaskEventKind::PrConflict,
+                serde_json::json!({ "conflicting": true, "number": 7, "head_sha": "bbbbbbbb2",
+                                    "repo": "acme/api" }),
+            ),
+            event(
+                TaskEventKind::Reopened,
+                serde_json::json!({ "number": 7, "head_sha": "bbbbbbbb2", "repo": "acme/api" }),
+            ),
+        ];
+        let ev = evidence(&[], &events, &[], &marks);
+        assert!(!old_side(RuleId::CONFLICT_NOTE, &ev).unwrap().acted);
+        assert!(!old_reopen_side(&ev, None).acted);
+        // The same events for acme/web (or naming no repo, as before) are this PR's.
+        let mut ev = evidence(&[], &events, &[], &marks);
+        ev.repo = "acme/API";
+        assert!(old_side(RuleId::CONFLICT_NOTE, &ev).unwrap().acted);
+        assert!(old_reopen_side(&ev, None).acted);
     }
 }

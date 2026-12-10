@@ -750,6 +750,17 @@ async fn complete_then_reopen(
     engine_reopens: bool,
     old_reopens: bool,
 ) -> (Option<ShadowVerdict>, Option<ShadowVerdict>) {
+    complete_then_reopen_on(store, engine_reopens, old_reopens, false).await
+}
+
+/// `complete_then_reopen`; with `move_head`, the PR moves to a new head right after the
+/// reopen, so only the window sweep can close the first head's comparisons.
+async fn complete_then_reopen_on(
+    store: &Arc<dyn Store>,
+    engine_reopens: bool,
+    old_reopens: bool,
+    move_head: bool,
+) -> (Option<ShadowVerdict>, Option<ShadowVerdict>) {
     use axle::delivery::engine::model::{Comment, Person, Thread};
     use axle::domain::TaskEventKind;
     let clock = Arc::new(TestClock::new(T0));
@@ -802,6 +813,11 @@ async fn complete_then_reopen(
             .unwrap();
     }
     pass(store, &clock).run().await;
+    if move_head {
+        let mut s = clean_snapshot();
+        s.change.head_sha = "cccccccc3".into();
+        store_snapshot(store, &s).await;
+    }
     clock.advance(Duration::minutes(30));
     pass(store, &clock).run().await;
     let diffs = store
@@ -811,7 +827,12 @@ async fn complete_then_reopen(
         })
         .await
         .unwrap();
-    let of = |rule: &str| diffs.iter().find(|d| d.rule == rule).map(|d| d.verdict);
+    let of = |rule: &str| {
+        diffs
+            .iter()
+            .find(|d| d.rule == rule && d.head_sha == "aaaaaaaa1")
+            .map(|d| d.verdict)
+    };
     (of("auto_complete"), of("auto_complete:reopen"))
 }
 
@@ -877,5 +898,17 @@ store_matrix!(
         let old = ci_for(store.clone(), "aaaaaaaa1").await;
         assert_eq!(old.len(), 1, "{old:?}");
         assert_eq!(old[0].verdict, ShadowVerdict::EngineOnly);
+    }
+);
+
+store_matrix!(
+    pass_closes_a_pending_reopen_after_the_completion_diff,
+    |store: Arc<dyn Store>| async move {
+        // The completion was compared already; the reopen's window was still open when the
+        // head moved on. The sweep closes the reopen on its own key.
+        assert_eq!(
+            complete_then_reopen_on(&store, true, false, true).await,
+            (Some(ShadowVerdict::Match), Some(ShadowVerdict::EngineOnly))
+        );
     }
 );

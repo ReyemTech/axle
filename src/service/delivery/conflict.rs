@@ -48,9 +48,12 @@ impl DeliveryService {
             // This PR's episode only: in a stack, each open PR conflicts on its own.
             .find(|e| {
                 e.kind == TaskEventKind::PrConflict
-                    && e.payload
-                        .as_ref()
-                        .is_some_and(|p| p["number"].as_i64() == Some(s.number))
+                    && e.payload.as_ref().is_some_and(|p| {
+                        p["number"].as_i64() == Some(s.number)
+                            && p["repo"]
+                                .as_str()
+                                .is_none_or(|r| r.eq_ignore_ascii_case(&s.repo))
+                    })
             })
             .cloned();
         let payload = last.as_ref().and_then(|e| e.payload.as_ref());
@@ -119,6 +122,7 @@ impl DeliveryService {
                     "conflicting": conflicting,
                     "head_sha": s.head_sha,
                     "number": number,
+                    "repo": s.repo,
                     "base": s.base_ref,
                 })),
             })

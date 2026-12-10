@@ -2532,6 +2532,7 @@ impl Poller {
                                 base,
                                 false,
                                 &guidance,
+                                &child.pr.url,
                             )
                             .await?;
                         let snapshot =
@@ -2583,6 +2584,7 @@ impl Poller {
                         base,
                         !patched,
                         &guidance,
+                        &child.pr.url,
                     )
                     .await?;
                 if patched {

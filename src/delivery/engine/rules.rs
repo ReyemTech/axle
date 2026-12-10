@@ -520,7 +520,13 @@ impl RulePass {
                 .push(r);
         }
         for ((key, head, rule, task), rows) in groups {
-            if diffs.contains(&(key.clone(), head.clone(), rule.clone(), task)) {
+            // Every comparison of the group has its diff already: nothing to close. A
+            // lifecycle rule has a key per comparison (`auto_complete`'s completion and its
+            // reopen), each checked on its own; `compare` skips the ones written.
+            // (A reopen can be the old poller's alone, so `auto_complete` is skipped only with
+            // both diffs.)
+            let has = |r: &str| diffs.contains(&(key.clone(), head.clone(), r.to_string(), task));
+            if has(&rule) && (rule != RuleId::AUTO_COMPLETE.as_str() || has(AUTO_COMPLETE_REOPEN)) {
                 continue;
             }
             let Some(rule) = self

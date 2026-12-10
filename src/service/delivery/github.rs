@@ -252,6 +252,7 @@ fn login(user: &Option<crate::delivery::github::api::User>) -> String {
 impl DeliveryService {
     /// Tell the child owner that GitHub retargeted its stacked PR, or give the exact manual
     /// command when Axle could not write the change.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn notify_retarget(
         &self,
         task: &Task,
@@ -260,6 +261,7 @@ impl DeliveryService {
         base: &str,
         command: bool,
         merge_guidance: &str,
+        url: &str,
     ) -> Result<(), DeliveryError> {
         let base = defuse(&base.replace('`', ""));
         let body = if command {
@@ -270,6 +272,8 @@ impl DeliveryService {
         } else {
             format!("Parent PR merged; PR #{number} now targets `{base}`. {merge_guidance}")
         };
+        // The PR the note is about, by its link (its number alone is not unique in a task).
+        let body = format!("{body}\n\nPR: {url}");
         let subject =
             format!("Stacked PR #{number} retargeted after parent PR #{parent_number} merged");
         if self
