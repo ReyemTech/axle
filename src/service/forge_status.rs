@@ -29,6 +29,51 @@ use crate::store::{
 /// How long one credential's rate-limit read may take before status reports it unknown.
 /// Status reads no repository: sources come from the store, so this is its only wait.
 pub const RATE_LIMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long all the rate-limit reads of one status may take together: what is not read by
+/// then is reported per credential, and the status returns with the rest. With the
+/// installation sync before it (at most 15 s), the status stays inside the CLI's minute.
+pub const RATE_LIMITS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+/// Rate-limit reads in flight at once.
+pub const RATE_LIMIT_READS: usize = 8;
+
+/// Runs `fetch` for each key, at most `parallel` at a time, each for at most `per_item`,
+/// all within `deadline`: every key gets an answer, an error for one that timed out or was
+/// not reached in time.
+pub async fn collect_bounded<K, T, F, Fut>(
+    keys: Vec<K>,
+    parallel: usize,
+    per_item: std::time::Duration,
+    deadline: std::time::Duration,
+    fetch: F,
+) -> HashMap<K, Result<T, String>>
+where
+    K: std::hash::Hash + Eq + Clone,
+    F: Fn(K) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    use futures_util::StreamExt;
+    let until = tokio::time::Instant::now() + deadline;
+    let mut out: HashMap<K, Result<T, String>> = HashMap::new();
+    let mut stream = futures_util::stream::iter(keys.clone())
+        .map(|k| {
+            let fut = fetch(k.clone());
+            async move {
+                let got = tokio::time::timeout(per_item, fut)
+                    .await
+                    .unwrap_or_else(|_| Err("GitHub did not answer in time".to_string()));
+                (k, got)
+            }
+        })
+        .buffer_unordered(parallel.max(1));
+    while let Ok(Some((k, got))) = tokio::time::timeout_at(until, stream.next()).await {
+        out.insert(k, got);
+    }
+    for k in keys {
+        out.entry(k)
+            .or_insert_with(|| Err("not read before the status deadline".to_string()));
+    }
+    out
+}
 
 /// The path GitHub delivers webhooks to on this server (spec call 9).
 pub const WEBHOOK_PATH: &str = "/v1/forge/github/webhook";
@@ -391,45 +436,57 @@ pub async fn status(
     let host = resolver.host().to_string();
     let accounts = store.list_forge_accounts(FORGE, &host).await?;
     let verifier = TokenVerifier::new(resolver.api_url().to_string());
-    let mut limits: HashMap<String, Result<RateLimit, String>> = HashMap::new();
     let now = svc.now();
     let hooks = store
         .webhook_health(FORGE, webhook_day(now - WEBHOOK_HEALTHY_WINDOW))
         .await?;
     let deliveries = store.list_project_delivery().await?;
-    let mut repos = Vec::new();
+    // Each repository's lanes first (store reads only), then one rate-limit read per read
+    // credential, by its full key (two stored tokens can share the short label's id
+    // prefix), read concurrently under one deadline.
+    let mut rows = Vec::new();
+    let mut first_repo: Vec<(String, RepoRef)> = Vec::new();
     for path in project_repos(&**store).await? {
         let Some(repo) = RepoRef::parse(&path) else {
             continue;
         };
         let (read, read_key) = lane(resolver, &repo, TokenPurpose::Read, &accounts, &stored).await;
         let (write, _) = lane(resolver, &repo, TokenPurpose::Merge, &accounts, &stored).await;
-        // One rate-limit read per credential, by its full key: two stored tokens can share
-        // the short label's id prefix.
-        let (rate_limit, rate_limit_error) = match &read_key {
-            None => (None, None),
-            Some(key) => {
-                if !limits.contains_key(key) {
-                    let read = async {
-                        match resolver.resolve(&repo, TokenPurpose::Read).await {
-                            Ok(Some(r)) => verifier
-                                .rate_limit(&r.token)
-                                .await
-                                .map_err(|e| e.to_string()),
-                            Ok(None) => Err("no credential".to_string()),
-                            Err(e) => Err(e.to_string()),
-                        }
-                    };
-                    let got = tokio::time::timeout(RATE_LIMIT_WAIT, read)
+        if let Some(key) = &read_key
+            && !first_repo.iter().any(|(k, _)| k == key)
+        {
+            first_repo.push((key.clone(), repo.clone()));
+        }
+        rows.push((path, read, write, read_key));
+    }
+    let repo_of: HashMap<String, RepoRef> = first_repo.iter().cloned().collect();
+    let limits = collect_bounded(
+        first_repo.into_iter().map(|(k, _)| k).collect(),
+        RATE_LIMIT_READS,
+        RATE_LIMIT_WAIT,
+        RATE_LIMITS_DEADLINE,
+        |key: String| {
+            let repo = repo_of[&key].clone();
+            let verifier = &verifier;
+            async move {
+                match resolver.resolve(&repo, TokenPurpose::Read).await {
+                    Ok(Some(r)) => verifier
+                        .rate_limit(&r.token)
                         .await
-                        .unwrap_or_else(|_| Err("GitHub did not answer in time".to_string()));
-                    limits.insert(key.clone(), got);
-                }
-                match &limits[key] {
-                    Ok(rl) => (Some(rl.clone()), None),
-                    Err(e) => (None, Some(e.clone())),
+                        .map_err(|e| e.to_string()),
+                    Ok(None) => Err("no credential".to_string()),
+                    Err(e) => Err(e.to_string()),
                 }
             }
+        },
+    )
+    .await;
+    let mut repos = Vec::new();
+    for (path, read, write, read_key) in rows {
+        let (rate_limit, rate_limit_error) = match read_key.as_ref().and_then(|k| limits.get(k)) {
+            None => (None, None),
+            Some(Ok(rl)) => (Some(rl.clone()), None),
+            Some(Err(e)) => (None, Some(e.clone())),
         };
         let last_observed_at = store
             .repo_pr_snapshots(FORGE, &host, &path)
@@ -464,4 +521,56 @@ pub async fn status(
             .collect(),
         repos,
     })
+}
+
+#[cfg(test)]
+mod collect_tests {
+    use std::time::Duration;
+
+    use super::collect_bounded;
+
+    #[tokio::test]
+    async fn reads_run_together_and_the_deadline_keeps_what_finished() {
+        // Six 100 ms reads, four at a time, finish in about 200 ms, not 600 ms; a read that
+        // would take a second is cut at its own wait; with a 150 ms deadline, the second
+        // batch is reported as not read, the first kept.
+        let started = tokio::time::Instant::now();
+        let keys: Vec<u32> = (0..6).collect();
+        let got = collect_bounded(
+            keys.clone(),
+            4,
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+            |k| async move {
+                let wait = if k == 5 { 1_000 } else { 100 };
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                Ok::<u32, String>(k)
+            },
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(got[&0], Ok(0));
+        assert_eq!(got[&5], Err("GitHub did not answer in time".to_string()));
+        let got = collect_bounded(
+            keys,
+            4,
+            Duration::from_millis(500),
+            Duration::from_millis(150),
+            |k| async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok::<u32, String>(k)
+            },
+        )
+        .await;
+        assert_eq!(got.values().filter(|r| r.is_ok()).count(), 4);
+        assert_eq!(
+            got.values().filter(|r| r.is_err()).count(),
+            2,
+            "the second batch did not finish before the deadline"
+        );
+    }
 }
