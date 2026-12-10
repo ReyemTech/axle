@@ -68,6 +68,7 @@ mod untracked;
 mod usage;
 mod wake;
 mod wake_queue;
+mod webhooks;
 mod workspace;
 
 /// A `Store` bound to one scope. It reaches the database only through `ScopedPool`, whose
@@ -1770,6 +1771,32 @@ impl Store for PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         PostgresStore::set_forge_account_status(self, forge, host, external_id, status, now).await
+    }
+
+    async fn claim_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::claim_webhook_delivery(self, forge, host, delivery_id, now).await
+    }
+
+    async fn record_webhook(&self, r: &super::WebhookRecord<'_>) -> StoreResult<()> {
+        PostgresStore::record_webhook(self, r).await
+    }
+
+    async fn webhook_health(
+        &self,
+        forge: &str,
+        since: time::Date,
+    ) -> StoreResult<Vec<super::WebhookHealthRow>> {
+        PostgresStore::webhook_health(self, forge, since).await
+    }
+
+    async fn prune_webhook_log(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
+        PostgresStore::prune_webhook_log(self, before, batch).await
     }
 }
 

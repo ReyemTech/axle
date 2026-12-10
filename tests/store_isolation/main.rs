@@ -38,6 +38,7 @@ mod untracked;
 mod usage;
 mod wake;
 mod wake_queue;
+mod webhooks;
 mod workspace;
 
 use std::sync::Arc;

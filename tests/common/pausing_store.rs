@@ -2025,4 +2025,36 @@ impl Store for PausingStore {
             .set_forge_account_status(forge, host, external_id, status, now)
             .await
     }
+
+    async fn claim_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("claim_webhook_delivery").await;
+        self.inner
+            .claim_webhook_delivery(forge, host, delivery_id, now)
+            .await
+    }
+
+    async fn record_webhook(&self, r: &WebhookRecord<'_>) -> StoreResult<()> {
+        self.before("record_webhook").await;
+        self.inner.record_webhook(r).await
+    }
+
+    async fn webhook_health(
+        &self,
+        forge: &str,
+        since: time::Date,
+    ) -> StoreResult<Vec<WebhookHealthRow>> {
+        self.before("webhook_health").await;
+        self.inner.webhook_health(forge, since).await
+    }
+
+    async fn prune_webhook_log(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
+        self.before("prune_webhook_log").await;
+        self.inner.prune_webhook_log(before, batch).await
+    }
 }

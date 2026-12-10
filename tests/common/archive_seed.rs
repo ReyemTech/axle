@@ -557,4 +557,24 @@ pub async fn seed_all(raw: &RawDb) {
     seed_rest(raw).await;
     seed_later(raw).await;
     seed_forge(raw).await;
+    seed_webhooks(raw).await;
+}
+
+/// Rows in the webhook tables (skipped by the archive, so not in `seed_forge`).
+pub async fn seed_webhooks(raw: &RawDb) {
+    let stmts = [
+        format!(
+            "INSERT INTO forge_webhook_deliveries (forge, host, delivery_id, received_at) \
+             VALUES ('github', 'github.com', 'd-1', {})",
+            ts(30)
+        ),
+        format!(
+            "INSERT INTO forge_webhook_health (forge, host, source, day, accepted, updated_at) \
+             VALUES ('github', 'github.com', '7', '2026-11-28', 1, {})",
+            ts(30)
+        ),
+    ];
+    for s in stmts {
+        raw.execute(&s).await;
+    }
 }
