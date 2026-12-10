@@ -10,9 +10,9 @@ name: docker
 # `ghcr.io/<owner>/axle:test-<sha>`, to check this pipeline without moving the version or
 # `latest` tags, the ECR mirror or the chart.
 on:
-  workflow_run:
-    workflows: [Release]
-    types: [completed]
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -26,24 +26,55 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
-    if: >-
-      ${{ (github.event_name == 'workflow_dispatch' && startsWith(inputs.tag, 'v'))
-      || (github.event.workflow_run.conclusion == 'success'
-      && github.event.workflow_run.event == 'push'
-      && startsWith(github.event.workflow_run.head_branch, 'v')) }}
+    timeout-minutes: 360
+    if: ${{ github.event_name != 'workflow_dispatch' || startsWith(inputs.tag, 'v') }}
     permissions:
+      actions: read
       contents: read
       packages: write
       id-token: write # GitHub OIDC: the optional ECR push and the attestation signature
       attestations: write
     env:
       # The release tag either way; a manual run names an existing one.
-      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
       TEST_RUN: ${{ github.event_name == 'workflow_dispatch' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.event.workflow_run.head_sha }}
+          ref: refs/tags/${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+      - name: Wait for the matching dist release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ env.TAG }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" == v* ]] || { echo "Unexpected release tag: $TAG" >&2; exit 1; }
+          commit="$(git rev-parse HEAD)"
+          # The dist workflow builds a cross-platform artifact matrix; allow up to 350 minutes
+          # for it to complete, with a 10-minute cushion before this job timeout.
+          for attempt in {1..350}; do
+            runs="$(gh run list --workflow release.yml --commit "$commit" --limit 50 \
+              --json status,conclusion,event,headBranch)"
+            run="$(jq -c --arg tag "$TAG" \
+              '[.[] | select(.event == "push" and .headBranch == $tag)] | first // empty' \
+              <<<"$runs")"
+            if [[ -n "$run" ]]; then
+              status="$(jq -r '.status' <<<"$run")"
+              if [[ "$status" == completed ]]; then
+                conclusion="$(jq -r '.conclusion' <<<"$run")"
+                [[ "$conclusion" == success ]] || {
+                  echo "dist release for $TAG ended with $conclusion" >&2
+                  exit 1
+                }
+                echo "Verified successful dist release for $TAG at $commit"
+                exit 0
+              fi
+            fi
+            sleep 60
+          done
+          echo "Timed out waiting for successful dist release for $TAG at $commit" >&2
+          exit 1
 
       - name: Resolve version and owner
         id: meta
@@ -95,8 +126,8 @@ jobs:
           done
           file bin/*/axl
 
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -105,18 +136,18 @@ jobs:
       # Optional Amazon ECR push: a no-op until the owner sets vars.ECR_REGISTRY.
       - name: Configure AWS credentials (OIDC)
         if: ${{ vars.ECR_REGISTRY != '' && env.TEST_RUN != 'true' }}
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
 
       - name: Log in to Amazon ECR
         if: ${{ vars.ECR_REGISTRY != '' && env.TEST_RUN != 'true' }}
-        uses: aws-actions/amazon-ecr-login@v2
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
         with:
           registry-type: ${{ vars.ECR_REGISTRY_TYPE || 'private' }}
 
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         id: build
         with:
           context: .
@@ -143,7 +174,7 @@ jobs:
 
       # Signed SLSA provenance for the GHCR digest, also pushed to GHCR as a referrer.
       # ECR tags share the digest, but the attestation is published for GHCR only.
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/${{ steps.meta.outputs.owner }}/axle
           subject-digest: ${{ steps.build.outputs.digest }}
