@@ -308,6 +308,7 @@ async fn webhook_block(
     }
     let summary = summarize(&rows, now);
     let mut sources: Vec<String> = rows.iter().map(|r| r.source.clone()).collect();
+    sources.sort();
     sources.dedup();
     let label = |source: &str| -> String {
         if source.is_empty() {
