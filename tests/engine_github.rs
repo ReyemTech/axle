@@ -1626,3 +1626,28 @@ async fn deployment_cursors_are_kept_per_environment() {
     assert_eq!(state(&p2, "deployment:1"), Some(DeployState::Success));
     assert_eq!(state(&s2, "deployment:11"), Some(DeployState::Success));
 }
+
+#[tokio::test]
+async fn token_expiry_follows_the_latest_answer() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![
+            StubResponse::ok(json!({ "data": { "x": 1 } })).header(
+                "github-authentication-token-expiration",
+                "2026-12-31 00:00:00 UTC",
+            ),
+            // The token was replaced by one that does not expire.
+            StubResponse::ok(json!({ "data": { "x": 1 } })),
+        ],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    query(&f, "web").await.unwrap();
+    assert_eq!(
+        f.transport().token_expires(),
+        Some(datetime!(2026-12-31 0:00 UTC))
+    );
+    query(&f, "web").await.unwrap();
+    assert_eq!(f.transport().token_expires(), None);
+}

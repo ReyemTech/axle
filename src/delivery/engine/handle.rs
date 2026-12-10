@@ -96,10 +96,10 @@ impl EngineHandle {
             .unwrap_or_default()
     }
 
+    /// Records the read token's expiry as the transport last saw it; `None` clears an
+    /// earlier one (the token was replaced by one that does not expire).
     pub fn set_token_expires(&self, at: Option<OffsetDateTime>) {
-        if at.is_some() {
-            *self.0.token_expires.lock().expect("expiry lock") = at;
-        }
+        *self.0.token_expires.lock().expect("expiry lock") = at;
     }
 
     /// When the read token expires, as GitHub last reported it (`None`: no expiry, or not
@@ -141,5 +141,15 @@ mod tests {
         assert!(h.candidates(TaskId::new()).is_empty());
         h.set_candidates(&RepoRef::parse("acme/web").unwrap(), Vec::new());
         assert!(h.candidates(t).is_empty());
+    }
+
+    #[test]
+    fn token_expiry_is_cleared_when_none_is_reported() {
+        let h = EngineHandle::new();
+        let at = time::macros::datetime!(2027-01-01 0:00 UTC);
+        h.set_token_expires(Some(at));
+        assert_eq!(h.token_expires(), Some(at));
+        h.set_token_expires(None);
+        assert_eq!(h.token_expires(), None);
     }
 }

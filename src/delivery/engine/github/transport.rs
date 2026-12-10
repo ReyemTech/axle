@@ -463,10 +463,13 @@ impl Transport {
         })?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        if let Some(at) = header_str(&headers, "github-authentication-token-expiration")
-            .and_then(crate::delivery::github::client::expiry_time)
-        {
-            *self.token_expires.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+        // Each authenticated answer says whether the credential expires: one without the
+        // header (a token replaced by one that does not expire) clears what an earlier one
+        // reported.
+        if status.is_success() {
+            *self.token_expires.lock().unwrap_or_else(|e| e.into_inner()) =
+                header_str(&headers, "github-authentication-token-expiration")
+                    .and_then(crate::delivery::github::client::expiry_time);
         }
         // GitHub charges quota for every answer, failed or not.
         if matches!(api, Api::Rest) {
