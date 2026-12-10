@@ -464,7 +464,8 @@ impl Executor {
                 ActionOutcome::Failed,
             ),
         };
-        self.store
+        let owned = self
+            .store
             .finish_engine_send(&EngineSendFinish {
                 send_key: &key,
                 attempt,
@@ -476,6 +477,20 @@ impl Executor {
                 now,
             })
             .await?;
+        if !owned {
+            // A later attempt took the claim over (this one outlived its lease): the ledger
+            // row is that attempt's, and so is the outcome to record.
+            return write(
+                ActionMode::Live,
+                ActionOutcome::Pending,
+                None,
+                format!(
+                    "attempt {attempt} lost its claim to a later attempt before it finished \
+                     ({reason}); the later attempt records the outcome"
+                ),
+            )
+            .await;
+        }
         let reason = match next {
             Some(at) if refund => format!("not yet: {reason}; next look at {}", stamp(at)),
             Some(at) => format!(

@@ -36,6 +36,8 @@ const CUSTOM: &str = "acme.ping";
 struct Fake {
     calls: Mutex<Vec<(String, Option<OffsetDateTime>)>>,
     fail: Mutex<HashMap<String, Performed>>,
+    /// While performing, a later attempt takes this send key over in this store.
+    takeover: Mutex<Option<(Arc<dyn Store>, String)>>,
 }
 
 #[async_trait]
@@ -45,6 +47,24 @@ impl Performer for Fake {
             .lock()
             .unwrap()
             .push((a.rule.as_str().to_string(), t.resumed_from));
+        let takeover = self.takeover.lock().unwrap().take();
+        if let Some((store, key)) = takeover {
+            let c = store
+                .claim_engine_send(&EngineSendClaim {
+                    key: t.key,
+                    head_sha: t.head_sha,
+                    rule: a.rule.as_str(),
+                    action_kind: a.kind.word(),
+                    task_id: None,
+                    send_key: &key,
+                    lease: axle::delivery::engine::execute::SEND_LEASE,
+                    max_attempts: 6,
+                    now: T0 + Duration::minutes(5),
+                })
+                .await
+                .unwrap();
+            assert!(matches!(c, SendClaim::Claimed { attempt: 2, .. }), "{c:?}");
+        }
         self.fail
             .lock()
             .unwrap()
@@ -468,6 +488,31 @@ store_matrix!(
         assert!(
             calls.contains(&("ci_note".to_string(), Some(T0))),
             "{calls:?}"
+        );
+    }
+);
+
+store_matrix!(
+    executor_does_not_record_an_attempt_that_lost_its_claim,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let fake = Arc::new(Fake::default());
+        let sk = send_key(
+            Some(f.task.id.as_uuid()),
+            "ci_note:github.com/acme/web#9@aaa",
+        );
+        *fake.takeover.lock().unwrap() = Some((f.store.clone(), sk.clone()));
+        let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::ZERO);
+        f.set("engine").await;
+        f.pass(&ex, &running(false)).await;
+        let row = f.newest("ci_note").await;
+        assert_eq!(row.outcome, ActionOutcome::Pending, "{}", row.reason);
+        assert!(row.reason.contains("lost its claim"), "{}", row.reason);
+        // The ledger row is still the later attempt's.
+        let send = f.store.engine_send(&sk).await.unwrap().unwrap();
+        assert_eq!(
+            (send.state, send.attempts),
+            (axle::store::SendState::Sending, 2)
         );
     }
 );
