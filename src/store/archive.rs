@@ -488,6 +488,25 @@ pub const TABLES: &[TableSpec] = &[
         name: "engine_marks",
         decision: Decision::Skipped("empty until DE 3/8; that step decides whether marks move"),
     },
+    // Installations bound to the scope: not secret, refreshed from the forge afterwards.
+    export!("forge_accounts", key: ["forge", "host", "external_id"],
+        order: "forge, host, external_id", deferred: [], identity: None, columns: [
+        "id" => Uuid, "forge" => Text, "host" => Text, "external_id" => Text,
+        "account_login" => Text, "account_kind" => Text, "app_id" => Text,
+        "repo_selection" => Text, "repositories" => Json, "permissions" => Json,
+        "events" => Json, "status" => Text, "binding" => Text, "bound_at" => Ts,
+        "refreshed_at" => Ts, "created_at" => Ts, "updated_at" => Ts,
+    ]),
+    // Stored credentials travel sealed only: the target opens them only under the same
+    // key; under another key each reports its key id and must be stored again.
+    export!("forge_credentials", key: ["id"], order: "created_at, id", deferred: [],
+        identity: None, columns: [
+        "id" => Uuid, "forge" => Text, "host" => Text, "kind" => Text, "purpose" => Text,
+        "sealed" => Text, "key_id" => Text, "last4" => Text, "account_login" => Text,
+        "permissions" => Json, "expires_at" => Ts, "last_used_at" => Ts, "status" => Text,
+        "status_reason" => Text, "created_by" => Text, "created_at" => Ts,
+        "updated_at" => Ts,
+    ]),
     TableSpec {
         name: "_sqlx_migrations",
         decision: Decision::Skipped("the target's own migration record; versions must match"),

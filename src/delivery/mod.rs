@@ -3,6 +3,7 @@
 
 pub mod engine;
 pub mod github;
+pub mod install_state;
 pub mod links;
 pub mod patch;
 pub mod seal;

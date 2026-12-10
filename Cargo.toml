@@ -44,6 +44,8 @@ clap = { version = "4.6.10", features = ["derive"] }
 futures-util = "0.3.34"
 getrandom = "0.4.3"
 libc = "0.2.191"
+# RS256 for the GitHub App JWT; already in Cargo.lock through rustls.
+ring = "0.17.14"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 rmcp = { version = "3.12.0", default-features = false, features = ["server", "macros", "transport-streamable-http-server", "transport-io", "client", "transport-streamable-http-client-reqwest", "reqwest"] }
 schemars = "1"

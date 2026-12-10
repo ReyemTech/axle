@@ -16,6 +16,10 @@ pub struct KnownHead {
     /// retarget changes the patch without a push.
     pub target_branch: Option<String>,
     pub patch_hash: Option<String>,
+    /// When the patch read for this head last failed; `None` when the hash was read, or is
+    /// unknown by nature. A failed hash is carried only until it is `PATCH_RETRY_AFTER`
+    /// old, then the files are read again.
+    pub patch_failed_at: Option<OffsetDateTime>,
 }
 
 /// Known heads by change request number.
@@ -41,15 +45,19 @@ pub struct Capabilities {
     pub exact_merge_method: bool,
 }
 
-/// Why an observation failed. Never carries a credential.
+/// Why an observation failed. Names the credential (`App`, `AXL_GITHUB_TOKEN`, …) where one
+/// was refused, never its text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ObserveError {
     #[error("no credential for this repository")]
     NoCredential,
-    #[error("the credential was rejected")]
-    InvalidCredential,
-    #[error("the credential lacks a permission{}", .permission.as_ref().map(|p| format!(": {p}")).unwrap_or_default())]
-    MissingPermission { permission: Option<String> },
+    #[error("{}", rejected_text(.credential))]
+    InvalidCredential { credential: String },
+    #[error("{}", missing_text(.credential, .permission.as_deref()))]
+    MissingPermission {
+        credential: String,
+        permission: Option<String>,
+    },
     #[error("the forge shows no such repository or change request")]
     NotFound,
     #[error("rate limited until {until}")]
@@ -64,6 +72,33 @@ pub enum ObserveError {
     Transient(String),
     #[error("the forge's answer could not be decoded")]
     Decode,
+    /// The chosen credential could not be used (see `CredentialError::class`).
+    #[error("{message}")]
+    Credential {
+        class: &'static str,
+        message: String,
+    },
+}
+
+fn rejected_text(credential: &str) -> String {
+    if credential.is_empty() {
+        "the credential was rejected".to_string()
+    } else {
+        format!("GitHub rejected {credential}")
+    }
+}
+
+/// "App missing Pull requests: read"; unnamed: "the credential lacks a permission: …".
+fn missing_text(credential: &str, permission: Option<&str>) -> String {
+    let named = permission
+        .map(crate::delivery::github::permissions::describe)
+        .filter(|p| !p.is_empty());
+    match (credential.is_empty(), named) {
+        (true, Some(p)) => format!("the credential lacks a permission: {p}"),
+        (true, None) => "the credential lacks a permission".to_string(),
+        (false, Some(p)) => format!("{credential} missing {p}"),
+        (false, None) => format!("{credential} lacks a permission"),
+    }
 }
 
 impl ObserveError {
@@ -71,7 +106,7 @@ impl ObserveError {
     pub fn class(&self) -> &'static str {
         match self {
             Self::NoCredential => "no_credential",
-            Self::InvalidCredential => "invalid_credential",
+            Self::InvalidCredential { .. } => "invalid_credential",
             Self::MissingPermission { .. } => "missing_permission",
             Self::NotFound => "not_found",
             Self::RateLimited { .. } => "rate_limited",
@@ -80,6 +115,7 @@ impl ObserveError {
             Self::Query { .. } => "query",
             Self::Transient(_) => "transient",
             Self::Decode => "decode",
+            Self::Credential { class, .. } => class,
         }
     }
 
@@ -90,6 +126,20 @@ impl ObserveError {
             | Self::SecondaryLimit { until }
             | Self::BudgetCapped { until } => Some(*until),
             _ => None,
+        }
+    }
+
+    /// Names the credential on an error that concerns it (a 401 or a missing permission).
+    pub fn with_credential(self, name: &str) -> Self {
+        match self {
+            Self::InvalidCredential { .. } => Self::InvalidCredential {
+                credential: name.to_string(),
+            },
+            Self::MissingPermission { permission, .. } => Self::MissingPermission {
+                credential: name.to_string(),
+                permission,
+            },
+            other => other,
         }
     }
 }
@@ -133,9 +183,18 @@ mod tests {
         let t = datetime!(2026-12-09 12:00 UTC);
         let cases: Vec<(ObserveError, &str, bool)> = vec![
             (ObserveError::NoCredential, "no_credential", false),
-            (ObserveError::InvalidCredential, "invalid_credential", false),
             (
-                ObserveError::MissingPermission { permission: None },
+                ObserveError::InvalidCredential {
+                    credential: String::new(),
+                },
+                "invalid_credential",
+                false,
+            ),
+            (
+                ObserveError::MissingPermission {
+                    credential: String::new(),
+                    permission: None,
+                },
                 "missing_permission",
                 false,
             ),
@@ -160,6 +219,14 @@ mod tests {
             ),
             (ObserveError::Transient("reset".into()), "transient", false),
             (ObserveError::Decode, "decode", false),
+            (
+                ObserveError::Credential {
+                    class: "key_mismatch",
+                    message: "x".into(),
+                },
+                "key_mismatch",
+                false,
+            ),
         ];
         for (err, class, limited) in cases {
             assert_eq!(err.class(), class);
@@ -170,13 +237,37 @@ mod tests {
     #[test]
     fn missing_permission_names_the_permission() {
         let e = ObserveError::MissingPermission {
+            credential: String::new(),
             permission: Some("pull_requests=read".into()),
         };
-        assert!(e.to_string().contains("pull_requests=read"));
+        assert!(e.to_string().contains("Pull requests: read"), "{e}");
         assert!(
-            !ObserveError::MissingPermission { permission: None }
-                .to_string()
-                .contains(':')
+            !ObserveError::MissingPermission {
+                credential: String::new(),
+                permission: None
+            }
+            .to_string()
+            .contains(':')
+        );
+    }
+
+    #[test]
+    fn missing_permission_names_credential() {
+        let e = ObserveError::MissingPermission {
+            credential: String::new(),
+            permission: Some("pull_requests=read".into()),
+        }
+        .with_credential("App");
+        assert_eq!(e.to_string(), "App missing Pull requests: read");
+        assert_eq!(e.class(), "missing_permission");
+        let r = ObserveError::InvalidCredential {
+            credential: String::new(),
+        }
+        .with_credential("AXL_GITHUB_TOKEN");
+        assert_eq!(r.to_string(), "GitHub rejected AXL_GITHUB_TOKEN");
+        assert_eq!(
+            ObserveError::NotFound.with_credential("App"),
+            ObserveError::NotFound
         );
     }
 }

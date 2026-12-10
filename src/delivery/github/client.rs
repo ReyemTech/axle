@@ -18,7 +18,9 @@ use super::api::{
     GqlThreadsResponse, MERGE_QUEUE_ENTRY_QUERY, MERGE_QUEUE_QUERY, MergeQueueEntry, MergeResult,
     REVIEW_STATE_QUERY, REVIEW_THREADS_QUERY,
 };
-use super::credentials::{GithubCredentials, TokenPurpose};
+use super::credentials::{
+    CredentialError, CredentialSource, GithubCredentials, Resolved, TokenPurpose,
+};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
 pub use crate::domain::MergeMethod;
@@ -68,6 +70,9 @@ pub enum GhError {
     NoToken,
     #[error("GitHub credentials are unavailable")]
     Credentials,
+    /// The chosen credential could not be used; the error names it.
+    #[error("{0}")]
+    Credential(CredentialError),
     #[error("GitHub token rejected")]
     Unauthorized,
     #[error("GitHub: no access to the repository")]
@@ -148,10 +153,22 @@ pub enum MergeRefused {
     QueueRefused,
     #[error("GitHub refused the merge (403): the merge token may not merge in this repository")]
     Forbidden,
+    /// `Forbidden` for a credential other than the env merge token, named.
+    #[error("GitHub refused the merge (403): {credential} may not merge in this repository")]
+    ForbiddenBy { credential: String },
     #[error("GitHub: no access to the repository or pull request")]
     NoAccess,
     #[error("{0}")]
     Gh(GhError),
+}
+
+/// A credential failure in our words: an unreachable provider stays `Credentials`, a named
+/// failure (a key mismatch, a refused App mint) keeps its name.
+fn cred_err(e: CredentialError) -> GhError {
+    match e {
+        CredentialError::Unavailable => GhError::Credentials,
+        named => GhError::Credential(named),
+    }
 }
 
 /// `HH:MM` UTC, for error and banner words.
@@ -325,11 +342,11 @@ impl GithubClient {
         {
             return Err(GhError::NotFound);
         }
-        let token = self
+        let Resolved { token, source } = self
             .creds
-            .token_for(repo, TokenPurpose::Merge)
+            .resolve(repo, TokenPurpose::Merge)
             .await
-            .map_err(|_| GhError::Credentials)?
+            .map_err(cred_err)?
             .ok_or(GhError::NoToken)?;
         let path = format!("/repos/{}/{}/pulls/{number}", repo.owner, repo.name);
         let req = self
@@ -343,6 +360,7 @@ impl GithubClient {
         drop(token);
         let resp = req.send().await.map_err(|_| GhError::Unreachable)?;
         self.read_rate(resp.headers());
+        self.reject(&source, resp.status()).await;
         if resp.status().is_success() {
             return Ok(());
         }
@@ -361,11 +379,11 @@ impl GithubClient {
         if !plain_segment(&repo.owner) || !plain_segment(&repo.name) || number <= 0 {
             return Err(GhError::NotFound);
         }
-        let token = self
+        let Resolved { token, source } = self
             .creds
-            .token_for(repo, TokenPurpose::Merge)
+            .resolve(repo, TokenPurpose::Merge)
             .await
-            .map_err(|_| GhError::Credentials)?
+            .map_err(cred_err)?
             .ok_or(GhError::NoToken)?;
         let path = format!(
             "/repos/{}/{}/issues/{number}/comments",
@@ -382,6 +400,7 @@ impl GithubClient {
         drop(token);
         let resp = req.send().await.map_err(|_| GhError::Unreachable)?;
         self.read_rate(resp.headers());
+        self.reject(&source, resp.status()).await;
         if resp.status().is_success() {
             self.count(crate::metrics::GithubResult::Sent);
             return Ok(());
@@ -422,11 +441,11 @@ impl GithubClient {
         if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
             return Err(GhError::NotFound);
         }
-        let token = self
+        let Resolved { token, source } = self
             .creds
-            .token_for(repo, purpose)
+            .resolve(repo, purpose)
             .await
-            .map_err(|_| GhError::Credentials)?
+            .map_err(cred_err)?
             .ok_or(GhError::NoToken)?;
         let path = format!("/repos/{}/{}{}", repo.owner, repo.name, path_and_query);
         let key = format!("GET {path}");
@@ -453,6 +472,7 @@ impl GithubClient {
         let now = self.clock.now();
         self.read_rate(resp.headers());
         let status = resp.status();
+        self.reject(&source, status).await;
         if status == StatusCode::NOT_MODIFIED {
             self.count(crate::metrics::GithubResult::NotModified);
             return Ok(Fetched::NotModified);
@@ -602,6 +622,16 @@ impl GithubClient {
         node_id: &str,
         expected_head_oid: &str,
     ) -> Result<MergeQueueEntry, MergeRefused> {
+        let r = self.enqueue_once(repo, node_id, expected_head_oid).await;
+        self.name_refusal(repo, r).await
+    }
+
+    async fn enqueue_once(
+        &self,
+        repo: &RepoRef,
+        node_id: &str,
+        expected_head_oid: &str,
+    ) -> Result<MergeQueueEntry, MergeRefused> {
         if node_id.is_empty() {
             return Err(MergeRefused::QueueRefused);
         }
@@ -641,6 +671,17 @@ impl GithubClient {
         sha: &str,
         method: MergeMethod,
     ) -> Result<AsyncMergeResult, MergeRefused> {
+        let r = self.merge_async_once(repo, number, sha, method).await;
+        self.name_refusal(repo, r).await
+    }
+
+    async fn merge_async_once(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        sha: &str,
+        method: MergeMethod,
+    ) -> Result<AsyncMergeResult, MergeRefused> {
         if self.is_github_enterprise_server() {
             let merged = self.merge_sync(repo, number, sha, method).await?;
             return if merged.merged {
@@ -651,7 +692,7 @@ impl GithubClient {
                 })
             };
         }
-        let token = self.merge_token(repo).await?;
+        let Resolved { token, source } = self.merge_token(repo).await?;
         let path = format!(
             "/repos/{}/{}/pulls/{number}/merge-async",
             repo.owner, repo.name
@@ -677,6 +718,7 @@ impl GithubClient {
         let now = self.clock.now();
         self.read_rate(resp.headers());
         let status = resp.status();
+        self.reject(&source, status).await;
         let headers = resp.headers().clone();
         if matches!(status.as_u16(), 200 | 202 | 409) {
             let response = read_json::<AsyncMergeResponse>(resp).await?;
@@ -765,7 +807,7 @@ impl GithubClient {
         if !valid_uuid(uuid) {
             return Err(MergeRefused::Gh(GhError::Decode));
         }
-        let token = self.merge_token(repo).await?;
+        let Resolved { token, source } = self.merge_token(repo).await?;
         let path = format!(
             "/repos/{}/{}/pulls/{number}/merge-async/{uuid}",
             repo.owner, repo.name
@@ -785,23 +827,21 @@ impl GithubClient {
         let now = self.clock.now();
         self.read_rate(resp.headers());
         let status = resp.status();
+        self.reject(&source, status).await;
         if !status.is_success() {
             return Err(MergeRefused::Gh(classify(status, resp.headers(), now)));
         }
         parse_async_merge(read_json::<AsyncMergeResponse>(resp).await?, Some(uuid))
     }
 
-    async fn merge_token(
-        &self,
-        repo: &RepoRef,
-    ) -> Result<super::credentials::SecretToken, MergeRefused> {
+    async fn merge_token(&self, repo: &RepoRef) -> Result<Resolved, MergeRefused> {
         if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
             return Err(MergeRefused::NoAccess);
         }
         self.creds
-            .token_for(repo, TokenPurpose::Merge)
+            .resolve(repo, TokenPurpose::Merge)
             .await
-            .map_err(|_| MergeRefused::Gh(GhError::Credentials))?
+            .map_err(|e| MergeRefused::Gh(cred_err(e)))?
             .ok_or(MergeRefused::NoMergeToken)
     }
 
@@ -818,11 +858,11 @@ impl GithubClient {
         if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
             return Err(GhError::NotFound);
         }
-        let token = self
+        let Resolved { token, source } = self
             .creds
-            .token_for(repo, purpose)
+            .resolve(repo, purpose)
             .await
-            .map_err(|_| GhError::Credentials)?
+            .map_err(cred_err)?
             .ok_or(GhError::NoToken)?;
         let req = self
             .http
@@ -836,6 +876,7 @@ impl GithubClient {
         self.count(crate::metrics::GithubResult::Sent);
         let now = self.clock.now();
         let status = resp.status();
+        self.reject(&source, status).await;
         if !status.is_success() {
             return Err(classify(status, resp.headers(), now));
         }
@@ -845,11 +886,53 @@ impl GithubClient {
 
     /// Whether a merge token is configured for `repo` (it is not checked against GitHub until
     /// a merge is sent).
+    /// Whether a merge credential exists for `repo`, without minting or opening one.
     pub async fn can_merge(&self, repo: &RepoRef) -> bool {
         matches!(
-            self.creds.token_for(repo, TokenPurpose::Merge).await,
+            self.creds.source_for(repo, TokenPurpose::Merge).await,
             Ok(Some(_))
         )
+    }
+
+    /// GitHub answered `status` to a request made with `source`: on a `401` the provider is
+    /// told, so it drops a cached installation token or marks a stored token invalid, and
+    /// the next request resolves again. The env tokens are unaffected.
+    async fn reject(&self, source: &CredentialSource, status: StatusCode) {
+        if status == StatusCode::UNAUTHORIZED {
+            self.creds.report_unauthorized(source).await;
+        }
+    }
+
+    /// Which credential reads `repo`, without minting or opening one (the poller scopes a
+    /// credential failure to the repos it serves).
+    pub async fn read_source(
+        &self,
+        repo: &RepoRef,
+    ) -> Result<Option<CredentialSource>, CredentialError> {
+        self.creds.source_for(repo, TokenPurpose::Read).await
+    }
+
+    /// A 403 refusal names the credential when it is not the env merge token (whose words
+    /// stay as they were).
+    async fn name_refusal<T>(
+        &self,
+        repo: &RepoRef,
+        result: Result<T, MergeRefused>,
+    ) -> Result<T, MergeRefused> {
+        match result {
+            Err(MergeRefused::Forbidden) => {
+                match self.creds.source_for(repo, TokenPurpose::Merge).await {
+                    Ok(Some(
+                        source
+                        @ (CredentialSource::App { .. } | CredentialSource::StoredPat { .. }),
+                    )) => Err(MergeRefused::ForbiddenBy {
+                        credential: source.describe(),
+                    }),
+                    _ => Err(MergeRefused::Forbidden),
+                }
+            }
+            other => other,
+        }
     }
 
     /// `PUT /repos/{o}/{r}/pulls/{number}/merge` with the merge token, merging only while the
@@ -861,14 +944,25 @@ impl GithubClient {
         sha: &str,
         method: MergeMethod,
     ) -> Result<MergeResult, MergeRefused> {
+        let r = self.merge_sync_once(repo, number, sha, method).await;
+        self.name_refusal(repo, r).await
+    }
+
+    async fn merge_sync_once(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        sha: &str,
+        method: MergeMethod,
+    ) -> Result<MergeResult, MergeRefused> {
         if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
             return Err(MergeRefused::NoAccess);
         }
-        let token = self
+        let Resolved { token, source } = self
             .creds
-            .token_for(repo, TokenPurpose::Merge)
+            .resolve(repo, TokenPurpose::Merge)
             .await
-            .map_err(|_| MergeRefused::Gh(GhError::Credentials))?
+            .map_err(|e| MergeRefused::Gh(cred_err(e)))?
             .ok_or(MergeRefused::NoMergeToken)?;
         let path = format!("/repos/{}/{}/pulls/{number}/merge", repo.owner, repo.name);
         let req = self
@@ -888,6 +982,7 @@ impl GithubClient {
         let now = self.clock.now();
         self.read_rate(resp.headers());
         let status = resp.status();
+        self.reject(&source, status).await;
         if status.is_success() {
             let bytes = resp
                 .bytes()

@@ -6,6 +6,7 @@ pub mod autonomy;
 pub mod delegations;
 pub mod delivery;
 pub mod enroll;
+pub mod forge_credentials;
 pub mod handoff;
 pub mod hosts;
 pub mod identity;

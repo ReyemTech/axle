@@ -360,6 +360,16 @@ pub const COLLISIONS: &[(&str, &[&str], &str)] = &[
         &["project_id", "version"],
         "the release record already there is kept",
     ),
+    (
+        "forge_accounts",
+        &["forge", "host", "external_id"],
+        "the target's installation binding is kept",
+    ),
+    (
+        "forge_credentials",
+        &["forge", "host", "kind", "purpose"],
+        "the target's current credential is kept; store the imported one again if wanted",
+    ),
 ];
 
 /// UUID columns that name no row of an exported table, with why.
@@ -900,6 +910,67 @@ impl Merger {
                     Step::Skip
                 } else {
                     Step::Insert
+                }
+            }
+            "forge_accounts" => {
+                let by: &[(&str, Col)] = &[
+                    ("forge", Col::Text),
+                    ("host", Col::Text),
+                    ("external_id", Col::Text),
+                ];
+                match db.find(table, ID, by, row, false, "").await? {
+                    None => Step::Insert,
+                    Some(_) => {
+                        let key = format!(
+                            "{} {} {}",
+                            s(row, "forge").unwrap_or(""),
+                            s(row, "host").unwrap_or(""),
+                            s(row, "external_id").unwrap_or("")
+                        );
+                        self.note(
+                            table,
+                            key,
+                            MergeAction::KeptTarget,
+                            "the target's installation binding is kept".into(),
+                        );
+                        Step::Skip
+                    }
+                }
+            }
+            // A revoked row is history and never collides; a current one collides with the
+            // target's current credential of the same slot, which is kept.
+            "forge_credentials" if s(row, "status") != Some("revoked") => {
+                let by: &[(&str, Col)] = &[
+                    ("forge", Col::Text),
+                    ("host", Col::Text),
+                    ("kind", Col::Text),
+                    ("purpose", Col::Text),
+                ];
+                let cols: &[(&str, Col)] = &[("status", Col::Text)];
+                // Current rows sort first (false before true on both backends).
+                let found = db
+                    .find(table, cols, by, row, false, "status = 'revoked'")
+                    .await?;
+                match found {
+                    Some(t) if s(&t, "status") != Some("revoked") => {
+                        let key = format!(
+                            "{} {} {} {}",
+                            s(row, "forge").unwrap_or(""),
+                            s(row, "host").unwrap_or(""),
+                            s(row, "kind").unwrap_or(""),
+                            s(row, "purpose").unwrap_or("")
+                        );
+                        self.note(
+                            table,
+                            key,
+                            MergeAction::KeptTarget,
+                            "the target's current credential is kept; store the imported \
+                             one again if wanted"
+                                .into(),
+                        );
+                        Step::Skip
+                    }
+                    _ => Step::Insert,
                 }
             }
             "task_prs" => self.task_pr(db, row).await?,

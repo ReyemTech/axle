@@ -1476,6 +1476,111 @@ store_matrix_raw!(
     }
 );
 
+// ---------------------------------------------------------------- forge credentials
+
+fn forge_account(id: &str, external_id: &str, login: &str, min: u32) -> String {
+    format!(
+        "INSERT INTO forge_accounts (id, forge, host, external_id, account_login, account_kind, \
+         app_id, repo_selection, repositories, permissions, events, status, binding, bound_at, \
+         refreshed_at, created_at, updated_at) VALUES ('{id}', 'github', 'github.com', \
+         '{external_id}', '{login}', 'organization', '123', 'all', '[]', '{{}}', '[]', \
+         'active', 'auto', {t}, {t}, {t}, {t})",
+        t = at(min)
+    )
+}
+
+fn forge_credential(id: &str, purpose: &str, sealed: &str, status: &str, min: u32) -> String {
+    format!(
+        "INSERT INTO forge_credentials (id, forge, host, kind, purpose, sealed, key_id, last4, \
+         status, created_by, created_at, updated_at) VALUES ('{id}', 'github', 'github.com', \
+         'pat', '{purpose}', '{sealed}', 'k1', 'abcd', '{status}', 'owner', {t}, {t})",
+        t = at(min)
+    )
+}
+
+// The target keeps its own installation binding and its current credential of a slot; a
+// source credential for a free slot and a revoked one (history) are imported.
+store_matrix_raw!(
+    forge_rows_keep_the_target_slot,
+    |dst: Arc<dyn Store>, raw: RawDb| async move {
+        seed(
+            &raw,
+            &[
+                forge_account("01900000-0000-7000-8000-000000002e01", "7", "target", 0),
+                forge_credential(
+                    "01900000-0000-7000-8000-000000002e02",
+                    "read",
+                    "dA==",
+                    "active",
+                    0,
+                ),
+            ],
+        )
+        .await;
+        let archive = archive_of(&[
+            forge_account("01900000-0000-7000-8000-000000001e01", "7", "source", 5),
+            forge_account("01900000-0000-7000-8000-000000001e04", "8", "other", 5),
+            forge_credential(
+                "01900000-0000-7000-8000-000000001e02",
+                "read",
+                "cw==",
+                "active",
+                5,
+            ),
+            forge_credential(
+                "01900000-0000-7000-8000-000000001e03",
+                "read",
+                "",
+                "revoked",
+                4,
+            ),
+            forge_credential(
+                "01900000-0000-7000-8000-000000001e05",
+                "merge",
+                "bQ==",
+                "active",
+                5,
+            ),
+        ])
+        .await;
+        let report = merge(&*dst, &archive).await;
+        assert_eq!(report.matched["forge_accounts"], 1);
+        assert_eq!(report.imported["forge_accounts"], 1);
+        assert_eq!(report.matched["forge_credentials"], 1);
+        assert_eq!(report.imported["forge_credentials"], 2);
+        assert_eq!(
+            s(
+                &row(&*dst, "forge_accounts", "external_id", "7").await,
+                "account_login"
+            ),
+            Some("target")
+        );
+        let read = row(
+            &*dst,
+            "forge_credentials",
+            "id",
+            "01900000-0000-7000-8000-000000002e02",
+        )
+        .await;
+        assert_eq!(s(&read, "sealed"), Some("dA=="));
+        assert_eq!(
+            s(
+                &row(&*dst, "forge_credentials", "purpose", "merge").await,
+                "sealed"
+            ),
+            Some("bQ==")
+        );
+        assert!(
+            note(&report, "forge_credentials")
+                .iter()
+                .any(|n| n.action == MergeAction::KeptTarget
+                    && n.key == "github github.com pat read"),
+            "{:?}",
+            report.notes
+        );
+    }
+);
+
 // ---------------------------------------------------------------- host aliases
 
 // The machine (its token) was renamed `mac` → `macbook` on the target, which keeps `mac` as

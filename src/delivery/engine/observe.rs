@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use super::forge::{Forge, KnownHead, KnownHeads, ObserveError};
 use super::model::{CrState, PrSnapshot};
@@ -41,6 +43,9 @@ pub struct ItemReport {
     pub written: usize,
     /// PRs read one by one because they were linked but not open.
     pub observed_one: usize,
+    /// Linked PRs the forge no longer shows (`NotFound`, e.g. after a repository transfer),
+    /// skipped without failing the item.
+    pub linked_missing: usize,
     pub truncated: bool,
 }
 
@@ -65,6 +70,11 @@ fn known_of(s: &crate::store::StoredSnapshot) -> KnownHead {
             .and_then(|v| v.as_str())
             .map(str::to_string),
         patch_hash: s.patch_hash.clone(),
+        patch_failed_at: s
+            .snapshot
+            .pointer("/change/patch_failed_at")
+            .and_then(|v| v.as_str())
+            .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok()),
     }
 }
 
@@ -107,9 +117,14 @@ impl Observer {
 
     /// Repo item: known heads, `observe_repo`, then one-by-one reads of in-flight linked PRs
     /// of this repo that are not open and not already stored merged or closed. PR item:
-    /// `observe_one`. Nothing is written when any read fails, except that a repo read
-    /// stopped part-way (`RepoObservation::stopped`) stores the PRs it finished before the
-    /// item fails, so the retry does not read them again.
+    /// `observe_one`, written only when it succeeds.
+    ///
+    /// A repo item stores what it finished before a later read can fail it: a pass stopped
+    /// part-way (`RepoObservation::stopped`) stores the PRs it finished, then fails; a full
+    /// pass stores its open PRs before the linked reads start, and each linked PR is stored
+    /// as soon as it is read. A linked PR the forge no longer shows (`NotFound`) is logged
+    /// and skipped; any other linked read error fails the item after all that is stored, so
+    /// the retry does not lose it.
     pub async fn run(&self, work: &EngineWork) -> Result<ItemReport, ItemError> {
         let Some((repo, pr)) = work_target(work) else {
             return Err(ItemError::UnknownForge(work.key.forge.clone()));
@@ -158,7 +173,11 @@ impl Observer {
                     ));
                 }
                 let open: HashSet<i64> = obs.snapshots.iter().map(|s| s.change.number).collect();
-                snaps.extend(obs.snapshots);
+                for s in &obs.snapshots {
+                    if self.upsert(s).await? {
+                        report.written += 1;
+                    }
+                }
                 let repo_norm = norm(&repo.path);
                 let mut wanted: Vec<i64> = Vec::new();
                 for f in self
@@ -181,13 +200,21 @@ impl Observer {
                 for n in wanted {
                     let known = stored.iter().find(|s| s.key.number == n).map(known_of);
                     report.observed_one += 1;
-                    if let Some(s) = self
-                        .forge
-                        .observe_one(&repo, n, known.as_ref())
-                        .await
-                        .map_err(ItemError::Observe)?
-                    {
-                        snaps.push(s);
+                    match self.forge.observe_one(&repo, n, known.as_ref()).await {
+                        Ok(Some(s)) => {
+                            if self.upsert(&s).await? {
+                                report.written += 1;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(ObserveError::NotFound) => {
+                            report.linked_missing += 1;
+                            (self.log)(format!(
+                                "engine: observe {}/{}: linked PR #{n} not found, skipped",
+                                repo.host, repo.path
+                            ));
+                        }
+                        Err(e) => return Err(ItemError::Observe(e)),
                     }
                 }
             }

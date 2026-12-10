@@ -234,6 +234,30 @@ error text is never shown.
   rendered as text, and posted into task threads as system notes that agents receive framed
   as information, with any forged frame markers defused.
 
+### GitHub App and stored credentials
+
+A [GitHub App](delivery.md#github-credentials) and stored tokens follow the same rules as
+the env tokens above, plus:
+
+- **Sealed at rest with `AXL_SECRET_KEY`** (XChaCha20-Poly1305, the cipher that seals
+  webhook secrets), with additional data naming the credential's forge, host, kind and
+  purpose, so a sealed value copied into another slot does not open. Each row records the
+  id of the key that sealed it: under another key it reports `key_mismatch` instead of
+  failing quietly. Storing is refused without the key.
+- **Write-only.** No API, page or log returns a stored token, the App's private key or its
+  webhook secret; listings carry only the last four characters, the login, expiry, last use
+  and status. Revoking wipes the sealed value. Rows are scoped (row-level security on
+  Postgres) and purged with their scope; `axl move` carries them sealed only.
+- **App keys** are read from env or the store into secret types and used only to sign
+  short-lived (9-minute) tokens; installation tokens are kept in memory until five minutes
+  before they expire. Errors name the credential ("GitHub App installation 7 (acme)",
+  "stored merge token …abcd") and never its text.
+- **No silent fallback.** A credential that fails is reported by name; Axle never retries
+  the request with another, so a refused write never goes out as a different identity.
+- **Installations bind to a scope** automatically only on a single-scope server; a hosted
+  server binds one only through a signed, hour-long install `state` (HMAC under a key
+  derived from `AXL_SECRET_KEY`).
+
 ## Delivery webhook
 
 A project's [delivery webhook](delivery.md#signed-webhook) lets CI move its tasks to

@@ -3,6 +3,7 @@
 //! budget. No token text leaves this module: errors carry status codes and header values
 //! GitHub sent, never the `Authorization` header.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
@@ -14,7 +15,7 @@ use tokio::sync::Semaphore;
 use crate::clock::Clock;
 use crate::delivery::engine::ObserveError;
 use crate::delivery::github::client::{REQUEST_TIMEOUT, graphql_url, next_page};
-use crate::delivery::github::credentials::{GithubCredentials, TokenPurpose};
+use crate::delivery::github::credentials::{CredentialError, GithubCredentials, TokenPurpose};
 use crate::delivery::links::RepoRef;
 
 /// How long a secondary limit without a `Retry-After`, or a GraphQL `RATE_LIMITED`, waits.
@@ -121,17 +122,104 @@ enum Api {
     Rest,
 }
 
+/// One credential's requests: its in-flight permits, backoff and budget share. Each
+/// resolved credential (an App installation, a stored or env token) has its own, so a limit
+/// on one never holds back another.
+struct Lane {
+    permits: Semaphore,
+    state: Mutex<CredState>,
+}
+
+impl Lane {
+    fn state(&self) -> std::sync::MutexGuard<'_, CredState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Spends `cost` of the share for `api`.
+    fn charge(&self, api: Api, cost: u32) {
+        if let Some(b) = Transport::budget_mut(&mut self.state(), api) {
+            b.spend(cost);
+        }
+    }
+
+    /// A rate or secondary limit backs this credential off.
+    fn note_limit(&self, err: &ObserveError) {
+        if matches!(
+            err,
+            ObserveError::RateLimited { .. } | ObserveError::SecondaryLimit { .. }
+        ) {
+            self.state().backoff = Some(err.clone());
+        }
+    }
+
+    fn observe_graphql_rate(&self, rate: &serde_json::Value) {
+        let cost = rate.get("cost").and_then(|v| v.as_u64()).unwrap_or(1);
+        let remaining = rate.get("remaining").and_then(|v| v.as_u64());
+        let reset = rate.get("resetAt").and_then(|v| v.as_str()).and_then(|s| {
+            OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+        });
+        let mut st = self.state();
+        if let Some(b) = st.graphql.as_mut() {
+            b.spend(u32::try_from(cost).unwrap_or(u32::MAX));
+            if let (Some(remaining), Some(reset)) = (remaining, reset) {
+                b.observe(u32::try_from(remaining).unwrap_or(u32::MAX), reset);
+            }
+        }
+    }
+
+    /// Reads the window from `x-ratelimit-*` headers.
+    fn observe_headers(&self, api: Api, headers: &HeaderMap) {
+        let (Some(remaining), Some(reset)) = (
+            header_num(headers, "x-ratelimit-remaining"),
+            header_num(headers, "x-ratelimit-reset").and_then(unix),
+        ) else {
+            return;
+        };
+        if let Some(b) = Transport::budget_mut(&mut self.state(), api) {
+            b.observe(u32::try_from(remaining).unwrap_or(u32::MAX), reset);
+        }
+    }
+
+    /// A REST answer costs one request; its headers say where the window stands.
+    fn observe_rest_rate(&self, headers: &HeaderMap) {
+        self.charge(Api::Rest, 1);
+        self.observe_headers(Api::Rest, headers);
+    }
+
+    /// The backoff, then the budget share: errors without sending, or reserves one unit of
+    /// the share under the same lock as the check.
+    fn precheck(
+        self: &Arc<Self>,
+        api: Api,
+        now: OffsetDateTime,
+    ) -> Result<Reservation, ObserveError> {
+        let mut st = self.state();
+        if let Some(err) = &st.backoff
+            && err.until().is_some_and(|u| u > now)
+        {
+            return Err(err.clone());
+        }
+        if let Some(b) = Transport::budget_mut(&mut st, api) {
+            b.reserve(now)
+                .map_err(|until| ObserveError::BudgetCapped { until })?;
+        }
+        Ok(Reservation {
+            lane: self.clone(),
+            api,
+        })
+    }
+}
+
 /// One budget unit held for a request in flight, returned when dropped: after the answer
 /// is charged, or on any error, timeout or cancellation before that.
-struct Reservation<'a> {
-    state: &'a Mutex<CredState>,
+struct Reservation {
+    lane: Arc<Lane>,
     api: Api,
 }
 
-impl Drop for Reservation<'_> {
+impl Drop for Reservation {
     fn drop(&mut self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(b) = Transport::budget_mut(&mut st, self.api) {
+        if let Some(b) = Transport::budget_mut(&mut self.lane.state(), self.api) {
             b.release();
         }
     }
@@ -141,8 +229,14 @@ pub struct Transport {
     http: reqwest::Client,
     api_url: String,
     creds: Arc<dyn GithubCredentials>,
-    permits: Semaphore,
-    state: Mutex<CredState>,
+    concurrency: usize,
+    budget_percent: Option<u8>,
+    /// One lane per resolved credential, keyed by its `CredentialSource::key`.
+    lanes: Mutex<HashMap<String, Arc<Lane>>>,
+    /// The key of the credential that served each repository's latest request.
+    served_by: Mutex<HashMap<String, String>>,
+    /// The short name of that credential, for error words.
+    served_names: Mutex<HashMap<String, String>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -163,17 +257,46 @@ impl Transport {
             http,
             api_url: api_url.trim_end_matches('/').to_string(),
             creds,
-            permits: Semaphore::new(concurrency.max(1)),
-            state: Mutex::new(CredState {
-                backoff: None,
-                graphql: budget_percent.map(ShareBudget::new),
-                rest: budget_percent.map(ShareBudget::new),
-            }),
+            concurrency: concurrency.max(1),
+            budget_percent,
+            lanes: Mutex::new(HashMap::new()),
+            served_by: Mutex::new(HashMap::new()),
+            served_names: Mutex::new(HashMap::new()),
             clock,
         }
     }
 
-    /// One GraphQL POST with the read token, holding one permit.
+    /// The lane of the credential keyed `key`, made on first use.
+    fn lane(&self, key: &str) -> Arc<Lane> {
+        self.lanes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.to_string())
+            .or_insert_with(|| {
+                Arc::new(Lane {
+                    permits: Semaphore::new(self.concurrency),
+                    state: Mutex::new(CredState {
+                        backoff: None,
+                        graphql: self.budget_percent.map(ShareBudget::new),
+                        rest: self.budget_percent.map(ShareBudget::new),
+                    }),
+                })
+            })
+            .clone()
+    }
+
+    /// The key (`CredentialSource::key`) of the credential that served `repo`'s latest
+    /// request (`unknown` before any): what a snapshot records as `observed_with`.
+    pub fn served_by(&self, repo: &RepoRef) -> String {
+        self.served_by
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&repo_key(repo))
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+
+    /// One GraphQL POST with the repo's read credential, holding one permit of its lane.
     pub async fn graphql<T: DeserializeOwned>(
         &self,
         repo: &RepoRef,
@@ -183,31 +306,35 @@ impl Transport {
         let body = serde_json::json!({ "query": query, "variables": vars });
         let url = graphql_url(&self.api_url);
         // The reservation is held until the answer's cost is charged below.
-        let (_, bytes, _reservation) = self
+        let (_, bytes, reservation) = self
             .send(repo, Api::Graphql, |http| http.post(&url).json(&body))
             .await?;
+        let lane = reservation.lane.clone();
         let envelope: GqlEnvelope<serde_json::Value> = match serde_json::from_slice(&bytes) {
             Ok(e) => e,
             Err(_) => {
-                self.charge(Api::Graphql, 1);
+                lane.charge(Api::Graphql, 1);
                 return Err(ObserveError::Decode);
             }
         };
         let now = self.clock.now();
         match envelope.data.as_ref().and_then(|d| d.get("rateLimit")) {
-            Some(rate) => self.observe_graphql_rate(rate),
-            None => self.charge(Api::Graphql, 1),
+            Some(rate) => lane.observe_graphql_rate(rate),
+            None => lane.charge(Api::Graphql, 1),
         }
+        drop(reservation);
         if !envelope.errors.is_empty() {
             let err = classify_graphql(&envelope.errors, now);
-            self.note_limit(&err);
-            return Err(err);
+            lane.note_limit(&err);
+            let name = self.served_name(repo);
+            return Err(err.with_credential(&name));
         }
         let data = envelope.data.ok_or(ObserveError::Decode)?;
         serde_json::from_value(data).map_err(|_| ObserveError::Decode)
     }
 
-    /// One REST GET, holding one permit: the body and the `Link` header's next page.
+    /// One REST GET, holding one permit of the repo's lane: the body and the `Link` header's
+    /// next page.
     pub async fn rest_get<T: DeserializeOwned>(
         &self,
         repo: &RepoRef,
@@ -228,30 +355,66 @@ impl Transport {
         Ok((body, next))
     }
 
-    /// The shared request path: wait for a permit, honour the backoff and reserve a unit of
-    /// the budget, send with the read token, and classify a non-2xx answer. The caller holds
-    /// the returned reservation until it has charged the answer's cost.
+    /// The short name (`App`, `AXL_GITHUB_TOKEN`) of the credential that served `repo` last.
+    fn served_name(&self, repo: &RepoRef) -> String {
+        self.served_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&repo_key(repo))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The shared request path: resolve the repo's read credential, wait for a permit of its
+    /// lane, honour the lane's backoff and reserve a unit of its budget, send, and classify
+    /// a non-2xx answer (naming the credential on a 401 or a missing permission). The
+    /// caller holds the returned reservation until it has charged the answer's cost.
     async fn send(
         &self,
         repo: &RepoRef,
         api: Api,
         build: impl FnOnce(&reqwest::Client) -> reqwest::RequestBuilder,
-    ) -> Result<(HeaderMap, Vec<u8>, Reservation<'_>), ObserveError> {
-        let _permit = self
+    ) -> Result<(HeaderMap, Vec<u8>, Reservation), ObserveError> {
+        let resolved = match self.creds.resolve(repo, TokenPurpose::Read).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return Err(ObserveError::NoCredential),
+            Err(CredentialError::Unavailable) => {
+                return Err(ObserveError::Transient("credentials unavailable".into()));
+            }
+            Err(e) => {
+                return Err(ObserveError::Credential {
+                    class: e.class(),
+                    message: e.to_string(),
+                });
+            }
+        };
+        let source = resolved.source;
+        let cred_key = source.key();
+        let name = source.short();
+        {
+            let key = repo_key(repo);
+            self.served_by
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone(), cred_key.clone());
+            self.served_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, name.clone());
+        }
+        let lane = self.lane(&cred_key);
+        let _permit = lane
             .permits
             .acquire()
             .await
             .map_err(|_| ObserveError::Transient("transport closed".into()))?;
-        let reservation = self.precheck(api)?;
-        let token = match self.creds.token_for(repo, TokenPurpose::Read).await {
-            Ok(Some(token)) => token,
-            Ok(None) => return Err(ObserveError::NoCredential),
-            Err(_) => return Err(ObserveError::Transient("credentials unavailable".into())),
-        };
-        let mut auth = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
-            .map_err(|_| ObserveError::InvalidCredential)?;
+        let reservation = lane.precheck(api, self.clock.now())?;
+        let mut auth = HeaderValue::from_str(&format!("Bearer {}", resolved.token.expose()))
+            .map_err(|_| ObserveError::InvalidCredential {
+                credential: name.clone(),
+            })?;
         auth.set_sensitive(true);
-        drop(token);
+        drop(resolved.token);
         let req = build(&self.http)
             .header(ACCEPT, "application/vnd.github+json")
             .header(USER_AGENT, "axle")
@@ -261,7 +424,7 @@ impl Transport {
             // charged, so failures cannot free the share they may have spent; one that never
             // connected is not.
             if !e.is_connect() {
-                self.charge(api, 1);
+                lane.charge(api, 1);
             }
             // The reqwest error can carry the URL; keep only its kind.
             ObserveError::Transient(
@@ -279,69 +442,27 @@ impl Transport {
         let headers = resp.headers().clone();
         // GitHub charges quota for every answer, failed or not.
         if matches!(api, Api::Rest) {
-            self.observe_rest_rate(&headers);
+            lane.observe_rest_rate(&headers);
         } else if !status.is_success() {
-            self.charge(api, 1);
-            self.observe_headers(api, &headers);
+            lane.charge(api, 1);
+            lane.observe_headers(api, &headers);
         }
         let bytes = resp.bytes().await.map_err(|_| {
             // A GraphQL success is charged from its body, which is lost: charge one here.
             if matches!(api, Api::Graphql) && status.is_success() {
-                self.charge(api, 1);
+                lane.charge(api, 1);
             }
             ObserveError::Transient("response body failed".into())
         })?;
         if !status.is_success() {
             let err = classify(status.as_u16(), &headers, &bytes, self.clock.now());
-            self.note_limit(&err);
-            return Err(err);
+            lane.note_limit(&err);
+            if matches!(err, ObserveError::InvalidCredential { .. }) {
+                self.creds.report_unauthorized(&source).await;
+            }
+            return Err(err.with_credential(&name));
         }
         Ok((headers, bytes.to_vec(), reservation))
-    }
-
-    /// The backoff, then the budget share: errors without sending, or reserves one unit of
-    /// the share under the same lock as the check.
-    fn precheck(&self, api: Api) -> Result<Reservation<'_>, ObserveError> {
-        let now = self.clock.now();
-        let mut st = self.state.lock().unwrap();
-        if let Some(err) = &st.backoff
-            && err.until().is_some_and(|u| u > now)
-        {
-            return Err(err.clone());
-        }
-        if let Some(b) = Self::budget_mut(&mut st, api) {
-            b.reserve(now)
-                .map_err(|until| ObserveError::BudgetCapped { until })?;
-        }
-        Ok(Reservation {
-            state: &self.state,
-            api,
-        })
-    }
-
-    /// A rate or secondary limit backs this credential off.
-    fn note_limit(&self, err: &ObserveError) {
-        if matches!(
-            err,
-            ObserveError::RateLimited { .. } | ObserveError::SecondaryLimit { .. }
-        ) {
-            self.state.lock().unwrap().backoff = Some(err.clone());
-        }
-    }
-
-    fn observe_graphql_rate(&self, rate: &serde_json::Value) {
-        let cost = rate.get("cost").and_then(|v| v.as_u64()).unwrap_or(1);
-        let remaining = rate.get("remaining").and_then(|v| v.as_u64());
-        let reset = rate.get("resetAt").and_then(|v| v.as_str()).and_then(|s| {
-            OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
-        });
-        let mut st = self.state.lock().unwrap();
-        if let Some(b) = st.graphql.as_mut() {
-            b.spend(u32::try_from(cost).unwrap_or(u32::MAX));
-            if let (Some(remaining), Some(reset)) = (remaining, reset) {
-                b.observe(u32::try_from(remaining).unwrap_or(u32::MAX), reset);
-            }
-        }
     }
 
     fn budget_mut(st: &mut CredState, api: Api) -> Option<&mut ShareBudget> {
@@ -350,32 +471,10 @@ impl Transport {
             Api::Rest => st.rest.as_mut(),
         }
     }
+}
 
-    /// Spends `cost` of the share for `api`.
-    fn charge(&self, api: Api, cost: u32) {
-        if let Some(b) = Self::budget_mut(&mut self.state.lock().unwrap(), api) {
-            b.spend(cost);
-        }
-    }
-
-    /// Reads the window from `x-ratelimit-*` headers.
-    fn observe_headers(&self, api: Api, headers: &HeaderMap) {
-        let (Some(remaining), Some(reset)) = (
-            header_num(headers, "x-ratelimit-remaining"),
-            header_num(headers, "x-ratelimit-reset").and_then(unix),
-        ) else {
-            return;
-        };
-        if let Some(b) = Self::budget_mut(&mut self.state.lock().unwrap(), api) {
-            b.observe(u32::try_from(remaining).unwrap_or(u32::MAX), reset);
-        }
-    }
-
-    /// A REST answer costs one request; its headers say where the window stands.
-    fn observe_rest_rate(&self, headers: &HeaderMap) {
-        self.charge(Api::Rest, 1);
-        self.observe_headers(Api::Rest, headers);
-    }
+fn repo_key(repo: &RepoRef) -> String {
+    format!("{}/{}", repo.owner, repo.name).to_ascii_lowercase()
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -404,7 +503,9 @@ pub fn classify(
     now: OffsetDateTime,
 ) -> ObserveError {
     match status {
-        401 => ObserveError::InvalidCredential,
+        401 => ObserveError::InvalidCredential {
+            credential: String::new(),
+        },
         404 => ObserveError::NotFound,
         403 | 429 => {
             if header_str(headers, "x-ratelimit-remaining") == Some("0") {
@@ -425,6 +526,7 @@ pub fn classify(
                 };
             }
             ObserveError::MissingPermission {
+                credential: String::new(),
                 permission: header_str(headers, "x-accepted-github-permissions")
                     .map(str::to_string),
             }
@@ -452,6 +554,7 @@ pub fn classify_graphql(errors: &[GqlError], now: OffsetDateTime) -> ObserveErro
             })
             .collect();
         return ObserveError::MissingPermission {
+            credential: String::new(),
             permission: Some(format!("graphql: {}", path.join("."))),
         };
     }
@@ -587,12 +690,16 @@ mod tests {
         assert_eq!(
             classify(403, &h, b"{}", T0),
             ObserveError::MissingPermission {
+                credential: String::new(),
                 permission: Some("pull_requests=read".into())
             }
         );
         assert_eq!(
             classify(403, &HeaderMap::new(), b"{}", T0),
-            ObserveError::MissingPermission { permission: None }
+            ObserveError::MissingPermission {
+                credential: String::new(),
+                permission: None,
+            }
         );
     }
 
@@ -627,7 +734,9 @@ mod tests {
         );
         assert_eq!(
             classify(401, &HeaderMap::new(), b"{}", T0),
-            ObserveError::InvalidCredential
+            ObserveError::InvalidCredential {
+                credential: String::new(),
+            }
         );
         assert!(matches!(
             classify(502, &HeaderMap::new(), b"", T0),
@@ -700,6 +809,7 @@ mod tests {
                 T0
             ),
             ObserveError::MissingPermission {
+                credential: String::new(),
                 permission: Some("graphql: repository.pullRequests".into())
             }
         );

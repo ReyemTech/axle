@@ -51,6 +51,8 @@ flowchart TB
 | Store | `src/store/` | A `Store` trait (`mod.rs`), the shared request and outcome types by area (`tasks.rs`, `delivery.rs`, …), and the `sqlite/` and `postgres/` implementations, each split into the same area modules plus `common.rs`; migrations in `migrations/`; `metered.rs` wraps any `Store` to time each call into `axl_store_query_seconds`, and serves the settings and per-host `account_limits` reads from `cache.rs` (30 s and 60 s TTLs, cleared by this process's writes and by `SettingsChanged`). |
 | Delivery engine | `src/delivery/engine/` | The forge-neutral delivery engine (shadow only so far): neutral model and `Forge` trait, the GitHub adapter (`github/`), the work queue (`queue.rs`), the observer (`observe.rs`) and the shadow loop (`shadow.rs`). Off unless `AXL_ENGINE_SHADOW`. |
 | Engine store area | `src/store/engine.rs`, `src/store/{sqlite,postgres}/engine.rs` | `engine_work` (queue), `pr_snapshots`, and the still-empty `engine_marks` and `engine_actions`; the log prune. |
+| GitHub credentials | `src/delivery/github/{credentials,resolver,app,permissions}.rs`, `src/delivery/seal.rs`, `src/delivery/install_state.rs`, `src/service/forge_credentials.rs` | Per-repo resolution (App installation, stored token, env token; no fallback after a failure), App JWT and cached installation tokens, credential sealing under `AXL_SECRET_KEY`, the signed install `state`, and storing, revoking and syncing credentials. |
+| Forge store area | `src/store/forge.rs`, `src/store/{sqlite,postgres}/forge.rs` | `forge_accounts` (App installations bound to the scope) and `forge_credentials` (sealed, write-only). |
 | Event bus | `src/events.rs` | Publishes changes after each commit. |
 | Metrics | `src/metrics.rs`, `http::metrics_router` | One `Metrics` registry (`prometheus-client`) in `AppState`, handed to the services that count; served as OpenMetrics text on the separate `AXL_METRICS_BIND` listener. |
 | Web UI | `src/ui/`, `templates/`, `static/` | Server-rendered pages and fragments, embedded in the binary. |
@@ -180,7 +182,7 @@ suite on both backends:
 Both backends use the same layout: `<backend>/mod.rs` connects, runs migrations and holds an
 `impl Store` that only delegates; each area (`tasks`, `messages`, `delivery`, `github`,
 `wake`, `wake_queue`, `workspace`, `reservations`, `review_jobs`, `settings`, `usage`, `links`, `done_ack`, `projects`,
-`agents`, `hosts`, `auth`, `events`, `engine`) is a module of inherent methods, and helpers more than one area
+`agents`, `hosts`, `auth`, `events`, `engine`, `forge`) is a module of inherent methods, and helpers more than one area
 uses live in `common.rs`.
 
 Every store handle is bound to one **scope** (`ScopeId`). A `Storage` (`open_storage`) owns
@@ -285,6 +287,10 @@ forge through the `Forge` trait and stores neutral `PrSnapshot`s in `pr_snapshot
 GitHub-specific (GraphQL, REST, the 20 % rate-budget cap) lives behind the adapter in
 `src/delivery/engine/github/`. Shadow writes only snapshots and its own queue: no task, event,
 message, note, mark or forge write. Snapshots age out under `AXL_ENGINE_LOG_RETENTION_DAYS`.
+Each repository is read with the credential `CredentialResolver` picks for it (the GitHub App
+installation, a stored token or the env token); the adapter's transport keeps one lane of
+permits, backoff and rate-budget share per credential, and `pr_snapshots.credential` records
+which one read the snapshot (a label such as `app:installation/7`, never token text).
 
 ## Event bus
 

@@ -33,16 +33,14 @@ pub struct GithubForgeOptions {
     /// The share of the remaining rate budget the engine may spend per window; `None` is
     /// no cap.
     pub budget_percent: Option<u8>,
-    /// A label for the credential (`env:AXL_GITHUB_TOKEN`), never token text.
-    pub credential_label: String,
 }
 
-/// The GitHub adapter. DE 1/8 has one read credential per scope, so one forge is one
-/// transport.
+/// The GitHub adapter. Each repository is read with the credential its provider resolves
+/// for it (an App installation, a stored or env token); the transport keeps one lane of
+/// permits, backoff and budget per credential.
 pub struct GithubForge {
     transport: Transport,
     host: String,
-    label: String,
     clock: Arc<dyn Clock>,
     /// Where the next `observe_repo` of a repository (keyed by its lowercased path) goes on
     /// from, after a pass stopped at the page cap. In memory: a restart only restarts the
@@ -68,7 +66,6 @@ impl GithubForge {
         Self {
             transport,
             host,
-            label: opts.credential_label,
             clock,
             cursors: Mutex::new(HashMap::new()),
         }
@@ -82,12 +79,12 @@ impl GithubForge {
     pub fn host(&self) -> &str {
         &self.host
     }
-
-    /// The label of the credential this forge reads with.
-    pub fn credential_label(&self) -> &str {
-        &self.label
-    }
 }
+
+/// How long a failed patch read is carried before an open PR at the same head reads its
+/// files again. About one reconcile interval, so a PR whose files read keeps failing costs
+/// one read per interval, not one per pass.
+pub const PATCH_RETRY_AFTER: time::Duration = time::Duration::minutes(10);
 
 /// Pages of a pull request's files read before the patch is called unknown (3 000 files).
 const MAX_FILE_PAGES: u32 = 30;
@@ -168,10 +165,15 @@ impl GithubForge {
     /// hash. An open PR whose head moved or that was retargeted (or was never recorded)
     /// reads its files; a closed or merged one leaves the hash unknown, since the recorded
     /// hash describes another patch. A files read that fails for this PR alone (`NotFound`,
-    /// `Transient`, `Query`, `Decode`) leaves the hash unknown, so one bad PR does not stall
-    /// its repository; a limit, the budget or a credential error fails the snapshot. The base SHA is not compared: it is the target
-    /// branch's tip, which moves on every merge into it without changing the PR's
-    /// merge-base diff, so comparing it would re-read every open PR's files after each merge.
+    /// `Transient`, `Query`, `Decode`) leaves the hash unknown and records when it failed
+    /// (`patch_failed_at`), so one bad PR does not stall its repository; a limit, the budget
+    /// or a credential error fails the snapshot. A recorded failure is carried for
+    /// `PATCH_RETRY_AFTER`, then an open PR reads its files again, so a hash lost to a
+    /// transient error comes back once the forge recovers. A hash unknown by nature (a
+    /// missing patch, too many files) records no failure and is carried like a read one.
+    /// The base SHA is not compared: it is the target branch's tip, which moves on every
+    /// merge into it without changing the PR's merge-base diff, so comparing it would
+    /// re-read every open PR's files after each merge.
     async fn snapshot(
         &self,
         r: &RepoRef,
@@ -180,35 +182,46 @@ impl GithubForge {
         default_branch: Option<&str>,
         known: Option<&KnownHead>,
     ) -> Result<PrSnapshot, ObserveError> {
+        let now = self.clock.now();
         let recorded = known.filter(|k| {
             k.head_sha == pr.head_ref_oid
                 && k.target_branch.as_deref() == Some(pr.base_ref_name.as_str())
         });
-        let hash = match recorded {
-            Some(k) => k.patch_hash.clone(),
-            None if pr.state == "OPEN" => match self
+        let open = pr.state == "OPEN";
+        let carried = recorded.filter(|k| match (&k.patch_hash, k.patch_failed_at) {
+            (None, Some(failed)) => !open || now - failed < PATCH_RETRY_AFTER,
+            _ => true,
+        });
+        let (hash, failed_at) = match carried {
+            Some(k) => (
+                k.patch_hash.clone(),
+                k.patch_failed_at.filter(|_| k.patch_hash.is_none()),
+            ),
+            None if open => match self
                 .fetch_patch_hash(r, pr.number, &pr.head_ref_oid, &pr.base_ref_name)
                 .await
             {
-                Ok(hash) => hash,
+                Ok(hash) => (hash, None),
                 Err(
                     ObserveError::NotFound
                     | ObserveError::Transient(_)
                     | ObserveError::Query { .. }
                     | ObserveError::Decode,
-                ) => None,
+                ) => (None, Some(now)),
                 Err(e) => return Err(e),
             },
-            None => None,
+            None => (None, None),
         };
-        Ok(map::to_snapshot(
+        let mut snap = map::to_snapshot(
             repo,
             pr,
             default_branch,
             hash,
-            self.clock.now(),
-            &self.label,
-        ))
+            now,
+            &self.transport.served_by(r),
+        );
+        snap.change.patch_failed_at = failed_at;
+        Ok(snap)
     }
 }
 

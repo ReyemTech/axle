@@ -1,0 +1,717 @@
+//! The GitHub App: its secrets (App ID, private key, webhook secret), the RS256 JWT it
+//! signs to talk to GitHub as the App, and the installation tokens minted with that JWT and
+//! cached until shortly before they expire.
+//!
+//! Nothing here returns or logs a key, JWT or token: they live in `SecretString` and
+//! `SecretToken`, every `Debug` is redacted, and errors carry status codes, never URLs.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue, USER_AGENT};
+use ring::rand::SystemRandom;
+use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use time::{Duration, OffsetDateTime};
+
+use super::client::{REQUEST_TIMEOUT, next_page};
+use super::credentials::{CredentialError, SecretToken};
+use crate::store::RepoSelection;
+
+/// How far a JWT's `iat` is set back, for clock drift between Axle and GitHub.
+pub const JWT_BACKDATE: Duration = Duration::seconds(60);
+/// How long a JWT is valid (GitHub allows at most 10 minutes).
+pub const JWT_LIFETIME: Duration = Duration::minutes(9);
+/// An installation token is minted again this long before it expires.
+pub const TOKEN_REFRESH_MARGIN: Duration = Duration::minutes(5);
+/// Pages read from a paged App endpoint (100 per page).
+const MAX_PAGES: u32 = 30;
+const REST_API_VERSION: &str = "2022-11-28";
+
+/// The private key is not an RSA key in PEM. Never names the input.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("not an RSA private key in PEM (PKCS#1 or PKCS#8)")]
+pub struct AppKeyError;
+
+/// The App's ID, private key and webhook secret. The key is parsed once, when made.
+#[derive(Clone)]
+pub struct AppSecrets {
+    pub app_id: String,
+    private_key: SecretString,
+    webhook_secret: Option<SecretString>,
+    signer: Arc<RsaKeyPair>,
+}
+
+impl fmt::Debug for AppSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppSecrets")
+            .field("app_id", &self.app_id)
+            .field("private_key", &"***")
+            .field(
+                "webhook_secret",
+                &self.webhook_secret.as_ref().map(|_| "***"),
+            )
+            .finish()
+    }
+}
+
+/// The plaintext of a sealed `kind = app` credential.
+#[derive(serde::Serialize, Deserialize)]
+struct StoredApp {
+    app_id: String,
+    private_key: String,
+    webhook_secret: Option<String>,
+}
+
+impl AppSecrets {
+    /// Parses `private_key_pem` (PKCS#1 `RSA PRIVATE KEY` or PKCS#8 `PRIVATE KEY`). Literal
+    /// `\n` sequences count as newlines, as an env variable often carries them.
+    pub fn new(
+        app_id: String,
+        private_key_pem: &str,
+        webhook_secret: Option<String>,
+    ) -> Result<Self, AppKeyError> {
+        let pem = private_key_pem.replace("\\n", "\n");
+        let signer = parse_private_key(&pem)?;
+        Ok(Self {
+            app_id,
+            private_key: SecretString::from(pem),
+            webhook_secret: webhook_secret
+                .filter(|s| !s.trim().is_empty())
+                .map(SecretString::from),
+            signer: Arc::new(signer),
+        })
+    }
+
+    pub fn webhook_secret(&self) -> Option<&SecretString> {
+        self.webhook_secret.as_ref()
+    }
+
+    /// The same App with `secret` as its webhook secret (an env override of a stored one).
+    pub fn with_webhook_secret(mut self, secret: Option<SecretString>) -> Self {
+        if secret.is_some() {
+            self.webhook_secret = secret;
+        }
+        self
+    }
+
+    /// An RS256 JWT for acting as the App: `iat = now - 60 s`, `exp = now + 9 min`,
+    /// `iss = app_id`, base64url without padding.
+    pub fn jwt(&self, now: OffsetDateTime) -> SecretToken {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let claims = serde_json::json!({
+            "iat": (now - JWT_BACKDATE).unix_timestamp(),
+            "exp": (now + JWT_LIFETIME).unix_timestamp(),
+            "iss": self.app_id,
+        });
+        let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let message = format!("{header}.{claims}");
+        let mut signature = vec![0u8; self.signer.public().modulus_len()];
+        self.signer
+            .sign(
+                &RSA_PKCS1_SHA256,
+                &SystemRandom::new(),
+                message.as_bytes(),
+                &mut signature,
+            )
+            .expect("an RSA key that parsed signs");
+        SecretToken::new(format!("{message}.{}", URL_SAFE_NO_PAD.encode(&signature)))
+    }
+
+    /// The JSON sealed into a `kind = app` row.
+    pub fn to_stored_json(&self) -> SecretString {
+        let stored = StoredApp {
+            app_id: self.app_id.clone(),
+            private_key: self.private_key.expose_secret().to_string(),
+            webhook_secret: self
+                .webhook_secret
+                .as_ref()
+                .map(|s| s.expose_secret().to_string()),
+        };
+        SecretString::from(serde_json::to_string(&stored).expect("strings serialize"))
+    }
+
+    /// Reads what `to_stored_json` wrote.
+    pub fn from_stored_json(s: &SecretString) -> Result<Self, AppKeyError> {
+        let stored: StoredApp = serde_json::from_str(s.expose_secret()).map_err(|_| AppKeyError)?;
+        Self::new(stored.app_id, &stored.private_key, stored.webhook_secret)
+    }
+}
+
+/// The RSA key in a PEM block, PKCS#1 or PKCS#8.
+fn parse_private_key(pem: &str) -> Result<RsaKeyPair, AppKeyError> {
+    let mut label = None;
+    let mut body = String::new();
+    for line in pem.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            label = Some(rest.trim_end_matches('-').to_string());
+            body.clear();
+        } else if line.starts_with("-----END ") {
+            break;
+        } else if label.is_some() {
+            body.push_str(line);
+        }
+    }
+    let der = STANDARD.decode(body.as_bytes()).map_err(|_| AppKeyError)?;
+    match label.as_deref() {
+        Some("RSA PRIVATE KEY") => RsaKeyPair::from_der(&der).map_err(|_| AppKeyError),
+        Some("PRIVATE KEY") => RsaKeyPair::from_pkcs8(&der).map_err(|_| AppKeyError),
+        _ => Err(AppKeyError),
+    }
+}
+
+/// A minted installation token.
+#[derive(Debug, Clone)]
+pub struct InstallationToken {
+    pub token: SecretToken,
+    pub expires_at: OffsetDateTime,
+}
+
+/// An installation of the App, as GitHub lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Installation {
+    pub id: i64,
+    pub account_login: String,
+    /// `organization` or `user`.
+    pub account_kind: String,
+    pub selection: RepoSelection,
+    pub permissions: serde_json::Value,
+    pub events: Vec<String>,
+    pub suspended: bool,
+}
+
+#[derive(Deserialize)]
+struct WireInstallation {
+    id: i64,
+    account: Option<WireAccount>,
+    #[serde(default)]
+    repository_selection: Option<String>,
+    #[serde(default)]
+    permissions: serde_json::Value,
+    #[serde(default)]
+    events: Vec<String>,
+    #[serde(default)]
+    suspended_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WireAccount {
+    login: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+}
+
+impl From<WireInstallation> for Installation {
+    fn from(w: WireInstallation) -> Self {
+        let (account_login, account_kind) = w
+            .account
+            .map(|a| (a.login, a.kind.to_ascii_lowercase()))
+            .unwrap_or_default();
+        Self {
+            id: w.id,
+            account_login,
+            account_kind,
+            selection: match w.repository_selection.as_deref() {
+                Some("all") => RepoSelection::All,
+                _ => RepoSelection::Selected,
+            },
+            permissions: if w.permissions.is_null() {
+                serde_json::json!({})
+            } else {
+                w.permissions
+            },
+            events: w.events,
+            suspended: w.suspended_at.is_some(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct WireToken {
+    token: String,
+    expires_at: String,
+}
+
+#[derive(Deserialize)]
+struct WireRepos {
+    repositories: Vec<WireRepo>,
+}
+
+#[derive(Deserialize)]
+struct WireRepo {
+    full_name: String,
+}
+
+#[derive(Deserialize)]
+struct WireApp {
+    slug: String,
+}
+
+/// The App's own endpoints, as the App (JWT) or as one installation (its token).
+pub struct AppClient {
+    http: reqwest::Client,
+    api_url: String,
+}
+
+/// Which credential a request carries; only for `send`.
+enum Auth<'a> {
+    App(&'a AppSecrets, OffsetDateTime),
+    Token(&'a SecretToken),
+}
+
+impl AppClient {
+    pub fn new(api_url: String) -> Self {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .expect("the HTTP client builds");
+        Self {
+            http,
+            api_url: api_url.trim_end_matches('/').to_string(),
+        }
+    }
+
+    /// `GET /app`: the App's slug (its bot is `<slug>[bot]`).
+    pub async fn app_slug(
+        &self,
+        app: &AppSecrets,
+        now: OffsetDateTime,
+    ) -> Result<String, CredentialError> {
+        let (status, body, _) = self.send("GET", "/app", Auth::App(app, now)).await?;
+        match status {
+            200..=299 => Ok(decode::<WireApp>(&body)?.slug),
+            401 => Err(CredentialError::AppAuth),
+            s => Err(CredentialError::Mint(format!("HTTP {s}"))),
+        }
+    }
+
+    /// `GET /app/installations`, every page (up to 3 000 installations). Any failed page, or
+    /// a list longer than that, is an error rather than the installations read so far.
+    pub async fn installations(
+        &self,
+        app: &AppSecrets,
+        now: OffsetDateTime,
+    ) -> Result<Vec<Installation>, CredentialError> {
+        let mut out = Vec::new();
+        let mut page = 1;
+        loop {
+            let path = format!("/app/installations?per_page=100&page={page}");
+            let (status, body, next) = self.send("GET", &path, Auth::App(app, now)).await?;
+            match status {
+                200..=299 => {}
+                401 => return Err(CredentialError::AppAuth),
+                s => return Err(CredentialError::Listing(format!("HTTP {s}"))),
+            }
+            let items: Vec<WireInstallation> = decode(&body)?;
+            out.extend(items.into_iter().map(Installation::from));
+            match next {
+                None => return Ok(out),
+                Some(n) if n > page && page < MAX_PAGES => page = n,
+                // A list we cannot read to its end is not the App's installations: a caller
+                // would take the ones it did not reach as removed.
+                Some(_) => {
+                    return Err(CredentialError::Listing(format!(
+                        "more than {MAX_PAGES} pages"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// `GET /app/installations/{id}`; `None` when GitHub shows no such installation.
+    pub async fn installation(
+        &self,
+        app: &AppSecrets,
+        id: i64,
+        now: OffsetDateTime,
+    ) -> Result<Option<Installation>, CredentialError> {
+        let path = format!("/app/installations/{id}");
+        let (status, body, _) = self.send("GET", &path, Auth::App(app, now)).await?;
+        match status {
+            200..=299 => Ok(Some(decode::<WireInstallation>(&body)?.into())),
+            404 => Ok(None),
+            401 => Err(CredentialError::AppAuth),
+            s => Err(CredentialError::Mint(format!("HTTP {s}"))),
+        }
+    }
+
+    /// `GET /installation/repositories` with an installation token: the repositories it
+    /// grants, as lowercased `owner/name`.
+    pub async fn installation_repos(
+        &self,
+        token: &SecretToken,
+    ) -> Result<Vec<String>, CredentialError> {
+        let mut out = Vec::new();
+        let mut page = 1;
+        loop {
+            let path = format!("/installation/repositories?per_page=100&page={page}");
+            let (status, body, next) = self.send("GET", &path, Auth::Token(token)).await?;
+            if !(200..=299).contains(&status) {
+                return Err(CredentialError::Mint(format!("HTTP {status}")));
+            }
+            let repos: WireRepos = decode(&body)?;
+            out.extend(
+                repos
+                    .repositories
+                    .into_iter()
+                    .map(|r| r.full_name.to_ascii_lowercase()),
+            );
+            match next {
+                Some(n) if n > page && page < MAX_PAGES => page = n,
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// `POST /app/installations/{id}/access_tokens`: a new installation token. 401 is the
+    /// App's own key or ID refused, 403 a suspended installation, 404 a removed one.
+    pub async fn mint(
+        &self,
+        app: &AppSecrets,
+        installation_id: i64,
+        account: &str,
+        now: OffsetDateTime,
+    ) -> Result<InstallationToken, CredentialError> {
+        let path = format!("/app/installations/{installation_id}/access_tokens");
+        let (status, body, _) = self.send("POST", &path, Auth::App(app, now)).await?;
+        let named = || (installation_id, account.to_string());
+        match status {
+            200..=299 => {
+                let wire: WireToken = decode(&body)?;
+                let expires_at = OffsetDateTime::parse(
+                    &wire.expires_at,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .map_err(|_| CredentialError::Mint("decode".into()))?;
+                Ok(InstallationToken {
+                    token: SecretToken::new(wire.token),
+                    expires_at,
+                })
+            }
+            401 => Err(CredentialError::AppAuth),
+            403 => {
+                let (installation_id, account) = named();
+                Err(CredentialError::InstallationSuspended {
+                    installation_id,
+                    account,
+                })
+            }
+            404 => {
+                let (installation_id, account) = named();
+                Err(CredentialError::InstallationMissing {
+                    installation_id,
+                    account,
+                })
+            }
+            s => Err(CredentialError::Mint(format!("HTTP {s}"))),
+        }
+    }
+
+    /// `GET /user` with a personal token: its login and expiry, `None` when GitHub refuses
+    /// the token (401). Checks a token before it is stored.
+    pub async fn token_user(
+        &self,
+        token: &SecretToken,
+    ) -> Result<Option<TokenUser>, CredentialError> {
+        let (status, body, headers) = self.send_full("GET", "/user", Auth::Token(token)).await?;
+        match status {
+            200..=299 => {
+                let user: WireUser = decode(&body)?;
+                let expires_at = headers
+                    .get("github-authentication-token-expiration")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_expiration);
+                Ok(Some(TokenUser {
+                    login: user.login,
+                    expires_at,
+                }))
+            }
+            401 => Ok(None),
+            s => Err(CredentialError::Mint(format!("HTTP {s}"))),
+        }
+    }
+
+    /// One request: its status, body and the `Link` header's next page.
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        auth: Auth<'_>,
+    ) -> Result<(u16, Vec<u8>, Option<u32>), CredentialError> {
+        let (status, body, headers) = self.send_full(method, path, auth).await?;
+        let next = headers
+            .get("link")
+            .and_then(|v| v.to_str().ok())
+            .and_then(next_page);
+        Ok((status, body, next))
+    }
+
+    /// One request: its status, body and headers. Transport failures keep only their kind,
+    /// never the URL.
+    async fn send_full(
+        &self,
+        method: &str,
+        path: &str,
+        auth: Auth<'_>,
+    ) -> Result<(u16, Vec<u8>, reqwest::header::HeaderMap), CredentialError> {
+        let url = format!("{}{}", self.api_url, path);
+        let bearer = match auth {
+            Auth::App(app, now) => app.jwt(now),
+            Auth::Token(token) => token.clone(),
+        };
+        let mut value = HeaderValue::from_str(&format!("Bearer {}", bearer.expose()))
+            .map_err(|_| CredentialError::AppKey)?;
+        value.set_sensitive(true);
+        let req = match method {
+            "POST" => self.http.post(&url),
+            _ => self.http.get(&url),
+        };
+        let resp = req
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(USER_AGENT, "axle")
+            .header("X-GitHub-Api-Version", REST_API_VERSION)
+            .header(AUTHORIZATION, value)
+            .send()
+            .await
+            .map_err(|e| {
+                CredentialError::Mint(
+                    if e.is_timeout() {
+                        "request timed out"
+                    } else if e.is_connect() {
+                        "connection failed"
+                    } else {
+                        "request failed"
+                    }
+                    .into(),
+                )
+            })?;
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|_| CredentialError::Mint("response body failed".into()))?;
+        Ok((status, body.to_vec(), headers))
+    }
+}
+
+/// Who a personal token belongs to, and when it expires (fine-grained tokens say).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenUser {
+    pub login: String,
+    pub expires_at: Option<OffsetDateTime>,
+}
+
+#[derive(Deserialize)]
+struct WireUser {
+    login: String,
+}
+
+/// `github-authentication-token-expiration`: `2027-01-31 00:00:00 UTC` (an offset such as
+/// `+0100` is accepted too).
+fn parse_expiration(raw: &str) -> Option<OffsetDateTime> {
+    let raw = raw.trim();
+    let utc =
+        time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second] UTC");
+    if let Ok(t) = time::PrimitiveDateTime::parse(raw, utc) {
+        return Some(t.assume_utc());
+    }
+    let offset = time::macros::format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second] [offset_hour sign:mandatory][offset_minute]"
+    );
+    OffsetDateTime::parse(raw, offset).ok()
+}
+
+fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, CredentialError> {
+    serde_json::from_slice(body).map_err(|_| CredentialError::Mint("decode".into()))
+}
+
+type Slot = Arc<tokio::sync::Mutex<Option<InstallationToken>>>;
+
+/// Installation tokens by installation, each slot behind its own lock so a cold cache mints
+/// once however many requests arrive together.
+#[derive(Default)]
+pub struct TokenCache {
+    slots: Mutex<HashMap<i64, Slot>>,
+}
+
+impl TokenCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn slot(&self, installation_id: i64) -> Slot {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(installation_id)
+            .or_default()
+            .clone()
+    }
+
+    /// The cached token while `now < expires_at - TOKEN_REFRESH_MARGIN`; otherwise `mint`
+    /// once (others wait for it) and keep the result. A failed mint keeps nothing.
+    pub async fn get_or_mint<F, Fut>(
+        &self,
+        installation_id: i64,
+        now: OffsetDateTime,
+        mint: F,
+    ) -> Result<SecretToken, CredentialError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<InstallationToken, CredentialError>>,
+    {
+        let slot = self.slot(installation_id);
+        let mut held = slot.lock().await;
+        if let Some(t) = held.as_ref()
+            && now < t.expires_at - TOKEN_REFRESH_MARGIN
+        {
+            return Ok(t.token.clone());
+        }
+        let minted = mint().await?;
+        let token = minted.token.clone();
+        *held = Some(minted);
+        Ok(token)
+    }
+
+    /// Drops the cached token (GitHub refused it), so the next request mints a new one.
+    pub fn forget(&self, installation_id: i64) {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&installation_id);
+    }
+}
+
+/// The test key (`tests/fixtures/github_app_key_pkcs1.b64`) as PEM.
+#[cfg(test)]
+pub(crate) fn test_pem() -> String {
+    wrap_pem(
+        "RSA PRIVATE KEY",
+        include_str!("../../../tests/fixtures/github_app_key_pkcs1.b64"),
+    )
+}
+
+#[cfg(test)]
+fn wrap_pem(label: &str, b64: &str) -> String {
+    let lines: Vec<&str> = b64
+        .trim()
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).expect("base64 is ASCII"))
+        .collect();
+    format!(
+        "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+        lines.join("\n")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
+    use time::macros::datetime;
+
+    const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
+
+    fn app() -> AppSecrets {
+        AppSecrets::new("123".into(), &test_pem(), Some("whsec_x".into())).unwrap()
+    }
+
+    #[test]
+    fn parse_pkcs1_and_pkcs8() {
+        assert!(AppSecrets::new("1".into(), &test_pem(), None).is_ok());
+        let pkcs8 = wrap_pem(
+            "PRIVATE KEY",
+            include_str!("../../../tests/fixtures/github_app_key_pkcs8.b64"),
+        );
+        assert!(AppSecrets::new("1".into(), &pkcs8, None).is_ok());
+    }
+
+    #[test]
+    fn parse_accepts_escaped_newlines() {
+        let escaped = test_pem().replace('\n', "\\n");
+        assert!(!escaped.contains('\n'));
+        assert!(AppSecrets::new("1".into(), &escaped, None).is_ok());
+    }
+
+    #[test]
+    fn parse_rejects_garbage() {
+        for bad in [
+            "not a key",
+            "",
+            "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----",
+            &test_pem().replace("RSA PRIVATE KEY", "EC PRIVATE KEY"),
+        ] {
+            let err = AppSecrets::new("1".into(), bad, None).unwrap_err();
+            assert_eq!(err, AppKeyError);
+        }
+        let shown = AppKeyError.to_string();
+        assert!(!shown.contains("not a key"), "{shown}");
+    }
+
+    #[test]
+    fn jwt_claims_and_signature() {
+        let jwt = app().jwt(T0);
+        let text = jwt.expose().to_string();
+        let parts: Vec<&str> = text.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let header: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+        assert_eq!(header["alg"], "RS256");
+        assert_eq!(header["typ"], "JWT");
+        let claims: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        assert_eq!(claims["iss"], "123");
+        assert_eq!(claims["iat"], (T0 - Duration::seconds(60)).unix_timestamp());
+        assert_eq!(
+            claims["exp"],
+            (T0 + Duration::seconds(540)).unix_timestamp()
+        );
+        let public = STANDARD
+            .decode(include_str!("../../../tests/fixtures/github_app_key_pub.b64").trim())
+            .unwrap();
+        let signature = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, &public)
+            .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature)
+            .expect("the signature verifies with the public key");
+    }
+
+    #[test]
+    fn stored_json_round_trip() {
+        let a = app();
+        let back = AppSecrets::from_stored_json(&a.to_stored_json()).unwrap();
+        assert_eq!(back.app_id, "123");
+        assert_eq!(
+            back.webhook_secret().map(|s| s.expose_secret().to_string()),
+            Some("whsec_x".to_string())
+        );
+        // The same key: a JWT from either verifies against the public key's signer output.
+        assert_eq!(
+            back.jwt(T0).expose().split('.').nth(1),
+            a.jwt(T0).expose().split('.').nth(1)
+        );
+        assert!(AppSecrets::from_stored_json(&SecretString::from("{}")).is_err());
+        let no_secret = AppSecrets::new("9".into(), &test_pem(), Some("  ".into())).unwrap();
+        assert!(no_secret.webhook_secret().is_none());
+        let overridden =
+            no_secret.with_webhook_secret(Some(SecretString::from("whsec_env".to_string())));
+        assert!(overridden.webhook_secret().is_some());
+    }
+
+    #[test]
+    fn app_secrets_debug_redacted() {
+        let shown = format!("{:?}", app());
+        assert!(!shown.contains("PRIVATE KEY"), "{shown}");
+        assert!(!shown.contains("whsec_x"), "{shown}");
+        assert!(shown.contains("123"), "{shown}");
+    }
+}

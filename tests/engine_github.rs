@@ -12,7 +12,10 @@ use axle::delivery::engine::forge::{KnownHead, KnownHeads};
 use axle::delivery::engine::github::{GithubForge, GithubForgeOptions};
 use axle::delivery::engine::model::{CrState, ForgeKind, ForgeRepo, MergeMethod};
 use axle::delivery::engine::{Forge, ObserveError};
-use axle::delivery::github::credentials::{SecretToken, StaticToken};
+use axle::delivery::github::credentials::{
+    CredentialError, CredentialSource, GithubCredentials, PurposeTokens, Resolved, SecretToken,
+    StaticToken, TokenPurpose,
+};
 use axle::delivery::links::RepoRef;
 use axle::delivery::patch::{FilePatch, file_digest, patch_hash};
 use common::github_stub::{GithubStub, StubResponse};
@@ -32,12 +35,14 @@ fn repo(name: &str) -> RepoRef {
 fn forge(stub: &GithubStub, token: Option<&str>, concurrency: usize) -> GithubForge {
     GithubForge::new(
         stub.url.clone(),
-        Arc::new(StaticToken(token.map(|t| SecretToken::new(t.into())))),
+        Arc::new(PurposeTokens {
+            read: token.map(|t| SecretToken::new(t.into())),
+            merge: None,
+        }),
         Arc::new(TestClock::new(T0)),
         GithubForgeOptions {
             concurrency,
             budget_percent: None,
-            credential_label: "env:AXL_GITHUB_TOKEN".into(),
         },
     )
 }
@@ -86,8 +91,12 @@ async fn graphql_forbidden_is_missing_permission() {
         .unwrap_err();
     match err {
         ObserveError::MissingPermission {
+            credential,
             permission: Some(p),
-        } => assert!(p.contains("repository.pullRequests"), "{p}"),
+        } => {
+            assert!(p.contains("repository.pullRequests"), "{p}");
+            assert_eq!(credential, "AXL_GITHUB_TOKEN");
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -185,7 +194,6 @@ async fn budget_caps_the_share() {
         GithubForgeOptions {
             concurrency: 4,
             budget_percent: Some(20),
-            credential_label: "l".into(),
         },
     );
     // The first answer opens the window at remaining 10 (share 2); two more requests spend
@@ -225,7 +233,6 @@ async fn concurrent_requests_reserve_the_budget() {
         GithubForgeOptions {
             concurrency: 4,
             budget_percent: Some(20),
-            credential_label: "l".into(),
         },
     ));
     // The first answer opens the window at remaining 5 (share 1, nothing spent in it yet):
@@ -280,7 +287,6 @@ async fn failed_answers_are_charged_to_the_budget() {
         GithubForgeOptions {
             concurrency: 4,
             budget_percent: Some(20),
-            credential_label: "l".into(),
         },
     );
     // The first 404 opens the window (share 2); two more spend it; then it is capped.
@@ -486,6 +492,7 @@ fn script_rotation(stub: &GithubStub) -> KnownHeads {
                     head_sha: "h".into(),
                     target_branch: Some("main".into()),
                     patch_hash: Some("p".into()),
+                    patch_failed_at: None,
                 },
             )
         })
@@ -644,7 +651,6 @@ async fn cold_repo_completes_across_budget_windows() {
         GithubForgeOptions {
             concurrency: 1,
             budget_percent: Some(20),
-            credential_label: "l".into(),
         },
     );
     let repo = forge_repo(&stub);
@@ -668,6 +674,7 @@ async fn cold_repo_completes_across_budget_windows() {
                     head_sha: s.change.head_sha.clone(),
                     target_branch: Some(s.change.target_branch.clone()),
                     patch_hash: s.change.patch_hash.clone(),
+                    patch_failed_at: None,
                 },
             );
         }
@@ -721,6 +728,7 @@ async fn patch_hash_only_when_head_moved() {
             head_sha: "aaa".into(),
             target_branch: Some("main".into()),
             patch_hash: Some("h".into()),
+            patch_failed_at: None,
         },
     );
     let obs = f.observe_repo(&repo, &known).await.unwrap();
@@ -850,6 +858,7 @@ async fn observe_merged_pr() {
         head_sha: "aaa".into(),
         target_branch: Some("main".into()),
         patch_hash: Some("h".into()),
+        patch_failed_at: None,
     };
     let s = f
         .observe_one(&forge_repo(&stub), 7, Some(&known))
@@ -881,6 +890,7 @@ async fn closed_pr_carries_hash_only_for_the_recorded_head() {
         head_sha: head.into(),
         target_branch: Some("main".into()),
         patch_hash: Some("h".into()),
+        patch_failed_at: None,
     };
     let moved = f
         .observe_one(&forge_repo(&stub), 7, Some(&known("aaa")))
@@ -915,6 +925,7 @@ async fn retargeted_pr_rereads_its_files() {
                 head_sha: "aaa".into(),
                 target_branch: Some("main".into()),
                 patch_hash: Some("h".into()),
+                patch_failed_at: None,
             },
         );
         k
@@ -954,6 +965,129 @@ async fn retargeted_pr_rereads_its_files() {
     assert_eq!(obs.snapshots[0].change.patch_hash, None);
 }
 
+/// The engine's known head for `s`, as the observer reads it back from storage.
+fn known_from(s: &axle::delivery::engine::model::PrSnapshot) -> KnownHeads {
+    let mut k = KnownHeads::new();
+    k.insert(
+        s.change.number,
+        KnownHead {
+            head_sha: s.change.head_sha.clone(),
+            target_branch: Some(s.change.target_branch.clone()),
+            patch_hash: s.change.patch_hash.clone(),
+            patch_failed_at: s.change.patch_failed_at,
+        },
+    );
+    k
+}
+
+/// A transient files-read failure leaves the hash unknown and records when; the head is
+/// unchanged, so the failed hash is carried until `PATCH_RETRY_AFTER`, then the files are
+/// read again and the hash comes back.
+#[tokio::test]
+async fn failed_patch_read_is_retried_for_an_unchanged_head() {
+    use axle::delivery::engine::github::PATCH_RETRY_AFTER;
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    stub.get(
+        &files_path(7, 1),
+        vec![
+            StubResponse::json(502, json!({"message": "bad gateway"})),
+            StubResponse::ok(json!([file("a", Some("+x"))])),
+        ],
+    );
+    pr_head(&stub, 7, "aaa");
+    let clock = Arc::new(TestClock::new(T0));
+    let f = GithubForge::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("ghp_t".into())))),
+        clock.clone(),
+        GithubForgeOptions {
+            concurrency: 1,
+            budget_percent: None,
+        },
+    );
+    let repo = forge_repo(&stub);
+    let first = f.observe_repo(&repo, &KnownHeads::new()).await.unwrap();
+    let s = &first.snapshots[0];
+    assert_eq!(s.change.patch_hash, None);
+    assert_eq!(s.change.patch_failed_at, Some(T0));
+    assert_eq!(file_gets(&stub), 1);
+
+    // Within the backoff: carried, no read.
+    clock.advance(PATCH_RETRY_AFTER - Duration::seconds(1));
+    stub.clear();
+    let second = f.observe_repo(&repo, &known_from(s)).await.unwrap();
+    assert_eq!(file_gets(&stub), 0, "no re-read inside the backoff");
+    assert_eq!(second.snapshots[0].change.patch_hash, None);
+    assert_eq!(
+        second.snapshots[0].change.patch_failed_at,
+        Some(T0),
+        "the first failure time is kept"
+    );
+
+    // Past the backoff: read again, and GitHub has recovered.
+    clock.advance(Duration::seconds(1));
+    stub.clear();
+    let third = f
+        .observe_repo(&repo, &known_from(&second.snapshots[0]))
+        .await
+        .unwrap();
+    assert_eq!(file_gets(&stub), 1, "the failed hash is read again");
+    assert!(third.snapshots[0].change.patch_hash.is_some());
+    assert_eq!(third.snapshots[0].change.patch_failed_at, None);
+
+    // The failure survives a round trip through the stored snapshot JSON.
+    let json = s.to_json();
+    assert!(json.pointer("/change/patch_failed_at").is_some());
+    assert!(
+        third.snapshots[0]
+            .to_json()
+            .pointer("/change/patch_failed_at")
+            .is_none()
+    );
+}
+
+/// A hash unknown by nature (a file without a patch) records no failure and is carried for
+/// the unchanged head with no re-read, however long ago it was read.
+#[tokio::test]
+async fn hash_unknown_by_nature_is_carried_without_a_reread() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([file("bin", None)]))],
+    );
+    let clock = Arc::new(TestClock::new(T0));
+    let f = GithubForge::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("ghp_t".into())))),
+        clock.clone(),
+        GithubForgeOptions {
+            concurrency: 1,
+            budget_percent: None,
+        },
+    );
+    let repo = forge_repo(&stub);
+    let first = f.observe_repo(&repo, &KnownHeads::new()).await.unwrap();
+    let s = &first.snapshots[0];
+    assert_eq!(s.change.patch_hash, None);
+    assert_eq!(s.change.patch_failed_at, None);
+    clock.advance(Duration::days(1));
+    stub.clear();
+    let second = f.observe_repo(&repo, &known_from(s)).await.unwrap();
+    assert_eq!(file_gets(&stub), 0);
+    assert_eq!(second.snapshots[0].change.patch_hash, None);
+    assert_eq!(second.snapshots[0].change.patch_failed_at, None);
+}
+
 /// Guard: the stub does not validate GraphQL, so this posts both query texts to real GitHub.
 /// Runs with `cargo test --test engine_github -- --ignored` and `AXL_LIVE_GITHUB_TOKEN` set.
 #[tokio::test]
@@ -987,4 +1121,276 @@ async fn live_queries_validate_against_github() {
             .expect("GitHub answers JSON");
         assert!(resp.get("errors").is_none(), "errors: {}", resp["errors"]);
     }
+}
+
+// ---------------------------------------------------------------- lanes per credential
+
+/// Answers per repository name: an App installation for `acme/a`, the env token for
+/// `acme/b`, a key mismatch for `acme/bad`. Records each `report_unauthorized`.
+#[derive(Default)]
+struct FakeCreds {
+    reports: std::sync::Mutex<Vec<CredentialSource>>,
+}
+
+#[async_trait::async_trait]
+impl GithubCredentials for FakeCreds {
+    async fn token_for(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+    ) -> Result<Option<SecretToken>, CredentialError> {
+        Ok(self.resolve(repo, purpose).await?.map(|r| r.token))
+    }
+
+    async fn resolve(
+        &self,
+        repo: &RepoRef,
+        _purpose: TokenPurpose,
+    ) -> Result<Option<Resolved>, CredentialError> {
+        match repo.name.as_str() {
+            "a" => Ok(Some(Resolved {
+                token: SecretToken::new("ghs_app".into()),
+                source: CredentialSource::App {
+                    installation_id: 7,
+                    account: "acme".into(),
+                },
+            })),
+            // Two stored tokens whose UUIDv7 ids share their first 8 hex digits (made
+            // within the same ~65 s).
+            n @ ("p1" | "p2") => Ok(Some(Resolved {
+                token: SecretToken::new(format!("ghp_{n}")),
+                source: CredentialSource::StoredPat {
+                    id: uuid::Uuid::parse_str(if n == "p1" {
+                        "01900000-0000-7000-8000-000000000001"
+                    } else {
+                        "01900000-0000-7000-8000-000000000002"
+                    })
+                    .unwrap(),
+                    purpose: TokenPurpose::Read,
+                    last4: n.into(),
+                },
+            })),
+            "bad" => Err(CredentialError::KeyMismatch {
+                what: "stored read token …abcd".into(),
+                key_id: "1a2b3c4d".into(),
+            }),
+            _ => Ok(Some(Resolved {
+                token: SecretToken::new("ghp_env".into()),
+                source: CredentialSource::Env {
+                    var: "AXL_GITHUB_TOKEN",
+                },
+            })),
+        }
+    }
+
+    async fn report_unauthorized(&self, source: &CredentialSource) {
+        self.reports.lock().unwrap().push(source.clone());
+    }
+}
+
+fn lane_forge(
+    stub: &GithubStub,
+    creds: Arc<FakeCreds>,
+    concurrency: usize,
+    budget: Option<u8>,
+) -> GithubForge {
+    GithubForge::new(
+        stub.url.clone(),
+        creds,
+        Arc::new(TestClock::new(T0)),
+        GithubForgeOptions {
+            concurrency,
+            budget_percent: budget,
+        },
+    )
+}
+
+#[tokio::test]
+async fn lanes_per_credential() {
+    let stub = GithubStub::start().await;
+    stub.on_as(
+        "POST",
+        "/graphql",
+        "Bearer ghs_app",
+        vec![StubResponse::json(403, json!({ "message": "slow" })).header("retry-after", "120")],
+    );
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({ "data": { "ok": true } }))],
+    );
+    let f = lane_forge(&stub, Arc::default(), 4, None);
+    assert!(matches!(
+        query(&f, "a").await,
+        Err(ObserveError::SecondaryLimit { .. })
+    ));
+    // The App's lane is backed off: nothing is sent for it.
+    assert!(matches!(
+        query(&f, "a").await,
+        Err(ObserveError::SecondaryLimit { .. })
+    ));
+    // The env token's lane is not.
+    assert!(query(&f, "b").await.is_ok());
+    assert_eq!(stub.requests().len(), 2);
+}
+
+/// Stored tokens whose ids share the first 8 hex digits (and so their short label) still
+/// get separate lanes: a backoff on one does not hold the other, and snapshots name each.
+#[tokio::test]
+async fn stored_tokens_with_one_label_get_separate_lanes() {
+    let stub = GithubStub::start().await;
+    stub.on_as(
+        "POST",
+        "/graphql",
+        "Bearer ghp_p1",
+        vec![StubResponse::json(403, json!({ "message": "slow" })).header("retry-after", "120")],
+    );
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({ "data": { "ok": true } }))],
+    );
+    let f = lane_forge(&stub, Arc::default(), 4, None);
+    assert!(matches!(
+        query(&f, "p1").await,
+        Err(ObserveError::SecondaryLimit { .. })
+    ));
+    assert!(query(&f, "p2").await.is_ok(), "p2 has its own lane");
+    assert_eq!(stub.requests().len(), 2);
+    let p1 = f.transport().served_by(&repo("p1"));
+    let p2 = f.transport().served_by(&repo("p2"));
+    assert_ne!(p1, p2);
+    assert_eq!(p1, "pat:stored/read/01900000000070008000000000000001");
+}
+
+#[tokio::test]
+async fn budget_per_credential() {
+    let stub = GithubStub::start().await;
+    let reset = "2026-12-09T10:00:00Z";
+    stub.on_as(
+        "POST",
+        "/graphql",
+        "Bearer ghs_app",
+        vec![StubResponse::ok(json!({ "data": {
+            "rateLimit": { "cost": 1, "remaining": 5, "resetAt": reset } } }))],
+    );
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({ "data": {
+            "rateLimit": { "cost": 1, "remaining": 5000, "resetAt": reset } } }))],
+    );
+    let f = lane_forge(&stub, Arc::default(), 4, Some(20));
+    // remaining 5 at 20 % is a share of 1: the App's lane caps within a few requests.
+    let mut capped = false;
+    for _ in 0..5 {
+        if matches!(query(&f, "a").await, Err(ObserveError::BudgetCapped { .. })) {
+            capped = true;
+            break;
+        }
+    }
+    assert!(capped, "the App's share runs out");
+    let sent = stub.requests().len();
+    // The env token's lane has its own budget.
+    assert!(query(&f, "b").await.is_ok());
+    assert!(query(&f, "b").await.is_ok());
+    assert_eq!(stub.requests().len(), sent + 2);
+}
+
+#[tokio::test]
+async fn credential_error_is_named_class() {
+    let stub = GithubStub::start().await;
+    let f = lane_forge(&stub, Arc::default(), 4, None);
+    let err = query(&f, "bad").await.unwrap_err();
+    assert_eq!(err.class(), "key_mismatch");
+    assert!(err.to_string().contains("1a2b3c4d"), "{err}");
+    assert!(stub.requests().is_empty());
+}
+
+#[tokio::test]
+async fn unauthorized_reports_to_credentials() {
+    let stub = GithubStub::start().await;
+    stub.on("POST", "/graphql", vec![StubResponse::status(401)]);
+    let creds = Arc::new(FakeCreds::default());
+    let f = lane_forge(&stub, creds.clone(), 4, None);
+    let err = query(&f, "a").await.unwrap_err();
+    assert_eq!(
+        err,
+        ObserveError::InvalidCredential {
+            credential: "App".into()
+        }
+    );
+    assert_eq!(
+        *creds.reports.lock().unwrap(),
+        vec![CredentialSource::App {
+            installation_id: 7,
+            account: "acme".into()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn missing_permission_names_the_credential() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![
+            StubResponse::json(403, json!({ "message": "no" }))
+                .header("x-accepted-github-permissions", "pull_requests=read"),
+        ],
+    );
+    let f = lane_forge(&stub, Arc::default(), 4, None);
+    let err = query(&f, "a").await.unwrap_err();
+    assert_eq!(err.to_string(), "App missing Pull requests: read");
+}
+
+#[tokio::test]
+async fn concurrency_is_bounded_per_lane() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({ "data": { "ok": true } })).delay(60)],
+    );
+    let f = Arc::new(lane_forge(&stub, Arc::default(), 2, None));
+    let mut tasks = Vec::new();
+    for name in ["a", "a", "a", "a", "a", "b", "b", "b", "b", "b"] {
+        let f = f.clone();
+        tasks.push(tokio::spawn(async move { query(&f, name).await.is_ok() }));
+    }
+    for t in tasks {
+        assert!(t.await.unwrap());
+    }
+    // Two lanes of two permits each.
+    assert!(stub.max_in_flight() <= 4, "{}", stub.max_in_flight());
+    assert!(stub.max_in_flight() > 2, "{}", stub.max_in_flight());
+}
+
+#[tokio::test]
+async fn observed_with_is_resolved_label() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({ "data": { "repository": {
+            "defaultBranchRef": { "name": "main" },
+            "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null },
+                              "nodes": [] } } } }))],
+    );
+    let f = lane_forge(&stub, Arc::default(), 4, None);
+    let repo = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: f.host().to_string(),
+        path: "acme/a".into(),
+    };
+    f.observe_repo(&repo, &KnownHeads::new()).await.unwrap();
+    assert_eq!(
+        f.transport().served_by(&repo_ref("acme/a")),
+        "app:installation/7"
+    );
+}
+
+fn repo_ref(path: &str) -> RepoRef {
+    RepoRef::parse(path).unwrap()
 }
