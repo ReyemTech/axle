@@ -244,9 +244,19 @@ wake count covers the selected period. [Metric definitions](process-metrics.md)
 ## Engine
 
 **Engine** (`/ui/engine`) shows whether the delivery engine runs and what it decided while it
-runs in shadow (`AXL_ENGINE_SHADOW=true`, see
+runs (`AXL_ENGINE_SHADOW=true`, see
 [Delivery](delivery.md#shadow-decisions-delivery-engine)). It only reads; nothing on it
-changes a task or a pull request. It has three tabs:
+changes a task or a pull request.
+
+Above the tabs, **Rule owners** lists every rule with who acts for it under your defaults,
+as a word and in words: **poller** (the GitHub poller acts, the engine records), **shadow**
+(the engine records only: an embedder's rule) or **engine** (the engine acts, the poller skips
+it), and why (not set, set in `delivery.engine_rules`, the engine is not running, or the
+`AXL_ENGINE_RULES_FORCE_POLLER` kill switch is on). Projects with their own
+`delivery.engine_rules` are listed under it with their value. See the
+[cutover runbook](delivery.md#cutover-from-the-poller-to-the-engine).
+
+It has three tabs:
 
 - **Health** (`/ui/engine`, also `/ui/engine/health`): one status line, then four sections.
   - The status line: **Engine** (`off`; `on, not running` and why, such as no
@@ -283,7 +293,9 @@ changes a task or a pull request. It has three tabs:
   note**, **Auto-complete**, **Merged stage**, **Released stage**, **Deployed stage**, and any
   rule an embedder registered, by its label), the
   decision (**Action:** and what it would do, or **Skip**), the reason, the outcome (**not sent
-  (shadow)** for every shadow action, **skipped** for a skip), the credential the action would
+  (shadow)** for every shadow action, **skipped** for a skip; for a rule on the engine,
+  **done**, **failed** with its error class and next attempt, or **skipped**, such as "already
+  done by the old poller"), the credential the action would
   use (`none` without a write credential) and how many runs reached the same decision. Filter
   by repository (`owner/name`), PR number, rule, outcome and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or `pat:stored/merge/<full id>` for a stored token).
 - **Shadow** (`/ui/engine/shadow`): how each decision compares with what the GitHub poller
@@ -919,6 +931,7 @@ that project's row on **Projects**, where they are set.
 | `delivery.auto_complete` | on, off | The GitHub poller completes a `claimed` task by itself once its PR's head has passing CI, a review and no unresolved review threads, or once the PR is merged (a `blocked` task too), and sends a `delivering` task back to its owner when a later review leaves new findings before merge. See [Auto-complete](delivery.md#auto-complete). |
 | `delivery.allow_ui_merge` | off, on | Show **Merge PR** on the task page (needs a write credential: the GitHub App, a stored merge token or `AXL_GITHUB_MERGE_TOKEN`). It can be pressed only for a ready PR: CI passing, mergeable and clean (or `blocked` with passing CI and no review blockers), not a draft, no open finding at or above `review.blocking_severity`. For a blocked PR, the page says GitHub may still queue or reject the request under branch rules. On a branch with a merge queue it adds the PR to the queue. |
 | `delivery.retarget_stacked` | on, off; default on | After a parent PR merges, let the GitHub poller retarget its open stacked children to the parent's base (needs a write credential: the GitHub App, a stored merge token or `AXL_GITHUB_MERGE_TOKEN`). Off, or without a write credential: the child task gets a `gh pr edit` command. |
+| `delivery.engine_rules` | rule=owner pairs; default none (every rule on the poller) | Which system acts for each delivery rule: **poller** (the GitHub poller acts, the engine records), **shadow** (the engine records only) or **engine** (the engine acts and the poller skips that rule). Enter pairs such as `ci_note=engine, review_round=shadow`; rule ids are on the Engine page. A built-in rule in shadow stays on the poller; an embedder's rule not listed is in shadow. A project's value replaces your defaults' as a whole. Takes effect only while the engine runs (`AXL_ENGINE_SHADOW`); `AXL_ENGINE_RULES_FORCE_POLLER=1` hands every rule back to the poller. See the [cutover runbook](delivery.md#cutover-from-the-poller-to-the-engine). |
 | `delivery.write_credential` | app, pat; default app | Which GitHub credential writes and merges in the project's repository. **app** uses the GitHub App where it is installed, else a token; **pat** always uses a token (a stored merge token or `AXL_GITHUB_MERGE_TOKEN`), for branch rules that let only named people merge. When projects share a repository, **pat** in any of them wins. See [GitHub credentials](delivery.md#github-credentials). |
 | `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** panel on Projects shows it and links here. |
 | `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, messages, replies, plan decisions, **Start now** and approved requests still wake agents. |
@@ -943,7 +956,7 @@ that project's row on **Projects**, where they are set.
 | `handoff.driver` | herdr, tmux, none | What clears a session in place after its handoff is saved: herdr; tmux as well (opt-in, unverified); or nothing, and Axle asks you to type `/clear`. Any doubt (the pane holds another session, is blocked, the driver fails) also falls back to you. |
 
 The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
-`delivery.retarget_stacked`, `delivery.write_credential`,
+`delivery.retarget_stacked`, `delivery.write_credential`, `delivery.engine_rules`,
 `work.auto_start_peer_requests`,
 `work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`, the `work.autonomy*`
 keys, `done.auto_ack_days`, `needs_you.min_importance`, `needs_you.escalate_after_hours`,

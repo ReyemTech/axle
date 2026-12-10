@@ -882,8 +882,9 @@ engine would not have taken shows as **old only**. Not compared yet: the restack
 parent is rewritten.
 
 Every rule records a decision on every run, an action or a skip with its reason, in
-`engine_actions` (one row per PR, head, rule, task and decision; a repeat only counts). Nothing is
-sent: shadow actions show as "not sent (shadow)". The engine then compares each decision with
+`engine_actions` (one row per PR, head, rule, task and decision; a repeat only counts). Unless a
+rule is on the engine (see the cutover below) nothing is sent: shadow actions show as "not
+sent (shadow)". The engine then compares each decision with
 what the poller did (its notes in the task's thread, the task's conflict, completion and
 reopen events and its stages, and the review marks it keeps) and stores
 the result in `engine_shadow_diffs` as **match**, **both acted, differently** (both acted, with
@@ -895,6 +896,61 @@ poller's completion, and the reopen (shown as **Auto-complete (reopen)**, rule
 event after that completion; the reopen row appears only once either side reopened. Both are kept
 for `AXL_ENGINE_LOG_RETENTION_DAYS`. See them on the **Engine** page (`/ui/engine`) and, per PR,
 under "What Axle did and why" on the task page.
+
+### Cutover from the poller to the engine
+
+Each rule moves from the poller to the engine on its own, with the `delivery.engine_rules`
+setting (Settings, per project or in your defaults). Exactly one system acts per rule: one
+lookup decides, for each project and rule, whether the poller or the engine owns it, and both
+ask it.
+
+| Owner | The poller | The engine |
+|---|---|---|
+| `poller` (every built-in rule by default) | acts as before | records what it would do |
+| `shadow` | acts (a built-in rule in shadow stays on the poller) | records only; the default for an embedder's rule, which the poller does not have |
+| `engine` | skips that rule's action, keeps observing | acts for real |
+
+- **What the poller keeps doing** for a rule on the engine: it still reads the PR and records
+  CI state, review cursors and findings, conflict episodes, review marks and patch hashes;
+  only the note, wake, comment, retarget, completion or stage move is skipped. So handing a
+  rule back to the poller picks up from those records and never repeats the engine's work.
+- **What the engine does** for a rule on the engine: the same effect as the poller (the same
+  review-request and cap comments, completions, reopen and stage moves, and notes under the
+  poller's subjects), with the repository's write credential (the GitHub App, a stored merge
+  token or `AXL_GITHUB_MERGE_TOKEN`). Each action is claimed in a send ledger
+  (`engine_sends`) before it is sent and marked sent, skipped or failed after, so a retry or a
+  restart never sends it twice; a failure is retried after 1, 2, 4 … minutes (at most an hour)
+  and given up after 6 attempts, with its error class (a credential error keeps its own name,
+  such as `installation_suspended` or `no_write_credential`) on the Engine page.
+- **The switch:** after a rule moves to the engine, the engine only records it for two poller
+  intervals (at least 2 minutes) while a poller cycle that read the old setting may still be
+  acting. Then, before its first action on each PR, it backfills what the poller already did
+  (its review marks, and every note, request, completion or stage the poller made for the
+  same decision), so it never asks for a review or posts a note again. It also backfills once
+  at start.
+- **The engine must run** (`AXL_ENGINE_SHADOW=true` with a GitHub credential). Without it every
+  built-in rule stays on the poller, whatever the setting says.
+- **Kill switch:** `AXL_ENGINE_RULES_FORCE_POLLER=1` and a restart put every rule back on the
+  poller at once ([configuration](configuration.md)).
+- Not moved by a rule: the restack note after a stacked parent is force-pushed stays with the
+  poller.
+
+**Runbook.** Flip one rule, watch, then flip the next, lowest risk first:
+
+1. Run the engine in shadow (`AXL_ENGINE_SHADOW=true`) and let the **Shadow** tab
+   (`/ui/engine/shadow`) collect a day or more of comparisons. Explain or fix every **old
+   only** row for the rule you are about to move.
+2. Set the rule to `engine`, in one project first (Settings, the project's tab,
+   **Delivery engine rules**: `ci_note=engine`). The Engine page's **Rule owners** shows it as
+   **engine**.
+3. Watch the **Activity** tab filtered by that rule: after the switch wait its rows read
+   **done** (or "already done by the old poller" for what the poller had sent), not
+   **failed**. Check a task thread or PR for the note or comment.
+4. Leave it a day, then the same rule in your defaults, then the next rule. The suggested
+   order: `ci_note` and `findings_note`; `review_round`; `stack_retarget`; `conflict_note`;
+   `auto_complete`; `stage_merged`; `release_stage` and `deploy_stage`.
+5. If anything goes wrong, set the rule back to `poller` (it takes effect on the next cycle),
+   or set `AXL_ENGINE_RULES_FORCE_POLLER=1` and restart to move every rule back at once.
 
 ## Stacked pull requests
 
