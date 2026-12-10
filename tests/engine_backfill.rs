@@ -697,3 +697,37 @@ store_matrix!(
         assert_eq!((calls, seeded), (1, 0));
     }
 );
+
+store_matrix!(
+    backfill_matches_a_ci_note_from_before_notes_named_their_head,
+    |store: Arc<dyn Store>| async move {
+        // A note the previous release's poller wrote has no `Head:` line; its failing event at
+        // this head ties it to the head, so the switch does not post the note again. A note
+        // naming another head does not count.
+        let f = fx(store).await;
+        let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
+        let snap = snapshot(serde_json::json!([]));
+        let failing = event(
+            &f,
+            TaskEventKind::CiChanged,
+            serde_json::json!({"state": "failing", "head_sha": HEAD, "number": 9}),
+        );
+        let mut old = note("CI failing on PR #9", T0);
+        old.body =
+            "CI failing on PR #9: build\n\nChecks: https://github.com/acme/web/pull/9/checks"
+                .into();
+        let (calls, _, seeded) = backfill_then_run(
+            &f,
+            &pr,
+            &snap,
+            act(
+                RuleId::CI_NOTE,
+                ActionKind::NoteCiFailing { failing: vec![] },
+            ),
+            &[old],
+            std::slice::from_ref(&failing),
+        )
+        .await;
+        assert_eq!((calls, seeded), (0, 1));
+    }
+);

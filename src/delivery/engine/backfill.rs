@@ -18,7 +18,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::compare::{
-    NoteSeen, OldEvidence, links_pr, names_head, names_pr, old_side, payload_repo_is,
+    NoteSeen, OldEvidence, links_pr, names_any_head, names_head, names_pr, old_side,
+    payload_repo_is,
 };
 use super::decide::findings_note;
 use super::decide::marks::{AT, PATCH_HASH, REQUESTED_HEAD, REVIEWED_COMMITS, REVIEWED_HEAD};
@@ -167,8 +168,14 @@ fn done_with(a: &Action, b: &BackfillPr<'_>, ev: &OldEvidence<'_>) -> Option<Str
         ev.notes
             .iter()
             .filter(|n| n.at >= at)
-            // A CI or feedback note also names the head it was written for.
-            .filter(|n| !linked || (links_pr(&n.body, repo, number) && names_head(&n.body, head)))
+            // A CI or feedback note also names the head it was written for; a note from
+            // before notes named their head (an older release's) is matched by its time
+            // alone, so the switch does not repeat it.
+            .filter(|n| {
+                !linked
+                    || (links_pr(&n.body, repo, number)
+                        && (names_head(&n.body, head) || !names_any_head(&n.body)))
+            })
             .find(|n| prefixes.iter().any(|p| names_pr(&n.subject, p)))
             .map(|n| format!("the old poller noted \"{}\"", n.subject))
     };
