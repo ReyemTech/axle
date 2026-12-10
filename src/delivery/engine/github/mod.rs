@@ -11,12 +11,15 @@ use serde_json::json;
 use super::forge::{
     Capabilities, Forge, KnownHead, KnownHeads, ObserveError, ReleaseList, RepoObservation,
 };
-use super::model::{DeployState, DeploymentSeen, ForgeKind, ForgeRepo, PrSnapshot, ReleaseSeen};
+use super::model::{
+    ChangedFile, DeployState, DeploymentSeen, ForgeKind, ForgeRepo, PrSnapshot, ReleaseSeen,
+};
 use crate::clock::Clock;
 use crate::delivery::github::api::PrFile;
 use crate::delivery::github::credentials::GithubCredentials;
 use crate::delivery::links::RepoRef;
 use crate::delivery::patch::{self, FilePatch};
+use crate::store::MAX_PR_FILES;
 
 mod map;
 mod query;
@@ -136,39 +139,46 @@ impl GithubForge {
     }
 
     /// The patch hash of `number` at `head_sha` against `target_branch`, read from its
-    /// files; `None` when any file's patch is unknown, the list is longer than we read, or
-    /// the head or target branch is no longer the snapshot's once the files are read (a push
-    /// or retarget before or during the read would hash another patch).
+    /// files, with the files as GitHub lists them (renames with their old path, at most
+    /// `MAX_PR_FILES`; `None` when the list is longer). The hash is `None` when any file's
+    /// patch is unknown, the list is longer than we read, or the head or target branch is no
+    /// longer the snapshot's once the files are read (a push or retarget before or during the
+    /// read would hash another patch).
     async fn fetch_patch_hash(
         &self,
         r: &RepoRef,
         number: i64,
         head_sha: &str,
         target_branch: &str,
-    ) -> Result<Option<String>, ObserveError> {
-        let Some(hash) = self.read_files_hash(r, number).await? else {
-            return Ok(None);
-        };
+    ) -> Result<(Option<String>, Option<Vec<ChangedFile>>), ObserveError> {
+        let (hash, files) = self.read_files(r, number).await?;
+        // An unknown patch leaves nothing to verify (and costs no further request).
+        if hash.is_none() {
+            return Ok((None, files));
+        }
         let path = format!("/repos/{}/{}/pulls/{number}", r.owner, r.name);
         let (pr, _): (PrHead, _) = self.transport.rest_get(r, &path).await?;
-        Ok((pr.head.sha == head_sha && pr.base.name == target_branch).then_some(hash))
+        let same = pr.head.sha == head_sha && pr.base.name == target_branch;
+        Ok(if same { (hash, files) } else { (None, None) })
     }
 
-    /// The patch hash of `number`'s files as GitHub lists them now.
-    async fn read_files_hash(
+    /// The patch hash of `number`'s files as GitHub lists them now, and the files (`None`
+    /// past `MAX_PR_FILES`).
+    async fn read_files(
         &self,
         r: &RepoRef,
         number: i64,
-    ) -> Result<Option<String>, ObserveError> {
+    ) -> Result<(Option<String>, Option<Vec<ChangedFile>>), ObserveError> {
         let mut digests = Vec::new();
+        let mut files: Vec<ChangedFile> = Vec::new();
         let mut page = 1;
         for _ in 0..MAX_FILE_PAGES {
             let path = format!(
                 "/repos/{}/{}/pulls/{number}/files?per_page=100&page={page}",
                 r.owner, r.name
             );
-            let (files, next): (Vec<PrFile>, _) = self.transport.rest_get(r, &path).await?;
-            digests.extend(files.iter().map(|f| {
+            let (got, next): (Vec<PrFile>, _) = self.transport.rest_get(r, &path).await?;
+            digests.extend(got.iter().map(|f| {
                 patch::file_digest(&FilePatch {
                     filename: &f.filename,
                     previous_filename: f.previous_filename.as_deref(),
@@ -176,12 +186,22 @@ impl GithubForge {
                     patch: f.patch.as_deref(),
                 })
             }));
+            files.extend(got.into_iter().map(|f| ChangedFile {
+                path: f.filename,
+                additions: 0,
+                deletions: 0,
+                change: f.status.unwrap_or_default(),
+                previous_path: f.previous_filename,
+            }));
             match next {
                 Some(n) => page = n,
-                None => return Ok(patch::patch_hash(&digests)),
+                None => {
+                    let listed = (files.len() <= MAX_PR_FILES).then_some(files);
+                    return Ok((patch::patch_hash(&digests), listed));
+                }
             }
         }
-        Ok(None)
+        Ok((None, None))
     }
 
     /// A PR whose head and target branch are the recorded ones carries the recorded patch
@@ -215,25 +235,26 @@ impl GithubForge {
             (None, Some(failed)) => !open || now - failed < PATCH_RETRY_AFTER,
             _ => true,
         });
-        let (hash, failed_at) = match carried {
+        let (hash, failed_at, files) = match carried {
             Some(k) => (
                 k.patch_hash.clone(),
                 k.patch_failed_at.filter(|_| k.patch_hash.is_none()),
+                None,
             ),
             None if open => match self
                 .fetch_patch_hash(r, pr.number, &pr.head_ref_oid, &pr.base_ref_name)
                 .await
             {
-                Ok(hash) => (hash, None),
+                Ok((hash, files)) => (hash, None, files),
                 Err(
                     ObserveError::NotFound
                     | ObserveError::Transient(_)
                     | ObserveError::Query { .. }
                     | ObserveError::Decode,
-                ) => (None, Some(now)),
+                ) => (None, Some(now), None),
                 Err(e) => return Err(e),
             },
-            None => (None, None),
+            None => (None, None, None),
         };
         let mut snap = map::to_snapshot(
             repo,
@@ -244,6 +265,11 @@ impl GithubForge {
             &self.transport.served_by(r),
         );
         snap.change.patch_failed_at = failed_at;
+        // The full list (renames with their old path) replaces the query's first page.
+        if let Some(files) = files {
+            snap.change.files_complete = true;
+            snap.change.files = files;
+        }
         Ok(snap)
     }
 }
@@ -389,6 +415,33 @@ impl Forge for GithubForge {
             )),
         }
     }
+    /// One REST page: `GET /pulls?state=all&sort=updated&direction=desc&per_page=50`.
+    async fn recent_changes(
+        &self,
+        repo: &ForgeRepo,
+    ) -> Result<Option<Vec<super::forge::RecentChange>>, ObserveError> {
+        let r = Self::repo_ref(repo)?;
+        let path = format!(
+            "/repos/{}/{}/pulls?state=all&sort=updated&direction=desc&per_page={}",
+            r.owner,
+            r.name,
+            super::forge::RECENT_CHANGES
+        );
+        let (pulls, _): (Vec<crate::delivery::github::api::PullRequest>, _) =
+            self.transport.rest_get(&r, &path).await?;
+        Ok(Some(
+            pulls
+                .into_iter()
+                .map(|p| super::forge::RecentChange {
+                    number: p.number,
+                    open: p.state == "open" && p.merged_at.is_none(),
+                    title: p.title,
+                    source_branch: p.head.ref_,
+                })
+                .collect(),
+        ))
+    }
+
     async fn releases(
         &self,
         repo: &ForgeRepo,

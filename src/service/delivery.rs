@@ -184,6 +184,11 @@ impl DeliveryService {
     }
 
     /// The rule-owner lookup the old poller and the engine share.
+    /// The store this service writes.
+    pub fn store(&self) -> &Arc<dyn Store> {
+        &self.store
+    }
+
     pub fn cutover(&self) -> &Arc<crate::delivery::engine::owners::Cutover> {
         &self.cutover
     }

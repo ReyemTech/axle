@@ -8,6 +8,7 @@ use uuid::Uuid;
 use super::auto_complete::place;
 use super::landing::{Landing, landing};
 use super::{DeliveryError, DeliveryService, signal_kind};
+use crate::delivery::engine::forge::RecentChange;
 use crate::delivery::github::api::{
     CheckRuns, CombinedStatus, IssueComment, PullRequest, Review, ReviewComment,
 };
@@ -45,6 +46,21 @@ pub(crate) struct RestackMarker {
     pub new_parent_tip: String,
     pub rewrite_parent_number: i64,
     pub rewrite_parent_tip: String,
+}
+
+/// What the engine read of a PR's reviews, for `DeliveryService::record_reviews`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFacts {
+    pub state: ReviewState,
+    /// Commits Codex reviewed (lowercase; a receipt may name a prefix).
+    pub codex_commits: Vec<String>,
+    /// Review threads whose first comment carries a severity badge.
+    pub findings: Vec<crate::store::NewFinding>,
+    /// Findings settled now: answered (a reply by someone else) or outdated.
+    pub settled: Vec<(i64, FindingState)>,
+    /// The finding ids the forge still has, when every thread was read: a stored open
+    /// finding missing from it was deleted and settles as outdated. `None`: not all read.
+    pub present: Option<Vec<i64>>,
 }
 
 /// A PR that mentions a task's short id, offered on the task page when several do.
@@ -491,7 +507,7 @@ impl DeliveryService {
             return Ok(settled);
         }
         // A conflict with the base wakes the owner once per head and episode.
-        self.track_conflict(&task, &s).await?;
+        self.track_conflict(&task, &s, true).await?;
         let changed = previous.state != s.state
             || previous.head_sha.as_deref() != Some(s.head_sha.as_str())
             || previous.title.as_deref() != Some(cap_chars(&s.title, 200).as_str())
@@ -503,6 +519,126 @@ impl DeliveryService {
                 .await;
         }
         Ok(Some(task))
+    }
+
+    /// Records what the forge says of a PR, as the engine observed it: the row's snapshot
+    /// columns, the end of a merged or closed PR's file reservations, its conflict episode,
+    /// and a board refresh when anything shown changed. The stage moves, completions and
+    /// notes are the engine's rules. Returns the task holding the PR, if any.
+    pub async fn apply_change(&self, s: &PrSnapshot) -> Result<Option<Task>, DeliveryError> {
+        let open_prs = if s.state == PrState::Open {
+            Vec::new()
+        } else {
+            self.live_pr_reservations(None).await?
+        };
+        let Some(previous) = self.store.update_pr_snapshot(s, self.clock.now()).await? else {
+            return Ok(None);
+        };
+        let Some(task) = self.store.get_task(previous.task_id).await? else {
+            return Ok(None);
+        };
+        if previous.state == PrState::Open && s.state != PrState::Open {
+            self.clear_pr_files(&task, &s.repo, s.number, &open_prs)
+                .await?;
+        }
+        self.track_conflict(&task, s, false).await?;
+        let changed = previous.state != s.state
+            || previous.head_sha.as_deref() != Some(s.head_sha.as_str())
+            || previous.title.as_deref() != Some(cap_chars(&s.title, 200).as_str())
+            || previous.base_ref.as_deref() != Some(s.base_ref.as_str())
+            || (s.mergeable.is_some() && previous.mergeable != s.mergeable);
+        if changed {
+            self.notifier()
+                .changed(&task, TaskEventKind::CiChanged)
+                .await;
+        }
+        Ok(Some(task))
+    }
+
+    /// Records `pr`'s review facts as the engine read them (`ReviewFacts`): the review state,
+    /// the rounds, the commits Codex reviewed, new findings and the findings settled now. No
+    /// note: the engine's `findings_note` rule posts it. The review cursors are left as they
+    /// are. Whether anything was written.
+    pub async fn record_reviews(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        facts: ReviewFacts,
+    ) -> Result<bool, DeliveryError> {
+        let Some(number) = pr.number else {
+            return Ok(false);
+        };
+        let known = merge_commits(&pr.review_marks.codex_commits, &facts.codex_commits);
+        let pending = pr.review_marks.requested_head.as_deref().is_some_and(|h| {
+            pr.head_sha
+                .as_deref()
+                .is_some_and(|head| head.eq_ignore_ascii_case(h))
+                && !sha_listed(&known, h)
+        });
+        let new_commits = known.len() > pr.review_marks.codex_commits.len();
+        let rounds = known.len() as i64 + i64::from(pending);
+        let stored = self.store.review_findings(task.id).await?;
+        let findings: Vec<_> = facts
+            .findings
+            .into_iter()
+            .filter(|f| stored.iter().all(|k| k.comment_id != f.comment_id))
+            .collect();
+        let open = |id: i64| {
+            stored
+                .iter()
+                .find(|f| f.comment_id == id)
+                .is_none_or(|f| f.state == FindingState::Open)
+        };
+        let mut settled: Vec<(i64, FindingState)> = Vec::new();
+        for (id, state) in facts.settled {
+            if open(id) && settled.iter().all(|(s, _)| *s != id) {
+                settled.push((id, state));
+            }
+        }
+        // Stored open findings of this PR the forge no longer has (a complete thread list):
+        // deleted, settled as outdated.
+        if let Some(present) = &facts.present {
+            for f in stored.iter().filter(|f| {
+                f.number == number
+                    && f.state == FindingState::Open
+                    && !present.contains(&f.comment_id)
+            }) {
+                if settled.iter().all(|(s, _)| *s != f.comment_id) {
+                    settled.push((f.comment_id, FindingState::Outdated));
+                }
+            }
+        }
+        if facts.state == pr.review_state
+            && !new_commits
+            && rounds <= pr.review_rounds
+            && findings.is_empty()
+            && settled.is_empty()
+        {
+            return Ok(false);
+        }
+        let applied = self
+            .store
+            .record_review(&ReviewWrite {
+                task: task.id,
+                number,
+                review_state: facts.state,
+                comment_cursor: pr.review_comment_cursor,
+                review_cursor: pr.review_cursor,
+                rounds: Some(rounds),
+                repo: pr.repo.clone(),
+                codex_commits: facts.codex_commits,
+                findings,
+                settled,
+                note: None,
+                now: self.clock.now(),
+            })
+            .await?;
+        if applied {
+            self.notifier()
+                .changed(task, TaskEventKind::CiChanged)
+                .await;
+        }
+        Ok(applied)
     }
 
     /// The merge that moves `task` to Merged, once no PR of its stack is open and none of its
@@ -703,6 +839,34 @@ impl DeliveryService {
         state: CiState,
         failing: Vec<String>,
     ) -> Result<(), DeliveryError> {
+        let note_it = self.poller_acts(task.project_id, "ci_note").await?;
+        self.write_ci(task, pr, head_sha, state, failing, note_it)
+            .await
+    }
+
+    /// Records the CI word of `pr` at `head_sha` without a note: the engine's `ci_note` rule
+    /// posts it.
+    pub async fn record_ci(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        head_sha: &str,
+        state: CiState,
+        failing: Vec<String>,
+    ) -> Result<(), DeliveryError> {
+        self.write_ci(task, pr, head_sha, state, failing, false)
+            .await
+    }
+
+    async fn write_ci(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        head_sha: &str,
+        state: CiState,
+        failing: Vec<String>,
+        note_it: bool,
+    ) -> Result<(), DeliveryError> {
         let number = pr.number.unwrap_or_default();
         let at = place(pr);
         let names = if failing.is_empty() {
@@ -721,7 +885,6 @@ impl DeliveryService {
             ),
             true,
         );
-        let note_it = self.poller_acts(task.project_id, "ci_note").await?;
         let written = self
             .store
             .set_ci(&CiWrite {
@@ -1230,15 +1393,16 @@ impl DeliveryService {
         }
     }
 
-    /// The fallback match. A task with no PR is linked to the one PR of `pulls` whose head
-    /// branch or title holds its short id; tasks with several matches are returned with
-    /// them (nothing is linked). A task that already holds PRs gets every open PR whose head
-    /// branch holds its short id added to its stack (a stacked PR its agent did not report);
-    /// a title match never adds to it. A PR linked to any task is never moved or replaced.
+    /// The fallback match over `pulls` (a repo's recently updated PRs). A task with no PR is
+    /// linked to the one PR whose head branch or title holds its short id; tasks with several
+    /// matches are returned with them (nothing is linked). A task that already holds PRs gets
+    /// every open PR whose head branch holds its short id added to its stack (a stacked PR its
+    /// agent did not report); a title match never adds to it. A PR linked to any task is never
+    /// moved or replaced. A linked PR's state is written by its next observation.
     pub async fn link_fallback(
         &self,
         repo: &RepoRef,
-        pulls: &[PullRequest],
+        pulls: &[RecentChange],
     ) -> Result<Vec<(TaskId, Vec<CandidatePr>)>, DeliveryError> {
         let mut several = Vec::new();
         let tasks = self.store.fallback_candidates(&repo.to_string()).await?;
@@ -1253,21 +1417,21 @@ impl DeliveryService {
             let has_pr = held.iter().any(|p| p.task_id == task.id);
             if has_pr {
                 for pull in pulls.iter().filter(|p| {
-                    p.state == "open"
-                        && find_short_ids(&p.head.ref_).contains(&sid)
+                    p.open
+                        && find_short_ids(&p.source_branch).contains(&sid)
                         && !held
                             .iter()
                             .any(|h| h.repo == repo.to_string() && h.number == Some(p.number))
                 }) {
-                    self.fallback_link(repo, &task, pull, PrLinkedBy::BranchMatch)
+                    self.fallback_link(repo, &task, pull.number, PrLinkedBy::BranchMatch)
                         .await?;
                 }
                 continue;
             }
-            let matches: Vec<(&PullRequest, PrLinkedBy)> = pulls
+            let matches: Vec<(&RecentChange, PrLinkedBy)> = pulls
                 .iter()
                 .filter_map(|p| {
-                    if find_short_ids(&p.head.ref_).contains(&sid) {
+                    if find_short_ids(&p.source_branch).contains(&sid) {
                         Some((p, PrLinkedBy::BranchMatch))
                     } else if find_short_ids(&p.title).contains(&sid) {
                         Some((p, PrLinkedBy::TitleMatch))
@@ -1279,7 +1443,7 @@ impl DeliveryService {
             match matches.as_slice() {
                 [] => {}
                 [(pull, how)] => {
-                    self.fallback_link(repo, &task, pull, *how).await?;
+                    self.fallback_link(repo, &task, pull.number, *how).await?;
                 }
                 many => several.push((
                     task.id,
@@ -1296,13 +1460,12 @@ impl DeliveryService {
         Ok(several)
     }
 
-    /// Links `pull` to `task` by the fallback match (`how`), if it is linked nowhere yet, and
-    /// applies what the list said of it.
+    /// Links PR `number` to `task` by the fallback match (`how`), if it is linked nowhere yet.
     async fn fallback_link(
         &self,
         repo: &RepoRef,
         task: &Task,
-        pull: &PullRequest,
+        number: i64,
         how: PrLinkedBy,
     ) -> Result<(), DeliveryError> {
         let outcome = self
@@ -1311,8 +1474,8 @@ impl DeliveryService {
                 task: task.id,
                 pr: NewTaskPr {
                     repo: repo.to_string(),
-                    number: Some(pull.number),
-                    url: format!("https://github.com/{repo}/pull/{}", pull.number),
+                    number: Some(number),
+                    url: format!("https://github.com/{repo}/pull/{number}"),
                     linked_by: how,
                 },
                 actor: Actor::Human,
@@ -1322,7 +1485,6 @@ impl DeliveryService {
             .await?;
         if let LinkOutcome::Linked { task: t, .. } = outcome {
             self.notifier().changed(&t, TaskEventKind::PrLinked).await;
-            self.apply_pr(repo, pull, false).await?;
         }
         Ok(())
     }

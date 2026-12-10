@@ -50,14 +50,7 @@ use crate::service::delivery::landing::{Landing, landing};
 use crate::service::delivery::review_rounds::{self, Requested, RoundAction, decide};
 use crate::store::{InFlight, MAX_PR_FILES, PrSnapshot, Store};
 
-/// Where the poller's log lines go (stderr in `axl serve`; tests capture them). Lines never
-/// hold the token: they are built from `GhError`'s own words.
-pub type LogSink = Arc<dyn Fn(String) + Send + Sync>;
-
-/// The default sink: `axl: github: …` on stderr.
-pub fn stderr_log() -> LogSink {
-    Arc::new(|line| eprintln!("axl: github: {line}"))
-}
+pub use crate::delivery::engine::log::{LogSink, stderr_log};
 
 /// How long a rejected token, or a repo GitHub does not show, waits before the next try.
 const RETRY: time::Duration = time::Duration::minutes(15);
@@ -839,7 +832,14 @@ impl Poller {
                         // Link previously unreported stack PRs before applying merge state
                         // from an already linked parent; applying the parent can complete
                         // its task and remove it from fallback candidates.
-                        match self.delivery.link_fallback(&item.repo, &body).await {
+                        match self
+                            .delivery
+                            .link_fallback(
+                                &item.repo,
+                                &crate::delivery::engine::project::recent_of(&body),
+                            )
+                            .await
+                        {
                             Ok(found) => self.handle.set_candidates(&item.repo, found),
                             Err(e) => {
                                 ok = false;

@@ -191,6 +191,15 @@ pub trait Forge: Send + Sync {
         Ok(None)
     }
 
+    /// The repository's `RECENT_CHANGES` most recently updated change requests, open,
+    /// merged or closed, newest first. `Ok(None)`: not supported.
+    async fn recent_changes(
+        &self,
+        _repo: &ForgeRepo,
+    ) -> Result<Option<Vec<RecentChange>>, ObserveError> {
+        Ok(None)
+    }
+
     /// Whether `target` (a commit or ref) contains `commit`. `Ok(None)`: not supported.
     async fn contains(
         &self,
@@ -201,6 +210,18 @@ pub trait Forge: Send + Sync {
         Ok(None)
     }
 }
+
+/// A recently updated change request in any state, for the fallback match by short id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentChange {
+    pub number: i64,
+    pub title: String,
+    pub source_branch: String,
+    pub open: bool,
+}
+
+/// How many recently updated change requests `Forge::recent_changes` reads.
+pub const RECENT_CHANGES: usize = 50;
 
 /// Which release list `Forge::releases` reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

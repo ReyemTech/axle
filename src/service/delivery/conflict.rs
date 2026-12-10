@@ -32,6 +32,7 @@ impl DeliveryService {
         &self,
         task: &Task,
         s: &PrSnapshot,
+        may_note: bool,
     ) -> Result<bool, DeliveryError> {
         if s.state != PrState::Open
             || !matches!(task.status, TaskStatus::Claimed | TaskStatus::Delivering)
@@ -172,7 +173,7 @@ impl DeliveryService {
         }
         // While the engine owns `conflict_note` the episode is recorded but the note and the
         // wake are the engine's.
-        if !self.poller_acts(task.project_id, "conflict_note").await? {
+        if !may_note || !self.poller_acts(task.project_id, "conflict_note").await? {
             self.notifier()
                 .changed(task, TaskEventKind::PrConflict)
                 .await;

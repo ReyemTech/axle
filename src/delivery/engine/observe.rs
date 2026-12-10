@@ -69,6 +69,8 @@ pub struct Observer {
     forge: Arc<dyn Forge>,
     extensions: ObserverExtensions,
     extension_timeout: std::time::Duration,
+    /// Writes Axle's PR rows from each stored snapshot; `None`: snapshots only.
+    projector: Option<Arc<super::project::Projector>>,
     log: LogSink,
 }
 
@@ -107,7 +109,102 @@ impl Observer {
             forge,
             extensions: Vec::new(),
             extension_timeout: EXTENSION_TIMEOUT,
+            projector: None,
             log,
+        }
+    }
+
+    /// Projects every stored snapshot into Axle's PR rows with `projector`.
+    pub fn with_projector(mut self, projector: Arc<super::project::Projector>) -> Self {
+        self.projector = Some(projector);
+        self
+    }
+
+    /// The fallback match over the repo's recently updated PRs (with a projector only). A
+    /// failed read or link is logged: it never holds back the snapshots.
+    async fn link_recent(&self, repo: &super::model::ForgeRepo) {
+        let Some(p) = &self.projector else { return };
+        match self.forge.recent_changes(repo).await {
+            Ok(Some(recent)) => {
+                if let Err(e) = p.link_recent(repo, &recent).await {
+                    (self.log)(format!(
+                        "engine: fallback match {}/{}: {e}",
+                        repo.host, repo.path
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => (self.log)(format!(
+                "engine: recent PRs {}/{}: {}: {e}",
+                repo.host,
+                repo.path,
+                e.class()
+            )),
+        }
+    }
+
+    /// Stores `snap` and, when the store took it, projects it into its PR row. A projection
+    /// failure is logged and never fails the item: the next observation writes it again.
+    async fn store_and_project(
+        &self,
+        snap: &PrSnapshot,
+        stored: &[StoredSnapshot],
+    ) -> Result<bool, ItemError> {
+        if !self.upsert(snap).await? {
+            return Ok(false);
+        }
+        self.project_one(snap, stored).await;
+        Ok(true)
+    }
+
+    /// Projects the repo item's snapshots, merged and closed ones first (a stacked child
+    /// read in the same pass then sees its parent's merge on the rows), then records the
+    /// cross-task stack parents.
+    async fn project_all(
+        &self,
+        repo: &super::model::ForgeRepo,
+        snaps: &[PrSnapshot],
+        stored: &[StoredSnapshot],
+    ) {
+        let Some(p) = &self.projector else { return };
+        let mut order: Vec<&PrSnapshot> = snaps.iter().collect();
+        order.sort_by_key(|s| s.change.state == CrState::Open);
+        for s in order {
+            self.project_one(s, stored).await;
+        }
+        if let Err(e) = p.sync_stack_parents(repo, snaps).await {
+            (self.log)(format!(
+                "engine: stack parents {}/{}: {e}",
+                repo.host, repo.path
+            ));
+        }
+    }
+
+    /// Projects the newest stored snapshot of `snap`'s PR (`stored`: what the item started
+    /// from, for the previous head). Logged on failure.
+    async fn project_one(&self, snap: &PrSnapshot, stored: &[StoredSnapshot]) {
+        let Some(p) = &self.projector else { return };
+        let previous = stored
+            .iter()
+            .find(|s| s.key.number == snap.change.number)
+            .and_then(|s| PrSnapshot::from_stored(s).ok());
+        // The newest stored snapshot, not this one: two items observing the same PR at once
+        // (a webhook's and a reconcile's) then both write the newest.
+        let latest = match self.store.pr_snapshot(&snap.key()).await {
+            Ok(row) => row.and_then(|r| PrSnapshot::from_stored(&r).ok()),
+            Err(e) => {
+                (self.log)(format!(
+                    "engine: project {}#{}: {e}",
+                    snap.repo.path, snap.change.number
+                ));
+                return;
+            }
+        };
+        if let Err(e) = p.project(latest.as_ref().unwrap_or(snap), previous.as_ref()).await {
+            (self.log)(format!(
+                "engine: project {}#{}: {e}",
+                snap.repo.path, snap.change.number
+            ));
         }
     }
 
@@ -209,7 +306,7 @@ impl Observer {
                     let mut finished = obs.snapshots;
                     self.extend(&mut finished).await;
                     for s in &finished {
-                        if self.upsert(s).await? {
+                        if self.store_and_project(s, &stored).await? {
                             report.written += 1;
                         }
                     }
@@ -232,6 +329,9 @@ impl Observer {
                         report.written += 1;
                     }
                 }
+                // The fallback match links unreported PRs before the linked set is read, so
+                // a PR linked now is observed in this same item.
+                self.link_recent(&repo).await;
                 let repo_norm = norm(&repo.path);
                 let mut wanted: Vec<i64> = Vec::new();
                 let mut linked: Vec<InFlight> = self
@@ -310,12 +410,13 @@ impl Observer {
                         report.written += 1;
                     }
                 }
+                self.project_all(&repo, &snaps, &stored).await;
                 return Ok(());
             }
         }
         self.extend(&mut snaps).await;
         for s in &snaps {
-            if self.upsert(s).await? {
+            if self.store_and_project(s, &stored).await? {
                 report.written += 1;
             }
         }

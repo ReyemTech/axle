@@ -1,0 +1,673 @@
+//! The engine's projector: what a stored snapshot writes to Axle's own rows (the PR row, CI,
+//! file reservations, conflict episodes, review state, rounds and findings), the duties the
+//! old poller had besides its rules.
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::{Clock, TestClock};
+use axle::delivery::engine::model::{CheckRollup, CheckState, CrState, MergeState, PrSnapshot};
+use axle::delivery::engine::project::Projector;
+use axle::delivery::engine::review::Codex;
+use axle::domain::{
+    CiState, DeliveryStage, FindingState, PrState, ReviewState, SessionId, TaskEventKind, TaskId,
+    TaskStatus,
+};
+use axle::service::delivery::DeliveryService;
+use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::tasks::{Caller, NewTask, TaskService};
+use axle::store::Store;
+use time::Duration;
+use time::OffsetDateTime;
+use time::macros::datetime;
+
+const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
+const CODEX: &str = "chatgpt-codex-connector";
+
+pub struct Fx {
+    pub store: Arc<dyn Store>,
+    pub clock: Arc<TestClock>,
+    pub delivery: Arc<DeliveryService>,
+    pub tasks: TaskService,
+    pub owner: axle::service::identity::Resolved,
+    pub project: axle::domain::Project,
+    pub task: TaskId,
+}
+
+pub async fn fx(store: Arc<dyn Store>) -> Fx {
+    let clock = Arc::new(TestClock::new(T0));
+    let tasks = TaskService::new(
+        store.clone(),
+        clock.clone(),
+        Duration::minutes(15),
+        Duration::hours(2),
+        Duration::seconds(90),
+    );
+    let delivery = Arc::new(DeliveryService::new(store.clone(), clock.clone()));
+    let owner = IdentityService::resolve(
+        &*store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&*store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let project = owner.project.clone().unwrap();
+    delivery
+        .set_stages(&project, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+        .await
+        .unwrap();
+    let t = new_task(&tasks, &owner, &project, "t").await;
+    delivery
+        .link_pr(Caller::Human, t, "https://github.com/acme/web/pull/9")
+        .await
+        .unwrap();
+    Fx {
+        store,
+        clock,
+        delivery,
+        tasks,
+        owner,
+        project,
+        task: t,
+    }
+}
+
+pub async fn new_task(
+    tasks: &TaskService,
+    owner: &axle::service::identity::Resolved,
+    project: &axle::domain::Project,
+    title: &str,
+) -> TaskId {
+    let t = tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project.id,
+                title: title.into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    tasks.claim(owner, t.id).await.unwrap();
+    t.id
+}
+
+pub fn snap(number: i64, head: &str) -> PrSnapshot {
+    serde_json::from_value(serde_json::json!({
+        "repo": {"forge": "github", "host": "github.com", "path": "acme/web"},
+        "change": {
+            "number": number, "state": "open", "draft": false, "title": "Add thing",
+            "author": {"login": "octo", "bot": false},
+            "source_branch": "feat/x", "target_branch": "main", "default_branch": "main",
+            "head_sha": head, "base_sha": "base", "mergeable": true,
+            "merge_state": "clean", "commits": [], "commits_complete": true, "files": [],
+            "files_complete": true, "patch_hash": null, "merge_commit_sha": null,
+            "merged_at": null, "merge_method": null
+        },
+        "checks": {"rollup": "none", "items": [], "complete": true},
+        "reviews": {"items": []},
+        "threads": {"items": [], "complete": true},
+        "conversation": {"comments": [], "complete": true},
+        "taken_at": "2026-12-09T09:00:00Z",
+        "observed_with": "env:AXL_GITHUB_TOKEN"
+    }))
+    .unwrap()
+}
+
+fn check(name: &str, state: CheckState) -> axle::delivery::engine::model::Check {
+    axle::delivery::engine::model::Check {
+        name: name.into(),
+        source: None,
+        state,
+        required: false,
+        url: None,
+    }
+}
+
+fn thread(id: i64, author: &str, body: &str) -> axle::delivery::engine::model::Thread {
+    serde_json::from_value(serde_json::json!({
+        "resolved": false, "outdated": false, "path": "src/a.rs", "line": 4,
+        "first": {"id": format!("n{id}"), "author": {"login": author, "bot": true},
+                   "body": body, "created_at": "2026-12-09T09:00:00Z",
+                   "url": format!("https://github.com/acme/web/pull/9#r{id}")},
+        "number": id
+    }))
+    .unwrap()
+}
+
+impl Fx {
+    pub fn projector(&self) -> Projector {
+        Projector::new(self.delivery.clone(), Arc::new(Codex))
+    }
+
+    pub async fn pr(&self) -> axle::domain::TaskPr {
+        self.store.task_pr(self.task).await.unwrap().unwrap()
+    }
+
+    pub async fn system_notes(&self) -> usize {
+        self.store
+            .task_thread(self.task)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|m| m.kind == axle::domain::MessageKind::System)
+            .count()
+    }
+
+    pub async fn events(&self, kind: TaskEventKind) -> usize {
+        self.store
+            .task_events(self.task)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == kind)
+            .count()
+    }
+}
+
+store_matrix!(projects_state_head_and_mergeable, |store| async move {
+    let f = fx(store).await;
+    let mut s = snap(9, "aaaa1111");
+    s.change.merge_state = MergeState::Behind;
+    let task = f.projector().project(&s, None).await.unwrap();
+    assert_eq!(task.map(|t| t.id), Some(f.task));
+    let pr = f.pr().await;
+    assert_eq!(pr.head_sha.as_deref(), Some("aaaa1111"));
+    assert_eq!(pr.head_ref.as_deref(), Some("feat/x"));
+    assert_eq!(pr.base_ref.as_deref(), Some("main"));
+    assert_eq!(pr.mergeable.as_deref(), Some("behind"));
+    assert_eq!(pr.title.as_deref(), Some("Add thing"));
+    assert_eq!(pr.state, PrState::Open);
+    // A PR no task holds writes nothing.
+    assert!(
+        f.projector()
+            .project(&snap(77, "x"), None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Closed unmerged: the row says so (the task page shows the stall).
+    s.change.state = CrState::Closed;
+    f.projector().project(&s, None).await.unwrap();
+    assert_eq!(f.pr().await.state, PrState::Closed);
+});
+
+store_matrix!(merge_ends_reservations, |store| async move {
+    let f = fx(store).await;
+    let mut s = snap(9, "aaaa1111");
+    s.change.files = vec![
+        serde_json::from_value(serde_json::json!(
+            {"path": "src/a.rs", "additions": 1, "deletions": 0, "change": "modified"}
+        ))
+        .unwrap(),
+    ];
+    f.projector().project(&s, None).await.unwrap();
+    let live = f
+        .store
+        .live_reservations(Some(f.project.id), T0)
+        .await
+        .unwrap();
+    assert_eq!(live.len(), 1, "{live:?}");
+    let previous = s.clone();
+    s.change.state = CrState::Merged;
+    s.change.merge_commit_sha = Some("cccc".into());
+    s.change.merged_at = Some(T0);
+    f.projector().project(&s, Some(&previous)).await.unwrap();
+    let live = f
+        .store
+        .live_reservations(Some(f.project.id), T0)
+        .await
+        .unwrap();
+    assert!(live.is_empty(), "{live:?}");
+    let pr = f.pr().await;
+    assert_eq!(pr.state, PrState::Merged);
+    assert_eq!(pr.merge_commit_sha.as_deref(), Some("cccc"));
+});
+
+store_matrix!(conflict_episode_once_per_head, |store| async move {
+    let f = fx(store).await;
+    let mut s = snap(9, "aaaa1111");
+    s.change.merge_state = MergeState::Conflict;
+    f.projector().project(&s, None).await.unwrap();
+    f.projector().project(&s, Some(&s.clone())).await.unwrap();
+    assert_eq!(f.events(TaskEventKind::PrConflict).await, 1);
+    // The projector never posts the note: that is the `conflict_note` rule's.
+    assert_eq!(f.system_notes().await, 0);
+    s.change.merge_state = MergeState::Clean;
+    f.projector().project(&s, None).await.unwrap();
+    assert_eq!(f.events(TaskEventKind::PrConflict).await, 2);
+});
+
+store_matrix!(ci_word_and_failing_since, |store| async move {
+    let f = fx(store).await;
+    let mut s = snap(9, "aaaa1111");
+    s.checks.rollup = CheckRollup::Failing;
+    s.checks.items = vec![
+        check("lint", CheckState::Failing),
+        check("test", CheckState::Passing),
+        check("lint", CheckState::Failing),
+    ];
+    f.projector().project(&s, None).await.unwrap();
+    let pr = f.pr().await;
+    assert_eq!(pr.ci_state, CiState::Failing);
+    assert_eq!(pr.ci_failing, vec!["lint".to_string()]);
+    assert_eq!(pr.ci_failing_since, Some(T0));
+    assert_eq!(f.system_notes().await, 0);
+    s.checks.rollup = CheckRollup::Passing;
+    s.checks.items = vec![check("lint", CheckState::Passing)];
+    f.clock.advance(Duration::minutes(5));
+    f.projector().project(&s, None).await.unwrap();
+    let pr = f.pr().await;
+    assert_eq!(pr.ci_state, CiState::Passing);
+    assert!(pr.ci_failing.is_empty());
+    assert_eq!(pr.ci_failing_since, None);
+});
+
+store_matrix!(files_once_per_head_with_renames, |store| async move {
+    let f = fx(store).await;
+    let mut s = snap(9, "aaaa1111");
+    s.change.files = vec![
+        serde_json::from_value(serde_json::json!(
+            {"path": "src/new.rs", "additions": 0, "deletions": 0, "change": "renamed",
+             "previous_path": "src/old.rs"}
+        ))
+        .unwrap(),
+    ];
+    f.projector().project(&s, None).await.unwrap();
+    let live = f
+        .store
+        .live_reservations(Some(f.project.id), T0)
+        .await
+        .unwrap();
+    assert_eq!(live.len(), 1);
+    let mut paths = live[0].paths.clone();
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec!["src/new.rs".to_string(), "src/old.rs".to_string()]
+    );
+    // The same head again (the files from the query's first page now): not re-applied.
+    let mut again = s.clone();
+    again.change.files.clear();
+    f.projector().project(&again, Some(&s)).await.unwrap();
+    let live = f
+        .store
+        .live_reservations(Some(f.project.id), T0)
+        .await
+        .unwrap();
+    assert_eq!(live[0].paths.len(), 2);
+});
+
+store_matrix!(review_state_rounds_and_codex_commits, |store| async move {
+    let f = fx(store).await;
+    let mut s = snap(9, "bbbb2222");
+    s.reviews.items = vec![
+        serde_json::from_value(serde_json::json!({
+            "reviewer": {"login": CODEX, "bot": true}, "access": "none",
+            "verdict": "commented", "head_sha": "aaaa1111",
+            "submitted_at": "2026-12-09T08:00:00Z", "comments": 1
+        }))
+        .unwrap(),
+        serde_json::from_value(serde_json::json!({
+            "reviewer": {"login": "mario", "bot": false}, "access": "owner",
+            "verdict": "changes_requested", "head_sha": "bbbb2222",
+            "submitted_at": "2026-12-09T08:30:00Z", "comments": 0
+        }))
+        .unwrap(),
+    ];
+    f.projector().project(&s, None).await.unwrap();
+    let pr = f.pr().await;
+    assert_eq!(pr.review_state, ReviewState::ChangesRequested);
+    assert_eq!(pr.review_rounds, 1);
+    assert_eq!(pr.review_marks.codex_commits, vec!["aaaa1111".to_string()]);
+    // A second Codex round on the head.
+    s.reviews.items[0].head_sha = Some("bbbb2222".into());
+    f.projector().project(&s, Some(&s.clone())).await.unwrap();
+    let pr = f.pr().await;
+    assert_eq!(pr.review_rounds, 2);
+    assert_eq!(pr.review_marks.codex_commits.len(), 2);
+});
+
+store_matrix!(
+    findings_recorded_answered_outdated_and_gone,
+    |store| async move {
+        let f = fx(store).await;
+        let badge = "![P1 Badge](https://img.shields.io/badge/P1-orange) **Fix the race**";
+        let mut s = snap(9, "aaaa1111");
+        s.threads.items = vec![
+            thread(101, CODEX, badge),
+            thread(102, CODEX, badge),
+            thread(103, CODEX, badge),
+            thread(104, "mario", "no badge here"),
+        ];
+        f.projector().project(&s, None).await.unwrap();
+        let found = f.store.review_findings(f.task).await.unwrap();
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found.iter().all(|x| x.state == FindingState::Open));
+        assert_eq!(found[0].title, "Fix the race");
+        assert_eq!(found[0].line, Some(4));
+        // 101 answered by someone else; the author's own reply leaves 102 open; 103 deleted.
+        s.threads.items[0].repliers = vec!["mario".into()];
+        s.threads.items[1].repliers = vec![CODEX.into()];
+        s.threads.items.remove(2);
+        f.projector().project(&s, Some(&s.clone())).await.unwrap();
+        let state = |id: i64, all: &[axle::domain::ReviewFinding]| {
+            all.iter().find(|x| x.comment_id == id).unwrap().state
+        };
+        let found = f.store.review_findings(f.task).await.unwrap();
+        assert_eq!(state(101, &found), FindingState::Answered);
+        assert_eq!(state(102, &found), FindingState::Open);
+        assert_eq!(state(103, &found), FindingState::Outdated);
+        // Outdated once the forge no longer places it on a line.
+        s.threads.items[1].outdated = true;
+        f.projector().project(&s, Some(&s.clone())).await.unwrap();
+        let found = f.store.review_findings(f.task).await.unwrap();
+        assert_eq!(state(102, &found), FindingState::Outdated);
+        // A partial thread list settles nothing as gone.
+        let f2_task = new_task(&f.tasks, &f.owner, &f.project, "t2").await;
+        f.delivery
+            .link_pr(
+                Caller::Human,
+                f2_task,
+                "https://github.com/acme/web/pull/10",
+            )
+            .await
+            .unwrap();
+        let mut s2 = snap(10, "dddd");
+        s2.threads.items = vec![thread(201, CODEX, badge)];
+        f.projector().project(&s2, None).await.unwrap();
+        s2.threads.items.clear();
+        s2.threads.complete = false;
+        f.projector().project(&s2, Some(&s2.clone())).await.unwrap();
+        let found = f.store.review_findings(f2_task).await.unwrap();
+        assert_eq!(found[0].state, FindingState::Open);
+    }
+);
+
+store_matrix!(
+    one_pr_failing_does_not_stop_the_others,
+    |store| async move {
+        // A done task's PR still projects its own row; a PR of another task is unaffected.
+        let f = fx(store).await;
+        let other = new_task(&f.tasks, &f.owner, &f.project, "t2").await;
+        f.delivery
+            .link_pr(Caller::Human, other, "https://github.com/acme/web/pull/10")
+            .await
+            .unwrap();
+        let p = f.projector();
+        let bad = {
+            let mut s = snap(10, "x");
+            s.repo.path = "not a repo".into();
+            s
+        };
+        assert!(p.project(&bad, None).await.unwrap().is_none());
+        p.project(&snap(9, "aaaa1111"), None).await.unwrap();
+        p.project(&snap(10, "eeee"), None).await.unwrap();
+        let rows = f.store.task_prs(&[f.task, other]).await.unwrap();
+        assert!(rows.iter().all(|r| r.head_sha.is_some()), "{rows:?}");
+        let t = f.store.get_task(f.task).await.unwrap().unwrap();
+        assert_eq!(t.status, TaskStatus::Claimed);
+    }
+);
+
+// ---------------------------------------------------------------- fallback match, stacks
+
+use axle::delivery::engine::forge::{
+    Capabilities, Forge, KnownHead, KnownHeads, ObserveError, RecentChange, RepoObservation,
+};
+use axle::delivery::engine::handle::EngineHandle;
+use axle::delivery::engine::model::{ForgeKind, ForgeRepo};
+use axle::delivery::engine::observe::Observer;
+use axle::domain::short_id;
+
+fn repo() -> ForgeRepo {
+    ForgeRepo {
+        forge: ForgeKind::Github,
+        host: "github.com".into(),
+        path: "acme/web".into(),
+    }
+}
+
+fn recent(number: i64, branch: &str, title: &str, open: bool) -> RecentChange {
+    RecentChange {
+        number,
+        title: title.into(),
+        source_branch: branch.into(),
+        open,
+    }
+}
+
+/// Open PRs, one-by-one reads and a recent list, all scripted.
+#[derive(Default)]
+pub struct ScriptedForge {
+    pub open: std::sync::Mutex<Vec<PrSnapshot>>,
+    pub ones: std::sync::Mutex<Vec<PrSnapshot>>,
+    pub recent: std::sync::Mutex<Vec<RecentChange>>,
+    pub contains: std::sync::Mutex<Option<bool>>,
+}
+
+#[async_trait::async_trait]
+impl Forge for ScriptedForge {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Github
+    }
+    fn host(&self) -> &str {
+        "github.com"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            batch_observe: true,
+            required_checks: true,
+            review_threads: true,
+            exact_merge_method: false,
+        }
+    }
+    async fn observe_repo(
+        &self,
+        _repo: &ForgeRepo,
+        _known: &KnownHeads,
+    ) -> Result<RepoObservation, ObserveError> {
+        Ok(RepoObservation {
+            snapshots: self.open.lock().unwrap().clone(),
+            truncated: false,
+            stopped: None,
+        })
+    }
+    async fn observe_one(
+        &self,
+        _repo: &ForgeRepo,
+        number: i64,
+        _known: Option<&KnownHead>,
+    ) -> Result<Option<PrSnapshot>, ObserveError> {
+        let all: Vec<PrSnapshot> = self
+            .ones
+            .lock()
+            .unwrap()
+            .iter()
+            .chain(self.open.lock().unwrap().iter())
+            .cloned()
+            .collect();
+        Ok(all.into_iter().find(|s| s.change.number == number))
+    }
+    async fn recent_changes(
+        &self,
+        _repo: &ForgeRepo,
+    ) -> Result<Option<Vec<RecentChange>>, ObserveError> {
+        Ok(Some(self.recent.lock().unwrap().clone()))
+    }
+    async fn contains(
+        &self,
+        _repo: &ForgeRepo,
+        _commit: &str,
+        _target: &str,
+    ) -> Result<Option<bool>, ObserveError> {
+        Ok(*self.contains.lock().unwrap())
+    }
+}
+
+impl Fx {
+    pub fn observer(&self, forge: Arc<ScriptedForge>, handle: EngineHandle) -> Observer {
+        Observer::new(
+            self.store.clone(),
+            self.clock.clone(),
+            forge,
+            Arc::new(|_| {}),
+        )
+        .with_projector(Arc::new(self.projector().with_handle(handle)))
+    }
+
+    pub async fn drain(&self, obs: &Observer) {
+        axle::delivery::engine::queue::enqueue_reconcile(
+            &*self.store,
+            "github.com",
+            self.clock.now(),
+        )
+        .await
+        .unwrap();
+        obs.drain(2, Duration::minutes(10)).await;
+    }
+
+    pub async fn unlinked_task(&self, title: &str) -> TaskId {
+        new_task(&self.tasks, &self.owner, &self.project, title).await
+    }
+}
+
+store_matrix!(branch_match_links, |store| async move {
+    let f = fx(store).await;
+    let t = f.unlinked_task("u").await;
+    let branch = format!("feat/axl-{}-thing", short_id(t));
+    f.projector()
+        .link_recent(&repo(), &[recent(30, &branch, "x", true)])
+        .await
+        .unwrap();
+    let prs = f.store.task_prs(&[t]).await.unwrap();
+    assert_eq!(prs.len(), 1);
+    assert_eq!(prs[0].number, Some(30));
+});
+
+store_matrix!(
+    title_match_links_only_a_task_without_pr,
+    |store| async move {
+        let f = fx(store).await;
+        let t = f.unlinked_task("u").await;
+        let title = format!("Fix it ({})", short_id(t));
+        // A merged PR matched by title links a task without a PR.
+        f.projector()
+            .link_recent(&repo(), &[recent(31, "other", &title, false)])
+            .await
+            .unwrap();
+        assert_eq!(f.store.task_prs(&[t]).await.unwrap().len(), 1);
+        // A title match never adds to a task that holds a PR.
+        let title = format!("More ({})", short_id(f.task));
+        f.projector()
+            .link_recent(&repo(), &[recent(32, "other2", &title, true)])
+            .await
+            .unwrap();
+        assert_eq!(f.store.task_prs(&[f.task]).await.unwrap().len(), 1);
+        // A branch match adds an open stacked PR to it.
+        let branch = format!("feat/axl-{}-two", short_id(f.task));
+        f.projector()
+            .link_recent(&repo(), &[recent(33, &branch, "x", true)])
+            .await
+            .unwrap();
+        assert_eq!(f.store.task_prs(&[f.task]).await.unwrap().len(), 2);
+    }
+);
+
+store_matrix!(two_matches_become_candidates, |store| async move {
+    let f = fx(store).await;
+    let t = f.unlinked_task("u").await;
+    let h = EngineHandle::new();
+    let sid = short_id(t);
+    f.projector()
+        .with_handle(h.clone())
+        .link_recent(
+            &repo(),
+            &[
+                recent(40, &format!("a-{sid}"), "x", true),
+                recent(41, "b", &format!("y {sid}"), true),
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(f.store.task_prs(&[t]).await.unwrap().is_empty());
+    let c = h.candidates(t);
+    assert_eq!(c.iter().map(|c| c.number).collect::<Vec<_>>(), vec![40, 41]);
+});
+
+store_matrix!(fallback_never_replaces_a_link, |store| async move {
+    let f = fx(store).await;
+    let t = f.unlinked_task("u").await;
+    // PR 9 belongs to the fixture's task; a match by `t`'s id does not move it.
+    f.projector()
+        .link_recent(
+            &repo(),
+            &[recent(9, &format!("x-{}", short_id(t)), "x", true)],
+        )
+        .await
+        .unwrap();
+    assert!(f.store.task_prs(&[t]).await.unwrap().is_empty());
+    assert_eq!(
+        f.store.task_prs(&[f.task]).await.unwrap()[0].number,
+        Some(9)
+    );
+});
+
+store_matrix!(fallback_link_then_projects, |store| async move {
+    let f = fx(store).await;
+    let t = f.unlinked_task("u").await;
+    let forge = Arc::new(ScriptedForge::default());
+    let branch = format!("feat/axl-{}", short_id(t));
+    let mut s = snap(50, "ffff");
+    s.change.source_branch = branch.clone();
+    s.change.state = CrState::Merged;
+    s.change.merge_commit_sha = Some("mmmm".into());
+    *forge.ones.lock().unwrap() = vec![s];
+    *forge.recent.lock().unwrap() = vec![recent(50, &branch, "x", false)];
+    let obs = f.observer(forge, EngineHandle::new());
+    f.drain(&obs).await;
+    let pr = &f.store.task_prs(&[t]).await.unwrap()[0];
+    assert_eq!(pr.state, PrState::Merged);
+    assert_eq!(pr.merge_commit_sha.as_deref(), Some("mmmm"));
+});
+
+store_matrix!(
+    cross_task_stack_parent_set_and_cleared,
+    |store| async move {
+        let f = fx(store).await;
+        let child = f.unlinked_task("child").await;
+        f.delivery
+            .link_pr(Caller::Human, child, "https://github.com/acme/web/pull/12")
+            .await
+            .unwrap();
+        let forge = Arc::new(ScriptedForge::default());
+        let mut parent = snap(9, "pppp");
+        parent.change.source_branch = "feat/parent".into();
+        let mut kid = snap(12, "kkkk");
+        kid.change.source_branch = "feat/child".into();
+        kid.change.target_branch = "feat/parent".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone()];
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+        // The first pass writes the parent's head branch; the parent is found from the rows.
+        f.drain(&obs).await;
+        let row = &f.store.task_prs(&[child]).await.unwrap()[0];
+        assert_eq!(row.stacked_on, Some((f.task, 9)));
+        kid.change.target_branch = "main".into();
+        *forge.open.lock().unwrap() = vec![parent, kid];
+        f.clock.advance(Duration::minutes(11));
+        f.drain(&obs).await;
+        let row = &f.store.task_prs(&[child]).await.unwrap()[0];
+        assert_eq!(row.stacked_on, None);
+    }
+);

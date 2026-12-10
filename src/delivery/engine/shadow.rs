@@ -130,7 +130,11 @@ impl ShadowEngine {
             store: state.store.clone(),
             clock: state.clock.clone(),
             observer: Observer::new(state.store.clone(), state.clock.clone(), forge, log.clone())
-                .with_extensions(state.observer_extensions.clone()),
+                .with_extensions(state.observer_extensions.clone())
+                .with_projector(Arc::new(super::project::Projector::new(
+                    state.delivery.clone(),
+                    Arc::new(Codex),
+                ))),
             host,
             reconcile: state.config.engine_reconcile,
             fallback: state.config.github.poll,

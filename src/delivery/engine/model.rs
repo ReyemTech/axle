@@ -102,6 +102,9 @@ pub struct ChangedFile {
     pub additions: i64,
     pub deletions: i64,
     pub change: String,
+    /// The path a renamed file had before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -227,6 +230,14 @@ pub struct Thread {
     pub path: Option<String>,
     pub line: Option<i64>,
     pub first: Option<Comment>,
+    /// The first comment's numeric id, the one the forge's REST API also uses (Axle's
+    /// review findings are keyed by it); `None` when the forge did not give one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<i64>,
+    /// Who else commented in the thread (logins, in order, first page only): a reply from
+    /// someone other than the first comment's author answers a finding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repliers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,6 +410,7 @@ mod tests {
                 }],
                 commits_complete: true,
                 files: vec![ChangedFile {
+                    previous_path: None,
                     path: "src/a.rs".into(),
                     additions: 3,
                     deletions: 1,
@@ -434,6 +446,8 @@ mod tests {
             },
             threads: Threads {
                 items: vec![Thread {
+                    number: None,
+                    repliers: Vec::new(),
                     resolved: false,
                     outdated: true,
                     path: Some("src/a.rs".into()),

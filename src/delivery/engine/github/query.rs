@@ -25,7 +25,8 @@ macro_rules! fragment {
     "... on StatusContext { context state targetUrl } } } } } } } ",
     "latestReviews(first: 50) { nodes { author { __typename login } authorAssociation state submittedAt commit { oid } comments { totalCount } } } ",
     "reviewThreads(first: 50) { totalCount nodes { isResolved isOutdated path line ",
-    "comments(first: 1) { nodes { id author { __typename login } body createdAt url } } } } ",
+    "comments(first: 1) { nodes { id databaseId author { __typename login } body createdAt url } } ",
+    "repliers: comments(first: 20) { nodes { author { login } } } } } ",
     "comments(last: 50) { totalCount nodes { id author { __typename login } body createdAt url } } ",
     "files(first: 100) { totalCount nodes { path additions deletions changeType } } }"
         )
@@ -322,6 +323,13 @@ pub(crate) struct GqlThread {
     pub line: Option<i64>,
     #[serde(default)]
     pub comments: Conn<GqlComment>,
+    #[serde(default)]
+    pub repliers: Conn<GqlReplier>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlReplier {
+    pub author: Option<GqlLogin>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -329,6 +337,8 @@ pub(crate) struct GqlThread {
 pub(crate) struct GqlComment {
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub database_id: Option<i64>,
     pub author: Option<GqlActor>,
     #[serde(default)]
     pub body: String,
