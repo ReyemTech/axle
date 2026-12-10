@@ -439,6 +439,11 @@ impl DeliveryService {
         if !self.auto_complete_on(task).await? {
             return Ok(AutoOutcome::Nothing);
         }
+        // The engine owns `auto_complete`: nothing is written, and the verdict is not
+        // remembered (`Missed`), so a switch back to the poller applies it at once.
+        if !self.poller_acts(task.project_id, "auto_complete").await? {
+            return Ok(AutoOutcome::Missed);
+        }
         match task.status {
             TaskStatus::Claimed if stack_verdict(reads) == StackVerdict::Clean => {
                 self.complete_clean(task, reads).await

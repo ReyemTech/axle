@@ -574,8 +574,14 @@ impl DeliveryService {
             .max()
             .max(task.delivery_stage);
         let mut current = None;
-        if from.is_none_or(|f| f < DeliveryStage::Merged) {
+        // `stage_merged` and `auto_complete` each act here only while the poller owns them.
+        if from.is_none_or(|f| f < DeliveryStage::Merged)
+            && self.poller_acts(task.project_id, "stage_merged").await?
+        {
             current = self.github_merge(task, from, m).await?;
+        }
+        if !self.poller_acts(task.project_id, "auto_complete").await? {
+            return Ok(current);
         }
         // A task its agent left claimed (or blocked) is finished by the merge
         // (`delivery.auto_complete`), also one whose Merged stage an earlier read recorded.
@@ -699,7 +705,8 @@ impl DeliveryService {
 
     /// Records the CI word of `pr` at `head_sha`. A change to failing posts one note per head
     /// SHA into the task's thread (it reaches the owner and the creator), at high importance
-    /// so the owner's session hears of it.
+    /// so the owner's session hears of it. While the engine owns `ci_note` the state is still
+    /// written but no note is posted (the engine posts it).
     pub async fn apply_ci(
         &self,
         task: &Task,
@@ -726,6 +733,7 @@ impl DeliveryService {
             ),
             true,
         );
+        let note_it = self.poller_acts(task.project_id, "ci_note").await?;
         let written = self
             .store
             .set_ci(&CiWrite {
@@ -735,7 +743,7 @@ impl DeliveryService {
                 head_sha: head_sha.to_string(),
                 state,
                 failing,
-                note: Some(note.clone()),
+                note: note_it.then(|| note.clone()),
                 now: self.clock.now(),
             })
             .await?;
@@ -1029,7 +1037,11 @@ impl DeliveryService {
         if own_replies {
             new_comments.clear();
         }
-        let note = (!new_reviews.is_empty() || !new_comments.is_empty()).then(|| {
+        // While the engine owns `findings_note` the cursors and findings are still recorded,
+        // but the note and the wake are the engine's.
+        let note_it = self.poller_acts(task.project_id, "findings_note").await?;
+        let own_replies = own_replies && note_it;
+        let note = (note_it && (!new_reviews.is_empty() || !new_comments.is_empty())).then(|| {
             let mut items: Vec<String> = new_reviews
                 .iter()
                 .map(|r| {

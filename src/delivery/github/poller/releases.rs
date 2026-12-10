@@ -522,6 +522,16 @@ impl Poller {
         kind: &WorkKind,
     ) {
         let mut projects = waiting_projects(w, in_flight, kind);
+        // A project whose `release_stage` the engine owns is left to it.
+        let mut owned = Vec::with_capacity(projects.len());
+        for p in projects {
+            match self.delivery.poller_acts(p.0.project_id, "release_stage").await {
+                Ok(true) => owned.push(p),
+                Ok(false) => {}
+                Err(e) => (self.log)(format!("cannot read settings: {e}")),
+            }
+        }
+        projects = owned;
         if projects.is_empty() {
             return;
         }
