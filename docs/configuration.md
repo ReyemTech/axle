@@ -401,9 +401,10 @@ operation sees the same database. The Postgres migration pool remains separate. 
 On Postgres, each `all` or `worker` replica uses one dedicated runtime connection outside
 `AXL_DB_POOL_SIZE` to elect a leader for its schema. Use a direct Postgres connection or a
 session-mode pooler for `DATABASE_URL`. The session advisory lock needs the same backend
-session across queries. When the leader loses its connection, another eligible replica can
-take over the wake, retention, autonomy, handoff and GitHub poller loops. SQLite stays
-single-replica and runs these loops locally in `all` or `worker` mode.
+session across queries. After acquiring the lock, a replica checks its session for five
+seconds before starting the wake, retention, autonomy, handoff and GitHub poller loops.
+That gives a previous leader time to detect a lost connection and stop its loops. SQLite
+stays single-replica and runs these loops locally in `all` or `worker` mode.
 
 Every row belongs to a **scope**. A database starts with one, `default` (its id is a random
 UUIDv7 the first migration writes); `axl` serves that one. SQLite holds only it; Postgres

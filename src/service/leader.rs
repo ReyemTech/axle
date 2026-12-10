@@ -4,12 +4,17 @@ use std::future::Future;
 use std::time::Duration;
 
 use tokio::sync::{Mutex, watch};
+use tokio::time::Instant;
 
 use crate::config::{Backend, ServerConfig, ServerRole};
 use crate::http::Shutdown;
-use crate::store::postgres::leader::LeaderConnection;
+use crate::store::postgres::leader::{IO_TIMEOUT, LeaderConnection};
 
 const POLL_EVERY: Duration = Duration::from_secs(2);
+/// Give the previous leader its entire heartbeat window to stop, plus a margin,
+/// while this contender holds the lock and checks that its own session stays open.
+const TAKEOVER_GRACE: Duration =
+    Duration::from_secs(POLL_EVERY.as_secs() + IO_TIMEOUT.as_secs() + 1);
 
 enum Election {
     Disabled,
@@ -62,7 +67,6 @@ impl LeaderLease {
         match &self.election {
             Election::Disabled => {}
             Election::Local => {
-                let _held = self.mark_leading();
                 tokio::select! {
                     biased;
                     () = shutdown.wait() => {}
@@ -98,15 +102,21 @@ impl LeaderLease {
         Work: Future<Output = ()>,
     {
         let mut connection = LeaderConnection::connect(url).await?;
-        while !connection.try_acquire().await? {
+        let acquired_at = loop {
+            if connection.try_acquire().await? {
+                break Instant::now();
+            }
             tokio::time::sleep(POLL_EVERY).await;
-        }
-        let _held = self.mark_leading();
-        eprintln!("axl: acquired background leadership");
+        };
         tokio::select! {
             biased;
-            result = monitor(&mut connection) => result,
-            () = work() => Ok(()),
+            result = monitor(&mut connection, acquired_at) => result,
+            () = async {
+                tokio::time::sleep(TAKEOVER_GRACE).await;
+                let _held = self.mark_leading();
+                eprintln!("axl: acquired background leadership");
+                work().await;
+            } => Ok(()),
         }
     }
 
@@ -122,10 +132,12 @@ impl LeaderLease {
     }
 }
 
-async fn monitor(connection: &mut LeaderConnection) -> sqlx::Result<()> {
+async fn monitor(connection: &mut LeaderConnection, mut last_probe: Instant) -> sqlx::Result<()> {
     loop {
-        tokio::time::sleep(POLL_EVERY).await;
-        connection.ping().await?;
+        let next_probe = last_probe + POLL_EVERY;
+        tokio::time::sleep_until(next_probe).await;
+        last_probe = Instant::now();
+        connection.ping_before(next_probe + IO_TIMEOUT).await?;
     }
 }
 

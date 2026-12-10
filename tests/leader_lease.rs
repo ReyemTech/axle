@@ -56,6 +56,27 @@ async fn sqlite_leads_by_default_and_api_skips_stored_state_gauges() {
     assert!(has_sample(&following, "axl_db_pool_connections{"));
 }
 
+#[tokio::test]
+async fn sqlite_leadership_survives_background_task_shutdown() {
+    let (store, _file) = common::sqlite_store().await;
+    let local = state(store, "sqlite::memory:", None);
+    let leader = local.spawn_leader_tasks();
+
+    local.shutdown.trigger();
+    tokio::time::timeout(std::time::Duration::from_secs(5), leader)
+        .await
+        .expect("background tasks stop")
+        .unwrap();
+
+    assert!(local.leader.is_leader());
+    assert!(
+        scrape(&local)
+            .await
+            .lines()
+            .any(|line| line == "axl_leader 1")
+    );
+}
+
 #[test]
 fn server_roles_are_validated_and_workers_can_bind_without_ui_auth() {
     let config = |role, bind| {
@@ -103,6 +124,9 @@ mod postgres {
 
     use axle::config::Backend;
     use axle::metrics::TickLoop;
+
+    const LOCK_CLASS: i64 = 0x4158_4c4c;
+    const WAKE_TICK: &str = "axl_tick_seconds_count{loop=\"wake\"} ";
 
     async fn wait_until(ready: impl Fn() -> bool) {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -152,38 +176,103 @@ mod postgres {
     }
 
     #[tokio::test]
-    async fn two_replicas_elect_one_leader_and_take_over_after_it_drops() {
+    async fn two_replicas_share_the_resolved_schema_lock_and_drain_on_failover() {
         let (store, schema) = common::pg_store().await;
+        let prefix = common::pg_bare_schema().await;
         let admin = schema.admin_pool().await;
-        let backend = schema.backend_as(common::APP_ROLE);
+        let role = common::APP_ROLE;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "GRANT USAGE ON SCHEMA {} TO {role}",
+            prefix.name()
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+
+        let Backend::Postgres(mut alternate) = schema.backend_as(role) else {
+            unreachable!();
+        };
+        let url = alternate.url;
+        let application_name = prefix.name().to_owned();
+        alternate.url = prefix.url_with(&format!(
+            "%2C{}%20-c%20role%3D{role}&application_name={application_name}",
+            schema.name()
+        ));
+        let alternate_url = alternate.url.clone();
+        let alternate = Backend::Postgres(alternate);
+        let schema_name = schema.name().to_owned();
+
         let outcome = common::catch_body(async move {
-            let Backend::Postgres(urls) = &backend else {
-                unreachable!();
-            };
-            let url = urls.url.clone();
-            let other_store = axle::store::open_store(&backend).await.unwrap();
-            let replicas = [
-                state(store, &url, None),
-                state(other_store, &url, Some("worker")),
-            ];
-            let mut tasks = replicas
-                .each_ref()
-                .map(|replica| Some(replica.spawn_leader_tasks()));
+            let alternate_pool = sqlx::PgPool::connect(&alternate_url).await.unwrap();
+            let (default_schema, scopes_schema): (String, String) = sqlx::query_as(
+                "SELECT current_schema()::text, pg_class.relnamespace::regnamespace::text
+                   FROM pg_catalog.pg_class
+                  WHERE oid = 'scopes'::regclass",
+            )
+            .fetch_one(&alternate_pool)
+            .await
+            .unwrap();
+            assert_eq!(default_schema, application_name);
+            assert_eq!(scopes_schema, schema_name);
+            alternate_pool.close().await;
 
-            wait_until(|| replicas.iter().any(|replica| replica.leader.is_leader())).await;
-            let leaders = replicas
-                .each_ref()
-                .map(|replica| replica.leader.is_leader());
-            assert_ne!(leaders[0], leaders[1]);
-            let leader = usize::from(leaders[1]);
-            let follower = 1 - leader;
+            let old_store = common::pausing_store::PausingStore::new(store);
+            let standby_store = common::pausing_store::PausingStore::new(
+                axle::store::open_store(&alternate).await.unwrap(),
+            );
+            let first = state(old_store.clone(), &url, None);
+            let second = state(standby_store.clone(), &alternate_url, Some("worker"));
+            let mut paused_tick = old_store.pause_at("expire_receivers");
+            let first_task = first.spawn_leader_tasks();
+            tokio::time::timeout(Duration::from_secs(12), paused_tick.reached())
+                .await
+                .expect("the leader started a wake tick");
+            assert!(first.leader.is_leader());
+            assert!(!has_sample(&first.metrics.encode(), WAKE_TICK));
+            assert!(
+                scrape(&first)
+                    .await
+                    .lines()
+                    .any(|line| line == "axl_leader 1")
+            );
 
-            wait_for_background_work(&replicas[leader]).await;
-            let samples = scrape(&replicas[leader]).await;
-            assert!(samples.lines().any(|line| line == "axl_leader 1"));
-            assert!(has_sample(&samples, "axl_sessions_live "));
-            assert!(has_sample(&samples, "axl_table_rows{"));
-            let samples = scrape(&replicas[follower]).await;
+            let second_task = second.spawn_leader_tasks();
+            let standby_pid = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let pid: Option<i32> = sqlx::query_scalar(
+                        "SELECT pid
+                           FROM pg_stat_activity
+                          WHERE application_name = $1 AND state = 'idle'
+                            AND query LIKE '%pg_try_advisory_lock%'",
+                    )
+                    .bind(&application_name)
+                    .fetch_optional(&admin)
+                    .await
+                    .unwrap();
+                    if let Some(pid) = pid {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the standby tried to acquire the lock");
+
+            let holders: Vec<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_locks
+                  WHERE locktype = 'advisory' AND objsubid = 1 AND classid::bigint = $1
+                    AND objid IN (SELECT oid FROM pg_namespace WHERE nspname IN ($2, $3))",
+            )
+            .bind(LOCK_CLASS)
+            .bind(&schema_name)
+            .bind(&application_name)
+            .fetch_all(&admin)
+            .await
+            .unwrap();
+            assert_eq!(holders.len(), 1, "divergent search paths share one lease");
+            let first_pid = holders[0];
+            assert_ne!(first_pid, standby_pid);
+            let samples = scrape(&second).await;
             assert_follower(&samples);
             assert!(!has_sample(&samples, "axl_tick_seconds_count{"));
             assert!(!has_sample(
@@ -195,39 +284,69 @@ mod postgres {
                 "axl_store_query_seconds_count{method=\"prune_"
             ));
 
-            stop(&replicas[leader], tasks[leader].take().unwrap()).await;
-            assert_follower(&scrape(&replicas[leader]).await);
-            wait_until(|| replicas[follower].leader.is_leader()).await;
-            wait_for_background_work(&replicas[follower]).await;
-            assert!(
-                scrape(&replicas[follower])
-                    .await
-                    .lines()
-                    .any(|line| line == "axl_leader 1")
-            );
-
-            // Close the new leader's dedicated session without shutting down its app.
-            let terminated: bool = sqlx::query_scalar(
-                "SELECT pg_terminate_backend(pid)
-                   FROM pg_locks
-                  WHERE locktype = 'advisory'
-                    AND objsubid = 1
-                    AND classid::bigint = $1
-                    AND objid = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())",
-            )
-            .bind(0x4158_4c4c_i64)
-            .fetch_one(&admin)
-            .await
-            .unwrap();
+            // The lock-owning connection dies while both applications and the old wake
+            // tick are still running.
+            let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1, 1000)")
+                .bind(first_pid)
+                .fetch_one(&admin)
+                .await
+                .unwrap();
             assert!(terminated);
-            wait_until(|| !replicas[follower].leader.is_leader()).await;
-            assert_follower(&scrape(&replicas[follower]).await);
-            wait_until(|| replicas[follower].leader.is_leader()).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let acquired: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks
+                          WHERE pid = $1 AND locktype = 'advisory'
+                            AND objsubid = 1 AND classid::bigint = $2)",
+                    )
+                    .bind(standby_pid)
+                    .bind(LOCK_CLASS)
+                    .fetch_one(&admin)
+                    .await
+                    .unwrap();
+                    if acquired {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the standby acquired the lock");
+            // Observing the advisory lock can precede delivery of the SQL result, so
+            // allow the standby to receive it before checking that work stays gated.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!second.leader.is_leader());
+            assert_eq!(standby_store.calls("expire_receivers"), 0);
 
-            stop(&replicas[follower], tasks[follower].take().unwrap()).await;
+            wait_until(|| {
+                assert!(!(first.leader.is_leader() && second.leader.is_leader()));
+                if standby_store.calls("expire_receivers") > 0 {
+                    assert!(!first.leader.is_leader());
+                    assert!(
+                        has_sample(&first.metrics.encode(), WAKE_TICK),
+                        "the old tick was dropped"
+                    );
+                }
+                second.leader.is_leader() && standby_store.calls("expire_receivers") > 0
+            })
+            .await;
+            drop(paused_tick);
+            assert_follower(&scrape(&first).await);
+            wait_for_background_work(&second).await;
+            let samples = scrape(&second).await;
+            assert!(samples.lines().any(|line| line == "axl_leader 1"));
+            assert!(has_sample(&samples, "axl_sessions_live "));
+            assert!(has_sample(&samples, "axl_table_rows{"));
+
+            // A graceful stop also hands the same lease back to the healthy contender.
+            stop(&second, second_task).await;
+            assert_follower(&scrape(&second).await);
+            wait_until(|| first.leader.is_leader()).await;
+            stop(&first, first_task).await;
             admin.close().await;
         })
         .await;
+        prefix.drop().await;
         schema.drop().await;
         common::resume(outcome);
     }

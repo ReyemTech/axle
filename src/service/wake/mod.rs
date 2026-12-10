@@ -224,10 +224,47 @@ pub struct WakeService {
     /// (only the settle held them): the ticker sends them once the settle has passed instead
     /// of at its next regular tick.
     settled: tokio::sync::Notify,
-    /// Per session whose turn signalled `settled`, when that turn ended, until a tick or
-    /// flush at or after its `SETTLED_FLUSH` has run: what `next_due` reports. One entry per
-    /// session, so a later session's deadline survives the earlier one's flush.
-    settled_at: std::sync::Mutex<std::collections::HashMap<SessionId, OffsetDateTime>>,
+    /// Reported turn endings whose deferred wakes still need a settled flush.
+    settled_turns: StdMutex<SettledTurns>,
+}
+
+#[derive(Default)]
+struct SettledTurns {
+    ended_at: HashMap<SessionId, OffsetDateTime>,
+    /// One timer for all overdue work, consumed by the next flush.
+    overdue: Option<OffsetDateTime>,
+}
+
+impl SettledTurns {
+    fn record(&mut self, session: SessionId, now: OffsetDateTime) {
+        self.ended_at.remove(&session);
+        // A replica without the ticker can forget individual overdue turns as
+        // requests arrive, while preserving their earliest deadline for next_due.
+        self.ended_at.retain(|_, at| {
+            let deadline = *at + SETTLED_FLUSH;
+            if deadline > now {
+                return true;
+            }
+            self.overdue = Some(self.overdue.map_or(deadline, |old| old.min(deadline)));
+            false
+        });
+        self.ended_at.insert(session, now);
+    }
+
+    fn flushed(&mut self, now: OffsetDateTime) {
+        self.ended_at.retain(|_, at| *at + SETTLED_FLUSH > now);
+        if self.overdue.is_some_and(|deadline| deadline <= now) {
+            self.overdue = None;
+        }
+    }
+
+    fn next_due(&self) -> Option<OffsetDateTime> {
+        self.ended_at
+            .values()
+            .map(|at| *at + SETTLED_FLUSH)
+            .chain(self.overdue)
+            .min()
+    }
 }
 
 #[derive(Default)]
@@ -277,7 +314,7 @@ impl WakeService {
             routing: RoutingLocks::default(),
             steers: std::sync::Mutex::new(std::collections::HashMap::new()),
             settled: tokio::sync::Notify::new(),
-            settled_at: std::sync::Mutex::new(std::collections::HashMap::new()),
+            settled_turns: StdMutex::default(),
         }
     }
 
@@ -1971,10 +2008,10 @@ impl WakeService {
                     && !self.store.pending_wakes(Some(session)).await?.is_empty()
                 {
                     // Its latest turn end is what counts: an earlier one was followed by a turn.
-                    self.settled_at
+                    self.settled_turns
                         .lock()
                         .expect("settled lock")
-                        .insert(session, now);
+                        .record(session, now);
                     self.settled.notify_one();
                 }
                 self.place_queued().await?;
@@ -2047,10 +2084,10 @@ impl WakeService {
     /// Forgets the settled flushes whose time has come at `now`: the caller sends deferred
     /// wakes right after. Flushes still in the future stay.
     fn settled_flushed(&self, now: OffsetDateTime) {
-        self.settled_at
+        self.settled_turns
             .lock()
             .expect("settled lock")
-            .retain(|_, t| *t + SETTLED_FLUSH > now);
+            .flushed(now);
     }
 
     /// When `tick` next has timed work: the store's earliest timer (`Store::wake_due_at`: a
@@ -2063,13 +2100,7 @@ impl WakeService {
     /// sleep until `min(next_due, last_tick + TICK)`.
     pub async fn next_due(&self) -> StoreResult<Option<OffsetDateTime>> {
         let timer = self.store.wake_due_at(self.clock.now()).await?;
-        let flush = self
-            .settled_at
-            .lock()
-            .expect("settled lock")
-            .values()
-            .min()
-            .map(|t| *t + SETTLED_FLUSH);
+        let flush = self.settled_turns.lock().expect("settled lock").next_due();
         Ok(match (timer, flush) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -3164,6 +3195,30 @@ mod tests {
     const P: &str = "github.com/acme/web";
     const FROM: &str = "human in github.com/acme/web";
     const ID: &str = "01a22ffd-ad27-743a-ab28-420819bc3bff";
+
+    #[test]
+    fn overdue_settles_keep_one_due_marker_until_a_ticker_can_run() {
+        let first = SessionId::new();
+        let second = SessionId::new();
+        let latest = SessionId::new();
+        let now = time::macros::datetime!(2026-01-01 0:00 UTC);
+        let mut turns = SettledTurns::default();
+        turns.record(first, now);
+        turns.record(second, now + Duration::seconds(1));
+
+        let recent = now + Duration::seconds(10);
+        turns.record(latest, recent);
+        assert_eq!(turns.ended_at.len(), 1);
+        assert_eq!(turns.next_due(), Some(now + SETTLED_FLUSH));
+
+        // The turn whose deadline was oldest starts a new settle before the old
+        // work is flushed. The overdue timer still covers the other old turn.
+        turns.record(first, recent + Duration::seconds(1));
+        assert_eq!(turns.next_due(), Some(now + SETTLED_FLUSH));
+
+        turns.flushed(recent);
+        assert_eq!(turns.next_due(), Some(recent + SETTLED_FLUSH));
+    }
 
     #[tokio::test]
     async fn routing_locks_serialize_overlapping_projects_only() {
