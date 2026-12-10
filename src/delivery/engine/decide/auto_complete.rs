@@ -114,33 +114,45 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
     None
 }
 
-/// The stack's members, with `s` standing for its own row (fresher than a stored copy).
-fn members<'a>(s: &'a PrSnapshot, stack: &'a [StackMember]) -> Vec<(i64, Option<&'a PrSnapshot>)> {
-    members_with_marks(s, &[], stack)
-        .into_iter()
-        .map(|(n, p, _)| (n, p))
-        .collect()
+/// One PR of the stack as the rule reads it: `me` marks the PR being decided (by
+/// repository and number: two PRs of a task can share a number in different repositories).
+struct Member<'a> {
+    number: i64,
+    me: bool,
+    snap: Option<&'a PrSnapshot>,
+    marks: &'a [EngineMark],
 }
 
-/// `members`, each with its own marks: `marks` for `s`, a sibling's from its `StackMember`.
-fn members_with_marks<'a>(
+/// The stack's members, `s` standing for its own row (fresher than a stored copy), each
+/// with its own marks: `marks` for `s`, a sibling's from its `StackMember`.
+fn members<'a>(
     s: &'a PrSnapshot,
     marks: &'a [EngineMark],
     stack: &'a [StackMember],
-) -> Vec<(i64, Option<&'a PrSnapshot>, &'a [EngineMark])> {
-    let n = s.change.number;
-    let mut out: Vec<(i64, Option<&PrSnapshot>, &[EngineMark])> = stack
+) -> Vec<Member<'a>> {
+    let me = |number| Member {
+        number,
+        me: true,
+        snap: Some(s),
+        marks,
+    };
+    let mut out: Vec<Member<'a>> = stack
         .iter()
         .map(|m| {
             if m.is(s) {
-                (n, Some(s), marks)
+                me(s.change.number)
             } else {
-                (m.number, m.snapshot.as_ref(), m.marks.as_slice())
+                Member {
+                    number: m.number,
+                    me: false,
+                    snap: m.snapshot.as_ref(),
+                    marks: m.marks.as_slice(),
+                }
             }
         })
         .collect();
     if !stack.iter().any(|m| m.is(s)) {
-        out.push((n, Some(s), marks));
+        out.push(me(s.change.number));
     }
     out
 }
@@ -275,11 +287,11 @@ pub fn stack_landing(
 
 /// The open members of the stack other than `s` (no snapshot counts as open: unknown).
 fn others_open(s: &PrSnapshot, stack: &[StackMember]) -> Option<i64> {
-    members(s, stack)
+    members(s, &[], stack)
         .into_iter()
-        .filter(|(n, _)| *n != s.change.number)
-        .find(|(_, snap)| snap.is_none_or(|p| p.change.state == CrState::Open))
-        .map(|(n, _)| n)
+        .filter(|m| !m.me)
+        .find(|m| m.snap.is_none_or(|p| p.change.state == CrState::Open))
+        .map(|m| m.number)
 }
 
 fn clean_stack(
@@ -288,7 +300,13 @@ fn clean_stack(
     ctx: &RuleContext,
 ) -> Result<Vec<i64>, String> {
     let mut prs = Vec::new();
-    for (n, snap, own) in members_with_marks(s, marks, ctx.stack) {
+    for Member {
+        number: n,
+        snap,
+        marks: own,
+        ..
+    } in members(s, marks, ctx.stack)
+    {
         match snap {
             None => return Err(format!("PR #{n} has no snapshot yet")),
             Some(p) if p.change.state != CrState::Open => {}
@@ -332,15 +350,14 @@ pub fn rule(
             if let Some(o) = others_open(s, ctx.stack) {
                 return skip(format!("PR #{o} of the task's stack is still open"));
             }
-            let last = members(s, ctx.stack)
+            let last = members(s, &[], ctx.stack)
                 .into_iter()
-                .filter_map(|(_, p)| p.filter(|p| p.change.state == CrState::Merged))
-                .max_by_key(|p| (p.change.merged_at, p.change.number))
-                .map(|p| p.change.number);
-            if last.is_some_and(|l| l != n) {
+                .filter(|m| m.snap.is_some_and(|p| p.change.state == CrState::Merged))
+                .max_by_key(|m| (m.snap.and_then(|p| p.change.merged_at), m.me, m.number));
+            if let Some(l) = last.filter(|l| !l.me) {
                 return skip(format!(
                     "the task completes from PR #{}, merged last",
-                    last.unwrap_or_default()
+                    l.number
                 ));
             }
             let sha = s.change.merge_commit_sha.clone();
@@ -374,14 +391,16 @@ pub fn rule(
             }
         }
         CrState::Open => {
-            let top = members(s, ctx.stack)
+            // The top open member: `None` when it is this PR (or none is open).
+            let top = members(s, &[], ctx.stack)
                 .into_iter()
                 .rev()
-                .find(|(_, p)| p.is_none_or(|p| p.change.state == CrState::Open))
-                .map(|(m, _)| m);
+                .find(|m| m.snap.is_none_or(|p| p.change.state == CrState::Open))
+                .filter(|m| !m.me)
+                .map(|m| m.number);
             match task.status {
                 TaskStatus::Claimed => {
-                    if let Some(t) = top.filter(|t| *t != n) {
+                    if let Some(t) = top {
                         return skip(format!("the task completes from its top open PR #{t}"));
                     }
                     match clean_stack(s, marks, ctx) {
@@ -438,7 +457,7 @@ pub fn rule(
                             }
                         }
                     }
-                    if top.is_some_and(|t| t != n) {
+                    if top.is_some() {
                         return skip(format!(
                             "task is {}; it completes from its top open PR #{}",
                             task.status.as_str(),
@@ -660,6 +679,68 @@ mod tests {
         assert_eq!(
             rule(&s, &[], &ctx(TaskStatus::Claimed), NOW).reason(),
             "merged into `release`, not the default branch"
+        );
+    }
+
+    #[test]
+    fn same_number_in_another_repo_is_a_sibling() {
+        // acme/web#7 merged; acme/api#7 of the same task is still open: the merge does not
+        // complete the task, and the open api#7 (not web#7) is the top open PR.
+        let mut web = snapshot("aaaaaaaa1");
+        web.change.state = CrState::Merged;
+        web.change.merge_commit_sha = Some("mmmmmmmm1".into());
+        let mut api = snapshot("bbbbbbbb2");
+        api.repo.path = "acme/api".into();
+        let stack = [
+            StackMember {
+                repo: "acme/web".into(),
+                number: 7,
+                parents: vec![],
+                snapshot: Some(web.clone()),
+                marks: vec![],
+            },
+            StackMember {
+                repo: "acme/api".into(),
+                number: 7,
+                parents: vec![],
+                snapshot: Some(api.clone()),
+                marks: vec![],
+            },
+        ];
+        let c = RuleContext {
+            stack: &stack,
+            ..ctx(TaskStatus::Claimed)
+        };
+        assert_eq!(
+            rule(&web, &[], &c, NOW).reason(),
+            "PR #7 of the task's stack is still open"
+        );
+        // From web#7's side the top open PR is api#7 (another PR, though the same number).
+        let mut open_web = clean();
+        open_web.change.number = 7;
+        let stack = [
+            StackMember {
+                repo: "acme/web".into(),
+                number: 7,
+                parents: vec![],
+                snapshot: Some(open_web.clone()),
+                marks: vec![],
+            },
+            StackMember {
+                repo: "acme/api".into(),
+                number: 7,
+                parents: vec![],
+                snapshot: Some(api),
+                marks: vec![],
+            },
+        ];
+        let c = RuleContext {
+            stack: &stack,
+            ..ctx(TaskStatus::Claimed)
+        };
+        assert_eq!(
+            rule(&open_web, &[], &c, NOW).reason(),
+            "the task completes from its top open PR #7"
         );
     }
 
