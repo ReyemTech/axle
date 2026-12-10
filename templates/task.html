@@ -204,6 +204,19 @@
     {% endfor %}
     </ol>
     {% endif %}
+    {% if !engine.is_empty() %}
+    <div class="usage-scroll">
+      <table class="usage-table engine-table engine-decisions">
+        <caption>What Axle did and why <span class="muted">(delivery engine, shadow: nothing was sent)</span></caption>
+        <thead><tr><th scope="col">PR</th><th scope="col">Rule</th><th scope="col">Decision</th><th scope="col">Reason</th><th scope="col">Outcome</th><th scope="col">Last seen</th></tr></thead>
+        <tbody>
+        {% for e in engine %}
+          <tr><td class="mono">{{ e.pr }}</td><td>{{ e.rule }}</td><td class="mono">{{ e.decision }}</td><td class="engine-reason">{{ e.reason }}</td><td><span class="chip" data-chip="outcome-{% if e.outcome == "not sent (shadow)" %}pending{% else %}{{ e.outcome }}{% endif %}">{{ e.outcome }}</span></td><td><time datetime="{{ e.at.iso }}" title="{{ e.at.text }}">{{ e.at.ago }}</time></td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
     {% if let Some(token) = csrf %}
     {% if delivery.can_link %}
     <form class="stack" method="post" action="/ui/tasks/{{ task.id }}/pr">

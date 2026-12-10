@@ -316,3 +316,92 @@ async fn engine_shadow_rejects_bad_verdict() {
         StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn task_page_shows_what_axle_did_and_why() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let agent = app.agent(INFRA, "mac", "codex").await;
+    let task = app.task(&agent, "ship it", None).await;
+    let other = app.task(&agent, "other", None).await;
+    let t = Some(task.id.as_uuid());
+    seed(
+        &app,
+        Row {
+            task: t,
+            ..Row::skip("acme/platform-infra", 5, "ci_note", "old reason")
+        },
+    )
+    .await;
+    seed(
+        &app,
+        Row {
+            task: t,
+            at: datetime!(2026-11-27 09:05 UTC),
+            ..Row::skip(
+                "acme/platform-infra",
+                5,
+                "ci_note",
+                "CI is passing on head aaaaaaa",
+            )
+        },
+    )
+    .await;
+    seed(
+        &app,
+        Row {
+            task: t,
+            decision: DecisionKind::Action,
+            kind: Some("request_review"),
+            outcome: ActionOutcome::Pending,
+            ..Row::skip(
+                "acme/platform-infra",
+                5,
+                "review_round",
+                "request round 2 of 3",
+            )
+        },
+    )
+    .await;
+    seed(
+        &app,
+        Row {
+            task: Some(other.id.as_uuid()),
+            ..Row::skip("acme/platform-infra", 6, "ci_note", "someone else's")
+        },
+    )
+    .await;
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    let text = page.text();
+    assert!(text.contains("What Axle did and why"));
+    let rows = select_texts(&page, "table.engine-decisions tbody tr");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].contains("CI note") && rows[0].contains("CI is passing on head aaaaaaa"));
+    assert!(rows[1].contains("Action: request_review") && rows[1].contains("not sent (shadow)"));
+    assert!(!text.contains("old reason"));
+    assert!(!text.contains("someone else's"));
+
+    let page = app
+        .get(&format!("/ui/tasks/{}", other.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&page, "table.engine-decisions tbody tr").len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn task_page_hides_engine_section_without_rows() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let agent = app.agent(INFRA, "mac", "codex").await;
+    let task = app.task(&agent, "ship it", None).await;
+    let text = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await
+        .text();
+    assert!(!text.contains("What Axle did and why"));
+}
