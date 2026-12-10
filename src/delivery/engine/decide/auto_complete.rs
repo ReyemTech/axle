@@ -18,7 +18,7 @@
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::marks::{CAP_REACHED, REVIEWED_HEAD};
+use super::marks::{AT, CAP_REACHED, REQUESTED_HEAD, REVIEWED_HEAD};
 use super::{Action, ActionKind, Decision, RuleContext, RuleId, StackMember, short};
 use crate::delivery::engine::model::{CheckRollup, CrState, MergeState, PrSnapshot, Verdict};
 use crate::domain::{DeliveryStage, TaskStatus};
@@ -91,7 +91,13 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
                 .is_some_and(|a| ctx.reviewer.is_reviewer(a))
         })
         .filter(|c| ctx.reviewer.is_request(&c.body))
-        .any(|c| !answered(c.created_at));
+        .any(|c| !answered(c.created_at))
+        // A request Axle recorded for this head (`REQUESTED_HEAD`): the conversation read
+        // keeps only the latest comments, so its comment can be past the read and still be
+        // unanswered. `requested_unanswered` says when it is.
+        || marks
+            .iter()
+            .any(|m| requested_unanswered(m, head, &rounds, marks));
     if pending {
         return Some(format!("a review request on PR #{n} is not answered yet"));
     }
@@ -120,6 +126,35 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
         return Some(format!("PR #{n} has no review on head {}", short(head)));
     }
     None
+}
+
+/// Whether `m` records a review request Axle made for `head` that is not answered yet. With
+/// its time (`AT`), it is answered as a request comment is (`request_answered`). Without one
+/// (the old poller's `requested_head`, carried by `rules::virtual_marks`), as the old poller
+/// read it: answered once the reviewer has a round on `head`.
+fn requested_unanswered(
+    m: &EngineMark,
+    head: &str,
+    rounds: &[crate::delivery::engine::review::ReviewRound],
+    marks: &[EngineMark],
+) -> bool {
+    let for_head = m
+        .detail
+        .get(REQUESTED_HEAD)
+        .and_then(|v| v.as_str())
+        .is_some_and(|h| !h.is_empty() && h.eq_ignore_ascii_case(head));
+    if !for_head {
+        return false;
+    }
+    let at = m
+        .detail
+        .get(AT)
+        .and_then(|v| v.as_str())
+        .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok());
+    match at {
+        Some(at) => !super::request_answered(at, head, rounds, marks),
+        None => !super::request_answered(OffsetDateTime::UNIX_EPOCH, head, rounds, &[]),
+    }
 }
 
 /// One PR of the stack as the rule reads it: `me` marks the PR being decided (by
@@ -747,6 +782,71 @@ mod tests {
             unclean(&s, &[], &ctx(TaskStatus::Claimed)).as_deref(),
             Some("a review request on PR #7 is not answered yet")
         );
+    }
+
+    #[test]
+    fn a_recorded_request_past_the_conversation_read_stays_pending() {
+        // Axle's request for head aaaaaaaa1 is older than the latest comments read, so the
+        // snapshot does not show it (conversation incomplete). A human approval on the head
+        // does not make the PR clean while the recorded request is unanswered.
+        let mark = |detail: serde_json::Value| EngineMark {
+            key: crate::store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 7,
+            },
+            head_sha: "aaaaaaaa1".into(),
+            rule: "review_round".into(),
+            detail,
+            created_at: NOW,
+        };
+        let codex_on = |sha: &str| Review {
+            reviewer: person("chatgpt-codex-connector[bot]", true),
+            access: Access::None,
+            verdict: Verdict::Commented,
+            head_sha: Some(sha.into()),
+            submitted_at: Some(datetime!(2026-12-09 10:30 UTC)),
+            comments: Some(0),
+        };
+        let pending = Some("a review request on PR #7 is not answered yet");
+        let mut s = clean();
+        s.conversation.complete = false;
+        let c = ctx(TaskStatus::Claimed);
+        // The old poller's `requested_head` (no time), as `virtual_marks` carries it.
+        let legacy = mark(serde_json::json!({ REQUESTED_HEAD: "aaaaaaaa1" }));
+        assert_eq!(
+            unclean(&s, std::slice::from_ref(&legacy), &c).as_deref(),
+            pending
+        );
+        assert!(
+            !matches!(
+                rule(&s, std::slice::from_ref(&legacy), &c, NOW),
+                Decision::Act(_)
+            ),
+            "no completion while the recorded request is pending"
+        );
+        // Without the mark the same snapshot completes: the mark is what holds it.
+        assert!(matches!(rule(&s, &[], &c, NOW), Decision::Act(_)));
+        // A request recorded with its time.
+        let timed =
+            mark(serde_json::json!({ REQUESTED_HEAD: "aaaaaaaa1", AT: "2026-12-09T10:05:00Z" }));
+        assert_eq!(
+            unclean(&s, std::slice::from_ref(&timed), &c).as_deref(),
+            pending
+        );
+        // A request for another head is not this head's.
+        let other = mark(serde_json::json!({ REQUESTED_HEAD: "0ld00000" }));
+        assert_eq!(unclean(&s, &[other], &c), None);
+        // Codex's round on the head answers both.
+        let mut answered = s.clone();
+        answered.reviews.items.push(codex_on("aaaaaaaa1"));
+        assert_eq!(unclean(&answered, &[legacy], &c), None);
+        assert_eq!(unclean(&answered, std::slice::from_ref(&timed), &c), None);
+        // A round on an earlier head answers neither.
+        let mut late = s.clone();
+        late.reviews.items.push(codex_on("0ld00000"));
+        assert_eq!(unclean(&late, &[timed], &c).as_deref(), pending);
     }
 
     #[test]

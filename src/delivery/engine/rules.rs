@@ -16,7 +16,9 @@ use super::compare::{
     old_reopen_side, old_side, split_lifecycle, verdict,
 };
 use super::decide::auto_complete::{parent_rank, stack_landing};
-use super::decide::marks::{CAP_REACHED, PATCH_HASH, REVIEWED_COMMITS, REVIEWED_HEAD};
+use super::decide::marks::{
+    CAP_REACHED, PATCH_HASH, REQUESTED_HEAD, REVIEWED_COMMITS, REVIEWED_HEAD,
+};
 use super::decide::{
     DeliveryContext, Extensions, MAX_PARENTS, REVIEW_REQUEST_TIMEOUT, RuleContext, RuleId,
     StackMember, TaskLink, decide, no_extensions,
@@ -64,8 +66,10 @@ pub struct RulePass {
 
 /// The old poller's review marks on `pr` as in-memory engine marks: the commits Codex
 /// reviewed, the reviewed head's patch hash (the facts DE 7 backfills) and whether the review
-/// cap was reached. Its request marks are left out: the engine proves a pending request from
-/// the snapshot.
+/// cap was reached, and the head it last asked the reviewer to review (`requested_head`,
+/// without a time: the old poller does not keep one). The snapshot reads only the latest
+/// conversation comments, so a request comment can be past it; the recorded head keeps that
+/// request pending until the reviewer has a round on it.
 pub fn virtual_marks(key: &PrKey, pr: &TaskPr, now: time::OffsetDateTime) -> Vec<EngineMark> {
     let marks = &pr.review_marks;
     let mut out = Vec::new();
@@ -85,6 +89,15 @@ pub fn virtual_marks(key: &PrKey, pr: &TaskPr, now: time::OffsetDateTime) -> Vec
             head_sha: h.clone(),
             rule: "review_round".into(),
             detail: json!({ REVIEWED_HEAD: h, PATCH_HASH: hash }),
+            created_at: now,
+        });
+    }
+    if let Some(h) = marks.requested_head.as_ref().filter(|h| !h.is_empty()) {
+        out.push(EngineMark {
+            key: key.clone(),
+            head_sha: h.clone(),
+            rule: "review_round".into(),
+            detail: json!({ REQUESTED_HEAD: h }),
             created_at: now,
         });
     }
@@ -694,5 +707,69 @@ mod landing_evidence_tests {
             landing_evidence(&[], None, Some("c0ffee01")).as_deref(),
             Some("c0ffee01")
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::domain::{
+        CiState, PrLinkedBy, PrState, ProjectId, ReviewMarks, ReviewState, TaskId,
+    };
+
+    #[test]
+    fn virtual_marks_carry_the_old_pollers_requested_head() {
+        // The old poller's `requested_head` becomes a request mark for that head (no time),
+        // so a request whose comment is past the conversation read still counts as pending.
+        let now = datetime!(2026-12-09 12:00 UTC);
+        let key = PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 7,
+        };
+        let mut pr = TaskPr {
+            task_id: TaskId::new(),
+            project_id: ProjectId::new(),
+            repo: "acme/web".into(),
+            number: Some(7),
+            url: "https://github.com/acme/web/pull/7".into(),
+            linked_by: PrLinkedBy::Agent,
+            head_ref: None,
+            base_ref: Some("main".into()),
+            head_sha: Some("aaaaaaaa1".into()),
+            title: None,
+            state: PrState::Open,
+            merged_at: None,
+            merge_commit_sha: None,
+            ci_state: CiState::Passing,
+            ci_failing: Vec::new(),
+            checked_at: None,
+            mergeable: None,
+            review_state: ReviewState::Commented,
+            review_comment_cursor: 0,
+            review_cursor: 0,
+            review_rounds: 1,
+            review_marks: ReviewMarks {
+                requested_head: Some("aaaaaaaa1".into()),
+                ..Default::default()
+            },
+            linked_at: now,
+            position: 1,
+            of: 1,
+            stacked_on: None,
+            restack_sha: None,
+            default_branch: None,
+            ci_failing_since: None,
+            closed_at: None,
+        };
+        let marks = virtual_marks(&key, &pr, now);
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert_eq!(marks[0].head_sha, "aaaaaaaa1");
+        assert_eq!(marks[0].detail, json!({ REQUESTED_HEAD: "aaaaaaaa1" }));
+        pr.review_marks.requested_head = None;
+        assert!(virtual_marks(&key, &pr, now).is_empty());
     }
 }
