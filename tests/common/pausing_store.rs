@@ -65,7 +65,7 @@ impl PausingStore {
     }
 
     /// Makes the next call to `method` fail with a store error, before it reaches the inner
-    /// store. Only `record_version`, `metrics_counts` and `insert_signal` check it.
+    /// store. Only `record_version`, `metrics_counts`, `insert_signal` and `advance_stage` check it.
     pub fn fail_once(&self, method: &'static str) {
         *self.failing.lock().unwrap() = Some(method);
     }
@@ -1660,6 +1660,7 @@ impl Store for PausingStore {
 
     async fn advance_stage(&self, m: &StageMove) -> StoreResult<Option<StageMoved>> {
         self.before("advance_stage").await;
+        self.maybe_fail("advance_stage")?;
         self.inner.advance_stage(m).await
     }
 
@@ -1778,6 +1779,7 @@ impl Store for PausingStore {
         matched: u32,
     ) -> StoreResult<bool> {
         self.before("settle_signal").await;
+        self.maybe_fail("settle_signal")?;
         self.inner.settle_signal(id, token, outcome, matched).await
     }
 

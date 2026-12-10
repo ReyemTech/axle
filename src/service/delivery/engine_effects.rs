@@ -17,16 +17,16 @@ use uuid::Uuid;
 use super::auto_complete::{AutoOutcome, place};
 use super::github::{MAX_REVIEW_ITEMS, quote};
 use super::review_rounds::{CapNote, Requested};
-use super::{DeliveryError, DeliveryService, signal_kind};
+use super::{DeliveryError, DeliveryService};
 use crate::delivery::github::client::{GhError, GithubClient};
 use crate::delivery::links::RepoRef;
-use crate::delivery::stages::implied_between;
+use crate::delivery::signal::{DeploySignal, ReleaseSignal, TaskRef};
 use crate::domain::{
-    Actor, DeliverySignal, DeliveryStage, SignalOutcome, SignalSource, Task, TaskEventKind, TaskPr,
+    DeliverySignal, DeliveryStage, SignalOutcome, SignalSource, Task, TaskEventKind, TaskPr,
     WakeTrigger,
 };
 use crate::mcp::defuse;
-use crate::store::{StageMove, cap_chars};
+use crate::store::cap_chars;
 
 /// What an engine effect did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -415,8 +415,11 @@ impl DeliveryService {
         )
     }
 
-    /// Records the Merged stage by `pr`'s merge at `sha` (the poller's merge move). Like
-    /// `engine_advance_stage`, a retry writes the signal a failed attempt left out.
+    /// Records the Merged stage by `pr`'s merge at `sha`. The stage move and its signal are
+    /// two writes; the signal's id is derived from the task (`engine_signal_id`), so when an
+    /// earlier attempt moved the stage and then failed to write its signal, a retry finds the
+    /// stage row carrying that id and writes the missing signal (`insert_signal` ignores an id
+    /// that is already there).
     pub async fn engine_advance_merged(
         &self,
         task: &Task,
@@ -445,84 +448,73 @@ impl DeliveryService {
         })
     }
 
-    /// Records `stage` (Released or Deployed) for `task`, by `version` (`detail` names the
-    /// release or deployment), as a GitHub signal.
-    ///
-    /// The stage move and the signal are two writes. The signal's id is derived from the task
-    /// and the stage (`engine_signal_id`), so when an earlier attempt moved the stage and
-    /// then failed to write its signal, a retry finds the stage row carrying that id and
-    /// writes the missing signal; `insert_signal` ignores an id that is already there.
-    pub async fn engine_advance_stage(
+    /// Applies GitHub releases that contain `task`'s merge (`releases`: `(release id, tag)`,
+    /// oldest first) through the signal service, as the old poller did: each records its
+    /// version with the task (so a deploy report naming it finds the task) and moves a task
+    /// before Released to Released. Each release's delivery id names the task
+    /// (`github:<release id>:<short id>`), so another task in the same release is applied by
+    /// its own signal and a repeat is a duplicate that moves nothing.
+    pub async fn engine_release(
         &self,
         task: &Task,
-        stage: DeliveryStage,
-        version: &str,
-        environment: Option<&str>,
-        detail: serde_json::Value,
+        releases: &[(String, String)],
     ) -> Result<Effect, DeliveryError> {
-        let signal_id = engine_signal_id(task, stage);
-        let signal = |now| DeliverySignal {
-            id: signal_id,
-            project_id: task.project_id,
-            kind: signal_kind(stage),
-            source: SignalSource::Github,
-            version: Some(cap_chars(version, 200)),
-            sha: None,
-            environment: environment.map(|e| cap_chars(e, 200)),
-            url: None,
-            delivery_id: None,
-            outcome: SignalOutcome::Applied,
-            matched: 1,
-            received_at: now,
-        };
-        let rows = self.store.task_stages(task.id).await?;
-        let from = rows.iter().map(|r| r.stage).max().max(task.delivery_stage);
-        if from >= Some(stage) {
-            self.engine_signal_repair(&rows, stage, || signal(self.clock.now()))
+        let sid = crate::domain::short_id(task.id);
+        let mut applied = Vec::new();
+        for (id, tag) in releases {
+            let r = self
+                .apply_release(ReleaseSignal {
+                    project: task.project_id,
+                    version: cap_chars(tag, 200),
+                    sha: None,
+                    url: None,
+                    tasks: vec![TaskRef::Id(task.id)],
+                    merge_shas: Vec::new(),
+                    source: SignalSource::Github,
+                    delivery_id: Some(cap_chars(&format!("github:{id}:{sid}"), 128)),
+                })
                 .await?;
-            return Ok(Effect::Already(format!(
-                "the task reached {} already",
-                stage.as_str()
-            )));
+            match r.outcome {
+                SignalOutcome::Applied => applied.push(tag.clone()),
+                SignalOutcome::Duplicate | SignalOutcome::Unmatched => {}
+                SignalOutcome::Refused => return Ok(Effect::Already(r.message)),
+            }
         }
-        let now = self.clock.now();
-        let Some(moved) = self
-            .store
-            .advance_stage(&StageMove {
-                task: task.id,
-                to: stage,
-                implied: implied_between(from, stage),
-                signal_id: Some(signal_id),
-                detail: Some(detail),
-                actor: Actor::Human,
-                token: None,
-                now,
-                unblock: Some(self.unblock_rule()),
-            })
-            .await?
-        else {
-            return Ok(Effect::Moved("the stage move wrote nothing".into()));
-        };
-        self.store.insert_signal(&signal(now)).await?;
-        self.publish_unblocked(&moved.unblocked).await;
-        let kind = if moved.delivered {
-            TaskEventKind::Delivered
+        Ok(if applied.is_empty() {
+            Effect::Already("every release was applied already".into())
         } else {
-            TaskEventKind::StageReached
-        };
-        let word = format!("{} ({version})", stage.as_str());
-        self.notifier()
-            .announce(
-                &moved.task,
-                kind,
-                Some(&word),
-                Actor::Human,
-                None,
-                &moved.children_complete,
-                &moved.ancestors,
-            )
-            .await;
-        Ok(Effect::Done(format!("recorded {}", stage.as_str())))
+            Effect::Done(format!("applied {}", applied.join(", ")))
+        })
+    }
+
+    /// Applies a successful GitHub deployment of commit `sha` to `environment` that contains
+    /// `task`'s merge, through the signal service: to the required environment the task moves
+    /// to Deployed; to another one it gets an `environment_deployed` note.
+    pub async fn engine_deploy(
+        &self,
+        task: &Task,
+        deployment: &str,
+        environment: &str,
+        sha: &str,
+    ) -> Result<Effect, DeliveryError> {
+        let sid = crate::domain::short_id(task.id);
+        let sha = sha.to_ascii_lowercase();
+        let r = self
+            .apply_deploy(DeploySignal {
+                project: task.project_id,
+                environment: cap_chars(environment, 200),
+                version: sha.clone(),
+                sha: Some(sha),
+                url: None,
+                tasks: vec![TaskRef::Id(task.id)],
+                source: SignalSource::Github,
+                delivery_id: Some(cap_chars(&format!("github:{deployment}:{sid}"), 128)),
+            })
+            .await?;
+        Ok(match r.outcome {
+            SignalOutcome::Applied => Effect::Done(r.message),
+            _ => Effect::Already(r.message),
+        })
     }
 
     /// When an earlier attempt of an engine stage move moved `stage` (its row carries the

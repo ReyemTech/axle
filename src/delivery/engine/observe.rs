@@ -424,6 +424,8 @@ impl Observer {
             else {
                 continue;
             };
+            let carry = f.task.delivery_stage == Some(DeliveryStage::Released)
+                && d.stages.contains(&DeliveryStage::Deployed);
             let previous = stored
                 .iter()
                 .find(|s| s.key.number == n)
@@ -485,7 +487,9 @@ impl Observer {
                                     (Some(p), Some(m)) => p >= m,
                                     _ => true,
                                 };
-                            if !eligible || found || view.releases_error.is_some() {
+                            // A task at Released that waits for Deployed is checked against every
+                            // eligible release, so later versions record it too.
+                            if !eligible || (found && !carry) || view.releases_error.is_some() {
                                 continue;
                             }
                             r.contains = known(&r.id);
@@ -507,24 +511,27 @@ impl Observer {
             }
             if deploys_on {
                 let env = d.required_environment.trim().to_string();
-                if !deploys.contains_key(&env) {
-                    let got = self
-                        .forge
-                        .deployments(repo, Some(env.as_str()).filter(|e| !e.is_empty()))
-                        .await
-                        .map_err(|e| {
-                            log_failure("deployments", &e);
-                            e.class()
-                        });
-                    deploys.insert(env.clone(), got);
+                // Every environment is read: a deployment of the exact merge commit to
+                // another one is noted on the task.
+                if !deploys.contains_key("") {
+                    let got = self.forge.deployments(repo, None).await.map_err(|e| {
+                        log_failure("deployments", &e);
+                        e.class()
+                    });
+                    deploys.insert(String::new(), got);
                 }
-                match deploys[&env].clone() {
+                match deploys[""].clone() {
                     Err(class) => view.deployments_error = Some(class.to_string()),
                     Ok(None) => {}
                     Ok(Some(all)) => {
                         let mut rows = all;
                         let mut found = false;
                         for dep in rows.iter_mut() {
+                            if !env.is_empty() && !dep.environment.eq_ignore_ascii_case(&env) {
+                                dep.contains = (dep.state == DeployState::Success)
+                                    .then(|| dep.sha.eq_ignore_ascii_case(&merge_sha));
+                                continue;
+                            }
                             let after = merged_at.is_none_or(|m| dep.created_at >= m);
                             if dep.state != DeployState::Success
                                 || !after

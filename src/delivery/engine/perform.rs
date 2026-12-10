@@ -14,7 +14,7 @@ use super::decide::{Action, ActionKind};
 use super::model::PrSnapshot;
 use super::registry::{ActionHandlers, ActionTarget, HandlerOutcome};
 use crate::delivery::github::client::{GhError, GithubClient};
-use crate::domain::{DeliveryStage, Task, TaskPr};
+use crate::domain::{Task, TaskPr};
 use crate::service::delivery::engine_effects::{Effect, Feedback};
 use crate::service::delivery::{DeliveryError, DeliveryService};
 use crate::store::PrKey;
@@ -225,28 +225,40 @@ impl ServicePerformer {
             ActionKind::AdvanceMerged { sha } => {
                 d.engine_advance_merged(task, pr, sha.as_deref()).await?
             }
-            ActionKind::AdvanceReleased { version, release } => {
-                d.engine_advance_stage(
-                    task,
-                    DeliveryStage::Released,
-                    version,
-                    None,
-                    serde_json::json!({ "version": version, "release": release }),
-                )
-                .await?
+            ActionKind::AdvanceReleased { .. } => {
+                // Every release the observer found to contain the merge, oldest first: the
+                // first moves the task, later ones record it in their versions.
+                let releases: Vec<(String, String)> = t
+                    .snapshot
+                    .delivery
+                    .as_ref()
+                    .and_then(|v| v.releases.as_ref())
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| r.contains == Some(true))
+                    .map(|r| (r.id.clone(), r.tag.clone()))
+                    .collect();
+                d.engine_release(task, &releases).await?
             }
             ActionKind::AdvanceDeployed {
                 environment,
                 deployment,
             } => {
-                d.engine_advance_stage(
-                    task,
-                    DeliveryStage::Deployed,
-                    deployment,
-                    Some(environment),
-                    serde_json::json!({ "environment": environment, "deployment": deployment }),
-                )
-                .await?
+                let Some(sha) = t
+                    .snapshot
+                    .delivery
+                    .as_ref()
+                    .and_then(|v| v.deployments.as_ref())
+                    .into_iter()
+                    .flatten()
+                    .find(|x| &x.id == deployment)
+                    .map(|x| x.sha.clone())
+                else {
+                    return Ok(Some(Effect::Already(format!(
+                        "deployment {deployment} is no longer in the snapshot"
+                    ))));
+                };
+                d.engine_deploy(task, deployment, environment, &sha).await?
             }
             ActionKind::Custom { .. } => unreachable!("custom kinds go to their handler"),
         }))

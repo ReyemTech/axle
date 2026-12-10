@@ -271,13 +271,7 @@ store_matrix!(engine_effect_stages, |store: Arc<dyn Store>| async move {
     assert!(matches!(e, Effect::Already(_)), "{e:?}");
     let e = f
         .delivery
-        .engine_advance_stage(
-            &t,
-            DeliveryStage::Released,
-            "v1.2.0",
-            None,
-            serde_json::json!({"version": "v1.2.0", "release": "release:1"}),
-        )
+        .engine_release(&t, &[("release:1".into(), "v1.2.0".into())])
         .await
         .unwrap();
     assert!(matches!(e, Effect::Done(_)), "{e:?}");
@@ -320,52 +314,51 @@ store_matrix!(
             assert!(matches!(e, Effect::Already(_)), "{e:?}");
             assert_eq!(merged().await, 1);
         }
-        let t = f.task().await;
-        let released = |t: Task| {
-            let d = f.delivery.clone();
-            async move {
-                d.engine_advance_stage(
-                    &t,
-                    DeliveryStage::Released,
-                    "v1.2.0",
-                    None,
-                    serde_json::json!({"version": "v1.2.0", "release": "release:1"}),
-                )
-                .await
-            }
-        };
+        // Released goes through the signal service, which claims the signal's row before
+        // the move: a move that fails gives the claim back, and the retry applies it.
         let releases = || async {
             f.store
                 .recent_signals(t.project_id, 50)
                 .await
                 .unwrap()
                 .into_iter()
-                .filter(|s| s.version.as_deref() == Some("v1.2.0"))
-                .collect::<Vec<_>>()
+                .filter(|s| {
+                    s.version.as_deref() == Some("v1.2.0")
+                        && s.outcome == axle::domain::SignalOutcome::Applied
+                })
+                .count()
         };
-        // The stage move lands, then the signal write fails: the attempt errs.
-        ps.fail_once("insert_signal");
-        assert!(released(t.clone()).await.is_err());
-        let row = f
-            .store
-            .task_stages(f.task)
+        let release = [("release:1".to_string(), "v1.2.0".to_string())];
+        ps.fail_once("advance_stage");
+        assert!(
+            f.delivery
+                .engine_release(&f.task().await, &release)
+                .await
+                .is_err()
+        );
+        assert_eq!(releases().await, 0);
+        let e = f
+            .delivery
+            .engine_release(&f.task().await, &release)
             .await
-            .unwrap()
-            .into_iter()
-            .find(|r| r.stage == DeliveryStage::Released)
-            .expect("the stage move landed");
-        assert!(releases().await.is_empty());
-        // The retry sees the stage reached and writes the missing signal, under the id the
-        // stage row names.
-        let e = released(f.task().await).await.unwrap();
+            .unwrap();
+        assert!(matches!(e, Effect::Done(_)), "{e:?}");
+        assert!(
+            f.store
+                .task_stages(f.task)
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.stage == DeliveryStage::Released)
+        );
+        assert_eq!(releases().await, 1);
+        let e = f
+            .delivery
+            .engine_release(&f.task().await, &release)
+            .await
+            .unwrap();
         assert!(matches!(e, Effect::Already(_)), "{e:?}");
-        let logged = releases().await;
-        assert_eq!(logged.len(), 1, "{logged:?}");
-        assert_eq!(Some(logged[0].id), row.signal_id);
-        // Another retry writes nothing more.
-        let e = released(f.task().await).await.unwrap();
-        assert!(matches!(e, Effect::Already(_)), "{e:?}");
-        assert_eq!(releases().await.len(), 1);
+        assert_eq!(releases().await, 1);
     }
 );
 
@@ -661,24 +654,30 @@ store_matrix!(
         assert_eq!(signals(|s| s.sha.as_deref() == Some("abc123")).await, 1);
         assert_ne!(send(merged_key.clone()).await.state, SendState::Failed);
 
-        // Released, the same way.
+        // Released goes through the signal service (its version records the task): the stage
+        // moves, then settling the claimed signal fails; the next pass, with Released
+        // reached, replays the unfinished send and settles it.
+        let released = |s: &axle::domain::DeliverySignal| {
+            s.version.as_deref() == Some("v1.2.0")
+                && s.outcome == axle::domain::SignalOutcome::Applied
+        };
         let pass = live_pass(&f, &["stage_merged", "release_stage"]).await;
         f.clock.advance(Duration::minutes(1));
-        ps.fail_once("insert_signal");
+        ps.fail_once("settle_signal");
         pass.run().await;
         let stages = f.store.task_stages(f.task).await.unwrap();
         assert!(stages.iter().any(|r| r.stage == DeliveryStage::Released));
-        assert_eq!(signals(|s| s.version.as_deref() == Some("v1.2.0")).await, 0);
+        assert_eq!(signals(released).await, 0);
         assert_eq!(send(released_key.clone()).await.state, SendState::Failed);
         f.clock.advance(Duration::minutes(2));
         pass.run().await;
-        assert_eq!(signals(|s| s.version.as_deref() == Some("v1.2.0")).await, 1);
+        assert_eq!(signals(released).await, 1);
         let finished = send(released_key.clone()).await;
         assert_ne!(finished.state, SendState::Failed, "{finished:?}");
         // Later passes write nothing more.
         f.clock.advance(Duration::minutes(5));
         pass.run().await;
         assert_eq!(signals(|s| s.sha.as_deref() == Some("abc123")).await, 1);
-        assert_eq!(signals(|s| s.version.as_deref() == Some("v1.2.0")).await, 1);
+        assert_eq!(signals(released).await, 1);
     }
 );

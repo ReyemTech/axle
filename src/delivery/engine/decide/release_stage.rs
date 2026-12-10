@@ -107,6 +107,29 @@ pub fn release_rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
             release: r.id.clone(),
         },
     };
+    // A released task that still waits for Deployed is recorded in every later release that
+    // contains it (a deploy naming that version then moves it), whatever released it.
+    let newest = eligible.iter().rev().find(|r| r.contains == Some(true));
+    if let Some(r) = newest
+        && reached(ctx, DeliveryStage::Released)
+        && ctx.delivery.has(DeliveryStage::Deployed)
+        && !reached(ctx, DeliveryStage::Deployed)
+    {
+        return Decision::Act(Action {
+            rule: id,
+            idempotency_key: format!("release_stage:{task}@{}", r.id),
+            reason: format!(
+                "the task is released and waits for Deployed; {} contains merge commit {}: \
+                 record it in that version",
+                r.tag,
+                short(&sha)
+            ),
+            kind: ActionKind::AdvanceReleased {
+                version: r.tag.clone(),
+                release: r.id.clone(),
+            },
+        });
+    }
     match found {
         Some(r) if reached(ctx, DeliveryStage::Released) => Decision::satisfied_replaying(
             id,
@@ -174,6 +197,32 @@ pub fn deploy_rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
         .collect();
     let found = candidates.iter().find(|d| d.contains == Some(true));
     let task = ctx.task.map(|t| t.task_id).unwrap_or_default();
+    // A deployment of the exact merge commit to another environment is noted on the task.
+    let elsewhere = deployments.iter().rev().find(|d| {
+        !env_ok(&d.environment)
+            && d.state == DeployState::Success
+            && d.sha.eq_ignore_ascii_case(&sha)
+    });
+    if found.is_none()
+        && !reached(ctx, DeliveryStage::Deployed)
+        && let Some(d) = elsewhere
+    {
+        return Decision::Act(Action {
+            rule: id,
+            idempotency_key: format!("deploy_stage:{task}@{}", d.id),
+            reason: format!(
+                "deployment {} to `{}` (not the required environment) is merge commit {}: \
+                 note it",
+                d.id,
+                d.environment,
+                short(&sha)
+            ),
+            kind: ActionKind::AdvanceDeployed {
+                environment: d.environment.clone(),
+                deployment: d.id.clone(),
+            },
+        });
+    }
     let env_text = if want.is_empty() {
         "any environment".to_string()
     } else {
@@ -363,10 +412,43 @@ mod tests {
                 release: "release:v1.1.0".into()
             }
         );
+        // Released and waiting for Deployed: carried into the newest contained release.
+        let Decision::Act(a) = release_rule(&s, &at(DeliveryStage::Released, &d)) else {
+            panic!("expected the carry")
+        };
+        assert_eq!(
+            a.kind,
+            ActionKind::AdvanceReleased {
+                version: "v1.2.0".into(),
+                release: "release:v1.2.0".into()
+            }
+        );
         assert!(matches!(
-            release_rule(&s, &at(DeliveryStage::Released, &d)),
+            release_rule(&s, &at(DeliveryStage::Deployed, &d)),
             Decision::Satisfied { .. }
         ));
+        // Without a Deployed stage there is nothing to carry it for.
+        let mut no_deploy = delivery();
+        no_deploy.stages.retain(|s| *s != DeliveryStage::Deployed);
+        assert!(matches!(
+            release_rule(&s, &at(DeliveryStage::Released, &no_deploy)),
+            Decision::Satisfied { .. }
+        ));
+    }
+
+    #[test]
+    fn deploy_to_another_environment_of_the_merge_commit_is_noted() {
+        let d = delivery();
+        let mut staging = dep("staging", DeployState::Success, Some(true));
+        staging.sha = "mmmmmmmm1".into();
+        let s = merged(vec![], vec![staging]);
+        let Decision::Act(a) = deploy_rule(&s, &at(DeliveryStage::Released, &d)) else {
+            panic!("expected the note")
+        };
+        assert!(
+            matches!(&a.kind, ActionKind::AdvanceDeployed { environment, .. } if environment == "staging"),
+            "{a:?}"
+        );
     }
 
     #[test]
