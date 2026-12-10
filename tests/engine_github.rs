@@ -1561,3 +1561,68 @@ async fn deployment_statuses_rotate_past_the_cap_to_an_older_success() {
         Some(DeployState::Success)
     );
 }
+
+#[tokio::test]
+async fn deployment_cursors_are_kept_per_environment() {
+    use axle::delivery::engine::model::DeployState;
+    // Two environments in one repository, read in turn (two projects tracking different
+    // environments): seven deployments each, the five newest in progress, the oldest a
+    // success. Each environment's rotation keeps its own cursor, so both reach the old
+    // success on their second read instead of restarting at the newest five every time.
+    let stub = GithubStub::start().await;
+    let mut list = Vec::new();
+    for id in (1..=7).rev() {
+        list.push(
+            json!({ "id": id, "sha": format!("p{id}"), "environment": "production",
+                          "created_at": format!("2026-12-09T1{id}:30:00Z") }),
+        );
+        list.push(
+            json!({ "id": id + 10, "sha": format!("s{id}"), "environment": "staging",
+                          "created_at": format!("2026-12-09T1{id}:00:00Z") }),
+        );
+    }
+    stub.on(
+        "GET",
+        "/repos/acme/web/deployments?per_page=30",
+        vec![StubResponse::ok(json!(list))],
+    );
+    for id in (2..=7).chain(12..=17) {
+        stub.on(
+            "GET",
+            &format!("/repos/acme/web/deployments/{id}/statuses?per_page=1"),
+            vec![StubResponse::ok(json!([{ "state": "in_progress" }]))],
+        );
+    }
+    for id in [1, 11] {
+        stub.on(
+            "GET",
+            &format!("/repos/acme/web/deployments/{id}/statuses?per_page=1"),
+            vec![StubResponse::ok(json!([{ "state": "success" }]))],
+        );
+    }
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let r = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: "github.com".into(),
+        path: "acme/web".into(),
+    };
+    let state = |deps: &[axle::delivery::engine::model::DeploymentSeen], id: &str| {
+        deps.iter().find(|d| d.id == id).map(|d| d.state)
+    };
+    let p1 = f
+        .deployments(&r, Some("production"))
+        .await
+        .unwrap()
+        .unwrap();
+    let s1 = f.deployments(&r, Some("staging")).await.unwrap().unwrap();
+    assert_eq!(state(&p1, "deployment:1"), Some(DeployState::Pending));
+    assert_eq!(state(&s1, "deployment:11"), Some(DeployState::Pending));
+    let p2 = f
+        .deployments(&r, Some("production"))
+        .await
+        .unwrap()
+        .unwrap();
+    let s2 = f.deployments(&r, Some("staging")).await.unwrap().unwrap();
+    assert_eq!(state(&p2, "deployment:1"), Some(DeployState::Success));
+    assert_eq!(state(&s2, "deployment:11"), Some(DeployState::Success));
+}

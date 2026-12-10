@@ -56,9 +56,11 @@ pub struct GithubForge {
     /// Settled deployment statuses (success, or failed for good), keyed by the lowercased
     /// repository path and the deployment id: a settled status is not read again. In memory.
     deploy_states: Mutex<HashMap<(String, i64), SettledDeploy>>,
-    /// Per lowercased repository path, the deployment whose status was read last: the next
-    /// read goes on after it, so deployments past the per-read cap are reached in turn.
-    deploy_cursors: Mutex<HashMap<String, i64>>,
+    /// Per lowercased repository path and lowercased environment filter (empty for none),
+    /// the deployment whose status was read last: the next read for that environment goes
+    /// on after it, so deployments past the per-read cap are reached in turn. Keyed by
+    /// environment too, because each environment reads its own filtered list.
+    deploy_cursors: Mutex<HashMap<(String, String), i64>>,
 }
 
 impl GithubForge {

@@ -142,6 +142,12 @@ impl GithubForge {
             .rest_get(&r, &format!("{base}{DEPLOYMENTS_PATH}"))
             .await?;
         let repo_key = repo.path.to_ascii_lowercase();
+        // The rotation runs over the environment-filtered list, so its cursor is kept per
+        // environment: one shared by environments would never be found in the other's list.
+        let cursor_key = (
+            repo_key.clone(),
+            environment.unwrap_or_default().to_ascii_lowercase(),
+        );
         // Newest first, as GitHub lists them.
         let rows: Vec<Deployment> = rows
             .into_iter()
@@ -165,7 +171,7 @@ impl GithubForge {
             .deploy_cursors
             .lock()
             .ok()
-            .and_then(|m| m.get(&repo_key).copied());
+            .and_then(|m| m.get(&cursor_key).copied());
         if let Some(i) = cursor.and_then(|c| unsettled.iter().position(|id| *id == c)) {
             unsettled.rotate_left(i + 1);
         }
@@ -186,7 +192,7 @@ impl GithubForge {
                         )
                         .await?;
                     if let Ok(mut m) = self.deploy_cursors.lock() {
-                        m.insert(repo_key.clone(), d.id);
+                        m.insert(cursor_key.clone(), d.id);
                     }
                     let latest = statuses.into_iter().next();
                     let state = latest
