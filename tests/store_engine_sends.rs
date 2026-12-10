@@ -246,3 +246,29 @@ async fn send_keys_are_per_scope() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+store_matrix!(
+    send_concurrent_claims_have_one_winner,
+    |store: Arc<dyn Store>| async move {
+        let k = key();
+        let claims = (0..8).map(|_| {
+            let store = store.clone();
+            let k = k.clone();
+            tokio::spawn(async move {
+                store
+                    .claim_engine_send(&claim(&k, "t/race", T0))
+                    .await
+                    .unwrap()
+            })
+        });
+        let mut won = 0;
+        for c in claims {
+            match c.await.unwrap() {
+                SendClaim::Claimed { .. } => won += 1,
+                SendClaim::Busy(_) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(won, 1, "exactly one claim wins");
+    }
+);

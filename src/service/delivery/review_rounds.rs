@@ -137,7 +137,18 @@ pub enum Requested {
     /// The head was claimed already (another writer won, or the PR moved): nothing sent.
     Lost,
     /// GitHub refused or could not be reached; the claim was given back.
-    Failed(String),
+    Failed(crate::delivery::github::client::GhError),
+}
+
+/// What `post_review_cap` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapNote {
+    /// Marked now, and posted (or no post was asked for).
+    Marked,
+    /// Marked before: nothing written or sent.
+    Already,
+    /// The post failed; the mark was given back.
+    Failed(crate::delivery::github::client::GhError),
 }
 
 impl DeliveryService {
@@ -182,7 +193,7 @@ impl DeliveryService {
                         note: None,
                     })
                     .await?;
-                Ok(Requested::Failed(e.to_string()))
+                Ok(Requested::Failed(e))
             }
         }
     }
@@ -216,8 +227,28 @@ impl DeliveryService {
         rounds: i64,
         max: i64,
     ) -> Result<bool, DeliveryError> {
+        Ok(match self.post_review_cap(client, task, pr, rounds, max).await? {
+            CapNote::Marked => true,
+            CapNote::Already => false,
+            CapNote::Failed(e) => {
+                let number = pr.number.unwrap_or_default();
+                eprintln!("axl: github: cannot post the review-cap note on PR #{number}: {e}");
+                false
+            }
+        })
+    }
+
+    /// `note_review_cap`, saying what happened.
+    pub async fn post_review_cap(
+        &self,
+        client: Option<&GithubClient>,
+        task: &Task,
+        pr: &TaskPr,
+        rounds: i64,
+        max: i64,
+    ) -> Result<CapNote, DeliveryError> {
         let (Some(number), Some(repo)) = (pr.number, RepoRef::parse(&pr.repo)) else {
-            return Ok(false);
+            return Ok(CapNote::Already);
         };
         let marked = self
             .store
@@ -228,13 +259,15 @@ impl DeliveryService {
                 note: None,
             })
             .await?;
-        if marked && let Some(client) = client {
+        if !marked {
+            return Ok(CapNote::Already);
+        }
+        if let Some(client) = client {
             let body = format!(
                 "Review cap reached ({rounds} of {max} rounds): Axle stops requesting reviews; \
                  the owner decides.\n\n{CAP_MARKER}"
             );
             if let Err(e) = client.post_comment(&repo, number, &body).await {
-                eprintln!("axl: github: cannot post the review-cap note on PR #{number}: {e}");
                 self.store
                     .mark_review(&ReviewMarkWrite {
                         task: task.id,
@@ -243,10 +276,10 @@ impl DeliveryService {
                         note: None,
                     })
                     .await?;
-                return Ok(false);
+                return Ok(CapNote::Failed(e));
             }
         }
-        Ok(marked)
+        Ok(CapNote::Marked)
     }
 
     /// Review round `rounds` is due on `head` of `task`'s PR `pr`, and Axle has no write token

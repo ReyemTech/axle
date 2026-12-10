@@ -474,7 +474,7 @@ impl DeliveryService {
     }
 
     /// Completes `task`, whose stack is clean (`reads`, see `apply_stack_verdict`).
-    async fn complete_clean(
+    pub(super) async fn complete_clean(
         &self,
         task: &Task,
         reads: &[(TaskPr, Option<Verdict>)],
@@ -710,6 +710,20 @@ impl DeliveryService {
             return Ok(AutoOutcome::Nothing);
         };
         let found = v.new_findings(completed_at);
+        self.reopen_counted(task, pr, number, &v.head_sha, found)
+            .await
+    }
+
+    /// `reopen_on_findings` once the new findings are counted (`found`, on head `head`): the
+    /// guards on the stage and owner are the caller's.
+    pub(super) async fn reopen_counted(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        number: i64,
+        head: &str,
+        found: usize,
+    ) -> Result<AutoOutcome, DeliveryError> {
         if found == 0 {
             return Ok(AutoOutcome::Nothing);
         }
@@ -755,7 +769,7 @@ impl DeliveryService {
                 payload: Some(serde_json::json!({
                     "number": number,
                     "repo": pr.repo,
-                    "head_sha": v.head_sha,
+                    "head_sha": head,
                     "threads": found,
                 })),
             },

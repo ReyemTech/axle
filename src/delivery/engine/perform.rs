@@ -1,0 +1,281 @@
+//! Performing an engine action for real (a rule the engine owns, `owners::Owner::Engine`).
+//! The [`Performer`] seam lets the executor be tested without a forge; [`ServicePerformer`]
+//! is the real one: agent-facing effects go through `DeliveryService`
+//! (`service::delivery::engine_effects`), forge writes through a `GithubClient` holding the
+//! write credential, and custom kinds through their registered `ActionHandler`.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use time::OffsetDateTime;
+
+use super::decide::findings_note;
+use super::decide::{Action, ActionKind};
+use super::model::PrSnapshot;
+use super::registry::{ActionHandlers, ActionTarget, HandlerOutcome};
+use crate::delivery::github::client::{GhError, GithubClient};
+use crate::domain::{DeliveryStage, Task, TaskPr};
+use crate::service::delivery::engine_effects::{Effect, Feedback};
+use crate::service::delivery::{DeliveryError, DeliveryService};
+use crate::store::PrKey;
+
+/// What an action is performed on.
+pub struct PerformTarget<'a> {
+    pub key: &'a PrKey,
+    pub head_sha: &'a str,
+    pub task: &'a Task,
+    pub pr: &'a TaskPr,
+    pub snapshot: &'a PrSnapshot,
+    /// `review.max_rounds` for the task's project.
+    pub review_max_rounds: i64,
+    /// The claim time of an earlier attempt whose lease ran out unfinished: its effect may be
+    /// there already.
+    pub resumed_from: Option<OffsetDateTime>,
+}
+
+/// How performing went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Performed {
+    /// Done now (what, in words).
+    Sent(String),
+    /// Nothing to do: the effect is there already, or there is nothing to act on (why).
+    Skipped(String),
+    /// It failed; `retry` says whether trying again later may help. `class` is a stable word
+    /// (`unreachable`, `no_write_credential`, a credential error's own class).
+    Failed {
+        class: String,
+        message: String,
+        retry: bool,
+    },
+}
+
+/// Performs one action.
+#[async_trait]
+pub trait Performer: Send + Sync {
+    async fn perform(&self, action: &Action, target: &PerformTarget<'_>) -> Performed;
+}
+
+/// A forge error's stable class word; a credential error keeps its own class.
+pub fn gh_class(e: &GhError) -> String {
+    match e {
+        GhError::NoToken => "no_write_credential".into(),
+        GhError::Credentials => "credentials_unavailable".into(),
+        GhError::Credential(c) => c.class().into(),
+        GhError::Unauthorized => "unauthorized".into(),
+        GhError::NotFound => "not_found".into(),
+        GhError::RateLimited { .. } => "rate_limited".into(),
+        GhError::Secondary => "secondary_limit".into(),
+        GhError::Server(_) => "server".into(),
+        GhError::Unexpected(_) => "unexpected".into(),
+        GhError::Unreachable => "unreachable".into(),
+        GhError::Decode => "decode".into(),
+        GhError::Graphql => "graphql".into(),
+        GhError::Store(_) => "store".into(),
+    }
+}
+
+/// A lost attempt (`resumed_from`) whose forge comment the snapshot shows: Axle's review
+/// request or cap comment on the PR after that attempt's claim. (The review marks guard the
+/// same case in the store; this is the forge's own word.)
+pub fn posted_since(action: &Action, t: &PerformTarget<'_>) -> Option<String> {
+    use crate::service::delivery::review_rounds::{CAP_MARKER, REQUEST_MARKER};
+    let since = t.resumed_from?;
+    let marker = match action.kind {
+        ActionKind::RequestReview { .. } => REQUEST_MARKER,
+        ActionKind::NoteReviewCap { .. } => CAP_MARKER,
+        _ => return None,
+    };
+    t.snapshot
+        .conversation
+        .comments
+        .iter()
+        .find(|c| c.created_at >= since && c.body.contains(marker))
+        .map(|c| {
+            format!(
+                "an earlier attempt's comment is on the PR (posted {})",
+                c.created_at
+            )
+        })
+}
+
+/// The real performer.
+pub struct ServicePerformer {
+    delivery: Arc<DeliveryService>,
+    /// The client holding the write credential; `None`: no write credential anywhere.
+    write: Option<Arc<GithubClient>>,
+    handlers: Arc<ActionHandlers>,
+}
+
+impl ServicePerformer {
+    pub fn new(
+        delivery: Arc<DeliveryService>,
+        write: Option<Arc<GithubClient>>,
+        handlers: Arc<ActionHandlers>,
+    ) -> Self {
+        Self {
+            delivery,
+            write,
+            handlers,
+        }
+    }
+
+    fn no_write() -> Performed {
+        Performed::Failed {
+            class: "no_write_credential".into(),
+            message: "no write credential covers this repository".into(),
+            retry: true,
+        }
+    }
+
+    async fn effect(
+        &self,
+        action: &Action,
+        t: &PerformTarget<'_>,
+    ) -> Result<Option<Effect>, DeliveryError> {
+        let d = &self.delivery;
+        let (task, pr, head, since) = (t.task, t.pr, t.head_sha, t.resumed_from);
+        // A write that names the head waits until Axle's PR row is at it.
+        let row_behind = !pr
+            .head_sha
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(head));
+        Ok(Some(match &action.kind {
+            ActionKind::NoteCiFailing { failing } => {
+                d.engine_ci_note(task, pr, failing, since).await?
+            }
+            ActionKind::NoteFindings { .. } => {
+                let items: Vec<Feedback> = findings_note::items(t.snapshot)
+                    .into_iter()
+                    .map(|i| Feedback {
+                        who: i.who,
+                        place: i.place,
+                        body: i.body,
+                    })
+                    .collect();
+                d.engine_findings_note(task, pr, &items, since).await?
+            }
+            ActionKind::RequestReview { round, .. } => {
+                let Some(client) = &self.write else {
+                    return Ok(None);
+                };
+                if row_behind {
+                    Effect::Moved("Axle's PR row is not at this head yet".into())
+                } else {
+                    d.engine_request_review(client, task, pr, head, *round)
+                        .await?
+                }
+            }
+            ActionKind::NoteReviewWanted { round } => {
+                if row_behind {
+                    Effect::Moved("Axle's PR row is not at this head yet".into())
+                } else {
+                    d.engine_review_wanted(task, pr, head, *round, t.review_max_rounds)
+                        .await?
+                }
+            }
+            ActionKind::NoteReviewCap { rounds, max } => {
+                let Some(client) = &self.write else {
+                    return Ok(None);
+                };
+                d.engine_review_cap(client, task, pr, *rounds, *max).await?
+            }
+            ActionKind::RetargetPr { parent, base } => {
+                let Some(client) = &self.write else {
+                    return Ok(None);
+                };
+                d.engine_retarget(Some(client), task, pr, *parent, base)
+                    .await?
+            }
+            ActionKind::NoteRetargetCommand { parent, base } => {
+                d.engine_retarget(None, task, pr, *parent, base).await?
+            }
+            ActionKind::NoteConflict { base, parent } => {
+                d.engine_conflict_note(task, pr, head, base, *parent, since)
+                    .await?
+            }
+            ActionKind::CompleteClean { .. } => d.engine_complete_clean(task).await?,
+            ActionKind::CompleteMerged { number, merge_sha } => {
+                d.engine_complete_merged(task, pr, *number, merge_sha.as_deref())
+                    .await?
+            }
+            ActionKind::ReopenTask { threads } => {
+                d.engine_reopen(task, pr, head, *threads).await?
+            }
+            ActionKind::AdvanceMerged { sha } => {
+                d.engine_advance_merged(task, pr, sha.as_deref()).await?
+            }
+            ActionKind::AdvanceReleased { version, release } => {
+                d.engine_advance_stage(
+                    task,
+                    DeliveryStage::Released,
+                    version,
+                    None,
+                    serde_json::json!({ "version": version, "release": release }),
+                )
+                .await?
+            }
+            ActionKind::AdvanceDeployed {
+                environment,
+                deployment,
+            } => {
+                d.engine_advance_stage(
+                    task,
+                    DeliveryStage::Deployed,
+                    deployment,
+                    Some(environment),
+                    serde_json::json!({ "environment": environment, "deployment": deployment }),
+                )
+                .await?
+            }
+            ActionKind::Custom { .. } => unreachable!("custom kinds go to their handler"),
+        }))
+    }
+}
+
+#[async_trait]
+impl Performer for ServicePerformer {
+    async fn perform(&self, action: &Action, t: &PerformTarget<'_>) -> Performed {
+        if let Some(why) = posted_since(action, t) {
+            return Performed::Skipped(why);
+        }
+        if let ActionKind::Custom { kind, .. } = &action.kind {
+            let Some(h) = self.handlers.get(kind) else {
+                return Performed::Skipped(format!("no handler for action kind `{kind}`"));
+            };
+            let target = ActionTarget {
+                key: t.key,
+                head_sha: t.head_sha,
+                task_id: Some(t.task.id.as_uuid()),
+            };
+            return match h.execute(action, &target).await {
+                HandlerOutcome::Done => Performed::Sent(format!("`{kind}` handled")),
+                HandlerOutcome::Skipped { reason } => Performed::Skipped(reason),
+                HandlerOutcome::Failed { class, message } => Performed::Failed {
+                    class,
+                    message,
+                    retry: true,
+                },
+            };
+        }
+        match self.effect(action, t).await {
+            Ok(None) => Self::no_write(),
+            Ok(Some(Effect::Done(what))) => Performed::Sent(what),
+            Ok(Some(Effect::Already(why))) => Performed::Skipped(why),
+            Ok(Some(Effect::Moved(why))) => Performed::Failed {
+                class: "moved".into(),
+                message: why,
+                retry: true,
+            },
+            Ok(Some(Effect::Forge(e))) => Performed::Failed {
+                class: gh_class(&e),
+                retry: !matches!(e, GhError::NotFound),
+                message: e.to_string(),
+            },
+            Err(e) => Performed::Failed {
+                class: "store".into(),
+                message: e.to_string(),
+                retry: true,
+            },
+        }
+    }
+}

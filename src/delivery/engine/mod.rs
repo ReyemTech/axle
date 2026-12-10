@@ -12,6 +12,7 @@ pub mod hints;
 pub mod model;
 pub mod observe;
 pub mod owners;
+pub mod perform;
 pub mod queue;
 pub mod registry;
 pub mod review;

@@ -30,7 +30,7 @@ use crate::store::{
 /// At most this many failing check names are kept.
 pub const MAX_FAILING: usize = 5;
 /// Review items listed in one thread note; the rest are counted.
-const MAX_REVIEW_ITEMS: usize = 10;
+pub(super) const MAX_REVIEW_ITEMS: usize = 10;
 /// Characters of one review or comment body quoted in a note.
 const MAX_QUOTE: usize = 500;
 
@@ -233,7 +233,7 @@ pub fn snapshot(repo: &RepoRef, pr: &PullRequest, single: bool) -> PrSnapshot {
 }
 
 /// One paragraph of third-party text, defused and cut short.
-fn quote(text: &str) -> String {
+pub(super) fn quote(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut q = cap_chars(&flat, MAX_QUOTE);
     if flat.chars().count() > MAX_QUOTE {
@@ -641,7 +641,7 @@ impl DeliveryService {
     }
 
     /// The Merged move of `task` by its PR `m`, merged into the default branch.
-    async fn github_merge(
+    pub(super) async fn github_merge(
         &self,
         task: &Task,
         from: Option<DeliveryStage>,
