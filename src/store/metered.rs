@@ -2248,8 +2248,11 @@ impl Store for MeteredStore {
     }
 
     async fn engine_snapshot_counts(&self) -> StoreResult<Vec<super::RepoSnapshotCount>> {
-        self.timed("engine_snapshot_counts", self.inner.engine_snapshot_counts())
-            .await
+        self.timed(
+            "engine_snapshot_counts",
+            self.inner.engine_snapshot_counts(),
+        )
+        .await
     }
 
     async fn put_forge_credential(

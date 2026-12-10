@@ -310,8 +310,7 @@ mod tests {
             finished: 1,
             failed: 1,
         };
-        let back =
-            Event::from_outbox("EngineActivity", serde_json::to_value(&e).unwrap()).unwrap();
+        let back = Event::from_outbox("EngineActivity", serde_json::to_value(&e).unwrap()).unwrap();
         assert_eq!(back, e);
         assert_eq!(e.project_id(), None);
         assert_eq!(e.name(), "EngineActivity");

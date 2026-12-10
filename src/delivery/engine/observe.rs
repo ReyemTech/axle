@@ -572,10 +572,7 @@ impl Observer {
             return false;
         };
         let ok = result.is_ok();
-        let failure = result
-            .as_ref()
-            .err()
-            .map(|e| (e.class(), e.to_string()));
+        let failure = result.as_ref().err().map(|e| (e.class(), e.to_string()));
         let finished = match result {
             Ok(()) => {
                 self.store

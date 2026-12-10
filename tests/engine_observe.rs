@@ -1103,36 +1103,41 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
     );
 });
 
-store_matrix!(observer_records_ok_observation, |store: Arc<dyn Store>| async move {
-    use axle::store::ObserveOutcome;
-    let f = fx(store.clone());
-    f.forge.repos.lock().unwrap().insert(
-        "acme/web".into(),
-        Ok(vec![
-            snap("acme/web", 1, "a1", CrState::Open),
-            snap("acme/web", 2, "b2", CrState::Open),
-        ]),
-    );
-    *f.forge.truncated.lock().unwrap() = true;
-    enqueue_reconcile(&*store, "github.com", T0).await.unwrap();
-    // No project qualifies, so queue the repo directly.
-    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
-    assert_eq!(f.obs.drain(4, Duration::minutes(10)).await, (1, 0));
-    let rows = store.latest_engine_observations().await.unwrap();
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    let o = &rows[0];
-    assert_eq!(o.key, repo("acme/web").key(REPO_WORK));
-    assert_eq!(o.outcome, ObserveOutcome::Ok);
-    assert_eq!((o.prs_read, o.written), (2, 2));
-    assert!(o.truncated);
-    assert_eq!(o.reason, WorkReason::Nudge);
-    assert_eq!(o.attempt, 0);
-    assert_eq!(o.error_class, None);
-    assert_eq!(o.finished_at, f.clock_now());
-    assert!(o.duration_ms >= 0);
-});
+store_matrix!(
+    observer_records_ok_observation,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::ObserveOutcome;
+        let f = fx(store.clone());
+        f.forge.repos.lock().unwrap().insert(
+            "acme/web".into(),
+            Ok(vec![
+                snap("acme/web", 1, "a1", CrState::Open),
+                snap("acme/web", 2, "b2", CrState::Open),
+            ]),
+        );
+        *f.forge.truncated.lock().unwrap() = true;
+        enqueue_reconcile(&*store, "github.com", T0).await.unwrap();
+        // No project qualifies, so queue the repo directly.
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        assert_eq!(f.obs.drain(4, Duration::minutes(10)).await, (1, 0));
+        let rows = store.latest_engine_observations().await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let o = &rows[0];
+        assert_eq!(o.key, repo("acme/web").key(REPO_WORK));
+        assert_eq!(o.outcome, ObserveOutcome::Ok);
+        assert_eq!((o.prs_read, o.written), (2, 2));
+        assert!(o.truncated);
+        assert_eq!(o.reason, WorkReason::Nudge);
+        assert_eq!(o.attempt, 0);
+        assert_eq!(o.error_class, None);
+        assert_eq!(o.finished_at, f.clock_now());
+        assert!(o.duration_ms >= 0);
+    }
+);
 
-store_matrix!(observer_records_failed_observation, |store: Arc<dyn Store>| async move {
+store_matrix!(observer_records_failed_observation, |store: Arc<
+    dyn Store,
+>| async move {
     use axle::store::ObserveOutcome;
     let f = fx(store.clone());
     f.forge.repos.lock().unwrap().insert(
@@ -1172,31 +1177,34 @@ store_matrix!(observer_records_failed_observation, |store: Arc<dyn Store>| async
     assert_eq!(tally[0].count, 2);
 });
 
-store_matrix!(observer_logs_a_stopped_pass_with_its_progress, |store: Arc<
+store_matrix!(
+    observer_logs_a_stopped_pass_with_its_progress,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::ObserveOutcome;
+        let f = fx(store.clone());
+        f.forge.repos.lock().unwrap().insert(
+            "acme/web".into(),
+            Ok(vec![
+                snap("acme/web", 1, "a1", CrState::Open),
+                snap("acme/web", 2, "a2", CrState::Open),
+            ]),
+        );
+        *f.forge.stopped.lock().unwrap() = Some(ObserveError::BudgetCapped {
+            until: T0 + Duration::minutes(30),
+        });
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
+        let rows = store.latest_engine_observations().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].outcome, ObserveOutcome::Failed);
+        assert_eq!(rows[0].error_class.as_deref(), Some("budget_capped"));
+        assert_eq!((rows[0].prs_read, rows[0].written), (2, 2));
+    }
+);
+
+store_matrix!(observer_does_not_log_a_lost_lease, |store: Arc<
     dyn Store,
 >| async move {
-    use axle::store::ObserveOutcome;
-    let f = fx(store.clone());
-    f.forge.repos.lock().unwrap().insert(
-        "acme/web".into(),
-        Ok(vec![
-            snap("acme/web", 1, "a1", CrState::Open),
-            snap("acme/web", 2, "a2", CrState::Open),
-        ]),
-    );
-    *f.forge.stopped.lock().unwrap() = Some(ObserveError::BudgetCapped {
-        until: T0 + Duration::minutes(30),
-    });
-    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
-    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
-    let rows = store.latest_engine_observations().await.unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].outcome, ObserveOutcome::Failed);
-    assert_eq!(rows[0].error_class.as_deref(), Some("budget_capped"));
-    assert_eq!((rows[0].prs_read, rows[0].written), (2, 2));
-});
-
-store_matrix!(observer_does_not_log_a_lost_lease, |store: Arc<dyn Store>| async move {
     // A worker whose lease another worker took over finishes nothing and logs nothing; the
     // one holding the lease logs the item once.
     let f = fx(store.clone());
@@ -1210,7 +1218,12 @@ store_matrix!(observer_does_not_log_a_lost_lease, |store: Arc<dyn Store>| async 
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
     assert!(
         !store
-            .finish_engine_work(stale.id, stale.lease_token.unwrap(), axle::store::WorkEnd::Done, f.clock_now())
+            .finish_engine_work(
+                stale.id,
+                stale.lease_token.unwrap(),
+                axle::store::WorkEnd::Done,
+                f.clock_now()
+            )
             .await
             .unwrap()
     );

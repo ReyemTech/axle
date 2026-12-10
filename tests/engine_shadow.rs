@@ -300,7 +300,10 @@ async fn prune_once_uses_retention() {
     f.clock.advance(Duration::days(40));
     let pruned = engine.prune_once().await.unwrap();
     assert_eq!(pruned.snapshots, 1);
-    assert_eq!(pruned.observations, 1, "the observe log ages out with the rest");
+    assert_eq!(
+        pruned.observations, 1,
+        "the observe log ages out with the rest"
+    );
 
     let g = fx(
         &[
@@ -506,7 +509,10 @@ async fn shadow_attaches_runtime_and_notes_reconcile() {
     assert_eq!(b.credential, "env:AXL_GITHUB_TOKEN");
     assert!(!format!("{b:?}").contains("ghp_t"), "never token text");
     let g = b.shares.iter().find(|s| s.api == "graphql").unwrap();
-    assert_eq!((g.window_start, g.share, g.reserved), (Some(1000), Some(200), 0));
+    assert_eq!(
+        (g.window_start, g.share, g.reserved),
+        (Some(1000), Some(200), 0)
+    );
     // The window starts from the remaining GitHub reported after the first answer, so
     // that answer's cost is already outside it.
     assert!(g.spent < 200);

@@ -272,10 +272,7 @@ pg_scope_matrix!(
                 .unwrap()
                 .is_empty()
         );
-        let pruned = b
-            .prune_engine_log(T0, ENGINE_PRUNE_BATCH)
-            .await
-            .unwrap();
+        let pruned = b.prune_engine_log(T0, ENGINE_PRUNE_BATCH).await.unwrap();
         assert_eq!(pruned.observations, 0);
 
         assert_eq!(a.list_engine_work(10).await.unwrap().len(), 1);
