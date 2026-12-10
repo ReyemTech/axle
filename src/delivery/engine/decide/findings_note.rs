@@ -51,6 +51,23 @@ pub fn rule(s: &PrSnapshot) -> Decision {
             )
         })
         .collect();
+    // A thread list GitHub did not return in full does not show that nothing is open: say so, not
+    // "no open review feedback". What is visible still counts, and an item that shows up
+    // later changes the fingerprint, so it is a new decision.
+    let partial = if s.threads.complete {
+        ""
+    } else {
+        " (the thread list was not read in full)"
+    };
+    if threads.is_empty() && requests.is_empty() && !s.threads.complete {
+        return Decision::skip(
+            RuleId::FindingsNote,
+            format!(
+                "no open review feedback among the {} threads read; the thread list was not read in full",
+                s.threads.items.len()
+            ),
+        );
+    }
     if threads.is_empty() && requests.is_empty() {
         let settled = s.threads.items.len();
         return Decision::skip(
@@ -75,10 +92,11 @@ pub fn rule(s: &PrSnapshot) -> Decision {
         rule: RuleId::FindingsNote,
         idempotency_key: format!("findings_note:{}:{}", pr_label(s), fingerprint(ids)),
         reason: format!(
-            "open review feedback on PR #{}: {} open thread(s), {} change request(s)",
+            "open review feedback on PR #{}: {} open thread(s), {} change request(s){}",
             s.change.number,
             threads.len(),
-            requests.len()
+            requests.len(),
+            partial
         ),
         kind: ActionKind::NoteFindings {
             items,
@@ -140,6 +158,35 @@ mod tests {
             a.reason,
             "open review feedback on PR #7: 1 open thread(s), 0 change request(s)"
         );
+    }
+
+    #[test]
+    fn findings_note_says_when_the_thread_list_is_partial() {
+        let mut s = snapshot("aaaaaaaa1");
+        s.threads.complete = false;
+        s.threads.items = vec![thread("t1", "rev", true, false)];
+        assert_eq!(
+            rule(&s),
+            Decision::skip(
+                RuleId::FindingsNote,
+                "no open review feedback among the 1 threads read; the thread list was not read in full"
+            )
+        );
+        s.threads.items.push(thread("t2", "rev", false, false));
+        let Decision::Act(first) = rule(&s) else {
+            panic!("expected an action")
+        };
+        assert!(
+            first
+                .reason
+                .ends_with("(the thread list was not read in full)")
+        );
+        // Another open thread showing up later is a new decision.
+        s.threads.items.push(thread("t3", "rev", false, false));
+        let Decision::Act(second) = rule(&s) else {
+            panic!("expected an action")
+        };
+        assert_ne!(first.idempotency_key, second.idempotency_key);
     }
 
     #[test]
