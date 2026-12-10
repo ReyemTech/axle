@@ -1026,13 +1026,27 @@ impl DeliveryService {
             new_comments.clear();
         }
         // While the engine owns `findings_note` the cursors and findings are still recorded,
-        // but the note and the wake are the engine's. The engine does not read these cursors:
+        // but the note and the wake are the engine's (replies in existing threads aside,
+        // below). The engine does not read these cursors:
         // it decides from the open feedback in its own snapshot of the PR on every pass, and a
         // failed note is retried from its send ledger, so moving them on loses nothing; it
         // keeps a switch back to the poller from noting what the engine already noted.
         let note_it = self.poller_acts(task.project_id, "findings_note").await?;
         let own_replies = own_replies && note_it;
-        let note = (note_it && (!new_reviews.is_empty() || !new_comments.is_empty())).then(|| {
+        // The engine sees only each thread's first comment, so a reviewer's reply in an
+        // existing thread stays the poller's to note, whoever owns `findings_note`.
+        let (new_reviews, new_comments) = if note_it {
+            (new_reviews, new_comments)
+        } else {
+            (
+                Vec::new(),
+                new_comments
+                    .into_iter()
+                    .filter(|c| c.in_reply_to_id.is_some())
+                    .collect(),
+            )
+        };
+        let note = (!new_reviews.is_empty() || !new_comments.is_empty()).then(|| {
             let mut items: Vec<String> = new_reviews
                 .iter()
                 .map(|r| {

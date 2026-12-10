@@ -339,6 +339,31 @@ async fn poller_skips_findings_note() {
 }
 
 #[tokio::test]
+async fn poller_still_notes_a_reply_in_an_existing_thread() {
+    // The engine reads only each thread's first comment: a reviewer's reply in an existing
+    // thread is noted by the poller even while the engine owns `findings_note`; a new
+    // thread is the engine's.
+    for mode in MODES {
+        let f = fx(mode, &["findings_note"]).await;
+        let t = f.linked().await;
+        f.open_pr(HEAD, "success", vec![unreviewed(HEAD)]);
+        f.stub.get(
+            "/repos/acme/web/pulls/12/comments?sort=created&direction=desc&per_page=100",
+            vec![StubResponse::ok(json!([{
+                "id": 502, "user": { "login": "bob" }, "body": "still not renamed",
+                "path": "src/a.rs", "line": 3, "in_reply_to_id": 501
+            }]))],
+        );
+        f.cycles(3).await;
+        assert_eq!(
+            f.notes(&t, "New review comments on PR #12").await,
+            1,
+            "{mode:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn poller_skips_review_request() {
     for mode in MODES {
         let f = fx(mode, &["review_round"]).await;
