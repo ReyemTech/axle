@@ -142,6 +142,19 @@ impl PostgresStore {
     }
 
     pub(super) async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
+        self.delivery_rows(None).await
+    }
+
+    pub(super) async fn delivery_settled(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<InFlight>> {
+        self.delivery_rows(Some(since)).await
+    }
+
+    /// In flight (`settled: None`), or settled since a time: `done`, or at the project's
+    /// last stage, and updated at or after it.
+    async fn delivery_rows(&self, settled: Option<OffsetDateTime>) -> StoreResult<Vec<InFlight>> {
         let mut conn = self.db.read().await?;
         let rows = sqlx::query(
             "SELECT t.id AS id, p.url AS url,
@@ -152,10 +165,13 @@ impl PostgresStore {
                FROM tasks t
                JOIN task_prs p ON p.task_id = t.id
                JOIN project_delivery d ON d.project_id = t.project_id
-              WHERE t.status NOT IN ('done', 'cancelled')
+              WHERE (CASE WHEN $1::timestamptz IS NULL
+                          THEN t.status NOT IN ('done', 'cancelled')
+                          ELSE t.status <> 'cancelled' AND t.updated_at >= $1 END)
                 AND p.number IS NOT NULL
                 AND d.stages <> '[]'::jsonb AND d.github_enabled AND d.repo IS NOT NULL",
         )
+        .bind(settled)
         .fetch_all(&mut *conn)
         .await?;
         let mut out = Vec::new();
@@ -188,7 +204,12 @@ impl PostgresStore {
             let Some(last) = delivery.last_stage() else {
                 continue;
             };
-            if task.delivery_stage.is_some_and(|s| s >= last) {
+            let at_last = task.delivery_stage.is_some_and(|s| s >= last);
+            let keep = match settled {
+                None => !at_last,
+                Some(_) => at_last || task.status == crate::domain::TaskStatus::Done,
+            };
+            if !keep {
                 continue;
             }
             out.push(InFlight {
