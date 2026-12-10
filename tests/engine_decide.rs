@@ -299,7 +299,10 @@ async fn old_note_in(
         from: Actor::Human,
         to: Address::Task(task),
         subject: Some(subject.into()),
-        body: format!("{subject}: build\n\nChecks: https://github.com/{repo}/pull/{number}/checks"),
+        body: format!(
+            "{subject}: build\n\nChecks: https://github.com/{repo}/pull/{number}/checks\n\n\
+             Head: aaaaaaaa1"
+        ),
         importance: Importance::High,
         task_id: Some(task),
         reply_to: None,
@@ -352,7 +355,7 @@ store_matrix!(pass_records_ci_note_for_linked_failing_pr, |store: Arc<
     assert!(
         diffs[0]
             .old_reason
-            .starts_with("no \"CI failing on PR #9\" note since")
+            .starts_with("no \"CI failing on PR #9\" note for head aaaaaaa since")
     );
 });
 
@@ -506,5 +509,42 @@ store_matrix!(
                 .unwrap()
                 .is_empty()
         );
+    }
+);
+
+store_matrix!(
+    pass_closes_a_comparison_whose_head_moved_inside_the_window,
+    |store: Arc<dyn Store>| async move {
+        // CI failed on head aaaa (the engine decided to note it), then head bbbb arrived
+        // within the window. The per-PR pass only reads bbbb now; the aaaa comparison is still
+        // closed once its window runs out.
+        let clock = Arc::new(TestClock::new(T0));
+        linked(&store, &clock).await;
+        store_snapshot(&store, &snapshot("failing")).await;
+        pass(&store, &clock).run().await;
+        let ci_for = |store: Arc<dyn Store>, head: &'static str| async move {
+            store
+                .list_shadow_diffs(&ShadowDiffFilter {
+                    rule: Some("ci_note".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|d| d.head_sha == head)
+                .collect::<Vec<_>>()
+        };
+        assert!(ci_for(store.clone(), "aaaaaaaa1").await.is_empty());
+        clock.advance(Duration::minutes(5));
+        let mut moved = snapshot("passing");
+        moved.change.head_sha = "bbbbbbbb2".into();
+        store_snapshot(&store, &moved).await;
+        pass(&store, &clock).run().await;
+        assert!(ci_for(store.clone(), "aaaaaaaa1").await.is_empty());
+        clock.advance(SHADOW_WINDOW);
+        pass(&store, &clock).run().await;
+        let old = ci_for(store.clone(), "aaaaaaaa1").await;
+        assert_eq!(old.len(), 1, "{old:?}");
+        assert_eq!(old[0].verdict, ShadowVerdict::EngineOnly);
     }
 );

@@ -20,7 +20,8 @@ use crate::delivery::github::poller::LogSink;
 use crate::delivery::links::RepoRef;
 use crate::domain::{MessageKind, TaskPr};
 use crate::store::{
-    EngineActionFilter, EngineMark, InFlight, PrKey, ShadowDiffWrite, Store, StoreResult,
+    ENGINE_LIST_MAX, EngineActionFilter, EngineMark, InFlight, PrKey, ShadowDiffFilter,
+    ShadowDiffWrite, Store, StoreResult,
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -129,7 +130,127 @@ impl RulePass {
                 )),
             }
         }
+        match self.sweep(&mut report).await {
+            Ok(()) => {}
+            Err(e) => (self.log)(format!("engine: rule pass: sweep: {e}")),
+        }
         report
+    }
+
+    /// Closes the comparisons the per-PR pass no longer reaches: a (PR, head, rule) whose
+    /// head was replaced, or whose task left the in-flight set, inside the window. Each
+    /// recent decision group (the newest `ENGINE_LIST_MAX` rows) without a shadow diff is
+    /// compared once its window ran out, against the task's notes and its PR row as they are
+    /// now (a note or mark the old poller wrote for that head is still there).
+    async fn sweep(&self, report: &mut PassReport) -> StoreResult<()> {
+        use std::collections::{HashMap, HashSet};
+        let now = self.clock.now();
+        let rows = self
+            .store
+            .list_engine_actions(&EngineActionFilter {
+                limit: ENGINE_LIST_MAX,
+                ..EngineActionFilter::default()
+            })
+            .await?;
+        let diffs: HashSet<(PrKey, String, String, Option<Uuid>)> = self
+            .store
+            .list_shadow_diffs(&ShadowDiffFilter {
+                limit: ENGINE_LIST_MAX,
+                ..ShadowDiffFilter::default()
+            })
+            .await?
+            .into_iter()
+            .map(|d| (d.key, d.head_sha, d.rule, d.task_id))
+            .collect();
+        type Group = (PrKey, String, String, Uuid);
+        let mut groups: HashMap<Group, Vec<_>> = HashMap::new();
+        for r in rows {
+            let Some(task) = r.task_id else { continue };
+            if r.key.host != self.host {
+                continue;
+            }
+            groups
+                .entry((r.key.clone(), r.head_sha.clone(), r.rule.clone(), task))
+                .or_default()
+                .push(r);
+        }
+        let mut notes_of: HashMap<Uuid, Vec<NoteSeen>> = HashMap::new();
+        for ((key, head, rule, task), rows) in groups {
+            if diffs.contains(&(key.clone(), head.clone(), rule.clone(), Some(task))) {
+                continue;
+            }
+            let Some(rule) = RULES.iter().copied().find(|r| r.as_str() == rule) else {
+                continue;
+            };
+            let Some(e) = engine_side(&rows) else {
+                continue;
+            };
+            // Only a window that ran out: a live one is the per-PR pass's.
+            if now < e.acted_at.unwrap_or(e.first_seen) + SHADOW_WINDOW {
+                continue;
+            }
+            let task_id = crate::domain::TaskId::from(task);
+            let Some(pr) = self
+                .store
+                .task_prs(&[task_id])
+                .await?
+                .into_iter()
+                .find(|p| {
+                    p.number == Some(key.number)
+                        && RepoRef::parse(&p.repo).is_some_and(|r| r.to_string() == key.repo_path)
+                })
+            else {
+                continue;
+            };
+            if let std::collections::hash_map::Entry::Vacant(slot) = notes_of.entry(task) {
+                let notes = self
+                    .store
+                    .task_thread(task_id)
+                    .await?
+                    .into_iter()
+                    .filter(|m| m.kind == MessageKind::System)
+                    .filter_map(|m| {
+                        m.subject.map(|subject| NoteSeen {
+                            subject,
+                            body: m.body,
+                            at: m.created_at,
+                        })
+                    })
+                    .collect();
+                slot.insert(notes);
+            }
+            let notes = &notes_of[&task];
+            let o = old_side(
+                rule,
+                &pr.repo,
+                key.number,
+                &pr.review_marks,
+                notes,
+                &head,
+                e.first_seen - SHADOW_WINDOW,
+            );
+            let Some(v) = verdict(&e, &o, now) else {
+                continue;
+            };
+            self.store
+                .upsert_shadow_diff(&ShadowDiffWrite {
+                    key: &key,
+                    head_sha: &head,
+                    rule: rule.as_str(),
+                    task_id: Some(task),
+                    verdict: v,
+                    engine_decision: e.decision,
+                    engine_reason: &e.reason,
+                    old_reason: &o.reason,
+                    engine_kind: e.kind.as_deref(),
+                    old_kind: o.kind,
+                    engine_action_id: e.action_id,
+                    now,
+                })
+                .await?;
+            report.diffs += 1;
+        }
+        Ok(())
     }
 
     async fn one(&self, f: &InFlight, report: &mut PassReport) -> StoreResult<()> {
