@@ -1819,3 +1819,36 @@ async fn listed_files_are_carried_for_the_same_head_only() {
         .collect();
     assert_eq!(paths, vec!["src/other.rs"]);
 }
+
+/// Renames name two paths each: 151 of them pass `MAX_PR_FILES` paths, so the list keeps
+/// 150 and is marked incomplete.
+#[tokio::test]
+async fn rename_heavy_pr_is_cut_by_paths() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    let renames: Vec<Value> = (0..151)
+        .map(|i| {
+            let mut f = file(&format!("new{i}"), Some("+x"));
+            f["status"] = json!("renamed");
+            f["previous_filename"] = json!(format!("old{i}"));
+            f
+        })
+        .collect();
+    stub.get(&files_path(7, 1), vec![StubResponse::ok(json!(renames))]);
+    pr_head(&stub, 7, "aaa");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f
+        .observe_repo(&forge_repo(&stub), &KnownHeads::new())
+        .await
+        .unwrap();
+    let c = &obs.snapshots[0].change;
+    assert_eq!(c.files.len(), 150);
+    assert!(!c.files_complete);
+    let (names, truncated) = axle::delivery::engine::project::files_of(&obs.snapshots[0]);
+    assert_eq!(names.len(), axle::store::MAX_PR_FILES);
+    assert!(truncated);
+}

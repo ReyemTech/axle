@@ -1011,3 +1011,33 @@ store_matrix!(
         assert_eq!(f.pr().await.head_sha.as_deref(), Some("aaaa1111"));
     }
 );
+
+// A PR observed before it was linked, then read alone (a webhook hint) at the same head:
+// the re-read is stored again (a newer `taken_at`), so it is projected onto the new
+// link's row although nothing in it changed.
+store_matrix!(
+    unchanged_snapshot_is_projected_after_a_late_link,
+    |store| async move {
+        let f = fx(store).await;
+        let t = f.unlinked_task("late").await;
+        let forge = Arc::new(ScriptedForge::default());
+        *forge.open.lock().unwrap() = vec![snap(50, "llll")];
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+        f.delivery
+            .link_pr(Caller::Human, t, "https://github.com/acme/web/pull/50")
+            .await
+            .unwrap();
+        axle::delivery::engine::hints::enqueue_hints(
+            &*f.store,
+            &repo(),
+            &[axle::delivery::engine::webhook::WebhookHint::Pr(50)],
+            f.clock.now(),
+        )
+        .await
+        .unwrap();
+        obs.drain(2, Duration::minutes(10)).await;
+        let row = &f.store.task_prs(&[t]).await.unwrap()[0];
+        assert_eq!(row.head_sha.as_deref(), Some("llll"));
+    }
+);

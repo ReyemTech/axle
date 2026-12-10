@@ -175,7 +175,6 @@ impl GithubForge {
     async fn read_files(&self, r: &RepoRef, number: i64) -> Result<FilesRead, ObserveError> {
         let mut digests = Vec::new();
         let mut files: Vec<ChangedFile> = Vec::new();
-        let mut listed = 0;
         // Paths `files` names (a rename names two), at most `MAX_PR_FILES`.
         let mut names = 0;
         let mut full = false;
@@ -186,7 +185,6 @@ impl GithubForge {
                 r.owner, r.name
             );
             let (got, next): (Vec<PrFile>, _) = self.transport.rest_get(r, &path).await?;
-            listed += got.len();
             digests.extend(got.iter().map(|f| {
                 patch::file_digest(&FilePatch {
                     filename: &f.filename,
@@ -216,7 +214,7 @@ impl GithubForge {
                 None => {
                     return Ok(FilesRead {
                         hash: patch::patch_hash(&digests),
-                        complete: listed == files.len(),
+                        complete: !full,
                         files,
                     });
                 }
