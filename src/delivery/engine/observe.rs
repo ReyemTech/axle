@@ -332,94 +332,98 @@ impl Observer {
                         report.written += 1;
                     }
                 }
-                // The fallback match links unreported PRs before the linked set is read, so
-                // a PR linked now is observed in this same item.
-                self.link_recent(&repo).await;
-                let repo_norm = norm(&repo.path);
-                let mut wanted: Vec<i64> = Vec::new();
-                let mut linked: Vec<InFlight> = self
-                    .store
-                    .delivery_in_flight()
-                    .await
-                    .map_err(ItemError::Store)?;
-                // Tasks that just left the in-flight set: their merge is still compared.
-                linked.extend(
-                    self.store
-                        .delivery_settled(self.clock.now() - SETTLED_FOLLOW)
+                // What is stored is projected whether the rest of the item succeeds or
+                // fails (a linked read, a store error after the upserts): the retry finds
+                // these heads already stored and would not project them again.
+                let rest: Result<(), ItemError> = async {
+                    // The fallback match links unreported PRs before the linked set is read, so
+                    // a PR linked now is observed in this same item.
+                    self.link_recent(&repo).await;
+                    let repo_norm = norm(&repo.path);
+                    let mut wanted: Vec<i64> = Vec::new();
+                    let mut linked: Vec<InFlight> = self
+                        .store
+                        .delivery_in_flight()
                         .await
-                        .map_err(ItemError::Store)?,
-                );
-                for f in &linked {
-                    let Some(n) = f.pr.number else { continue };
-                    if norm(&f.pr.repo) != repo_norm || open.contains(&n) || wanted.contains(&n) {
-                        continue;
+                        .map_err(ItemError::Store)?;
+                    // Tasks that just left the in-flight set: their merge is still compared.
+                    linked.extend(
+                        self.store
+                            .delivery_settled(self.clock.now() - SETTLED_FOLLOW)
+                            .await
+                            .map_err(ItemError::Store)?,
+                    );
+                    for f in &linked {
+                        let Some(n) = f.pr.number else { continue };
+                        if norm(&f.pr.repo) != repo_norm || open.contains(&n) || wanted.contains(&n)
+                        {
+                            continue;
+                        }
+                        let done = stored.iter().find(|s| s.key.number == n).is_some_and(|s| {
+                            s.state == CrState::Merged.as_str()
+                                || s.state == CrState::Closed.as_str()
+                        });
+                        if !done {
+                            wanted.push(n);
+                        }
                     }
-                    let done = stored.iter().find(|s| s.key.number == n).is_some_and(|s| {
-                        s.state == CrState::Merged.as_str() || s.state == CrState::Closed.as_str()
-                    });
-                    if !done {
-                        wanted.push(n);
-                    }
-                }
-                for n in wanted {
-                    let known = stored.iter().find(|s| s.key.number == n).map(known_of);
-                    report.observed_one += 1;
-                    match self.forge.observe_one(&repo, n, known.as_ref()).await {
-                        Ok(Some(mut s)) => {
-                            report.read += 1;
-                            self.extend(std::slice::from_mut(&mut s)).await;
-                            if self.upsert(&s).await? {
-                                report.written += 1;
+                    for n in wanted {
+                        let known = stored.iter().find(|s| s.key.number == n).map(known_of);
+                        report.observed_one += 1;
+                        match self.forge.observe_one(&repo, n, known.as_ref()).await {
+                            Ok(Some(mut s)) => {
+                                report.read += 1;
+                                self.extend(std::slice::from_mut(&mut s)).await;
+                                if self.upsert(&s).await? {
+                                    report.written += 1;
+                                }
+                                snaps.push(s);
                             }
-                            snaps.push(s);
-                        }
-                        Ok(None) => {}
-                        Err(ObserveError::NotFound) => {
-                            report.linked_missing += 1;
-                            (self.log)(format!(
-                                "engine: observe {}/{}: linked PR #{n} not found, skipped",
-                                repo.host, repo.path
-                            ));
-                        }
-                        Err(e) => {
-                            // What is stored is projected before the item fails, so the
-                            // retry (which finds these heads already stored) loses nothing.
-                            self.project_all(&repo, &snaps, &stored).await;
-                            return Err(ItemError::Observe(e));
+                            Ok(None) => {}
+                            Err(ObserveError::NotFound) => {
+                                report.linked_missing += 1;
+                                (self.log)(format!(
+                                    "engine: observe {}/{}: linked PR #{n} not found, skipped",
+                                    repo.host, repo.path
+                                ));
+                            }
+                            Err(e) => return Err(ItemError::Observe(e)),
                         }
                     }
-                }
-                let linked: Vec<&InFlight> = linked
-                    .iter()
-                    .filter(|f| norm(&f.pr.repo) == repo_norm)
-                    .collect();
-                // PRs observed in this item are already stored; only a changed delivery
-                // view is written again. The release side is extra: a failed read (a missing
-                // Contents or Deployments permission, a limit) is logged and recorded on the
-                // PR's delivery view per source, keeps what was read, and never fails the item.
-                let before: Vec<Option<DeliveryView>> =
-                    snaps.iter().map(|s| s.delivery.clone()).collect();
-                let mut refreshed = self
-                    .refresh_delivery(&repo, &linked, &mut snaps, &stored)
-                    .await;
-                self.extend(&mut refreshed).await;
-                let changed = snaps
-                    .iter()
-                    .zip(&before)
-                    .filter(|(s, b)| s.delivery != **b)
-                    .map(|(s, _)| s);
-                for s in changed {
-                    if self.upsert(s).await? {
-                        report.written += 1;
+                    let linked: Vec<&InFlight> = linked
+                        .iter()
+                        .filter(|f| norm(&f.pr.repo) == repo_norm)
+                        .collect();
+                    // PRs observed in this item are already stored; only a changed delivery
+                    // view is written again. The release side is extra: a failed read (a missing
+                    // Contents or Deployments permission, a limit) is logged and recorded on the
+                    // PR's delivery view per source, keeps what was read, and never fails the item.
+                    let before: Vec<Option<DeliveryView>> =
+                        snaps.iter().map(|s| s.delivery.clone()).collect();
+                    let mut refreshed = self
+                        .refresh_delivery(&repo, &linked, &mut snaps, &stored)
+                        .await;
+                    self.extend(&mut refreshed).await;
+                    let changed = snaps
+                        .iter()
+                        .zip(&before)
+                        .filter(|(s, b)| s.delivery != **b)
+                        .map(|(s, _)| s);
+                    for s in changed {
+                        if self.upsert(s).await? {
+                            report.written += 1;
+                        }
                     }
-                }
-                for s in &refreshed {
-                    if self.upsert(s).await? {
-                        report.written += 1;
+                    for s in &refreshed {
+                        if self.upsert(s).await? {
+                            report.written += 1;
+                        }
                     }
+                    Ok(())
                 }
+                .await;
                 self.project_all(&repo, &snaps, &stored).await;
-                return Ok(());
+                return rest;
             }
         }
         self.extend(&mut snaps).await;

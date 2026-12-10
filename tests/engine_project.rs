@@ -925,3 +925,25 @@ store_matrix!(
         assert_eq!(live.len(), 1, "{live:?}");
     }
 );
+
+store_matrix!(
+    a_store_error_after_the_upserts_still_projects,
+    |store| async move {
+        use common::pausing_store::PausingStore;
+        let ps = PausingStore::new(store);
+        let f = fx(ps.clone()).await;
+        // PR 9 is read and stored with the repository; reading the linked set then fails.
+        // The stored snapshot reaches the row all the same: a retry finds its head stored
+        // and would not project it again.
+        let forge = Arc::new(ScriptedForge::default());
+        *forge.open.lock().unwrap() = vec![snap(9, "aaaa1111")];
+        let obs = f.observer(forge, EngineHandle::new());
+        ps.fail_once("delivery_in_flight");
+        f.drain(&obs).await;
+        assert!(
+            ps.calls("delivery_in_flight") >= 1,
+            "the linked set was read"
+        );
+        assert_eq!(f.pr().await.head_sha.as_deref(), Some("aaaa1111"));
+    }
+);
