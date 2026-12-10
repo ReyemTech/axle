@@ -240,6 +240,7 @@ pub(crate) mod tests {
                 commits_complete: true,
                 files: vec![],
                 files_complete: true,
+                files_listed: false,
                 patch_hash: Some("hash-1".into()),
                 patch_failed_at: None,
                 merge_commit_sha: None,

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use time::OffsetDateTime;
 
-use super::model::{DeploymentSeen, ForgeKind, ForgeRepo, PrSnapshot, ReleaseSeen};
+use super::model::{ChangedFile, DeploymentSeen, ForgeKind, ForgeRepo, PrSnapshot, ReleaseSeen};
 
 /// What the engine already holds for a change request, so the adapter can skip the patch
 /// fetch when neither the head nor the target branch has changed.
@@ -20,6 +20,18 @@ pub struct KnownHead {
     /// unknown by nature. A failed hash is carried only until it is `PATCH_RETRY_AFTER`
     /// old, then the files are read again.
     pub patch_failed_at: Option<OffsetDateTime>,
+    /// The forge's file list read for this head and target (`ChangeRequest::files_listed`);
+    /// `None` when the stored snapshot holds none. An open change request without one reads
+    /// its files again.
+    pub files: Option<ListedFiles>,
+}
+
+/// A change request's files as the forge listed them for one head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedFiles {
+    pub files: Vec<ChangedFile>,
+    /// The list holds every file; `false` when it was cut at `MAX_PR_FILES`.
+    pub complete: bool,
 }
 
 /// Known heads by change request number.

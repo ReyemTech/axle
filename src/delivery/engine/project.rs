@@ -164,15 +164,17 @@ pub fn review_facts(s: &PrSnapshot, reviewer: &dyn ReviewService) -> ReviewFacts
     }
 }
 
-/// The paths `s` changes (a renamed file names its old path too), and whether the list is
-/// cut short.
+/// The paths `s` changes (a renamed file names its old path too), at most `MAX_PR_FILES`
+/// of them as the old poller kept, and whether the list is cut short.
 pub fn files_of(s: &PrSnapshot) -> (Vec<String>, bool) {
     let mut names = Vec::new();
     for f in &s.change.files {
         names.push(f.path.clone());
         names.extend(f.previous_path.clone());
     }
-    (names, !s.change.files_complete)
+    let cut = names.len() > crate::store::MAX_PR_FILES;
+    names.truncate(crate::store::MAX_PR_FILES);
+    (names, cut || !s.change.files_complete)
 }
 
 impl Projector {

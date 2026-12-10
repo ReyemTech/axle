@@ -9,7 +9,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::forge::{
-    Capabilities, Forge, KnownHead, KnownHeads, ObserveError, ReleaseList, RepoObservation,
+    Capabilities, Forge, KnownHead, KnownHeads, ListedFiles, ObserveError, ReleaseList,
+    RepoObservation,
 };
 use super::model::{
     ChangedFile, DeployState, DeploymentSeen, ForgeKind, ForgeRepo, PrSnapshot, ReleaseSeen,
@@ -115,6 +116,16 @@ pub const PATCH_RETRY_AFTER: time::Duration = time::Duration::minutes(10);
 /// Pages of a pull request's files read before the patch is called unknown (3 000 files).
 const MAX_FILE_PAGES: u32 = 30;
 
+/// One read of a pull request's files.
+struct FilesRead {
+    /// `None` when a file's patch is unknown or the list ran past `MAX_FILE_PAGES`.
+    hash: Option<String>,
+    /// The first `MAX_PR_FILES` files, renames with their old path.
+    files: Vec<ChangedFile>,
+    /// `files` is every file the PR changes.
+    complete: bool,
+}
+
 /// The part of `GET /repos/{o}/{r}/pulls/{n}` the head check reads.
 #[derive(Deserialize)]
 struct PrHead {
@@ -139,38 +150,31 @@ impl GithubForge {
     }
 
     /// The patch hash of `number` at `head_sha` against `target_branch`, read from its
-    /// files, with the files as GitHub lists them (renames with their old path, at most
-    /// `MAX_PR_FILES`; `None` when the list is longer). The hash is `None` when any file's
-    /// patch is unknown, the list is longer than we read, or the head or target branch is no
-    /// longer the snapshot's once the files are read (a push or retarget before or during the
-    /// read would hash another patch).
+    /// files, with the files as GitHub lists them (renames with their old path, cut at
+    /// `MAX_PR_FILES`). The hash is `None` when any file's patch is unknown or the list is
+    /// longer than we read. `None` in all when the head or target branch is no longer the
+    /// snapshot's once the files are read (a push or retarget before or during the read
+    /// lists another head's files).
     async fn fetch_patch_hash(
         &self,
         r: &RepoRef,
         number: i64,
         head_sha: &str,
         target_branch: &str,
-    ) -> Result<(Option<String>, Option<Vec<ChangedFile>>), ObserveError> {
-        let (hash, files) = self.read_files(r, number).await?;
-        // An unknown patch leaves nothing to verify (and costs no further request).
-        if hash.is_none() {
-            return Ok((None, files));
-        }
+    ) -> Result<Option<FilesRead>, ObserveError> {
+        let read = self.read_files(r, number).await?;
         let path = format!("/repos/{}/{}/pulls/{number}", r.owner, r.name);
         let (pr, _): (PrHead, _) = self.transport.rest_get(r, &path).await?;
         let same = pr.head.sha == head_sha && pr.base.name == target_branch;
-        Ok(if same { (hash, files) } else { (None, None) })
+        Ok(same.then_some(read))
     }
 
-    /// The patch hash of `number`'s files as GitHub lists them now, and the files (`None`
-    /// past `MAX_PR_FILES`).
-    async fn read_files(
-        &self,
-        r: &RepoRef,
-        number: i64,
-    ) -> Result<(Option<String>, Option<Vec<ChangedFile>>), ObserveError> {
+    /// The patch hash of `number`'s files as GitHub lists them now, and the first
+    /// `MAX_PR_FILES` of the files (`complete` when that is all of them).
+    async fn read_files(&self, r: &RepoRef, number: i64) -> Result<FilesRead, ObserveError> {
         let mut digests = Vec::new();
         let mut files: Vec<ChangedFile> = Vec::new();
+        let mut listed = 0;
         let mut page = 1;
         for _ in 0..MAX_FILE_PAGES {
             let path = format!(
@@ -178,6 +182,7 @@ impl GithubForge {
                 r.owner, r.name
             );
             let (got, next): (Vec<PrFile>, _) = self.transport.rest_get(r, &path).await?;
+            listed += got.len();
             digests.extend(got.iter().map(|f| {
                 patch::file_digest(&FilePatch {
                     filename: &f.filename,
@@ -186,7 +191,8 @@ impl GithubForge {
                     patch: f.patch.as_deref(),
                 })
             }));
-            files.extend(got.into_iter().map(|f| ChangedFile {
+            let room = MAX_PR_FILES.saturating_sub(files.len());
+            files.extend(got.into_iter().take(room).map(|f| ChangedFile {
                 path: f.filename,
                 additions: 0,
                 deletions: 0,
@@ -196,27 +202,39 @@ impl GithubForge {
             match next {
                 Some(n) => page = n,
                 None => {
-                    let listed = (files.len() <= MAX_PR_FILES).then_some(files);
-                    return Ok((patch::patch_hash(&digests), listed));
+                    return Ok(FilesRead {
+                        hash: patch::patch_hash(&digests),
+                        complete: listed == files.len(),
+                        files,
+                    });
                 }
             }
         }
-        Ok((None, None))
+        Ok(FilesRead {
+            hash: None,
+            files,
+            complete: false,
+        })
     }
 
     /// A PR whose head and target branch are the recorded ones carries the recorded patch
-    /// hash. An open PR whose head moved or that was retargeted (or was never recorded)
-    /// reads its files; a closed or merged one leaves the hash unknown, since the recorded
-    /// hash describes another patch. A files read that fails for this PR alone (`NotFound`,
-    /// `Transient`, `Query`, `Decode`) leaves the hash unknown and records when it failed
-    /// (`patch_failed_at`), so one bad PR does not stall its repository; a limit, the budget
-    /// or a credential error fails the snapshot. A recorded failure is carried for
-    /// `PATCH_RETRY_AFTER`, then an open PR reads its files again, so a hash lost to a
-    /// transient error comes back once the forge recovers. A hash unknown by nature (a
-    /// missing patch, too many files) records no failure and is carried like a read one.
-    /// The base SHA is not compared: it is the target branch's tip, which moves on every
-    /// merge into it without changing the PR's merge-base diff, so comparing it would
-    /// re-read every open PR's files after each merge.
+    /// hash and file list. An open PR whose head moved or that was retargeted (or was never
+    /// recorded, or recorded without its file list) reads its files; a closed or merged one
+    /// leaves the hash unknown, since the recorded hash describes another patch. A files read
+    /// that fails for this PR alone (`NotFound`, `Transient`, `Query`, `Decode`) leaves the
+    /// hash unknown and records when it failed (`patch_failed_at`), so one bad PR does not
+    /// stall its repository; a limit, the budget or a credential error fails the snapshot. A
+    /// recorded failure is carried for `PATCH_RETRY_AFTER`, then an open PR reads its files
+    /// again, so a hash lost to a transient error comes back once the forge recovers. A hash
+    /// unknown by nature (a missing patch, too many files) records no failure and is carried
+    /// like a read one. The base SHA is not compared: it is the target branch's tip, which
+    /// moves on every merge into it without changing the PR's merge-base diff, so comparing
+    /// it would re-read every open PR's files after each merge.
+    ///
+    /// The file list read (or carried) replaces the query's first page in the snapshot,
+    /// marked `files_listed`, so a later observation at the same head carries it whole: a
+    /// PR linked to a task after it was first seen still reserves every file, renames with
+    /// their old path.
     async fn snapshot(
         &self,
         r: &RepoRef,
@@ -233,19 +251,27 @@ impl GithubForge {
         let open = pr.state == "OPEN";
         let carried = recorded.filter(|k| match (&k.patch_hash, k.patch_failed_at) {
             (None, Some(failed)) => !open || now - failed < PATCH_RETRY_AFTER,
-            _ => true,
+            _ => !open || k.files.is_some(),
         });
         let (hash, failed_at, files) = match carried {
             Some(k) => (
                 k.patch_hash.clone(),
                 k.patch_failed_at.filter(|_| k.patch_hash.is_none()),
-                None,
+                k.files.clone(),
             ),
             None if open => match self
                 .fetch_patch_hash(r, pr.number, &pr.head_ref_oid, &pr.base_ref_name)
                 .await
             {
-                Ok((hash, files)) => (hash, None, files),
+                Ok(Some(read)) => (
+                    read.hash,
+                    None,
+                    Some(ListedFiles {
+                        files: read.files,
+                        complete: read.complete,
+                    }),
+                ),
+                Ok(None) => (None, None, None),
                 Err(
                     ObserveError::NotFound
                     | ObserveError::Transient(_)
@@ -265,10 +291,11 @@ impl GithubForge {
             &self.transport.served_by(r),
         );
         snap.change.patch_failed_at = failed_at;
-        // The full list (renames with their old path) replaces the query's first page.
-        if let Some(files) = files {
-            snap.change.files_complete = true;
-            snap.change.files = files;
+        // The listed files (renames with their old path) replace the query's first page.
+        if let Some(listed) = files {
+            snap.change.files = listed.files;
+            snap.change.files_complete = listed.complete;
+            snap.change.files_listed = true;
         }
         Ok(snap)
     }

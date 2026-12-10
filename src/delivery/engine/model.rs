@@ -125,6 +125,11 @@ pub struct ChangeRequest {
     pub commits_complete: bool,
     pub files: Vec<ChangedFile>,
     pub files_complete: bool,
+    /// `files` is the forge's own per-file list read for this head and target (a renamed
+    /// file with its old path, cut at `MAX_PR_FILES`), not the query's first page. The next
+    /// observation of the same head and target carries it instead of reading it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_listed: bool,
     pub patch_hash: Option<String>,
     /// When reading this head's patch last failed (a transient or per-PR error, not a patch
     /// unknown by nature such as a missing or truncated file list). Set only while
@@ -421,6 +426,7 @@ mod tests {
                     change: "modified".into(),
                 }],
                 files_complete: true,
+                files_listed: false,
                 patch_hash: Some("deadbeef".into()),
                 patch_failed_at: None,
                 merge_commit_sha: Some("ccc".into()),

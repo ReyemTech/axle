@@ -13,7 +13,7 @@ use time::format_description::well_known::Rfc3339;
 use super::compare::SETTLED_FOLLOW;
 use super::decide::auto_complete::{Landed, landing_commit, parent_chain};
 use super::extend::{EXTENSION_TIMEOUT, ObserverExtensions, apply};
-use super::forge::{Forge, KnownHead, KnownHeads, ObserveError, ReleaseList};
+use super::forge::{Forge, KnownHead, KnownHeads, ListedFiles, ObserveError, ReleaseList};
 use super::log::LogSink;
 use super::model::{CrState, DeliveryView, DeployState, PrSnapshot};
 use super::queue::{WORK_LEASE, retry_at, work_target};
@@ -93,7 +93,27 @@ fn known_of(s: &crate::store::StoredSnapshot) -> KnownHead {
             .pointer("/change/patch_failed_at")
             .and_then(|v| v.as_str())
             .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok()),
+        files: listed_files(s),
     }
+}
+
+/// The forge's file list `s` holds for its own head (`ChangeRequest::files_listed`); `None`
+/// when it holds only a query's first page, or names another head than the row's.
+fn listed_files(s: &crate::store::StoredSnapshot) -> Option<ListedFiles> {
+    let change = s.snapshot.get("change")?;
+    let listed = change
+        .get("files_listed")
+        .and_then(serde_json::Value::as_bool);
+    let head = change.get("head_sha").and_then(serde_json::Value::as_str);
+    if listed != Some(true) || head != Some(s.head_sha.as_str()) {
+        return None;
+    }
+    let files = serde_json::from_value(change.get("files")?.clone()).ok()?;
+    let complete = change
+        .get("files_complete")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Some(ListedFiles { files, complete })
 }
 
 impl Observer {
@@ -876,5 +896,73 @@ mod containment_tests {
         );
         // Waiting on an open parent with no stage commit: nothing to compare yet.
         assert_eq!(containment_commit(None, Err("follows".into()), at), None);
+    }
+}
+
+#[cfg(test)]
+mod known_tests {
+    use serde_json::json;
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::delivery::engine::model::ChangedFile;
+    use crate::store::{PrKey, StoredSnapshot};
+
+    fn stored(head: &str, change: serde_json::Value) -> StoredSnapshot {
+        StoredSnapshot {
+            key: PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 7,
+            },
+            head_sha: head.into(),
+            base_sha: "bbb".into(),
+            state: "open".into(),
+            draft: false,
+            ci: "passing".into(),
+            merge_state: "clean".into(),
+            patch_hash: Some("h".into()),
+            snapshot: json!({ "change": change }),
+            credential: "token".into(),
+            taken_at: datetime!(2026-12-09 10:00 UTC),
+        }
+    }
+
+    #[test]
+    fn a_listed_file_list_is_read_back_for_its_own_head_only() {
+        let files = json!([{"path": "new.rs", "additions": 0, "deletions": 0,
+            "change": "renamed", "previous_path": "old.rs"}]);
+        let listed = stored(
+            "aaa",
+            json!({"head_sha": "aaa", "target_branch": "main", "files": files,
+                "files_complete": false, "files_listed": true}),
+        );
+        let k = known_of(&listed);
+        let got = k.files.expect("the listed files are carried");
+        assert!(!got.complete);
+        assert_eq!(
+            got.files,
+            vec![ChangedFile {
+                path: "new.rs".into(),
+                additions: 0,
+                deletions: 0,
+                change: "renamed".into(),
+                previous_path: Some("old.rs".into()),
+            }]
+        );
+        // The query's first page is not a listed file list.
+        let page = stored(
+            "aaa",
+            json!({"head_sha": "aaa", "files": files, "files_complete": true}),
+        );
+        assert_eq!(known_of(&page).files, None);
+        // A snapshot whose files name another head than the row's carries none.
+        let other = stored(
+            "aaa",
+            json!({"head_sha": "bbb", "files": files, "files_complete": true,
+                "files_listed": true}),
+        );
+        assert_eq!(known_of(&other).files, None);
     }
 }
