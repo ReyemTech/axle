@@ -3,6 +3,7 @@
 //! modules.
 
 pub mod decide;
+pub mod execute;
 pub mod forge;
 pub mod github;
 pub mod hints;
