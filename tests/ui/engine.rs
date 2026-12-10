@@ -804,14 +804,15 @@ async fn engine_page_lists_rule_owners() {
     let text = page.text();
     assert!(text.contains("the engine is not running"), "{text}");
     // A project with its own value is listed with it.
-    app.state
-        .delivery
-        .cutover()
-        .set_engine_running(true);
+    app.state.delivery.cutover().set_engine_running(true);
     let p = app
         .state
         .store
-        .upsert_project("github.com/acme/web", "web", time::OffsetDateTime::now_utc())
+        .upsert_project(
+            "github.com/acme/web",
+            "web",
+            time::OffsetDateTime::now_utc(),
+        )
         .await
         .unwrap();
     axle::service::settings::set(

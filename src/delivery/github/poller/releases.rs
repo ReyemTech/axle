@@ -525,7 +525,11 @@ impl Poller {
         // A project whose `release_stage` the engine owns is left to it.
         let mut owned = Vec::with_capacity(projects.len());
         for p in projects {
-            match self.delivery.poller_acts(p.0.project_id, "release_stage").await {
+            match self
+                .delivery
+                .poller_acts(p.0.project_id, "release_stage")
+                .await
+            {
                 Ok(true) => owned.push(p),
                 Ok(false) => {}
                 Err(e) => (self.log)(format!("cannot read settings: {e}")),

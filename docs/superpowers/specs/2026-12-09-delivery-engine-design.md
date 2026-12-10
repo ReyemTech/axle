@@ -532,6 +532,21 @@ Steps 5–6 can run in parallel with 3–4.
   live on the merged PR's snapshot (`PrSnapshot::delivery`); the plan lists the other calls
   (`docs/superpowers/plans/2026-12-09-delivery-engine-4-rules.md`).
 
+## Built in DE 7/8 (notes)
+
+- **One owner lookup** (`delivery::engine::owners::Cutover`) resolves `delivery.engine_rules`
+  (per project; `poller`, `shadow` or `engine` per rule), the kill switch
+  `AXL_ENGINE_RULES_FORCE_POLLER` and whether the engine runs; the old poller and the engine
+  both ask it. A built-in rule in `shadow` stays on the poller; an embedder's rule defaults
+  to `shadow`.
+- **Send ledger** `engine_sends` (scoped, unique per `<task id>/<idempotency key>`): claim in
+  one guarded write, perform, finish; a stale claim is taken over with the lost attempt's
+  claim time so the effect is checked first; backoff 1 min doubling to 1 h, 6 attempts.
+- **Switch grace:** the engine records a rule for two poller intervals (at least 2 min)
+  after it moves to the engine, then backfills (review marks into `engine_marks`, and
+  `sent` ledger rows for what the poller already did) before acting.
+- The plan lists the calls (`docs/superpowers/plans/2026-12-09-delivery-engine-7-cutover.md`).
+
 ## Left to the builder
 
 - The exact GraphQL query shape, page sizes and the point-cost budget.

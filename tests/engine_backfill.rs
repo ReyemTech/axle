@@ -21,9 +21,7 @@ use axle::domain::{Actor, SessionId, Task, TaskEvent, TaskEventKind, TaskPr};
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService};
 use axle::service::tasks::{Caller, NewTask, TaskService};
-use axle::store::{
-    ActionOutcome, EngineActionFilter, PrKey, ReviewMark, ReviewMarkWrite, Store,
-};
+use axle::store::{ActionOutcome, EngineActionFilter, PrKey, ReviewMark, ReviewMarkWrite, Store};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -256,108 +254,103 @@ async fn backfill_then_run(
     (calls, row.reason, first.seeded)
 }
 
-store_matrix!(
-    backfill_prevents_a_second_review_request,
-    |store: Arc<dyn Store>| async move {
-        let f = fx(store).await;
-        // The old poller asked for a round on the head.
-        assert!(
-            f.store
-                .mark_review(&ReviewMarkWrite {
-                    task: f.task.id,
-                    number: 9,
-                    mark: ReviewMark::Request {
-                        head: HEAD.into(),
-                        rounds: 2,
-                    },
-                    note: None,
-                })
-                .await
-                .unwrap()
-        );
-        let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
-        let snap = snapshot(serde_json::json!([]));
-        let (calls, reason, seeded) = backfill_then_run(
-            &f,
-            &pr,
-            &snap,
-            act(
-                RuleId::REVIEW_ROUND,
-                ActionKind::RequestReview {
-                    service: "codex",
-                    round: 2,
+store_matrix!(backfill_prevents_a_second_review_request, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    // The old poller asked for a round on the head.
+    assert!(
+        f.store
+            .mark_review(&ReviewMarkWrite {
+                task: f.task.id,
+                number: 9,
+                mark: ReviewMark::Request {
+                    head: HEAD.into(),
+                    rounds: 2,
                 },
-            ),
-            &[],
-            &[],
-        )
-        .await;
-        assert_eq!((calls, seeded), (0, 1));
-        assert!(
-            reason.starts_with("already done by the old poller"),
-            "{reason}"
-        );
-        // The request mark is where the review_round rule reads it.
-        let marks = f.store.engine_marks(&key()).await.unwrap();
-        assert!(
-            marks
-                .iter()
-                .any(|m| m.detail["requested_head"] == HEAD),
-            "{marks:?}"
-        );
-    }
-);
+                note: None,
+            })
+            .await
+            .unwrap()
+    );
+    let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
+    let snap = snapshot(serde_json::json!([]));
+    let (calls, reason, seeded) = backfill_then_run(
+        &f,
+        &pr,
+        &snap,
+        act(
+            RuleId::REVIEW_ROUND,
+            ActionKind::RequestReview {
+                service: "codex",
+                round: 2,
+            },
+        ),
+        &[],
+        &[],
+    )
+    .await;
+    assert_eq!((calls, seeded), (0, 1));
+    assert!(
+        reason.starts_with("already done by the old poller"),
+        "{reason}"
+    );
+    // The request mark is where the review_round rule reads it.
+    let marks = f.store.engine_marks(&key()).await.unwrap();
+    assert!(
+        marks.iter().any(|m| m.detail["requested_head"] == HEAD),
+        "{marks:?}"
+    );
+});
 
-store_matrix!(
-    backfill_ignores_a_ci_event_without_a_note,
-    |store: Arc<dyn Store>| async move {
-        let f = fx(store).await;
-        let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
-        let snap = snapshot(serde_json::json!([]));
-        let failing = event(
-            &f,
-            TaskEventKind::CiChanged,
-            serde_json::json!({"state": "failing", "head_sha": HEAD, "number": 9}),
-        );
-        let ci = || {
-            act(
-                RuleId::CI_NOTE,
-                ActionKind::NoteCiFailing { failing: vec![] },
-            )
-        };
-        // The poller wrote the event while the engine owned the note: not done.
-        let (calls, _, seeded) =
-            backfill_then_run(&f, &pr, &snap, ci(), &[], std::slice::from_ref(&failing)).await;
-        assert_eq!((calls, seeded), (1, 0));
-    }
-);
-
-store_matrix!(
-    backfill_seeds_a_ci_note_the_poller_posted,
-    |store: Arc<dyn Store>| async move {
-        let f = fx(store).await;
-        let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
-        let snap = snapshot(serde_json::json!([]));
-        let failing = event(
-            &f,
-            TaskEventKind::CiChanged,
-            serde_json::json!({"state": "failing", "head_sha": HEAD, "number": 9}),
-        );
-        let (calls, reason, seeded) = backfill_then_run(
-            &f,
-            &pr,
-            &snap,
-            act(
-                RuleId::CI_NOTE,
-                ActionKind::NoteCiFailing { failing: vec![] },
-            ),
-            &[note("CI failing on PR #9", T0)],
-            &[failing],
+store_matrix!(backfill_ignores_a_ci_event_without_a_note, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
+    let snap = snapshot(serde_json::json!([]));
+    let failing = event(
+        &f,
+        TaskEventKind::CiChanged,
+        serde_json::json!({"state": "failing", "head_sha": HEAD, "number": 9}),
+    );
+    let ci = || {
+        act(
+            RuleId::CI_NOTE,
+            ActionKind::NoteCiFailing { failing: vec![] },
         )
-        .await;
-        assert_eq!((calls, seeded), (0, 1), "{reason}");
-    }
-);
+    };
+    // The poller wrote the event while the engine owned the note: not done.
+    let (calls, _, seeded) =
+        backfill_then_run(&f, &pr, &snap, ci(), &[], std::slice::from_ref(&failing)).await;
+    assert_eq!((calls, seeded), (1, 0));
+});
+
+store_matrix!(backfill_seeds_a_ci_note_the_poller_posted, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
+    let snap = snapshot(serde_json::json!([]));
+    let failing = event(
+        &f,
+        TaskEventKind::CiChanged,
+        serde_json::json!({"state": "failing", "head_sha": HEAD, "number": 9}),
+    );
+    let (calls, reason, seeded) = backfill_then_run(
+        &f,
+        &pr,
+        &snap,
+        act(
+            RuleId::CI_NOTE,
+            ActionKind::NoteCiFailing { failing: vec![] },
+        ),
+        &[note("CI failing on PR #9", T0)],
+        &[failing],
+    )
+    .await;
+    assert_eq!((calls, seeded), (0, 1), "{reason}");
+});
 
 store_matrix!(
     backfill_ignores_a_note_older_than_the_feedback,
@@ -384,7 +377,10 @@ store_matrix!(
             &pr,
             &snap,
             findings(),
-            &[note("New review comments on PR #9", T0 - Duration::hours(1))],
+            &[note(
+                "New review comments on PR #9",
+                T0 - Duration::hours(1),
+            )],
             &[],
         )
         .await;
@@ -392,171 +388,184 @@ store_matrix!(
     }
 );
 
-store_matrix!(
-    backfill_seeds_findings_the_poller_noted,
-    |store: Arc<dyn Store>| async move {
-        let f = fx(store).await;
-        let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
-        let snap = snapshot(serde_json::json!([{
-            "resolved": false, "outdated": false, "path": "src/a.rs", "line": 3,
-            "first": {"id": "c1", "author": {"login": "bob", "bot": false},
-                      "body": "rename", "created_at": "2026-12-09T08:50:00Z", "url": null}
-        }]));
-        let (calls, _, seeded) = backfill_then_run(
-            &f,
-            &pr,
-            &snap,
-            act(
-                RuleId::FINDINGS_NOTE,
-                ActionKind::NoteFindings {
-                    items: 1,
-                    changes_requested: false,
-                },
-            ),
-            &[note("New review comments on PR #9", T0 - Duration::minutes(5))],
-            &[],
-        )
-        .await;
-        assert_eq!((calls, seeded), (0, 1));
-    }
-);
+store_matrix!(backfill_seeds_findings_the_poller_noted, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
+    let snap = snapshot(serde_json::json!([{
+        "resolved": false, "outdated": false, "path": "src/a.rs", "line": 3,
+        "first": {"id": "c1", "author": {"login": "bob", "bot": false},
+                  "body": "rename", "created_at": "2026-12-09T08:50:00Z", "url": null}
+    }]));
+    let (calls, _, seeded) = backfill_then_run(
+        &f,
+        &pr,
+        &snap,
+        act(
+            RuleId::FINDINGS_NOTE,
+            ActionKind::NoteFindings {
+                items: 1,
+                changes_requested: false,
+            },
+        ),
+        &[note(
+            "New review comments on PR #9",
+            T0 - Duration::minutes(5),
+        )],
+        &[],
+    )
+    .await;
+    assert_eq!((calls, seeded), (0, 1));
+});
 
-store_matrix!(
-    backfill_prevents_a_second_conflict_note,
-    |store: Arc<dyn Store>| async move {
-        let f = fx(store).await;
-        let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
-        let snap = snapshot(serde_json::json!([]));
-        let episode = event(
-            &f,
-            TaskEventKind::PrConflict,
-            serde_json::json!({"conflicting": true, "head_sha": HEAD, "number": 9}),
-        );
-        let (calls, _, seeded) = backfill_then_run(
-            &f,
-            &pr,
-            &snap,
-            act(
-                RuleId::CONFLICT_NOTE,
-                ActionKind::NoteConflict {
-                    base: "main".into(),
-                    parent: None,
-                },
-            ),
-            &[note("PR #9 conflicts with main", T0)],
-            &[episode],
-        )
-        .await;
-        assert_eq!((calls, seeded), (0, 1));
-    }
-);
+store_matrix!(backfill_prevents_a_second_conflict_note, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
+    let snap = snapshot(serde_json::json!([]));
+    let episode = event(
+        &f,
+        TaskEventKind::PrConflict,
+        serde_json::json!({"conflicting": true, "head_sha": HEAD, "number": 9}),
+    );
+    let (calls, _, seeded) = backfill_then_run(
+        &f,
+        &pr,
+        &snap,
+        act(
+            RuleId::CONFLICT_NOTE,
+            ActionKind::NoteConflict {
+                base: "main".into(),
+                parent: None,
+            },
+        ),
+        &[note("PR #9 conflicts with main", T0)],
+        &[episode],
+    )
+    .await;
+    assert_eq!((calls, seeded), (0, 1));
+});
 
-store_matrix!(
-    backfill_ignores_an_episode_without_a_note,
-    |store: Arc<dyn Store>| async move {
-        let f = fx(store).await;
-        let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
-        let snap = snapshot(serde_json::json!([]));
-        let episode = event(
-            &f,
-            TaskEventKind::PrConflict,
-            serde_json::json!({"conflicting": true, "head_sha": HEAD, "number": 9}),
-        );
-        let (calls, _, seeded) = backfill_then_run(
-            &f,
-            &pr,
-            &snap,
-            act(
-                RuleId::CONFLICT_NOTE,
-                ActionKind::NoteConflict {
-                    base: "main".into(),
-                    parent: None,
-                },
-            ),
-            &[],
-            &[episode],
-        )
-        .await;
-        assert_eq!((calls, seeded), (1, 0));
-    }
-);
+store_matrix!(backfill_ignores_an_episode_without_a_note, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
+    let snap = snapshot(serde_json::json!([]));
+    let episode = event(
+        &f,
+        TaskEventKind::PrConflict,
+        serde_json::json!({"conflicting": true, "head_sha": HEAD, "number": 9}),
+    );
+    let (calls, _, seeded) = backfill_then_run(
+        &f,
+        &pr,
+        &snap,
+        act(
+            RuleId::CONFLICT_NOTE,
+            ActionKind::NoteConflict {
+                base: "main".into(),
+                parent: None,
+            },
+        ),
+        &[],
+        &[episode],
+    )
+    .await;
+    assert_eq!((calls, seeded), (1, 0));
+});
 
-store_matrix!(
-    backfill_at_start_for_engine_rules,
-    |store: Arc<dyn Store>| async move {
-        use axle::delivery::engine::owners::Cutover;
-        use axle::delivery::engine::review::Codex;
-        use axle::delivery::engine::rules::RulePass;
-        let f = fx(store).await;
-        f.store
-            .mark_review(&ReviewMarkWrite {
-                task: f.task.id,
-                number: 9,
-                mark: ReviewMark::Request {
-                    head: HEAD.into(),
-                    rounds: 2,
-                },
-                note: None,
-            })
-            .await
-            .unwrap();
-        let snap = snapshot(serde_json::json!([]));
-        let k = snap.key();
-        let json = snap.to_json();
-        f.store
-            .upsert_pr_snapshot(&axle::store::SnapshotWrite {
-                key: &k,
-                head_sha: HEAD,
-                base_sha: "base",
-                state: "open",
-                draft: false,
-                ci: "failing",
-                merge_state: "clean",
-                patch_hash: None,
-                snapshot: &json,
-                credential: "env:AXL_GITHUB_TOKEN",
-                taken_at: T0,
-            })
-            .await
-            .unwrap();
-        let pass = |cutover: Arc<Cutover>, fake: Arc<Fake>| {
-            let log: axle::delivery::github::poller::LogSink = Arc::new(|_| {});
-            RulePass::new(
-                f.store.clone(),
-                f.clock.clone(),
-                "github.com".into(),
-                None,
-                Arc::new(Codex),
-                log,
-            )
-            .with_live(cutover, fake, Duration::ZERO)
-        };
-        let cutover = Arc::new(Cutover::new(false));
-        cutover.set_engine_running(true);
-        let fake = Arc::new(Fake::default());
-        // Nothing on the engine: nothing backfilled.
-        assert_eq!(pass(cutover.clone(), fake.clone()).backfill_all().await.backfilled, 0);
-        axle::service::settings::set(
-            &*f.store,
-            T0,
-            axle::settings::SettingScope::Project(f.task.project_id),
-            "delivery.engine_rules",
-            &serde_json::json!({"review_round": "engine"}),
-        )
+store_matrix!(backfill_at_start_for_engine_rules, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::delivery::engine::owners::Cutover;
+    use axle::delivery::engine::review::Codex;
+    use axle::delivery::engine::rules::RulePass;
+    let f = fx(store).await;
+    f.store
+        .mark_review(&ReviewMarkWrite {
+            task: f.task.id,
+            number: 9,
+            mark: ReviewMark::Request {
+                head: HEAD.into(),
+                rounds: 2,
+            },
+            note: None,
+        })
         .await
         .unwrap();
-        let r = pass(cutover.clone(), fake.clone()).backfill_all().await;
-        assert!(r.backfilled >= 1, "{r:?}");
-        assert_eq!(*fake.0.lock().unwrap(), 0, "the start-up backfill acts on nothing");
-        assert!(
-            f.store
-                .list_engine_actions(&EngineActionFilter::default())
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        let marks = f.store.engine_marks(&key()).await.unwrap();
-        assert!(marks.iter().any(|m| m.detail["requested_head"] == HEAD));
-        assert_eq!(pass(cutover, fake).backfill_all().await.backfilled, 0, "idempotent");
-    }
-);
+    let snap = snapshot(serde_json::json!([]));
+    let k = snap.key();
+    let json = snap.to_json();
+    f.store
+        .upsert_pr_snapshot(&axle::store::SnapshotWrite {
+            key: &k,
+            head_sha: HEAD,
+            base_sha: "base",
+            state: "open",
+            draft: false,
+            ci: "failing",
+            merge_state: "clean",
+            patch_hash: None,
+            snapshot: &json,
+            credential: "env:AXL_GITHUB_TOKEN",
+            taken_at: T0,
+        })
+        .await
+        .unwrap();
+    let pass = |cutover: Arc<Cutover>, fake: Arc<Fake>| {
+        let log: axle::delivery::github::poller::LogSink = Arc::new(|_| {});
+        RulePass::new(
+            f.store.clone(),
+            f.clock.clone(),
+            "github.com".into(),
+            None,
+            Arc::new(Codex),
+            log,
+        )
+        .with_live(cutover, fake, Duration::ZERO)
+    };
+    let cutover = Arc::new(Cutover::new(false));
+    cutover.set_engine_running(true);
+    let fake = Arc::new(Fake::default());
+    // Nothing on the engine: nothing backfilled.
+    assert_eq!(
+        pass(cutover.clone(), fake.clone())
+            .backfill_all()
+            .await
+            .backfilled,
+        0
+    );
+    axle::service::settings::set(
+        &*f.store,
+        T0,
+        axle::settings::SettingScope::Project(f.task.project_id),
+        "delivery.engine_rules",
+        &serde_json::json!({"review_round": "engine"}),
+    )
+    .await
+    .unwrap();
+    let r = pass(cutover.clone(), fake.clone()).backfill_all().await;
+    assert!(r.backfilled >= 1, "{r:?}");
+    assert_eq!(
+        *fake.0.lock().unwrap(),
+        0,
+        "the start-up backfill acts on nothing"
+    );
+    assert!(
+        f.store
+            .list_engine_actions(&EngineActionFilter::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let marks = f.store.engine_marks(&key()).await.unwrap();
+    assert!(marks.iter().any(|m| m.detail["requested_head"] == HEAD));
+    assert_eq!(
+        pass(cutover, fake).backfill_all().await.backfilled,
+        0,
+        "idempotent"
+    );
+});

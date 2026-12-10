@@ -111,7 +111,9 @@ impl ShadowEngine {
         // (App or token, per repo), effects through the delivery service.
         let writer = Arc::new(crate::delivery::github::client::GithubClient::new(
             state.config.github.api_url.clone(),
-            Arc::new(crate::delivery::github::credentials::ByPurpose(github.clone())),
+            Arc::new(crate::delivery::github::credentials::ByPurpose(
+                github.clone(),
+            )),
             state.store.clone(),
             state.clock.clone(),
         ));

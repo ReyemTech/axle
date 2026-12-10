@@ -171,8 +171,10 @@ async fn fx(mode: Mode, rules: &[&str]) -> Fx {
 
 impl Fx {
     async fn own(&self, rules: &[&str], owner: &str) {
-        let map: serde_json::Map<String, Value> =
-            rules.iter().map(|r| (r.to_string(), json!(owner))).collect();
+        let map: serde_json::Map<String, Value> = rules
+            .iter()
+            .map(|r| (r.to_string(), json!(owner)))
+            .collect();
         axle::service::settings::set(
             &*self.store,
             self.clock.now(),

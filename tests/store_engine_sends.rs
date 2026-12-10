@@ -64,7 +64,10 @@ async fn finish(
 
 store_matrix!(send_claims_once, |store: Arc<dyn Store>| async move {
     let k = key();
-    let c = store.claim_engine_send(&claim(&k, "t/a", T0)).await.unwrap();
+    let c = store
+        .claim_engine_send(&claim(&k, "t/a", T0))
+        .await
+        .unwrap();
     assert_eq!(
         c,
         SendClaim::Claimed {
@@ -73,7 +76,10 @@ store_matrix!(send_claims_once, |store: Arc<dyn Store>| async move {
         }
     );
     assert!(matches!(
-        store.claim_engine_send(&claim(&k, "t/a", T0)).await.unwrap(),
+        store
+            .claim_engine_send(&claim(&k, "t/a", T0))
+            .await
+            .unwrap(),
         SendClaim::Busy(_)
     ));
     assert!(finish(&store, "t/a", 1, SendState::Sent, None, T0).await);
@@ -91,54 +97,78 @@ store_matrix!(send_claims_once, |store: Arc<dyn Store>| async move {
     assert_eq!(row.key, k);
     // Another key is its own claim.
     assert!(matches!(
-        store.claim_engine_send(&claim(&k, "t/b", T0)).await.unwrap(),
+        store
+            .claim_engine_send(&claim(&k, "t/b", T0))
+            .await
+            .unwrap(),
         SendClaim::Claimed { attempt: 1, .. }
     ));
 });
 
-store_matrix!(send_backoff_and_give_up, |store: Arc<dyn Store>| async move {
-    let k = key();
-    store.claim_engine_send(&claim(&k, "t/a", T0)).await.unwrap();
-    let retry = T0 + Duration::minutes(1);
-    assert!(finish(&store, "t/a", 1, SendState::Failed, Some(retry), T0).await);
-    let SendClaim::Waiting(row) = store.claim_engine_send(&claim(&k, "t/a", T0)).await.unwrap()
-    else {
-        panic!("not due yet");
-    };
-    assert_eq!(row.error_class.as_deref(), Some("unreachable"));
-    assert_eq!(row.next_attempt_at, Some(retry));
-    assert_eq!(
-        store.claim_engine_send(&claim(&k, "t/a", retry)).await.unwrap(),
-        SendClaim::Claimed {
-            attempt: 2,
-            resumed_from: None
-        }
-    );
-    assert!(finish(&store, "t/a", 2, SendState::Failed, Some(retry), retry).await);
-    assert!(matches!(
-        store.claim_engine_send(&claim(&k, "t/a", retry)).await.unwrap(),
-        SendClaim::Claimed { attempt: 3, .. }
-    ));
-    assert!(finish(&store, "t/a", 3, SendState::Failed, Some(retry), retry).await);
-    assert!(matches!(
+store_matrix!(
+    send_backoff_and_give_up,
+    |store: Arc<dyn Store>| async move {
+        let k = key();
         store
-            .claim_engine_send(&claim(&k, "t/a", retry + Duration::hours(1)))
+            .claim_engine_send(&claim(&k, "t/a", T0))
             .await
-            .unwrap(),
-        SendClaim::GaveUp(r) if r.attempts == 3
-    ));
-});
+            .unwrap();
+        let retry = T0 + Duration::minutes(1);
+        assert!(finish(&store, "t/a", 1, SendState::Failed, Some(retry), T0).await);
+        let SendClaim::Waiting(row) = store
+            .claim_engine_send(&claim(&k, "t/a", T0))
+            .await
+            .unwrap()
+        else {
+            panic!("not due yet");
+        };
+        assert_eq!(row.error_class.as_deref(), Some("unreachable"));
+        assert_eq!(row.next_attempt_at, Some(retry));
+        assert_eq!(
+            store
+                .claim_engine_send(&claim(&k, "t/a", retry))
+                .await
+                .unwrap(),
+            SendClaim::Claimed {
+                attempt: 2,
+                resumed_from: None
+            }
+        );
+        assert!(finish(&store, "t/a", 2, SendState::Failed, Some(retry), retry).await);
+        assert!(matches!(
+            store
+                .claim_engine_send(&claim(&k, "t/a", retry))
+                .await
+                .unwrap(),
+            SendClaim::Claimed { attempt: 3, .. }
+        ));
+        assert!(finish(&store, "t/a", 3, SendState::Failed, Some(retry), retry).await);
+        assert!(matches!(
+            store
+                .claim_engine_send(&claim(&k, "t/a", retry + Duration::hours(1)))
+                .await
+                .unwrap(),
+            SendClaim::GaveUp(r) if r.attempts == 3
+        ));
+    }
+);
 
 store_matrix!(
     send_stale_lease_is_reclaimed_with_previous_claim,
     |store: Arc<dyn Store>| async move {
         let k = key();
-        store.claim_engine_send(&claim(&k, "t/a", T0)).await.unwrap();
+        store
+            .claim_engine_send(&claim(&k, "t/a", T0))
+            .await
+            .unwrap();
         // The process died before finishing: once the lease runs out the next attempt takes
         // it over and learns when the lost attempt started.
         let later = T0 + LEASE + Duration::seconds(1);
         assert_eq!(
-            store.claim_engine_send(&claim(&k, "t/a", later)).await.unwrap(),
+            store
+                .claim_engine_send(&claim(&k, "t/a", later))
+                .await
+                .unwrap(),
             SendClaim::Claimed {
                 attempt: 2,
                 resumed_from: Some(T0)
@@ -150,66 +180,73 @@ store_matrix!(
     }
 );
 
-store_matrix!(
-    send_seed_is_idempotent_and_blocks_claim,
-    |store: Arc<dyn Store>| async move {
-        let k = key();
-        let seed = EngineSendSeed {
-            key: &k,
-            head_sha: "aaa",
-            rule: "ci_note",
-            action_kind: "note_ci_failing",
-            task_id: Some(uuid::Uuid::nil()),
-            send_key: "t/a",
-            reason: "the old poller noted it",
-            now: T0,
-        };
-        assert!(store.seed_engine_send(&seed).await.unwrap());
-        assert!(!store.seed_engine_send(&seed).await.unwrap());
-        let SendClaim::Finished(row) = store.claim_engine_send(&claim(&k, "t/a", T0)).await.unwrap()
-        else {
-            panic!("a seeded key is finished");
-        };
-        assert!(row.backfilled);
-        assert_eq!(row.attempts, 0);
-        assert_eq!(row.reason, "the old poller noted it");
-        assert_eq!(row.task_id, Some(uuid::Uuid::nil()));
-        // A seed never overwrites a send in progress.
-        store.claim_engine_send(&claim(&k, "t/b", T0)).await.unwrap();
-        assert!(
-            !store
-                .seed_engine_send(&EngineSendSeed {
-                    send_key: "t/b",
-                    ..seed
-                })
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            store.engine_send("t/b").await.unwrap().unwrap().state,
-            SendState::Sending
-        );
-        assert!(store.engine_send("t/none").await.unwrap().is_none());
-    }
-);
+store_matrix!(send_seed_is_idempotent_and_blocks_claim, |store: Arc<
+    dyn Store,
+>| async move {
+    let k = key();
+    let seed = EngineSendSeed {
+        key: &k,
+        head_sha: "aaa",
+        rule: "ci_note",
+        action_kind: "note_ci_failing",
+        task_id: Some(uuid::Uuid::nil()),
+        send_key: "t/a",
+        reason: "the old poller noted it",
+        now: T0,
+    };
+    assert!(store.seed_engine_send(&seed).await.unwrap());
+    assert!(!store.seed_engine_send(&seed).await.unwrap());
+    let SendClaim::Finished(row) = store
+        .claim_engine_send(&claim(&k, "t/a", T0))
+        .await
+        .unwrap()
+    else {
+        panic!("a seeded key is finished");
+    };
+    assert!(row.backfilled);
+    assert_eq!(row.attempts, 0);
+    assert_eq!(row.reason, "the old poller noted it");
+    assert_eq!(row.task_id, Some(uuid::Uuid::nil()));
+    // A seed never overwrites a send in progress.
+    store
+        .claim_engine_send(&claim(&k, "t/b", T0))
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .seed_engine_send(&EngineSendSeed {
+                send_key: "t/b",
+                ..seed
+            })
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.engine_send("t/b").await.unwrap().unwrap().state,
+        SendState::Sending
+    );
+    assert!(store.engine_send("t/none").await.unwrap().is_none());
+});
 
-store_matrix!(
-    send_finish_is_guarded_by_attempt,
-    |store: Arc<dyn Store>| async move {
-        let k = key();
-        store.claim_engine_send(&claim(&k, "t/a", T0)).await.unwrap();
-        assert!(!finish(&store, "t/a", 2, SendState::Sent, None, T0).await);
-        assert!(finish(&store, "t/a", 1, SendState::Skipped, None, T0).await);
-        assert!(
-            !finish(&store, "t/a", 1, SendState::Sent, None, T0).await,
-            "only once"
-        );
-        assert_eq!(
-            store.engine_send("t/a").await.unwrap().unwrap().state,
-            SendState::Skipped
-        );
-    }
-);
+store_matrix!(send_finish_is_guarded_by_attempt, |store: Arc<
+    dyn Store,
+>| async move {
+    let k = key();
+    store
+        .claim_engine_send(&claim(&k, "t/a", T0))
+        .await
+        .unwrap();
+    assert!(!finish(&store, "t/a", 2, SendState::Sent, None, T0).await);
+    assert!(finish(&store, "t/a", 1, SendState::Skipped, None, T0).await);
+    assert!(
+        !finish(&store, "t/a", 1, SendState::Sent, None, T0).await,
+        "only once"
+    );
+    assert_eq!(
+        store.engine_send("t/a").await.unwrap().unwrap().state,
+        SendState::Skipped
+    );
+});
 
 /// The same send key in two scopes is two independent sends.
 #[cfg(feature = "pg-tests")]
@@ -247,28 +284,27 @@ async fn send_keys_are_per_scope() {
     common::resume(outcome);
 }
 
-store_matrix!(
-    send_concurrent_claims_have_one_winner,
-    |store: Arc<dyn Store>| async move {
-        let k = key();
-        let claims = (0..8).map(|_| {
-            let store = store.clone();
-            let k = k.clone();
-            tokio::spawn(async move {
-                store
-                    .claim_engine_send(&claim(&k, "t/race", T0))
-                    .await
-                    .unwrap()
-            })
-        });
-        let mut won = 0;
-        for c in claims {
-            match c.await.unwrap() {
-                SendClaim::Claimed { .. } => won += 1,
-                SendClaim::Busy(_) => {}
-                other => panic!("{other:?}"),
-            }
+store_matrix!(send_concurrent_claims_have_one_winner, |store: Arc<
+    dyn Store,
+>| async move {
+    let k = key();
+    let claims = (0..8).map(|_| {
+        let store = store.clone();
+        let k = k.clone();
+        tokio::spawn(async move {
+            store
+                .claim_engine_send(&claim(&k, "t/race", T0))
+                .await
+                .unwrap()
+        })
+    });
+    let mut won = 0;
+    for c in claims {
+        match c.await.unwrap() {
+            SendClaim::Claimed { .. } => won += 1,
+            SendClaim::Busy(_) => {}
+            other => panic!("{other:?}"),
         }
-        assert_eq!(won, 1, "exactly one claim wins");
     }
-);
+    assert_eq!(won, 1, "exactly one claim wins");
+});

@@ -722,9 +722,9 @@ const MAX_RULE_ID: usize = 64;
 pub fn rule_id_ok(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_RULE_ID
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        })
 }
 
 fn engine_rules(v: &Value) -> Result<Value, String> {
@@ -1707,7 +1707,10 @@ mod tests {
         assert!(spec.validate(&Value::Object(many)).is_err());
         let e = Effective::resolve(
             &[row("delivery.engine_rules", json!({"ci_note": "engine"}))],
-            Some(&[row("delivery.engine_rules", json!({"review_round": "engine"}))]),
+            Some(&[row(
+                "delivery.engine_rules",
+                json!({"review_round": "engine"}),
+            )]),
         );
         // A project's map replaces the defaults' map as a whole.
         assert_eq!(

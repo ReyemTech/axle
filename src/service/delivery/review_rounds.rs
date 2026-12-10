@@ -227,15 +227,17 @@ impl DeliveryService {
         rounds: i64,
         max: i64,
     ) -> Result<bool, DeliveryError> {
-        Ok(match self.post_review_cap(client, task, pr, rounds, max).await? {
-            CapNote::Marked => true,
-            CapNote::Already => false,
-            CapNote::Failed(e) => {
-                let number = pr.number.unwrap_or_default();
-                eprintln!("axl: github: cannot post the review-cap note on PR #{number}: {e}");
-                false
-            }
-        })
+        Ok(
+            match self.post_review_cap(client, task, pr, rounds, max).await? {
+                CapNote::Marked => true,
+                CapNote::Already => false,
+                CapNote::Failed(e) => {
+                    let number = pr.number.unwrap_or_default();
+                    eprintln!("axl: github: cannot post the review-cap note on PR #{number}: {e}");
+                    false
+                }
+            },
+        )
     }
 
     /// `note_review_cap`, saying what happened.

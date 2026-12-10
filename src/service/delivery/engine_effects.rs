@@ -22,8 +22,8 @@ use crate::delivery::github::client::{GhError, GithubClient};
 use crate::delivery::links::RepoRef;
 use crate::delivery::stages::implied_between;
 use crate::domain::{
-    Actor, DeliverySignal, DeliveryStage, SignalOutcome, SignalSource, Task,
-    TaskEventKind, TaskPr, WakeTrigger,
+    Actor, DeliverySignal, DeliveryStage, SignalOutcome, SignalSource, Task, TaskEventKind, TaskPr,
+    WakeTrigger,
 };
 use crate::mcp::defuse;
 use crate::store::{StageMove, cap_chars};
@@ -287,7 +287,9 @@ impl DeliveryService {
                 .post_review_cap(Some(client), task, pr, rounds, max)
                 .await?
             {
-                CapNote::Marked => Effect::Done(format!("posted the review-cap note ({rounds} of {max})")),
+                CapNote::Marked => {
+                    Effect::Done(format!("posted the review-cap note ({rounds} of {max})"))
+                }
                 CapNote::Already => Effect::Already("the cap note is marked already".into()),
                 CapNote::Failed(e) => Effect::Forge(e),
             },
@@ -314,10 +316,10 @@ impl DeliveryService {
                 let repo = RepoRef::parse(&pr.repo).ok_or_else(|| {
                     DeliveryError::BadPrUrl(format!("not a GitHub repository: {}", pr.repo))
                 })?;
-                if pr.base_ref.as_deref() != Some(base) {
-                    if let Err(e) = client.retarget(&repo, number, base).await {
-                        return Ok(Effect::Forge(e));
-                    }
+                if pr.base_ref.as_deref() != Some(base)
+                    && let Err(e) = client.retarget(&repo, number, base).await
+                {
+                    return Ok(Effect::Forge(e));
                 }
                 true
             }
@@ -344,13 +346,11 @@ impl DeliveryService {
             .into_iter()
             .map(|p| (p, None))
             .collect();
-        Ok(
-            match self.complete_clean(&task, &reads).await? {
-                AutoOutcome::Completed(_) => Effect::Done("completed the clean task".into()),
-                AutoOutcome::Missed => Effect::Moved("the task changed since it was read".into()),
-                _ => Effect::Already("no open PR to complete from".into()),
-            },
-        )
+        Ok(match self.complete_clean(&task, &reads).await? {
+            AutoOutcome::Completed(_) => Effect::Done("completed the clean task".into()),
+            AutoOutcome::Missed => Effect::Moved("the task changed since it was read".into()),
+            _ => Effect::Already("no open PR to complete from".into()),
+        })
     }
 
     /// Completes `task` on the merge of PR `number` (the poller's merge completion).
@@ -414,7 +414,9 @@ impl DeliveryService {
             return Ok(Effect::Already("the task reached Merged already".into()));
         }
         let m = TaskPr {
-            merge_commit_sha: sha.map(str::to_string).or_else(|| pr.merge_commit_sha.clone()),
+            merge_commit_sha: sha
+                .map(str::to_string)
+                .or_else(|| pr.merge_commit_sha.clone()),
             ..pr.clone()
         };
         Ok(match self.github_merge(task, from, &m).await? {

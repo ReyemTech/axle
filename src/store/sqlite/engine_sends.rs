@@ -79,7 +79,7 @@ impl SqliteStore {
         let lease = ts::enc(c.now + c.lease);
         let now = ts::enc(c.now);
         let out = match claim_step(row.as_ref(), c.max_attempts, c.now) {
-            ClaimStep::Report(r) => r,
+            ClaimStep::Report(r) => *r,
             ClaimStep::Insert => {
                 sqlx::query(INSERT)
                     .bind(in_scope)

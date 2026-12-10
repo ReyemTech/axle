@@ -587,7 +587,7 @@ pub enum ClaimStep {
         resumed_from: Option<OffsetDateTime>,
     },
     /// Leave it; report this.
-    Report(SendClaim),
+    Report(Box<SendClaim>),
 }
 
 /// The rule of `Store::claim_engine_send` for the row found under the write lock.
@@ -596,16 +596,20 @@ pub fn claim_step(row: Option<&EngineSend>, max_attempts: i64, now: OffsetDateTi
         return ClaimStep::Insert;
     };
     match r.state {
-        SendState::Sent | SendState::Skipped => ClaimStep::Report(SendClaim::Finished(r.clone())),
-        SendState::Sending if r.lease_until.is_some_and(|l| l > now) => {
-            ClaimStep::Report(SendClaim::Busy(r.clone()))
+        SendState::Sent | SendState::Skipped => {
+            ClaimStep::Report(Box::new(SendClaim::Finished(r.clone())))
         }
-        _ if r.attempts >= max_attempts => ClaimStep::Report(SendClaim::GaveUp(r.clone())),
+        SendState::Sending if r.lease_until.is_some_and(|l| l > now) => {
+            ClaimStep::Report(Box::new(SendClaim::Busy(r.clone())))
+        }
+        _ if r.attempts >= max_attempts => {
+            ClaimStep::Report(Box::new(SendClaim::GaveUp(r.clone())))
+        }
         SendState::Sending => ClaimStep::Take {
             resumed_from: r.claimed_at,
         },
         SendState::Failed if r.next_attempt_at.is_some_and(|n| n > now) => {
-            ClaimStep::Report(SendClaim::Waiting(r.clone()))
+            ClaimStep::Report(Box::new(SendClaim::Waiting(r.clone())))
         }
         SendState::Failed => ClaimStep::Take { resumed_from: None },
     }

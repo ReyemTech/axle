@@ -197,10 +197,7 @@ impl DeliveryService {
     /// Whether the old poller acts for `rule` in `project` (no settings read while the engine
     /// does not run). A read failure is an error, so neither system acts on it this time.
     pub async fn poller_acts(&self, project: ProjectId, rule: &str) -> Result<bool, DeliveryError> {
-        Ok(self
-            .cutover
-            .owner_for(&*self.store, project, rule)
-            .await?
+        Ok(self.cutover.owner_for(&*self.store, project, rule).await?
             == crate::delivery::engine::owners::Owner::Poller)
     }
 

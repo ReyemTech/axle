@@ -124,7 +124,12 @@ impl Executor {
     }
 
     /// The time left before (project, rule), on the engine now, may act; `None`: it may.
-    fn settling(&self, project: ProjectId, rule: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
+    fn settling(
+        &self,
+        project: ProjectId,
+        rule: &str,
+        now: OffsetDateTime,
+    ) -> Option<OffsetDateTime> {
         let live = self.live.as_ref()?;
         let mut map = live
             .switched
@@ -294,29 +299,30 @@ impl Executor {
         let live = self.live.as_ref().expect("act runs on a live executor");
         let detail = a.kind.detail();
         let rule = a.rule.as_str();
-        let write = |mode: ActionMode, outcome: ActionOutcome, class: Option<String>, reason: String| {
-            let detail = detail.clone();
-            async move {
-                self.store
-                    .record_engine_action(&EngineActionWrite {
-                        key: d.key,
-                        head_sha: d.head_sha,
-                        rule,
-                        task_id: d.task_id,
-                        decision: DecisionKind::Action,
-                        action_kind: Some(a.kind.word()),
-                        idempotency_key: Some(&a.idempotency_key),
-                        reason: &reason,
-                        mode,
-                        outcome,
-                        error_class: class.as_deref(),
-                        credential: d.credential,
-                        detail: &detail,
-                        now,
-                    })
-                    .await
-            }
-        };
+        let write =
+            |mode: ActionMode, outcome: ActionOutcome, class: Option<String>, reason: String| {
+                let detail = detail.clone();
+                async move {
+                    self.store
+                        .record_engine_action(&EngineActionWrite {
+                            key: d.key,
+                            head_sha: d.head_sha,
+                            rule,
+                            task_id: d.task_id,
+                            decision: DecisionKind::Action,
+                            action_kind: Some(a.kind.word()),
+                            idempotency_key: Some(&a.idempotency_key),
+                            reason: &reason,
+                            mode,
+                            outcome,
+                            error_class: class.as_deref(),
+                            credential: d.credential,
+                            detail: &detail,
+                            now,
+                        })
+                        .await
+                }
+            };
         if let Some(until) = self.settling(l.project, rule, now) {
             return write(
                 ActionMode::Shadow,
@@ -357,7 +363,13 @@ impl Executor {
                 } else {
                     format!("already done ({})", row.reason)
                 };
-                return write(ActionMode::Live, ActionOutcome::Skipped, row.error_class, why).await;
+                return write(
+                    ActionMode::Live,
+                    ActionOutcome::Skipped,
+                    row.error_class,
+                    why,
+                )
+                .await;
             }
             SendClaim::Busy(row) => {
                 return write(
@@ -406,7 +418,13 @@ impl Executor {
         };
         let performed = live.performer.perform(a, &target).await;
         let (state, class, reason, next, outcome) = match &performed {
-            Performed::Sent(what) => (SendState::Sent, None, what.clone(), None, ActionOutcome::Done),
+            Performed::Sent(what) => (
+                SendState::Sent,
+                None,
+                what.clone(),
+                None,
+                ActionOutcome::Done,
+            ),
             Performed::Skipped(why) => (
                 SendState::Skipped,
                 None,
@@ -450,7 +468,10 @@ impl Executor {
             })
             .await?;
         let reason = match next {
-            Some(at) => format!("attempt {attempt} failed: {reason}; next attempt at {}", stamp(at)),
+            Some(at) => format!(
+                "attempt {attempt} failed: {reason}; next attempt at {}",
+                stamp(at)
+            ),
             None => reason,
         };
         write(ActionMode::Live, outcome, class, reason).await

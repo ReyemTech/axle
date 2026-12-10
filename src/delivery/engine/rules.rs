@@ -11,6 +11,7 @@ use std::sync::Arc;
 use serde_json::json;
 use uuid::Uuid;
 
+use super::backfill::{BackfillPr, backfill};
 use super::compare::{
     AUTO_COMPLETE_REOPEN, CAP_COMMENT, EngineSide, NO_LEGACY, NoteSeen, OldEvidence, OldSide,
     SETTLED_FOLLOW, SHADOW_WINDOW, engine_reopen_side, engine_side, old_completed_at,
@@ -24,11 +25,10 @@ use super::decide::{
     DeliveryContext, Extensions, MAX_PARENTS, REVIEW_REQUEST_TIMEOUT, RuleContext, RuleId,
     StackMember, TaskLink, decide, no_extensions,
 };
-use super::backfill::{BackfillPr, backfill};
 use super::execute::{Executor, LivePr, PrDecisions};
+use super::model::{CrState, ForgeKind, ForgeRepo, PrSnapshot};
 use super::owners::{Cutover, Owner};
 use super::perform::Performer;
-use super::model::{CrState, ForgeKind, ForgeRepo, PrSnapshot};
 use super::registry::{ActionHandlers, RuleRegistry};
 use super::review::ReviewService;
 use crate::clock::Clock;

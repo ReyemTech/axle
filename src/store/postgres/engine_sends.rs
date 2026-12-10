@@ -75,7 +75,7 @@ impl PostgresStore {
             .map(|r| send_from(&r))
             .transpose()?;
             let out = match claim_step(row.as_ref(), c.max_attempts, c.now) {
-                ClaimStep::Report(r) => r,
+                ClaimStep::Report(r) => *r,
                 ClaimStep::Insert => {
                     let n = sqlx::query(INSERT)
                         .bind(c.send_key)

@@ -281,92 +281,102 @@ fn running(force: bool) -> Cutover {
     c
 }
 
-store_matrix!(executor_per_rule_cutover, |store: Arc<dyn Store>| async move {
-    let f = fx(store).await;
-    let fake = Arc::new(Fake::default());
-    let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::ZERO);
-    let cutover = running(false);
-
-    // Default: every rule in shadow, nothing performed.
-    f.pass(&ex, &cutover).await;
-    for r in rules() {
-        assert_eq!(fake.count(r), 0, "{r}");
-        let row = f.newest(r).await;
-        // A custom kind with no handler in the shadow executor is recorded as skipped.
-        let want = if r == CUSTOM {
-            ActionOutcome::Skipped
-        } else {
-            ActionOutcome::Pending
-        };
-        assert_eq!((row.mode, row.outcome), (ActionMode::Shadow, want), "{r}");
-    }
-
-    // The kill switch keeps everything off the engine whatever the setting says.
-    f.set("engine").await;
-    f.pass(&ex, &running(true)).await;
-    for r in rules() {
-        assert_eq!(fake.count(r), 0, "kill switch: {r}");
-    }
-
-    // On the engine: each rule performed once, recorded live.
-    f.pass(&ex, &cutover).await;
-    f.pass(&ex, &cutover).await;
-    for r in rules() {
-        assert_eq!(fake.count(r), 1, "{r}");
-        let row = f.newest(r).await;
-        assert_eq!(row.mode, ActionMode::Live, "{r}");
-        assert_eq!(row.outcome, ActionOutcome::Skipped, "{r}: the repeat");
-        assert!(row.reason.starts_with("already done"), "{r}: {}", row.reason);
-    }
-    let rows = f
-        .store
-        .list_engine_actions(&EngineActionFilter {
-            outcome: Some(ActionOutcome::Done),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), rules().len());
-
-    // Back to the poller: recorded in shadow, nothing performed.
-    f.set("poller").await;
-    f.pass(&ex, &cutover).await;
-    for r in rules() {
-        assert_eq!(fake.count(r), 1, "{r}");
-        assert_eq!(f.newest(r).await.mode, ActionMode::Shadow, "{r}");
-    }
-});
-
 store_matrix!(
-    executor_grace_waits_after_a_switch,
+    executor_per_rule_cutover,
     |store: Arc<dyn Store>| async move {
         let f = fx(store).await;
         let fake = Arc::new(Fake::default());
-        let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::minutes(10));
+        let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::ZERO);
         let cutover = running(false);
+
+        // Default: every rule in shadow, nothing performed.
+        f.pass(&ex, &cutover).await;
+        for r in rules() {
+            assert_eq!(fake.count(r), 0, "{r}");
+            let row = f.newest(r).await;
+            // A custom kind with no handler in the shadow executor is recorded as skipped.
+            let want = if r == CUSTOM {
+                ActionOutcome::Skipped
+            } else {
+                ActionOutcome::Pending
+            };
+            assert_eq!((row.mode, row.outcome), (ActionMode::Shadow, want), "{r}");
+        }
+
+        // The kill switch keeps everything off the engine whatever the setting says.
         f.set("engine").await;
+        f.pass(&ex, &running(true)).await;
+        for r in rules() {
+            assert_eq!(fake.count(r), 0, "kill switch: {r}");
+        }
+
+        // On the engine: each rule performed once, recorded live.
         f.pass(&ex, &cutover).await;
-        assert_eq!(fake.count("ci_note"), 0);
-        let row = f.newest("ci_note").await;
-        assert_eq!(row.mode, ActionMode::Shadow);
-        assert!(row.reason.contains("switching to the engine"), "{}", row.reason);
-        f.clock.advance(Duration::minutes(11));
         f.pass(&ex, &cutover).await;
-        assert_eq!(fake.count("ci_note"), 1);
-        // Leaving the engine starts the wait again on the next switch.
+        for r in rules() {
+            assert_eq!(fake.count(r), 1, "{r}");
+            let row = f.newest(r).await;
+            assert_eq!(row.mode, ActionMode::Live, "{r}");
+            assert_eq!(row.outcome, ActionOutcome::Skipped, "{r}: the repeat");
+            assert!(
+                row.reason.starts_with("already done"),
+                "{r}: {}",
+                row.reason
+            );
+        }
+        let rows = f
+            .store
+            .list_engine_actions(&EngineActionFilter {
+                outcome: Some(ActionOutcome::Done),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), rules().len());
+
+        // Back to the poller: recorded in shadow, nothing performed.
         f.set("poller").await;
         f.pass(&ex, &cutover).await;
-        f.set("engine").await;
-        f.clock.advance(Duration::minutes(1));
-        f.pass(&ex, &cutover).await;
-        assert!(
-            f.newest("ci_note")
-                .await
-                .reason
-                .contains("switching to the engine")
-        );
+        for r in rules() {
+            assert_eq!(fake.count(r), 1, "{r}");
+            assert_eq!(f.newest(r).await.mode, ActionMode::Shadow, "{r}");
+        }
     }
 );
+
+store_matrix!(executor_grace_waits_after_a_switch, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let fake = Arc::new(Fake::default());
+    let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::minutes(10));
+    let cutover = running(false);
+    f.set("engine").await;
+    f.pass(&ex, &cutover).await;
+    assert_eq!(fake.count("ci_note"), 0);
+    let row = f.newest("ci_note").await;
+    assert_eq!(row.mode, ActionMode::Shadow);
+    assert!(
+        row.reason.contains("switching to the engine"),
+        "{}",
+        row.reason
+    );
+    f.clock.advance(Duration::minutes(11));
+    f.pass(&ex, &cutover).await;
+    assert_eq!(fake.count("ci_note"), 1);
+    // Leaving the engine starts the wait again on the next switch.
+    f.set("poller").await;
+    f.pass(&ex, &cutover).await;
+    f.set("engine").await;
+    f.clock.advance(Duration::minutes(1));
+    f.pass(&ex, &cutover).await;
+    assert!(
+        f.newest("ci_note")
+            .await
+            .reason
+            .contains("switching to the engine")
+    );
+});
 
 store_matrix!(
     executor_failure_backs_off_and_names_the_class,

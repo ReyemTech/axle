@@ -136,7 +136,9 @@ impl Cutover {
             return format!("{set}; the engine is not running (AXL_ENGINE_SHADOW)");
         }
         match (configured, has_poller(rule)) {
-            (Some(Owner::Shadow), true) => format!("{set}; a built-in rule in shadow stays on the poller"),
+            (Some(Owner::Shadow), true) => {
+                format!("{set}; a built-in rule in shadow stays on the poller")
+            }
             (Some(Owner::Poller), false) => format!("{set}; the poller has no such rule"),
             _ => set,
         }
@@ -231,6 +233,9 @@ mod tests {
             assert_eq!(c.owner(&e, rule), Owner::Poller, "{rule}");
         }
         assert_eq!(c.owner(&e, "acme.ping"), Owner::Shadow);
-        assert!(c.why(&e, "ci_note").contains("AXL_ENGINE_RULES_FORCE_POLLER"));
+        assert!(
+            c.why(&e, "ci_note")
+                .contains("AXL_ENGINE_RULES_FORCE_POLLER")
+        );
     }
 }

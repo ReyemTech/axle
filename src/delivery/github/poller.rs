@@ -1762,7 +1762,11 @@ impl Poller {
     /// Whether the poller still acts for `review_round` in `task`'s project (a settings read
     /// failure is logged and acts on nothing).
     async fn rounds_owned(&self, task: &crate::domain::Task) -> bool {
-        match self.delivery.poller_acts(task.project_id, "review_round").await {
+        match self
+            .delivery
+            .poller_acts(task.project_id, "review_round")
+            .await
+        {
             Ok(acts) => acts,
             Err(e) => {
                 (self.log)(format!("cannot read settings: {e}"));
