@@ -1102,3 +1102,122 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
         "deployments unreadable: missing_permission"
     );
 });
+
+store_matrix!(observer_records_ok_observation, |store: Arc<dyn Store>| async move {
+    use axle::store::ObserveOutcome;
+    let f = fx(store.clone());
+    f.forge.repos.lock().unwrap().insert(
+        "acme/web".into(),
+        Ok(vec![
+            snap("acme/web", 1, "a1", CrState::Open),
+            snap("acme/web", 2, "b2", CrState::Open),
+        ]),
+    );
+    *f.forge.truncated.lock().unwrap() = true;
+    enqueue_reconcile(&*store, "github.com", T0).await.unwrap();
+    // No project qualifies, so queue the repo directly.
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    assert_eq!(f.obs.drain(4, Duration::minutes(10)).await, (1, 0));
+    let rows = store.latest_engine_observations().await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let o = &rows[0];
+    assert_eq!(o.key, repo("acme/web").key(REPO_WORK));
+    assert_eq!(o.outcome, ObserveOutcome::Ok);
+    assert_eq!((o.prs_read, o.written), (2, 2));
+    assert!(o.truncated);
+    assert_eq!(o.reason, WorkReason::Nudge);
+    assert_eq!(o.attempt, 0);
+    assert_eq!(o.error_class, None);
+    assert_eq!(o.finished_at, f.clock_now());
+    assert!(o.duration_ms >= 0);
+});
+
+store_matrix!(observer_records_failed_observation, |store: Arc<dyn Store>| async move {
+    use axle::store::ObserveOutcome;
+    let f = fx(store.clone());
+    f.forge.repos.lock().unwrap().insert(
+        "acme/web".into(),
+        Err(ObserveError::MissingPermission {
+            credential: String::new(),
+            permission: Some("pull_requests=read".into()),
+        }),
+    );
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
+    let rows = store.latest_engine_observations().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].outcome, ObserveOutcome::Failed);
+    assert_eq!(rows[0].error_class.as_deref(), Some("missing_permission"));
+    assert!(
+        rows[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("lacks a permission")
+    );
+    assert_eq!((rows[0].prs_read, rows[0].written), (0, 0));
+    assert_eq!(rows[0].attempt, 0);
+
+    // The retry, once due, logs attempt 1; two rows in all, none counted twice.
+    let w = queued(&store, "acme/web").await;
+    f.clock.advance(w.not_before - T0);
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
+    let rows = store.latest_engine_observations().await.unwrap();
+    assert_eq!(rows[0].attempt, 1);
+    let tally = store
+        .engine_observation_tally(T0 - Duration::hours(1))
+        .await
+        .unwrap();
+    assert_eq!(tally.len(), 1);
+    assert_eq!(tally[0].count, 2);
+});
+
+store_matrix!(observer_logs_a_stopped_pass_with_its_progress, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::store::ObserveOutcome;
+    let f = fx(store.clone());
+    f.forge.repos.lock().unwrap().insert(
+        "acme/web".into(),
+        Ok(vec![
+            snap("acme/web", 1, "a1", CrState::Open),
+            snap("acme/web", 2, "a2", CrState::Open),
+        ]),
+    );
+    *f.forge.stopped.lock().unwrap() = Some(ObserveError::BudgetCapped {
+        until: T0 + Duration::minutes(30),
+    });
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
+    let rows = store.latest_engine_observations().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].outcome, ObserveOutcome::Failed);
+    assert_eq!(rows[0].error_class.as_deref(), Some("budget_capped"));
+    assert_eq!((rows[0].prs_read, rows[0].written), (2, 2));
+});
+
+store_matrix!(observer_does_not_log_a_lost_lease, |store: Arc<dyn Store>| async move {
+    // A worker whose lease another worker took over finishes nothing and logs nothing; the
+    // one holding the lease logs the item once.
+    let f = fx(store.clone());
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    let stale = store
+        .claim_engine_work(T0, Duration::minutes(5))
+        .await
+        .unwrap()
+        .unwrap();
+    f.clock.advance(Duration::minutes(6));
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+    assert!(
+        !store
+            .finish_engine_work(stale.id, stale.lease_token.unwrap(), axle::store::WorkEnd::Done, f.clock_now())
+            .await
+            .unwrap()
+    );
+    let tally = store
+        .engine_observation_tally(T0 - Duration::hours(1))
+        .await
+        .unwrap();
+    assert_eq!(tally.len(), 1);
+    assert_eq!(tally[0].count, 1);
+});

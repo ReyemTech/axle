@@ -1,5 +1,6 @@
 //! The observer: turns one claimed work item into stored PR snapshots. It reads through a
-//! `Forge` and writes only `pr_snapshots`; the queue row is finished by `drain`.
+//! `Forge` and writes only `pr_snapshots`; `drain` finishes the queue row and then logs the
+//! item in `engine_observations` (one row per finished lease).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -20,7 +21,8 @@ use crate::delivery::github::poller::LogSink;
 use crate::delivery::links::RepoRef;
 use crate::domain::{DeliveryStage, DeploySource, ReleaseSource};
 use crate::store::{
-    EngineWork, InFlight, SnapshotWrite, Store, StoreError, StoredSnapshot, WorkEnd,
+    EngineWork, InFlight, NewEngineObservation, ObserveOutcome, SnapshotWrite, Store, StoreError,
+    StoredSnapshot, WorkEnd,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +50,9 @@ pub const MAX_COMPARES: usize = 10;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ItemReport {
+    /// Snapshots the forge returned (the open read plus one-by-one reads), before the
+    /// store's stale check.
+    pub read: usize,
     /// Snapshots written (a stale one the store refused does not count).
     pub written: usize,
     /// PRs read one by one because they were linked but not open.
@@ -161,10 +166,16 @@ impl Observer {
     /// the retry does not lose it. The delivery read comes last and stores what it found
     /// on top of the PRs already stored.
     pub async fn run(&self, work: &EngineWork) -> Result<ItemReport, ItemError> {
+        let mut report = ItemReport::default();
+        self.run_into(work, &mut report).await.map(|()| report)
+    }
+
+    /// `run`, filling `report` as it goes, so a failed item still says what it read and
+    /// wrote before it stopped.
+    async fn run_into(&self, work: &EngineWork, report: &mut ItemReport) -> Result<(), ItemError> {
         let Some((repo, pr)) = work_target(work) else {
             return Err(ItemError::UnknownForge(work.key.forge.clone()));
         };
-        let mut report = ItemReport::default();
         let mut snaps: Vec<PrSnapshot> = Vec::new();
         let stored = self
             .store
@@ -181,6 +192,7 @@ impl Observer {
                     .await
                     .map_err(ItemError::Observe)?
                 {
+                    report.read += 1;
                     snaps.push(s);
                 }
             }
@@ -192,11 +204,14 @@ impl Observer {
                     .observe_repo(&repo, &known)
                     .await
                     .map_err(ItemError::Observe)?;
+                report.read += obs.snapshots.len();
                 if let Some(e) = obs.stopped {
                     let mut finished = obs.snapshots;
                     self.extend(&mut finished).await;
                     for s in &finished {
-                        self.upsert(s).await?;
+                        if self.upsert(s).await? {
+                            report.written += 1;
+                        }
                     }
                     return Err(ItemError::Observe(e));
                 }
@@ -248,6 +263,7 @@ impl Observer {
                     report.observed_one += 1;
                     match self.forge.observe_one(&repo, n, known.as_ref()).await {
                         Ok(Some(mut s)) => {
+                            report.read += 1;
                             self.extend(std::slice::from_mut(&mut s)).await;
                             if self.upsert(&s).await? {
                                 report.written += 1;
@@ -292,7 +308,7 @@ impl Observer {
                         report.written += 1;
                     }
                 }
-                return Ok(report);
+                return Ok(());
             }
         }
         self.extend(&mut snaps).await;
@@ -301,7 +317,7 @@ impl Observer {
                 report.written += 1;
             }
         }
-        Ok(report)
+        Ok(())
     }
 
     /// Reads where each linked merged PR of `repo` went, for projects with a GitHub
@@ -542,7 +558,11 @@ impl Observer {
     }
 
     async fn run_and_finish(&self, work: EngineWork, reconcile: time::Duration) -> bool {
-        let result = self.run(&work).await;
+        let started_at = self.clock.now();
+        let timer = std::time::Instant::now();
+        let mut report = ItemReport::default();
+        let result = self.run_into(&work, &mut report).await;
+        let duration_ms = i64::try_from(timer.elapsed().as_millis()).unwrap_or(i64::MAX);
         let now = self.clock.now();
         let Some(token) = work.lease_token else {
             (self.log)(format!(
@@ -552,8 +572,12 @@ impl Observer {
             return false;
         };
         let ok = result.is_ok();
+        let failure = result
+            .as_ref()
+            .err()
+            .map(|e| (e.class(), e.to_string()));
         let finished = match result {
-            Ok(_) => {
+            Ok(()) => {
                 self.store
                     .finish_engine_work(work.id, token, WorkEnd::Done, now)
                     .await
@@ -591,11 +615,49 @@ impl Observer {
                     .await
             }
         };
-        if let Err(e) = finished {
-            (self.log)(format!(
+        match finished {
+            // Logged only under the lease this worker still held, and keyed by its token: a
+            // lease another worker took over is logged by that worker, and a repeated write
+            // of this claim keeps one row.
+            Ok(true) => {
+                let (class, message) = match &failure {
+                    Some((c, m)) => (Some(*c), Some(m.as_str())),
+                    None => (None, None),
+                };
+                let logged = self
+                    .store
+                    .record_engine_observation(&NewEngineObservation {
+                        id: token,
+                        key: &work.key,
+                        reason: work.reason,
+                        attempt: work.attempts,
+                        started_at,
+                        finished_at: now,
+                        duration_ms,
+                        outcome: if ok {
+                            ObserveOutcome::Ok
+                        } else {
+                            ObserveOutcome::Failed
+                        },
+                        error_class: class,
+                        error: message,
+                        prs_read: i64::try_from(report.read).unwrap_or(i64::MAX),
+                        written: i64::try_from(report.written).unwrap_or(i64::MAX),
+                        truncated: report.truncated,
+                    })
+                    .await;
+                if let Err(e) = logged {
+                    (self.log)(format!("engine: record observation: {e}"));
+                }
+            }
+            Ok(false) => (self.log)(format!(
+                "engine: observe {}/{}: lease lost before finish; not logged",
+                work.key.host, work.key.repo_path
+            )),
+            Err(e) => (self.log)(format!(
                 "engine: observe {}/{}: store: {e}",
                 work.key.host, work.key.repo_path
-            ));
+            )),
         }
         ok
     }
