@@ -340,3 +340,48 @@ store_matrix!(send_deferred_attempt_is_refunded, |store: Arc<
         );
     }
 });
+
+// A refund returns the counter to its value before the refunded claim, so every later claim
+// numbers above an attempt whose lease ran out: that stale attempt can never finish the send.
+store_matrix!(send_refund_keeps_a_stale_attempt_out, |store: Arc<
+    dyn Store,
+>| async move {
+    let k = key();
+    let claimed = |now| {
+        let store = store.clone();
+        let k = k.clone();
+        async move {
+            match store
+                .claim_engine_send(&claim(&k, "t/s", now))
+                .await
+                .unwrap()
+            {
+                SendClaim::Claimed { attempt, .. } => attempt,
+                other => panic!("claimable: {other:?}"),
+            }
+        }
+    };
+    let stale = claimed(T0).await;
+    let later = T0 + LEASE + Duration::seconds(1);
+    let taken = claimed(later).await;
+    assert!(taken > stale);
+    assert!(
+        store
+            .finish_engine_send(&EngineSendFinish {
+                send_key: "t/s",
+                attempt: taken,
+                state: SendState::Failed,
+                error_class: Some("deferred"),
+                reason: "row behind",
+                next_attempt_at: Some(later),
+                refund: true,
+                now: later,
+            })
+            .await
+            .unwrap()
+    );
+    let next = claimed(later).await;
+    assert!(next > stale, "{next} reuses the stale attempt's {stale}");
+    assert!(!finish(&store, "t/s", stale, SendState::Sent, None, later).await);
+    assert!(finish(&store, "t/s", next, SendState::Sent, None, later).await);
+});
