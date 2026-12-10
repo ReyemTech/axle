@@ -101,6 +101,8 @@ struct Hooks {
     opened: Mutex<Vec<String>>,
     asked: Mutex<Vec<String>>,
     browser: Option<Browser>,
+    /// No admin secret: the owner approves a grant; the code to approve lands here.
+    grant: Option<Arc<Mutex<Option<String>>>>,
 }
 
 impl Hooks {
@@ -119,8 +121,14 @@ impl HostHooks for Hooks {
     fn admin_secret(&self) -> Option<String> {
         self.secret.clone()
     }
-    fn approve(&self, _verify_url: &str, _user_code: &str, _no_browser: bool) {
-        panic!("no grant expected: tests use the admin secret");
+    fn approve(&self, _verify_url: &str, user_code: &str, _no_browser: bool) {
+        let Some(code) = &self.grant else {
+            panic!("no grant expected: tests use the admin secret");
+        };
+        *code.lock().unwrap() = Some(user_code.to_string());
+    }
+    fn poll_interval(&self) -> Option<Duration> {
+        self.grant.as_ref().map(|_| Duration::from_millis(20))
     }
 }
 
@@ -151,10 +159,23 @@ impl GithubHooks for Hooks {
 }
 
 fn env<'a>(home: &TempHome, s: &Server, out: &'a mut Vec<u8>, hooks: &'a Hooks) -> GithubEnv<'a> {
+    // `io::Sink` has no size, so leaking one allocates nothing.
+    env_err(home, s, out, Box::leak(Box::new(io::sink())), hooks)
+}
+
+/// `env`, keeping what goes to stderr in `err`.
+fn env_err<'a>(
+    home: &TempHome,
+    s: &Server,
+    out: &'a mut Vec<u8>,
+    err: &'a mut dyn io::Write,
+    hooks: &'a Hooks,
+) -> GithubEnv<'a> {
     GithubEnv {
         home: home.path().to_path_buf(),
         server_url: Some(s.base.clone()),
         out,
+        err,
         hooks,
     }
 }
@@ -216,6 +237,49 @@ async fn status_json_round_trips() {
     let back: GithubStatus = serde_json::from_slice(&out).unwrap();
     assert_eq!(back.repos[0].repo, "acme/web");
     assert_eq!(back.repos[0].webhook, None);
+}
+
+/// Without `AXL_ADMIN_SECRET` the owner approves in the browser; the instructions go to
+/// stderr, so `--json` stdout is still exactly one JSON document.
+#[tokio::test]
+async fn status_json_with_a_grant_keeps_stdout_json() {
+    let s = server_with(true, true).await;
+    let home = TempHome::new();
+    let code: Arc<Mutex<Option<String>>> = Arc::default();
+    let hooks = Hooks {
+        grant: Some(code.clone()),
+        ..Hooks::default()
+    };
+    let state = s.state.clone();
+    let approver = tokio::spawn(async move {
+        loop {
+            let seen = code.lock().unwrap().clone();
+            if let Some(c) = seen {
+                let card = state.admin_grants.lookup(&c, state.clock.now()).unwrap();
+                assert_eq!(card.purpose, axle::http::admin::GrantPurpose::Github);
+                assert!(state.admin_grants.decide(card.id, true, state.clock.now()));
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    axle::cli::github::status(
+        &mut env_err(&home, &s, &mut out, &mut err, &hooks),
+        plain(true),
+    )
+    .await
+    .unwrap();
+    approver.await.unwrap();
+    let stdout = String::from_utf8(out).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {stdout}"));
+    assert_eq!(doc["repos"][0]["repo"], "acme/web");
+    let stderr = String::from_utf8(err).unwrap();
+    assert!(
+        stderr.contains("Approve these GitHub credential changes as the owner"),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]
@@ -485,9 +549,9 @@ async fn token_print_checks_and_prints_env_line() {
 
     let s = server_with(false, true).await;
     github_ok(&s.stub);
-    let mut out = Vec::new();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
     let got = axle::cli::github::token(
-        &mut env(&home, &s, &mut out, &hooks),
+        &mut env_err(&home, &s, &mut out, &mut err, &hooks),
         axle::cli::github::TokenArgs {
             merge: true,
             token_stdin: true,
@@ -498,11 +562,11 @@ async fn token_print_checks_and_prints_env_line() {
     .await
     .unwrap();
     assert!(!got.stored);
+    // With --print stdout is only the env line; the notes go to stderr.
     let text = String::from_utf8(out).unwrap();
-    assert!(
-        text.ends_with("AXL_GITHUB_MERGE_TOKEN=ghp_printME12\n"),
-        "{text}"
-    );
+    assert_eq!(text, "AXL_GITHUB_MERGE_TOKEN=ghp_printME12\n");
+    let notes = String::from_utf8(err).unwrap();
+    assert!(notes.contains("The token belongs to"), "{notes}");
     assert!(
         s.state
             .store
@@ -764,9 +828,9 @@ async fn app_create_print_writes_env_lines() {
         browser: Some(github_browser()),
         ..Hooks::owner()
     };
-    let mut out = Vec::new();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
     let got = axle::cli::github::app_create(
-        &mut env(&home, &s, &mut out, &hooks),
+        &mut env_err(&home, &s, &mut out, &mut err, &hooks),
         axle::cli::github::AppCreateArgs {
             print: true,
             webhook_url: Some("https://axle.example.com/v1/forge/github/webhook".into()),
@@ -795,6 +859,16 @@ async fn app_create_print_writes_env_lines() {
         "{text}"
     );
     assert!(!text.contains("starts inactive"), "{text}");
+    // The notes (the Workflows warning, where to open and install) go to stderr.
+    for note in [
+        "Workflows permission",
+        "to create the App",
+        "Install the App",
+    ] {
+        assert!(!text.contains(note), "{text}");
+    }
+    let notes = String::from_utf8(err).unwrap();
+    assert!(notes.contains("Install the App"), "{notes}");
     assert!(
         s.state
             .store

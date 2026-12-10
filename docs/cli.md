@@ -686,7 +686,9 @@ shell, otherwise the CLI prints a code and opens the approval page (the one `axl
 uses) for a `github` grant, which opens only the GitHub credential routes
 ([`/v1/admin/github`](http-api.md#github-credentials-v1admingithub)). Storing needs
 `AXL_SECRET_KEY` on the server; without it the commands stop before opening anything,
-unless you pass `--print`.
+unless you pass `--print`. The approval code and instructions go to stderr, and with
+`--print` so does every note, so stdout carries only the `--json` document or the `--print`
+env lines and can be piped or redirected as is.
 
 **`axl github app create`** registers a GitHub App for Axle through GitHub's manifest flow:
 

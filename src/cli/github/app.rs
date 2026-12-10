@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use super::{GithubEnv, OwnerClient, decode, usage};
+use super::{GithubEnv, OwnerClient, decode, notes, usage};
 use crate::cli::flow::Level;
 use crate::client::ClientError;
 use crate::delivery::github::permissions::{APP_EVENTS, APP_PERMISSIONS, WORKFLOWS};
@@ -388,7 +388,7 @@ pub async fn app_create(
     let webhook_active = !is_loopback(&webhook_url);
     if !webhook_active {
         f.say(
-            env.out,
+            notes(&mut *env.out, &mut *env.err, args.print),
             Level::Warning,
             format!(
                 "GitHub cannot reach {webhook_url}, so the App's webhook starts inactive; set \
@@ -399,7 +399,7 @@ pub async fn app_create(
     if !args.workflows {
         // Least privilege by default, but say what it costs before the App exists.
         f.say(
-            env.out,
+            notes(&mut *env.out, &mut *env.err, args.print),
             Level::Warning,
             "The App will not have Workflows permission, so it cannot merge PRs that change \
              .github/workflows/; pass --workflows if your projects' PRs do",
@@ -426,7 +426,7 @@ pub async fn app_create(
     .await?;
     let start = callback.url();
     f.say(
-        env.out,
+        notes(&mut *env.out, &mut *env.err, args.print),
         Level::Step,
         format!("Open {start} to create the App on GitHub, then click Create"),
     );
@@ -515,7 +515,7 @@ pub async fn app_create(
         true
     };
     f.say(
-        env.out,
+        notes(&mut *env.out, &mut *env.err, args.print),
         Level::Step,
         format!("Install the App on the repositories of your projects: {install_url}"),
     );

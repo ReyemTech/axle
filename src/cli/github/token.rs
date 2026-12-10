@@ -4,7 +4,7 @@
 
 use serde_json::json;
 
-use super::{GithubEnv, OwnerClient, decode, usage};
+use super::{GithubEnv, OwnerClient, decode, notes, usage};
 use crate::cli::flow::Level;
 use crate::client::ClientError;
 use crate::delivery::github::permissions::{MERGE_PERMISSIONS, READ_PERMISSIONS, WORKFLOWS};
@@ -152,7 +152,7 @@ pub async fn token(env: &mut GithubEnv<'_>, args: TokenArgs) -> Result<TokenOutc
             args.org.as_deref(),
         );
         f.say(
-            env.out,
+            notes(&mut *env.out, &mut *env.err, args.print),
             Level::Step,
             format!("Create the {which} token on GitHub (choose the repositories of your projects, then Generate): {url}"),
         );
@@ -192,20 +192,20 @@ pub async fn token(env: &mut GithubEnv<'_>, args: TokenArgs) -> Result<TokenOutc
     let stored: Option<CredentialView> = serde_json::from_value(answer["credential"].clone()).ok();
     let restart = answer["restart"].as_bool().unwrap_or(false);
     f.say(
-        env.out,
+        notes(&mut *env.out, &mut *env.err, args.print),
         Level::Info,
         format!("The token belongs to {}", check.login),
     );
     if check.repos.is_empty() {
         f.say(
-            env.out,
+            notes(&mut *env.out, &mut *env.err, args.print),
             Level::Warning,
             "No project names a GitHub repository yet, so no repository was checked",
         );
     }
     for c in &check.repos {
         let (level, line) = check_line(c);
-        f.say(env.out, level, line);
+        f.say(notes(&mut *env.out, &mut *env.err, args.print), level, line);
     }
     if args.print {
         let var = if args.merge {

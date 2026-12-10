@@ -61,6 +61,9 @@ impl HostHooks for SystemHostHooks {
 pub struct HostEnv<'a> {
     pub home: PathBuf,
     pub out: &'a mut dyn Write,
+    /// Where prompts for the person go (the owner approval): stderr, so stdout stays the
+    /// command's output.
+    pub err: &'a mut dyn Write,
     pub hooks: &'a dyn HostHooks,
 }
 
@@ -162,13 +165,15 @@ pub(crate) async fn owner_credential_for(
     no_browser: bool,
     ask: &GrantAsk,
 ) -> Result<Credential, ClientError> {
-    owner_credential_with(env.out, env.hooks, client, base, host, no_browser, ask).await
+    owner_credential_with(env.err, env.hooks, client, base, host, no_browser, ask).await
 }
 
 /// [`owner_credential_for`] with its writer and hooks passed apart, for commands whose
-/// environment is not a [`HostEnv`] (`axl github`).
+/// environment is not a [`HostEnv`] (`axl github`). The approval instructions go to
+/// `prompt` (stderr in the real process), never to the command's stdout, so `--json` and
+/// `--print` output stays machine-readable.
 pub(crate) async fn owner_credential_with(
-    out: &mut dyn Write,
+    prompt: &mut dyn Write,
     hooks: &dyn HostHooks,
     client: &reqwest::Client,
     base: &str,
@@ -201,12 +206,12 @@ pub(crate) async fn owner_credential_with(
         )
     });
     let _ = writeln!(
-        out,
+        prompt,
         "Approve {} as the owner of {base}: open {verify_url} and enter the code \
          {user_code}",
         ask.what
     );
-    let _ = out.flush();
+    let _ = prompt.flush();
     hooks.approve(&verify_url, &user_code, no_browser);
     let deadline = Instant::now() + GRANT_WAIT;
     loop {

@@ -93,7 +93,20 @@ pub struct GithubEnv<'a> {
     /// The server to use instead of the configured one (`AXL_SERVER_URL`, tests).
     pub server_url: Option<String>,
     pub out: &'a mut dyn Write,
+    /// Where prompts and notes for the person go when stdout is machine-readable (the owner
+    /// approval always; every note with `--print`): stderr in the real process.
+    pub err: &'a mut dyn Write,
     pub hooks: &'a dyn GithubHooks,
+}
+
+/// Where a note for the person goes: `err` when stdout carries machine-readable output
+/// (`--json`, `--print`), so a pipe or a redirect gets only that output; `out` otherwise.
+pub(crate) fn notes<'a>(
+    out: &'a mut dyn Write,
+    err: &'a mut dyn Write,
+    machine: bool,
+) -> &'a mut dyn Write {
+    if machine { err } else { out }
 }
 
 fn usage(msg: impl Into<String>) -> ClientError {
@@ -119,7 +132,7 @@ impl OwnerClient {
         let http = super::host::http()?;
         let hooks: &dyn HostHooks = env.hooks;
         let cred =
-            owner_credential_with(env.out, hooks, &http, &base, &host, no_browser, &GITHUB_ASK)
+            owner_credential_with(env.err, hooks, &http, &base, &host, no_browser, &GITHUB_ASK)
                 .await?;
         Ok(Self { http, base, cred })
     }

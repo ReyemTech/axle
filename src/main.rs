@@ -1257,6 +1257,7 @@ async fn db(command: DbCommand) -> CliResult {
             let mut env = axle::cli::host::HostEnv {
                 home,
                 out: &mut stdout,
+                err: &mut std::io::stderr(),
                 hooks: &axle::cli::host::SystemHostHooks,
             };
             axle::cli::db::backup(
@@ -1279,10 +1280,12 @@ async fn github(command: GithubCommand) -> CliResult {
     use axle::cli::github::{GithubEnv, StatusArgs, SystemGithubHooks};
     let home = home_dir()?;
     let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
     let mut env = GithubEnv {
         home,
         server_url: std::env::var("AXL_SERVER_URL").ok(),
         out: &mut stdout,
+        err: &mut stderr,
         hooks: &SystemGithubHooks,
     };
     match command {
@@ -1375,6 +1378,7 @@ async fn host(command: HostCommand) -> CliResult {
             let mut env = axle::cli::host::HostEnv {
                 home,
                 out: &mut stdout,
+                err: &mut std::io::stderr(),
                 hooks: &axle::cli::host::SystemHostHooks,
             };
             axle::cli::host::rename(
