@@ -2264,7 +2264,9 @@ async fn overview_data(state: &AppState) -> UiResult<(Counters, Vec<AgentCard>)>
         .map(|t| (t.session, t.tool))
         .collect();
     // Each agent's most recently updated held task, from one read per held status (not one
-    // read of every task an agent ever owned, per agent).
+    // read per agent of every task it ever owned, done ones included). Held tasks are the
+    // live work the top bar and the board read on every page too, so this stays bounded by
+    // what is in flight, not by history, and costs four reads however many agents show.
     let mut held: HashMap<AgentId, (OffsetDateTime, String)> = HashMap::new();
     for status in [
         TaskStatus::Planning,

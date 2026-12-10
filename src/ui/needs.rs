@@ -1041,6 +1041,9 @@ async fn delivery_needs(
 /// event says it conflicts, recorded at least `escalate_after(PrConflict)` ago. The agent is
 /// woken when the conflict starts; the card is for one that outlasts it. Derived on each
 /// read, so it goes away once the conflict clears. Oldest first.
+/// Conflict events `conflict_needs` reads per page.
+const CONFLICT_PAGE: u32 = 20;
+
 async fn conflict_needs(
     state: &AppState,
     labels: &mut Labels<'_>,
@@ -1085,22 +1088,34 @@ async fn conflict_needs(
         };
         // The episode: the run of `conflicting: true` events for this PR up to the latest
         // one. A push that still conflicts records another start, which must not reset it.
-        // Only its conflict events, newest first (not the whole history: a long-held task
-        // has an event per lease renewal).
-        let events = state
-            .store
-            .task_events_page(t.id, Some(TaskEventKind::PrConflict), None, u32::MAX)
-            .await?;
-        let run: Vec<_> = events
-            .iter()
-            // Only this PR's events: in a stack, another open PR's conflict episode is its own.
-            .filter_map(|e| {
-                let p = e.payload.as_ref()?;
-                (e.kind == TaskEventKind::PrConflict && p["number"].as_i64() == pr.number)
-                    .then_some((e.at, p))
-            })
-            .take_while(|(_, p)| p["conflicting"] == true)
-            .collect();
+        // Read newest first, a page of conflict events at a time, back to the episode's
+        // start only (not the task's whole history).
+        let mut run: Vec<(OffsetDateTime, serde_json::Value)> = Vec::new();
+        let mut before = None;
+        'pages: loop {
+            let page = state
+                .store
+                .task_events_page(t.id, Some(TaskEventKind::PrConflict), before, CONFLICT_PAGE)
+                .await?;
+            for e in &page {
+                // Only this PR's events: in a stack, another open PR's conflict episode is
+                // its own.
+                let Some(p) = e.payload.as_ref() else {
+                    continue;
+                };
+                if e.kind != TaskEventKind::PrConflict || p["number"].as_i64() != pr.number {
+                    continue;
+                }
+                if p["conflicting"] != true {
+                    break 'pages;
+                }
+                run.push((e.at, p.clone()));
+            }
+            match page.last() {
+                Some(e) if page.len() == CONFLICT_PAGE as usize => before = Some(e.id),
+                _ => break,
+            }
+        }
         let (Some((_, latest)), Some(&(at, _))) = (run.first(), run.last()) else {
             continue;
         };

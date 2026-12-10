@@ -191,6 +191,34 @@ async fn a_long_conflict_shows_after_six_hours_until_it_clears() {
     assert!(conflict_previews(&app, &cookie).await.is_empty());
 }
 
+// The episode is read newest first a page at a time: one that outlasts a page of conflict
+// events (a push per minute that still conflicts, and another PR's events in between) still
+// dates from its first start, and an earlier, cleared episode does not count.
+#[tokio::test]
+async fn a_conflict_episode_longer_than_a_page_dates_from_its_start() {
+    let app = app().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = claimed_with_pr(&app, &a, "Ship it").await;
+    conflict_at(&app, &t, true, "old0001").await;
+    app.clock.advance(time::Duration::hours(10));
+    conflict_at(&app, &t, false, "old0002").await;
+    app.clock.advance(time::Duration::hours(1));
+    conflict_at(&app, &t, true, "new0000").await;
+    for i in 0..30 {
+        app.clock.advance(time::Duration::minutes(1));
+        conflict_at(&app, &t, true, &format!("new{i:04}")).await;
+        conflict_of(&app, &t, 13, i % 2 == 0, "other").await;
+    }
+    app.clock
+        .advance(time::Duration::hours(6) - time::Duration::minutes(30));
+    // Signed in now: a session does not outlast the 17 hours this test moves the clock.
+    let cookie = app.login().await;
+    assert_eq!(
+        conflict_previews(&app, &cookie).await,
+        ["PR #12 has conflicted with main for 6h"]
+    );
+}
+
 #[tokio::test]
 async fn the_conflict_card_follows_the_project_setting() {
     let app = app().await;
