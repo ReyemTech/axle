@@ -140,14 +140,15 @@ impl TokenVerifier {
     }
 
     async fn probe(&self, token: &SecretToken, p: &Probe) -> Outcome {
-        match self.send(token, p.method.clone(), &p.path).await {
+        let sent = self.send(token, p.method.clone(), &p.path).await;
+        // A rate limit says nothing about permissions: the check is incomplete.
+        if let Ok((status, headers, body)) = &sent
+            && let Some(e) = rate_limit(*status, headers, body, OffsetDateTime::now_utc())
+        {
+            return Outcome::Failed(e.to_string());
+        }
+        match sent {
             Err(e) => Outcome::Failed(e),
-            // A rate limit says nothing about permissions: the check is incomplete.
-            Ok((status, headers, body))
-                if let Some(e) = rate_limit(status, &headers, &body, OffsetDateTime::now_utc()) =>
-            {
-                Outcome::Failed(e.to_string())
-            }
             Ok((status, headers, _)) => match status {
                 200..=299 | 409 => Outcome::Allowed,
                 422 if p.method == reqwest::Method::GET => Outcome::Allowed,
@@ -179,10 +180,17 @@ impl TokenVerifier {
             error: None,
             unverified: Vec::new(),
         };
-        let default_branch = match self
+        let sent = self
             .send(token, reqwest::Method::GET, &format!("/repos/{repo}"))
-            .await
+            .await;
+        // Rate limited: the check is incomplete, not a missing Metadata permission.
+        if let Ok((status, headers, body)) = &sent
+            && let Some(e) = rate_limit(*status, headers, body, OffsetDateTime::now_utc())
         {
+            check.error = Some(e.to_string());
+            return check;
+        }
+        let default_branch = match sent {
             Err(e) => {
                 check.error = Some(e);
                 return check;
@@ -202,12 +210,6 @@ impl TokenVerifier {
             }
             Ok((401, _, _)) => {
                 check.error = Some("GitHub rejected the token".into());
-                return check;
-            }
-            Ok((status, headers, body))
-                if let Some(e) = rate_limit(status, &headers, &body, OffsetDateTime::now_utc()) =>
-            {
-                check.error = Some(e.to_string());
                 return check;
             }
             Ok((403, headers, _)) => {
