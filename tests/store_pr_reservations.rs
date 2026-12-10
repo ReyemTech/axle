@@ -146,6 +146,7 @@ impl Px {
                 paths: paths.iter().map(|s| s.to_string()).collect(),
                 truncated: false,
                 skipped: 0,
+                listed: false,
                 notes,
                 now: self.clock.now(),
             })
@@ -196,6 +197,39 @@ fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
+// A listed list after a stand-in at the same head records its event even with the same
+// set (so the projector knows the full list was applied), and only once.
+store_matrix!(
+    a_listed_write_after_a_stand_in_is_recorded_once,
+    |store: Arc<dyn Store>| async move {
+        let px = Px::new(store).await;
+        let t = px.linked(12, "aa1").await;
+        let write = |listed: bool| PrPathsWrite {
+            task: t.id,
+            repo: "acme/web".into(),
+            number: 12,
+            head_sha: Some("aa1".into()),
+            paths: strings(&["src/a.rs"]),
+            truncated: false,
+            skipped: 0,
+            listed,
+            notes: vec![],
+            now: px.clock.now(),
+        };
+        let changed = |w: PrPathsWrite| {
+            let store = px.store.clone();
+            async move { store.record_pr_paths(&w).await.unwrap().unwrap().changed }
+        };
+        assert!(changed(write(false)).await);
+        assert!(!changed(write(false)).await);
+        assert!(changed(write(true)).await);
+        assert!(!changed(write(true)).await);
+        // A stand-in after the listed list, same set: nothing to record.
+        assert!(!changed(write(false)).await);
+        assert_eq!(px.pr_events(&t).await.len(), 2);
+    }
+);
+
 store_matrix!(pr_paths_are_recorded_once_per_head, |store: Arc<
     dyn Store,
 >| async move {
@@ -223,7 +257,7 @@ store_matrix!(pr_paths_are_recorded_once_per_head, |store: Arc<
         events[0].payload,
         Some(
             json!({"repo": "acme/web", "number": 12, "head_sha": "aa1", "count": 2, "truncated": false,
-                        "skipped": 0})
+                        "skipped": 0, "listed": false})
         )
     );
     assert_eq!(events[0].note.as_deref(), Some("PR #12 changes 2 files"));
@@ -595,7 +629,7 @@ store_matrix!(
         let files = ["a.rs".to_string(), "b.rs".to_string()];
         assert!(
             px.delivery
-                .apply_pr_files(&mine, &pr, "c20", &files, false)
+                .apply_pr_files(&mine, &pr, "c20", &files, false, true)
                 .await
                 .unwrap()
         );
@@ -641,7 +675,7 @@ store_matrix!(
         // PR 20 stops changing `b.rs`: only the pair with PR 13 stops.
         assert!(
             px.delivery
-                .apply_pr_files(&mine, &pr, "c20", &["a.rs".to_string()], false)
+                .apply_pr_files(&mine, &pr, "c20", &["a.rs".to_string()], false, true)
                 .await
                 .unwrap()
         );

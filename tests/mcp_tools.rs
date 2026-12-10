@@ -3678,7 +3678,7 @@ store_matrix!(
         assert!(
             server
                 .delivery
-                .apply_pr_files(&task, &pr, "aa1", &files, false)
+                .apply_pr_files(&task, &pr, "aa1", &files, false, true)
                 .await
                 .unwrap()
         );

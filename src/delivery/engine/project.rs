@@ -511,7 +511,10 @@ impl Projector {
     ///   could not finish leaves the row where it was, so the next pass tries again.
     /// - The changed files are applied when the head their reservations were last recorded
     ///   at is not this head (a PR linked after it was observed, or a failed write), or the
-    ///   head or target moved since `previous`.
+    ///   head or target moved since `previous`, or this snapshot holds the forge's own file
+    ///   list (`files_listed`) and the reservations at this head were recorded from a
+    ///   stand-in (the query's first page, kept when the files read failed). A listed list
+    ///   is applied once at its head, however incomplete (an oversized PR) it is.
     pub async fn project(
         &self,
         snap: &PrSnapshot,
@@ -551,10 +554,22 @@ impl Projector {
             p.change.head_sha != snap.change.head_sha
                 || p.change.target_branch != snap.change.target_branch
         });
-        if new_head || self.files_head(&task, &row.repo, row.number).await? != Some(head.into()) {
+        let applied = self.files_head(&task, &row.repo, row.number).await?;
+        let stale = match &applied {
+            Some((at, listed)) => at != head || (snap.change.files_listed && !listed),
+            None => true,
+        };
+        if new_head || stale {
             let (names, truncated) = files_of(snap);
             self.delivery
-                .apply_pr_files(&task, &pr, head, &names, truncated)
+                .apply_pr_files(
+                    &task,
+                    &pr,
+                    head,
+                    &names,
+                    truncated,
+                    snap.change.files_listed,
+                )
                 .await?;
         }
         // The CI write may have moved the row; read it again for the review write.
@@ -566,13 +581,14 @@ impl Projector {
     }
 
     /// The head this PR's file reservations were last recorded at (its newest `pr_paths`
-    /// event; `None`: never, or cleared since).
+    /// event; `None`: never, or cleared since), and whether that list was the forge's own
+    /// (`PrPathsWrite::listed`).
     async fn files_head(
         &self,
         task: &Task,
         repo: &str,
         number: i64,
-    ) -> Result<Option<String>, DeliveryError> {
+    ) -> Result<Option<(String, bool)>, DeliveryError> {
         Ok(self
             .delivery
             .store()
@@ -588,7 +604,10 @@ impl Projector {
                         .as_str()
                         .is_none_or(|r| r.eq_ignore_ascii_case(repo))
             })
-            .and_then(|p| p["head_sha"].as_str().map(str::to_string)))
+            .and_then(|p| {
+                let listed = p["listed"].as_bool().unwrap_or(false);
+                p["head_sha"].as_str().map(|h| (h.to_string(), listed))
+            }))
     }
 
     async fn row(

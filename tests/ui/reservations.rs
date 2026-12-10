@@ -175,7 +175,7 @@ async fn pr_paths_show_labelled_as_from_the_pr() {
     let applied = app
         .state
         .delivery
-        .apply_pr_files(&shipped, &pr, "aa1", &files, false)
+        .apply_pr_files(&shipped, &pr, "aa1", &files, false, true)
         .await
         .unwrap();
     assert!(applied);

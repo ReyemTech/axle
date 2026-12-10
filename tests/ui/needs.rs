@@ -292,7 +292,7 @@ async fn pr_files(app: &App, task: &Task, n: i64, sha: &str, files: &[&str]) {
     assert!(
         app.state
             .delivery
-            .apply_pr_files(task, &pr, sha, &files, false)
+            .apply_pr_files(task, &pr, sha, &files, false, true)
             .await
             .unwrap()
     );

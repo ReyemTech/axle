@@ -1042,6 +1042,82 @@ store_matrix!(
     }
 );
 
+// The files read failed, so the first projection reserved the query's first page (no
+// rename sources); the retry at the same head lists them all. The full list is applied
+// although neither the head nor the target moved, and only once: the same listed list
+// (an oversized PR's cut one included) is not applied again on later passes.
+store_matrix!(
+    listed_files_replace_a_first_page_at_the_same_head,
+    |store| async move {
+        let f = fx(store).await;
+        let file = |path: &str, previous: Option<&str>| {
+            serde_json::from_value(serde_json::json!(
+                {"path": path, "additions": 1, "deletions": 0, "change": "modified",
+                 "previous_path": previous}
+            ))
+            .unwrap()
+        };
+        let paths = || async {
+            let live = f
+                .store
+                .live_reservations(Some(f.project.id), T0)
+                .await
+                .unwrap();
+            let mut p = live
+                .iter()
+                .flat_map(|r| r.paths.clone())
+                .collect::<Vec<_>>();
+            p.sort();
+            p
+        };
+        let mut page = snap(9, "aaaa1111");
+        page.change.files = vec![file("src/a.rs", None), file("src/new.rs", None)];
+        f.projector().project(&page, None).await.unwrap();
+        assert_eq!(paths().await, vec!["src/a.rs", "src/new.rs"]);
+        let mut listed = page.clone();
+        listed.change.files = vec![
+            file("src/a.rs", None),
+            file("src/new.rs", Some("src/old.rs")),
+        ];
+        listed.change.files_listed = true;
+        listed.change.files_complete = false;
+        f.projector().project(&listed, Some(&page)).await.unwrap();
+        assert_eq!(paths().await, vec!["src/a.rs", "src/new.rs", "src/old.rs"]);
+        let events = f.events(TaskEventKind::PrPaths).await;
+        f.projector().project(&listed, Some(&listed)).await.unwrap();
+        f.projector().project(&listed, Some(&page)).await.unwrap();
+        assert_eq!(
+            f.events(TaskEventKind::PrPaths).await,
+            events,
+            "applied once"
+        );
+        // A stand-in at the same head never replaces the listed list.
+        f.projector().project(&page, Some(&listed)).await.unwrap();
+        assert_eq!(paths().await, vec!["src/a.rs", "src/new.rs", "src/old.rs"]);
+    }
+);
+
+// A listed list naming the same files as the first page it follows still records that it
+// was applied, so it is not applied again on every pass.
+store_matrix!(same_set_listed_is_recorded_once, |store| async move {
+    let f = fx(store).await;
+    let mut page = snap(9, "aaaa1111");
+    page.change.files = vec![
+        serde_json::from_value(serde_json::json!(
+            {"path": "src/a.rs", "additions": 1, "deletions": 0, "change": "modified"}
+        ))
+        .unwrap(),
+    ];
+    f.projector().project(&page, None).await.unwrap();
+    assert_eq!(f.events(TaskEventKind::PrPaths).await, 1);
+    let mut listed = page.clone();
+    listed.change.files_listed = true;
+    f.projector().project(&listed, Some(&page)).await.unwrap();
+    assert_eq!(f.events(TaskEventKind::PrPaths).await, 2);
+    f.projector().project(&listed, Some(&page)).await.unwrap();
+    assert_eq!(f.events(TaskEventKind::PrPaths).await, 2);
+});
+
 // A PR seen merged (a webhook) before it was linked: later passes do not read it again,
 // but the new link's row, still open, gets the stored merged state.
 store_matrix!(

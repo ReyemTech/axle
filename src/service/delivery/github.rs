@@ -546,8 +546,9 @@ impl DeliveryService {
     }
 
     /// Records the files `pr` changes at `head_sha` (names as GitHub lists them, `truncated`
-    /// when the list was cut at `MAX_PR_FILES`) as the task's `pr` reservations. When they
-    /// change (a new head or a new set), each other task in the project whose open PR starts
+    /// when the list was cut at `MAX_PR_FILES`, `listed` when it is the forge's own file list
+    /// rather than a stand-in, see `PrPathsWrite::listed`) as the task's `pr` reservations.
+    /// When they change (a new head or a new set), each other task in the project whose open PR starts
     /// or stops changing the same files gets a `pr_overlap` event on this task (no message:
     /// Needs you shows an overlap only once it lasts, see `ui::needs`), and the boards of
     /// every overlapping task refresh. Returns whether the store took the write (the PR still
@@ -559,6 +560,7 @@ impl DeliveryService {
         head_sha: &str,
         files: &[String],
         truncated: bool,
+        listed: bool,
     ) -> Result<bool, DeliveryError> {
         let Some(number) = pr.number else {
             return Ok(false);
@@ -589,6 +591,7 @@ impl DeliveryService {
                 paths,
                 truncated,
                 skipped,
+                listed,
                 notes: Vec::new(),
                 now,
             })
@@ -646,6 +649,7 @@ impl DeliveryService {
                 paths: Vec::new(),
                 truncated: false,
                 skipped: 0,
+                listed: false,
                 notes: Vec::new(),
                 now: self.clock.now(),
             })
