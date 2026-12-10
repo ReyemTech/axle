@@ -212,9 +212,15 @@ pub enum Decision {
     /// The rule's condition holds but its effect is already there (GitHub or Axle shows
     /// it): nothing to do. Recorded as a skip with `detail.satisfied = true`; the
     /// comparator counts it as a match for an old-poller action.
+    ///
+    /// `replay` is the action the rule takes when the effect is missing, for an effect of
+    /// several writes (a stage move and its signal): while its send is unfinished in the
+    /// ledger (an attempt made the first write and failed before the last), a live executor
+    /// performs it again, so the retry completes what the failed attempt left out.
     Satisfied {
         rule: RuleId,
         reason: String,
+        replay: Option<Box<Action>>,
     },
 }
 
@@ -244,6 +250,16 @@ impl Decision {
         Self::Satisfied {
             rule,
             reason: reason.into(),
+            replay: None,
+        }
+    }
+
+    /// `Satisfied`, replaying `action` while its send is unfinished (see `Satisfied`).
+    pub fn satisfied_replaying(rule: RuleId, reason: impl Into<String>, action: Action) -> Self {
+        Self::Satisfied {
+            rule,
+            reason: reason.into(),
+            replay: Some(Box::new(action)),
         }
     }
 }

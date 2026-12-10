@@ -12,6 +12,11 @@
 //!   waits for its retry, that gave up or that is finished is recorded and not performed. A
 //!   lost attempt (its lease ran out: a crash between the action and its record) is taken
 //!   over and the performer is told when it started, so it checks for the effect first.
+//! - **Replay:** a `Satisfied` decision of a rule the engine owns that names its action
+//!   (`replay`: a stage move, whose signal is a second write) is performed again while that
+//!   action's send is unfinished in the ledger, so an attempt that moved the stage and then
+//!   failed before its signal is finished by the next pass, though the rule now sees the
+//!   stage reached.
 //! - **Switching:** a (project, rule) the executor sees on the engine for the first time is
 //!   only recorded until `grace` has passed (a poller cycle that read the old setting may
 //!   still be acting); a rule that leaves the engine starts that wait again next time.
@@ -208,6 +213,34 @@ impl Executor {
                 }
                 continue;
             }
+            if let (
+                Some(l),
+                Some(Owner::Engine),
+                Decision::Satisfied {
+                    replay: Some(a), ..
+                },
+                true,
+            ) = (live, owner, decision, self.live.is_some())
+            {
+                // The effect looks done, but an attempt of it may have failed after its first
+                // write (a stage move whose signal was not written): finish that send.
+                match self.unfinished(&a.idempotency_key).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        match self.act(d, l, a, now).await {
+                            Ok(row) => out.push(row),
+                            Err(e) => {
+                                first_err.get_or_insert(e);
+                            }
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                        continue;
+                    }
+                }
+            }
             let row = match decision {
                 Decision::Skip { reason, .. } | Decision::Satisfied { reason, .. } => {
                     let detail = if matches!(decision, Decision::Satisfied { .. }) {
@@ -286,6 +319,16 @@ impl Executor {
             Some(e) => Err(e),
             None => Ok(out),
         }
+    }
+
+    /// Whether the send of the action keyed `idempotency_key` was started and not finished
+    /// (sending, or failed: retried when due, or recorded as given up).
+    async fn unfinished(&self, idempotency_key: &str) -> StoreResult<bool> {
+        Ok(self
+            .store
+            .engine_send(&send_key(idempotency_key))
+            .await?
+            .is_some_and(|row| matches!(row.state, SendState::Sending | SendState::Failed)))
     }
 
     /// One action of a rule the engine owns: wait out the switch, claim, perform, finish,

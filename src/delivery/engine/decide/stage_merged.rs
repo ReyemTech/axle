@@ -68,23 +68,25 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
     // commit went into its parent's branch), which Released and Deployed follow.
     let sha = stack_landing(s, ctx.parents, ctx.stack).and_then(|l| l.sha);
     let at = sha.as_deref().map(short).unwrap_or("an unknown commit");
-    if let Some(stage) = task.stage.filter(|st| *st >= DeliveryStage::Merged) {
-        return Decision::satisfied(
-            id,
-            format!(
-                "task is already at {}; PR #{n} merged into the default branch at {at}",
-                stage.as_str()
-            ),
-        );
-    }
-    Decision::Act(Action {
+    let action = Action {
         rule: id,
         idempotency_key: format!("stage_merged:{}", task.task_id),
         reason: format!(
             "PR #{n} merged into the default branch at {at} and no PR of the stack is open: Merged"
         ),
-        kind: ActionKind::AdvanceMerged { sha },
-    })
+        kind: ActionKind::AdvanceMerged { sha: sha.clone() },
+    };
+    if let Some(stage) = task.stage.filter(|st| *st >= DeliveryStage::Merged) {
+        return Decision::satisfied_replaying(
+            id,
+            format!(
+                "task is already at {}; PR #{n} merged into the default branch at {at}",
+                stage.as_str()
+            ),
+            action,
+        );
+    }
+    Decision::Act(action)
 }
 
 impl crate::delivery::engine::registry::Rule for StageMerged {
@@ -219,12 +221,25 @@ mod tests {
             stage: Some(DeliveryStage::Released),
             ..c.task.unwrap()
         });
+        let Decision::Satisfied { reason, replay, .. } = rule(&merged(7, "feat", "main"), &c)
+        else {
+            panic!("expected Satisfied")
+        };
         assert_eq!(
-            rule(&merged(7, "feat", "main"), &c),
-            Decision::satisfied(
-                RuleId::STAGE_MERGED,
-                "task is already at released; PR #7 merged into the default branch at m000000"
-            )
+            reason,
+            "task is already at released; PR #7 merged into the default branch at m000000"
+        );
+        // It names the move, so an unfinished send of it is finished.
+        let replay = replay.expect("the Merged move to replay");
+        assert_eq!(
+            replay.kind,
+            ActionKind::AdvanceMerged {
+                sha: Some("m00000007".into())
+            }
+        );
+        assert_eq!(
+            replay.idempotency_key,
+            "stage_merged:00000000-0000-0000-0000-000000000000"
         );
     }
 

@@ -579,3 +579,103 @@ store_matrix!(
         assert_eq!(f.task().await.status, TaskStatus::Delivering);
     }
 );
+
+/// The engine's snapshot of PR #9, merged into main at `abc123`, with release v1.2.0
+/// containing it.
+fn merged_released() -> PrSnapshot {
+    let mut s = snapshot();
+    s.change = serde_json::from_value(serde_json::json!({
+        "number": 9, "state": "merged", "draft": false, "title": "t",
+        "author": {"login": "octo", "bot": false},
+        "source_branch": "feat", "target_branch": "main", "default_branch": "main",
+        "head_sha": "aaaaaaaa1", "base_sha": "base", "mergeable": null,
+        "merge_state": "clean", "commits": [], "commits_complete": true, "files": [],
+        "files_complete": true, "patch_hash": null, "merge_commit_sha": "abc123",
+        "merged_at": "2026-12-09T08:55:00Z", "merge_method": "squash"
+    }))
+    .unwrap();
+    s.delivery = Some(
+        serde_json::from_value(serde_json::json!({
+            "read_at": "2026-12-09T09:00:00Z",
+            "releases": [{"id": "release:1", "tag": "v1.2.0", "draft": false,
+                          "prerelease": false, "published_at": "2026-12-09T08:58:00Z",
+                          "contains": true}],
+            "deployments": null
+        }))
+        .unwrap(),
+    );
+    s
+}
+
+store_matrix!(
+    engine_pass_finishes_a_stage_send_whose_signal_failed,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::SendState;
+        use common::pausing_store::PausingStore;
+        let ps = PausingStore::new(store);
+        let f = fx(ps.clone()).await;
+        let t = f.task().await;
+        let mut d = f
+            .store
+            .get_project_delivery(t.project_id)
+            .await
+            .unwrap()
+            .unwrap();
+        d.release_source = axle::domain::ReleaseSource::GithubReleases;
+        f.store.set_project_delivery(&d, None, None).await.unwrap();
+        store_snapshot(&f, &merged_released()).await;
+        let signals = |pick: fn(&axle::domain::DeliverySignal) -> bool| {
+            let store = f.store.clone();
+            async move {
+                store
+                    .recent_signals(t.project_id, 50)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(&pick)
+                    .count()
+            }
+        };
+        let send = |key: String| {
+            let store = f.store.clone();
+            async move { store.engine_send(&key).await.unwrap().expect("a send row") }
+        };
+        let merged_key = format!("stage_merged:{}", t.id.as_uuid());
+        let released_key = format!("release_stage:{}@release:1", t.id.as_uuid());
+
+        // Merged: the pass moves the stage, the signal write fails.
+        let pass = live_pass(&f, &["stage_merged"]).await;
+        ps.fail_once("insert_signal");
+        pass.run().await;
+        let stages = f.store.task_stages(f.task).await.unwrap();
+        assert!(stages.iter().any(|r| r.stage == DeliveryStage::Merged));
+        assert_eq!(signals(|s| s.sha.as_deref() == Some("abc123")).await, 0);
+        assert_eq!(send(merged_key.clone()).await.state, SendState::Failed);
+        // The next pass sees Merged reached, yet replays the unfinished send: the signal is
+        // written and the send finished.
+        f.clock.advance(Duration::minutes(2));
+        pass.run().await;
+        assert_eq!(signals(|s| s.sha.as_deref() == Some("abc123")).await, 1);
+        assert_ne!(send(merged_key.clone()).await.state, SendState::Failed);
+
+        // Released, the same way.
+        let pass = live_pass(&f, &["stage_merged", "release_stage"]).await;
+        f.clock.advance(Duration::minutes(1));
+        ps.fail_once("insert_signal");
+        pass.run().await;
+        let stages = f.store.task_stages(f.task).await.unwrap();
+        assert!(stages.iter().any(|r| r.stage == DeliveryStage::Released));
+        assert_eq!(signals(|s| s.version.as_deref() == Some("v1.2.0")).await, 0);
+        assert_eq!(send(released_key.clone()).await.state, SendState::Failed);
+        f.clock.advance(Duration::minutes(2));
+        pass.run().await;
+        assert_eq!(signals(|s| s.version.as_deref() == Some("v1.2.0")).await, 1);
+        let finished = send(released_key.clone()).await;
+        assert_ne!(finished.state, SendState::Failed, "{finished:?}");
+        // Later passes write nothing more.
+        f.clock.advance(Duration::minutes(5));
+        pass.run().await;
+        assert_eq!(signals(|s| s.sha.as_deref() == Some("abc123")).await, 1);
+        assert_eq!(signals(|s| s.version.as_deref() == Some("v1.2.0")).await, 1);
+    }
+);

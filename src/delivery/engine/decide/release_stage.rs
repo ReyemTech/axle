@@ -7,7 +7,9 @@
 //! that contains the merge commit wins (call 8).
 
 use super::{Action, ActionKind, Decision, RuleContext, RuleId, short};
-use crate::delivery::engine::model::{CrState, DeployState, PrSnapshot};
+use crate::delivery::engine::model::{
+    CrState, DeployState, DeploymentSeen, PrSnapshot, ReleaseSeen,
+};
 use crate::delivery::github::poller::releases::tag_matches;
 use crate::domain::{DeliveryStage, DeploySource, ReleaseSource};
 use crate::store::EngineMark;
@@ -92,28 +94,30 @@ pub fn release_rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
         .collect();
     let found = eligible.iter().find(|r| r.contains == Some(true));
     let task = ctx.task.map(|t| t.task_id).unwrap_or_default();
+    let act = |r: &ReleaseSeen| Action {
+        rule: id,
+        idempotency_key: format!("release_stage:{task}@{}", r.id),
+        reason: format!(
+            "{} is the oldest release that contains merge commit {}: Released",
+            r.tag,
+            short(&sha)
+        ),
+        kind: ActionKind::AdvanceReleased {
+            version: r.tag.clone(),
+            release: r.id.clone(),
+        },
+    };
     match found {
-        Some(r) if reached(ctx, DeliveryStage::Released) => Decision::satisfied(
+        Some(r) if reached(ctx, DeliveryStage::Released) => Decision::satisfied_replaying(
             id,
             format!(
                 "task is already released; {} contains merge commit {}",
                 r.tag,
                 short(&sha)
             ),
+            act(r),
         ),
-        Some(r) => Decision::Act(Action {
-            rule: id,
-            idempotency_key: format!("release_stage:{task}@{}", r.id),
-            reason: format!(
-                "{} is the oldest release that contains merge commit {}: Released",
-                r.tag,
-                short(&sha)
-            ),
-            kind: ActionKind::AdvanceReleased {
-                version: r.tag.clone(),
-                release: r.id.clone(),
-            },
-        }),
+        Some(r) => Decision::Act(act(r)),
         None if unreadable.is_some() => skip(unreadable.unwrap_or_default()),
         None => {
             let open = eligible.iter().filter(|r| r.contains.is_none()).count();
@@ -175,8 +179,22 @@ pub fn deploy_rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
     } else {
         format!("`{want}`")
     };
+    let act = |d: &DeploymentSeen| Action {
+        rule: id,
+        idempotency_key: format!("deploy_stage:{task}@{}", d.id),
+        reason: format!(
+            "successful deployment {} to `{}` contains merge commit {}: Deployed",
+            d.id,
+            d.environment,
+            short(&sha)
+        ),
+        kind: ActionKind::AdvanceDeployed {
+            environment: d.environment.clone(),
+            deployment: d.id.clone(),
+        },
+    };
     match found {
-        Some(d) if reached(ctx, DeliveryStage::Deployed) => Decision::satisfied(
+        Some(d) if reached(ctx, DeliveryStage::Deployed) => Decision::satisfied_replaying(
             id,
             format!(
                 "task is already deployed; deployment {} to `{}` contains merge commit {}",
@@ -184,21 +202,9 @@ pub fn deploy_rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
                 d.environment,
                 short(&sha)
             ),
+            act(d),
         ),
-        Some(d) => Decision::Act(Action {
-            rule: id,
-            idempotency_key: format!("deploy_stage:{task}@{}", d.id),
-            reason: format!(
-                "successful deployment {} to `{}` contains merge commit {}: Deployed",
-                d.id,
-                d.environment,
-                short(&sha)
-            ),
-            kind: ActionKind::AdvanceDeployed {
-                environment: d.environment.clone(),
-                deployment: d.id.clone(),
-            },
-        }),
+        Some(d) => Decision::Act(act(d)),
         None if unreadable.is_some() => skip(unreadable.unwrap_or_default()),
         None => {
             let open = candidates.iter().filter(|d| d.contains.is_none()).count();
