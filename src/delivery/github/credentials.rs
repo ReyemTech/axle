@@ -187,6 +187,9 @@ pub enum CredentialError {
     },
     #[error("could not get a GitHub App installation token ({0})")]
     Mint(String),
+    /// The App's installation list failed or ended early; nothing was changed from it.
+    #[error("could not list the GitHub App's installations ({0})")]
+    Listing(String),
 }
 
 impl CredentialError {
@@ -203,6 +206,7 @@ impl CredentialError {
             Self::InstallationSuspended { .. } => "installation_suspended",
             Self::InstallationMissing { .. } => "installation_missing",
             Self::Mint(_) => "token_mint_failed",
+            Self::Listing(_) => "installation_list_failed",
         }
     }
 }

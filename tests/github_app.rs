@@ -140,6 +140,27 @@ async fn installations_paged() {
     assert_eq!(stub.requests().len(), 2);
 }
 
+/// A list that does not reach its last page is an error, not the installations read so
+/// far (a sync would take the rest as removed).
+#[tokio::test]
+async fn installations_incomplete_is_an_error() {
+    let stub = GithubStub::start().await;
+    let again = format!(
+        "<{}/app/installations?per_page=100&page=1>; rel=\"next\"",
+        stub.url
+    );
+    stub.on(
+        "GET",
+        "/app/installations?per_page=100&page=1",
+        vec![StubResponse::ok(json!([])).header("link", &again)],
+    );
+    let err = AppClient::new(stub.url.clone())
+        .installations(&app(), T0)
+        .await
+        .unwrap_err();
+    assert_eq!(err.class(), "installation_list_failed", "{err}");
+}
+
 #[tokio::test]
 async fn installation_lookup() {
     let stub = GithubStub::start().await;

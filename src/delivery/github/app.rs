@@ -292,7 +292,8 @@ impl AppClient {
         }
     }
 
-    /// `GET /app/installations`, every page (up to 3 000 installations).
+    /// `GET /app/installations`, every page (up to 3 000 installations). Any failed page, or
+    /// a list longer than that, is an error rather than the installations read so far.
     pub async fn installations(
         &self,
         app: &AppSecrets,
@@ -306,16 +307,22 @@ impl AppClient {
             match status {
                 200..=299 => {}
                 401 => return Err(CredentialError::AppAuth),
-                s => return Err(CredentialError::Mint(format!("HTTP {s}"))),
+                s => return Err(CredentialError::Listing(format!("HTTP {s}"))),
             }
             let items: Vec<WireInstallation> = decode(&body)?;
             out.extend(items.into_iter().map(Installation::from));
             match next {
+                None => return Ok(out),
                 Some(n) if n > page && page < MAX_PAGES => page = n,
-                _ => break,
+                // A list we cannot read to its end is not the App's installations: a caller
+                // would take the ones it did not reach as removed.
+                Some(_) => {
+                    return Err(CredentialError::Listing(format!(
+                        "more than {MAX_PAGES} pages"
+                    )));
+                }
             }
         }
-        Ok(out)
     }
 
     /// `GET /app/installations/{id}`; `None` when GitHub shows no such installation.

@@ -255,7 +255,9 @@ impl ForgeCredentialService {
 
     /// Reads the App's installations. With `Binding::Auto` each is bound to this scope; with
     /// `SignedState` only those already bound are refreshed and the rest are reported
-    /// unbound. A bound installation GitHub no longer lists is marked removed.
+    /// unbound. A bound installation GitHub no longer lists is marked removed, only after
+    /// the whole list was read: a failed or incomplete listing changes nothing and returns
+    /// the error.
     pub async fn sync_installations(&self) -> Result<SyncReport, ForgeCredentialError> {
         let app = self
             .resolver

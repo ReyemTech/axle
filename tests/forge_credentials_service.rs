@@ -326,6 +326,42 @@ async fn sync_marks_removed_and_suspended() {
     assert_eq!(by("9"), AccountStatus::Removed);
 }
 
+/// A listing whose second page fails marks nothing removed: the installations it did not
+/// reach are not gone, and the error comes back.
+#[tokio::test]
+async fn sync_failed_page_changes_nothing() {
+    let f = fx(true, true, Binding::Auto).await;
+    f.bound("7", AccountBinding::Auto).await;
+    f.bound("9", AccountBinding::Auto).await;
+    let next = format!(
+        "<{}/app/installations?per_page=100&page=2>; rel=\"next\"",
+        f.stub.url
+    );
+    f.stub.on(
+        "GET",
+        "/app/installations?per_page=100&page=1",
+        vec![StubResponse::ok(json!([inst(7, "all")])).header("link", &next)],
+    );
+    f.stub.on(
+        "GET",
+        "/app/installations?per_page=100&page=2",
+        vec![StubResponse::json(502, json!({ "message": "bad gateway" }))],
+    );
+    let err = f.svc.sync_installations().await.unwrap_err();
+    match &err {
+        ForgeCredentialError::Credential(e) => {
+            assert_eq!(e.class(), "installation_list_failed", "{e}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let accounts = f.store.list_forge_accounts(FORGE, &f.host()).await.unwrap();
+    assert_eq!(accounts.len(), 2);
+    assert!(
+        accounts.iter().all(|a| a.status == AccountStatus::Active),
+        "{accounts:?}"
+    );
+}
+
 #[tokio::test]
 async fn sync_without_app_is_no_app() {
     let f = fx(true, false, Binding::Auto).await;
