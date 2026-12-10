@@ -242,39 +242,7 @@ pub fn old_side(rule: RuleId, ev: &OldEvidence) -> Option<OldSide> {
         }
         RuleId::AUTO_COMPLETE => {
             let short = &head[..head.len().min(7)];
-            let found = ev.events.iter().find_map(|e| {
-                let p = e.payload.as_ref()?;
-                match e.kind {
-                    TaskEventKind::Done
-                        if p["auto"] == "clean_pr" && p["head_sha"].as_str() == Some(head) =>
-                    {
-                        Some((
-                            e,
-                            "complete_clean",
-                            format!("auto-completed the clean stack at {short}"),
-                        ))
-                    }
-                    TaskEventKind::Done
-                        if p["auto"] == "merged"
-                            && ev.merge_sha.is_some()
-                            && p["merge_commit_sha"].as_str() == ev.merge_sha =>
-                    {
-                        Some((
-                            e,
-                            "complete_merged",
-                            "auto-completed on the merge".to_string(),
-                        ))
-                    }
-                    TaskEventKind::Reopened
-                        if p["number"].as_i64() == Some(number)
-                            && p["head_sha"].as_str() == Some(head) =>
-                    {
-                        Some((e, "reopen_task", format!("reopened on findings at {short}")))
-                    }
-                    _ => None,
-                }
-            });
-            match found {
+            match old_completion(ev) {
                 Some((e, kind, what)) => OldSide {
                     acted: true,
                     kind: Some(kind),
@@ -284,9 +252,7 @@ pub fn old_side(rule: RuleId, ev: &OldEvidence) -> Option<OldSide> {
                 None => OldSide {
                     acted: false,
                     kind: None,
-                    reason: format!(
-                        "no auto-completion or reopen recorded for PR #{number} at {short}"
-                    ),
+                    reason: format!("no auto-completion recorded for PR #{number} at {short}"),
                     at: None,
                 },
             }
@@ -295,6 +261,116 @@ pub fn old_side(rule: RuleId, ev: &OldEvidence) -> Option<OldSide> {
         RuleId::RELEASE_STAGE => stage_side(ev.stages, DeliveryStage::Released, "advance_released"),
         RuleId::DEPLOY_STAGE => stage_side(ev.stages, DeliveryStage::Deployed, "advance_deployed"),
         _ => return None,
+    })
+}
+
+/// The shadow-diff key of `auto_complete`'s reopen comparison. A task can be completed and
+/// then reopened on one head, so the two lifecycle actions are compared separately: the
+/// completion under `auto_complete`, the reopen under this key.
+pub const AUTO_COMPLETE_REOPEN: &str = "auto_complete:reopen";
+
+/// The old poller's earliest completion for this head (a clean stack at `head`, or the merge
+/// with `merge_sha`): the event, the matching engine kind and what it did.
+fn old_completion<'a>(ev: &OldEvidence<'a>) -> Option<(&'a TaskEvent, &'static str, String)> {
+    let short = &ev.head[..ev.head.len().min(7)];
+    ev.events
+        .iter()
+        .filter(|e| e.kind == TaskEventKind::Done)
+        .filter_map(|e| {
+            let p = e.payload.as_ref()?;
+            if p["auto"] == "clean_pr" && p["head_sha"].as_str() == Some(ev.head) {
+                Some((
+                    e,
+                    "complete_clean",
+                    format!("auto-completed the clean stack at {short}"),
+                ))
+            } else if p["auto"] == "merged"
+                && ev.merge_sha.is_some()
+                && p["merge_commit_sha"].as_str() == ev.merge_sha
+            {
+                Some((
+                    e,
+                    "complete_merged",
+                    "auto-completed on the merge".to_string(),
+                ))
+            } else {
+                None
+            }
+        })
+        .min_by_key(|(e, _, _)| e.at)
+}
+
+/// When the old poller completed the task for this head, if it did.
+pub fn old_completed_at(ev: &OldEvidence) -> Option<OffsetDateTime> {
+    old_completion(ev).map(|(e, _, _)| e.at)
+}
+
+/// The old poller's side of the reopen comparison: its earliest `reopened` event for this PR
+/// and head after `after` (the completion it undoes; any time when `None`).
+pub fn old_reopen_side(ev: &OldEvidence, after: Option<OffsetDateTime>) -> OldSide {
+    let short = &ev.head[..ev.head.len().min(7)];
+    let found = ev
+        .events
+        .iter()
+        .filter(|e| e.kind == TaskEventKind::Reopened)
+        .filter(|e| after.is_none_or(|t| e.at > t))
+        .filter(|e| {
+            e.payload.as_ref().is_some_and(|p| {
+                p["number"].as_i64() == Some(ev.number) && p["head_sha"].as_str() == Some(ev.head)
+            })
+        })
+        .min_by_key(|e| e.at);
+    match found {
+        Some(e) => OldSide {
+            acted: true,
+            kind: Some("reopen_task"),
+            reason: format!("reopened on findings at {short} at {}", when(e.at)),
+            at: Some(e.at),
+        },
+        None => OldSide {
+            acted: false,
+            kind: None,
+            reason: match after {
+                Some(t) => format!(
+                    "no reopen recorded for PR #{} at {short} after the completion at {}",
+                    ev.number,
+                    when(t)
+                ),
+                None => format!("no reopen recorded for PR #{} at {short}", ev.number),
+            },
+            at: None,
+        },
+    }
+}
+
+/// `auto_complete`'s rows for one (PR, head) split by lifecycle: the completion side (every
+/// row but a reopen action) and the reopen actions.
+pub fn split_lifecycle(rows: Vec<EngineAction>) -> (Vec<EngineAction>, Vec<EngineAction>) {
+    rows.into_iter().partition(|r| {
+        !(r.decision == DecisionKind::Action && r.action_kind.as_deref() == Some("reopen_task"))
+    })
+}
+
+/// The engine's side of the reopen comparison: its first reopen action, else its newest
+/// decision for the head, which did not reopen (a satisfied completion does not count as a
+/// reopen). `None` without rows.
+pub fn engine_reopen_side(
+    completion: &[EngineAction],
+    reopens: &[EngineAction],
+) -> Option<EngineSide> {
+    if !reopens.is_empty() {
+        return engine_side(reopens);
+    }
+    let first_seen = completion.iter().map(|r| r.first_seen_at).min()?;
+    let row = completion.iter().max_by_key(|r| (r.last_seen_at, r.id))?;
+    Some(EngineSide {
+        acted: false,
+        kind: None,
+        reason: format!("no reopen decided; last decision: {}", row.reason),
+        decision: DecisionKind::Skip,
+        action_id: Some(row.id),
+        first_seen,
+        satisfied: false,
     })
 }
 
@@ -648,10 +724,11 @@ mod tests {
                 TaskEventKind::Done,
                 Some("complete_merged"),
             ),
+            // A reopen is compared on its own (`old_reopen_side`), never as a completion.
             (
                 serde_json::json!({ "number": 7, "head_sha": "bbbbbbbb2", "threads": 1 }),
                 TaskEventKind::Reopened,
-                Some("reopen_task"),
+                None,
             ),
             (
                 serde_json::json!({ "auto": "clean_pr", "head_sha": "other" }),
@@ -663,6 +740,78 @@ mod tests {
             let o = old_side(RuleId::AUTO_COMPLETE, &evidence(&[], &events, &[], &marks)).unwrap();
             assert_eq!(o.kind, want);
         }
+    }
+
+    /// Complete then reopen on one head: the completion compares with the completion, the
+    /// reopen with the `reopened` event after it.
+    #[test]
+    fn reopen_compares_apart_from_the_completion() {
+        let marks = ReviewMarks::default();
+        let mut done = event(
+            TaskEventKind::Done,
+            serde_json::json!({ "auto": "clean_pr", "head_sha": "bbbbbbbb2" }),
+        );
+        done.at = T0;
+        let mut reopened = event(
+            TaskEventKind::Reopened,
+            serde_json::json!({ "number": 7, "head_sha": "bbbbbbbb2", "threads": 1 }),
+        );
+        reopened.at = T0 + time::Duration::minutes(5);
+        let mut complete = row(
+            DecisionKind::Action,
+            Some("complete_clean"),
+            "every open PR is clean",
+            T0,
+        );
+        complete.rule = "auto_complete".into();
+        let mut satisfied = row(
+            DecisionKind::Skip,
+            None,
+            "task is already delivering; the stack is clean",
+            T0 + time::Duration::minutes(1),
+        );
+        satisfied.detail = serde_json::json!({ "satisfied": true });
+        let mut reopen = row(
+            DecisionKind::Action,
+            Some("reopen_task"),
+            "1 unresolved review thread(s)",
+            T0 + time::Duration::minutes(5),
+        );
+        reopen.rule = "auto_complete".into();
+        let later = T0 + time::Duration::minutes(30);
+
+        // Only the old side reopens: the completion matches, the reopen is old-only.
+        let events = [done.clone(), reopened.clone()];
+        let ev = evidence(&[], &events, &[], &marks);
+        let (completion, reopens) = split_lifecycle(vec![complete.clone(), satisfied.clone()]);
+        let e = engine_side(&completion).unwrap();
+        let o = old_side(RuleId::AUTO_COMPLETE, &ev).unwrap();
+        assert_eq!(o.kind, Some("complete_clean"));
+        assert_eq!(verdict(&e, &o, later), Some(ShadowVerdict::Match));
+        let er = engine_reopen_side(&completion, &reopens).unwrap();
+        let or = old_reopen_side(&ev, old_completed_at(&ev));
+        assert_eq!(or.kind, Some("reopen_task"));
+        assert!(!er.acted && !er.satisfied, "{er:?}");
+        assert_eq!(verdict(&er, &or, later), Some(ShadowVerdict::OldOnly));
+
+        // Both reopen: both comparisons match.
+        let (completion, reopens) =
+            split_lifecycle(vec![complete.clone(), satisfied, reopen.clone()]);
+        assert_eq!(reopens.len(), 1);
+        let e = engine_side(&completion).unwrap();
+        assert_eq!(e.kind.as_deref(), Some("complete_clean"));
+        assert_eq!(verdict(&e, &o, later), Some(ShadowVerdict::Match));
+        let er = engine_reopen_side(&completion, &reopens).unwrap();
+        assert_eq!(verdict(&er, &or, later), Some(ShadowVerdict::Match));
+
+        // Only the engine reopens: engine-only. A reopen before the completion is not one.
+        let mut early = reopened.clone();
+        early.at = T0 - time::Duration::minutes(5);
+        let events = [early, done];
+        let ev = evidence(&[], &events, &[], &marks);
+        let or = old_reopen_side(&ev, old_completed_at(&ev));
+        assert!(!or.acted);
+        assert_eq!(verdict(&er, &or, later), Some(ShadowVerdict::EngineOnly));
     }
 
     #[test]

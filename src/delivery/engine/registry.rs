@@ -102,10 +102,20 @@ impl RuleRegistry {
         self.get(id).map(|r| r.label())
     }
 
-    /// The label of `id`, or `id` itself for a rule this registry does not know.
+    /// The label of `id`, or `id` itself for a rule this registry does not know. A rule's
+    /// sub-comparison (`<rule>:<part>`, such as `auto_complete:reopen`) reads
+    /// "<label> (<part>)".
     pub fn label_or_id(&self, id: &str) -> String {
-        self.label(id)
-            .map_or_else(|| id.to_string(), str::to_string)
+        if let Some(label) = self.label(id) {
+            return label.to_string();
+        }
+        match id.split_once(':') {
+            Some((rule, part)) => match self.label(rule) {
+                Some(label) => format!("{label} ({part})"),
+                None => id.to_string(),
+            },
+            None => id.to_string(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -233,6 +243,8 @@ mod tests {
         assert!(r.register(Arc::new(Named("acme.x"))).is_err());
         assert_eq!(r.label_or_id("acme.x"), "Named");
         assert_eq!(r.label_or_id("gone"), "gone");
+        assert_eq!(r.label_or_id("acme.x:reopen"), "Named (reopen)");
+        assert_eq!(r.label_or_id("gone:reopen"), "gone:reopen");
     }
 
     #[test]

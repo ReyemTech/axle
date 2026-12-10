@@ -10,7 +10,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::compare::{
-    NO_LEGACY, NoteSeen, OldEvidence, SETTLED_FOLLOW, SHADOW_WINDOW, engine_side, old_side, verdict,
+    AUTO_COMPLETE_REOPEN, EngineSide, NO_LEGACY, NoteSeen, OldEvidence, OldSide, SETTLED_FOLLOW,
+    SHADOW_WINDOW, engine_reopen_side, engine_side, old_completed_at, old_reopen_side, old_side,
+    split_lifecycle, verdict,
 };
 use super::decide::marks::{PATCH_HASH, REVIEWED_COMMITS, REVIEWED_HEAD};
 use super::decide::{
@@ -378,10 +380,7 @@ impl RulePass {
                 .into_iter()
                 .filter(|r| r.key.forge == key.forge && r.key.host == key.host)
                 .collect();
-            let Some(e) = engine_side(&rows) else {
-                continue;
-            };
-            let evidence = OldEvidence {
+            let evidence = |since: time::OffsetDateTime| OldEvidence {
                 number,
                 head,
                 marks: &f.pr.review_marks,
@@ -389,37 +388,65 @@ impl RulePass {
                 events: &events,
                 stages: &stages,
                 merge_sha: snap.change.merge_commit_sha.as_deref(),
-                since: e.first_seen - SHADOW_WINDOW,
+                since,
             };
-            let (v, old_reason, old_kind) = match old_side(rule, &evidence) {
-                Some(o) => match verdict(&e, &o, now) {
-                    Some(v) => (v, o.reason, o.kind),
-                    None => continue,
-                },
-                // A rule the old poller does not have: its actions are engine-only, its
-                // skips are not compared.
-                None if e.decision == DecisionKind::Action || e.acted => {
-                    (ShadowVerdict::EngineOnly, NO_LEGACY.to_string(), None)
+            // (diff key, engine side, old side) per comparison; `auto_complete` compares its
+            // completion and its reopen apart, each with the old poller's matching event.
+            let mut comparisons: Vec<(&str, EngineSide, Option<OldSide>)> = Vec::new();
+            if rule == RuleId::AUTO_COMPLETE {
+                let (completion, reopens) = split_lifecycle(rows);
+                let first_completion = completion
+                    .iter()
+                    .filter(|r| r.decision == DecisionKind::Action)
+                    .map(|r| r.first_seen_at)
+                    .min();
+                if let Some(e) = engine_side(&completion) {
+                    let ev = evidence(e.first_seen - SHADOW_WINDOW);
+                    comparisons.push((rule.as_str(), e, old_side(rule, &ev)));
                 }
-                None => continue,
-            };
-            self.store
-                .upsert_shadow_diff(&ShadowDiffWrite {
-                    key: &key,
-                    head_sha: head,
-                    rule: rule.as_str(),
-                    task_id: Some(task_id),
-                    verdict: v,
-                    engine_decision: e.decision,
-                    engine_reason: &e.reason,
-                    old_reason: &old_reason,
-                    engine_kind: e.kind.as_deref(),
-                    old_kind,
-                    engine_action_id: e.action_id,
-                    now,
-                })
-                .await?;
-            report.diffs += 1;
+                if let Some(e) = engine_reopen_side(&completion, &reopens) {
+                    let ev = evidence(e.first_seen - SHADOW_WINDOW);
+                    let o = old_reopen_side(&ev, old_completed_at(&ev).or(first_completion));
+                    // Neither side reopened: nothing to compare.
+                    if e.acted || o.acted {
+                        comparisons.push((AUTO_COMPLETE_REOPEN, e, Some(o)));
+                    }
+                }
+            } else if let Some(e) = engine_side(&rows) {
+                let ev = evidence(e.first_seen - SHADOW_WINDOW);
+                comparisons.push((rule.as_str(), e, old_side(rule, &ev)));
+            }
+            for (diff_rule, e, old) in comparisons {
+                let (v, old_reason, old_kind) = match old {
+                    Some(o) => match verdict(&e, &o, now) {
+                        Some(v) => (v, o.reason, o.kind),
+                        None => continue,
+                    },
+                    // A rule the old poller does not have: its actions are engine-only, its
+                    // skips are not compared.
+                    None if e.decision == DecisionKind::Action || e.acted => {
+                        (ShadowVerdict::EngineOnly, NO_LEGACY.to_string(), None)
+                    }
+                    None => continue,
+                };
+                self.store
+                    .upsert_shadow_diff(&ShadowDiffWrite {
+                        key: &key,
+                        head_sha: head,
+                        rule: diff_rule,
+                        task_id: Some(task_id),
+                        verdict: v,
+                        engine_decision: e.decision,
+                        engine_reason: &e.reason,
+                        old_reason: &old_reason,
+                        engine_kind: e.kind.as_deref(),
+                        old_kind,
+                        engine_action_id: e.action_id,
+                        now,
+                    })
+                    .await?;
+                report.diffs += 1;
+            }
         }
         Ok(())
     }

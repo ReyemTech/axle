@@ -701,3 +701,141 @@ store_matrix_raw!(
         assert_eq!(top_diff.verdict, ShadowVerdict::Match, "{top_diff:?}");
     }
 );
+
+/// PR #9 clean on head `aaaaaaaa1`, approved there by `rev`.
+fn clean_snapshot() -> PrSnapshot {
+    use axle::delivery::engine::model::{Access, Person, Review, Verdict};
+    let mut s = snapshot("passing");
+    s.checks.items.clear();
+    s.reviews.items.push(Review {
+        reviewer: Person {
+            login: "rev".into(),
+            bot: false,
+        },
+        access: Access::Collaborator,
+        verdict: Verdict::Approved,
+        head_sha: Some("aaaaaaaa1".into()),
+        submitted_at: Some(T0),
+        comments: Some(0),
+    });
+    s
+}
+
+fn old_event(
+    task: TaskId,
+    at: OffsetDateTime,
+    kind: axle::domain::TaskEventKind,
+    payload: serde_json::Value,
+) -> axle::domain::TaskEvent {
+    axle::domain::TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: task,
+        at,
+        actor: Actor::Human,
+        kind,
+        note: None,
+        payload: Some(payload),
+    }
+}
+
+/// Complete then (maybe) reopen on one head: the engine completes the clean PR, the task is
+/// completed (the old poller's clean completion recorded), then new findings arrive when
+/// `engine_reopens` and the old poller's `reopened` event is recorded when `old_reopens`.
+/// Returns the verdicts of the completion and the reopen comparisons.
+async fn complete_then_reopen(
+    store: &Arc<dyn Store>,
+    engine_reopens: bool,
+    old_reopens: bool,
+) -> (Option<ShadowVerdict>, Option<ShadowVerdict>) {
+    use axle::delivery::engine::model::{Comment, Person, Thread};
+    use axle::domain::TaskEventKind;
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, owner, tasks, _delivery) = linked_with(store, &clock).await;
+    store_snapshot(store, &clean_snapshot()).await;
+    pass(store, &clock).run().await;
+    tasks
+        .complete(&owner, task, Completion::default())
+        .await
+        .unwrap();
+    store
+        .append_task_event(&old_event(
+            task,
+            T0,
+            TaskEventKind::Done,
+            serde_json::json!({ "auto": "clean_pr", "head_sha": "aaaaaaaa1" }),
+        ))
+        .await
+        .unwrap();
+    clock.advance(Duration::minutes(5));
+    if engine_reopens {
+        let mut s = clean_snapshot();
+        s.threads.items.push(Thread {
+            resolved: false,
+            outdated: false,
+            path: None,
+            line: None,
+            first: Some(Comment {
+                id: "t1".into(),
+                author: Some(Person {
+                    login: "rev".into(),
+                    bot: false,
+                }),
+                body: "fix this".into(),
+                created_at: T0 + Duration::minutes(4),
+                url: None,
+            }),
+        });
+        store_snapshot(store, &s).await;
+    }
+    if old_reopens {
+        store
+            .append_task_event(&old_event(
+                task,
+                T0 + Duration::minutes(5),
+                TaskEventKind::Reopened,
+                serde_json::json!({ "number": 9, "head_sha": "aaaaaaaa1", "threads": 1 }),
+            ))
+            .await
+            .unwrap();
+    }
+    pass(store, &clock).run().await;
+    clock.advance(Duration::minutes(30));
+    pass(store, &clock).run().await;
+    let diffs = store
+        .list_shadow_diffs(&ShadowDiffFilter {
+            rule: Some("auto_complete".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let of = |rule: &str| diffs.iter().find(|d| d.rule == rule).map(|d| d.verdict);
+    (of("auto_complete"), of("auto_complete:reopen"))
+}
+
+store_matrix!(
+    pass_compares_an_old_only_reopen,
+    |store: Arc<dyn Store>| async move {
+        assert_eq!(
+            complete_then_reopen(&store, false, true).await,
+            (Some(ShadowVerdict::Match), Some(ShadowVerdict::OldOnly))
+        );
+    }
+);
+
+store_matrix!(pass_matches_a_reopen_on_both_sides, |store: Arc<
+    dyn Store,
+>| async move {
+    assert_eq!(
+        complete_then_reopen(&store, true, true).await,
+        (Some(ShadowVerdict::Match), Some(ShadowVerdict::Match))
+    );
+});
+
+store_matrix!(pass_compares_an_engine_only_reopen, |store: Arc<
+    dyn Store,
+>| async move {
+    assert_eq!(
+        complete_then_reopen(&store, true, false).await,
+        (Some(ShadowVerdict::Match), Some(ShadowVerdict::EngineOnly))
+    );
+});

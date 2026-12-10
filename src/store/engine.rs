@@ -377,6 +377,8 @@ pub struct ShadowDiff {
 pub struct ShadowDiffFilter {
     pub verdict: Option<ShadowVerdict>,
     pub repo_path: Option<String>,
+    /// A rule id; it also matches that rule's sub-comparisons (`<rule>:<part>`, such as
+    /// `auto_complete:reopen`).
     pub rule: Option<String>,
     pub limit: u32,
 }

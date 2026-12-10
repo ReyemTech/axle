@@ -844,7 +844,11 @@ what the poller did (its notes in the task's thread, the task's conflict, comple
 reopen events and its stages, and the review marks it keeps) and stores
 the result in `engine_shadow_diffs` as **match**, **both acted, differently** (both acted, with
 different actions), **engine only** or **old only**, with both sides' reasons and actions; a
-one-sided result waits 15 minutes for the other side first. Both are kept
+one-sided result waits 15 minutes for the other side first. A task can be completed and then
+reopened on one head, so `auto_complete` compares the two apart: the completion with the
+poller's completion, and the reopen (shown as **Auto-complete (reopen)**, rule
+`auto_complete:reopen`, listed under the `auto_complete` filter) with the poller's `reopened`
+event after that completion; the reopen row appears only once either side reopened. Both are kept
 for `AXL_ENGINE_LOG_RETENTION_DAYS`. See them on the **Engine** page (`/ui/engine`) and, per PR,
 under "What Axle did and why" on the task page.
 

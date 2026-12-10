@@ -746,7 +746,8 @@ impl SqliteStore {
             diff_cols!(),
             " FROM engine_shadow_diffs
               WHERE scope_id = ?1 AND (?2 IS NULL OR verdict = ?2)
-                AND (?3 IS NULL OR repo_path = ?3) AND (?4 IS NULL OR rule = ?4)
+                AND (?3 IS NULL OR repo_path = ?3)
+                AND (?4 IS NULL OR rule = ?4 OR substr(rule, 1, length(?4) + 1) = ?4 || ':')
               ORDER BY last_seen_at DESC, id DESC
               LIMIT ?5"
         ))
