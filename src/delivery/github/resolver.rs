@@ -238,7 +238,8 @@ impl CredentialResolver {
         Ok(self.app().await?.and_then(|a| a.webhook_secret().cloned()))
     }
 
-    /// An env token, an env App, a stored App or any stored token.
+    /// An env token, an env App, a stored App or any stored token that is not revoked (an
+    /// invalid one still counts: the resolver names it until it is replaced).
     pub async fn has_any_source(&self) -> bool {
         if self.env.read.is_some() || self.env.merge.is_some() || self.env_app.is_some() {
             return true;
@@ -246,12 +247,17 @@ impl CredentialResolver {
         self.store
             .list_forge_credentials()
             .await
-            .map(|rows| rows.iter().any(|r| r.forge == FORGE && r.host == self.host))
+            .map(|rows| rows.iter().any(|r| self.stored_here(r)))
             .unwrap_or(false)
     }
 
+    /// A stored credential row of this forge and host that is not revoked.
+    fn stored_here(&self, r: &crate::store::ForgeCredentialInfo) -> bool {
+        r.forge == FORGE && r.host == self.host && r.status != ForgeCredentialStatus::Revoked
+    }
+
     /// Whether a merge credential may exist for some repo: an env merge token, an App, or
-    /// a stored App or merge token. What `merger` is offered on.
+    /// a stored App or merge token that is not revoked. What `merger` is offered on.
     pub async fn may_merge(&self) -> bool {
         if self.env.merge.is_some() || self.env_app.is_some() {
             return true;
@@ -261,8 +267,7 @@ impl CredentialResolver {
             .await
             .map(|rows| {
                 rows.iter().any(|r| {
-                    r.forge == FORGE
-                        && r.host == self.host
+                    self.stored_here(r)
                         && matches!(r.purpose, CredentialPurpose::Merge | CredentialPurpose::Any)
                 })
             })

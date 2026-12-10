@@ -464,3 +464,41 @@ async fn env_token_rejected_is_sent_again() {
     }
     assert_eq!(fx.stub.requests().len(), 2);
 }
+
+/// A server whose only stored credential was revoked behaves like one with none: no
+/// source, no merger.
+#[tokio::test]
+async fn revoked_stored_credential_is_no_source() {
+    let fx = Fx::new().await;
+    let k = SecretKey::from_base64(&key_b64(1)).unwrap();
+    fx.put_pat(&k, CredentialPurpose::Merge, "ghp_storedMRGE")
+        .await;
+    let id = fx.store.list_forge_credentials().await.unwrap()[0].id;
+    assert!(
+        fx.store
+            .set_forge_credential_status(id, ForgeCredentialStatus::Revoked, None, T0)
+            .await
+            .unwrap()
+    );
+    let state = fx.state(&[("AXL_SECRET_KEY", key_b64(1))]);
+    let resolver = state
+        .credentials
+        .clone()
+        .expect("a secret key gives a resolver");
+    assert!(!resolver.has_any_source().await);
+    assert!(!resolver.may_merge().await);
+    let state = state.adopt_stored_credentials().await;
+    assert!(state.github.is_none());
+    assert!(state.merger.is_none());
+
+    // With an env token, the revoked merge token adds no merger either.
+    let state = fx
+        .state(&[
+            ("AXL_GITHUB_TOKEN", "t0k".into()),
+            ("AXL_SECRET_KEY", key_b64(1)),
+        ])
+        .adopt_stored_credentials()
+        .await;
+    assert!(state.github.is_some());
+    assert!(state.merger.is_none());
+}
