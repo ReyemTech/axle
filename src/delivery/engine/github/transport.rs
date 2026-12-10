@@ -90,6 +90,21 @@ impl ShareBudget {
         self.reserved = self.reserved.saturating_sub(1);
     }
 
+    /// The share as the Engine page shows it, for `api` (`graphql` or `rest`).
+    pub fn view(&self, api: &'static str) -> crate::delivery::engine::status::ShareView {
+        crate::delivery::engine::status::ShareView {
+            api,
+            percent: self.percent,
+            window_reset: self.reset,
+            window_start: self.start_remaining,
+            share: self.start_remaining.map(|s| {
+                u32::try_from(u64::from(s) * u64::from(self.percent) / 100).unwrap_or(u32::MAX)
+            }),
+            spent: self.spent,
+            reserved: self.reserved,
+        }
+    }
+
     /// `Ok` while the share, counting reserved units, is not used up, nothing is known
     /// yet, or the window's reset has passed; `Err(reset)` otherwise.
     pub fn allows(&self, now: OffsetDateTime) -> Result<(), OffsetDateTime> {
@@ -465,6 +480,44 @@ impl Transport {
         Ok((headers, bytes.to_vec(), reservation))
     }
 
+    /// Each credential lane's budget use, ordered by label: the GraphQL then the REST share
+    /// (those that exist), and the backoff while it has not ended by this transport's clock.
+    /// Labels only, never token text.
+    pub fn budgets(&self) -> Vec<crate::delivery::engine::status::CredentialBudget> {
+        let now = self.clock.now();
+        let lanes: Vec<(String, Arc<Lane>)> = self
+            .lanes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut out: Vec<_> = lanes
+            .into_iter()
+            .map(|(label, lane)| {
+                let st = lane.state();
+                let mut shares = Vec::new();
+                if let Some(b) = &st.graphql {
+                    shares.push(b.view("graphql"));
+                }
+                if let Some(b) = &st.rest {
+                    shares.push(b.view("rest"));
+                }
+                let backoff = st
+                    .backoff
+                    .as_ref()
+                    .and_then(|e| e.until().filter(|u| *u > now).map(|u| (e.class(), u)));
+                crate::delivery::engine::status::CredentialBudget {
+                    credential: label,
+                    shares,
+                    backoff,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.credential.cmp(&b.credential));
+        out
+    }
+
     fn budget_mut(st: &mut CredState, api: Api) -> Option<&mut ShareBudget> {
         match api {
             Api::Graphql => st.graphql.as_mut(),
@@ -746,6 +799,22 @@ mod tests {
             classify(404, &HeaderMap::new(), b"", T0),
             ObserveError::NotFound
         );
+    }
+
+    #[test]
+    fn share_view_reports_spent_reserved_and_share() {
+        let mut b = ShareBudget::new(20);
+        let reset = T0 + Duration::minutes(30);
+        b.observe(1000, reset);
+        b.spend(5);
+        b.reserve(T0).unwrap();
+        let v = b.view("graphql");
+        assert_eq!(
+            (v.share, v.spent, v.reserved, v.window_reset, v.window_start),
+            (Some(200), 5, 1, Some(reset), Some(1000))
+        );
+        assert_eq!((v.api, v.percent), ("graphql", 20));
+        assert_eq!(ShareBudget::new(20).view("rest").share, None);
     }
 
     #[test]

@@ -1485,3 +1485,10 @@ a.chip:hover { text-decoration: underline; }
 .chip[data-chip="outcome-failed"] { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
 .engine-decisions { margin: 8px 0 0; }
 .engine-decisions caption { text-align: left; font-weight: 600; padding: 4px 0; }
+/* Engine page: Health tab. */
+.engine-status { margin: 0 0 12px; }
+.engine-note { margin: 0 0 12px; }
+.engine-windows { width: max-content; max-width: 100%; margin: 0 0 8px; }
+.chip:is([data-chip="quiet"]) { border-color: var(--rule-strong); background: transparent; color: var(--text); }
+.chip[data-chip="failed"] { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+.chip.mono { font-family: var(--mono); font-weight: 500; }

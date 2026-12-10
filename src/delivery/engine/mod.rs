@@ -16,6 +16,7 @@ pub mod registry;
 pub mod review;
 pub mod rules;
 pub mod shadow;
+pub mod status;
 pub mod webhook;
 
 pub use extend::{ExtensionError, ObserverExtension};

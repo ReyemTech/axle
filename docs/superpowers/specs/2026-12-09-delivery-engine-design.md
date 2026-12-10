@@ -355,6 +355,38 @@ model and an adapter.
 - `/v1/metrics` and the health banner add queue depth, observe latency, request use per
   credential, webhook delivery health, and failures by class.
 
+#### The Engine page (owner, 2026-12-09)
+
+One top-bar tab, **Engine** (`/ui/engine`, after Metrics), with three tabs of its own. Each
+shows only the viewing `AppState`'s scope: the UI is served per scope, the page reads that
+scope's store, and the in-memory part comes from that scope's engine.
+
+- **Health** (built in **DE 1b**, right after step 1, so shadow mode is visible from day
+  one): whether the engine runs and why not, the reconcile interval with the last and next
+  reconcile, the work queue (queued, leased, retrying, lease expired: repo or PR, attempts,
+  `not_before`, the last error class and message), one row per repo (last observe: when,
+  how long, PRs read, truncated; snapshots stored), failures by class over 1 h, 24 h or 7 d,
+  and each credential's budget use (spent and reserved against the share in the current
+  window).
+  - Persisted: the queue (`engine_work`), snapshots (`pr_snapshots`) and a new
+    `engine_observations` log, one row per finished work item (when, how long, outcome,
+    error class, PRs read, truncated), pruned with `AXL_ENGINE_LOG_RETENTION_DAYS`. Per-repo
+    and failure figures come from it, so they survive a restart and read the same on every
+    replica later (HS).
+  - In memory, per process: whether this process runs the engine, its start time, the last
+    reconcile, and the credential budget counters. They describe the process (its own
+    transport and timer), not shared work; under HS each replica shows its own, labelled
+    "this server".
+  - It refreshes on an `engine` hint on `/ui/live` (one `EngineActivity` bus event per
+    engine tick that did anything) and every 30 s.
+- **Activity** (DE 3/8, with the decider and executor): `engine_actions`, filtered by repo,
+  PR, rule, decision and outcome. "What Axle did and why" on the task page reads the same
+  rows.
+- **Shadow** (DE 3/8, with the comparator): `engine_shadow_diffs`, matches, engine-only and
+  old-only, with both sides' reasons.
+
+Until DE 3/8 the page shows only Health, and its tab strip is hidden while it has one tab.
+
 ### 10. Scale path
 
 - **Now:** one engine in the server process. The queue claims are leased but uncontended.
@@ -473,6 +505,8 @@ check; the owner can override any of them.
 
 **Revised delivery order** (replaces the list above):
 1. The engine skeleton and shadow reading;
+   - **1b.** The Engine page with its Health tab (`engine_observations`, the in-memory
+     runtime status, `/ui/engine`; see §9). Stacked on step 1;
 2. credentials (App and encrypted PATs);
 3. the decider and executor framework, the comparator, and the first rules in shadow;
 4. the remaining rules in shadow;

@@ -1,5 +1,5 @@
-//! The Engine page: Activity and Shadow tabs over the engine's decision log, and "What Axle
-//! did and why" on the task page.
+//! The Engine page: the Health tab, Activity and Shadow tabs over the engine's decision log,
+//! and "What Axle did and why" on the task page.
 
 use super::*;
 use axle::store::{
@@ -95,7 +95,8 @@ async fn engine_tabs_mark_the_current_one() {
     let app = app().await;
     let cookie = app.login().await;
     for (path, current) in [
-        ("/ui/engine", "Activity"),
+        ("/ui/engine", "Health"),
+        ("/ui/engine/health", "Health"),
         ("/ui/engine/activity", "Activity"),
         ("/ui/engine/shadow", "Shadow"),
     ] {
@@ -103,7 +104,7 @@ async fn engine_tabs_mark_the_current_one() {
         assert_eq!(page.status, StatusCode::OK, "{path}");
         assert_eq!(
             select_texts(&page, "nav[aria-label='Engine views'] a"),
-            ["Activity", "Shadow"]
+            ["Health", "Activity", "Shadow"]
         );
         assert_eq!(
             select_texts(
@@ -453,4 +454,334 @@ async fn task_page_hides_engine_section_without_rows() {
         .await
         .text();
     assert!(!text.contains("What Axle did and why"));
+}
+
+// ---------------------------------------------------------------- Health
+
+const NOW: time::OffsetDateTime = datetime!(2026-11-27 09:00 UTC);
+
+async fn observation(
+    app: &App,
+    repo: &str,
+    at: time::OffsetDateTime,
+    failed: Option<&str>,
+    truncated: bool,
+) {
+    use axle::store::{NewEngineObservation, ObserveOutcome, WorkReason};
+    let k = key(repo, 0);
+    app.state
+        .store
+        .record_engine_observation(&NewEngineObservation {
+            id: uuid::Uuid::now_v7(),
+            key: &k,
+            reason: WorkReason::Reconcile,
+            attempt: 0,
+            started_at: at,
+            finished_at: at,
+            duration_ms: 1_200,
+            outcome: if failed.is_some() {
+                ObserveOutcome::Failed
+            } else {
+                ObserveOutcome::Ok
+            },
+            error_class: failed,
+            error: failed.map(|_| "the credential lacks a permission"),
+            prs_read: 100,
+            written: 100,
+            truncated,
+        })
+        .await
+        .unwrap();
+}
+
+struct FakeBudget;
+
+impl axle::delivery::engine::status::BudgetSource for FakeBudget {
+    fn budgets(&self) -> Vec<axle::delivery::engine::status::CredentialBudget> {
+        use axle::delivery::engine::status::{CredentialBudget, ShareView};
+        vec![CredentialBudget {
+            credential: "env:AXL_GITHUB_TOKEN".into(),
+            shares: vec![ShareView {
+                api: "graphql",
+                percent: 20,
+                window_reset: Some(NOW + time::Duration::minutes(41)),
+                window_start: Some(1000),
+                share: Some(200),
+                spent: 37,
+                reserved: 1,
+            }],
+            backoff: None,
+        }]
+    }
+}
+
+fn chips_have_words(page: &Page) {
+    let html = page.html();
+    let sel = Selector::parse("span.chip").unwrap();
+    for c in html.select(&sel) {
+        assert!(
+            !c.text().collect::<String>().trim().is_empty(),
+            "an empty chip"
+        );
+    }
+}
+
+#[tokio::test]
+async fn engine_off_explains_how_to_turn_it_on() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let text = page.text();
+    assert!(text.contains("The delivery engine is off"), "{text}");
+    assert!(text.contains("AXL_ENGINE_SHADOW=true"));
+    assert!(text.contains("AXL_GITHUB_TOKEN"));
+    assert!(!text.contains("Work queue"));
+    // The panel re-reads on the engine hint and every 30 s.
+    let html = page.html();
+    let sel = Selector::parse("#engine-health").unwrap();
+    let panel = html.select(&sel).next().expect("the live panel");
+    assert_eq!(
+        panel.value().attr("hx-trigger"),
+        Some("sse:engine delay:500ms, every 30s")
+    );
+    assert_eq!(
+        panel.value().attr("hx-get"),
+        Some("/ui/engine/health/panel?window=24h")
+    );
+}
+
+#[tokio::test]
+async fn engine_off_with_stored_rows_shows_them() {
+    let app = app().await;
+    observation(
+        &app,
+        "acme/web",
+        NOW - time::Duration::minutes(3),
+        None,
+        false,
+    )
+    .await;
+    let cookie = app.login().await;
+    let text = app.get("/ui/engine", Some(&cookie)).await.text();
+    assert!(
+        text.contains("Not running. Showing what it stored before."),
+        "{text}"
+    );
+    assert!(text.contains("acme/web"));
+    assert!(text.contains("Repos"));
+    assert!(!text.contains("Budget"));
+}
+
+#[tokio::test]
+async fn engine_on_without_token_says_why() {
+    let app = app_with(|c| c.engine_shadow = true).await;
+    let cookie = app.login().await;
+    let text = app.get("/ui/engine", Some(&cookie)).await.text();
+    assert!(text.contains("on, not running"), "{text}");
+    assert!(text.contains("AXL_GITHUB_TOKEN"));
+}
+
+#[tokio::test]
+async fn health_shows_queue_repos_failures_and_budget() {
+    use axle::store::{NewEngineWork, WorkEnd, WorkReason};
+    let app = app_with(|c| c.engine_shadow = true).await;
+    app.state.engine.attach(
+        NOW - time::Duration::hours(2),
+        "github.com".into(),
+        Arc::new(FakeBudget),
+    );
+    app.state
+        .engine
+        .note_reconcile(NOW - time::Duration::minutes(3), 4);
+    let infra = key("acme/infra", 0);
+    app.state
+        .store
+        .enqueue_engine_work(&NewEngineWork {
+            key: &infra,
+            reason: WorkReason::Reconcile,
+            not_before: NOW - time::Duration::minutes(1),
+            now: NOW - time::Duration::minutes(1),
+        })
+        .await
+        .unwrap();
+    let w = app
+        .state
+        .store
+        .claim_engine_work(NOW, time::Duration::minutes(5))
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .store
+        .finish_engine_work(
+            w.id,
+            w.lease_token.unwrap(),
+            WorkEnd::Retry {
+                not_before: NOW + time::Duration::minutes(12),
+                error_class: "missing_permission",
+                error: "<b>pull_requests=read</b> missing",
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    for repo in ["acme/api", "acme/infra"] {
+        let p = app
+            .state
+            .store
+            .upsert_project(&format!("github.com/{repo}"), repo, NOW)
+            .await
+            .unwrap();
+        let mut d = axle::domain::ProjectDelivery::defaults(&p, NOW);
+        d.stages = vec![
+            axle::domain::DeliveryStage::InPr,
+            axle::domain::DeliveryStage::Merged,
+        ];
+        d.github_enabled = true;
+        app.state
+            .store
+            .set_project_delivery(&d, None, None)
+            .await
+            .unwrap();
+    }
+    observation(
+        &app,
+        "acme/api",
+        NOW - time::Duration::minutes(3),
+        None,
+        true,
+    )
+    .await;
+    observation(
+        &app,
+        "acme/infra",
+        NOW - time::Duration::minutes(15),
+        Some("missing_permission"),
+        false,
+    )
+    .await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let text = page.text();
+    for want in [
+        "shadow · reading only",
+        "this server",
+        "Work queue",
+        "retrying",
+        "in 12m",
+        "missing_permission",
+        "acme/api",
+        "truncated",
+        "rotating",
+        "Failures",
+        "1 of 2 observes failed",
+        "Budget",
+        "env:AXL_GITHUB_TOKEN",
+        "200 (20% of 1000)",
+        "162",
+        "in 41m",
+        "3m ago (4 repos)",
+        "2h ago",
+        "on this server",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in {text}");
+    }
+    assert!(
+        text.contains("<b>pull_requests=read</b>"),
+        "escaped, shown as text"
+    );
+    assert!(!page.body.contains("<b>pull_requests"));
+    assert!(!page.body.contains("ghp_"), "never token text");
+    chips_have_words(&page);
+}
+
+#[tokio::test]
+async fn window_filters_failures_and_rejects_bad_values() {
+    let app = app().await;
+    observation(
+        &app,
+        "acme/web",
+        NOW - time::Duration::hours(2),
+        Some("missing_permission"),
+        false,
+    )
+    .await;
+    let cookie = app.login().await;
+    let text = app.get("/ui/engine?window=1h", Some(&cookie)).await.text();
+    assert!(
+        text.contains("No failures in the last hour (0 observes)"),
+        "{text}"
+    );
+    let page = app.get("/ui/engine?window=24h", Some(&cookie)).await;
+    assert!(page.text().contains("missing_permission"));
+    assert_eq!(
+        select_texts(
+            &page,
+            "nav[aria-label='Failure window'] a[aria-current='page']"
+        ),
+        ["Last 24 hours"]
+    );
+    assert_eq!(
+        app.get("/ui/engine?window=5m", Some(&cookie)).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        app.get("/ui/engine/health/panel?window=5m", Some(&cookie))
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn health_panel_fragment_renders_without_the_page_shell() {
+    let app = app().await;
+    assert_eq!(
+        app.get("/ui/engine/health/panel", None).await.status,
+        StatusCode::SEE_OTHER
+    );
+    let cookie = app.login().await;
+    let page = app.get("/ui/engine/health/panel", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.text().contains("Engine"));
+    assert!(!page.body.contains("<nav class=\"tabs\""));
+    assert!(!page.body.contains("<html"));
+}
+
+#[tokio::test]
+async fn a_failed_read_degrades_only_its_section() {
+    let (app, store) = app_pausing().await;
+    observation(
+        &app,
+        "acme/web",
+        NOW - time::Duration::minutes(3),
+        None,
+        false,
+    )
+    .await;
+    store.fail_once("list_engine_work");
+    let cookie = app.login().await;
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let text = page.text();
+    assert!(text.contains("Work queue unavailable"), "{text}");
+    assert!(text.contains("acme/web"), "the repos still show");
+    assert!(text.contains("Failures"));
+}
+
+#[tokio::test]
+async fn engine_activity_is_an_engine_frame() {
+    let app = app().await;
+    let e = axle::events::Event::EngineActivity {
+        enqueued: 1,
+        finished: 1,
+        failed: 0,
+    };
+    let frames = axle::ui::views::live_frames(&app.state, &e).await;
+    assert_eq!(
+        frames.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        ["engine"]
+    );
 }

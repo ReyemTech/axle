@@ -1862,6 +1862,7 @@ impl Watcher {
             | Event::RequestDecided { .. }
             | Event::DeliveryHealthChanged { .. }
             | Event::HandoffChanged { .. }
+            | Event::EngineActivity { .. }
             | Event::SettingsChanged { .. } => Ok(false),
             // This session's project was merged: its agent and project may have new ids.
             // Re-resolve them, and pass the event on so the client re-reads its inbox.

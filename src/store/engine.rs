@@ -175,7 +175,78 @@ pub struct EnginePruned {
     pub actions: u64,
     pub snapshots: u64,
     pub shadow_diffs: u64,
+    pub observations: u64,
 }
+
+/// The longest `engine_observations.error` kept, in characters.
+pub const OBSERVATION_ERROR_MAX: usize = 500;
+
+/// `error` cut to `OBSERVATION_ERROR_MAX` characters (on a char boundary).
+pub fn cut_observation_error(error: &str) -> &str {
+    match error.char_indices().nth(OBSERVATION_ERROR_MAX) {
+        Some((at, _)) => &error[..at],
+        None => error,
+    }
+}
+
+/// One finished work item to log (`Store::record_engine_observation`). `id` is the lease
+/// token of the claim it finished, so writing the same claim twice keeps one row. `error`
+/// never carries token text; the store cuts it to `OBSERVATION_ERROR_MAX` characters.
+#[derive(Debug, Clone)]
+pub struct NewEngineObservation<'a> {
+    pub id: Uuid,
+    pub key: &'a PrKey,
+    pub reason: WorkReason,
+    pub attempt: i64,
+    pub started_at: OffsetDateTime,
+    pub finished_at: OffsetDateTime,
+    pub duration_ms: i64,
+    pub outcome: ObserveOutcome,
+    pub error_class: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub prs_read: i64,
+    pub written: i64,
+    pub truncated: bool,
+}
+
+/// A row of the observe log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineObservation {
+    pub id: Uuid,
+    pub key: PrKey,
+    pub reason: WorkReason,
+    pub attempt: i64,
+    pub started_at: OffsetDateTime,
+    pub finished_at: OffsetDateTime,
+    pub duration_ms: i64,
+    pub outcome: ObserveOutcome,
+    pub error_class: Option<String>,
+    pub error: Option<String>,
+    pub prs_read: i64,
+    pub written: i64,
+    pub truncated: bool,
+}
+
+/// Observations since a time, by outcome and error class (`Store::engine_observation_tally`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationTally {
+    pub outcome: ObserveOutcome,
+    pub error_class: Option<String>,
+    pub count: i64,
+}
+
+/// Snapshots stored for one repo (`Store::engine_snapshot_counts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoSnapshotCount {
+    pub forge: String,
+    pub host: String,
+    pub repo_path: String,
+    pub total: i64,
+    pub open: i64,
+}
+
+/// The most queue rows `Store::list_engine_work` returns, whatever the caller asks.
+pub const ENGINE_WORK_LIST_MAX: u32 = 500;
 
 /// Defines a stored word enum: `as_str`, `Display` and `FromStr` over the same words.
 macro_rules! stored_word {
@@ -208,6 +279,11 @@ macro_rules! stored_word {
         }
     };
 }
+
+stored_word!(
+    /// How one observe ended.
+    ObserveOutcome { Ok => "ok", Failed => "failed" }
+);
 
 stored_word!(
     /// Whether a rule decided to act or to skip.

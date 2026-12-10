@@ -204,3 +204,106 @@ pg_scope_matrix!(
         assert_eq!(a.shadow_diff_counts().await.unwrap().matches, 1);
     }
 );
+
+pg_scope_matrix!(
+    scope_isolation_engine_health_reads,
+    |a: Arc<dyn Store>, b: Arc<dyn Store>| async move {
+        use axle::store::{NewEngineObservation, ObserveOutcome};
+        let repo = PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/isolated".into(),
+            number: 0,
+        };
+        a.enqueue_engine_work(&NewEngineWork {
+            key: &repo,
+            reason: WorkReason::Reconcile,
+            not_before: T0,
+            now: T0,
+        })
+        .await
+        .unwrap();
+        let pr = PrKey {
+            number: 7,
+            ..repo.clone()
+        };
+        let json = serde_json::json!({});
+        a.upsert_pr_snapshot(&SnapshotWrite {
+            key: &pr,
+            head_sha: "aaa",
+            base_sha: "bbb",
+            state: "open",
+            draft: false,
+            ci: "none",
+            merge_state: "clean",
+            patch_hash: None,
+            snapshot: &json,
+            credential: "env:AXL_GITHUB_TOKEN",
+            taken_at: T0,
+        })
+        .await
+        .unwrap();
+        let id = uuid::Uuid::now_v7();
+        let o = NewEngineObservation {
+            id,
+            key: &repo,
+            reason: WorkReason::Reconcile,
+            attempt: 0,
+            started_at: T0 - Duration::days(40),
+            finished_at: T0 - Duration::days(40),
+            duration_ms: 10,
+            outcome: ObserveOutcome::Failed,
+            error_class: Some("missing_permission"),
+            error: Some("no"),
+            prs_read: 0,
+            written: 0,
+            truncated: false,
+        };
+        a.record_engine_observation(&o).await.unwrap();
+        // The same id from B neither shows A's row nor changes it.
+        b.record_engine_observation(&o).await.unwrap();
+
+        // B cannot finish (and log under) A's lease.
+        let leased = a
+            .claim_engine_work(T0, Duration::minutes(5))
+            .await
+            .unwrap()
+            .expect("A claims its row");
+        let token = leased.lease_token.unwrap();
+        let theirs = NewEngineObservation {
+            id: token,
+            ..o.clone()
+        };
+        assert!(
+            !b.finish_engine_work_logged(leased.id, token, WorkEnd::Done, T0, &theirs)
+                .await
+                .unwrap()
+        );
+        assert!(b.latest_engine_observations().await.unwrap().is_empty());
+        assert_eq!(a.latest_engine_observations().await.unwrap().len(), 1);
+        assert!(b.list_engine_work(10).await.unwrap().is_empty());
+        assert!(b.engine_snapshot_counts().await.unwrap().is_empty());
+        assert!(b.latest_engine_observations().await.unwrap().is_empty());
+        assert!(
+            b.engine_observation_tally(T0 - Duration::days(50))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let pruned = b.prune_engine_log(T0, ENGINE_PRUNE_BATCH).await.unwrap();
+        assert_eq!(pruned.observations, 0);
+
+        assert_eq!(a.list_engine_work(10).await.unwrap().len(), 1);
+        assert_eq!(a.engine_snapshot_counts().await.unwrap().len(), 1);
+        let mine = a.latest_engine_observations().await.unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].id, id);
+        assert_eq!(
+            a.engine_observation_tally(T0 - Duration::days(50))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+);

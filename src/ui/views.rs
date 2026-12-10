@@ -2501,6 +2501,10 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
         // A setting changed: the settings page redirects after its own write, and the
         // pages that read a setting pick it up on their next render.
         Event::SettingsChanged { .. } => return Ok(Vec::new()),
+        // The Engine page's Health tab re-reads.
+        Event::EngineActivity { .. } => {
+            return Ok(vec![("engine".to_string(), PING.to_string())]);
+        }
         // Tasks, messages and agents changed project: every view re-reads.
         Event::ProjectMerged { .. } => return Ok(refresh_frames()),
         // The banner, the projects page's health line and the cards' stalled chips.

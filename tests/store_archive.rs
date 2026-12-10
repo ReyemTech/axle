@@ -1022,7 +1022,8 @@ async fn check_backfill(raw: &RawDb) {
     // Scoped tables created after the scope migrations: born scoped and empty here.
     const LATER: &str = "'review_jobs', 'review_receipts', 'engine_work', 'pr_snapshots', \
          'engine_marks', 'engine_actions', 'engine_shadow_diffs', 'forge_accounts', \
-         'forge_credentials', 'forge_webhook_deliveries', 'forge_webhook_health'";
+         'forge_credentials', 'forge_webhook_deliveries', 'forge_webhook_health', \
+         'engine_observations'";
     let scope = raw
         .text("SELECT CAST(id AS TEXT) FROM scopes WHERE name = 'default'")
         .await;

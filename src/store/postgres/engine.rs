@@ -10,6 +10,10 @@ use crate::store::{
     EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey, ShadowCounts, ShadowDiff,
     ShadowDiffFilter, ShadowDiffWrite, SnapshotWrite, StoreResult, StoredSnapshot, WorkEnd,
 };
+use crate::store::{
+    ENGINE_WORK_LIST_MAX, EngineObservation, NewEngineObservation, ObservationTally,
+    RepoSnapshotCount, cut_observation_error,
+};
 
 use super::PostgresStore;
 use super::common::{begin, parse_text};
@@ -124,6 +128,19 @@ impl PostgresStore {
         end: WorkEnd<'_>,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
+        self.finish_engine_work_logged(id, lease_token, end, now, None)
+            .await
+    }
+
+    /// `finish_engine_work`, and, when the finish applies, `log` in the same transaction.
+    pub(super) async fn finish_engine_work_logged(
+        &self,
+        id: Uuid,
+        lease_token: Uuid,
+        end: WorkEnd<'_>,
+        now: OffsetDateTime,
+        log: Option<&NewEngineObservation<'_>>,
+    ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
         let n = match end {
             WorkEnd::Done => {
@@ -185,6 +202,11 @@ impl PostgresStore {
             .await?
             .rows_affected(),
         };
+        if n == 1
+            && let Some(o) = log
+        {
+            observation_insert(o).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         Ok(n == 1)
     }
@@ -361,11 +383,22 @@ impl PostgresStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        let observations = sqlx::query(
+            "DELETE FROM engine_observations WHERE ctid IN (
+                 SELECT ctid FROM engine_observations
+                  WHERE scope_id = axl_current_scope() AND finished_at < $1 LIMIT $2)",
+        )
+        .bind(before)
+        .bind(batch)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         tx.commit().await?;
         Ok(EnginePruned {
             actions,
             snapshots,
             shadow_diffs,
+            observations,
         })
     }
 }
@@ -728,5 +761,154 @@ impl PostgresStore {
             }
         }
         Ok(c)
+    }
+}
+
+/// The insert of one observe-log row; a second insert of the same id does nothing.
+fn observation_insert<'q>(
+    o: &'q NewEngineObservation<'q>,
+) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    sqlx::query(
+        "INSERT INTO engine_observations
+             (id, forge, host, repo_path, number, reason, attempt, started_at, finished_at,
+              duration_ms, outcome, error_class, error, prs_read, written, truncated)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(o.id)
+    .bind(&o.key.forge)
+    .bind(&o.key.host)
+    .bind(&o.key.repo_path)
+    .bind(o.key.number)
+    .bind(o.reason.as_str())
+    .bind(int4(o.attempt))
+    .bind(o.started_at)
+    .bind(o.finished_at)
+    .bind(o.duration_ms.max(0))
+    .bind(o.outcome.as_str())
+    .bind(o.error_class)
+    .bind(o.error.map(cut_observation_error))
+    .bind(int4(o.prs_read))
+    .bind(int4(o.written))
+    .bind(o.truncated)
+}
+
+macro_rules! observation_cols {
+    () => {
+        "id, forge, host, repo_path, number, reason, attempt, started_at, finished_at, \
+         duration_ms, outcome, error_class, error, prs_read, written, truncated"
+    };
+}
+
+fn observation_from(r: &PgRow) -> StoreResult<EngineObservation> {
+    Ok(EngineObservation {
+        id: r.try_get("id")?,
+        key: key_from(r)?,
+        reason: parse_text(r.try_get("reason")?)?,
+        attempt: i64::from(r.try_get::<i32, _>("attempt")?),
+        started_at: r.try_get("started_at")?,
+        finished_at: r.try_get("finished_at")?,
+        duration_ms: r.try_get("duration_ms")?,
+        outcome: parse_text(r.try_get("outcome")?)?,
+        error_class: r.try_get("error_class")?,
+        error: r.try_get("error")?,
+        prs_read: i64::from(r.try_get::<i32, _>("prs_read")?),
+        written: i64::from(r.try_get::<i32, _>("written")?),
+        truncated: r.try_get("truncated")?,
+    })
+}
+
+/// An `i64` count as the `integer` column takes it, saturating.
+fn int4(n: i64) -> i32 {
+    i32::try_from(n).unwrap_or(if n < 0 { 0 } else { i32::MAX })
+}
+
+impl PostgresStore {
+    pub(super) async fn record_engine_observation(
+        &self,
+        o: &NewEngineObservation<'_>,
+    ) -> StoreResult<()> {
+        let mut tx = begin(&self.db).await?;
+        observation_insert(o).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn latest_engine_observations(&self) -> StoreResult<Vec<EngineObservation>> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            observation_cols!(),
+            " FROM (SELECT o.*, ROW_NUMBER() OVER (
+                        PARTITION BY o.forge, o.host, o.repo_path
+                        ORDER BY o.finished_at DESC, o.id DESC) AS n_row
+                      FROM engine_observations o
+                     WHERE o.number = 0) latest
+              WHERE n_row = 1
+              ORDER BY repo_path, host, forge"
+        ))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(observation_from).collect()
+    }
+
+    pub(super) async fn engine_observation_tally(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<ObservationTally>> {
+        let rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+            "SELECT outcome, error_class, COUNT(*) AS n FROM engine_observations
+              WHERE finished_at >= $1
+              GROUP BY outcome, error_class
+              ORDER BY n DESC, outcome, COALESCE(error_class, '')",
+        )
+        .bind(since)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.into_iter()
+            .map(|(outcome, error_class, count)| {
+                Ok(ObservationTally {
+                    outcome: parse_text(&outcome)?,
+                    error_class,
+                    count,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn list_engine_work(&self, limit: u32) -> StoreResult<Vec<EngineWork>> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            work_cols!(),
+            " FROM engine_work
+              ORDER BY CASE WHEN state = 'leased' THEN 0 ELSE 1 END, not_before, repo_path,
+                       number, id
+              LIMIT $1"
+        ))
+        .bind(i64::from(limit.min(ENGINE_WORK_LIST_MAX)))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(work_from).collect()
+    }
+
+    pub(super) async fn engine_snapshot_counts(&self) -> StoreResult<Vec<RepoSnapshotCount>> {
+        let rows: Vec<(String, String, String, i64, i64)> = sqlx::query_as(
+            "SELECT forge, host, repo_path, COUNT(*),
+                    COUNT(*) FILTER (WHERE state = 'open')
+               FROM pr_snapshots
+              GROUP BY forge, host, repo_path
+              ORDER BY repo_path, host, forge",
+        )
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(forge, host, repo_path, total, open)| RepoSnapshotCount {
+                forge,
+                host,
+                repo_path,
+                total,
+                open,
+            })
+            .collect())
     }
 }

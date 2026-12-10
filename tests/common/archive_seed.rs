@@ -31,6 +31,7 @@ pub const EW1: &str = "01900000-0000-7000-8000-000000001d01";
 pub const EM1: &str = "01900000-0000-7000-8000-000000001d02";
 pub const EA1: &str = "01900000-0000-7000-8000-000000001d03";
 pub const ED1: &str = "01900000-0000-7000-8000-000000001d04";
+pub const EO1: &str = "01900000-0000-7000-8000-000000001d05";
 
 pub fn ts(min: u32) -> String {
     format!("'2026-11-27T09:{min:02}:00.123456Z'")
@@ -554,6 +555,14 @@ pub async fn seed_later(raw: &RawDb) {
              'def', 'ci_note', 'match', 'skip', 'CI is passing', 'no note', {}, {}, 1)",
             ts(36),
             ts(36)
+        ),
+        format!(
+            "INSERT INTO engine_observations (id, forge, host, repo_path, number, reason, \
+             attempt, started_at, finished_at, duration_ms, outcome, prs_read, written, \
+             truncated) VALUES ('{EO1}', 'github', 'github.com', 'acme/web', 0, 'reconcile', \
+             0, {}, {}, 1200, 'ok', 3, 3, FALSE)",
+            ts(37),
+            ts(37)
         ),
     ] {
         raw.execute(&s).await;

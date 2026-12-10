@@ -243,11 +243,41 @@ wake count covers the selected period. [Metric definitions](process-metrics.md)
 
 ## Engine
 
-**Engine** (`/ui/engine`) shows what the delivery engine decided while it runs in shadow
-(`AXL_ENGINE_SHADOW=true`, see [Delivery](delivery.md#shadow-decisions-delivery-engine)). It
-only reads; nothing on it changes a task or a pull request. It has two tabs:
+**Engine** (`/ui/engine`) shows whether the delivery engine runs and what it decided while it
+runs in shadow (`AXL_ENGINE_SHADOW=true`, see
+[Delivery](delivery.md#shadow-decisions-delivery-engine)). It only reads; nothing on it
+changes a task or a pull request. It has three tabs:
 
-- **Activity** (`/ui/engine/activity`, also what `/ui/engine` opens): each rule's decision per
+- **Health** (`/ui/engine`, also `/ui/engine/health`): one status line, then four sections.
+  - The status line: **Engine** (`off`; `on, not running` and why, such as no
+    `AXL_GITHUB_TOKEN`; or `shadow · reading only`), **Reconcile** (the interval in use and
+    whether [webhooks](delivery.md#webhooks) are healthy: while they are not, it is at most
+    `AXL_GITHUB_POLL_SECS`), **Last reconcile** (when, how many repos, when the next is due),
+    **Started** and **Log kept** (`AXL_ENGINE_LOG_RETENTION_DAYS`). Last reconcile and Started
+    are this server's own figures, in memory: a restart resets them, and with several
+    replicas each shows its own.
+  - **Work queue**: each queued repo or PR with its reason, state (**queued**, **leased**,
+    **retrying** after a failure, or **lease expired** when a worker stopped holding it),
+    attempts, when it runs next and its last error. Up to 200 rows.
+  - **Repos**: each repo the engine reads or has read, with its last observe (when, **ok**
+    or **failed**, how long it took, PRs read), the snapshots stored (open of total) and a
+    note: **truncated** (more open PRs than one pass reads; later passes rotate through
+    them), the failure class, **never** (waiting for the first reconcile) or **not read**
+    (no delivery stages, GitHub off or another host, with rows still stored).
+  - **Failures**: failed observes by class over the **Last hour**, **Last 24 hours** (the
+    default) or **Last 7 days** (`?window=1h|24h|7d`), out of all observes in that window.
+  - **Budget** (only while the engine runs on this server): per credential (its label, such
+    as `env:AXL_GITHUB_TOKEN` or `app:installation/7`, never the token) and API, when the
+    rate window resets, the engine's share (20 % of what GitHub reported at the window's
+    start), spent, reserved by requests in flight, left, and any backoff after a limit.
+    This server's counters, in memory.
+
+  Off with nothing stored, it says how to turn the engine on. Off or not running with rows
+  stored, it shows them under "Not running. Showing what it stored before." A section that
+  cannot be read says so and leaves the others. The observe log (`engine_observations`)
+  follows `AXL_ENGINE_LOG_RETENTION_DAYS`. The panel re-renders when a shadow tick did work
+  and every 30 seconds.
+- **Activity** (`/ui/engine/activity`): each rule's decision per
   pull request and head, newest first, up to the latest 200. A row shows when it was last
   seen, the PR and head, the rule (**CI note**, **Findings note**, **Review round**, **Stack retarget**, **Conflict
   note**, **Auto-complete**, **Merged stage**, **Released stage**, **Deployed stage**, and any
