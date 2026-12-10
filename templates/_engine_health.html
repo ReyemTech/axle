@@ -13,7 +13,7 @@
 </dl>
 {% if self.bare() %}
 {% if self.off() %}
-<p class="empty">The delivery engine is off. Set <code>AXL_ENGINE_SHADOW=true</code> (it needs <code>AXL_GITHUB_TOKEN</code>) and restart: it then reads your repos' pull requests and stores snapshots, and changes nothing.</p>
+<p class="empty">The delivery engine is off. Set <code>AXL_ENGINE_SHADOW=true</code> (it needs <code>AXL_GITHUB_TOKEN</code>) and restart: it then reads your repos' pull requests and stores snapshots, and acts only for the rules you set to engine in Settings (delivery engine rules).</p>
 {% else %}
 <p class="empty">Nothing is stored yet. The engine starts reading once this server runs it.</p>
 {% endif %}

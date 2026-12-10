@@ -4,14 +4,15 @@
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">Engine</h1>
-  <p class="muted">The delivery engine runs in shadow: it reads pull requests, records what it would do and compares it with the GitHub poller. It sends nothing.</p>
+  <p class="muted">The delivery engine records what it would do and compares it with the GitHub poller. It acts only for the rules set to engine in Settings (delivery engine rules); the poller skips those.</p>
 </div>
 {% if self.tab_strip() %}
 <nav class="segmented engine-tabs" aria-label="Engine views">
   {% for (id, label, href) in tabs %}<a href="{{ href }}"{% if *id == tab %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}
 </nav>
 {% endif %}
-{% if let Some((panel, window)) = health %}<section id="engine-health" hx-get="/ui/engine/health/panel?window={{ window }}" hx-trigger="sse:engine delay:500ms, every 30s" hx-swap="innerHTML" aria-live="polite">{{ panel|safe }}</section>{% endif %}
+{% if let Some((panel, window)) = health %}<section id="engine-health" hx-get="/ui/engine/health/panel?window={{ window }}" hx-trigger="sse:engine delay:500ms, every 30s" hx-swap="innerHTML" aria-live="polite">{{ panel|safe }}</section>
+{% include "_engine_owners.html" %}{% endif %}
 {% if let Some(a) = activity %}{% include "_engine_activity.html" %}{% endif %}
 {% if let Some(s) = shadow %}{% include "_engine_shadow.html" %}{% endif %}
 {% endblock %}

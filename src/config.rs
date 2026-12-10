@@ -364,6 +364,9 @@ pub struct ServerConfig {
     pub engine_reconcile: std::time::Duration,
     /// AXL_ENGINE_LOG_RETENTION_DAYS (default 30; 0 keeps forever).
     pub engine_log_retention_days: u32,
+    /// AXL_ENGINE_RULES_FORCE_POLLER (default false): the emergency kill switch that hands
+    /// every delivery rule back to the old poller, whatever `delivery.engine_rules` says.
+    pub engine_rules_force_poller: bool,
     /// The key that seals delivery webhook secrets (`AXL_SECRET_KEY`); webhooks are off
     /// without it.
     pub secret_key: Option<crate::delivery::seal::SecretKey>,
@@ -576,6 +579,7 @@ impl ServerConfig {
                 },
             },
             engine_log_retention_days: non_negative(&get, "AXL_ENGINE_LOG_RETENTION_DAYS", 30)?,
+            engine_rules_force_poller: boolean(&get, "AXL_ENGINE_RULES_FORCE_POLLER", false)?,
             secret_key: match get("AXL_SECRET_KEY") {
                 Some(raw) if !raw.trim().is_empty() => {
                     Some(crate::delivery::seal::SecretKey::from_base64(&raw)?)
@@ -783,6 +787,7 @@ mod tests {
         assert!(!c.engine_shadow);
         assert_eq!(c.engine_reconcile, std::time::Duration::from_secs(600));
         assert_eq!(c.engine_log_retention_days, 30);
+        assert!(!c.engine_rules_force_poller);
     }
 
     #[test]
@@ -799,8 +804,10 @@ mod tests {
             ("AXL_ENGINE_SHADOW", "true"),
             ("AXL_ENGINE_RECONCILE_SECS", "120"),
             ("AXL_ENGINE_LOG_RETENTION_DAYS", "0"),
+            ("AXL_ENGINE_RULES_FORCE_POLLER", "1"),
         ])
         .unwrap();
+        assert!(c.engine_rules_force_poller);
         assert!(c.engine_shadow);
         assert_eq!(c.engine_reconcile, std::time::Duration::from_secs(120));
         assert_eq!(c.engine_log_retention_days, 0);

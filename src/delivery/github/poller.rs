@@ -1686,6 +1686,10 @@ impl Poller {
                 // The stop holds with or without a write token: never auto-complete.
                 let reached = !pr.review_marks.cap_reached
                     && self.applied_true(self.delivery.reach_review_cap(task, pr).await);
+                // The engine owns `review_round`: the cap comment is its to post.
+                if !self.rounds_owned(task).await {
+                    return reached;
+                }
                 if v.cap_marker {
                     return self.applied_true(
                         self.delivery
@@ -1719,6 +1723,10 @@ impl Poller {
                     return self
                         .applied_true(self.delivery.set_review_diff(task, pr, head, hash).await);
                 }
+                // The engine owns `review_round`: the request (or the note) is its to send.
+                if !self.rounds_owned(task).await {
+                    return false;
+                }
                 if !self.client.can_merge(repo).await {
                     return self.applied_true(
                         self.delivery
@@ -1747,6 +1755,22 @@ impl Poller {
                         false
                     }
                 }
+            }
+        }
+    }
+
+    /// Whether the poller still acts for `review_round` in `task`'s project (a settings read
+    /// failure is logged and acts on nothing).
+    async fn rounds_owned(&self, task: &crate::domain::Task) -> bool {
+        match self
+            .delivery
+            .poller_acts(task.project_id, "review_round")
+            .await
+        {
+            Ok(acts) => acts,
+            Err(e) => {
+                (self.log)(format!("cannot read settings: {e}"));
+                false
             }
         }
     }
@@ -2522,19 +2546,26 @@ impl Poller {
                 if child_pull.state != "open" || child_pull.merged_at.is_some() {
                     continue;
                 }
+                // The engine owns `stack_retarget`: the PATCH and its note are its to send.
+                let retarget_owned = self
+                    .delivery
+                    .poller_acts(child.task.project_id, "stack_retarget")
+                    .await?;
                 if child_pull.base.ref_ != parent_ref {
                     if child_pull.base.ref_ == base {
-                        self.delivery
-                            .notify_retarget(
-                                &child.task,
-                                child_number,
-                                parent_number,
-                                base,
-                                false,
-                                &guidance,
-                                &child.pr.url,
-                            )
-                            .await?;
+                        if retarget_owned {
+                            self.delivery
+                                .notify_retarget(
+                                    &child.task,
+                                    child_number,
+                                    parent_number,
+                                    base,
+                                    false,
+                                    &guidance,
+                                    &child.pr.url,
+                                )
+                                .await?;
+                        }
                         let snapshot =
                             crate::service::delivery::github::snapshot(repo, &child_pull, false);
                         self.store
@@ -2553,6 +2584,11 @@ impl Poller {
                     if !points_at_merged_intermediate {
                         continue;
                     }
+                }
+                if !retarget_owned {
+                    // Read again next cycle, once the engine has retargeted it.
+                    complete = false;
+                    continue;
                 }
                 let effective =
                     crate::service::settings::effective(&*self.store, Some(child.task.project_id))

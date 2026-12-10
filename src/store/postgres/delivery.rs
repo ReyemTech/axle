@@ -829,7 +829,7 @@ impl PostgresStore {
                   outcome, matched, received_at)
              VALUES ($1, COALESCE((SELECT merged_into FROM projects WHERE id = $2), $2), $3, $4,
                      $5, $6, $7, $8, $9, $10, $11, $12)
-             ON CONFLICT (project_id, delivery_id) WHERE delivery_id IS NOT NULL DO NOTHING",
+             ON CONFLICT DO NOTHING",
         )
         .bind(s.id)
         .bind(s.project_id.as_uuid())

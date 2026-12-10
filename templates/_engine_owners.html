@@ -1,0 +1,32 @@
+<section aria-labelledby="engine-owners">
+  <div class="section-head">
+    <h2 id="engine-owners" class="section-title">Rule owners</h2>
+    <span class="muted">Who acts for each rule under your defaults (<a href="/ui/settings#setting-delivery.engine_rules">delivery engine rules</a>){% if forced %}; AXL_ENGINE_RULES_FORCE_POLLER is on, so every rule is on the poller{% endif %}</span>
+  </div>
+  <div class="usage-scroll">
+    <table class="usage-table engine-table engine-owners">
+      <thead>
+        <tr>
+          <th scope="col">Rule</th>
+          <th scope="col">Owner</th>
+          <th scope="col">Why</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for o in owners %}
+        <tr data-rule="{{ o.id }}">
+          <td>{{ o.label }} <span class="muted mono">{{ o.id }}</span></td>
+          <td><span class="chip" data-chip="owner-{{ o.word }}">{{ o.word }}</span> {{ o.text }}</td>
+          <td class="engine-reason">{{ o.why }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if !overrides.is_empty() %}
+  <p class="muted">Projects with their own value (it replaces your defaults' as a whole):</p>
+  <ul class="engine-overrides">
+    {% for o in overrides %}<li><strong>{{ o.project }}</strong>: <span class="mono">{{ o.rules }}</span></li>{% endfor %}
+  </ul>
+  {% endif %}
+</section>

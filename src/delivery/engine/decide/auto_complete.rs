@@ -357,11 +357,12 @@ fn others_open(s: &PrSnapshot, stack: &[StackMember]) -> Option<i64> {
         .map(|m| m.number)
 }
 
+/// The open PRs of a clean stack, each with the head it is clean at.
 fn clean_stack(
     s: &PrSnapshot,
     marks: &[EngineMark],
     ctx: &RuleContext,
-) -> Result<Vec<i64>, String> {
+) -> Result<Vec<(String, i64, String)>, String> {
     let mut prs = Vec::new();
     for Member {
         number: n,
@@ -377,7 +378,7 @@ fn clean_stack(
                 if let Some(why) = unclean(p, own, ctx) {
                     return Err(why);
                 }
-                prs.push(n);
+                prs.push((p.repo.path.clone(), n, p.change.head_sha.clone()));
             }
         }
     }
@@ -468,7 +469,11 @@ pub fn rule(
                     }
                     match clean_stack(s, marks, ctx) {
                         Err(why) => skip(format!("not clean: {why}")),
-                        Ok(prs) => {
+                        Ok(open) => {
+                            let repos: Vec<String> =
+                                open.iter().map(|(r, _, _)| r.clone()).collect();
+                            let prs: Vec<i64> = open.iter().map(|(_, n, _)| *n).collect();
+                            let heads: Vec<String> = open.into_iter().map(|(_, _, h)| h).collect();
                             let names = prs
                                 .iter()
                                 .map(|p| format!("#{p}"))
@@ -476,12 +481,21 @@ pub fn rule(
                                 .join(", ");
                             Decision::Act(Action {
                                 rule: id,
-                                idempotency_key: format!("auto_complete:{task_key}:clean@{head}"),
+                                // A completion after an earlier one (since reopened) is a
+                                // new episode: its key names the completion it follows, so a
+                                // same-head completion that was undone is not "already done".
+                                idempotency_key: format!(
+                                    "auto_complete:{task_key}:clean@{head}{}",
+                                    task.completed_at.map_or_else(String::new, |c| format!(
+                                        ":after:{}",
+                                        c.unix_timestamp()
+                                    ))
+                                ),
                                 reason: format!(
                                     "every open PR is clean (CI green, reviewed, no unresolved \
                                      threads): {names}; complete the task"
                                 ),
-                                kind: ActionKind::CompleteClean { prs },
+                                kind: ActionKind::CompleteClean { prs, heads, repos },
                             })
                         }
                     }
@@ -852,8 +866,28 @@ mod tests {
     #[test]
     fn auto_complete_clean_from_top_pr() {
         let a = act(rule(&clean(), &[], &ctx(TaskStatus::Claimed), NOW));
-        assert_eq!(a.kind, ActionKind::CompleteClean { prs: vec![7] });
+        assert_eq!(
+            a.kind,
+            ActionKind::CompleteClean {
+                prs: vec![7],
+                heads: vec!["aaaaaaaa1".into()],
+                repos: vec!["acme/web".into()],
+            }
+        );
         assert!(a.idempotency_key.ends_with(":clean@aaaaaaaa1"));
+        // Completed before (since reopened), same head: a new key, so the finished first
+        // completion does not stand for this one.
+        let done_at = datetime!(2026-12-09 10:30 UTC);
+        let mut c = ctx(TaskStatus::Claimed);
+        c.task = c.task.map(|t| TaskLink {
+            completed_at: Some(done_at),
+            ..t
+        });
+        let again = act(rule(&clean(), &[], &c, NOW));
+        assert_eq!(
+            again.idempotency_key,
+            format!("{}:after:{}", a.idempotency_key, done_at.unix_timestamp())
+        );
     }
 
     #[test]
@@ -885,7 +919,14 @@ mod tests {
             "the task completes from its top open PR #8"
         );
         let a = act(rule(&top, &[], &c, NOW));
-        assert_eq!(a.kind, ActionKind::CompleteClean { prs: vec![7, 8] });
+        assert_eq!(
+            a.kind,
+            ActionKind::CompleteClean {
+                prs: vec![7, 8],
+                heads: vec!["aaaaaaaa1".into(), "aaaaaaaa1".into()],
+                repos: vec!["acme/web".into(), "acme/web".into()],
+            }
+        );
     }
 
     #[test]
@@ -937,7 +978,14 @@ mod tests {
             ..ctx(TaskStatus::Claimed)
         };
         let a = act(rule(&top, &[], &c, NOW));
-        assert_eq!(a.kind, ActionKind::CompleteClean { prs: vec![7, 8] });
+        assert_eq!(
+            a.kind,
+            ActionKind::CompleteClean {
+                prs: vec![7, 8],
+                heads: vec!["aaaaaaaa1".into(), "bbbbbbbb2".into()],
+                repos: vec!["acme/web".into(), "acme/web".into()],
+            }
+        );
     }
 
     #[test]

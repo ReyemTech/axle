@@ -7,49 +7,102 @@
 use super::{Action, ActionKind, Decision, RuleId, fingerprint, pr_label};
 use crate::delivery::engine::model::{PrSnapshot, Verdict};
 
-pub fn rule(s: &PrSnapshot) -> Decision {
+/// One item of open review feedback the rule counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    /// `thread:<first comment id>` or `changes:<login>@<head>@<submitted, unix seconds>`: what
+    /// the key fingerprints.
+    pub id: String,
+    pub who: String,
+    /// `path:line`, `path`, or nothing (a change request).
+    pub place: Option<String>,
+    /// The first comment's text; `None` for a change request.
+    pub body: Option<String>,
+    /// When it was left.
+    pub at: Option<time::OffsetDateTime>,
+}
+
+/// The open review feedback on `s`: unresolved threads still on the diff that the PR's
+/// author did not open, then change requests on the head by anyone but the author that the
+/// same reviewer has not since answered with an approval or change request on the head.
+pub fn items(s: &PrSnapshot) -> Vec<Item> {
     let author = s.change.author.as_ref().map(|a| a.login.as_str());
     let not_author = |login: &str| Some(login) != author;
-    let threads: Vec<String> = s
+    let mut out: Vec<Item> = s
         .threads
         .items
         .iter()
         .filter(|t| !t.resolved && !t.outdated)
-        .filter_map(|t| t.first.as_ref())
-        .filter(|c| c.author.as_ref().is_some_and(|a| not_author(&a.login)))
-        .map(|c| format!("thread:{}", c.id))
-        .collect();
-    let requests: Vec<String> = s
-        .reviews
-        .items
-        .iter()
-        .filter(|r| r.verdict == Verdict::ChangesRequested && not_author(&r.reviewer.login))
-        // Only a change request on the head that the same reviewer has not since answered
-        // with an approval or change request on that head. One left on an earlier head was
-        // answered by the push; a later plain comment, or a review of another commit, does
-        // not clear it (GitHub keeps it standing too).
-        .filter(|r| {
-            r.head_sha
-                .as_deref()
-                .is_some_and(|h| h.eq_ignore_ascii_case(&s.change.head_sha))
-        })
-        .filter(|r| {
-            !s.reviews.items.iter().any(|o| {
-                o.reviewer.login == r.reviewer.login
-                    && o.submitted_at > r.submitted_at
-                    && o.verdict != Verdict::Commented
-                    && o.head_sha
-                        .as_deref()
-                        .is_some_and(|h| h.eq_ignore_ascii_case(&s.change.head_sha))
+        .filter_map(|t| t.first.as_ref().map(|c| (t, c)))
+        .filter_map(|(t, c)| {
+            let who = c.author.as_ref().filter(|a| not_author(&a.login))?;
+            Some(Item {
+                id: format!("thread:{}", c.id),
+                who: who.login.clone(),
+                place: t.path.as_ref().map(|p| match t.line {
+                    Some(l) => format!("{p}:{l}"),
+                    None => p.clone(),
+                }),
+                body: Some(c.body.clone()),
+                at: Some(c.created_at),
             })
         })
-        .map(|r| {
-            format!(
-                "changes:{}@{}",
-                r.reviewer.login,
-                r.head_sha.as_deref().unwrap_or("")
-            )
-        })
+        .collect();
+    out.extend(
+        s.reviews
+            .items
+            .iter()
+            .filter(|r| r.verdict == Verdict::ChangesRequested && not_author(&r.reviewer.login))
+            // Only a change request on the head that the same reviewer has not since answered
+            // with an approval or change request on that head. One left on an earlier head was
+            // answered by the push; a later plain comment, or a review of another commit, does
+            // not clear it (GitHub keeps it standing too).
+            .filter(|r| {
+                r.head_sha
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&s.change.head_sha))
+            })
+            .filter(|r| {
+                !s.reviews.items.iter().any(|o| {
+                    o.reviewer.login == r.reviewer.login
+                        && o.submitted_at > r.submitted_at
+                        && o.verdict != Verdict::Commented
+                        && o.head_sha
+                            .as_deref()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&s.change.head_sha))
+                })
+            })
+            // The review's submission time is part of the id: the same reviewer's next
+            // change request on an unchanged head (after an approval, or with no new thread)
+            // is new feedback, so it must not fingerprint as the one already noted.
+            .map(|r| Item {
+                id: format!(
+                    "changes:{}@{}@{}",
+                    r.reviewer.login,
+                    r.head_sha.as_deref().unwrap_or(""),
+                    r.submitted_at
+                        .map_or_else(String::new, |t| t.unix_timestamp().to_string())
+                ),
+                who: r.reviewer.login.clone(),
+                place: None,
+                body: None,
+                at: r.submitted_at,
+            }),
+    );
+    out
+}
+
+pub fn rule(s: &PrSnapshot) -> Decision {
+    let all = items(s);
+    let threads: Vec<&str> = all
+        .iter()
+        .filter(|i| i.body.is_some())
+        .map(|i| i.id.as_str())
+        .collect();
+    let requests: Vec<&str> = all
+        .iter()
+        .filter(|i| i.body.is_none())
+        .map(|i| i.id.as_str())
         .collect();
     // A thread list GitHub did not return in full does not show that nothing is open: say so, not
     // "no open review feedback". What is visible still counts, and an item that shows up
@@ -81,11 +134,7 @@ pub fn rule(s: &PrSnapshot) -> Decision {
             },
         );
     }
-    let mut ids: Vec<&str> = threads
-        .iter()
-        .chain(&requests)
-        .map(String::as_str)
-        .collect();
+    let mut ids: Vec<&str> = threads.iter().chain(&requests).copied().collect();
     ids.sort_unstable();
     let items = ids.len();
     Decision::Act(Action {
@@ -235,6 +284,40 @@ mod tests {
                 changes_requested: true
             }
         ));
+    }
+
+    #[test]
+    fn a_later_change_request_on_the_same_head_is_a_new_decision() {
+        // The same reviewer asks for changes on an unchanged head, approves, then asks for
+        // changes again with no new thread: the second request is new feedback, so its key
+        // differs from the first's (a finished send must not swallow it).
+        let mut s = snapshot("bbbbbbbb2");
+        let mut first = review(
+            person("rev", false),
+            "bbbbbbbb2",
+            Some(0),
+            datetime!(2026-12-09 10:00 UTC),
+        );
+        first.verdict = Verdict::ChangesRequested;
+        s.reviews.items = vec![first.clone()];
+        let Decision::Act(a) = rule(&s) else {
+            panic!("expected an action")
+        };
+        let mut approve = first.clone();
+        approve.verdict = Verdict::Approved;
+        approve.submitted_at = Some(datetime!(2026-12-09 10:30 UTC));
+        let mut again = first.clone();
+        again.submitted_at = Some(datetime!(2026-12-09 11:00 UTC));
+        s.reviews.items = vec![first, approve, again];
+        let Decision::Act(b) = rule(&s) else {
+            panic!("expected an action")
+        };
+        assert_ne!(a.idempotency_key, b.idempotency_key);
+        assert_eq!(
+            rule(&s),
+            Decision::Act(b),
+            "the same review decides the same"
+        );
     }
 
     #[test]

@@ -48,13 +48,35 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
                 .as_ref()
                 .filter(|p| p.change.state == CrState::Merged && p.change.target_branch == target)
         }) {
-            return Decision::satisfied(
-                RuleId::STACK_RETARGET,
-                format!(
-                    "already targets `{target}`, where its parent PR #{} merged",
-                    p.change.number
-                ),
+            let reason = format!(
+                "already targets `{target}`, where its parent PR #{} merged",
+                p.change.number
             );
+            // The retarget it took (same key): a send that retargeted the PR and then failed
+            // to post its note is finished by replaying it (the PATCH is skipped, the PR is on
+            // `target` already).
+            if ctx.retarget_stacked && ctx.can_write {
+                let parent = p.change.number;
+                return Decision::satisfied_replaying(
+                    RuleId::STACK_RETARGET,
+                    reason,
+                    Action {
+                        rule: RuleId::STACK_RETARGET,
+                        idempotency_key: format!(
+                            "stack_retarget:{}:{parent}->{target}",
+                            pr_label(s)
+                        ),
+                        reason: format!(
+                            "parent PR #{parent} merged: retarget PR #{number} to `{target}`"
+                        ),
+                        kind: ActionKind::RetargetPr {
+                            parent,
+                            base: target.to_string(),
+                        },
+                    },
+                );
+            }
+            return Decision::satisfied(RuleId::STACK_RETARGET, reason);
         }
         return skip(format!(
             "PR targets `{target}`, which is no linked PR's branch: not stacked"
@@ -276,8 +298,38 @@ mod tests {
             stack: &stack,
             ..ctx(TaskStatus::Claimed)
         };
+        let d = rule(&done, &c);
         assert_eq!(
-            rule(&done, &c),
+            d.reason(),
+            "already targets `main`, where its parent PR #5 merged"
+        );
+        // With a write credential it names the retarget it took, so a send that retargeted
+        // the PR and then failed to post the note is finished by a replay.
+        if c.retarget_stacked && c.can_write {
+            let Decision::Satisfied {
+                replay: Some(a), ..
+            } = d
+            else {
+                panic!("expected a replaying Satisfied, got {d:?}")
+            };
+            assert_eq!(
+                a.idempotency_key,
+                "stack_retarget:github.com/acme/web#8:5->main"
+            );
+            assert_eq!(
+                a.kind,
+                ActionKind::RetargetPr {
+                    parent: 5,
+                    base: "main".into()
+                }
+            );
+        }
+        let off = RuleContext {
+            retarget_stacked: false,
+            ..c
+        };
+        assert_eq!(
+            rule(&done, &off),
             Decision::satisfied(
                 RuleId::STACK_RETARGET,
                 "already targets `main`, where its parent PR #5 merged"

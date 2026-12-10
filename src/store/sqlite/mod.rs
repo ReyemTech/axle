@@ -48,6 +48,7 @@ mod delegations;
 mod delivery;
 mod done_ack;
 mod engine;
+mod engine_sends;
 mod events;
 mod forge;
 mod github;
@@ -1731,6 +1732,25 @@ impl Store for SqliteStore {
 
     async fn engine_marks(&self, key: &super::PrKey) -> StoreResult<Vec<super::EngineMark>> {
         SqliteStore::engine_marks(self, key).await
+    }
+
+    async fn claim_engine_send(
+        &self,
+        c: &super::EngineSendClaim<'_>,
+    ) -> StoreResult<super::SendClaim> {
+        SqliteStore::claim_engine_send(self, c).await
+    }
+
+    async fn finish_engine_send(&self, f: &super::EngineSendFinish<'_>) -> StoreResult<bool> {
+        SqliteStore::finish_engine_send(self, f).await
+    }
+
+    async fn seed_engine_send(&self, s: &super::EngineSendSeed<'_>) -> StoreResult<bool> {
+        SqliteStore::seed_engine_send(self, s).await
+    }
+
+    async fn engine_send(&self, send_key: &str) -> StoreResult<Option<super::EngineSend>> {
+        SqliteStore::engine_send(self, send_key).await
     }
 
     async fn upsert_shadow_diff(

@@ -30,7 +30,7 @@ use crate::store::{
 /// At most this many failing check names are kept.
 pub const MAX_FAILING: usize = 5;
 /// Review items listed in one thread note; the rest are counted.
-const MAX_REVIEW_ITEMS: usize = 10;
+pub(super) const MAX_REVIEW_ITEMS: usize = 10;
 /// Characters of one review or comment body quoted in a note.
 const MAX_QUOTE: usize = 500;
 
@@ -233,7 +233,7 @@ pub fn snapshot(repo: &RepoRef, pr: &PullRequest, single: bool) -> PrSnapshot {
 }
 
 /// One paragraph of third-party text, defused and cut short.
-fn quote(text: &str) -> String {
+pub(super) fn quote(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut q = cap_chars(&flat, MAX_QUOTE);
     if flat.chars().count() > MAX_QUOTE {
@@ -574,8 +574,14 @@ impl DeliveryService {
             .max()
             .max(task.delivery_stage);
         let mut current = None;
-        if from.is_none_or(|f| f < DeliveryStage::Merged) {
-            current = self.github_merge(task, from, m).await?;
+        // `stage_merged` and `auto_complete` each act here only while the poller owns them.
+        if from.is_none_or(|f| f < DeliveryStage::Merged)
+            && self.poller_acts(task.project_id, "stage_merged").await?
+        {
+            current = self.github_merge(task, from, m, Uuid::now_v7()).await?;
+        }
+        if !self.poller_acts(task.project_id, "auto_complete").await? {
+            return Ok(current);
         }
         // A task its agent left claimed (or blocked) is finished by the merge
         // (`delivery.auto_complete`), also one whose Merged stage an earlier read recorded.
@@ -634,15 +640,16 @@ impl DeliveryService {
         Ok(())
     }
 
-    /// The Merged move of `task` by its PR `m`, merged into the default branch.
-    async fn github_merge(
+    /// The Merged move of `task` by its PR `m`, merged into the default branch, logged as
+    /// signal `signal_id`.
+    pub(super) async fn github_merge(
         &self,
         task: &Task,
         from: Option<DeliveryStage>,
         m: &TaskPr,
+        signal_id: Uuid,
     ) -> Result<Option<Task>, DeliveryError> {
         let now = self.clock.now();
-        let signal_id = Uuid::now_v7();
         let to = DeliveryStage::Merged;
         let Some(moved) = self
             .store
@@ -662,20 +669,7 @@ impl DeliveryService {
             return Ok(None);
         };
         self.store
-            .insert_signal(&DeliverySignal {
-                id: signal_id,
-                project_id: task.project_id,
-                kind: signal_kind(to),
-                source: SignalSource::Github,
-                version: None,
-                sha: m.merge_commit_sha.clone(),
-                environment: None,
-                url: Some(cap_chars(&m.url, 2048)).filter(|u| u.starts_with("https://")),
-                delivery_id: None,
-                outcome: SignalOutcome::Applied,
-                matched: 1,
-                received_at: now,
-            })
+            .insert_signal(&merge_signal(task, m, signal_id, now))
             .await?;
         self.publish_unblocked(&moved.unblocked).await;
         let kind = if moved.delivered {
@@ -699,7 +693,8 @@ impl DeliveryService {
 
     /// Records the CI word of `pr` at `head_sha`. A change to failing posts one note per head
     /// SHA into the task's thread (it reaches the owner and the creator), at high importance
-    /// so the owner's session hears of it.
+    /// so the owner's session hears of it. While the engine owns `ci_note` the state is still
+    /// written but no note is posted (the engine posts it).
     pub async fn apply_ci(
         &self,
         task: &Task,
@@ -726,6 +721,7 @@ impl DeliveryService {
             ),
             true,
         );
+        let note_it = self.poller_acts(task.project_id, "ci_note").await?;
         let written = self
             .store
             .set_ci(&CiWrite {
@@ -735,7 +731,7 @@ impl DeliveryService {
                 head_sha: head_sha.to_string(),
                 state,
                 failing,
-                note: Some(note.clone()),
+                note: note_it.then(|| note.clone()),
                 now: self.clock.now(),
             })
             .await?;
@@ -1029,6 +1025,27 @@ impl DeliveryService {
         if own_replies {
             new_comments.clear();
         }
+        // While the engine owns `findings_note` the cursors and findings are still recorded,
+        // but the note and the wake are the engine's (replies in existing threads aside,
+        // below). The engine does not read these cursors:
+        // it decides from the open feedback in its own snapshot of the PR on every pass, and a
+        // failed note is retried from its send ledger, so moving them on loses nothing; it
+        // keeps a switch back to the poller from noting what the engine already noted.
+        let note_it = self.poller_acts(task.project_id, "findings_note").await?;
+        let own_replies = own_replies && note_it;
+        // The engine sees only each thread's first comment, so a reviewer's reply in an
+        // existing thread stays the poller's to note, whoever owns `findings_note`.
+        let (new_reviews, new_comments) = if note_it {
+            (new_reviews, new_comments)
+        } else {
+            (
+                Vec::new(),
+                new_comments
+                    .into_iter()
+                    .filter(|c| c.in_reply_to_id.is_some())
+                    .collect(),
+            )
+        };
         let note = (!new_reviews.is_empty() || !new_comments.is_empty()).then(|| {
             let mut items: Vec<String> = new_reviews
                 .iter()
@@ -1346,6 +1363,29 @@ fn pr_overlaps(task: &Task, paths: &[String], prs: &[LiveReservation]) -> Vec<Ov
     prs.iter()
         .flat_map(|r| overlaps_with(task.id, task.project_id, paths, std::slice::from_ref(r)))
         .collect()
+}
+
+/// The GitHub signal logged with `task`'s Merged move by its PR `m`.
+pub(super) fn merge_signal(
+    task: &Task,
+    m: &TaskPr,
+    id: Uuid,
+    now: time::OffsetDateTime,
+) -> DeliverySignal {
+    DeliverySignal {
+        id,
+        project_id: task.project_id,
+        kind: signal_kind(DeliveryStage::Merged),
+        source: SignalSource::Github,
+        version: None,
+        sha: m.merge_commit_sha.clone(),
+        environment: None,
+        url: Some(cap_chars(&m.url, 2048)).filter(|u| u.starts_with("https://")),
+        delivery_id: None,
+        outcome: SignalOutcome::Applied,
+        matched: 1,
+        received_at: now,
+    }
 }
 
 #[cfg(test)]

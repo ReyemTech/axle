@@ -1,9 +1,12 @@
-//! The shadow engine: the reconcile loop, nudges, the rule pass and the hourly prune. It
-//! reads through the forge and writes only its own queue, `pr_snapshots`, its observe log
-//! (`engine_observations`), the decisions its rules would make (`engine_actions`) and how
-//! they compare with the old poller (`engine_shadow_diffs`); it never writes a task, message,
-//! note or mark, and never sends a forge write. It attaches the state's `EngineRuntime`
-//! (start, last reconcile, budgets) and sends one `EngineActivity` hint per busy tick.
+//! The engine: the reconcile loop, nudges, the rule pass and the hourly prune. It reads
+//! through the forge and writes its own queue, `pr_snapshots`, its observe log
+//! (`engine_observations`), the decisions its rules make (`engine_actions`) and how they
+//! compare with the old poller (`engine_shadow_diffs`). For a rule nobody set to `engine`
+//! (the default) that is all: it never writes a task, message, note or mark, and never sends
+//! a forge write. A rule set to `engine` in `delivery.engine_rules` is performed for real
+//! (`execute`, `perform`), after its marks are backfilled from the old poller (`backfill`).
+//! It attaches the state's `EngineRuntime` (start, last reconcile, budgets) and sends one
+//! `EngineActivity` hint per busy tick.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +32,17 @@ pub const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 /// The shortest wait between ticks for queued work, so an item already due (one a drain
 /// could not finish, or a past-due retry) cannot spin the loop.
 pub const MIN_WAKE: Duration = Duration::from_secs(1);
+
+/// The shortest wait after a rule switches to the engine before the engine acts for it.
+pub const MIN_SWITCH_GRACE: Duration = Duration::from_secs(120);
+
+/// How long the engine only records a rule after it switched to the engine: two old-poller
+/// intervals (a cycle that read the old setting may still be acting), at least
+/// `MIN_SWITCH_GRACE`.
+pub fn switch_grace(poll: Duration) -> time::Duration {
+    let grace = (poll * 2).max(MIN_SWITCH_GRACE);
+    time::Duration::try_from(grace).unwrap_or(time::Duration::minutes(2))
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ShadowReport {
@@ -93,6 +107,24 @@ impl ShadowEngine {
         )
         .with_rules(state.engine_rules.clone())
         .with_handlers(state.action_handlers.clone());
+        // Live mode for the rules set to `engine`: writes with the merge-purpose credential
+        // (App or token, per repo), effects through the delivery service.
+        let writer = Arc::new(crate::delivery::github::client::GithubClient::new(
+            state.config.github.api_url.clone(),
+            Arc::new(crate::delivery::github::credentials::ByPurpose(
+                github.clone(),
+            )),
+            state.store.clone(),
+            state.clock.clone(),
+        ));
+        let performer = Arc::new(super::perform::ServicePerformer::new(
+            state.delivery.clone(),
+            Some(writer),
+            state.action_handlers.clone(),
+        ));
+        let cutover = state.delivery.cutover().clone();
+        cutover.set_engine_running(true);
+        let rules = rules.with_live(cutover, performer, switch_grace(state.config.github.poll));
         Some(Self {
             rules,
             store: state.store.clone(),
@@ -251,6 +283,12 @@ impl ShadowEngine {
                 }
             }
         });
+        // What the old poller already did for the rules already on the engine, before the
+        // first pass may act.
+        let backfilled = self.rules.backfill_all().await.backfilled;
+        if backfilled > 0 {
+            (self.log)(format!("engine: backfilled {backfilled} marks and sends"));
+        }
         let mut next_reconcile = tokio::time::Instant::now();
         loop {
             let reconcile = tokio::time::Instant::now() >= next_reconcile;

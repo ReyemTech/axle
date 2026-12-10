@@ -340,7 +340,7 @@ async fn engine_shadow_shows_mismatch_with_both_kinds() {
         .get("/ui/engine/shadow?verdict=mismatch", Some(&cookie))
         .await;
     assert_eq!(page.status, StatusCode::OK);
-    let rows = select_texts(&page, ".engine-table tbody tr");
+    let rows = select_texts(&page, ".engine-table:not(.engine-owners) tbody tr");
     assert_eq!(rows.len(), 1, "{rows:?}");
     for want in [
         "both acted, differently",
@@ -783,5 +783,100 @@ async fn engine_activity_is_an_engine_frame() {
     assert_eq!(
         frames.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
         ["engine"]
+    );
+}
+
+#[tokio::test]
+async fn engine_page_lists_rule_owners() {
+    let app = app().await;
+    let cookie = app.login().await;
+    // Only on the Health tab, under the tab strip: the other tabs start with their content.
+    for other in ["/ui/engine/activity", "/ui/engine/shadow"] {
+        let page = app.get(other, Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert!(!page.body.contains("engine-owners"), "{other}");
+    }
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let tabs_at = page
+        .body
+        .find("aria-label=\"Engine views\"")
+        .expect("tab strip");
+    let owners_at = page.body.find("engine-owners").expect("owners");
+    assert!(tabs_at < owners_at, "the owners come after the tab strip");
+    let owners = select_texts(&page, "table.engine-owners tbody td:nth-child(2)");
+    assert_eq!(owners.len(), 9, "{owners:?}");
+    // The engine does not run in this test server: every rule is on the poller, in words.
+    assert!(
+        owners
+            .iter()
+            .all(|o| o.contains("poller") && o.contains("Poller acts, engine records")),
+        "{owners:?}"
+    );
+    let text = page.text();
+    assert!(text.contains("the engine is not running"), "{text}");
+    // A project with its own value is listed with it.
+    app.state.delivery.cutover().set_engine_running(true);
+    let p = app
+        .state
+        .store
+        .upsert_project(
+            "github.com/acme/web",
+            "web",
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+    axle::service::settings::set(
+        &*app.state.store,
+        time::OffsetDateTime::now_utc(),
+        axle::settings::SettingScope::User,
+        "delivery.engine_rules",
+        &serde_json::json!({"ci_note": "engine"}),
+    )
+    .await
+    .unwrap();
+    axle::service::settings::set(
+        &*app.state.store,
+        time::OffsetDateTime::now_utc(),
+        axle::settings::SettingScope::Project(p.id),
+        "delivery.engine_rules",
+        &serde_json::json!({"review_round": "engine"}),
+    )
+    .await
+    .unwrap();
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    let ci = select_texts(&page, "tr[data-rule='ci_note'] td:nth-child(2)");
+    assert_eq!(ci, ["engine Engine acts, poller skips"]);
+    let text = page.text();
+    assert!(text.contains("review_round=engine"), "{text}");
+}
+
+#[tokio::test]
+async fn health_says_when_the_engine_acts_for_a_rule() {
+    let app = app_with(|c| c.engine_shadow = true).await;
+    app.state.engine.attach(
+        NOW - time::Duration::hours(2),
+        "github.com".into(),
+        Arc::new(FakeBudget),
+    );
+    app.state.delivery.cutover().set_engine_running(true);
+    let cookie = app.login().await;
+    let status = |page: &Page| select_texts(page, "dl.engine-status div:first-child dd");
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    assert_eq!(status(&page), ["shadow · reading only"]);
+    axle::service::settings::set(
+        &*app.state.store,
+        time::OffsetDateTime::now_utc(),
+        axle::settings::SettingScope::User,
+        "delivery.engine_rules",
+        &serde_json::json!({"ci_note": "engine"}),
+    )
+    .await
+    .unwrap();
+    let page = app.get("/ui/engine", Some(&cookie)).await;
+    assert_eq!(
+        status(&page),
+        ["running · acts for the rules set to engine, records the rest"]
     );
 }

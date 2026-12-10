@@ -405,7 +405,8 @@ pub trait Store: Send + Sync {
         unblock: Option<UnblockRule>,
     ) -> StoreResult<Option<Transitioned>>;
     /// Appends `s` to the delivery log. `Duplicate` (nothing written) when the project already
-    /// logged a signal with the same `delivery_id`; signals without one never collide.
+    /// logged a signal with the same `delivery_id`, or a signal with the same `id` exists (so
+    /// a retry that writes the same signal again is harmless).
     async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert>;
 
     // ---- delivery: generic signals ----
@@ -1734,6 +1735,16 @@ pub trait Store: Send + Sync {
     async fn put_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool>;
     /// Every mark of the PR, oldest first.
     async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>>;
+    /// Claims `c.send_key` in one guarded write (see `SendClaim`): a new key, a failed one
+    /// whose retry is due (under `max_attempts`), or a `sending` one whose lease ran out is
+    /// taken (`attempts` + 1, a fresh lease); anything else reports why not.
+    async fn claim_engine_send(&self, c: &EngineSendClaim<'_>) -> StoreResult<SendClaim>;
+    /// Ends attempt `f.attempt` of a send: only while it is still `sending` at that attempt.
+    async fn finish_engine_send(&self, f: &EngineSendFinish<'_>) -> StoreResult<bool>;
+    /// Records a send as `sent` by the old poller (`backfilled`) unless the key has a row.
+    async fn seed_engine_send(&self, s: &EngineSendSeed<'_>) -> StoreResult<bool>;
+    /// The ledger row of `send_key`, if any.
+    async fn engine_send(&self, send_key: &str) -> StoreResult<Option<EngineSend>>;
     /// Writes the comparison of (PR, head, rule): a write with the same verdict and both
     /// reasons moves `last_seen_at` and adds one to `seen_count`; a changed one replaces the
     /// verdict, decision, reasons and action id and starts `seen_count` at 1 again.

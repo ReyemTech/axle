@@ -495,6 +495,13 @@ pub const TABLES: &[TableSpec] = &[
         decision: Decision::Skipped("operational log, rebuilt by the next observes"),
     },
     TableSpec {
+        name: "engine_sends",
+        decision: Decision::Skipped(
+            "the engine's send ledger; the backfill seeds it again from the moved task history \
+             before the engine acts",
+        ),
+    },
+    TableSpec {
         name: "engine_shadow_diffs",
         decision: Decision::Skipped("operational log, rebuilt by the next shadow pass"),
     },

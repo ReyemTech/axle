@@ -1,8 +1,9 @@
 //! The rule pass: after each shadow drain, every in-flight PR (and, for `SETTLED_FOLLOW`,
 //! every PR of a task that just left the in-flight set) with a stored snapshot goes
 //! through `decide`, the executor records the decisions, and the comparator writes how they
-//! compare with what the old poller did. It reads tasks, notes and `task_prs` and writes
-//! only `engine_actions` and `engine_shadow_diffs`.
+//! compare with what the old poller did. It reads tasks, notes and `task_prs` and, for the
+//! rules in shadow, writes only `engine_actions` and `engine_shadow_diffs`; a live pass
+//! (`with_live`) also performs the actions of rules set to `engine`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 use serde_json::json;
 use uuid::Uuid;
 
+use super::backfill::{BackfillPr, backfill};
 use super::compare::{
     AUTO_COMPLETE_REOPEN, CAP_COMMENT, EngineSide, NO_LEGACY, NoteSeen, OldEvidence, OldSide,
     SETTLED_FOLLOW, SHADOW_WINDOW, engine_reopen_side, engine_side, old_completed_at,
@@ -23,8 +25,10 @@ use super::decide::{
     DeliveryContext, Extensions, MAX_PARENTS, REVIEW_REQUEST_TIMEOUT, RuleContext, RuleId,
     StackMember, TaskLink, decide, no_extensions,
 };
-use super::execute::{Executor, PrDecisions};
+use super::execute::{Executor, LivePr, PrDecisions};
 use super::model::{CrState, ForgeKind, ForgeRepo, PrSnapshot};
+use super::owners::{Cutover, Owner};
+use super::perform::Performer;
 use super::registry::{ActionHandlers, RuleRegistry};
 use super::review::ReviewService;
 use crate::clock::Clock;
@@ -45,6 +49,8 @@ pub struct PassReport {
     pub decisions: usize,
     /// Shadow diffs written.
     pub diffs: usize,
+    /// Marks and sends the backfill wrote.
+    pub backfilled: usize,
 }
 
 pub struct RulePass {
@@ -59,6 +65,9 @@ pub struct RulePass {
     write: Option<Arc<dyn GithubCredentials>>,
     reviewer: Arc<dyn ReviewService>,
     executor: Executor,
+    handlers: Arc<ActionHandlers>,
+    /// Who owns each rule; `None`: every rule in shadow (the record-only pass).
+    cutover: Option<Arc<Cutover>>,
     registry: Arc<RuleRegistry>,
     extensions: Arc<Extensions>,
     log: LogSink,
@@ -157,6 +166,8 @@ impl RulePass {
     ) -> Self {
         Self {
             executor: Executor::shadow(store.clone()),
+            handlers: Arc::new(ActionHandlers::new()),
+            cutover: None,
             registry: Arc::new(RuleRegistry::builtin()),
             extensions: Arc::new(no_extensions().clone()),
             store,
@@ -176,7 +187,23 @@ impl RulePass {
 
     /// Records custom action kinds with `handlers`.
     pub fn with_handlers(mut self, handlers: Arc<ActionHandlers>) -> Self {
-        self.executor = Executor::shadow(self.store.clone()).with_handlers(handlers);
+        self.executor = Executor::shadow(self.store.clone()).with_handlers(handlers.clone());
+        self.handlers = handlers;
+        self
+    }
+
+    /// Performs the actions of rules `cutover` puts on the engine with `performer`, `grace`
+    /// after each switch (`execute` has the rules); call after `with_handlers`.
+    pub fn with_live(
+        mut self,
+        cutover: Arc<Cutover>,
+        performer: Arc<dyn Performer>,
+        grace: time::Duration,
+    ) -> Self {
+        self.executor = Executor::shadow(self.store.clone())
+            .with_handlers(self.handlers.clone())
+            .live(performer, grace);
+        self.cutover = Some(cutover);
         self
     }
 
@@ -300,9 +327,37 @@ impl RulePass {
         Ok(out)
     }
 
+    /// The system notes in `task`'s thread, as the comparator and the backfill read them.
+    async fn system_notes(&self, task: crate::domain::TaskId) -> StoreResult<Vec<NoteSeen>> {
+        Ok(self
+            .store
+            .task_thread(task)
+            .await?
+            .into_iter()
+            .filter(|m| m.kind == MessageKind::System)
+            .filter_map(|m| {
+                m.subject.map(|subject| NoteSeen {
+                    subject,
+                    body: m.body,
+                    at: m.created_at,
+                })
+            })
+            .collect())
+    }
+
     /// Decides, records and compares every in-flight PR with a snapshot. A failure on one PR
     /// is logged and the pass goes on.
     pub async fn run(&self) -> PassReport {
+        self.pass(true).await
+    }
+
+    /// Backfills every in-flight PR's marks for the rules on the engine, acting on nothing
+    /// (`backfill`); the engine runs it once at start.
+    pub async fn backfill_all(&self) -> PassReport {
+        self.pass(false).await
+    }
+
+    async fn pass(&self, act: bool) -> PassReport {
         let mut report = PassReport::default();
         let mut in_flight = match self.store.delivery_in_flight().await {
             Ok(rows) => rows,
@@ -330,7 +385,7 @@ impl RulePass {
             Err(e) => (self.log)(format!("engine: rule pass: settled tasks: {e}")),
         }
         for f in &in_flight {
-            match self.one(f, &mut report).await {
+            match self.one(f, &mut report, act).await {
                 Ok(()) => {}
                 Err(e) => (self.log)(format!(
                     "engine: rule pass {}#{}: {e}",
@@ -345,7 +400,7 @@ impl RulePass {
         report
     }
 
-    async fn one(&self, f: &InFlight, report: &mut PassReport) -> StoreResult<()> {
+    async fn one(&self, f: &InFlight, report: &mut PassReport, act: bool) -> StoreResult<()> {
         let (Some(number), Some(repo)) = (f.pr.number, RepoRef::parse(&f.pr.repo)) else {
             return Ok(());
         };
@@ -410,8 +465,60 @@ impl RulePass {
         };
         let decisions = decide(&self.registry, &snap, &marks, &ctx, now);
         let head = snap.change.head_sha.as_str();
+        let owners: HashMap<String, Owner> = match &self.cutover {
+            Some(c) => self
+                .registry
+                .rules()
+                .iter()
+                .map(|r| (r.id().to_string(), c.owner(&settings, r.id())))
+                .collect(),
+            None => HashMap::new(),
+        };
+        let on_engine = self.executor.is_live() && owners.values().any(|o| *o == Owner::Engine);
+        if on_engine {
+            let mut notes = self.system_notes(f.task.id).await?;
+            notes.extend(cap_comment(&snap, &*self.reviewer));
+            let evidence = OldEvidence {
+                repo: &f.pr.repo,
+                number,
+                head,
+                marks: &f.pr.review_marks,
+                notes: &notes,
+                events: &events,
+                stages: &stages,
+                merge_sha: snap.change.merge_commit_sha.as_deref(),
+                since: time::OffsetDateTime::UNIX_EPOCH,
+            };
+            let owner = |r: &str| owners.get(r).copied().unwrap_or(Owner::Shadow);
+            let done = backfill(
+                &*self.store,
+                &BackfillPr {
+                    key: &key,
+                    task_id,
+                    pr: &f.pr,
+                    snapshot: &snap,
+                    decisions: &decisions,
+                    owner: &owner,
+                    evidence: &evidence,
+                    now,
+                },
+            )
+            .await?;
+            report.backfilled += done.marks + done.seeded;
+        }
+        if !act {
+            return Ok(());
+        }
+        let live = LivePr {
+            project: f.task.project_id,
+            owners: &owners,
+            task: &f.task,
+            pr: &f.pr,
+            snapshot: &snap,
+            review_max_rounds: max,
+        };
         self.executor
-            .record(
+            .run(
                 &PrDecisions {
                     key: &key,
                     head_sha: head,
@@ -419,6 +526,7 @@ impl RulePass {
                     credential: credential.as_deref(),
                     decisions: &decisions,
                 },
+                self.cutover.is_some().then_some(&live),
                 now,
             )
             .await?;
@@ -655,24 +763,6 @@ impl RulePass {
                 .await?;
         }
         Ok(())
-    }
-
-    /// The task's system notes as the comparator reads them.
-    async fn system_notes(&self, task: crate::domain::TaskId) -> StoreResult<Vec<NoteSeen>> {
-        Ok(self
-            .store
-            .task_thread(task)
-            .await?
-            .into_iter()
-            .filter(|m| m.kind == MessageKind::System)
-            .filter_map(|m| {
-                m.subject.map(|subject| NoteSeen {
-                    subject,
-                    body: m.body,
-                    at: m.created_at,
-                })
-            })
-            .collect())
     }
 }
 

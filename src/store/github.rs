@@ -122,6 +122,11 @@ pub enum ReviewMark {
     /// Claims `head` for a `@codex review` Axle is about to post: only while the PR is open
     /// at `head` and no request was claimed for it. `review_rounds` becomes at least `rounds`.
     Request { head: String, rounds: i64 },
+    /// Claims `head` again for a replacement `@codex review` after the request on it went
+    /// unanswered (the engine's timeout re-request): only while the PR is open at `head`;
+    /// `review_rounds` becomes at least `rounds`. The engine's send key (one per lapsed
+    /// request) is what keeps it from being posted twice.
+    Rerequest { head: String, rounds: i64 },
     /// Gives back the claim on `head` (the post failed): `review_rounds` goes back to
     /// `rounds`, the count before the claim.
     Unrequest { head: String, rounds: i64 },

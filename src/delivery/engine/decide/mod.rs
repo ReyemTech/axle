@@ -81,8 +81,15 @@ pub enum ActionKind {
     NoteRetargetCommand { parent: i64, base: String },
     /// A note and a wake: the PR conflicts with its base (`parent`: an open stacked parent).
     NoteConflict { base: String, parent: Option<i64> },
-    /// Complete the task: every open PR of its stack is clean.
-    CompleteClean { prs: Vec<i64> },
+    /// Complete the task: every open PR of its stack is clean. `heads` is each PR's head
+    /// the decision read (same order as `prs`): the completion is made only while Axle's PR
+    /// rows show that same open set at those heads. `repos` is each PR's repository
+    /// (`owner/name`, same order): a PR is its repository and number together.
+    CompleteClean {
+        prs: Vec<i64>,
+        heads: Vec<String>,
+        repos: Vec<String>,
+    },
     /// Complete the task: its stack merged into the default branch.
     CompleteMerged {
         number: i64,
@@ -174,7 +181,9 @@ impl ActionKind {
                 json!({ "parent": parent, "base": base })
             }
             Self::NoteConflict { base, parent } => json!({ "base": base, "parent": parent }),
-            Self::CompleteClean { prs } => json!({ "prs": prs }),
+            Self::CompleteClean { prs, heads, repos } => {
+                json!({ "prs": prs, "heads": heads, "repos": repos })
+            }
             Self::CompleteMerged { number, merge_sha } => {
                 json!({ "number": number, "merge_sha": merge_sha })
             }
@@ -210,9 +219,15 @@ pub enum Decision {
     /// The rule's condition holds but its effect is already there (GitHub or Axle shows
     /// it): nothing to do. Recorded as a skip with `detail.satisfied = true`; the
     /// comparator counts it as a match for an old-poller action.
+    ///
+    /// `replay` is the action the rule takes when the effect is missing, for an effect of
+    /// several writes (a stage move and its signal): while its send is unfinished in the
+    /// ledger (an attempt made the first write and failed before the last), a live executor
+    /// performs it again, so the retry completes what the failed attempt left out.
     Satisfied {
         rule: RuleId,
         reason: String,
+        replay: Option<Box<Action>>,
     },
 }
 
@@ -242,6 +257,16 @@ impl Decision {
         Self::Satisfied {
             rule,
             reason: reason.into(),
+            replay: None,
+        }
+    }
+
+    /// `Satisfied`, replaying `action` while its send is unfinished (see `Satisfied`).
+    pub fn satisfied_replaying(rule: RuleId, reason: impl Into<String>, action: Action) -> Self {
+        Self::Satisfied {
+            rule,
+            reason: reason.into(),
+            replay: Some(Box::new(action)),
         }
     }
 }

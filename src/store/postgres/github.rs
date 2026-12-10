@@ -494,6 +494,19 @@ impl PostgresStore {
                 .execute(&mut *tx)
                 .await?
             }
+            ReviewMark::Rerequest { head, rounds } => {
+                sqlx::query(
+                    "UPDATE task_prs SET review_requested_head = $3,
+                            review_rounds = GREATEST(review_rounds, $4)
+                      WHERE task_id = $1 AND number = $2 AND state = 'open' AND head_sha = $3",
+                )
+                .bind(task)
+                .bind(w.number)
+                .bind(head)
+                .bind(rounds)
+                .execute(&mut *tx)
+                .await?
+            }
             ReviewMark::Unrequest { head, rounds } => {
                 sqlx::query(
                     "UPDATE task_prs SET review_requested_head = NULL, review_rounds = $4

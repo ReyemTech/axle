@@ -476,3 +476,143 @@ pub struct ShadowCounts {
     pub old_only: i64,
     pub mismatch: i64,
 }
+
+stored_word!(
+    /// Where a send is. `sending`: claimed and being performed (its lease bounds how long);
+    /// `sent`: performed, or seeded by the backfill; `skipped`: nothing to send and nothing to
+    /// retry; `failed`: the last attempt failed (`next_attempt_at` says when it may retry).
+    SendState {
+        Sending => "sending",
+        Sent => "sent",
+        Skipped => "skipped",
+        Failed => "failed",
+    }
+);
+
+/// One row of the engine's send ledger (`engine_sends`): at most one per `send_key` in a scope,
+/// so an action the engine performs is claimed once, whatever retries or restarts follow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineSend {
+    /// The action's idempotency key (`execute::send_key`).
+    pub send_key: String,
+    pub key: PrKey,
+    pub head_sha: String,
+    pub rule: String,
+    pub action_kind: String,
+    pub task_id: Option<Uuid>,
+    pub state: SendState,
+    pub attempts: i64,
+    pub lease_until: Option<OffsetDateTime>,
+    pub next_attempt_at: Option<OffsetDateTime>,
+    pub error_class: Option<String>,
+    pub reason: String,
+    /// Seeded from the old poller's state, not performed by the engine.
+    pub backfilled: bool,
+    pub claimed_at: Option<OffsetDateTime>,
+    pub finished_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+/// A claim on a send (`Store::claim_engine_send`).
+#[derive(Debug, Clone)]
+pub struct EngineSendClaim<'a> {
+    pub key: &'a PrKey,
+    pub head_sha: &'a str,
+    pub rule: &'a str,
+    pub action_kind: &'a str,
+    pub task_id: Option<Uuid>,
+    pub send_key: &'a str,
+    /// How long the claim holds before another attempt may take it over.
+    pub lease: time::Duration,
+    /// Attempts after which a failed send is given up.
+    pub max_attempts: i64,
+    pub now: OffsetDateTime,
+}
+
+/// What a claim got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendClaim {
+    /// This caller holds attempt `attempt`. `resumed_from` is the claim time of an earlier
+    /// attempt whose lease ran out unfinished (a crash between the action and its record):
+    /// the caller must check whether that attempt's effect is already there.
+    Claimed {
+        attempt: i64,
+        resumed_from: Option<OffsetDateTime>,
+    },
+    /// Sent or skipped already.
+    Finished(EngineSend),
+    /// Another attempt holds a live lease.
+    Busy(EngineSend),
+    /// Failed; the next attempt is not due yet.
+    Waiting(EngineSend),
+    /// Failed `max_attempts` times.
+    GaveUp(EngineSend),
+}
+
+/// How an attempt ended (`Store::finish_engine_send`); only `Sent`, `Skipped` or `Failed`.
+#[derive(Debug, Clone)]
+pub struct EngineSendFinish<'a> {
+    pub send_key: &'a str,
+    pub attempt: i64,
+    pub state: SendState,
+    pub error_class: Option<&'a str>,
+    pub reason: &'a str,
+    /// For `Failed`: when it may be tried again.
+    pub next_attempt_at: Option<OffsetDateTime>,
+    /// The attempt does not count toward `max_attempts` (it was deferred, not failed).
+    pub refund: bool,
+    pub now: OffsetDateTime,
+}
+
+/// A send the backfill records as done by the old poller (`Store::seed_engine_send`).
+#[derive(Debug, Clone)]
+pub struct EngineSendSeed<'a> {
+    pub key: &'a PrKey,
+    pub head_sha: &'a str,
+    pub rule: &'a str,
+    pub action_kind: &'a str,
+    pub task_id: Option<Uuid>,
+    pub send_key: &'a str,
+    pub reason: &'a str,
+    pub now: OffsetDateTime,
+}
+
+/// What a claim does with the row it found (`claim_step`), shared by both backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimStep {
+    /// No row: insert one as `sending`, attempt 1.
+    Insert,
+    /// Take the row: `sending`, `attempts` + 1, a fresh lease. `resumed_from` is the claim
+    /// time of an attempt whose lease ran out.
+    Take {
+        resumed_from: Option<OffsetDateTime>,
+    },
+    /// Leave it; report this.
+    Report(Box<SendClaim>),
+}
+
+/// The rule of `Store::claim_engine_send` for the row found under the write lock.
+pub fn claim_step(row: Option<&EngineSend>, max_attempts: i64, now: OffsetDateTime) -> ClaimStep {
+    let Some(r) = row else {
+        return ClaimStep::Insert;
+    };
+    match r.state {
+        SendState::Sent | SendState::Skipped => {
+            ClaimStep::Report(Box::new(SendClaim::Finished(r.clone())))
+        }
+        SendState::Sending if r.lease_until.is_some_and(|l| l > now) => {
+            ClaimStep::Report(Box::new(SendClaim::Busy(r.clone())))
+        }
+        _ if r.attempts >= max_attempts => {
+            ClaimStep::Report(Box::new(SendClaim::GaveUp(r.clone())))
+        }
+        SendState::Sending => ClaimStep::Take {
+            resumed_from: r.claimed_at,
+        },
+        SendState::Failed if r.next_attempt_at.is_some_and(|n| n > now) => {
+            ClaimStep::Report(Box::new(SendClaim::Waiting(r.clone())))
+        }
+        SendState::Failed => ClaimStep::Take { resumed_from: None },
+    }
+}

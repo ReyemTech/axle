@@ -170,6 +170,14 @@ impl DeliveryService {
                 .await;
             return Ok(true);
         }
+        // While the engine owns `conflict_note` the episode is recorded but the note and the
+        // wake are the engine's.
+        if !self.poller_acts(task.project_id, "conflict_note").await? {
+            self.notifier()
+                .changed(task, TaskEventKind::PrConflict)
+                .await;
+            return Ok(false);
+        }
         let short = &s.head_sha[..s.head_sha.len().min(7)];
         let (subject, body) = if let Some(parent) = stack_parent {
             let parent_number = parent.number.unwrap_or_default();

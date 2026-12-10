@@ -806,7 +806,7 @@ impl SqliteStore {
              VALUES (?2, ?3, COALESCE((SELECT merged_into FROM projects WHERE scope_id = ?1
                AND id = ?4), ?4), ?5, ?6,
                      ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-             ON CONFLICT (project_id, delivery_id) WHERE delivery_id IS NOT NULL DO NOTHING",
+             ON CONFLICT DO NOTHING",
         )
         .bind(in_scope)
         .bind(in_scope)

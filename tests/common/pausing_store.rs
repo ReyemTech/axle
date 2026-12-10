@@ -65,7 +65,7 @@ impl PausingStore {
     }
 
     /// Makes the next call to `method` fail with a store error, before it reaches the inner
-    /// store. Only `record_version` and `metrics_counts` check it.
+    /// store. Only `record_version`, `metrics_counts`, `insert_signal` and `advance_stage` check it.
     pub fn fail_once(&self, method: &'static str) {
         *self.failing.lock().unwrap() = Some(method);
     }
@@ -1660,6 +1660,7 @@ impl Store for PausingStore {
 
     async fn advance_stage(&self, m: &StageMove) -> StoreResult<Option<StageMoved>> {
         self.before("advance_stage").await;
+        self.maybe_fail("advance_stage")?;
         self.inner.advance_stage(m).await
     }
 
@@ -1679,6 +1680,7 @@ impl Store for PausingStore {
 
     async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert> {
         self.before("insert_signal").await;
+        self.maybe_fail("insert_signal")?;
         self.inner.insert_signal(s).await
     }
 
@@ -1777,6 +1779,7 @@ impl Store for PausingStore {
         matched: u32,
     ) -> StoreResult<bool> {
         self.before("settle_signal").await;
+        self.maybe_fail("settle_signal")?;
         self.inner.settle_signal(id, token, outcome, matched).await
     }
 
@@ -1996,6 +1999,26 @@ impl Store for PausingStore {
     async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>> {
         self.before("engine_marks").await;
         self.inner.engine_marks(key).await
+    }
+
+    async fn claim_engine_send(&self, c: &EngineSendClaim<'_>) -> StoreResult<SendClaim> {
+        self.before("claim_engine_send").await;
+        self.inner.claim_engine_send(c).await
+    }
+
+    async fn finish_engine_send(&self, f: &EngineSendFinish<'_>) -> StoreResult<bool> {
+        self.before("finish_engine_send").await;
+        self.inner.finish_engine_send(f).await
+    }
+
+    async fn seed_engine_send(&self, s: &EngineSendSeed<'_>) -> StoreResult<bool> {
+        self.before("seed_engine_send").await;
+        self.inner.seed_engine_send(s).await
+    }
+
+    async fn engine_send(&self, send_key: &str) -> StoreResult<Option<EngineSend>> {
+        self.before("engine_send").await;
+        self.inner.engine_send(send_key).await
     }
 
     async fn upsert_shadow_diff(&self, d: &ShadowDiffWrite<'_>) -> StoreResult<ShadowDiff> {
