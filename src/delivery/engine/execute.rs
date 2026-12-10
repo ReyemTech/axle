@@ -1,8 +1,20 @@
-//! The executor: turns decisions into `engine_actions` rows, one repo at a time. In this step
-//! it runs only in record-only shadow mode: it never sends a forge write, a note or a wake.
-//! An action whose idempotency key already has a `done` row is recorded as skipped, and so
-//! is a custom action kind no handler is registered for ("no handler for action kind …").
-//! A `Satisfied` decision is recorded as a skip with `detail.satisfied = true`.
+//! The executor: turns decisions into `engine_actions` rows, one repo at a time.
+//!
+//! - **Shadow** (every rule the engine does not own): record only; it never sends a forge
+//!   write, a note or a wake. An action whose idempotency key already has a `done` row is
+//!   recorded as skipped, and so is a custom action kind no handler is registered for ("no
+//!   handler for action kind …"). A `Satisfied` decision is recorded as a skip with
+//!   `detail.satisfied = true`.
+//! - **Live** (a rule set to `engine`, `owners::Owner::Engine`, with `Executor::live`): the
+//!   action is claimed in the send ledger (`engine_sends`, key `<task id>/<idempotency key>`)
+//!   in one guarded write, performed, and the claim finished as sent, skipped or failed (with
+//!   a backoff), then recorded with `mode = live`. A claim that another attempt holds, that
+//!   waits for its retry, that gave up or that is finished is recorded and not performed. A
+//!   lost attempt (its lease ran out: a crash between the action and its record) is taken
+//!   over and the performer is told when it started, so it checks for the effect first.
+//! - **Switching:** a (project, rule) the executor sees on the engine for the first time is
+//!   only recorded until `grace` has passed (a poller cycle that read the old setting may
+//!   still be acting); a rule that leaves the engine starts that wait again next time.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -10,12 +22,58 @@ use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::decide::{ActionKind, Decision};
+use super::decide::{Action, ActionKind, Decision};
+use super::model::PrSnapshot;
+use super::owners::Owner;
+use super::perform::{PerformTarget, Performed, Performer};
 use super::registry::ActionHandlers;
+use crate::domain::{ProjectId, Task, TaskPr};
 use crate::store::{
-    ActionMode, ActionOutcome, DecisionKind, EngineAction, EngineActionWrite, PrKey, Store,
-    StoreResult,
+    ActionMode, ActionOutcome, DecisionKind, EngineAction, EngineActionWrite, EngineSendClaim,
+    EngineSendFinish, PrKey, SendClaim, SendState, Store, StoreError, StoreResult,
 };
+
+/// How long a send claim holds before another attempt may take it over.
+pub const SEND_LEASE: time::Duration = time::Duration::minutes(2);
+/// Attempts after which a failing send is given up.
+pub const MAX_SEND_ATTEMPTS: i64 = 6;
+/// The wait after the first failure; it doubles per attempt up to `MAX_BACKOFF`.
+pub const FIRST_BACKOFF: time::Duration = time::Duration::minutes(1);
+pub const MAX_BACKOFF: time::Duration = time::Duration::hours(1);
+
+/// The wait before attempt `attempt + 1` after attempt `attempt` failed.
+pub fn backoff(attempt: i64) -> time::Duration {
+    let doublings = u32::try_from(attempt.saturating_sub(1).clamp(0, 16)).unwrap_or(16);
+    (FIRST_BACKOFF * 2_i32.pow(doublings)).min(MAX_BACKOFF)
+}
+
+/// The ledger key of an action: the task and the action's idempotency key (which names the
+/// forge host, repo and PR or task). The scope is the ledger row's own.
+pub fn send_key(task_id: Option<Uuid>, idempotency_key: &str) -> String {
+    match task_id {
+        Some(t) => format!("{t}/{idempotency_key}"),
+        None => format!("-/{idempotency_key}"),
+    }
+}
+
+/// What the live path needs about one PR: its project, the owner of each rule, and what an
+/// action is performed on.
+pub struct LivePr<'a> {
+    pub project: ProjectId,
+    /// The owner of each rule id; a rule not listed is not live.
+    pub owners: &'a HashMap<String, Owner>,
+    pub task: &'a Task,
+    pub pr: &'a TaskPr,
+    pub snapshot: &'a PrSnapshot,
+    pub review_max_rounds: i64,
+}
+
+struct Live {
+    performer: Arc<dyn Performer>,
+    grace: time::Duration,
+    /// When each (project, rule) was first seen on the engine.
+    switched: Mutex<HashMap<(ProjectId, String), OffsetDateTime>>,
+}
 
 /// One PR's decisions at one head.
 pub struct PrDecisions<'a> {
@@ -34,6 +92,8 @@ pub struct Executor {
     /// One lock per repo, so one repo's decisions are recorded (and, later, performed) one
     /// at a time.
     repos: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The live path; `None`: record-only.
+    live: Option<Live>,
 }
 
 impl Executor {
@@ -43,6 +103,45 @@ impl Executor {
             store,
             handlers: Arc::new(ActionHandlers::new()),
             repos: Mutex::new(HashMap::new()),
+            live: None,
+        }
+    }
+
+    /// Performs actions of rules the engine owns with `performer`, after `grace` from the
+    /// switch (see the module comment).
+    pub fn live(mut self, performer: Arc<dyn Performer>, grace: time::Duration) -> Self {
+        self.live = Some(Live {
+            performer,
+            grace,
+            switched: Mutex::new(HashMap::new()),
+        });
+        self
+    }
+
+    /// Whether this executor performs actions of engine-owned rules.
+    pub fn is_live(&self) -> bool {
+        self.live.is_some()
+    }
+
+    /// The time left before (project, rule), on the engine now, may act; `None`: it may.
+    fn settling(&self, project: ProjectId, rule: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
+        let live = self.live.as_ref()?;
+        let mut map = live
+            .switched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let since = *map.entry((project, rule.to_string())).or_insert(now);
+        let until = since + live.grace;
+        (now < until).then_some(until)
+    }
+
+    /// Forgets the switch time of (project, rule): it is not on the engine now.
+    fn forget(&self, project: ProjectId, rule: &str) {
+        if let Some(live) = &self.live {
+            live.switched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(project, rule.to_string()));
         }
     }
 
@@ -62,17 +161,47 @@ impl Executor {
             .clone()
     }
 
-    /// Records each decision (see the module comment); returns the rows as stored.
+    /// Records each decision in shadow (see the module comment); returns the rows as stored.
     pub async fn record(
         &self,
         d: &PrDecisions<'_>,
         now: OffsetDateTime,
     ) -> StoreResult<Vec<EngineAction>> {
+        self.run(d, None, now).await
+    }
+
+    /// Records each decision, and performs the actions of rules `live` puts on the engine
+    /// (with a live executor). One decision's store error does not stop the others: the
+    /// first is returned once all ran.
+    pub async fn run(
+        &self,
+        d: &PrDecisions<'_>,
+        live: Option<&LivePr<'_>>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Vec<EngineAction>> {
         let lock = self.repo_lock(d.key);
         let _held = lock.lock().await;
         let mut out = Vec::with_capacity(d.decisions.len());
+        let mut first_err: Option<StoreError> = None;
         for decision in d.decisions {
             let rule = decision.rule().as_str();
+            let owner = live.and_then(|l| l.owners.get(rule).copied());
+            if let Some(l) = live
+                && owner != Some(Owner::Engine)
+            {
+                self.forget(l.project, rule);
+            }
+            if let (Some(l), Some(Owner::Engine), Decision::Act(a), true) =
+                (live, owner, decision, self.live.is_some())
+            {
+                match self.act(d, l, a, now).await {
+                    Ok(row) => out.push(row),
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+                continue;
+            }
             let row = match decision {
                 Decision::Skip { reason, .. } | Decision::Satisfied { reason, .. } => {
                     let detail = if matches!(decision, Decision::Satisfied { .. }) {
@@ -97,7 +226,7 @@ impl Executor {
                             detail: &detail,
                             now,
                         })
-                        .await?
+                        .await
                 }
                 Decision::Act(a) => {
                     let unhandled = match &a.kind {
@@ -106,7 +235,13 @@ impl Executor {
                         }
                         _ => None,
                     };
-                    let done = self.store.engine_action_done(&a.idempotency_key).await?;
+                    let done = match self.store.engine_action_done(&a.idempotency_key).await {
+                        Ok(done) => done,
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                            continue;
+                        }
+                    };
                     let done_reason = format!("already done ({})", a.idempotency_key);
                     let (reason, outcome) = match (&unhandled, done) {
                         (Some(why), _) => (why.as_str(), ActionOutcome::Skipped),
@@ -131,11 +266,199 @@ impl Executor {
                             detail: &detail,
                             now,
                         })
-                        .await?
+                        .await
                 }
             };
-            out.push(row);
+            match row {
+                Ok(row) => out.push(row),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
         }
-        Ok(out)
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
     }
+
+    /// One action of a rule the engine owns: wait out the switch, claim, perform, finish,
+    /// record.
+    async fn act(
+        &self,
+        d: &PrDecisions<'_>,
+        l: &LivePr<'_>,
+        a: &Action,
+        now: OffsetDateTime,
+    ) -> StoreResult<EngineAction> {
+        let live = self.live.as_ref().expect("act runs on a live executor");
+        let detail = a.kind.detail();
+        let rule = a.rule.as_str();
+        let write = |mode: ActionMode, outcome: ActionOutcome, class: Option<String>, reason: String| {
+            let detail = detail.clone();
+            async move {
+                self.store
+                    .record_engine_action(&EngineActionWrite {
+                        key: d.key,
+                        head_sha: d.head_sha,
+                        rule,
+                        task_id: d.task_id,
+                        decision: DecisionKind::Action,
+                        action_kind: Some(a.kind.word()),
+                        idempotency_key: Some(&a.idempotency_key),
+                        reason: &reason,
+                        mode,
+                        outcome,
+                        error_class: class.as_deref(),
+                        credential: d.credential,
+                        detail: &detail,
+                        now,
+                    })
+                    .await
+            }
+        };
+        if let Some(until) = self.settling(l.project, rule, now) {
+            return write(
+                ActionMode::Shadow,
+                ActionOutcome::Pending,
+                None,
+                format!(
+                    "{} (switching to the engine: recorded only until {}, while the poller \
+                     may still be acting)",
+                    a.reason,
+                    stamp(until)
+                ),
+            )
+            .await;
+        }
+        let key = send_key(d.task_id, &a.idempotency_key);
+        let claim = self
+            .store
+            .claim_engine_send(&EngineSendClaim {
+                key: d.key,
+                head_sha: d.head_sha,
+                rule,
+                action_kind: a.kind.word(),
+                task_id: d.task_id,
+                send_key: &key,
+                lease: SEND_LEASE,
+                max_attempts: MAX_SEND_ATTEMPTS,
+                now,
+            })
+            .await?;
+        let (attempt, resumed_from) = match claim {
+            SendClaim::Claimed {
+                attempt,
+                resumed_from,
+            } => (attempt, resumed_from),
+            SendClaim::Finished(row) => {
+                let why = if row.backfilled {
+                    format!("already done by the old poller ({})", row.reason)
+                } else {
+                    format!("already done ({})", row.reason)
+                };
+                return write(ActionMode::Live, ActionOutcome::Skipped, row.error_class, why).await;
+            }
+            SendClaim::Busy(row) => {
+                return write(
+                    ActionMode::Live,
+                    ActionOutcome::Pending,
+                    None,
+                    format!(
+                        "another attempt is sending it (until {})",
+                        row.lease_until.map_or_else(String::new, stamp)
+                    ),
+                )
+                .await;
+            }
+            SendClaim::Waiting(row) => {
+                return write(
+                    ActionMode::Live,
+                    ActionOutcome::Failed,
+                    row.error_class,
+                    format!(
+                        "attempt {} failed ({}); next attempt at {}",
+                        row.attempts,
+                        row.reason,
+                        row.next_attempt_at.map_or_else(String::new, stamp)
+                    ),
+                )
+                .await;
+            }
+            SendClaim::GaveUp(row) => {
+                return write(
+                    ActionMode::Live,
+                    ActionOutcome::Failed,
+                    row.error_class,
+                    format!("gave up after {} attempts: {}", row.attempts, row.reason),
+                )
+                .await;
+            }
+        };
+        let target = PerformTarget {
+            key: d.key,
+            head_sha: d.head_sha,
+            task: l.task,
+            pr: l.pr,
+            snapshot: l.snapshot,
+            review_max_rounds: l.review_max_rounds,
+            resumed_from,
+        };
+        let performed = live.performer.perform(a, &target).await;
+        let (state, class, reason, next, outcome) = match &performed {
+            Performed::Sent(what) => (SendState::Sent, None, what.clone(), None, ActionOutcome::Done),
+            Performed::Skipped(why) => (
+                SendState::Skipped,
+                None,
+                why.clone(),
+                None,
+                ActionOutcome::Skipped,
+            ),
+            Performed::Failed {
+                class,
+                message,
+                retry: true,
+            } => (
+                SendState::Failed,
+                Some(class.clone()),
+                message.clone(),
+                Some(now + backoff(attempt)),
+                ActionOutcome::Failed,
+            ),
+            // Not worth trying again: finished as skipped, with its class.
+            Performed::Failed {
+                class,
+                message,
+                retry: false,
+            } => (
+                SendState::Skipped,
+                Some(class.clone()),
+                format!("failed for good: {message}"),
+                None,
+                ActionOutcome::Failed,
+            ),
+        };
+        self.store
+            .finish_engine_send(&EngineSendFinish {
+                send_key: &key,
+                attempt,
+                state,
+                error_class: class.as_deref(),
+                reason: &reason,
+                next_attempt_at: next,
+                now,
+            })
+            .await?;
+        let reason = match next {
+            Some(at) => format!("attempt {attempt} failed: {reason}; next attempt at {}", stamp(at)),
+            None => reason,
+        };
+        write(ActionMode::Live, outcome, class, reason).await
+    }
+}
+
+/// `t` in RFC 3339.
+fn stamp(t: OffsetDateTime) -> String {
+    t.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| t.to_string())
 }

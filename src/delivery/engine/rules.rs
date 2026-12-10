@@ -1,8 +1,9 @@
 //! The rule pass: after each shadow drain, every in-flight PR (and, for `SETTLED_FOLLOW`,
 //! every PR of a task that just left the in-flight set) with a stored snapshot goes
 //! through `decide`, the executor records the decisions, and the comparator writes how they
-//! compare with what the old poller did. It reads tasks, notes and `task_prs` and writes
-//! only `engine_actions` and `engine_shadow_diffs`.
+//! compare with what the old poller did. It reads tasks, notes and `task_prs` and, for the
+//! rules in shadow, writes only `engine_actions` and `engine_shadow_diffs`; a live pass
+//! (`with_live`) also performs the actions of rules set to `engine`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -23,7 +24,9 @@ use super::decide::{
     DeliveryContext, Extensions, MAX_PARENTS, REVIEW_REQUEST_TIMEOUT, RuleContext, RuleId,
     StackMember, TaskLink, decide, no_extensions,
 };
-use super::execute::{Executor, PrDecisions};
+use super::execute::{Executor, LivePr, PrDecisions};
+use super::owners::{Cutover, Owner};
+use super::perform::Performer;
 use super::model::{CrState, ForgeKind, ForgeRepo, PrSnapshot};
 use super::registry::{ActionHandlers, RuleRegistry};
 use super::review::ReviewService;
@@ -59,6 +62,9 @@ pub struct RulePass {
     write: Option<Arc<dyn GithubCredentials>>,
     reviewer: Arc<dyn ReviewService>,
     executor: Executor,
+    handlers: Arc<ActionHandlers>,
+    /// Who owns each rule; `None`: every rule in shadow (the record-only pass).
+    cutover: Option<Arc<Cutover>>,
     registry: Arc<RuleRegistry>,
     extensions: Arc<Extensions>,
     log: LogSink,
@@ -157,6 +163,8 @@ impl RulePass {
     ) -> Self {
         Self {
             executor: Executor::shadow(store.clone()),
+            handlers: Arc::new(ActionHandlers::new()),
+            cutover: None,
             registry: Arc::new(RuleRegistry::builtin()),
             extensions: Arc::new(no_extensions().clone()),
             store,
@@ -176,7 +184,23 @@ impl RulePass {
 
     /// Records custom action kinds with `handlers`.
     pub fn with_handlers(mut self, handlers: Arc<ActionHandlers>) -> Self {
-        self.executor = Executor::shadow(self.store.clone()).with_handlers(handlers);
+        self.executor = Executor::shadow(self.store.clone()).with_handlers(handlers.clone());
+        self.handlers = handlers;
+        self
+    }
+
+    /// Performs the actions of rules `cutover` puts on the engine with `performer`, `grace`
+    /// after each switch (`execute` has the rules); call after `with_handlers`.
+    pub fn with_live(
+        mut self,
+        cutover: Arc<Cutover>,
+        performer: Arc<dyn Performer>,
+        grace: time::Duration,
+    ) -> Self {
+        self.executor = Executor::shadow(self.store.clone())
+            .with_handlers(self.handlers.clone())
+            .live(performer, grace);
+        self.cutover = Some(cutover);
         self
     }
 
@@ -410,8 +434,25 @@ impl RulePass {
         };
         let decisions = decide(&self.registry, &snap, &marks, &ctx, now);
         let head = snap.change.head_sha.as_str();
+        let owners: HashMap<String, Owner> = match &self.cutover {
+            Some(c) => self
+                .registry
+                .rules()
+                .iter()
+                .map(|r| (r.id().to_string(), c.owner(&settings, r.id())))
+                .collect(),
+            None => HashMap::new(),
+        };
+        let live = LivePr {
+            project: f.task.project_id,
+            owners: &owners,
+            task: &f.task,
+            pr: &f.pr,
+            snapshot: &snap,
+            review_max_rounds: max,
+        };
         self.executor
-            .record(
+            .run(
                 &PrDecisions {
                     key: &key,
                     head_sha: head,
@@ -419,6 +460,7 @@ impl RulePass {
                     credential: credential.as_deref(),
                     decisions: &decisions,
                 },
+                self.cutover.is_some().then_some(&live),
                 now,
             )
             .await?;
