@@ -232,6 +232,12 @@ pub(crate) fn to_snapshot(
                     .skip(1)
                     .filter_map(|r| r.author.as_ref().map(|a| a.login.clone()))
                     .collect(),
+                last: t
+                    .latest
+                    .items()
+                    .next()
+                    .and_then(comment)
+                    .filter(|l| t.comments.items().next().is_none_or(|f| f.id != l.id)),
             })
             .collect(),
         complete: pr.review_threads.is_complete(),

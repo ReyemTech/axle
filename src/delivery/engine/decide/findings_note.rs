@@ -10,8 +10,8 @@ use crate::delivery::engine::model::{PrSnapshot, Verdict};
 /// One item of open review feedback the rule counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
-    /// `thread:<first comment id>` or `changes:<login>@<head>@<submitted, unix seconds>`: what
-    /// the key fingerprints.
+    /// `thread:<comment id>` (its latest reviewer reply, else its first comment) or
+    /// `changes:<login>@<head>@<submitted, unix seconds>`: what the key fingerprints.
     pub id: String,
     pub who: String,
     /// `path:line`, `path`, or nothing (a change request).
@@ -33,7 +33,15 @@ pub fn items(s: &PrSnapshot) -> Vec<Item> {
         .items
         .iter()
         .filter(|t| !t.resolved && !t.outdated)
-        .filter_map(|t| t.first.as_ref().map(|c| (t, c)))
+        // A reviewer's latest reply is the thread's feedback (a new reply is a new item);
+        // else its first comment.
+        .filter_map(|t| {
+            let reply = t
+                .last
+                .as_ref()
+                .filter(|c| c.author.as_ref().is_some_and(|a| not_author(&a.login)));
+            reply.or(t.first.as_ref()).map(|c| (t, c))
+        })
         .filter_map(|(t, c)| {
             let who = c.author.as_ref().filter(|a| not_author(&a.login))?;
             Some(Item {
@@ -190,6 +198,7 @@ mod tests {
 
     fn thread(id: &str, who: &str, resolved: bool, outdated: bool) -> Thread {
         Thread {
+            last: None,
             number: None,
             repliers: Vec::new(),
             resolved,
@@ -366,5 +375,37 @@ mod tests {
         assert!(matches!(rule(&s), Decision::Act(_)));
         s.reviews.items = vec![here];
         assert!(matches!(rule(&s), Decision::Act(_)));
+    }
+
+    #[test]
+    fn a_reviewer_reply_in_an_open_thread_is_new_feedback() {
+        // The thread was noted for its first comment; the reviewer's later reply is a new
+        // item, so a new decision; the PR author's own reply is not feedback.
+        let mut s = snapshot("aaaaaaaa1");
+        s.threads.items = vec![thread("t1", "rev", false, false)];
+        let Decision::Act(first) = rule(&s) else {
+            panic!("expected an action")
+        };
+        s.threads.items[0].last = Some(comment(
+            "t1-reply",
+            person("octo", false),
+            "done, see the fix",
+            datetime!(2026-12-09 11:00 UTC),
+        ));
+        let Decision::Act(own) = rule(&s) else {
+            panic!("expected an action")
+        };
+        assert_eq!(own.idempotency_key, first.idempotency_key);
+        s.threads.items[0].last = Some(comment(
+            "t1-reply2",
+            person("rev", false),
+            "still not renamed",
+            datetime!(2026-12-09 12:00 UTC),
+        ));
+        let Decision::Act(reply) = rule(&s) else {
+            panic!("expected an action")
+        };
+        assert_ne!(reply.idempotency_key, first.idempotency_key);
+        assert_eq!(items(&s)[0].body.as_deref(), Some("still not renamed"));
     }
 }

@@ -238,6 +238,10 @@ pub struct Thread {
     /// someone other than the first comment's author answers a finding.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repliers: Vec<String>,
+    /// The thread's latest comment when it is not the first (a reply): a reviewer's new
+    /// reply is new feedback, which `findings_note` keys on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<Comment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -453,6 +457,7 @@ mod tests {
                     path: Some("src/a.rs".into()),
                     line: Some(12),
                     first: Some(comment("t1")),
+                    last: None,
                 }],
                 complete: true,
             },

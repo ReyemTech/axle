@@ -26,7 +26,8 @@ macro_rules! fragment {
     "latestReviews(first: 50) { nodes { author { __typename login } authorAssociation state submittedAt commit { oid } comments { totalCount } } } ",
     "reviewThreads(first: 50) { totalCount nodes { isResolved isOutdated path line ",
     "comments(first: 1) { nodes { id databaseId author { __typename login } body createdAt url } } ",
-    "repliers: comments(first: 20) { nodes { author { login } } } } } ",
+    "repliers: comments(first: 20) { nodes { author { login } } } ",
+    "latest: comments(last: 1) { nodes { id databaseId author { __typename login } body createdAt url } } } } ",
     "comments(last: 50) { totalCount nodes { id author { __typename login } body createdAt url } } ",
     "files(first: 100) { totalCount nodes { path additions deletions changeType } } }"
         )
@@ -325,6 +326,8 @@ pub(crate) struct GqlThread {
     pub comments: Conn<GqlComment>,
     #[serde(default)]
     pub repliers: Conn<GqlReplier>,
+    #[serde(default)]
+    pub latest: Conn<GqlComment>,
 }
 
 #[derive(Debug, Deserialize)]

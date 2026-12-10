@@ -784,6 +784,7 @@ async fn complete_then_reopen_on(
     if engine_reopens {
         let mut s = clean_snapshot();
         s.threads.items.push(Thread {
+            last: None,
             resolved: false,
             outdated: false,
             path: None,
