@@ -758,3 +758,44 @@ async fn a_saved_or_reset_setting_is_published_and_read_back_at_once() {
     assert_eq!(cap(&*app.state.store).await, 12);
     assert_eq!(events.try_recv().unwrap(), changed);
 }
+
+#[tokio::test]
+async fn engine_rules_save_from_rule_owner_pairs() {
+    let app = app().await;
+    let page = app.get("/ui/settings").await;
+    assert_eq!(
+        page.texts(&format!("{} .setting-value", row("delivery.engine_rules"))),
+        vec!["Every rule on the poller (the engine records only)"]
+    );
+    let saved = app
+        .post(
+            "/ui/settings/set",
+            &[
+                ("scope", "user"),
+                ("key", "delivery.engine_rules"),
+                ("rules", "ci_note=engine, findings_note = shadow"),
+            ],
+            true,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.body);
+    for bad in ["ci_note", "ci_note=maybe", "CI note=engine"] {
+        let page = app
+            .post(
+                "/ui/settings/set",
+                &[
+                    ("scope", "user"),
+                    ("key", "delivery.engine_rules"),
+                    ("rules", bad),
+                ],
+                true,
+            )
+            .await;
+        assert_eq!(page.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    let page = app.get("/ui/settings").await;
+    assert_eq!(
+        page.texts(&format!("{} .setting-value", row("delivery.engine_rules"))),
+        vec!["ci_note=engine, findings_note=shadow"]
+    );
+}

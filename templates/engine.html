@@ -4,8 +4,9 @@
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">Engine</h1>
-  <p class="muted">The delivery engine runs in shadow: it reads pull requests, records what it would do and compares it with the GitHub poller. It sends nothing.</p>
+  <p class="muted">The delivery engine records what it would do and compares it with the GitHub poller. It acts only for the rules set to engine in Settings (delivery engine rules); the poller skips those.</p>
 </div>
+{% include "_engine_owners.html" %}
 {% if self.tab_strip() %}
 <nav class="segmented engine-tabs" aria-label="Engine views">
   {% for (id, label, href) in tabs %}<a href="{{ href }}"{% if *id == tab %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}

@@ -110,6 +110,23 @@ impl RuleOption {
     }
 }
 
+/// One rule's owner, as the Owners table shows it.
+pub(super) struct OwnerRow {
+    id: &'static str,
+    label: &'static str,
+    /// `poller`, `shadow` or `engine`.
+    word: &'static str,
+    /// The owner in words (`Engine acts, poller skips`).
+    text: &'static str,
+    why: String,
+}
+
+/// A project whose own `delivery.engine_rules` replaces the defaults'.
+pub(super) struct OwnerOverride {
+    project: String,
+    rules: String,
+}
+
 #[derive(Template)]
 #[template(path = "engine.html")]
 struct EnginePage {
@@ -131,6 +148,10 @@ struct EnginePage {
     shadow: Option<ShadowView>,
     /// The Health panel, rendered (`HealthPanel`), and its window for the refresh URL.
     health: Option<(String, &'static str)>,
+    owners: Vec<OwnerRow>,
+    overrides: Vec<OwnerOverride>,
+    /// The kill switch is on.
+    forced: bool,
 }
 
 impl EnginePage {
@@ -197,9 +218,9 @@ async fn page(
     shadow: Option<ShadowView>,
     health: Option<(String, &'static str)>,
 ) -> UiResult<Response> {
-    let theme = settings::effective_or_defaults(&*state.store, None)
-        .await
-        .theme();
+    let defaults = settings::effective_or_defaults(&*state.store, None).await;
+    let theme = defaults.theme();
+    let (owners, overrides) = owners(state, &defaults).await?;
     html(&EnginePage {
         csrf: Some(session.csrf),
         notice: session.notice,
@@ -225,7 +246,62 @@ async fn page(
         activity,
         shadow,
         health,
+        owners,
+        overrides,
+        forced: state.delivery.cutover().force_poller(),
     })
+}
+
+/// Each rule's owner under the owner's defaults, and the projects whose own value replaces
+/// them.
+async fn owners(
+    state: &AppState,
+    defaults: &crate::settings::Effective,
+) -> UiResult<(Vec<OwnerRow>, Vec<OwnerOverride>)> {
+    let cutover = state.delivery.cutover();
+    let rows = state
+        .engine_rules
+        .rules()
+        .iter()
+        .map(|r| {
+            let o = cutover.owner(defaults, r.id());
+            OwnerRow {
+                id: r.id(),
+                label: r.label(),
+                word: o.as_str(),
+                text: o.label(),
+                why: cutover.why(defaults, r.id()),
+            }
+        })
+        .collect();
+    let mut overrides = Vec::new();
+    for p in state.store.list_projects().await? {
+        let own = state
+            .store
+            .list_settings(crate::settings::SettingScope::Project(p.id))
+            .await?;
+        if let Some(row) = own.iter().find(|r| r.key == "delivery.engine_rules") {
+            let rules = row
+                .value
+                .as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            overrides.push(OwnerOverride {
+                project: p.display_name.clone(),
+                rules: if rules.is_empty() {
+                    "every rule on the poller".into()
+                } else {
+                    rules
+                },
+            });
+        }
+    }
+    Ok((rows, overrides))
 }
 
 async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<ActivityView> {
