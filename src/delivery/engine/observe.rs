@@ -301,7 +301,9 @@ impl Observer {
                     .filter(|(s, b)| s.delivery != **b)
                     .map(|(s, _)| s);
                 for s in changed {
-                    self.upsert(s).await?;
+                    if self.upsert(s).await? {
+                        report.written += 1;
+                    }
                 }
                 for s in &refreshed {
                     if self.upsert(s).await? {
