@@ -5,6 +5,21 @@
   <h1 class="page-title">Projects</h1>
   <p class="muted">A project's key comes from its git remote. A folder without one gets a local project, shown as "local to" its machine; once the folder has a remote you can move its tasks and history to it here. Keys change only when you do that. The display name is what people and agents see.</p>
 </div>
+{% if let Some(w) = webhooks %}
+<section class="panel webhook-health" aria-labelledby="webhook-health-title" data-healthy="{{ w.healthy }}">
+  <h2 class="panel-title" id="webhook-health-title">GitHub webhooks</h2>
+  <p class="webhook-state">{% if w.healthy %}<strong>Webhooks healthy.</strong>{% else %}<span class="chip" data-chip="stalled">Webhooks not healthy</span> {{ w.state }}.{% endif %} {{ w.reconcile }}.</p>
+  {% if w.rows.is_empty() %}
+  <p class="empty">No webhook deliveries in the last day. Point the GitHub App's webhook (or a repository webhook) at <code>/v1/forge/github/webhook</code>; see the delivery docs.</p>
+  {% else %}
+  <ul class="webhook-sources">
+    {% for r in w.rows %}
+    <li><span class="webhook-source">{{ r.label }}</span> · {{ r.last }} · last day: {{ r.counts }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+{% endif %}
 {% if projects.is_empty() %}
 <p class="empty">No projects yet. One appears when an agent first connects from a folder.</p>
 {% else %}

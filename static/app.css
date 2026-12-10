@@ -1404,6 +1404,12 @@ a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
 .webhook-fresh { border: 1px solid var(--warn); padding: 0.5rem 0.75rem; margin-bottom: 0.5rem; }
 .webhook-fresh code, .webhook-url code { overflow-wrap: anywhere; }
 .signal-log { list-style: none; margin: 0; padding: 0; }
+.webhook-health { margin-bottom: 16px; }
+.webhook-health .webhook-state { margin: 0 0 6px; }
+.webhook-sources { list-style: none; margin: 0; padding: 0; }
+.webhook-sources li { padding: 4px 0; border-top: 1px solid var(--rule); font-size: 12.5px; overflow-wrap: anywhere; }
+.webhook-sources li:first-child { border-top: 0; }
+.webhook-source { font-weight: 600; }
 .signal-log li { padding: 0.15rem 0; overflow-wrap: anywhere; }
 .stage-row .signal-link, .stage-row .signal-text { font-family: var(--mono, monospace); }
 /* Shipping tags: what a delivering card waits on, always in words. Waiting on you is the warn

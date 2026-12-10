@@ -230,6 +230,160 @@ struct ProjectsPage {
     max: usize,
     /// "token expires 2026-12-31" and whether that is within 7 days.
     token_expiry: Option<(String, bool)>,
+    /// The "GitHub webhooks" block; `None` when the server has no GitHub credential and has
+    /// seen no webhook.
+    webhooks: Option<WebhookBlock>,
+}
+
+/// One source's line in the "GitHub webhooks" block.
+pub struct WebhookSourceRow {
+    /// "Installation 77", "Repository webhook: web", "App (no installation)", "Unverified".
+    pub label: String,
+    /// "last delivery 3m ago (pull_request)", or "no verified delivery".
+    pub last: String,
+    /// "12 accepted · 1 bad signature", only the outcomes that happened.
+    pub counts: String,
+}
+
+/// The "GitHub webhooks" block on Projects: health words, the reconcile interval it causes,
+/// and one row per source over the last day.
+pub struct WebhookBlock {
+    pub healthy: bool,
+    /// "healthy" or "not healthy: …".
+    pub state: String,
+    /// "Reconcile every 10 min" (with the reason when it is the faster one).
+    pub reconcile: String,
+    pub rows: Vec<WebhookSourceRow>,
+}
+
+/// "10 min", "90 s".
+fn interval_words(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    if s >= 60 && s.is_multiple_of(60) {
+        format!("{} min", s / 60)
+    } else {
+        format!("{s} s")
+    }
+}
+
+fn count_words(c: &crate::service::forge_webhooks::OutcomeCounts) -> String {
+    let parts: Vec<String> = [
+        (c.accepted, "accepted"),
+        (c.ignored, "ignored"),
+        (c.duplicate, "duplicate"),
+        (c.unbound, "unbound"),
+        (c.bad_signature, "bad signature"),
+        (c.parse, "unreadable"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, w)| format!("{n} {w}"))
+    .collect();
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// The block for `state`'s scope at `now`, over the last day; `None` without a GitHub
+/// credential resolver and without any webhook row.
+async fn webhook_block(
+    state: &AppState,
+    projects: &[crate::domain::Project],
+    now: time::OffsetDateTime,
+) -> UiResult<Option<WebhookBlock>> {
+    use crate::service::forge_webhooks::{
+        OutcomeCounts, WEBHOOK_HEALTHY_WINDOW, reconcile_interval, summarize,
+    };
+    let rows = state
+        .store
+        .webhook_health(
+            "github",
+            crate::store::webhook_day(now - WEBHOOK_HEALTHY_WINDOW),
+        )
+        .await?;
+    if state.credentials.is_none() && rows.is_empty() {
+        return Ok(None);
+    }
+    let summary = summarize(&rows, now);
+    let mut sources: Vec<String> = rows.iter().map(|r| r.source.clone()).collect();
+    sources.dedup();
+    let label = |source: &str| -> String {
+        if source.is_empty() {
+            return "Unverified requests".to_string();
+        }
+        if source == "app" {
+            return "App (no installation)".to_string();
+        }
+        if let Some(id) = source.strip_prefix("hook:") {
+            let name = projects
+                .iter()
+                .find(|p| p.id.to_string() == id)
+                .map_or("a removed project", |p| p.display_name.as_str());
+            return format!("Repository webhook: {name}");
+        }
+        format!("Installation {source}")
+    };
+    let rows = sources
+        .iter()
+        .map(|source| {
+            let mine: Vec<_> = rows
+                .iter()
+                .filter(|r| &r.source == source)
+                .cloned()
+                .collect();
+            let s = summarize(&mine, now);
+            let mut counts = OutcomeCounts::default();
+            for r in &mine {
+                counts.add(r);
+            }
+            WebhookSourceRow {
+                label: label(source),
+                last: match (s.last_ok_at, s.last_event) {
+                    (Some(t), Some(e)) => {
+                        format!("last delivery {} ({e})", super::views::ago(now, t))
+                    }
+                    (Some(t), None) => format!("last delivery {}", super::views::ago(now, t)),
+                    (None, _) => "no verified delivery".to_string(),
+                },
+                counts: count_words(&counts),
+            }
+        })
+        .collect();
+    let state_words = if summary.healthy {
+        "healthy".to_string()
+    } else {
+        match (summary.last_ok_at, summary.last_failure_reason.as_deref()) {
+            (None, _) => "not healthy: no verified delivery in the last day".to_string(),
+            (Some(ok), Some(reason)) if summary.last_failure_at.is_some_and(|f| f > ok) => {
+                let words = if reason == "bad_signature" {
+                    "the last request had a bad signature (check the webhook secret)"
+                } else {
+                    "the last request could not be read"
+                };
+                format!("not healthy: {words}")
+            }
+            (Some(_), _) => "not healthy: no verified delivery in the last day".to_string(),
+        }
+    };
+    let configured = state.config.engine_reconcile;
+    let every = reconcile_interval(configured, state.config.github.poll, summary.healthy);
+    let reconcile = if every < configured {
+        format!(
+            "Reconcile every {} while webhooks are not healthy ({} once they are)",
+            interval_words(every),
+            interval_words(configured)
+        )
+    } else {
+        format!("Reconcile every {}", interval_words(every))
+    };
+    Ok(Some(WebhookBlock {
+        healthy: summary.healthy,
+        state: state_words,
+        reconcile,
+        rows,
+    }))
 }
 
 pub async fn projects(
@@ -252,6 +406,7 @@ pub async fn render_projects(
     let all = state.store.list_projects().await?;
     let lines = line_colours(&all);
     let keys: std::collections::HashSet<String> = all.iter().map(|p| p.key.clone()).collect();
+    let webhooks = webhook_block(&state, &all, now).await?;
     let health = crate::ui::delivery::SourceHealth::of(&state).await?;
     let token_expiry = state
         .poller
@@ -309,6 +464,7 @@ pub async fn render_projects(
         projects,
         max: DISPLAY_NAME_MAX,
         token_expiry,
+        webhooks,
     })
 }
 

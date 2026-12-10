@@ -846,8 +846,12 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
         );
     }
     let store = axle::store::only_store(storage.as_ref()).await?;
+    let scope_id = storage.list_scopes(None, 1).await?.first().map(|s| s.id);
     let addr = config.bind;
-    let state = AppState::new(store, Arc::new(SystemClock), config).with_prices(prices);
+    let mut state = AppState::new(store, Arc::new(SystemClock), config).with_prices(prices);
+    if let Some(id) = scope_id {
+        state = state.with_scope_id(id);
+    }
     // `axl serve` serves one scope, so every installation of the App is this scope's.
     if let Some(resolver) = &state.credentials {
         resolver.set_binding(axle::delivery::github::resolver::Binding::Auto);
@@ -868,6 +872,7 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
     state.autonomy.clone().spawn_ticker(state.shutdown.clone());
     start_github_poller(&state);
     start_engine_shadow(&state);
+    start_forge_webhooks(&state).await;
     let metrics = match state.config.metrics_bind {
         Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
         None => None,
@@ -1003,6 +1008,42 @@ fn start_github_poller(state: &AppState) {
         github.poll.as_secs()
     );
     tokio::spawn(Arc::new(poller).run(state.shutdown.clone()));
+}
+
+/// Says whether the forge webhook endpoint can verify anything (the App's webhook secret, or
+/// projects' hook secrets under `AXL_SECRET_KEY`), and prunes its log hourly.
+async fn start_forge_webhooks(state: &AppState) {
+    let app_secret = match &state.credentials {
+        Some(r) => matches!(r.webhook_secret().await, Ok(Some(_))),
+        None => false,
+    };
+    let hooks = state.config.secret_key.is_some();
+    if !app_secret && !hooks {
+        eprintln!("axl: forge webhooks: off (no App webhook secret, no AXL_SECRET_KEY)");
+        return;
+    }
+    let mut with = Vec::new();
+    if app_secret {
+        with.push("the App's webhook secret");
+    }
+    if hooks {
+        with.push("project hook secrets (?hook=)");
+    }
+    eprintln!(
+        "axl: forge webhooks: POST /v1/forge/github/webhook, verified with {}{}",
+        with.join(" and "),
+        if state.config.engine_shadow {
+            ""
+        } else {
+            "; the engine is off, so deliveries are only counted"
+        }
+    );
+    tokio::spawn(axle::service::forge_webhooks::run_prune(
+        state.store.clone(),
+        state.clock.clone(),
+        state.config.engine_log_retention_days,
+        state.shutdown.clone(),
+    ));
 }
 
 /// Starts the shadow delivery engine when `AXL_ENGINE_SHADOW` is on and a GitHub read
