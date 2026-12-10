@@ -11,6 +11,7 @@
 //!    with `--print` for the operator's own secret store.
 //! 6. The App's **Install** page opens.
 
+use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -277,13 +278,89 @@ async fn exchange(api_url: &str, code: &str) -> Result<Conversion, ClientError> 
     let status = res.status();
     if !status.is_success() {
         return Err(ClientError::Server(format!(
-            "GitHub refused the manifest code (HTTP {}); run axl github app create again",
+            "GitHub refused the manifest code (HTTP {}). If GitHub created the App anyway, \
+             delete it under Settings > Developer settings > GitHub Apps, then run axl github \
+             app create again",
             status.as_u16()
         )));
     }
     res.json().await.map_err(|_| {
         ClientError::Server("GitHub's answer for the manifest code is unreadable".into())
     })
+}
+
+/// The App's secrets as env lines, as `--print` writes them.
+fn env_lines(app_id: &str, app: &Conversion) -> String {
+    let mut out = format!(
+        "AXL_GITHUB_APP_ID={app_id}\nAXL_GITHUB_APP_PRIVATE_KEY={}\n",
+        quoted(app.pem.trim())
+    );
+    if let Some(s) = &app.webhook_secret {
+        out.push_str(&format!("AXL_GITHUB_WEBHOOK_SECRET={s}\n"));
+    }
+    if let Some(id) = &app.client_id {
+        out.push_str(&format!("AXL_GITHUB_APP_CLIENT_ID={id}\n"));
+    }
+    if let Some(secret) = &app.client_secret {
+        out.push_str(&format!("AXL_GITHUB_APP_CLIENT_SECRET={secret}\n"));
+    }
+    out
+}
+
+/// Writes `lines` to `~/.axl/github-app-<id>.env`, owner-only (0600) and never over an
+/// existing file. The path, or why it could not be written.
+fn save_secrets(
+    home: &std::path::Path,
+    app_id: &str,
+    lines: &str,
+) -> Result<std::path::PathBuf, String> {
+    let dir = crate::client::AxlDir::new(home);
+    dir.ensure().map_err(|e| e.to_string())?;
+    let path = dir.root.join(format!("github-app-{app_id}.env"));
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let mut file = open
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(lines.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// What to do when GitHub created the App but the server did not store it.
+fn store_failed_message(
+    e: &ClientError,
+    app: &Conversion,
+    app_id: &str,
+    saved: Result<std::path::PathBuf, String>,
+) -> String {
+    let settings = format!("{}/settings/apps/{}", web_root(&app.html_url), app.slug);
+    let kept = match saved {
+        Ok(path) => format!(
+            "Its secrets are saved in {} (readable only by you): set them on the server as \
+             env vars, or fix the cause and send them again; delete the file afterwards.",
+            path.display()
+        ),
+        Err(why) => format!(
+            "Its secrets could not be saved ({why}): generate a new private key in the App's \
+             settings ({settings})."
+        ),
+    };
+    format!(
+        "GitHub created the App {} ({app_id}), but the server did not store it: {e}. {kept} \
+         Or delete the App at {settings} and run axl github app create again.",
+        app.slug
+    )
+}
+
+/// `https://github.com` from an App page such as `https://github.com/apps/axle-acme`.
+fn web_root(html_url: &str) -> String {
+    match html_url.find("/apps/") {
+        Some(i) => html_url[..i].to_string(),
+        None => html_url.trim_end_matches('/').to_string(),
+    }
 }
 
 fn quoted(s: &str) -> String {
@@ -397,7 +474,11 @@ pub async fn app_create(
             }
             Err(e) => {
                 spinner.error("The server did not store the App");
-                return Err(e);
+                // GitHub has created the App and hands its secrets out only once: keep them
+                // so the owner can recover instead of starting over.
+                let lines = env_lines(&app_id, &app);
+                let saved = save_secrets(&env.home, &app_id, &lines);
+                return Err(usage(store_failed_message(&e, &app, &app_id, saved)));
             }
         };
         f.say(

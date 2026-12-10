@@ -708,6 +708,11 @@ unless you pass `--print`.
    secret store (Vault, a Kubernetes Secret), and stores nothing.
 4. It opens the App's **Install** page: install it on the repositories of your projects.
 
+GitHub hands the App's secrets out only once. If the server refuses them after GitHub has
+created the App, the CLI saves them to `~/.axl/github-app-<id>.env` (readable only by you)
+and says how to go on: set them on the server as env vars, or delete the App on GitHub and
+run the command again. Delete the file once they are stored.
+
 The webhook URL is `AXL_PUBLIC_URL` (when set on the server), else the server URL the CLI
 uses, plus `/v1/forge/github/webhook`; `--webhook-url` replaces it. A `localhost` or
 `127.x` URL is sent inactive, with a warning, since GitHub cannot reach it. GitHub App

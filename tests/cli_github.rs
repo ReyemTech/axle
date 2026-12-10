@@ -815,3 +815,59 @@ async fn app_create_refused_code_is_named() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn app_create_store_failure_keeps_secrets() {
+    let s = server_with(false, true).await;
+    // GitHub hands back a key the server cannot use: the store is refused after the App
+    // exists on GitHub.
+    s.stub.on(
+        "POST",
+        "/app-manifests/abc/conversions",
+        vec![StubResponse::json(
+            201,
+            json!({ "id": 4243, "slug": "axle-acme", "pem": "not a key",
+                    "webhook_secret": "whsec_kept", "client_id": "Iv1.c", "client_secret": "cs_kept",
+                    "html_url": "https://github.com/apps/axle-acme" }),
+        )],
+    );
+    let home = TempHome::new();
+    let hooks = Hooks {
+        browser: Some(github_browser()),
+        ..Hooks::owner()
+    };
+    let mut out = Vec::new();
+    let err = axle::cli::github::app_create(&mut env(&home, &s, &mut out, &hooks), app_args())
+        .await
+        .unwrap_err()
+        .to_string();
+    let path = home.path().join(".axl/github-app-4243.env");
+    assert!(
+        err.contains("GitHub created the App axle-acme (4243)"),
+        "{err}"
+    );
+    assert!(err.contains(&path.display().to_string()), "{err}");
+    assert!(
+        err.contains("https://github.com/settings/apps/axle-acme"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("cs_kept") && !err.contains("whsec_kept"),
+        "{err}"
+    );
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("AXL_GITHUB_APP_ID=4243\n"), "{saved}");
+    assert!(
+        saved.contains("AXL_GITHUB_APP_CLIENT_SECRET=cs_kept\n"),
+        "{saved}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    // Nothing reached stdout, and no install page was opened for an App nobody stored.
+    assert!(!String::from_utf8(out).unwrap().contains("cs_kept"));
+    assert_eq!(hooks.opened().len(), 1);
+}
