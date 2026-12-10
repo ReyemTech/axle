@@ -61,12 +61,54 @@ impl MeteredStore {
         }
     }
 
-    /// Runs `call` and records its duration under `method`, whether it failed or not.
+    /// Runs `call` and records its duration under `method`, whether it failed or not, and
+    /// in the request's [`StoreTally`] when one is in scope.
     async fn timed<T>(&self, method: &'static str, call: impl Future<Output = T>) -> T {
         let started = Instant::now();
         let out = call.await;
-        self.metrics.store_query(method, started.elapsed());
+        let took = started.elapsed();
+        self.metrics.store_query(method, took);
+        let _ = REQUEST_TALLY.try_with(|t| t.record(took));
         out
+    }
+}
+
+tokio::task_local! {
+    /// The store calls of the request being served (`StoreTally::scope`).
+    static REQUEST_TALLY: Arc<StoreTally>;
+}
+
+/// The store calls one request made, for its `Server-Timing` header: how many reached the
+/// database and their summed time (calls run side by side add up, so it can exceed the
+/// request's wall time). Only calls made on the request's own task count; work it spawns
+/// does not.
+#[derive(Debug, Default)]
+pub struct StoreTally {
+    calls: std::sync::atomic::AtomicU64,
+    nanos: std::sync::atomic::AtomicU64,
+}
+
+impl StoreTally {
+    fn record(&self, took: std::time::Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.calls.fetch_add(1, Relaxed);
+        let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        self.nanos.fetch_add(nanos, Relaxed);
+    }
+
+    /// Runs `fut` with `tally` counting its store calls.
+    pub async fn scope<F: Future>(tally: Arc<Self>, fut: F) -> F::Output {
+        REQUEST_TALLY.scope(tally, fut).await
+    }
+
+    /// The store calls counted so far.
+    pub fn calls(&self) -> u64 {
+        self.calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Their summed time.
+    pub fn elapsed(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.nanos.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 

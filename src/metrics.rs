@@ -220,6 +220,23 @@ fn store_query_histogram() -> Histogram {
     Histogram::new(STORE_QUERY_BUCKETS)
 }
 
+/// Labels of `axl_http_request_seconds`: the matched route pattern (`/ui/tasks/{id}`, never
+/// the raw path; `unmatched` when no route matched), the method and the status code.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct HttpLabels {
+    route: String,
+    method: String,
+    status: u16,
+}
+
+/// The buckets of `axl_http_request_seconds`, in seconds: 5 ms to 10 s.
+pub const HTTP_REQUEST_BUCKETS: [f64; 10] =
+    [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0];
+
+fn http_request_histogram() -> Histogram {
+    Histogram::new(HTTP_REQUEST_BUCKETS)
+}
+
 /// The buckets of `axl_tick_seconds`, in seconds: 1 ms to 30 s (a GitHub poller cycle
 /// waits on the network).
 pub const TICK_BUCKETS: [f64; 8] = [0.001, 0.005, 0.025, 0.1, 0.5, 2.5, 10.0, 30.0];
@@ -316,6 +333,7 @@ pub struct Metrics {
     github_cycle_deferred: Gauge,
     github_rate_remaining: Family<Unlabelled, Gauge>,
     store_queries: Family<StoreLabels, Histogram, fn() -> Histogram>,
+    http_requests: Family<HttpLabels, Histogram, fn() -> Histogram>,
     ticks: Family<TickLabels, Histogram, fn() -> Histogram>,
     db_pool_connections: Family<PoolLabels, Gauge>,
     db_pool_acquire: Histogram,
@@ -491,6 +509,15 @@ impl Metrics {
             "Time each Store method took, by the trait method's name",
             store_queries.clone(),
         );
+        let http_requests =
+            Family::<HttpLabels, Histogram, fn() -> Histogram>::new_with_constructor(
+                http_request_histogram,
+            );
+        registry.register(
+            "http_request_seconds",
+            "Time each HTTP request took until its response headers, by route, method and status",
+            http_requests.clone(),
+        );
         let ticks = Family::<TickLabels, Histogram, fn() -> Histogram>::new_with_constructor(
             tick_histogram,
         );
@@ -544,6 +571,7 @@ impl Metrics {
             github_cycle_deferred,
             github_rate_remaining,
             store_queries,
+            http_requests,
             ticks,
             db_pool_connections,
             db_pool_acquire,
@@ -752,6 +780,17 @@ impl Metrics {
     pub fn store_query(&self, method: &'static str, took: std::time::Duration) {
         self.store_queries
             .get_or_create(&StoreLabels { method })
+            .observe(took.as_secs_f64());
+    }
+
+    /// Records one HTTP request: `route` is the matched route pattern, never the raw path.
+    pub fn http_request(&self, route: &str, method: &str, status: u16, took: std::time::Duration) {
+        self.http_requests
+            .get_or_create(&HttpLabels {
+                route: route.to_string(),
+                method: method.to_string(),
+                status,
+            })
             .observe(took.as_secs_f64());
     }
 
