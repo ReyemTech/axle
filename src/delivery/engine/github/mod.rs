@@ -19,6 +19,7 @@ use crate::delivery::patch::{self, FilePatch};
 mod map;
 mod query;
 pub mod transport;
+pub mod webhook;
 
 #[doc(hidden)]
 pub use query::{ONE_PR_QUERY, OPEN_PRS_QUERY};

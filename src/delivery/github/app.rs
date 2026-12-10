@@ -39,12 +39,43 @@ const REST_API_VERSION: &str = "2022-11-28";
 #[error("not an RSA private key in PEM (PKCS#1 or PKCS#8)")]
 pub struct AppKeyError;
 
-/// The App's ID, private key and webhook secret. The key is parsed once, when made.
+/// The App's OAuth client: its client ID and secret, which GitHub's manifest conversion
+/// returns with the key. Axle uses it only to confirm, at the install callback, that the user
+/// who installed the App can see the installation (`request_oauth_on_install`).
+#[derive(Clone)]
+pub struct OAuthClient {
+    pub client_id: String,
+    client_secret: SecretString,
+}
+
+impl fmt::Debug for OAuthClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthClient")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"***")
+            .finish()
+    }
+}
+
+impl OAuthClient {
+    /// `None` unless both are non-blank.
+    pub fn new(client_id: &str, client_secret: &str) -> Option<Self> {
+        let (id, secret) = (client_id.trim(), client_secret.trim());
+        (!id.is_empty() && !secret.is_empty()).then(|| Self {
+            client_id: id.to_string(),
+            client_secret: SecretString::from(secret.to_string()),
+        })
+    }
+}
+
+/// The App's ID, private key, webhook secret and OAuth client. The key is parsed once, when
+/// made.
 #[derive(Clone)]
 pub struct AppSecrets {
     pub app_id: String,
     private_key: SecretString,
     webhook_secret: Option<SecretString>,
+    oauth: Option<OAuthClient>,
     signer: Arc<RsaKeyPair>,
 }
 
@@ -57,6 +88,7 @@ impl fmt::Debug for AppSecrets {
                 "webhook_secret",
                 &self.webhook_secret.as_ref().map(|_| "***"),
             )
+            .field("oauth", &self.oauth)
             .finish()
     }
 }
@@ -67,6 +99,10 @@ struct StoredApp {
     app_id: String,
     private_key: String,
     webhook_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_secret: Option<String>,
 }
 
 impl AppSecrets {
@@ -85,8 +121,23 @@ impl AppSecrets {
             webhook_secret: webhook_secret
                 .filter(|s| !s.trim().is_empty())
                 .map(SecretString::from),
+            oauth: None,
             signer: Arc::new(signer),
         })
+    }
+
+    /// The App's OAuth client, when known.
+    pub fn oauth(&self) -> Option<&OAuthClient> {
+        self.oauth.as_ref()
+    }
+
+    /// The same App with `oauth` as its OAuth client (set, or an env override of a stored
+    /// one); `None` keeps what it has.
+    pub fn with_oauth(mut self, oauth: Option<OAuthClient>) -> Self {
+        if oauth.is_some() {
+            self.oauth = oauth;
+        }
+        self
     }
 
     pub fn webhook_secret(&self) -> Option<&SecretString> {
@@ -133,6 +184,11 @@ impl AppSecrets {
                 .webhook_secret
                 .as_ref()
                 .map(|s| s.expose_secret().to_string()),
+            client_id: self.oauth.as_ref().map(|o| o.client_id.clone()),
+            client_secret: self
+                .oauth
+                .as_ref()
+                .map(|o| o.client_secret.expose_secret().to_string()),
         };
         SecretString::from(serde_json::to_string(&stored).expect("strings serialize"))
     }
@@ -140,7 +196,11 @@ impl AppSecrets {
     /// Reads what `to_stored_json` wrote.
     pub fn from_stored_json(s: &SecretString) -> Result<Self, AppKeyError> {
         let stored: StoredApp = serde_json::from_str(s.expose_secret()).map_err(|_| AppKeyError)?;
-        Self::new(stored.app_id, &stored.private_key, stored.webhook_secret)
+        let oauth = match (&stored.client_id, &stored.client_secret) {
+            (Some(id), Some(secret)) => OAuthClient::new(id, secret),
+            _ => None,
+        };
+        Ok(Self::new(stored.app_id, &stored.private_key, stored.webhook_secret)?.with_oauth(oauth))
     }
 }
 
@@ -257,6 +317,35 @@ struct WireApp {
 pub struct AppClient {
     http: reqwest::Client,
     api_url: String,
+    /// Where GitHub's OAuth endpoints live (`https://github.com` for the public API, the
+    /// Enterprise host for `/api/v3`, the API URL itself otherwise, such as a test stub).
+    oauth_url: String,
+}
+
+#[derive(Deserialize)]
+struct WireOAuthToken {
+    access_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WireUserInstallations {
+    installations: Vec<WireId>,
+}
+
+#[derive(Deserialize)]
+struct WireId {
+    id: i64,
+}
+
+/// The OAuth base for `api_url`.
+fn oauth_url(api_url: &str) -> String {
+    let base = api_url.trim_end_matches('/');
+    if let Ok(url) = reqwest::Url::parse(base)
+        && url.host_str() == Some("api.github.com")
+    {
+        return "https://github.com".to_string();
+    }
+    base.strip_suffix("/api/v3").unwrap_or(base).to_string()
 }
 
 /// Which credential a request carries; only for `send`.
@@ -274,7 +363,72 @@ impl AppClient {
             .expect("the HTTP client builds");
         Self {
             http,
+            oauth_url: oauth_url(&api_url),
             api_url: api_url.trim_end_matches('/').to_string(),
+        }
+    }
+
+    /// `POST <oauth>/login/oauth/access_token`: exchanges the `code` GitHub sent to the
+    /// install callback for a user-to-server token. `None` when GitHub refuses the code
+    /// (expired, used, or another App's). Neither the code nor the token is ever logged.
+    pub async fn exchange_oauth_code(
+        &self,
+        oauth: &OAuthClient,
+        code: &str,
+    ) -> Result<Option<SecretToken>, CredentialError> {
+        let url = format!("{}/login/oauth/access_token", self.oauth_url);
+        let body = serde_json::json!({
+            "client_id": oauth.client_id,
+            "client_secret": oauth.client_secret.expose_secret(),
+            "code": code,
+        });
+        let resp = self
+            .http
+            .post(&url)
+            .header(ACCEPT, "application/json")
+            .header(USER_AGENT, "axle")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| CredentialError::Mint("OAuth request failed".into()))?;
+        let status = resp.status().as_u16();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|_| CredentialError::Mint("response body failed".into()))?;
+        match status {
+            // GitHub answers a bad code with 200 and `{"error": …}`.
+            200..=299 => Ok(decode::<WireOAuthToken>(&bytes)?
+                .access_token
+                .filter(|t| !t.is_empty())
+                .map(SecretToken::new)),
+            400..=499 => Ok(None),
+            s => Err(CredentialError::Mint(format!("HTTP {s}"))),
+        }
+    }
+
+    /// `GET /user/installations` with a user-to-server token, every page: the ids of this
+    /// App's installations the user can access. `None` when GitHub refuses the token.
+    pub async fn user_installation_ids(
+        &self,
+        token: &SecretToken,
+    ) -> Result<Option<Vec<i64>>, CredentialError> {
+        let mut out = Vec::new();
+        let mut page = 1;
+        loop {
+            let path = format!("/user/installations?per_page=100&page={page}");
+            let (status, body, next) = self.send("GET", &path, Auth::Token(token)).await?;
+            match status {
+                200..=299 => {}
+                401 | 403 => return Ok(None),
+                s => return Err(CredentialError::Listing(format!("HTTP {s}"))),
+            }
+            let wire: WireUserInstallations = decode(&body)?;
+            out.extend(wire.installations.into_iter().map(|i| i.id));
+            match next {
+                Some(n) if n > page && page < MAX_PAGES => page = n,
+                _ => return Ok(Some(out)),
+            }
         }
     }
 
@@ -705,6 +859,33 @@ mod tests {
         let overridden =
             no_secret.with_webhook_secret(Some(SecretString::from("whsec_env".to_string())));
         assert!(overridden.webhook_secret().is_some());
+    }
+
+    #[test]
+    fn oauth_client_round_trips_and_stays_redacted() {
+        let oauth = OAuthClient::new(" Iv1.abc ", "s3cr3t-client").unwrap();
+        assert_eq!(oauth.client_id, "Iv1.abc");
+        assert!(OAuthClient::new("id", " ").is_none());
+        let a = app().with_oauth(Some(oauth));
+        let back = AppSecrets::from_stored_json(&a.to_stored_json()).unwrap();
+        let o = back.oauth().expect("stored with the App");
+        assert_eq!(o.client_id, "Iv1.abc");
+        assert_eq!(o.client_secret.expose_secret(), "s3cr3t-client");
+        assert!(!format!("{back:?}").contains("s3cr3t-client"));
+        // An App stored before OAuth reads back without one; an override replaces it.
+        let old = AppSecrets::from_stored_json(&app().to_stored_json()).unwrap();
+        assert!(old.oauth().is_none());
+        assert!(old.with_oauth(None).oauth().is_none());
+    }
+
+    #[test]
+    fn oauth_url_by_host() {
+        assert_eq!(oauth_url("https://api.github.com"), "https://github.com");
+        assert_eq!(
+            oauth_url("https://ghe.example.com/api/v3/"),
+            "https://ghe.example.com"
+        );
+        assert_eq!(oauth_url("http://127.0.0.1:9999"), "http://127.0.0.1:9999");
     }
 
     #[test]

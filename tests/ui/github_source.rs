@@ -764,3 +764,75 @@ async fn the_projects_page_says_when_review_rounds_cannot_be_requested() {
     let page = app.get("/ui/projects", Some(&cookie)).await;
     assert!(texts(&page, note).is_empty(), "{}", page.body);
 }
+
+async fn record_webhook(app: &App, source: &str, outcome: axle::store::WebhookOutcome) {
+    app.state
+        .store
+        .record_webhook(&axle::store::WebhookRecord {
+            forge: "github",
+            host: "github.com",
+            source,
+            event: Some("pull_request"),
+            outcome,
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn webhook_block_hidden_without_github() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    assert!(!page.text().contains("GitHub webhooks"), "{}", page.body);
+}
+
+#[tokio::test]
+async fn webhook_block_shows_counts_and_state() {
+    let app = with_token().await;
+    linked(&app).await;
+    record_webhook(&app, "77", axle::store::WebhookOutcome::Accepted).await;
+    app.clock.advance(time::Duration::minutes(1));
+    record_webhook(&app, "", axle::store::WebhookOutcome::BadSignature).await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let text = page.text();
+    assert!(text.contains("GitHub webhooks"), "{text}");
+    assert!(text.contains("Webhooks not healthy"), "{text}");
+    assert!(
+        text.contains("bad signature (check the webhook secret)"),
+        "{text}"
+    );
+    assert!(text.contains("Installation 77"), "{text}");
+    assert!(text.contains("1 accepted"), "{text}");
+    assert!(text.contains("Unverified requests"), "{text}");
+    assert!(text.contains("1 bad signature"), "{text}");
+    assert!(
+        text.contains("Reconcile every 90 s while webhooks are not healthy (10 min once they are)"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn webhook_block_healthy_words() {
+    let app = with_token().await;
+    record_webhook(&app, "77", axle::store::WebhookOutcome::Accepted).await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let text = page.text();
+    assert!(text.contains("Webhooks healthy."), "{text}");
+    assert!(text.contains("Reconcile every 10 min."), "{text}");
+    assert!(
+        text.contains("last delivery 0s ago (pull_request)"),
+        "{text}"
+    );
+    // No delivery yet with a credential: the block explains the setup.
+    let fresh = with_token().await;
+    let cookie = fresh.login().await;
+    let text = fresh.get("/ui/projects", Some(&cookie)).await.text();
+    assert!(
+        text.contains("No webhook deliveries in the last day"),
+        "{text}"
+    );
+}

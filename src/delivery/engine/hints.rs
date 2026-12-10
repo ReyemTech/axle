@@ -1,0 +1,112 @@
+//! Webhook hints to work: the engine's side of a webhook (call 10). Heads and branches are
+//! resolved to change requests from the stored snapshots; what cannot be resolved falls back
+//! to the repository item, which reads every open change request.
+
+use std::collections::BTreeSet;
+
+use time::OffsetDateTime;
+
+use super::model::ForgeRepo;
+use super::queue::qualifying_repos;
+use super::webhook::WebhookHint;
+use crate::store::{NewEngineWork, REPO_WORK, Store, StoreResult, WorkReason};
+
+/// What `enqueue_hints` did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HintReport {
+    /// Work items enqueued (or nudged forward).
+    pub enqueued: usize,
+    /// Whether the reconcile reads this repository; nothing is enqueued when it does not.
+    pub tracked: bool,
+}
+
+/// Enqueues `hints` for `repo` as `Nudge` work, once per change request:
+/// - `Pr(n)` → `n`;
+/// - `Head(sha)` → every stored change request whose head is `sha`;
+/// - `Branch(b)` → every stored open change request from or into `b`;
+/// - `Releases` → the repository item.
+///
+/// A `Head` or `Branch` that matches nothing enqueues the repository item. A repository the
+/// reconcile does not read (`qualifying_repos`) gets nothing.
+pub async fn enqueue_hints(
+    store: &dyn Store,
+    repo: &ForgeRepo,
+    hints: &[WebhookHint],
+    now: OffsetDateTime,
+) -> StoreResult<HintReport> {
+    let tracked = qualifying_repos(store, &repo.host)
+        .await?
+        .iter()
+        .any(|r| r.forge == repo.forge && r.path.eq_ignore_ascii_case(&repo.path));
+    if !tracked {
+        return Ok(HintReport::default());
+    }
+    let needs_snapshots = hints
+        .iter()
+        .any(|h| matches!(h, WebhookHint::Head(_) | WebhookHint::Branch(_)));
+    let stored = if needs_snapshots {
+        store
+            .repo_pr_snapshots(repo.forge.as_str(), &repo.host, &repo.path)
+            .await?
+    } else {
+        Vec::new()
+    };
+    let branch_of = |s: &crate::store::StoredSnapshot, field: &str| {
+        s.snapshot
+            .pointer(&format!("/change/{field}"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    let mut numbers: BTreeSet<i64> = BTreeSet::new();
+    for hint in hints {
+        match hint {
+            WebhookHint::Pr(n) if *n > 0 => {
+                numbers.insert(*n);
+            }
+            WebhookHint::Pr(_) | WebhookHint::Releases => {
+                numbers.insert(REPO_WORK);
+            }
+            WebhookHint::Head(sha) => {
+                let matched: Vec<i64> = stored
+                    .iter()
+                    .filter(|s| s.head_sha.eq_ignore_ascii_case(sha))
+                    .map(|s| s.key.number)
+                    .collect();
+                if matched.is_empty() {
+                    numbers.insert(REPO_WORK);
+                }
+                numbers.extend(matched);
+            }
+            WebhookHint::Branch(b) => {
+                let matched: Vec<i64> = stored
+                    .iter()
+                    .filter(|s| s.state == "open")
+                    .filter(|s| {
+                        branch_of(s, "source_branch").as_deref() == Some(b.as_str())
+                            || branch_of(s, "target_branch").as_deref() == Some(b.as_str())
+                    })
+                    .map(|s| s.key.number)
+                    .collect();
+                if matched.is_empty() {
+                    numbers.insert(REPO_WORK);
+                }
+                numbers.extend(matched);
+            }
+        }
+    }
+    for number in &numbers {
+        let key = repo.key(*number);
+        store
+            .enqueue_engine_work(&NewEngineWork {
+                key: &key,
+                reason: WorkReason::Nudge,
+                not_before: now,
+                now,
+            })
+            .await?;
+    }
+    Ok(HintReport {
+        enqueued: numbers.len(),
+        tracked: true,
+    })
+}

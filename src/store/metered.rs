@@ -2235,4 +2235,56 @@ impl Store for MeteredStore {
         )
         .await
     }
+
+    async fn claim_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "claim_webhook_delivery",
+            self.inner
+                .claim_webhook_delivery(forge, host, delivery_id, now),
+        )
+        .await
+    }
+
+    async fn finish_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.timed(
+            "finish_webhook_delivery",
+            self.inner
+                .finish_webhook_delivery(forge, host, delivery_id, now),
+        )
+        .await
+    }
+
+    async fn record_webhook(&self, r: &WebhookRecord<'_>) -> StoreResult<()> {
+        self.timed("record_webhook", self.inner.record_webhook(r))
+            .await
+    }
+
+    async fn webhook_health(
+        &self,
+        forge: &str,
+        since: time::Date,
+    ) -> StoreResult<Vec<WebhookHealthRow>> {
+        self.timed("webhook_health", self.inner.webhook_health(forge, since))
+            .await
+    }
+
+    async fn prune_webhook_log(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
+        self.timed(
+            "prune_webhook_log",
+            self.inner.prune_webhook_log(before, batch),
+        )
+        .await
+    }
 }

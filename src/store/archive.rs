@@ -488,6 +488,14 @@ pub const TABLES: &[TableSpec] = &[
         name: "engine_marks",
         decision: Decision::Skipped("empty until DE 3/8; that step decides whether marks move"),
     },
+    TableSpec {
+        name: "forge_webhook_deliveries",
+        decision: Decision::Skipped("operational log, not task history (call 7)"),
+    },
+    TableSpec {
+        name: "forge_webhook_health",
+        decision: Decision::Skipped("operational log, not task history (call 7)"),
+    },
     // Installations bound to the scope: not secret, refreshed from the forge afterwards.
     export!("forge_accounts", key: ["forge", "host", "external_id"],
         order: "forge, host, external_id", deferred: [], identity: None, columns: [

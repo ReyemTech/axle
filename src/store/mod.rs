@@ -41,6 +41,7 @@ mod untracked;
 mod usage;
 mod wake;
 mod wake_queue;
+mod webhooks;
 mod workspace;
 
 pub use auth::*;
@@ -70,6 +71,7 @@ pub use untracked::*;
 pub use usage::*;
 pub use wake::*;
 pub use wake_queue::*;
+pub use webhooks::*;
 pub use workspace::*;
 
 use std::collections::HashMap;
@@ -1755,6 +1757,41 @@ pub trait Store: Send + Sync {
         status: AccountStatus,
         now: OffsetDateTime,
     ) -> StoreResult<bool>;
+
+    // ---- forge webhooks (`store::webhooks`) ----
+    /// Claims a webhook delivery id in this scope as `processing` (one statement): a new id,
+    /// or one whose `processing` claim is older than `WEBHOOK_CLAIM_STALE` before `now` (its
+    /// worker died), is claimed (`true`); a `done` id, or a fresh `processing` claim, is a
+    /// duplicate (`false`).
+    async fn claim_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Marks a claimed delivery id `done`: its work is queued, so a redelivery is a duplicate
+    /// from now on.
+    async fn finish_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()>;
+    /// Counts one delivery in its (forge, host, source, UTC day of `now`) bucket: the
+    /// outcome's counter goes up by one; a verified outcome sets `last_ok_at` and
+    /// `last_event`, a failure sets `last_failure_at` and `last_failure_reason`.
+    async fn record_webhook(&self, r: &WebhookRecord<'_>) -> StoreResult<()>;
+    /// The buckets of `forge` from `since` on, by host, source and day.
+    async fn webhook_health(
+        &self,
+        forge: &str,
+        since: time::Date,
+    ) -> StoreResult<Vec<WebhookHealthRow>>;
+    /// Deletes up to `batch` delivery ids received before `before` and up to `batch` buckets
+    /// of days before `before`'s UTC day; how many rows went.
+    async fn prune_webhook_log(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64>;
 }
 
 /// Connects to the configured backend and runs its migrations.

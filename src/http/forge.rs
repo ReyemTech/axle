@@ -1,0 +1,580 @@
+//! Forge webhooks and the App install callback, signature-authenticated (no bearer token):
+//!
+//! - `POST /v1/forge/{forge}/webhook[?hook=<hook id>]`: a forge event, verified with the
+//!   App's webhook secret, or with the project's delivery-webhook secret when `hook` names
+//!   it. Its hints become engine work in each scope that takes it.
+//! - `GET /v1/forge/{forge}/install/callback?installation_id=&state=`: where the forge sends
+//!   the browser after an App is installed; binds the installation to a scope.
+//!
+//! Only `github` is implemented; other forges answer `404`. Nothing here decides anything:
+//! a delivery only enqueues work (and refreshes installations).
+
+use async_trait::async_trait;
+use axum::Json;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::Deserialize;
+use serde_json::json;
+
+use super::{ApiError, AppState};
+use crate::delivery::engine::github::github_host;
+use crate::delivery::engine::github::webhook::{
+    DELIVERY_HEADER, EVENT_HEADER, SIGNATURE_HEADER, parse, verify_signature,
+};
+use crate::delivery::engine::hints::enqueue_hints;
+use crate::delivery::engine::webhook::{WebhookDelivery, WebhookKind};
+use crate::delivery::github::resolver::{Binding, FORGE};
+use crate::delivery::links::RepoRef;
+use crate::domain::{ProjectId, ScopeId};
+use crate::service::forge_credentials::{ForgeCredentialService, InstallerProof, error_class};
+use crate::store::{AccountStatus, WebhookOutcome, WebhookRecord};
+
+/// The largest webhook body accepted (GitHub's push payloads stay well under it).
+pub const FORGE_HOOK_BODY_MAX: usize = 2 * 1024 * 1024;
+/// Webhook requests per minute per App or per hook, checked before the signature.
+pub const FORGE_HOOK_PER_MINUTE: u32 = 600;
+/// How long a delivery waits for an installation sync (GitHub gives up after 10 s).
+pub const INSTALL_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// How a deployment that serves several scopes from one process hands a forge delivery to
+/// them (call 1: the index is the embedder's). Without one, the receiving scope is the only
+/// target. Each target applies its own binding check, dedupe, health record and enqueue.
+#[async_trait]
+pub trait ForgeScopes: Send + Sync {
+    /// The scopes that may take a delivery from installation `external_id` on
+    /// `(forge, host)`.
+    async fn for_installation(&self, forge: &str, host: &str, external_id: &str) -> Vec<AppState>;
+    /// The state of `scope`, for the install callback; `None` when it is not served here.
+    async fn scope(&self, scope: ScopeId) -> Option<AppState>;
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/forge/{forge}/webhook", post(webhook))
+        .route("/forge/{forge}/install/callback", get(install_callback))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct HookQuery {
+    hook: Option<String>,
+}
+
+fn bare(status: StatusCode) -> Response {
+    status.into_response()
+}
+
+/// Which secret verified the delivery, and so what it may feed.
+#[derive(Clone, Copy)]
+enum Verified {
+    /// The App's webhook secret: any scope that holds the installation.
+    App,
+    /// A project's delivery-webhook secret: only that project's repository, in this scope.
+    Hook(ProjectId),
+}
+
+/// The best outcome over the target scopes and the work they enqueued.
+struct Applied {
+    outcome: WebhookOutcome,
+    enqueued: usize,
+}
+
+fn rank(o: WebhookOutcome) -> u8 {
+    match o {
+        WebhookOutcome::Accepted => 4,
+        WebhookOutcome::Duplicate => 3,
+        WebhookOutcome::Ignored => 2,
+        WebhookOutcome::Unbound => 1,
+        WebhookOutcome::BadSignature | WebhookOutcome::Parse => 0,
+    }
+}
+
+/// `POST /v1/forge/{forge}/webhook`. In order: an unknown forge, or no secret for this route
+/// (no App webhook secret; webhooks off or an unknown hook), is `404`; a body over 2 MiB
+/// `413`; over 600 a minute `429`; a missing or bad signature `401` (no detail); a missing
+/// event header or a body that does not parse `400`. Then each target scope applies it: a
+/// delivery id the scope took already is `200 {"outcome":"duplicate"}`; otherwise `202` with
+/// `accepted` (and how many items it enqueued), `ignored` or `unbound`.
+pub async fn webhook(
+    State(state): State<AppState>,
+    Path(forge): Path<String>,
+    Query(query): Query<HookQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    match webhook_inner(&state, &forge, query, &headers, body).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+// Both arms are finished responses (the error arm is the early answer).
+#[allow(clippy::result_large_err)]
+async fn webhook_inner(
+    state: &AppState,
+    forge: &str,
+    query: HookQuery,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Response, Response> {
+    if forge != FORGE {
+        return Err(bare(StatusCode::NOT_FOUND));
+    }
+    let host = github_host(&state.config.github.api_url);
+    let internal = |e: &dyn std::fmt::Display| ApiError::internal(e).into_response();
+    let (secret, verified, limit_key) = match query.hook.as_deref() {
+        Some(hook) => {
+            let (project, secret) = state
+                .delivery
+                .open_hook(hook)
+                .await
+                .map_err(|e| internal(&e))?
+                .ok_or_else(|| bare(StatusCode::NOT_FOUND))?;
+            (
+                secret,
+                Verified::Hook(project),
+                format!("{forge}:hook:{hook}"),
+            )
+        }
+        None => {
+            let resolver = state
+                .credentials
+                .as_ref()
+                .ok_or_else(|| bare(StatusCode::NOT_FOUND))?;
+            let secret = resolver
+                .webhook_secret()
+                .await
+                .map_err(|e| internal(&format!("webhook secret: {}", e.class())))?
+                .ok_or_else(|| bare(StatusCode::NOT_FOUND))?;
+            use secrecy::ExposeSecret;
+            (
+                secret.expose_secret().as_bytes().to_vec(),
+                Verified::App,
+                format!("{forge}:app"),
+            )
+        }
+    };
+    let bytes = axum::body::to_bytes(body, FORGE_HOOK_BODY_MAX)
+        .await
+        .map_err(|_| bare(StatusCode::PAYLOAD_TOO_LARGE))?;
+    let now = state.clock.now();
+    if let Err(retry) = state.forge_hook_limit.check(limit_key, now) {
+        return Err(super::rate_limited(retry));
+    }
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let host_ref = host.as_str();
+    let record = |source: String, event: Option<String>, outcome| async move {
+        let r = state
+            .store
+            .record_webhook(&WebhookRecord {
+                forge,
+                host: host_ref,
+                source: &source,
+                event: event.as_deref(),
+                outcome,
+                now,
+            })
+            .await;
+        if let Err(e) = r {
+            eprintln!("axl: webhook health: {e}");
+        }
+    };
+    if !verify_signature(&secret, &bytes, header(SIGNATURE_HEADER)) {
+        record(String::new(), None, WebhookOutcome::BadSignature).await;
+        return Err(bare(StatusCode::UNAUTHORIZED));
+    }
+    let hook_source = |p: ProjectId| format!("hook:{p}");
+    let event = header(EVENT_HEADER).unwrap_or_default();
+    let delivery = match parse(event, &bytes, &host) {
+        Ok(d) => d,
+        Err(e) => {
+            let source = match verified {
+                Verified::Hook(p) => hook_source(p),
+                Verified::App => String::new(),
+            };
+            record(source, None, WebhookOutcome::Parse).await;
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, e.to_string()).into_response());
+        }
+    };
+    let delivery_id = header(DELIVERY_HEADER)
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && d.len() <= 200)
+        .map(str::to_string);
+    let source = match verified {
+        Verified::Hook(p) => hook_source(p),
+        Verified::App => delivery
+            .installation
+            .clone()
+            .unwrap_or_else(|| "app".to_string()),
+    };
+    let targets: Vec<AppState> = match (verified, &state.forge_scopes, &delivery.installation) {
+        (Verified::App, Some(scopes), Some(inst)) => {
+            scopes.for_installation(forge, &host, inst).await
+        }
+        _ => vec![state.clone()],
+    };
+    let mut best: Option<Applied> = None;
+    for target in &targets {
+        let a = apply_in_scope(
+            target,
+            &delivery,
+            verified,
+            &source,
+            delivery_id.as_deref(),
+            &host,
+        )
+        .await
+        .map_err(|e| internal(&e))?;
+        best = Some(match best {
+            Some(b) if rank(b.outcome) >= rank(a.outcome) => Applied {
+                outcome: b.outcome,
+                enqueued: b.enqueued + a.enqueued,
+            },
+            Some(b) => Applied {
+                outcome: a.outcome,
+                enqueued: a.enqueued + b.enqueued,
+            },
+            None => a,
+        });
+    }
+    let applied = match best {
+        Some(a) => a,
+        None => {
+            // No scope holds the installation: dropped, and counted here.
+            record(
+                source,
+                Some(delivery.event.clone()),
+                WebhookOutcome::Unbound,
+            )
+            .await;
+            Applied {
+                outcome: WebhookOutcome::Unbound,
+                enqueued: 0,
+            }
+        }
+    };
+    let status = if applied.outcome == WebhookOutcome::Duplicate {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((
+        status,
+        Json(json!({ "outcome": applied.outcome.as_str(), "enqueued": applied.enqueued })),
+    )
+        .into_response())
+}
+
+/// Whether `state`'s scope holds `installation` (call 4): always under `Binding::Auto`;
+/// under `SignedState` only when a `forge_accounts` row names it and is not removed.
+async fn bound(
+    state: &AppState,
+    installation: Option<&str>,
+    host: &str,
+) -> Result<bool, crate::store::StoreError> {
+    let Some(resolver) = &state.credentials else {
+        return Ok(false);
+    };
+    if resolver.binding() == Binding::Auto {
+        return Ok(true);
+    }
+    let Some(inst) = installation else {
+        return Ok(false);
+    };
+    Ok(state
+        .store
+        .list_forge_accounts(FORGE, host)
+        .await?
+        .iter()
+        .any(|a| a.external_id == inst && a.status != AccountStatus::Removed))
+}
+
+/// One scope's handling of a verified delivery: binding (App deliveries), dedupe, then the
+/// work; every outcome is counted in this scope's health.
+async fn apply_in_scope(
+    t: &AppState,
+    delivery: &WebhookDelivery,
+    verified: Verified,
+    source: &str,
+    delivery_id: Option<&str>,
+    host: &str,
+) -> Result<Applied, crate::store::StoreError> {
+    let now = t.clock.now();
+    let mut claimed = false;
+    let outcome = 'decide: {
+        let concerns_engine = !matches!(delivery.kind, WebhookKind::Ignored);
+        if matches!(verified, Verified::App)
+            && concerns_engine
+            && !bound(t, delivery.installation.as_deref(), host).await?
+        {
+            break 'decide (WebhookOutcome::Unbound, 0);
+        }
+        if let Some(id) = delivery_id {
+            if !t.store.claim_webhook_delivery(FORGE, host, id, now).await? {
+                break 'decide (WebhookOutcome::Duplicate, 0);
+            }
+            claimed = true;
+        }
+        match &delivery.kind {
+            WebhookKind::Ignored => (WebhookOutcome::Ignored, 0),
+            WebhookKind::Installations => {
+                sync_installations(t).await;
+                (WebhookOutcome::Accepted, 0)
+            }
+            WebhookKind::Hints { repo, hints } => {
+                if let Verified::Hook(project) = verified {
+                    let own = t
+                        .store
+                        .get_project_delivery(project)
+                        .await?
+                        .and_then(|d| d.repo)
+                        .and_then(|r| RepoRef::parse(&r))
+                        .is_some_and(|r| r.to_string().eq_ignore_ascii_case(&repo.path));
+                    if !own {
+                        break 'decide (WebhookOutcome::Ignored, 0);
+                    }
+                }
+                let listening = t.poller.as_ref().is_some_and(|p| p.engine_listening());
+                if !listening {
+                    // The engine is off: verified and counted, nothing queued.
+                    break 'decide (WebhookOutcome::Accepted, 0);
+                }
+                let r = enqueue_hints(&*t.store, repo, hints, now).await?;
+                if !r.tracked {
+                    break 'decide (WebhookOutcome::Ignored, 0);
+                }
+                if let Some(p) = &t.poller {
+                    p.wake_engine();
+                }
+                (WebhookOutcome::Accepted, r.enqueued)
+            }
+        }
+    };
+    // The work is queued (or there was none): a redelivery is a duplicate from now on. A
+    // failure before this point leaves the claim `processing`, and a redelivery after
+    // `WEBHOOK_CLAIM_STALE` takes it over; queueing again is harmless.
+    if let Some(id) = delivery_id
+        && claimed
+    {
+        t.store
+            .finish_webhook_delivery(FORGE, host, id, now)
+            .await?;
+    }
+    t.store
+        .record_webhook(&WebhookRecord {
+            forge: FORGE,
+            host,
+            source,
+            event: Some(&delivery.event),
+            outcome: outcome.0,
+            now,
+        })
+        .await?;
+    Ok(Applied {
+        outcome: outcome.0,
+        enqueued: outcome.1,
+    })
+}
+
+/// Refreshes this scope's installations, at most `INSTALL_SYNC_TIMEOUT`; a failure is
+/// logged (the hourly refresh tries again).
+async fn sync_installations(t: &AppState) {
+    let Some(resolver) = t.credentials.clone() else {
+        return;
+    };
+    let service = ForgeCredentialService::new(t.store.clone(), t.clock.clone(), resolver);
+    match tokio::time::timeout(INSTALL_SYNC_TIMEOUT, service.sync_installations()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => eprintln!("axl: GitHub App: sync: {}: {e}", error_class(&e)),
+        Err(_) => eprintln!("axl: GitHub App: sync: timed out; retrying hourly"),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CallbackQuery {
+    installation_id: Option<String>,
+    state: Option<String>,
+    /// The OAuth code GitHub adds when the App requests user authorization during install
+    /// (`request_oauth_on_install`). Never logged or echoed.
+    code: Option<String>,
+}
+
+fn text(status: StatusCode, body: &str) -> Response {
+    (
+        status,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        format!("{body}\n"),
+    )
+        .into_response()
+}
+
+/// `GET /v1/forge/{forge}/install/callback`: the App's setup URL. Under `Binding::Auto`
+/// (one scope) it syncs the App's installations; a `state` that is present must still
+/// verify. No proof of who installed is needed there: every installation of the App belongs
+/// to the one scope anyway, so a substituted id gains nothing.
+///
+/// Under `SignedState` (several scopes share one App) the `state` must verify and name a
+/// scope served here, and the OAuth `code` GitHub sends with it must prove that the user who
+/// completed the install can access `installation_id` (`GET /user/installations` with the
+/// user-to-server token the code buys). Without that, anyone holding a valid install link
+/// for their own scope could bind another tenant's installation id. A missing or refused
+/// code, an id the user cannot access, or an App without an OAuth client is `403`. Answers a
+/// short text page.
+pub async fn install_callback(
+    State(state): State<AppState>,
+    Path(forge): Path<String>,
+    Query(q): Query<CallbackQuery>,
+) -> Response {
+    if forge != FORGE {
+        return bare(StatusCode::NOT_FOUND);
+    }
+    let Some(resolver) = state.credentials.clone() else {
+        return bare(StatusCode::NOT_FOUND);
+    };
+    let Some(installation) = q
+        .installation_id
+        .as_deref()
+        .and_then(|i| i.trim().parse::<i64>().ok())
+        .filter(|i| *i > 0)
+    else {
+        return text(
+            StatusCode::BAD_REQUEST,
+            "The installation id is missing or not a number.",
+        );
+    };
+    let now = state.clock.now();
+    let signed = q.state.as_deref().filter(|s| !s.trim().is_empty());
+    let scope = match (resolver.secret_key(), signed) {
+        (Some(key), Some(s)) => match crate::delivery::install_state::verify(key, s, now) {
+            Ok(scope) => Some(scope),
+            Err(e) => {
+                return text(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "This install link cannot be used: {e}. Start the install again from Axle."
+                    ),
+                );
+            }
+        },
+        (None, Some(_)) if resolver.binding() == Binding::SignedState => {
+            return bare(StatusCode::NOT_FOUND);
+        }
+        _ => None,
+    };
+    if resolver.binding() == Binding::Auto {
+        let service =
+            ForgeCredentialService::new(state.store.clone(), state.clock.clone(), resolver);
+        return match service.sync_installations().await {
+            Ok(_) => text(
+                StatusCode::OK,
+                &format!(
+                    "GitHub App installation {installation} is connected to this Axle server. You can close this tab."
+                ),
+            ),
+            Err(e) => {
+                eprintln!("axl: GitHub App: sync: {}: {e}", error_class(&e));
+                text(
+                    StatusCode::BAD_GATEWAY,
+                    &format!(
+                        "Axle could not read the App's installations ({}). Try again in a minute.",
+                        error_class(&e)
+                    ),
+                )
+            }
+        };
+    }
+    let Some(scope) = scope else {
+        if resolver.secret_key().is_none() {
+            return bare(StatusCode::NOT_FOUND);
+        }
+        return text(
+            StatusCode::BAD_REQUEST,
+            "This install link has no signed state. Start the install again from Axle.",
+        );
+    };
+    let target = match (&state.forge_scopes, state.scope_id) {
+        (Some(scopes), _) => scopes.scope(scope).await,
+        (None, Some(own)) if own == scope => Some(state.clone()),
+        _ => None,
+    };
+    let Some(target) = target else {
+        return text(
+            StatusCode::BAD_REQUEST,
+            "The install link names a workspace this server does not serve.",
+        );
+    };
+    let Some(target_resolver) = target.credentials.clone() else {
+        return bare(StatusCode::NOT_FOUND);
+    };
+    let service =
+        ForgeCredentialService::new(target.store.clone(), target.clock.clone(), target_resolver);
+    let Some(code) = q.code.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
+        return text(
+            StatusCode::FORBIDDEN,
+            "GitHub sent no authorization with this install, so Axle cannot confirm who \
+             installed it. The App must request user authorization during installation; start \
+             the install again from Axle.",
+        );
+    };
+    match service.confirm_installer(code, installation).await {
+        Ok(InstallerProof::Confirmed) => {}
+        Ok(InstallerProof::NotListed) => {
+            return text(
+                StatusCode::FORBIDDEN,
+                &format!(
+                    "The GitHub account that authorized this install cannot access installation \
+                     {installation}, so it was not connected."
+                ),
+            );
+        }
+        Ok(InstallerProof::BadCode) => {
+            return text(
+                StatusCode::FORBIDDEN,
+                "GitHub did not accept the authorization from this install (it may have expired \
+                 or been used). Start the install again from Axle.",
+            );
+        }
+        Ok(InstallerProof::NoOAuthClient) => {
+            return text(
+                StatusCode::FORBIDDEN,
+                "This server has no OAuth client ID and secret for the GitHub App, so it cannot \
+                 confirm who installed it. Set AXL_GITHUB_APP_CLIENT_ID and \
+                 AXL_GITHUB_APP_CLIENT_SECRET, or store the App with them.",
+            );
+        }
+        Err(e) => {
+            eprintln!("axl: GitHub App: confirm install: {}: {e}", error_class(&e));
+            return text(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "Axle could not confirm the install with GitHub ({}). Try again in a minute.",
+                    error_class(&e)
+                ),
+            );
+        }
+    }
+    match service.bind_installation(installation).await {
+        Ok(a) => text(
+            StatusCode::OK,
+            &format!(
+                "GitHub App installation {} ({}) is connected. You can close this tab.",
+                a.external_id, a.account_login
+            ),
+        ),
+        Err(e) => {
+            eprintln!("axl: GitHub App: bind: {}: {e}", error_class(&e));
+            text(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "Axle could not bind installation {installation} ({}).",
+                    error_class(&e)
+                ),
+            )
+        }
+    }
+}

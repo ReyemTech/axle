@@ -703,6 +703,15 @@ answers are written by the agent, so they are shown as plain text, never as mark
 Projects appear here on first contact. Rename a project's display name; the key stays the
 same and is shown on hover. A key that is a plain `host/path` links to its repository.
 
+When the server has a GitHub credential (or has received a webhook), a **GitHub webhooks**
+block sits above the list. It says in words whether [webhooks](delivery.md#webhooks) are
+healthy ("Webhooks healthy." or the warn chip "Webhooks not healthy" with the reason, such
+as a bad signature after the last good delivery), how often the engine reconciles because of
+it ("Reconcile every 10 min", or "every 90 s while webhooks are not healthy"), and one line
+per source (an App installation, a repository webhook by project, the App without an
+installation, unverified requests): the last delivery and its event, and the last day's
+counts by outcome. With no delivery yet it says where to point the webhook.
+
 Each project row has a **Delivery** disclosure with four checkboxes (**In PR**,
 **Merged**, **Released**, **Deployed**) and **Save stages**. Tasks with a PR move through the
 ticked stages after the agent completes them; done means the last one ticked. Unticking all

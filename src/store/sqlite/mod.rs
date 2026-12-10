@@ -71,6 +71,7 @@ mod untracked;
 mod usage;
 mod wake;
 mod wake_queue;
+mod webhooks;
 mod workspace;
 
 pub use tasks::{count_tasks_sql, list_tasks_sql};
@@ -1754,6 +1755,42 @@ impl Store for SqliteStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         SqliteStore::set_forge_account_status(self, forge, host, external_id, status, now).await
+    }
+
+    async fn claim_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::claim_webhook_delivery(self, forge, host, delivery_id, now).await
+    }
+
+    async fn finish_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        SqliteStore::finish_webhook_delivery(self, forge, host, delivery_id, now).await
+    }
+
+    async fn record_webhook(&self, r: &super::WebhookRecord<'_>) -> StoreResult<()> {
+        SqliteStore::record_webhook(self, r).await
+    }
+
+    async fn webhook_health(
+        &self,
+        forge: &str,
+        since: time::Date,
+    ) -> StoreResult<Vec<super::WebhookHealthRow>> {
+        SqliteStore::webhook_health(self, forge, since).await
+    }
+
+    async fn prune_webhook_log(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
+        SqliteStore::prune_webhook_log(self, before, batch).await
     }
 }
 

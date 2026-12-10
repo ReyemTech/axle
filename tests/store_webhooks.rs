@@ -1,0 +1,307 @@
+//! Forge webhook bookkeeping in the store: a delivery id is taken once per scope, and each
+//! delivery is counted in its (forge, host, source, UTC day) bucket.
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::store::{Store, WebhookOutcome, WebhookRecord, webhook_day};
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+
+const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
+
+async fn record(
+    store: &Arc<dyn Store>,
+    source: &str,
+    outcome: WebhookOutcome,
+    now: OffsetDateTime,
+) {
+    store
+        .record_webhook(&WebhookRecord {
+            forge: "github",
+            host: "github.com",
+            source,
+            event: Some("pull_request"),
+            outcome,
+            now,
+        })
+        .await
+        .expect("record");
+}
+
+store_matrix!(claim_delivery_once, |store: Arc<dyn Store>| async move {
+    assert!(
+        store
+            .claim_webhook_delivery("github", "github.com", "abc", T0)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .claim_webhook_delivery("github", "github.com", "abc", T0)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .claim_webhook_delivery("github", "ghe.example.com", "abc", T0)
+            .await
+            .unwrap()
+    );
+});
+
+store_matrix!(
+    record_counts_by_outcome,
+    |store: Arc<dyn Store>| async move {
+        record(&store, "42", WebhookOutcome::Accepted, T0).await;
+        record(
+            &store,
+            "42",
+            WebhookOutcome::Accepted,
+            T0 + Duration::minutes(1),
+        )
+        .await;
+        record(
+            &store,
+            "42",
+            WebhookOutcome::BadSignature,
+            T0 + Duration::minutes(2),
+        )
+        .await;
+        record(
+            &store,
+            "42",
+            WebhookOutcome::Unbound,
+            T0 + Duration::minutes(3),
+        )
+        .await;
+        let rows = store
+            .webhook_health("github", webhook_day(T0))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let r = &rows[0];
+        assert_eq!((r.accepted, r.bad_signature, r.unbound), (2, 1, 1));
+        assert_eq!((r.ignored, r.duplicate, r.parse), (0, 0, 0));
+        assert_eq!(r.source, "42");
+        assert_eq!(r.day, webhook_day(T0));
+        assert_eq!(r.last_event.as_deref(), Some("pull_request"));
+        // Unbound is verified, so it is the last ok.
+        assert_eq!(r.last_ok_at, Some(T0 + Duration::minutes(3)));
+        assert_eq!(r.last_failure_at, Some(T0 + Duration::minutes(2)));
+        assert_eq!(r.last_failure_reason.as_deref(), Some("bad_signature"));
+        assert_eq!(r.updated_at, T0 + Duration::minutes(3));
+    }
+);
+
+store_matrix!(
+    record_buckets_by_day_and_source,
+    |store: Arc<dyn Store>| async move {
+        record(&store, "42", WebhookOutcome::Accepted, T0).await;
+        record(
+            &store,
+            "42",
+            WebhookOutcome::Ignored,
+            T0 + Duration::days(1),
+        )
+        .await;
+        record(&store, "", WebhookOutcome::BadSignature, T0).await;
+        let rows = store
+            .webhook_health("github", webhook_day(T0))
+            .await
+            .unwrap();
+        let keys: Vec<(String, i64, i64, i64)> = rows
+            .iter()
+            .map(|r| (r.source.clone(), r.accepted, r.ignored, r.bad_signature))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (String::new(), 0, 0, 1),
+                ("42".to_string(), 1, 0, 0),
+                ("42".to_string(), 0, 1, 0),
+            ]
+        );
+        // A failure sets no event or ok time.
+        assert_eq!(rows[0].last_event, None);
+        assert_eq!(rows[0].last_ok_at, None);
+    }
+);
+
+store_matrix!(
+    health_since_filters_days,
+    |store: Arc<dyn Store>| async move {
+        record(&store, "42", WebhookOutcome::Accepted, T0).await;
+        record(
+            &store,
+            "42",
+            WebhookOutcome::Accepted,
+            T0 + Duration::days(2),
+        )
+        .await;
+        let rows = store
+            .webhook_health("github", webhook_day(T0 + Duration::days(1)))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].day, webhook_day(T0 + Duration::days(2)));
+        assert!(
+            store
+                .webhook_health("gitlab", webhook_day(T0))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(
+    prune_webhook_log_by_age,
+    |store: Arc<dyn Store>| async move {
+        store
+            .claim_webhook_delivery("github", "github.com", "old", T0)
+            .await
+            .unwrap();
+        store
+            .claim_webhook_delivery("github", "github.com", "new", T0 + Duration::days(3))
+            .await
+            .unwrap();
+        record(&store, "42", WebhookOutcome::Accepted, T0).await;
+        record(
+            &store,
+            "42",
+            WebhookOutcome::Accepted,
+            T0 + Duration::days(3),
+        )
+        .await;
+        let gone = store
+            .prune_webhook_log(T0 + Duration::days(2), 100)
+            .await
+            .unwrap();
+        assert_eq!(gone, 2);
+        // The old id is free again; the new one is still held.
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "old", T0)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_webhook_delivery("github", "github.com", "new", T0)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .webhook_health("github", webhook_day(T0))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // Batches are honoured.
+        for i in 0..3 {
+            store
+                .claim_webhook_delivery("github", "github.com", &format!("b{i}"), T0)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .prune_webhook_log(T0 + Duration::days(1), 2)
+                .await
+                .unwrap(),
+            2
+        );
+    }
+);
+
+store_matrix!(
+    crashed_claim_is_taken_over_after_the_window,
+    |store: Arc<dyn Store>| async move {
+        // Claimed, then the worker died before finishing.
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "c", T0)
+                .await
+                .unwrap()
+        );
+        // A redelivery inside the window is a duplicate…
+        assert!(
+            !store
+                .claim_webhook_delivery("github", "github.com", "c", T0 + Duration::seconds(119))
+                .await
+                .unwrap()
+        );
+        // …after it, it is claimed again and can be processed.
+        let later = T0 + Duration::minutes(2) + Duration::seconds(1);
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "c", later)
+                .await
+                .unwrap()
+        );
+        // That claim is fresh again.
+        assert!(
+            !store
+                .claim_webhook_delivery("github", "github.com", "c", later + Duration::seconds(5))
+                .await
+                .unwrap()
+        );
+    }
+);
+
+store_matrix!(
+    done_delivery_is_a_duplicate,
+    |store: Arc<dyn Store>| async move {
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "d", T0)
+                .await
+                .unwrap()
+        );
+        store
+            .finish_webhook_delivery("github", "github.com", "d", T0 + Duration::seconds(1))
+            .await
+            .unwrap();
+        // Done is final, however late the redelivery.
+        assert!(
+            !store
+                .claim_webhook_delivery("github", "github.com", "d", T0 + Duration::days(1))
+                .await
+                .unwrap()
+        );
+    }
+);
+
+store_matrix!(
+    processing_delivery_within_window_is_a_duplicate,
+    |store: Arc<dyn Store>| async move {
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "p", T0)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_webhook_delivery("github", "github.com", "p", T0 + Duration::seconds(30))
+                .await
+                .unwrap()
+        );
+        // Finishing an unknown id changes nothing and does not fail.
+        store
+            .finish_webhook_delivery("github", "github.com", "nope", T0)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "nope", T0)
+                .await
+                .unwrap()
+        );
+    }
+);

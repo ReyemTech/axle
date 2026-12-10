@@ -50,6 +50,9 @@ pub struct GithubConfig {
     pub app: Option<app::AppSecrets>,
     /// `AXL_GITHUB_WEBHOOK_SECRET`: overrides a stored App's webhook secret.
     pub webhook_secret: Option<SecretToken>,
+    /// `AXL_GITHUB_APP_CLIENT_ID` with `AXL_GITHUB_APP_CLIENT_SECRET`: the App's OAuth client,
+    /// which overrides a stored one (the install callback confirms installs with it).
+    pub app_oauth: Option<app::OAuthClient>,
 }
 
 impl Default for GithubConfig {
@@ -62,6 +65,7 @@ impl Default for GithubConfig {
             api_url: DEFAULT_API_URL.to_string(),
             app: None,
             webhook_secret: None,
+            app_oauth: None,
         }
     }
 }
@@ -115,6 +119,14 @@ impl GithubConfig {
             }
             _ => return Err(ConfigError::GithubAppIncomplete),
         };
+        let app_oauth = match (
+            non_blank("AXL_GITHUB_APP_CLIENT_ID"),
+            non_blank("AXL_GITHUB_APP_CLIENT_SECRET"),
+        ) {
+            (None, None) => None,
+            (Some(id), Some(secret)) => app::OAuthClient::new(&id, &secret),
+            _ => return Err(ConfigError::GithubAppOAuthIncomplete),
+        };
         Ok(Self {
             token,
             merge_token,
@@ -123,6 +135,7 @@ impl GithubConfig {
             api_url,
             app,
             webhook_secret,
+            app_oauth,
         })
     }
 }
@@ -242,6 +255,21 @@ mod tests {
         ] {
             let e = cfg(&[("AXL_GITHUB_API_URL", bad)]).unwrap_err();
             assert!(e.to_string().contains("AXL_GITHUB_API_URL"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn github_app_oauth_config() {
+        let c = cfg(&[
+            ("AXL_GITHUB_APP_CLIENT_ID", "Iv1.abc"),
+            ("AXL_GITHUB_APP_CLIENT_SECRET", "shh"),
+        ])
+        .unwrap();
+        assert_eq!(c.app_oauth.expect("oauth").client_id, "Iv1.abc");
+        assert!(cfg(&[]).unwrap().app_oauth.is_none());
+        for one in ["AXL_GITHUB_APP_CLIENT_ID", "AXL_GITHUB_APP_CLIENT_SECRET"] {
+            let e = cfg(&[(one, "x")]).unwrap_err();
+            assert!(matches!(e, ConfigError::GithubAppOAuthIncomplete), "{e}");
         }
     }
 

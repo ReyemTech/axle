@@ -30,6 +30,8 @@ treat `/v1` as internal: it may change between releases.
 | `POST /v1/limits` | bearer token | Report a harness's rate-limit windows for a session the token owns |
 | `POST /v1/delivery/report` | bearer token | A released or deployed signal (`axl report`) |
 | `POST /hooks/delivery/{hook_id}` | HMAC signature | A project's signed delivery webhook |
+| `POST /v1/forge/{forge}/webhook` | forge signature | A forge event for the delivery engine (`github` only) |
+| `GET /v1/forge/{forge}/install/callback` | signed `state` | Where the forge sends the browser after an App install |
 | `GET /install.sh` | none | The shell installer, with this server's address baked in |
 | `POST /v1/enroll` | none, per-IP limit | Redeem a one-time code for a token |
 | `POST /v1/login/start` | none, per-IP limit | Begin a device login |
@@ -860,6 +862,41 @@ Checked in this order:
 | `400` | A bad report (the message names the field) |
 | `409` | An `X-Axl-Delivery` id the project already applied, or one another report is applying right now (delivery ids are kept for good; a claim whose report failed or died is taken over by the next report, after 60 s for a dead one) |
 | `202` | Applied: `{ "outcome", "matched", "message" }` as above; the signal's source is `webhook` |
+
+## `POST /v1/forge/{forge}/webhook`
+
+A forge's webhook delivery for the delivery engine ([setup](delivery.md#webhooks)). Only
+`github` is implemented; any other `{forge}` is `404`. No bearer token: the body is
+checked against `X-Hub-Signature-256` (`sha256=<hex>`, HMAC-SHA256 of the raw body) under
+the GitHub App's webhook secret, or, with `?hook=<hook id>`, under that project's delivery
+webhook secret. Other headers: `X-GitHub-Event` (required), `X-GitHub-Delivery` (dedupes).
+
+| Status | When |
+|---|---|
+| `404`, empty | Unknown forge; no App webhook secret; with `?hook=`, an unknown hook or no `AXL_SECRET_KEY` |
+| `413` | Body over 2 MiB |
+| `429` | Over 600 requests a minute for the App or the hook (`Retry-After` set) |
+| `401`, empty | Missing or wrong signature |
+| `400` | `{ "error": "<message>" }`: no event header, or a body that is not the event's shape |
+| `200` | `{ "outcome": "duplicate", "enqueued": 0 }`: the delivery id was applied in this scope |
+| `202` | `{ "outcome": "accepted" \| "ignored" \| "unbound", "enqueued": N }` |
+
+`unbound`: the App installation that sent it is not bound to any scope served here.
+`ignored`: an event the engine does not use, or a repository no project reads.
+
+## `GET /v1/forge/{forge}/install/callback`
+
+The GitHub App's **Setup URL**. Query: `installation_id` (required), `state` (the signed
+install state from Axle's install link), `code` (GitHub's OAuth code, sent when the App
+requests user authorization during installation), `setup_action`. On a single-scope server
+it refreshes the App's installations; a `state` that is present must verify. On a hosted
+server the `state` must verify and name a scope served here, and the `code` must prove that
+the installing user can access the installation; then it is bound. Answers a short
+plain-text page: `200` when connected; `400` for a missing installation id or a state that
+is malformed, tampered with, expired or names another scope; `403` (hosted) for a missing or
+refused code, an installation the user cannot access, or an App without an OAuth client;
+`404` for another forge, no GitHub App, or a hosted server without `AXL_SECRET_KEY`; `502`
+when GitHub could not be read. The code and the token it buys are never logged or shown.
 
 ## `POST /v1/usage`
 

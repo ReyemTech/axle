@@ -406,6 +406,83 @@ the key. Archives (`axl move`) carry them sealed only; restoring under another k
 one stored again. The startup log line `axl: GitHub credentials: …` says which ones the
 server has, never their text.
 
+### Webhooks
+
+GitHub can tell Axle when something changes instead of waiting for the next read. Webhooks
+feed the new delivery engine, which runs in shadow (`AXL_ENGINE_SHADOW`): it only reads and
+records, and the old poller above is not affected. A webhook never decides anything; it
+only queues the PRs to read again.
+
+**Endpoint:** `POST <AXL_PUBLIC_URL>/v1/forge/github/webhook`, content type
+`application/json`. No token: each delivery is checked against its
+`X-Hub-Signature-256` signature.
+
+- **With the GitHub App** (recommended): set the App's webhook URL to the endpoint and its
+  secret to `AXL_GITHUB_WEBHOOK_SECRET` (or store the App with its secret). Subscribe to
+  *Pull request*, *Pull request review*, *Pull request review comment*, *Pull request
+  review thread*, *Issue comment*, *Check suite*, *Check run*, *Status*, *Push*, *Release*,
+  *Create* and *Deployment status*. Installation events are always sent to Apps.
+- **With a repository webhook** (no App): on **Projects → Delivery → Webhook**, create the
+  project's signing secret, then add a repository webhook on GitHub with the URL
+  `…/v1/forge/github/webhook?hook=<id>`, where `<id>` is the last part of the project's
+  webhook URL, the same secret and the events above. It feeds only that project's
+  repository.
+
+What each event does:
+
+| Event | Reads again |
+|---|---|
+| `pull_request`, `pull_request_review`, `pull_request_review_comment`, `pull_request_review_thread`, `issue_comment` on a PR | that PR |
+| `check_suite`, `check_run`, `status` | the PRs whose head is that commit (and those GitHub lists) |
+| `push` to a branch | the open PRs from or into that branch (stacks), and the PRs at the new head |
+| `push` of a tag, `create` of a tag, `release`, `deployment_status` | the repository (releases and deployments) |
+| `installation`, `installation_repositories` | the App's installations (bindings refresh) |
+| `ping` and anything else | nothing (answered `202`, counted as ignored) |
+
+A head or branch Axle has no snapshot for reads the whole repository instead. Only
+repositories of projects with delivery stages are read; a delivery for any other repository
+is ignored. A delivery GitHub sends again (same `X-GitHub-Delivery`) is applied once; if
+Axle failed while handling the first one, a redelivery two minutes or more later is handled
+again.
+
+**Hosted servers.** A delivery counts for a scope only when the App installation that sent
+it is bound to that scope; others are dropped and counted as *unbound*. `axl serve` serves
+one scope, so every installation is its own. On a hosted server an installation is bound
+through the install callback, `GET /v1/forge/github/install/callback`, which is the App's
+**Setup URL**: GitHub sends the browser there after an install, with the signed `state`
+from Axle's install link, and Axle binds the installation to the scope the state names
+(the link is valid for an hour). Because several scopes share one App there, the App must
+also **request user authorization (OAuth) during installation**: GitHub then adds a `code`,
+which Axle exchanges (with the App's OAuth client ID and secret,
+`AXL_GITHUB_APP_CLIENT_ID`/`AXL_GITHUB_APP_CLIENT_SECRET` or the stored App's) for the
+installing user's token, and it binds the installation only if that user can access it
+(`GET /user/installations`). A missing or refused code, or an installation the user cannot
+see, is refused with `403`, so a valid install link cannot be used to claim someone else's
+installation. On `axl serve` the callback only refreshes the installations: every
+installation of the App is that server's anyway, so no proof is needed.
+
+**Health.** Projects shows a **GitHub webhooks** block: per installation (or repository
+webhook) the last delivery and the last day's counts by outcome (accepted, ignored,
+duplicate, unbound, bad signature, unreadable). Webhooks are **healthy** when a verified
+delivery arrived in the last 24 hours and no request with a bad signature or an unreadable
+body came after it. While they are healthy the engine reconciles every
+`AXL_ENGINE_RECONCILE_SECS` (default 10 min); otherwise every `AXL_GITHUB_POLL_SECS`
+(default 90 s) at most, as without webhooks. The counts are kept for
+`AXL_ENGINE_LOG_RETENTION_DAYS`.
+
+| Answer | When |
+|---|---|
+| `404` | Another forge than `github`; no App webhook secret (or, with `?hook=`, an unknown hook or no `AXL_SECRET_KEY`) |
+| `413` | Body over 2 MiB |
+| `429` | Over 600 requests a minute for the App or the hook |
+| `401` | Missing or wrong signature (counted as bad signature) |
+| `400` | No `X-GitHub-Event`, or a body Axle cannot read (counted as unreadable) |
+| `200` | `{"outcome":"duplicate"}`: this delivery id was applied already |
+| `202` | `{"outcome":"accepted","enqueued":N}`, `{"outcome":"ignored"}` or `{"outcome":"unbound"}` |
+
+With the engine off, deliveries are still checked and counted (`enqueued` is 0), so the
+setup can be tested before the engine is switched on.
+
 ### What it reads
 
 Every `AXL_GITHUB_POLL_SECS` (default 90 s), per repository:

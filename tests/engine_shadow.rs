@@ -359,3 +359,114 @@ async fn a_queued_retry_wakes_the_loop_before_the_reconcile() {
     assert_eq!(f.store.engine_work(&key).await.unwrap(), None);
     assert_eq!(engine.next_wake_in(interval).await, interval);
 }
+
+#[tokio::test]
+async fn shadow_reconciles_fast_without_webhooks() {
+    let f = fx(
+        &[
+            ("AXL_ENGINE_SHADOW", "true"),
+            ("AXL_ENGINE_RECONCILE_SECS", "600"),
+        ],
+        &["acme/web"],
+    )
+    .await;
+    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    // AXL_GITHUB_POLL_SECS defaults to 90.
+    assert_eq!(
+        engine.reconcile_every().await,
+        std::time::Duration::from_secs(90)
+    );
+}
+
+#[tokio::test]
+async fn shadow_slows_once_webhooks_healthy() {
+    use axle::store::{WebhookOutcome, WebhookRecord};
+    let f = fx(
+        &[
+            ("AXL_ENGINE_SHADOW", "true"),
+            ("AXL_ENGINE_RECONCILE_SECS", "600"),
+        ],
+        &["acme/web"],
+    )
+    .await;
+    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    let record = |outcome, now| {
+        let store = f.store.clone();
+        async move {
+            store
+                .record_webhook(&WebhookRecord {
+                    forge: "github",
+                    host: "github.com",
+                    source: "1",
+                    event: Some("ping"),
+                    outcome,
+                    now,
+                })
+                .await
+                .unwrap()
+        }
+    };
+    record(WebhookOutcome::Ignored, T0).await;
+    assert_eq!(
+        engine.reconcile_every().await,
+        std::time::Duration::from_secs(600)
+    );
+    // A bad signature after the last good delivery: not healthy, fast again.
+    record(WebhookOutcome::BadSignature, T0 + Duration::minutes(1)).await;
+    f.clock.advance(Duration::minutes(2));
+    assert_eq!(
+        engine.reconcile_every().await,
+        std::time::Duration::from_secs(90)
+    );
+    // A good delivery, then a day of silence: not healthy.
+    record(WebhookOutcome::Accepted, T0 + Duration::minutes(3)).await;
+    assert_eq!(
+        engine.reconcile_every().await,
+        std::time::Duration::from_secs(600)
+    );
+    f.clock.advance(Duration::hours(25));
+    assert_eq!(
+        engine.reconcile_every().await,
+        std::time::Duration::from_secs(90)
+    );
+}
+
+#[tokio::test]
+async fn prune_once_drops_old_webhook_rows() {
+    use axle::service::forge_webhooks::prune_once;
+    use axle::store::{WebhookOutcome, WebhookRecord};
+    let f = fx(&[], &["acme/web"]).await;
+    f.store
+        .claim_webhook_delivery("github", "github.com", "d", T0)
+        .await
+        .unwrap();
+    f.store
+        .record_webhook(&WebhookRecord {
+            forge: "github",
+            host: "github.com",
+            source: "1",
+            event: None,
+            outcome: WebhookOutcome::Accepted,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        prune_once(&*f.store, T0 + Duration::days(29), 30)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        prune_once(&*f.store, T0 + Duration::days(400), 0)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        prune_once(&*f.store, T0 + Duration::days(32), 30)
+            .await
+            .unwrap(),
+        2
+    );
+}
