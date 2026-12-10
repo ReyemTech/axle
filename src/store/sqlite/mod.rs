@@ -1579,6 +1579,8 @@ impl Store for SqliteStore {
         SqliteStore::db_stats(self, table_rows).await
     }
 
+    fn forget_identity(&self) {}
+
     fn observe_pool_acquire(&self, observer: crate::store::AcquireObserver) {
         SqliteStore::observe_pool_acquire(self, observer);
     }

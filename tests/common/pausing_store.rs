@@ -1232,6 +1232,10 @@ impl Store for PausingStore {
         self.inner.observe_pool_acquire(observer);
     }
 
+    fn forget_identity(&self) {
+        self.inner.forget_identity();
+    }
+
     async fn archive_schema(&self) -> StoreResult<archive::ArchiveSchema> {
         self.before("archive_schema").await;
         self.inner.archive_schema().await

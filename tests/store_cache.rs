@@ -461,3 +461,44 @@ store_matrix!(
         assert_eq!(f.counted.calls("server_settings"), 2);
     }
 );
+
+store_matrix!(
+    a_merge_by_another_process_does_not_strand_a_cached_caller,
+    |store: Arc<dyn Store>| async move {
+        let f = fixture(store);
+        let git = resolve(&*f.cached, "github.com/acme/web", "mac").await;
+        let input = |session: SessionId, token| IdentityInput {
+            project_key: Some("local/mac/web".into()),
+            folder: Some("0123456789abcdef".into()),
+            host: "mac".into(),
+            harness: "codex".into(),
+            session,
+            token,
+        };
+        let token = common::token(&*f.raw).await;
+        let local = IdentityService::resolve(&*f.cached, &*f.clock, input(SessionId::new(), token))
+            .await
+            .unwrap();
+        let local_project = local.project.clone().unwrap().id;
+        assert_ne!(local.agent.id, git.agent.id);
+        // A page labelled the agent: its row is cached by id too.
+        f.cached.get_agent(local.agent.id).await.unwrap();
+        // Another process merges the local project into the git one: this process's cache
+        // still holds the local project and agent.
+        f.raw
+            .note_adoption(local_project, "github.com/acme/web")
+            .await
+            .unwrap();
+        f.raw
+            .adopt_project(local_project, "web", f.clock.now())
+            .await
+            .unwrap();
+        // The session moved to the surviving agent; the caller resolves to it, not to an
+        // error from the stale cached agent.
+        let again = IdentityService::resolve(&*f.cached, &*f.clock, input(local.session.id, token))
+            .await
+            .unwrap();
+        assert_eq!(again.agent.id, git.agent.id);
+        assert_eq!(again.project.unwrap().id, git.project.unwrap().id);
+    }
+);

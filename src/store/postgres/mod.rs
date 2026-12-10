@@ -1595,6 +1595,8 @@ impl Store for PostgresStore {
         PostgresStore::db_stats(self, table_rows).await
     }
 
+    fn forget_identity(&self) {}
+
     fn observe_pool_acquire(&self, observer: crate::store::AcquireObserver) {
         PostgresStore::observe_pool_acquire(self, observer);
     }

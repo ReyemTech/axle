@@ -1680,6 +1680,10 @@ pub trait Store: Send + Sync {
     /// From now on, reports how long each pool checkout waited for a connection to
     /// `observer`, replacing any earlier one. Every handle on the same pool shares it.
     fn observe_pool_acquire(&self, observer: AcquireObserver);
+    /// Forgets the identity rows (projects, agents, host aliases) a caching wrapper holds
+    /// (`store::cache`), for a caller that found them stale (another process changed them);
+    /// the database stores hold none.
+    fn forget_identity(&self);
 
     // ---- archive (`axl move`, see `store::archive`) ----
 

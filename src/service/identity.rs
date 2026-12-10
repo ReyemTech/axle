@@ -147,7 +147,12 @@ impl IdentityService {
             .create_session(input.session, agent.id, input.token, now)
             .await?;
         // A project merge can fold `agent` between the lookup and the insert; the store then
-        // put the session on the survivor, whose identity this caller now is.
+        // put the session on the survivor, whose identity this caller now is. The agent may
+        // also have come from the identity cache after another process merged it: read it
+        // again from the database before deciding.
+        if session.agent_id != agent.id {
+            store.forget_identity();
+        }
         if session.agent_id != agent.id
             && let Some(canonical) = store.get_agent(agent.id).await?
             && canonical.id == session.agent_id

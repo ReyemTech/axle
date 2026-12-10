@@ -1566,6 +1566,11 @@ impl Store for MeteredStore {
         self.inner.observe_pool_acquire(observer);
     }
 
+    fn forget_identity(&self) {
+        self.clear_identity();
+        self.inner.forget_identity();
+    }
+
     async fn archive_schema(&self) -> StoreResult<archive::ArchiveSchema> {
         self.timed("archive_schema", self.inner.archive_schema())
             .await
