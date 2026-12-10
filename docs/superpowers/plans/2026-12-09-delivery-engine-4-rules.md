@@ -143,6 +143,25 @@ Executor, §8 Shadow, calls 4, 6, 10). Conventions from the DE 3/8 plan.
 - [ ] **Step 4:** `cargo test --lib engine` and `--test engine_decide --test engine_extend --test engine_shadow --test ui` pass.
 - [ ] **Step 5:** Commit `feat: open the engine's rule set to embedders`.
 
+### Task 1b: Observer extensions (owner's addition)
+
+**Files:** Create `src/delivery/engine/extend.rs`; modify `model.rs` (`PrSnapshot::extra`,
+`extra_errors`, both `#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]`;
+`PrSnapshot::extra::<T>(key) -> Option<T>`), `observe.rs` (`Observer::with_extensions`,
+`with_extension_timeout`; run after the forge read, before the upsert), `shadow.rs`,
+`src/http/mod.rs` (`AppState::with_observer_extensions(ObserverExtensions)`, default empty).
+`pr_snapshots.snapshot` is JSON, so no migration.
+
+- `#[async_trait] pub trait ObserverExtension: Send + Sync { fn key(&self) -> &'static str;
+  async fn extend(&self, repo: &RepoRef, snapshot: &PrSnapshot) -> Result<serde_json::Value, ExtensionError>; }`
+- `ExtensionError { class, message }`; `EXTENSION_TIMEOUT = 5 s`, `EXTENSION_CONCURRENCY = 4`.
+  An error or timeout leaves the key absent and writes `extra_errors[key] = class`
+  (`timeout` for a timeout); the observe never fails on it.
+- Tests (`tests/engine_extend.rs`, public API): `extension_fact_reaches_a_pure_rule`
+  (`{"plan":"pro"}` → a custom rule acts), `failing_extensions_leave_keys_absent_and_observe_succeeds`,
+  `old_snapshot_without_extra_decodes`.
+- Commit `feat: let embedders attach facts to engine snapshots`.
+
 ### Task 2: Context for the remaining rules, and recently settled tasks
 
 **Files:** `src/delivery/engine/decide/mod.rs`, `src/delivery/engine/rules.rs`,
