@@ -2,6 +2,7 @@
 //! adapter implements. Nothing here names a forge's own types; adapters live in their own
 //! modules.
 
+pub mod decide;
 pub mod forge;
 pub mod github;
 pub mod hints;

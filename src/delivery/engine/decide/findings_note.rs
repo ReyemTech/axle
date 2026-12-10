@@ -1,0 +1,146 @@
+//! `findings_note`: open review feedback → a note in the task's thread and a wake. The
+//! feedback is the unresolved threads still on the diff that the PR's author did not open,
+//! plus change requests by anyone but the author. The idempotency key fingerprints the set,
+//! so a new comment is a new decision and the same set is the same one.
+
+use super::{Action, ActionKind, Decision, RuleId, fingerprint, pr_label};
+use crate::delivery::engine::model::{PrSnapshot, Verdict};
+
+pub fn rule(s: &PrSnapshot) -> Decision {
+    let author = s.change.author.as_ref().map(|a| a.login.as_str());
+    let not_author = |login: &str| Some(login) != author;
+    let threads: Vec<String> = s
+        .threads
+        .items
+        .iter()
+        .filter(|t| !t.resolved && !t.outdated)
+        .filter_map(|t| t.first.as_ref())
+        .filter(|c| c.author.as_ref().is_some_and(|a| not_author(&a.login)))
+        .map(|c| format!("thread:{}", c.id))
+        .collect();
+    let requests: Vec<String> = s
+        .reviews
+        .items
+        .iter()
+        .filter(|r| r.verdict == Verdict::ChangesRequested && not_author(&r.reviewer.login))
+        .map(|r| {
+            format!(
+                "changes:{}@{}",
+                r.reviewer.login,
+                r.head_sha.as_deref().unwrap_or("")
+            )
+        })
+        .collect();
+    if threads.is_empty() && requests.is_empty() {
+        let settled = s.threads.items.len();
+        return Decision::skip(
+            RuleId::FindingsNote,
+            if settled == 0 {
+                "no open review feedback".to_string()
+            } else {
+                format!(
+                    "no open review feedback ({settled} threads resolved, outdated or the author's)"
+                )
+            },
+        );
+    }
+    let mut ids: Vec<&str> = threads
+        .iter()
+        .chain(&requests)
+        .map(String::as_str)
+        .collect();
+    ids.sort_unstable();
+    let items = ids.len();
+    Decision::Act(Action {
+        rule: RuleId::FindingsNote,
+        idempotency_key: format!("findings_note:{}:{}", pr_label(s), fingerprint(ids)),
+        reason: format!(
+            "open review feedback on PR #{}: {} open thread(s), {} change request(s)",
+            s.change.number,
+            threads.len(),
+            requests.len()
+        ),
+        kind: ActionKind::NoteFindings {
+            items,
+            changes_requested: !requests.is_empty(),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::delivery::engine::model::Thread;
+    use crate::delivery::engine::review::tests::{codex, comment, person, review, snapshot};
+
+    fn thread(id: &str, who: &str, resolved: bool, outdated: bool) -> Thread {
+        Thread {
+            resolved,
+            outdated,
+            path: Some("src/a.rs".into()),
+            line: Some(1),
+            first: Some(comment(
+                id,
+                person(who, false),
+                "please fix",
+                datetime!(2026-12-09 10:00 UTC),
+            )),
+        }
+    }
+
+    #[test]
+    fn findings_note_ignores_author_and_resolved() {
+        let mut s = snapshot("aaaaaaaa1");
+        s.threads.items = vec![
+            thread("t1", "octo", false, false),
+            thread("t2", "rev", true, false),
+            thread("t3", "rev", false, true),
+        ];
+        assert_eq!(
+            rule(&s),
+            Decision::skip(
+                RuleId::FindingsNote,
+                "no open review feedback (3 threads resolved, outdated or the author's)"
+            )
+        );
+        s.threads.items.push(thread("t4", "rev", false, false));
+        let Decision::Act(a) = rule(&s) else {
+            panic!("expected an action")
+        };
+        assert_eq!(
+            a.kind,
+            ActionKind::NoteFindings {
+                items: 1,
+                changes_requested: false
+            }
+        );
+        assert_eq!(
+            a.reason,
+            "open review feedback on PR #7: 1 open thread(s), 0 change request(s)"
+        );
+    }
+
+    #[test]
+    fn findings_key_changes_with_items() {
+        let mut s = snapshot("aaaaaaaa1");
+        s.threads.items = vec![thread("t1", "rev", false, false)];
+        let first = rule(&s);
+        assert_eq!(rule(&s), first, "the same set decides the same");
+        let mut cr = review(codex(), "aaaaaaaa1", None, datetime!(2026-12-09 10:00 UTC));
+        cr.verdict = Verdict::ChangesRequested;
+        s.reviews.items.push(cr);
+        let (Decision::Act(a), Decision::Act(b)) = (first, rule(&s)) else {
+            panic!("expected actions")
+        };
+        assert_ne!(a.idempotency_key, b.idempotency_key);
+        assert!(matches!(
+            b.kind,
+            ActionKind::NoteFindings {
+                items: 2,
+                changes_requested: true
+            }
+        ));
+    }
+}
