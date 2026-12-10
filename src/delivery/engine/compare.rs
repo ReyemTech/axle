@@ -27,6 +27,10 @@ pub struct EngineSide {
     pub action_id: Option<Uuid>,
     /// When the engine first decided anything for this head and rule.
     pub first_seen: OffsetDateTime,
+    /// When the engine first decided to act (the first action row), if it ever did. The
+    /// engine-only window runs from here, not from `first_seen`: an earlier skip does not
+    /// shorten the time the old poller gets to catch up with the action.
+    pub acted_at: Option<OffsetDateTime>,
 }
 
 /// The engine's side from its rows for one (PR, head, rule): the first action row if it
@@ -46,13 +50,16 @@ pub fn engine_side(rows: &[EngineAction]) -> Option<EngineSide> {
         decision: row.decision,
         action_id: Some(row.id),
         first_seen,
+        acted_at: acted.map(|r| r.first_seen_at),
     })
 }
 
-/// A note in the task's thread, as the comparator reads it.
+/// A note in the task's thread, as the comparator reads it. The subject names the PR by
+/// number only; the body carries the PR's URL, which names its repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteSeen {
     pub subject: String,
+    pub body: String,
     pub at: OffsetDateTime,
 }
 
@@ -78,11 +85,28 @@ fn names_pr(subject: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_ascii_digit()))
 }
 
-/// The old poller's side: `ci_note` and `findings_note` by its note subjects at or after
-/// `since`; `review_round` by `requested_head` or `wanted_head` equal to `head`, or
-/// `cap_noted`.
+/// `body` links PR `number` of `repo` (`owner/name`): it holds `/{repo}/pull/{number}`
+/// with `/` before the owner and no digit after the number, ignoring ASCII case as GitHub
+/// does. Two PRs with the same number in different repositories of one task are told apart
+/// by this, since the note subjects name the number only.
+fn links_pr(body: &str, repo: &str, number: i64) -> bool {
+    let needle = format!("/{}/pull/{number}", repo.to_ascii_lowercase());
+    let hay = body.to_ascii_lowercase();
+    hay.match_indices(&needle).any(|(i, m)| {
+        hay[i + m.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_digit())
+    })
+}
+
+/// The old poller's side: `ci_note` and `findings_note` by its notes at or after `since`
+/// whose subject names PR `number` and whose body links that PR in `repo`; `review_round`
+/// by `requested_head` or `wanted_head` equal to `head`, or `cap_noted` (marks are per PR
+/// row, so already per repository).
 pub fn old_side(
     rule: RuleId,
+    repo: &str,
     number: i64,
     marks: &ReviewMarks,
     notes: &[NoteSeen],
@@ -93,6 +117,7 @@ pub fn old_side(
         .iter()
         .filter(|n| n.at >= since)
         .filter(|n| prefixes.iter().any(|p| names_pr(&n.subject, p)))
+        .filter(|n| links_pr(&n.body, repo, number))
         .min_by_key(|n| n.at)
     {
         Some(n) => OldSide {
@@ -172,7 +197,8 @@ pub fn verdict(e: &EngineSide, o: &OldSide, now: OffsetDateTime) -> Option<Shado
         }
         (true, true) => Some(ShadowVerdict::Mismatch),
         (false, false) => Some(ShadowVerdict::Match),
-        (true, _) => (now >= e.first_seen + SHADOW_WINDOW).then_some(ShadowVerdict::EngineOnly),
+        (true, _) => (now >= e.acted_at.unwrap_or(e.first_seen) + SHADOW_WINDOW)
+            .then_some(ShadowVerdict::EngineOnly),
         (false, true) => {
             (now >= o.at.unwrap_or(e.first_seen) + SHADOW_WINDOW).then_some(ShadowVerdict::OldOnly)
         }
@@ -221,9 +247,25 @@ mod tests {
         }
     }
 
+    /// A note as the old poller writes it: the subject names the number, the body links
+    /// the PR in `acme/web`.
     fn note(subject: &str, at: OffsetDateTime) -> NoteSeen {
+        note_in("acme/web", subject, at)
+    }
+
+    fn note_in(repo: &str, subject: &str, at: OffsetDateTime) -> NoteSeen {
+        let number = subject
+            .rsplit('#')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>();
         NoteSeen {
             subject: subject.into(),
+            body: format!(
+                "{subject}: build\n\nChecks: https://github.com/{repo}/pull/{number}/checks"
+            ),
             at,
         }
     }
@@ -239,6 +281,7 @@ mod tests {
         .unwrap();
         let o = old_side(
             RuleId::CiNote,
+            "acme/web",
             7,
             &ReviewMarks::default(),
             &[note(
@@ -267,6 +310,7 @@ mod tests {
         .unwrap();
         let o = old_side(
             RuleId::CiNote,
+            "acme/web",
             7,
             &ReviewMarks::default(),
             &[],
@@ -292,6 +336,7 @@ mod tests {
         .unwrap();
         let o = old_side(
             RuleId::FindingsNote,
+            "acme/web",
             7,
             &ReviewMarks::default(),
             &[],
@@ -312,6 +357,7 @@ mod tests {
         let at = T0 + time::Duration::minutes(2);
         let o = old_side(
             RuleId::FindingsNote,
+            "acme/web",
             7,
             &ReviewMarks::default(),
             &[note("Changes requested on PR #7", at)],
@@ -350,7 +396,15 @@ mod tests {
             requested_head: Some("bbbbbbbb2".into()),
             ..ReviewMarks::default()
         };
-        let o = old_side(RuleId::ReviewRound, 7, &marks, &[], "bbbbbbbb2", T0);
+        let o = old_side(
+            RuleId::ReviewRound,
+            "acme/web",
+            7,
+            &marks,
+            &[],
+            "bbbbbbbb2",
+            T0,
+        );
         assert_eq!(o.reason, "requested a round for head bbbbbbb");
         assert_eq!(verdict(&e, &o, T0), Some(ShadowVerdict::Match));
         // Both acted with different kinds: a mismatch at once, keeping both kinds.
@@ -358,7 +412,15 @@ mod tests {
             wanted_head: Some("bbbbbbbb2".into()),
             ..ReviewMarks::default()
         };
-        let o = old_side(RuleId::ReviewRound, 7, &wanted, &[], "bbbbbbbb2", T0);
+        let o = old_side(
+            RuleId::ReviewRound,
+            "acme/web",
+            7,
+            &wanted,
+            &[],
+            "bbbbbbbb2",
+            T0,
+        );
         assert_eq!(o.kind, Some("note_review_wanted"));
         assert_eq!(e.kind.as_deref(), Some("request_review"));
         assert_eq!(verdict(&e, &o, T0), Some(ShadowVerdict::Mismatch));
@@ -372,6 +434,7 @@ mod tests {
     fn ci_subject_does_not_match_longer_number() {
         let o = old_side(
             RuleId::CiNote,
+            "acme/web",
             7,
             &ReviewMarks::default(),
             &[note("CI failing on PR #71", T0)],
@@ -382,6 +445,7 @@ mod tests {
         // A note before `since` belongs to an earlier head.
         let o = old_side(
             RuleId::CiNote,
+            "acme/web",
             7,
             &ReviewMarks::default(),
             &[note("CI failing on PR #7", T0 - time::Duration::hours(1))],
@@ -389,5 +453,111 @@ mod tests {
             T0,
         );
         assert!(!o.acted);
+    }
+
+    #[test]
+    fn note_for_same_number_in_another_repo_is_not_ours() {
+        // One task, two PRs numbered 7: acme/web#7 and acme/api#7. A CI note for web#7 does
+        // not stand for api#7.
+        let notes = [note_in("acme/web", "CI failing on PR #7 (1 of 2)", T0)];
+        let web = old_side(
+            RuleId::CiNote,
+            "acme/web",
+            7,
+            &ReviewMarks::default(),
+            &notes,
+            "bbbbbbbb2",
+            T0,
+        );
+        assert!(web.acted);
+        let api = old_side(
+            RuleId::CiNote,
+            "acme/api",
+            7,
+            &ReviewMarks::default(),
+            &notes,
+            "bbbbbbbb2",
+            T0,
+        );
+        assert!(!api.acted);
+        // Nor a findings note, nor a link to a longer number or a longer owner, and the repo
+        // is compared ignoring case.
+        let findings = [note_in("acme/web", "Changes requested on PR #7", T0)];
+        assert!(
+            !old_side(
+                RuleId::FindingsNote,
+                "acme/api",
+                7,
+                &ReviewMarks::default(),
+                &findings,
+                "bbbbbbbb2",
+                T0,
+            )
+            .acted
+        );
+        assert!(!links_pr(
+            "https://github.com/acme/api/pull/71",
+            "acme/api",
+            7
+        ));
+        assert!(!links_pr(
+            "https://github.com/xacme/api/pull/7",
+            "acme/api",
+            7
+        ));
+        assert!(links_pr(
+            "(https://github.com/Acme/API/pull/7)",
+            "acme/api",
+            7
+        ));
+        // The engine acted on api#7 and the old poller only noted web#7: engine-only.
+        let e = engine_side(&[row(
+            DecisionKind::Action,
+            Some("note_ci_failing"),
+            "CI failing",
+            T0,
+        )])
+        .unwrap();
+        assert_eq!(
+            verdict(&e, &api, T0 + SHADOW_WINDOW),
+            Some(ShadowVerdict::EngineOnly)
+        );
+    }
+
+    #[test]
+    fn engine_only_window_runs_from_first_action_not_first_skip() {
+        // Skipped at T0, acted at T0+20m: no engine-only before T0+20m+window.
+        let acted = T0 + time::Duration::minutes(20);
+        let e = engine_side(&[
+            row(DecisionKind::Skip, None, "CI is passing", T0),
+            row(
+                DecisionKind::Action,
+                Some("note_ci_failing"),
+                "CI failing",
+                acted,
+            ),
+        ])
+        .unwrap();
+        assert_eq!(e.first_seen, T0);
+        assert_eq!(e.acted_at, Some(acted));
+        let o = old_side(
+            RuleId::CiNote,
+            "acme/web",
+            7,
+            &ReviewMarks::default(),
+            &[],
+            "bbbbbbbb2",
+            e.first_seen - SHADOW_WINDOW,
+        );
+        assert!(!o.acted);
+        assert_eq!(verdict(&e, &o, acted), None);
+        assert_eq!(
+            verdict(&e, &o, acted + SHADOW_WINDOW - time::Duration::seconds(1)),
+            None
+        );
+        assert_eq!(
+            verdict(&e, &o, acted + SHADOW_WINDOW),
+            Some(ShadowVerdict::EngineOnly)
+        );
     }
 }

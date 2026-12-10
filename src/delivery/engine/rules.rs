@@ -196,6 +196,7 @@ impl RulePass {
             .filter_map(|m| {
                 m.subject.map(|subject| NoteSeen {
                     subject,
+                    body: m.body,
                     at: m.created_at,
                 })
             })
@@ -221,6 +222,7 @@ impl RulePass {
             };
             let o = old_side(
                 rule,
+                &f.pr.repo,
                 number,
                 &f.pr.review_marks,
                 &notes,

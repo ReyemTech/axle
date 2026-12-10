@@ -8,6 +8,7 @@ mod common;
 use std::sync::Arc;
 
 use axle::clock::TestClock;
+use axle::delivery::engine::compare::SHADOW_WINDOW;
 use axle::delivery::engine::decide::{Action, ActionKind, Decision, RuleId};
 use axle::delivery::engine::execute::{Executor, PrDecisions};
 use axle::delivery::engine::model::PrSnapshot;
@@ -272,14 +273,33 @@ fn pass(store: &Arc<dyn Store>, clock: &Arc<TestClock>) -> RulePass {
     )
 }
 
+/// A note as the old poller writes it: the subject names the PR by number, the body links
+/// the PR in `repo`.
 async fn old_note(store: &Arc<dyn Store>, task: TaskId, subject: &str, at: OffsetDateTime) {
+    old_note_in(store, task, "acme/web", subject, at).await;
+}
+
+async fn old_note_in(
+    store: &Arc<dyn Store>,
+    task: TaskId,
+    repo: &str,
+    subject: &str,
+    at: OffsetDateTime,
+) {
+    let number: String = subject
+        .rsplit('#')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
     let m = Message {
         id: MessageId::new(),
         project_id: None,
         from: Actor::Human,
         to: Address::Task(task),
         subject: Some(subject.into()),
-        body: "b".into(),
+        body: format!("{subject}: build\n\nChecks: https://github.com/{repo}/pull/{number}/checks"),
         importance: Importance::High,
         task_id: Some(task),
         reply_to: None,
@@ -365,6 +385,41 @@ store_matrix!(
                 .starts_with("noted \"CI failing on PR #9\"")
         );
         assert_eq!(store.shadow_diff_counts().await.unwrap().matches, 3);
+    }
+);
+
+store_matrix!(
+    pass_ignores_old_note_for_same_number_in_another_repo,
+    |store: Arc<dyn Store>| async move {
+        // The task's thread holds a CI note for acme/api#9, not for acme/web#9: it does not
+        // stand for the old poller noting this PR.
+        let clock = Arc::new(TestClock::new(T0));
+        let task = linked(&store, &clock).await;
+        store_snapshot(&store, &snapshot("failing")).await;
+        old_note_in(
+            &store,
+            task,
+            "acme/api",
+            "CI failing on PR #9",
+            T0 - Duration::minutes(2),
+        )
+        .await;
+        pass(&store, &clock).run().await;
+        let ci = |store: Arc<dyn Store>| async move {
+            store
+                .list_shadow_diffs(&ShadowDiffFilter {
+                    rule: Some("ci_note".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+        };
+        assert!(ci(store.clone()).await.is_empty());
+        clock.advance(SHADOW_WINDOW);
+        pass(&store, &clock).run().await;
+        let diffs = ci(store.clone()).await;
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].verdict, ShadowVerdict::EngineOnly);
     }
 );
 
