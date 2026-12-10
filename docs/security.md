@@ -288,6 +288,33 @@ Released and Deployed without an agent token.
 - `axl report` with an agent token can move stages too: the same trust as any agent on the
   server. Agents still cannot move stages through MCP.
 
+## Forge webhooks
+
+`POST /v1/forge/github/webhook` lets GitHub queue PR reads for the delivery engine without a
+token ([webhooks](delivery.md#webhooks)).
+
+- **Signature first.** `X-Hub-Signature-256` is HMAC-SHA256 of the exact bytes received,
+  under the App's webhook secret (`AXL_GITHUB_WEBHOOK_SECRET`, else the stored App's,
+  sealed under `AXL_SECRET_KEY`) or, with `?hook=`, the project's delivery-webhook secret.
+  It is compared in constant time. A missing or wrong signature is an empty `401`; nothing
+  in the body is read or trusted before it checks. Without a secret for the route the
+  answer is `404`, as for an unknown hook.
+- **What a delivery can do.** Only queue reads of repositories that projects already track,
+  and refresh the App's installation records from GitHub. It decides nothing, writes
+  nothing to GitHub and moves no task. A hook-verified delivery feeds only its own
+  project's repository.
+- **Replay.** GitHub signatures carry no timestamp. A delivery id is kept for
+  `AXL_ENGINE_LOG_RETENTION_DAYS` and is applied once per scope; it is recorded only after
+  its signature checks, so a forged request cannot use up a real delivery's id. A replayed
+  delivery can at most queue a read again.
+- **Scopes.** A delivery counts for a scope only when the sending installation is bound to
+  it; otherwise it is dropped and counted as `unbound`. An installation is bound only on a
+  single-scope server, or through the install callback with a valid signed `state`.
+- **Limits and logging.** Bodies over 2 MiB are refused (`413`), 600 requests a minute per
+  App or hook (`429`), both before the signature and not recorded. Health rows keep only
+  counts, event names and times; requests that fail the signature are counted under no
+  installation, so they cannot add rows. No secret, signature or body text is logged.
+
 ## Network
 
 Keep Axle private. Bind it to loopback, a VPN or tailnet address, or a private network, and

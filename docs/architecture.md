@@ -239,6 +239,15 @@ An embedder that serves several scopes from one process builds one `AppState` pe
   handle, and the **Merge PR** client (`ByPurpose`, only when a merge provider is given).
   `Poller::from_state` builds the scope's poller over the read provider. The binary calls
   `with_github` with `AXL_GITHUB_TOKEN` and `AXL_GITHUB_MERGE_TOKEN`.
+- **Forge webhooks.** One URL serves every scope. `AppState::with_forge_scopes` takes a
+  `http::forge::ForgeScopes`: `for_installation(forge, host, external_id)` returns the
+  scope states a verified delivery from that installation goes to (from the embedder's own
+  index), and `scope(id)` the state an install callback's signed `state` names. Each target
+  applies its own installation binding, dedupe, health record and enqueue. Without it the
+  receiving state is the only target; `with_scope_id` tells it which scope it serves, for
+  the install callback. A repository webhook's `?hook=` id routes like
+  `/hooks/delivery/{hook_id}` (`Storage::scope_of_key`). `service::forge_webhooks::run_prune`
+  prunes the webhook log; `ShadowEngine::reconcile_every` reads webhook health.
 - **Scheduling.** `AppState::tick_once` runs one pass of the wake, handoff and autonomy
   loops `axl serve` runs on timers. `WakeService::next_due` says when the wake loop next has
   timed work (a receiver lease or reservation end, a task lease expiry, a settled flush);
