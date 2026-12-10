@@ -2197,6 +2197,26 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn claim_engine_send(&self, c: &EngineSendClaim<'_>) -> StoreResult<SendClaim> {
+        self.timed("claim_engine_send", self.inner.claim_engine_send(c))
+            .await
+    }
+
+    async fn finish_engine_send(&self, f: &EngineSendFinish<'_>) -> StoreResult<bool> {
+        self.timed("finish_engine_send", self.inner.finish_engine_send(f))
+            .await
+    }
+
+    async fn seed_engine_send(&self, s: &EngineSendSeed<'_>) -> StoreResult<bool> {
+        self.timed("seed_engine_send", self.inner.seed_engine_send(s))
+            .await
+    }
+
+    async fn engine_send(&self, send_key: &str) -> StoreResult<Option<EngineSend>> {
+        self.timed("engine_send", self.inner.engine_send(send_key))
+            .await
+    }
+
     async fn upsert_shadow_diff(&self, d: &ShadowDiffWrite<'_>) -> StoreResult<ShadowDiff> {
         self.timed("upsert_shadow_diff", self.inner.upsert_shadow_diff(d))
             .await

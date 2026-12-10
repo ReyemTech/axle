@@ -564,6 +564,14 @@ pub async fn seed_later(raw: &RawDb) {
             ts(37),
             ts(37)
         ),
+        format!(
+            "INSERT INTO engine_sends (send_key, forge, host, repo_path, number, head_sha, \
+             rule, action_kind, state, attempts, reason, created_at, updated_at) VALUES \
+             ('ci_note:github.com/acme/web#12@def', 'github', 'github.com', 'acme/web', 12, \
+             'def', 'ci_note', 'note_ci_failing', 'sent', 1, 'noted', {}, {})",
+            ts(38),
+            ts(38)
+        ),
     ] {
         raw.execute(&s).await;
     }

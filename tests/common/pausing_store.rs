@@ -1998,6 +1998,26 @@ impl Store for PausingStore {
         self.inner.engine_marks(key).await
     }
 
+    async fn claim_engine_send(&self, c: &EngineSendClaim<'_>) -> StoreResult<SendClaim> {
+        self.before("claim_engine_send").await;
+        self.inner.claim_engine_send(c).await
+    }
+
+    async fn finish_engine_send(&self, f: &EngineSendFinish<'_>) -> StoreResult<bool> {
+        self.before("finish_engine_send").await;
+        self.inner.finish_engine_send(f).await
+    }
+
+    async fn seed_engine_send(&self, s: &EngineSendSeed<'_>) -> StoreResult<bool> {
+        self.before("seed_engine_send").await;
+        self.inner.seed_engine_send(s).await
+    }
+
+    async fn engine_send(&self, send_key: &str) -> StoreResult<Option<EngineSend>> {
+        self.before("engine_send").await;
+        self.inner.engine_send(send_key).await
+    }
+
     async fn upsert_shadow_diff(&self, d: &ShadowDiffWrite<'_>) -> StoreResult<ShadowDiff> {
         self.before("upsert_shadow_diff").await;
         self.inner.upsert_shadow_diff(d).await
