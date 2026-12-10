@@ -335,17 +335,25 @@ impl DeliveryService {
     }
 
     /// Completes `task`, whose open PRs are clean (the poller's clean completion).
-    pub async fn engine_complete_clean(&self, task: &Task) -> Result<Effect, DeliveryError> {
+    /// `decided` is each open PR's number and the head the clean decision read: the
+    /// completion is made only while Axle's PR rows show that same open set at those heads.
+    /// A push the rows saw but the decision's snapshot did not (or a PR opened, merged or
+    /// closed since) defers it: the decision is stale, and `complete_clean` reads the rows,
+    /// not the snapshot.
+    pub async fn engine_complete_clean(
+        &self,
+        task: &Task,
+        decided: &[(i64, &str)],
+    ) -> Result<Effect, DeliveryError> {
         let Some(task) = self.store.get_task(task.id).await? else {
             return Ok(Effect::Already("the task is gone".into()));
         };
-        let reads: Vec<(TaskPr, Option<super::auto_complete::Verdict>)> = self
-            .store
-            .task_prs(&[task.id])
-            .await?
-            .into_iter()
-            .map(|p| (p, None))
-            .collect();
+        let rows = self.store.task_prs(&[task.id]).await?;
+        if let Some(why) = stale_clean(&rows, decided) {
+            return Ok(Effect::Moved(why));
+        }
+        let reads: Vec<(TaskPr, Option<super::auto_complete::Verdict>)> =
+            rows.into_iter().map(|p| (p, None)).collect();
         Ok(match self.complete_clean(&task, &reads).await? {
             AutoOutcome::Completed(_) => Effect::Done("completed the clean task".into()),
             AutoOutcome::Missed => Effect::Moved("the task changed since it was read".into()),
@@ -530,6 +538,50 @@ impl DeliveryService {
         }
         Ok(())
     }
+}
+
+/// Why the clean decision `decided` (open PR number, head) no longer matches Axle's PR rows
+/// `rows`, or `None` when every open row is a decided PR at its decided head and every
+/// decided PR is an open row.
+fn stale_clean(rows: &[TaskPr], decided: &[(i64, &str)]) -> Option<String> {
+    let short = |h: &str| h[..h.len().min(7)].to_string();
+    let open: Vec<&TaskPr> = rows
+        .iter()
+        .filter(|p| p.state == crate::domain::PrState::Open)
+        .collect();
+    for p in &open {
+        let Some(n) = p.number else {
+            return Some(format!(
+                "an open PR of the task has no number yet ({})",
+                p.url
+            ));
+        };
+        let Some((_, want)) = decided.iter().find(|(d, _)| *d == n) else {
+            return Some(format!(
+                "PR #{n} is open in Axle's records but was not in the clean decision"
+            ));
+        };
+        let at = p.head_sha.as_deref().unwrap_or_default();
+        if !at.eq_ignore_ascii_case(want) {
+            return Some(format!(
+                "Axle's records show PR #{n} at {}, not at {}, the head the clean decision read",
+                if at.is_empty() {
+                    "no head".into()
+                } else {
+                    short(at)
+                },
+                short(want)
+            ));
+        }
+    }
+    for (n, _) in decided {
+        if !open.iter().any(|p| p.number == Some(*n)) {
+            return Some(format!(
+                "PR #{n} is no longer open in Axle's records since the clean decision"
+            ));
+        }
+    }
+    None
 }
 
 /// The id of the signal the engine logs when it moves `task` to `stage`: the same on every

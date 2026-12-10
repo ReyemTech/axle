@@ -81,8 +81,10 @@ pub enum ActionKind {
     NoteRetargetCommand { parent: i64, base: String },
     /// A note and a wake: the PR conflicts with its base (`parent`: an open stacked parent).
     NoteConflict { base: String, parent: Option<i64> },
-    /// Complete the task: every open PR of its stack is clean.
-    CompleteClean { prs: Vec<i64> },
+    /// Complete the task: every open PR of its stack is clean. `heads` is each PR's head
+    /// the decision read (same order as `prs`): the completion is made only while Axle's PR
+    /// rows show that same open set at those heads.
+    CompleteClean { prs: Vec<i64>, heads: Vec<String> },
     /// Complete the task: its stack merged into the default branch.
     CompleteMerged {
         number: i64,
@@ -174,7 +176,7 @@ impl ActionKind {
                 json!({ "parent": parent, "base": base })
             }
             Self::NoteConflict { base, parent } => json!({ "base": base, "parent": parent }),
-            Self::CompleteClean { prs } => json!({ "prs": prs }),
+            Self::CompleteClean { prs, heads } => json!({ "prs": prs, "heads": heads }),
             Self::CompleteMerged { number, merge_sha } => {
                 json!({ "number": number, "merge_sha": merge_sha })
             }

@@ -151,6 +151,7 @@ impl ServicePerformer {
                 | ActionKind::RequestReview { .. }
                 | ActionKind::NoteReviewWanted { .. }
                 | ActionKind::NoteReviewCap { .. }
+                | ActionKind::ReopenTask { .. }
         );
         if row_behind && head_bound {
             return Ok(Some(Effect::Moved(
@@ -203,7 +204,14 @@ impl ServicePerformer {
                 d.engine_conflict_note(task, pr, head, base, *parent, since)
                     .await?
             }
-            ActionKind::CompleteClean { .. } => d.engine_complete_clean(task).await?,
+            ActionKind::CompleteClean { prs, heads } => {
+                let decided: Vec<(i64, &str)> = prs
+                    .iter()
+                    .copied()
+                    .zip(heads.iter().map(String::as_str))
+                    .collect();
+                d.engine_complete_clean(task, &decided).await?
+            }
             ActionKind::CompleteMerged { number, merge_sha } => {
                 d.engine_complete_merged(task, pr, *number, merge_sha.as_deref())
                     .await?

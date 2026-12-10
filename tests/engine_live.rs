@@ -115,7 +115,10 @@ fn kind(rule: &str) -> ActionKind {
             base: "main".into(),
             parent: None,
         },
-        "auto_complete" => ActionKind::CompleteClean { prs: vec![9] },
+        "auto_complete" => ActionKind::CompleteClean {
+            prs: vec![9],
+            heads: vec!["aaaaaaaa1".into()],
+        },
         "stage_merged" => ActionKind::AdvanceMerged {
             sha: Some("abc".into()),
         },

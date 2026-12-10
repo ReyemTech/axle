@@ -233,10 +233,11 @@ store_matrix!(engine_effect_completes_and_reopens, |store: Arc<
 >| async move {
     let f = fx(store).await;
     let t = f.task().await;
-    let e = f.delivery.engine_complete_clean(&t).await.unwrap();
+    let at = [(9, "aaaaaaaa1")];
+    let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
     assert!(matches!(e, Effect::Done(_)), "{e:?}");
     assert_eq!(f.task().await.status, TaskStatus::Delivering);
-    let e = f.delivery.engine_complete_clean(&t).await.unwrap();
+    let e = f.delivery.engine_complete_clean(&t, &at).await.unwrap();
     assert!(
         !matches!(e, Effect::Done(_)),
         "a delivering task is not completed twice: {e:?}"
@@ -436,3 +437,145 @@ store_matrix!(engine_effect_no_write_credential_is_named, |store: Arc<
     assert_eq!(f.notes("CI failing on PR #9").await, 0);
     let _ = f.clock.now();
 });
+
+/// Stores `snap` as the engine's snapshot of PR #9, taken now.
+async fn store_snapshot(f: &Fx, snap: &PrSnapshot) {
+    let k = snap.key();
+    let json = snap.to_json();
+    let state = snap.change.state.as_str();
+    f.store
+        .upsert_pr_snapshot(&axle::store::SnapshotWrite {
+            key: &k,
+            head_sha: &snap.change.head_sha,
+            base_sha: "base",
+            state,
+            draft: false,
+            ci: snap.checks.rollup.as_str(),
+            merge_state: "clean",
+            patch_hash: None,
+            snapshot: &json,
+            credential: "env:AXL_GITHUB_TOKEN",
+            taken_at: f.clock.now(),
+        })
+        .await
+        .unwrap();
+}
+
+/// A live rule pass with `rules` on the engine, performing through the delivery service.
+async fn live_pass(f: &Fx, rules: &[&str]) -> axle::delivery::engine::rules::RulePass {
+    use axle::delivery::engine::owners::Cutover;
+    use axle::delivery::engine::review::Codex;
+    use axle::delivery::engine::rules::RulePass;
+    let map: serde_json::Map<String, serde_json::Value> = rules
+        .iter()
+        .map(|r| (r.to_string(), serde_json::json!("engine")))
+        .collect();
+    axle::service::settings::set(
+        &*f.store,
+        f.clock.now(),
+        axle::settings::SettingScope::Project(f.task().await.project_id),
+        "delivery.engine_rules",
+        &serde_json::Value::Object(map),
+    )
+    .await
+    .unwrap();
+    let cutover = Arc::new(Cutover::new(false));
+    cutover.set_engine_running(true);
+    let performer = Arc::new(ServicePerformer::new(
+        f.delivery.clone(),
+        None,
+        Arc::new(ActionHandlers::new()),
+    ));
+    let log: axle::delivery::github::poller::LogSink = Arc::new(|_| {});
+    RulePass::new(
+        f.store.clone(),
+        f.clock.clone(),
+        "github.com".into(),
+        None,
+        Arc::new(Codex),
+        log,
+    )
+    .with_live(cutover, performer, Duration::ZERO)
+}
+
+/// PR #9 open at `head`, CI passing, approved on `head` by a reviewer.
+fn clean_at(head: &str) -> PrSnapshot {
+    let mut s = snapshot();
+    s.change.head_sha = head.into();
+    s.checks = serde_json::from_value(
+        serde_json::json!({"rollup": "passing", "complete": true, "items": []}),
+    )
+    .unwrap();
+    s.reviews = serde_json::from_value(serde_json::json!({"items": [{
+        "reviewer": {"login": "rev", "bot": false}, "access": "collaborator",
+        "verdict": "approved", "head_sha": head,
+        "submitted_at": "2026-12-09T08:30:00Z", "comments": 0
+    }]}))
+    .unwrap();
+    s
+}
+
+/// Moves Axle's row of PR #9 to `head`, as the poller does on a push.
+async fn row_at(f: &Fx, head: &str) {
+    f.store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web".into(),
+                number: 9,
+                state: axle::domain::PrState::Open,
+                title: "t".into(),
+                head_ref: "feat".into(),
+                head_sha: head.into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: Some("clean".into()),
+            },
+            f.clock.now(),
+        )
+        .await
+        .unwrap();
+}
+
+store_matrix!(
+    engine_clean_completion_waits_for_the_rows_head,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let pass = live_pass(&f, &["auto_complete"]).await;
+        // The engine's snapshot still shows head A clean; the poller already saw a push to B.
+        store_snapshot(&f, &clean_at("aaaaaaaa1")).await;
+        row_at(&f, "bbbbbbbb2").await;
+        pass.run().await;
+        assert_eq!(
+            f.task().await.status,
+            TaskStatus::Claimed,
+            "a clean verdict on head A does not complete a task whose PR moved to B"
+        );
+        let rows = f
+            .store
+            .list_engine_actions(&axle::store::EngineActionFilter {
+                rule: Some("auto_complete".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            rows.iter().any(|r| r.reason.contains("not at aaaaaaa")),
+            "{rows:?}"
+        );
+        // Nor does a decision whose open set is not the rows' set.
+        let t = f.task().await;
+        let e = f
+            .delivery
+            .engine_complete_clean(&t, &[(9, "bbbbbbbb2"), (10, "cccccccc3")])
+            .await
+            .unwrap();
+        assert!(matches!(e, Effect::Moved(_)), "{e:?}");
+        // The snapshot catches up at B, clean there: the next pass completes as usual.
+        f.clock.advance(Duration::minutes(2));
+        store_snapshot(&f, &clean_at("bbbbbbbb2")).await;
+        pass.run().await;
+        assert_eq!(f.task().await.status, TaskStatus::Delivering);
+    }
+);
