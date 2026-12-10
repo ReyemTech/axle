@@ -713,6 +713,11 @@ created the App, the CLI saves them to `~/.axl/github-app-<id>.env` (readable on
 and says how to go on: set them on the server as env vars, or delete the App on GitHub and
 run the command again. Delete the file once they are stored.
 
+Until the server can store the App's OAuth client (its install callback needs it; this
+arrives with the delivery engine's webhook step), the CLI saves the client ID and secret
+to `~/.axl/github-app-<id>-oauth.env` the same way and says so: set them on the server as
+`AXL_GITHUB_APP_CLIENT_ID` and `AXL_GITHUB_APP_CLIENT_SECRET`.
+
 The webhook URL is `AXL_PUBLIC_URL` (when set on the server), else the server URL the CLI
 uses, plus `/v1/forge/github/webhook`; `--webhook-url` replaces it. A `localhost` or
 `127.x` URL is sent inactive, with a warning, since GitHub cannot reach it. GitHub App

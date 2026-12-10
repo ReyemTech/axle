@@ -717,6 +717,28 @@ async fn app_create_stores_and_opens_install() {
         !text.contains("BEGIN RSA"),
         "the key is not printed: {text}"
     );
+    assert!(
+        !text.contains("cs_fromgithub"),
+        "the client secret is not printed: {text}"
+    );
+    // Until DE 5/8's OAuth storage lands, the server does not keep the OAuth client, so the
+    // CLI says so and keeps it owner-only on this machine instead of dropping it.
+    assert!(
+        text.contains("cannot store the App's OAuth client yet"),
+        "{text}"
+    );
+    let oauth = home.path().join(".axl/github-app-4242-oauth.env");
+    assert!(text.contains(&oauth.display().to_string()), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(&oauth).unwrap(),
+        "AXL_GITHUB_APP_CLIENT_ID=Iv1.client42\nAXL_GITHUB_APP_CLIENT_SECRET=cs_fromgithub\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&oauth).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
     // The conversion went to the stub, unauthenticated; the App row is on the server.
     let conv = s
         .stub
@@ -766,6 +788,14 @@ async fn app_create_print_writes_env_lines() {
     );
     assert!(
         text.contains("AXL_GITHUB_WEBHOOK_SECRET=whsec_fromgithub\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("AXL_GITHUB_APP_CLIENT_ID=Iv1.client42\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("AXL_GITHUB_APP_CLIENT_SECRET=cs_fromgithub\n"),
         "{text}"
     );
     assert!(!text.contains("starts inactive"), "{text}");
