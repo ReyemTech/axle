@@ -1,6 +1,6 @@
 //! `findings_note`: open review feedback → a note in the task's thread and a wake. The
 //! feedback is the unresolved threads still on the diff that the PR's author did not open,
-//! plus change requests by anyone but the author. The idempotency key fingerprints the set,
+//! plus change requests on the head by anyone but the author (each reviewer's newest review). The idempotency key fingerprints the set,
 //! so a new comment is a new decision and the same set is the same one.
 
 use super::{Action, ActionKind, Decision, RuleId, fingerprint, pr_label};
@@ -18,19 +18,31 @@ pub fn rule(s: &PrSnapshot) -> Decision {
         .filter(|c| c.author.as_ref().is_some_and(|a| not_author(&a.login)))
         .map(|c| format!("thread:{}", c.id))
         .collect();
-    let requests: Vec<String> = s
-        .reviews
-        .items
-        .iter()
-        .filter(|r| r.verdict == Verdict::ChangesRequested && not_author(&r.reviewer.login))
-        .map(|r| {
-            format!(
-                "changes:{}@{}",
-                r.reviewer.login,
-                r.head_sha.as_deref().unwrap_or("")
-            )
-        })
-        .collect();
+    let requests: Vec<String> =
+        s.reviews
+            .items
+            .iter()
+            .filter(|r| r.verdict == Verdict::ChangesRequested && not_author(&r.reviewer.login))
+            // Only a change request on the head, and the reviewer's newest review: one left on an
+            // earlier head, or followed by a later review, was answered.
+            .filter(|r| {
+                r.head_sha
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&s.change.head_sha))
+            })
+            .filter(|r| {
+                !s.reviews.items.iter().any(|o| {
+                    o.reviewer.login == r.reviewer.login && o.submitted_at > r.submitted_at
+                })
+            })
+            .map(|r| {
+                format!(
+                    "changes:{}@{}",
+                    r.reviewer.login,
+                    r.head_sha.as_deref().unwrap_or("")
+                )
+            })
+            .collect();
     if threads.is_empty() && requests.is_empty() {
         let settled = s.threads.items.len();
         return Decision::skip(
@@ -142,5 +154,34 @@ mod tests {
                 changes_requested: true
             }
         ));
+    }
+
+    #[test]
+    fn findings_note_drops_answered_change_requests() {
+        let mut s = snapshot("bbbbbbbb2");
+        let mut old = review(
+            person("rev", false),
+            "aaaaaaaa1",
+            None,
+            datetime!(2026-12-09 10:00 UTC),
+        );
+        old.verdict = Verdict::ChangesRequested;
+        s.reviews.items.push(old.clone());
+        // On an earlier head: answered by the push.
+        assert!(matches!(rule(&s), Decision::Skip { .. }));
+        // On the head, but followed by a newer review from the same reviewer.
+        let mut here = old.clone();
+        here.head_sha = Some("bbbbbbbb2".into());
+        let mut later = review(
+            person("rev", false),
+            "bbbbbbbb2",
+            Some(0),
+            datetime!(2026-12-09 11:00 UTC),
+        );
+        later.verdict = Verdict::Approved;
+        s.reviews.items = vec![here.clone(), later];
+        assert!(matches!(rule(&s), Decision::Skip { .. }));
+        s.reviews.items = vec![here];
+        assert!(matches!(rule(&s), Decision::Act(_)));
     }
 }
