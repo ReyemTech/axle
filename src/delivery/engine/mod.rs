@@ -8,6 +8,7 @@ pub mod hints;
 pub mod model;
 pub mod observe;
 pub mod queue;
+pub mod review;
 pub mod shadow;
 pub mod webhook;
 
