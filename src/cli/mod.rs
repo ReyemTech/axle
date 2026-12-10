@@ -7,6 +7,7 @@ pub mod db;
 pub mod flow;
 pub mod gemini;
 pub mod git_guard;
+pub mod github;
 pub mod host;
 pub mod install;
 pub mod login;

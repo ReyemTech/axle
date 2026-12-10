@@ -1,0 +1,174 @@
+//! `axl github`: connect the server to GitHub (`docs/cli.md`, DE 6/8).
+//!
+//! - `axl github app create`: register a GitHub App from a manifest ([`app`]);
+//! - `axl github token [--merge]`: store a checked fine-grained token ([`token`]);
+//! - `axl github status`: which credential serves each repo ([`status`]);
+//! - `axl github revoke <id>`: revoke a stored credential.
+//!
+//! Every command acts as the owner on the current server's `/v1/admin/github*` routes:
+//! with `AXL_ADMIN_SECRET`, else a `github` owner grant approved in the browser. The server
+//! makes every GitHub call that needs a credential; the CLI talks to GitHub only to exchange
+//! the App manifest code, and opens GitHub pages in the browser.
+
+pub mod status;
+
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::host::{Credential, GrantAsk, HostHooks, owner_credential_with, server_error};
+use crate::client::{AxlDir, ClientError, resolve_host, resolve_server_url};
+
+pub use status::{StatusArgs, render_status, revoke, status};
+
+const GITHUB_ASK: GrantAsk = GrantAsk {
+    purpose: "github",
+    what: "these GitHub credential changes",
+    rerun: "the axl github command",
+    noun: "request",
+};
+
+/// What the `axl github` commands take from the process, so tests can stand in for each.
+pub trait GithubHooks: HostHooks {
+    /// Opens `url` in the browser (nothing with `no_browser`; the command prints it).
+    fn open_url(&self, url: &str, no_browser: bool);
+    /// Whether a person can answer a prompt (stdin and stderr are terminals).
+    fn terminal(&self) -> bool;
+    /// Reads a secret without echoing it.
+    fn read_secret(&self, question: &str) -> io::Result<String>;
+    /// Reads all of stdin (`--token-stdin`).
+    fn read_stdin(&self) -> io::Result<String>;
+    /// How long `axl github app create` waits for GitHub's redirect.
+    fn callback_wait(&self) -> Duration {
+        Duration::from_secs(10 * 60)
+    }
+}
+
+/// The real process: `AXL_ADMIN_SECRET`, the browser, the terminal and stdin.
+pub struct SystemGithubHooks;
+
+impl HostHooks for SystemGithubHooks {
+    fn admin_secret(&self) -> Option<String> {
+        super::host::SystemHostHooks.admin_secret()
+    }
+
+    fn approve(&self, verify_url: &str, user_code: &str, no_browser: bool) {
+        super::host::SystemHostHooks.approve(verify_url, user_code, no_browser)
+    }
+}
+
+impl GithubHooks for SystemGithubHooks {
+    fn open_url(&self, url: &str, no_browser: bool) {
+        let web = url.to_ascii_lowercase();
+        if !no_browser && (web.starts_with("http://") || web.starts_with("https://")) {
+            super::login::open_browser(url);
+        }
+    }
+
+    fn terminal(&self) -> bool {
+        io::stdin().is_terminal() && io::stderr().is_terminal()
+    }
+
+    fn read_secret(&self, question: &str) -> io::Result<String> {
+        let _ = super::prompt::interactive_prompt();
+        cliclack::password(question).mask('•').interact()
+    }
+
+    fn read_stdin(&self) -> io::Result<String> {
+        let mut buf = String::new();
+        io::stdin().take(64 * 1024).read_to_string(&mut buf)?;
+        Ok(buf)
+    }
+}
+
+/// Where the `axl github` commands write and whom they ask.
+pub struct GithubEnv<'a> {
+    pub home: PathBuf,
+    /// The server to use instead of the configured one (`AXL_SERVER_URL`, tests).
+    pub server_url: Option<String>,
+    pub out: &'a mut dyn Write,
+    pub hooks: &'a dyn GithubHooks,
+}
+
+fn usage(msg: impl Into<String>) -> ClientError {
+    ClientError::Usage(msg.into())
+}
+
+/// The current server, as the owner.
+pub struct OwnerClient {
+    http: reqwest::Client,
+    base: String,
+    cred: Credential,
+}
+
+impl OwnerClient {
+    /// Resolves the server and gets the owner credential (the admin secret, or a `github`
+    /// grant the user approves in the browser).
+    pub async fn connect(env: &mut GithubEnv<'_>, no_browser: bool) -> Result<Self, ClientError> {
+        let dir = AxlDir::new(&env.home);
+        let base = resolve_server_url(env.server_url.as_deref(), &dir)
+            .trim_end_matches('/')
+            .to_string();
+        let (host, _) = resolve_host(None, Some(&dir));
+        let http = super::host::http()?;
+        let hooks: &dyn HostHooks = env.hooks;
+        let cred =
+            owner_credential_with(env.out, hooks, &http, &base, &host, no_browser, &GITHUB_ASK)
+                .await?;
+        Ok(Self { http, base, cred })
+    }
+
+    /// The server's base URL, e.g. `http://127.0.0.1:7420`.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        let url = format!("{}{path}", self.base);
+        let mut req = self.http.request(method, &url);
+        req = match &self.cred {
+            Credential::Grant(g) => req.bearer_auth(g),
+            Credential::Secret(s) => req.header(crate::http::admin::SECRET_HEADER, s),
+        };
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let res = req
+            .send()
+            .await
+            .map_err(|e| ClientError::Http(format!("cannot reach {}: {e}", self.base)))?;
+        crate::version::notice_once(&self.base, res.headers());
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or(Value::Null);
+        if status.is_success() {
+            Ok(body)
+        } else {
+            Err(server_error(status, &body))
+        }
+    }
+
+    pub async fn get(&self, path: &str) -> Result<Value, ClientError> {
+        self.send(reqwest::Method::GET, path, None).await
+    }
+
+    pub async fn post(&self, path: &str, body: &Value) -> Result<Value, ClientError> {
+        self.send(reqwest::Method::POST, path, Some(body)).await
+    }
+
+    pub async fn delete(&self, path: &str) -> Result<Value, ClientError> {
+        self.send(reqwest::Method::DELETE, path, None).await
+    }
+}
+
+/// Decodes a route's answer into `T`, naming the route when it does not fit.
+fn decode<T: serde::de::DeserializeOwned>(what: &str, v: Value) -> Result<T, ClientError> {
+    serde_json::from_value(v)
+        .map_err(|e| ClientError::Server(format!("unexpected answer from {what}: {e}")))
+}

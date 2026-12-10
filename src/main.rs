@@ -261,6 +261,12 @@ enum Command {
         #[command(subcommand)]
         command: ProjectCommand,
     },
+    /// Connect the server to GitHub as the owner: create a GitHub App, store a token, see
+    /// which credential serves each repository
+    Github {
+        #[command(subcommand)]
+        command: GithubCommand,
+    },
     /// Manage agent bearer tokens (needs DATABASE_URL)
     Token {
         #[command(subcommand)]
@@ -452,6 +458,27 @@ enum ServiceCommand {
     Status,
     /// Print the end of ~/.axl/logs/axl.log
     Logs,
+}
+
+#[derive(Subcommand)]
+enum GithubCommand {
+    /// Per project repository: which credential reads and which writes, the permissions it
+    /// lacks, its rate limit, webhook health and the last observe
+    Status {
+        /// Print the server's answer as JSON
+        #[arg(long)]
+        json: bool,
+        /// Print the owner-approval URL instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Revoke a stored GitHub credential by id (see `axl github status`)
+    Revoke {
+        id: uuid::Uuid,
+        /// Print the owner-approval URL instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -652,6 +679,7 @@ async fn main() -> ExitCode {
         Command::Migrate => migrate().await,
         Command::Db { command } => db(command).await,
         Command::Token { command } => token(command).await,
+        Command::Github { command } => github(command).await,
         Command::Project { command } => project(command),
         Command::Server { command } => server_cmd(command),
         Command::Scope { command } => scope_cmd(command).await,
@@ -1188,6 +1216,36 @@ async fn db(command: DbCommand) -> CliResult {
             Ok(())
         }
     }
+}
+
+async fn github(command: GithubCommand) -> CliResult {
+    use axle::cli::github::{GithubEnv, StatusArgs, SystemGithubHooks};
+    let home = home_dir()?;
+    let mut stdout = std::io::stdout();
+    let mut env = GithubEnv {
+        home,
+        server_url: std::env::var("AXL_SERVER_URL").ok(),
+        out: &mut stdout,
+        hooks: &SystemGithubHooks,
+    };
+    match command {
+        GithubCommand::Status { json, no_browser } => {
+            axle::cli::github::status(
+                &mut env,
+                StatusArgs {
+                    json,
+                    no_browser,
+                    table: !json && axle::cli::ui::stdout_is_tty(),
+                    color: !json && axle::cli::ui::stdout_color(),
+                },
+            )
+            .await?;
+        }
+        GithubCommand::Revoke { id, no_browser } => {
+            axle::cli::github::revoke(&mut env, id, no_browser).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn host(command: HostCommand) -> CliResult {
