@@ -8,6 +8,7 @@ pub mod model;
 pub mod observe;
 pub mod queue;
 pub mod shadow;
+pub mod webhook;
 
 pub use forge::{Forge, ObserveError};
 pub use model::{ForgeRepo, PrSnapshot};
