@@ -124,6 +124,21 @@ impl PollerHandle {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Whether the delivery engine listens (the shadow is running).
+    pub fn engine_listening(&self) -> bool {
+        self.0
+            .engine_listening
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Wakes the engine's loop, and only it: the old poller is not nudged. A no-op while the
+    /// engine does not listen. Webhooks call it after enqueueing their work in the store.
+    pub fn wake_engine(&self) {
+        if self.engine_listening() {
+            self.0.engine_wake.notify_one();
+        }
+    }
+
     /// The repos nudged since the last call, for the engine.
     pub fn take_engine_nudges(&self) -> Vec<RepoRef> {
         std::mem::take(&mut *self.0.engine_nudged.lock().expect("engine nudge lock"))
@@ -3371,6 +3386,24 @@ fn finding_turn(ids: &[i64], cursor: Option<i64>) -> Vec<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn wake_engine_leaves_poller_nudges_empty() {
+        let h = PollerHandle::new();
+        // Not listening: nothing happens.
+        h.wake_engine();
+        assert!(!h.engine_listening());
+        h.listen_engine();
+        assert!(h.engine_listening());
+        h.wake_engine();
+        // The engine's wait resolves at once (the notify was stored)…
+        tokio::time::timeout(std::time::Duration::from_secs(1), h.engine_nudged())
+            .await
+            .expect("engine woken");
+        // …and neither the old poller's nor the engine's nudge set gained a repo.
+        assert!(h.take_nudged().is_empty());
+        assert!(h.take_engine_nudges().is_empty());
+    }
 
     #[test]
     fn a_carried_verdict_counts_only_while_unchanged_and_recent() {

@@ -4,6 +4,7 @@
 
 pub mod forge;
 pub mod github;
+pub mod hints;
 pub mod model;
 pub mod observe;
 pub mod queue;
