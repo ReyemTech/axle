@@ -17,7 +17,9 @@ use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::compare::{NoteSeen, OldEvidence, links_pr, names_pr, old_side};
+use super::compare::{
+    NoteSeen, OldEvidence, links_pr, names_head, names_pr, old_side, payload_repo_is,
+};
 use super::decide::findings_note;
 use super::decide::marks::{AT, PATCH_HASH, REQUESTED_HEAD, REVIEWED_COMMITS, REVIEWED_HEAD};
 use super::decide::{Action, ActionKind, Decision};
@@ -165,7 +167,8 @@ fn done_with(a: &Action, b: &BackfillPr<'_>, ev: &OldEvidence<'_>) -> Option<Str
         ev.notes
             .iter()
             .filter(|n| n.at >= at)
-            .filter(|n| !linked || links_pr(&n.body, repo, number))
+            // A CI or feedback note also names the head it was written for.
+            .filter(|n| !linked || (links_pr(&n.body, repo, number) && names_head(&n.body, head)))
             .find(|n| prefixes.iter().any(|p| names_pr(&n.subject, p)))
             .map(|n| format!("the old poller noted \"{}\"", n.subject))
     };
@@ -205,6 +208,7 @@ fn done_with(a: &Action, b: &BackfillPr<'_>, ev: &OldEvidence<'_>) -> Option<Str
                 e.payload.as_ref().is_some_and(|p| {
                     p["conflicting"] == true
                         && p["number"].as_i64() == Some(number)
+                        && payload_repo_is(p, repo)
                         && p["head_sha"].as_str() == Some(head)
                 })
             })

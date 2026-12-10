@@ -330,7 +330,7 @@ impl DeliveryService {
             }
             None => false,
         };
-        self.notify_retarget(task, number, parent, base, !patched, &guidance)
+        self.notify_retarget(task, number, parent, base, !patched, &guidance, &pr.url)
             .await?;
         Ok(Effect::Done(if patched {
             format!("retargeted PR #{number} onto `{base}`")

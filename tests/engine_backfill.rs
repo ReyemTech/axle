@@ -167,7 +167,9 @@ fn note(subject: &str, at: OffsetDateTime) -> NoteSeen {
 fn note_in(repo: &str, subject: &str, at: OffsetDateTime) -> NoteSeen {
     NoteSeen {
         subject: subject.into(),
-        body: format!("{subject}: build\n\nChecks: https://github.com/{repo}/pull/9/checks"),
+        body: format!(
+            "{subject}: build\n\nChecks: https://github.com/{repo}/pull/9/checks\n\nHead: {HEAD}"
+        ),
         at,
     }
 }

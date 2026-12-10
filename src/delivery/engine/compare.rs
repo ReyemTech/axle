@@ -135,7 +135,7 @@ pub(crate) fn links_pr(body: &str, repo: &str, number: i64) -> bool {
 }
 
 /// `body` names commit `head` (the CI note's `Head:` line, full SHA, ignoring ASCII case).
-fn names_head(body: &str, head: &str) -> bool {
+pub(crate) fn names_head(body: &str, head: &str) -> bool {
     let want = format!("head: {}", head.to_ascii_lowercase());
     body.to_ascii_lowercase().lines().any(|l| l.trim() == want)
 }
