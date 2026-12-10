@@ -204,6 +204,21 @@ other PR. The queue merges into `main` as a normal push, so `release-plz.yml` ta
 before. Rust builds share a cache saved from `main`; the smoke test builds its image with a
 GitHub Actions layer cache.
 
+### Static analysis
+
+`codeql.yml` analyzes Rust and GitHub Actions workflow files on pull requests, merge-queue
+checks, pushes to `main`, and weekly. Rust uses CodeQL's `none` build mode, which avoids a
+full project build; its extractor can still compile and run `build.rs` files and compile
+macro code. Pull requests from another repository use a read-only analysis job with no
+secrets or write permissions, and that job does not upload SARIF. Trusted runs upload SARIF
+to code scanning.
+
+`zizmor.yml` audits the repository's GitHub Actions workflows on the same events. Trusted
+runs upload SARIF to code scanning. Pull requests from forks and other repositories use a
+separate read-only audit that reports workflow annotations instead; that job has no
+`security-events: write` permission and does not upload SARIF. Both workflows pin their
+Actions to full commit SHAs and keep the upstream version in a comment.
+
 ## One-time owner setup
 
 - [ ] Create a fine-grained PAT for release-plz: resource owner **ReyemTech**, repository
