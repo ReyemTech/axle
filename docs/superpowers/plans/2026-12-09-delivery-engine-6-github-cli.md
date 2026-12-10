@@ -85,10 +85,15 @@ store route to this step.
 6. **The webhook URL** in the manifest is `AXL_PUBLIC_URL` (when set) else the server URL the
    CLI uses, plus `/v1/forge/github/webhook`; `--webhook-url` overrides it. A loopback URL is
    sent with `active: false` and a warning, since GitHub cannot reach it.
-7. **The manifest has no `setup_url`.** The install callback (DE 5/8) binds installations
-   through signed state on hosted servers; `axl serve` binds every installation (Auto), and
-   the store route runs `sync_installations` right after storing the App, so installing it
-   afterwards is picked up at the next hourly sync or by `axl github status`'s sync.
+7. **The manifest carries DE 5/8's install callback** (coordinator note, from PR #263's
+   P1 fix): `request_oauth_on_install: true`, `setup_url` and `callback_urls` set to
+   `<public URL>/v1/forge/github/install/callback`, `setup_on_update: true`. The
+   conversion's `client_id` and `client_secret` go to the server with the App (or are
+   printed as `AXL_GITHUB_APP_CLIENT_ID` / `AXL_GITHUB_APP_CLIENT_SECRET`). Until this
+   branch is restacked onto #263/#264, the admin route's `store_app_with_oauth` shim stores
+   the App only and answers `"oauth_stored": false`, and the CLI warns; after the restack
+   its body becomes one call to `ForgeCredentialService::store_app_with_oauth`. The store
+   route also runs `sync_installations` right after storing the App, and
    `GET /v1/admin/github/status` syncs installations first (15 s cap) when an App exists.
 8. **Webhook health shows "not set up"** until DE 5/8 records deliveries; the status JSON
    carries `"webhook": null`.

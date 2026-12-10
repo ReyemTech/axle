@@ -415,7 +415,10 @@ async fn admin_answers_never_hold_secrets() {
         s.owner(
             "POST",
             "/v1/admin/github/app",
-            Some(json!({ "app_id": "123", "private_key": pem, "webhook_secret": "whsec_HIDDEN" })),
+            Some(
+                json!({ "app_id": "123", "private_key": pem, "webhook_secret": "whsec_HIDDEN",
+                         "client_id": "Iv1.x", "client_secret": "cs_HIDDEN" }),
+            ),
         )
         .await
         .1,
@@ -430,6 +433,7 @@ async fn admin_answers_never_hold_secrets() {
             "ghp_SUPERSECRETtoken",
             "SUPERSECRET",
             "whsec_HIDDEN",
+            "cs_HIDDEN",
             &key_line,
             "sealed",
         ] {

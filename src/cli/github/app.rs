@@ -28,6 +28,9 @@ use crate::client::ClientError;
 use crate::delivery::github::permissions::{APP_EVENTS, APP_PERMISSIONS, WORKFLOWS};
 use crate::service::forge_status::{GithubInfo, WEBHOOK_PATH};
 
+/// The server's install callback (DE 5/8), under its public URL.
+pub const INSTALL_CALLBACK_PATH: &str = "/v1/forge/github/install/callback";
+
 /// How long the manifest code exchange may take.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -74,6 +77,12 @@ pub fn manifest(
         "url": home_url,
         "hook_attributes": { "url": webhook_url, "active": webhook_active },
         "redirect_url": redirect_url,
+        // The install callback proves who installed through OAuth (DE 5/8), so GitHub sends
+        // the installer back to it with a code, on install and on every change.
+        "request_oauth_on_install": true,
+        "setup_url": format!("{}{INSTALL_CALLBACK_PATH}", home_url.trim_end_matches('/')),
+        "setup_on_update": true,
+        "callback_urls": [format!("{}{INSTALL_CALLBACK_PATH}", home_url.trim_end_matches('/'))],
         "public": false,
         "default_permissions": perms,
         "default_events": APP_EVENTS,
@@ -235,6 +244,11 @@ struct Conversion {
     #[serde(default)]
     webhook_secret: Option<String>,
     html_url: String,
+    /// The App's OAuth client, which the install callback uses to prove who installed.
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
 }
 
 async fn exchange(api_url: &str, code: &str) -> Result<Conversion, ClientError> {
@@ -355,6 +369,12 @@ pub async fn app_create(
         if let Some(s) = &app.webhook_secret {
             let _ = writeln!(env.out, "AXL_GITHUB_WEBHOOK_SECRET={s}");
         }
+        if let Some(id) = &app.client_id {
+            let _ = writeln!(env.out, "AXL_GITHUB_APP_CLIENT_ID={id}");
+        }
+        if let Some(secret) = &app.client_secret {
+            let _ = writeln!(env.out, "AXL_GITHUB_APP_CLIENT_SECRET={secret}");
+        }
         false
     } else {
         let spinner = f.spinner("Storing the App on the server");
@@ -365,6 +385,8 @@ pub async fn app_create(
                     "app_id": app_id,
                     "private_key": app.pem,
                     "webhook_secret": app.webhook_secret,
+                    "client_id": app.client_id,
+                    "client_secret": app.client_secret,
                 }),
             )
             .await;
@@ -386,6 +408,16 @@ pub async fn app_create(
                 app.slug
             ),
         );
+        if app.client_secret.is_some() && answer["oauth_stored"].as_bool() != Some(true) {
+            f.say(
+                env.out,
+                Level::Warning,
+                "This server cannot keep the App's OAuth client yet, which the install callback \
+                 needs: after upgrading it, generate a new client secret in the App's settings \
+                 and run axl github app create again, or set AXL_GITHUB_APP_CLIENT_ID and \
+                 AXL_GITHUB_APP_CLIENT_SECRET",
+            );
+        }
         if answer["env_app"].as_bool() == Some(true) {
             f.say(
                 env.out,

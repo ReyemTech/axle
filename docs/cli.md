@@ -694,13 +694,17 @@ unless you pass `--print`.
    GitHub's new-App form (yours, or the organization's with `--org`). The manifest holds
    the permissions (Metadata read, Contents and Pull requests read and write, Checks read,
    Commit statuses read and write, Deployments read; Workflows read and write with
-   `--workflows`), the webhook events and the webhook URL.
+   `--workflows`), the webhook events, the webhook URL, and the install callback
+   (`/v1/forge/github/install/callback` as setup URL and OAuth callback, with "request
+   user authorization during installation" and "redirect on update" on), through which the
+   server learns who installed the App.
 2. You click **Create** on GitHub. GitHub sends the browser back to the local page with a
    one-time code; a redirect that does not carry the request's own `state` is ignored.
 3. The CLI exchanges the code with GitHub for the App's ID, private key and webhook secret,
-   and sends them to the server, which stores them sealed and reads the App's
-   installations. With `--print` it prints them as `AXL_GITHUB_APP_ID=…`,
-   `AXL_GITHUB_APP_PRIVATE_KEY='…'` and `AXL_GITHUB_WEBHOOK_SECRET=…` instead, for your own
+   and its OAuth client ID and secret, and sends them to the server, which stores them
+   sealed and reads the App's installations. With `--print` it prints them as
+   `AXL_GITHUB_APP_ID=…`, `AXL_GITHUB_APP_PRIVATE_KEY='…'`, `AXL_GITHUB_WEBHOOK_SECRET=…`,
+   `AXL_GITHUB_APP_CLIENT_ID=…` and `AXL_GITHUB_APP_CLIENT_SECRET=…` instead, for your own
    secret store (Vault, a Kubernetes Secret), and stores nothing.
 4. It opens the App's **Install** page: install it on the repositories of your projects.
 

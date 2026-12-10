@@ -321,6 +321,31 @@ struct AppRequest {
     private_key: String,
     #[serde(default)]
     webhook_secret: Option<String>,
+    /// The App's OAuth client (from the manifest conversion), for the install callback.
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+/// Stores the App and, once the server can keep it, its OAuth client; answers whether the
+/// OAuth client was kept.
+///
+/// TODO(DE 5/8, PR #263): after the restack onto it, replace the body with
+/// `svc.store_app_with_oauth(app_id, private_key, webhook, oauth, by)`, where `oauth` is
+/// `Some(OAuthClient { client_id, client_secret })` when both are given, and answer `true`
+/// for it. Until then the OAuth client is not stored and the CLI says so.
+async fn store_app_with_oauth(
+    svc: &ForgeCredentialService,
+    app_id: String,
+    private_key: &str,
+    webhook: Option<String>,
+    oauth: Option<(String, SecretString)>,
+    by: &str,
+) -> Result<(crate::store::ForgeCredentialInfo, bool), ForgeCredentialError> {
+    let _ = oauth;
+    let info = svc.store_app(app_id, private_key, webhook, by).await?;
+    Ok((info, false))
 }
 
 async fn store_app(State(state): State<AppState>, Json(req): Json<AppRequest>) -> Response {
@@ -340,19 +365,27 @@ async fn store_app(State(state): State<AppState>, Json(req): Json<AppRequest>) -
         .webhook_secret
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let info = match svc
-        .store_app(req.app_id, &req.private_key, webhook, "owner")
-        .await
-    {
-        Ok(info) => info,
-        Err(e) => return service_error(e),
+    let oauth = match (req.client_id, req.client_secret) {
+        (Some(id), Some(secret)) if !id.trim().is_empty() && !secret.trim().is_empty() => Some((
+            id.trim().to_string(),
+            SecretString::from(secret.trim().to_string()),
+        )),
+        _ => None,
     };
+    let (info, oauth_stored) =
+        match store_app_with_oauth(&svc, req.app_id, &req.private_key, webhook, oauth, "owner")
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return service_error(e),
+        };
     let installations = sync(&svc).await;
     Json(json!({
         "credential": CredentialView::from(&info),
         "installations": installations,
         "restart": restart,
         "env_app": svc.resolver().env_app(),
+        "oauth_stored": oauth_stored,
     }))
     .into_response()
 }

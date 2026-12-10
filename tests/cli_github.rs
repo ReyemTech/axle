@@ -568,6 +568,16 @@ fn manifest_has_permissions_and_events() {
         .map(|e| e.as_str().unwrap())
         .collect();
     assert!(events.contains(&"pull_request") && events.contains(&"check_run"));
+    assert_eq!(m["request_oauth_on_install"], true);
+    assert_eq!(m["setup_on_update"], true);
+    assert_eq!(
+        m["setup_url"],
+        "https://axle.example.com/v1/forge/github/install/callback"
+    );
+    assert_eq!(
+        m["callback_urls"],
+        json!(["https://axle.example.com/v1/forge/github/install/callback"])
+    );
     let w = manifest("a", "u", "w", false, "r", true);
     assert_eq!(w["default_permissions"]["workflows"], "write");
 }
@@ -650,6 +660,7 @@ fn conversion(stub: &GithubStub) {
             201,
             json!({ "id": 4242, "slug": "axle-acme", "pem": common::app_key::test_pem(),
                     "webhook_secret": "whsec_fromgithub",
+                    "client_id": "Iv1.client42", "client_secret": "cs_fromgithub",
                     "html_url": "https://github.com/apps/axle-acme" }),
         )],
     );
