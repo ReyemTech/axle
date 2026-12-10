@@ -606,12 +606,12 @@ impl SqliteStore {
             "SELECT ",
             action_cols!(),
             " FROM (SELECT e.*, ROW_NUMBER() OVER (
-                        PARTITION BY e.number, e.rule
+                        PARTITION BY e.forge, e.host, e.repo_path, e.number, e.rule
                         ORDER BY e.last_seen_at DESC, e.id DESC) AS n_row
                       FROM engine_actions e
                      WHERE e.scope_id = ?1 AND e.task_id = ?2)
               WHERE n_row = 1
-              ORDER BY number, rule"
+              ORDER BY forge, host, repo_path, number, rule"
         ))
         .bind(in_scope)
         .bind(task.to_string())

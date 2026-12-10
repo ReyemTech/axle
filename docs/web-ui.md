@@ -562,7 +562,7 @@ The task page shows, top to bottom:
   several PRs mention the task's short id, each is listed with a **Link** button.
   [Merge queue state](delivery.md#merge-queue-state)
   While the [delivery engine](#engine) runs in shadow, **What Axle did and why** lists its
-  newest decision per PR and rule: the decision, its reason, the outcome (**not sent
+  newest decision per PR (`owner/name#number`) and rule: the decision, its reason, the outcome (**not sent
   (shadow)**) and when it was last seen. It is left out until the engine has decided anything
   for the task.
 - **Subtasks**: children with their status and progress; a subtask a release reached

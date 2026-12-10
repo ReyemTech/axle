@@ -571,11 +571,11 @@ impl PostgresStore {
         task: Uuid,
     ) -> StoreResult<Vec<EngineAction>> {
         let rows = sqlx::query(concat!(
-            "SELECT DISTINCT ON (number, rule) ",
+            "SELECT DISTINCT ON (forge, host, repo_path, number, rule) ",
             action_cols!(),
             " FROM engine_actions
               WHERE task_id = $1
-              ORDER BY number, rule, last_seen_at DESC, id DESC"
+              ORDER BY forge, host, repo_path, number, rule, last_seen_at DESC, id DESC"
         ))
         .bind(task)
         .fetch_all(&mut *self.db.read().await?)

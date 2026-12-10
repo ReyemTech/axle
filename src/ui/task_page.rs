@@ -748,7 +748,7 @@ impl EngineDecisionRow {
         use crate::delivery::engine::decide::RuleId;
         use crate::store::{ActionOutcome, DecisionKind};
         Self {
-            pr: format!("#{}", a.key.number),
+            pr: format!("{}#{}", a.key.repo_path, a.key.number),
             rule: RuleId::parse(&a.rule).map_or_else(|| a.rule.clone(), |r| r.label().to_string()),
             decision: match (a.decision, a.action_kind.as_deref()) {
                 (DecisionKind::Action, Some(kind)) => format!("Action: {kind}"),

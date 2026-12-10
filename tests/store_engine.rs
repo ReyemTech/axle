@@ -654,6 +654,34 @@ store_matrix!(latest_engine_actions_for_task_one_per_rule, |store: Arc<
 });
 
 store_matrix!(
+    latest_engine_actions_for_task_keeps_each_repo,
+    |store: Arc<dyn Store>| async move {
+        // Two PRs with the same number in different repositories are two entries.
+        let k1 = key(7);
+        let k2 = PrKey {
+            repo_path: "reyemtech/other".into(),
+            ..key(7)
+        };
+        let task = Uuid::now_v7();
+        let mut a = Act::new(&k1, "ci_note", "axle");
+        a.task = Some(task);
+        record(&store, &a, T0).await;
+        let mut b = Act::new(&k2, "ci_note", "other");
+        b.task = Some(task);
+        record(&store, &b, T0 + Duration::minutes(1)).await;
+        let rows = store.latest_engine_actions_for_task(task).await.unwrap();
+        let got: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|r| (r.key.repo_path.as_str(), r.reason.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [("reyemtech/axle", "axle"), ("reyemtech/other", "other")]
+        );
+    }
+);
+
+store_matrix!(
     record_engine_action_new_task_gets_its_own_row,
     |store: Arc<dyn Store>| async move {
         // The PR moves from task A to task B with the same head and decision: B gets a row of

@@ -380,6 +380,7 @@ async fn task_page_shows_what_axle_did_and_why() {
     let rows = select_texts(&page, "table.engine-decisions tbody tr");
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert!(rows[0].contains("CI note") && rows[0].contains("CI is passing on head aaaaaaa"));
+    assert!(rows[0].contains("acme/platform-infra#"), "{rows:?}");
     assert!(rows[1].contains("Action: request_review") && rows[1].contains("not sent (shadow)"));
     assert!(!text.contains("old reason"));
     assert!(!text.contains("someone else's"));
