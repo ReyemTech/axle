@@ -156,7 +156,7 @@ jobs:
         if: ${{ needs.changes.outputs.code == 'true' }}
       # Integration tests use CARGO_BIN_EXE_axl; export the same test-feature binary for smoke.
       - run: cargo build --locked --features pg-tests --bin axl
-        if: ${{ needs.changes.outputs.docker == 'true' }}
+        if: ${{ needs.changes.outputs.docker == 'true' && github.event_name == 'pull_request' }}
       - run: ls -l nextest.tar.zst
         if: ${{ needs.changes.outputs.code == 'true' }}
       - run: ls -l target/debug/axl
@@ -170,7 +170,7 @@ jobs:
           # The archive is already zstd-compressed.
           compression-level: 0
       - uses: actions/upload-artifact@v4
-        if: ${{ needs.changes.outputs.docker == 'true' }}
+        if: ${{ needs.changes.outputs.docker == 'true' && github.event_name == 'pull_request' }}
         with:
           name: smoke-binary
           path: target/debug/axl
@@ -254,7 +254,7 @@ jobs:
 
   smoke:
     needs: [changes, build-tests]
-    if: ${{ needs.changes.outputs.docker == 'true' }}
+    if: ${{ needs.changes.outputs.docker == 'true' && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -282,8 +282,13 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          load: true
+          tags: axle-production:ci
           cache-from: type=gha,scope=production
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=production' || '' }}
+      - run: bash tests/smoke.sh
+        env:
+          AXL_SMOKE_IMAGE: axle-production:ci
 
   # cargo-deny (deny.toml): advisories, licenses, bans and sources, on pull requests that
   # change Cargo.toml, Cargo.lock or deny.toml (see `deps` above).

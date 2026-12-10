@@ -135,9 +135,9 @@ rules, so renaming or sharding a job never leaves a required check waiting.
 | Pull request | Affected test binaries plus unit tests; PR-scoped Rust cache | No | If the chart changed | Smoke from the compiled `axl` binary when code or image paths change; no full image build | If `Cargo.toml`, `Cargo.lock` or `deny.toml` changed | CodeQL for Rust/build/workflow paths; zizmor for `.github/**`; both skip release-plz PRs |
 | Pull request, docs only | Nothing (`ci-ok` passes) | No | No | No | No | No |
 | Pull request labelled `ci:full` | Everything | No | Yes | Smoke from the compiled `axl`; no full image build | Yes | The same path filters apply |
-| Merge queue | Everything | Yes | Yes | Smoke plus full production image build | No | No merge-queue scan |
-| Push to `main` | Everything | Yes | Yes | Smoke plus full production image build | No | Unfiltered push scans |
-| Nightly CI | Everything | Yes | Yes | Smoke plus full production image build | No | Weekly schedules run unfiltered |
+| Merge queue | Everything | Yes | Yes | Full production image build and smoke against that image | No | No merge-queue scan |
+| Push to `main` | Everything | Yes | Yes | Full production image build and smoke against that image | No | Unfiltered push scans |
+| Nightly CI | Everything | Yes | Yes | Full production image build and smoke against that image | No | Weekly schedules run unfiltered |
 
 The merge queue, `main` and nightly CI skip cargo-deny so a new advisory never blocks
 unrelated work; `cargo-deny-advisories.yml` checks advisories daily and opens an issue when
