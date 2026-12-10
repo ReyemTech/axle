@@ -2014,11 +2014,13 @@ impl Store for PausingStore {
 
     async fn record_engine_observation(&self, o: &NewEngineObservation<'_>) -> StoreResult<()> {
         self.before("record_engine_observation").await;
+        self.maybe_fail("record_engine_observation")?;
         self.inner.record_engine_observation(o).await
     }
 
     async fn latest_engine_observations(&self) -> StoreResult<Vec<EngineObservation>> {
         self.before("latest_engine_observations").await;
+        self.maybe_fail("latest_engine_observations")?;
         self.inner.latest_engine_observations().await
     }
 
@@ -2027,16 +2029,19 @@ impl Store for PausingStore {
         since: OffsetDateTime,
     ) -> StoreResult<Vec<ObservationTally>> {
         self.before("engine_observation_tally").await;
+        self.maybe_fail("engine_observation_tally")?;
         self.inner.engine_observation_tally(since).await
     }
 
     async fn list_engine_work(&self, limit: u32) -> StoreResult<Vec<EngineWork>> {
         self.before("list_engine_work").await;
+        self.maybe_fail("list_engine_work")?;
         self.inner.list_engine_work(limit).await
     }
 
     async fn engine_snapshot_counts(&self) -> StoreResult<Vec<RepoSnapshotCount>> {
         self.before("engine_snapshot_counts").await;
+        self.maybe_fail("engine_snapshot_counts")?;
         self.inner.engine_snapshot_counts().await
     }
 
