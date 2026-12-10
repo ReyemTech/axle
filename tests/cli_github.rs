@@ -274,3 +274,266 @@ async fn revoke_prints_done() {
         .unwrap_err();
     assert!(err.to_string().contains("no current credential"), "{err}");
 }
+
+/// `GET /user` and the read probes of `acme/web` answer; Checks is refused.
+fn github_ok(stub: &GithubStub) {
+    stub.on(
+        "GET",
+        "/user",
+        vec![StubResponse::ok(json!({ "login": "mario" }))],
+    );
+    stub.get(
+        "/repos/acme/web",
+        vec![StubResponse::ok(json!({ "default_branch": "main" }))],
+    );
+    for p in [
+        "pulls?per_page=1",
+        "commits?per_page=1",
+        "deployments?per_page=1",
+        "commits/main/status",
+    ] {
+        stub.get(
+            &format!("/repos/acme/web/{p}"),
+            vec![StubResponse::ok(json!([]))],
+        );
+    }
+    stub.get(
+        "/repos/acme/web/commits/main/check-runs?per_page=1",
+        vec![
+            StubResponse::json(403, json!({}))
+                .header("x-accepted-github-permissions", "checks=read"),
+        ],
+    );
+}
+
+fn token_args() -> axle::cli::github::TokenArgs {
+    axle::cli::github::TokenArgs {
+        merge: false,
+        workflows: false,
+        org: None,
+        token_stdin: false,
+        print: false,
+        no_browser: true,
+    }
+}
+
+#[test]
+fn template_url_read() {
+    let url = axle::cli::github::token_template_url("https://github.com", false, false, None);
+    assert!(
+        url.starts_with("https://github.com/settings/personal-access-tokens/new?"),
+        "{url}"
+    );
+    for want in [
+        "name=Axle+read",
+        "expires_in=90",
+        "metadata=read",
+        "pull_requests=read",
+        "checks=read",
+        "statuses=read",
+        "contents=read",
+        "deployments=read",
+    ] {
+        assert!(url.contains(want), "{want} missing from {url}");
+    }
+    assert!(!url.contains("=write"), "{url}");
+    assert!(!url.contains("target_name"), "{url}");
+}
+
+#[test]
+fn template_url_merge_workflows_org() {
+    let url =
+        axle::cli::github::token_template_url("https://ghe.acme.io/", true, true, Some("acme"));
+    assert!(url.starts_with("https://ghe.acme.io/settings/personal-access-tokens/new?"));
+    for want in [
+        "name=Axle+merge",
+        "contents=write",
+        "pull_requests=write",
+        "workflows=write",
+        "metadata=read",
+        "target_name=acme",
+    ] {
+        assert!(url.contains(want), "{want} missing from {url}");
+    }
+    assert!(
+        !axle::cli::github::token_template_url("https://github.com", true, false, None)
+            .contains("workflows")
+    );
+}
+
+#[tokio::test]
+async fn token_without_tty_needs_flag() {
+    let s = server_with(false, true).await;
+    let home = TempHome::new();
+    let hooks = Hooks::owner();
+    let mut out = Vec::new();
+    let err = axle::cli::github::token(&mut env(&home, &s, &mut out, &hooks), token_args())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("--token-stdin"), "{err}");
+    assert!(hooks.opened().is_empty(), "nothing opened");
+    assert!(s.stub.requests().is_empty());
+}
+
+#[tokio::test]
+async fn token_prompt_opens_form_and_stores() {
+    let s = server_with(false, true).await;
+    github_ok(&s.stub);
+    let home = TempHome::new();
+    let hooks = Hooks {
+        terminal: true,
+        typed: Some("  ghp_typedWXYZ\n".into()),
+        ..Hooks::owner()
+    };
+    let mut out = Vec::new();
+    let got = axle::cli::github::token(&mut env(&home, &s, &mut out, &hooks), token_args())
+        .await
+        .unwrap();
+    assert!(got.stored);
+    assert!(got.restart, "the source was off at start");
+    let opened = hooks.opened();
+    assert_eq!(opened.len(), 1);
+    assert!(
+        opened[0].starts_with(&format!(
+            "{}/settings/personal-access-tokens/new?",
+            s.stub.url
+        )),
+        "{opened:?}"
+    );
+    assert_eq!(
+        hooks.asked.lock().unwrap()[0],
+        "Paste the read token (hidden)"
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("acme/web: lacks Checks: read"), "{text}");
+    assert!(text.contains("Stored the read token …WXYZ"), "{text}");
+    assert!(text.contains("restart it"), "{text}");
+    assert!(
+        !text.contains("ghp_typedWXYZ"),
+        "the token is never echoed: {text}"
+    );
+}
+
+#[tokio::test]
+async fn token_stdin_stores_merge_token() {
+    let s = server_with(true, true).await;
+    github_ok(&s.stub);
+    let home = TempHome::new();
+    let hooks = Hooks {
+        stdin: Some("ghp_pipedMRGE\n".into()),
+        ..Hooks::owner()
+    };
+    let mut out = Vec::new();
+    let got = axle::cli::github::token(
+        &mut env(&home, &s, &mut out, &hooks),
+        axle::cli::github::TokenArgs {
+            merge: true,
+            token_stdin: true,
+            ..token_args()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(got.stored);
+    assert!(
+        hooks.opened().is_empty(),
+        "with --token-stdin the form is not opened"
+    );
+    let methods: Vec<String> = s
+        .stub
+        .requests()
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path_and_query))
+        .collect();
+    assert!(
+        methods.contains(&"PUT /repos/acme/web/pulls/0/merge".to_string()),
+        "{methods:?}"
+    );
+    let list = s.state.store.list_forge_credentials().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].purpose.as_str(), "merge");
+}
+
+#[tokio::test]
+async fn token_print_checks_and_prints_env_line() {
+    let s = server_with(false, false).await;
+    github_ok(&s.stub);
+    let home = TempHome::new();
+    let hooks = Hooks {
+        stdin: Some("ghp_printME12".into()),
+        ..Hooks::owner()
+    };
+    let mut out = Vec::new();
+    let got = axle::cli::github::token(
+        &mut env(&home, &s, &mut out, &hooks),
+        axle::cli::github::TokenArgs {
+            merge: true,
+            token_stdin: true,
+            print: true,
+            ..token_args()
+        },
+    )
+    .await;
+    // Without AXL_SECRET_KEY nothing can be stored, but a token can still be checked.
+    let got = got.unwrap();
+    assert!(!got.stored);
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .ends_with("AXL_GITHUB_MERGE_TOKEN=ghp_printME12\n")
+    );
+
+    let s = server_with(false, true).await;
+    github_ok(&s.stub);
+    let mut out = Vec::new();
+    let got = axle::cli::github::token(
+        &mut env(&home, &s, &mut out, &hooks),
+        axle::cli::github::TokenArgs {
+            merge: true,
+            token_stdin: true,
+            print: true,
+            ..token_args()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!got.stored);
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.ends_with("AXL_GITHUB_MERGE_TOKEN=ghp_printME12\n"),
+        "{text}"
+    );
+    assert!(
+        s.state
+            .store
+            .list_forge_credentials()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn token_rejected_names_it() {
+    let s = server_with(false, true).await;
+    s.stub.on("GET", "/user", vec![StubResponse::status(401)]);
+    let home = TempHome::new();
+    let hooks = Hooks {
+        stdin: Some("ghp_bad".into()),
+        ..Hooks::owner()
+    };
+    let mut out = Vec::new();
+    let err = axle::cli::github::token(
+        &mut env(&home, &s, &mut out, &hooks),
+        axle::cli::github::TokenArgs {
+            token_stdin: true,
+            ..token_args()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("GitHub rejected the token"),
+        "{err}"
+    );
+}

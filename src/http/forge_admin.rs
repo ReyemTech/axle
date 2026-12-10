@@ -101,6 +101,30 @@ fn service(state: &AppState) -> Result<ForgeCredentialService, Response> {
     }
 }
 
+/// A service over an empty resolver (no env token, App or key), for checking a token on a
+/// server where no GitHub credential can be stored.
+fn checker(state: &AppState) -> ForgeCredentialService {
+    use crate::delivery::github::credentials::PurposeTokens;
+    use crate::delivery::github::resolver::CredentialResolver;
+    let resolver = CredentialResolver::new(
+        state.store.clone(),
+        state.clock.clone(),
+        state.config.github.api_url.clone(),
+        PurposeTokens {
+            read: None,
+            merge: None,
+        },
+        None,
+        None,
+        None,
+    );
+    ForgeCredentialService::new(
+        state.store.clone(),
+        state.clock.clone(),
+        std::sync::Arc::new(resolver),
+    )
+}
+
 /// Whether the GitHub source started on (else a first credential needs a restart).
 fn source_on(state: &AppState) -> bool {
     state.github.is_some()
@@ -247,9 +271,11 @@ async fn store_token(State(state): State<AppState>, Json(req): Json<TokenRequest
             "the token is empty",
         );
     }
-    let svc = match service(&state) {
-        Ok(s) => s,
-        Err(r) => return r,
+    let svc = match (service(&state), req.dry_run) {
+        (Ok(s), _) => s,
+        // A check needs no stored credential: a resolver with nothing in it will do.
+        (Err(_), true) => checker(&state),
+        (Err(r), false) => return r,
     };
     if !req.dry_run && svc.resolver().secret_key().is_none() {
         return service_error(ForgeCredentialError::NoSecretKey);

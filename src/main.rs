@@ -472,6 +472,29 @@ enum GithubCommand {
         #[arg(long)]
         no_browser: bool,
     },
+    /// Store a fine-grained token: opens GitHub's token form pre-filled with what Axle needs,
+    /// reads the token hidden (or from stdin), and has the server check it against every
+    /// project repository and store it sealed
+    Token {
+        /// The write token (merges, review requests, retargets) instead of the read token
+        #[arg(long)]
+        merge: bool,
+        /// With --merge: also ask for Workflows: write (PRs that change workflow files)
+        #[arg(long, requires = "merge")]
+        workflows: bool,
+        /// The organization that owns the repositories (the form's resource owner)
+        #[arg(long, value_name = "ORG")]
+        org: Option<String>,
+        /// Read the token from stdin instead of a hidden prompt (for scripts)
+        #[arg(long)]
+        token_stdin: bool,
+        /// Check the token, then print it as an env line instead of storing it
+        #[arg(long)]
+        print: bool,
+        /// Print the URLs instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
     /// Revoke a stored GitHub credential by id (see `axl github status`)
     Revoke {
         id: uuid::Uuid,
@@ -1240,6 +1263,30 @@ async fn github(command: GithubCommand) -> CliResult {
                 },
             )
             .await?;
+        }
+        GithubCommand::Token {
+            merge,
+            workflows,
+            org,
+            token_stdin,
+            print,
+            no_browser,
+        } => {
+            let flow = axle::cli::flow::select(axle::cli::flow::process_flow_kind(token_stdin));
+            flow.intro("axl github token");
+            axle::cli::github::token(
+                &mut env,
+                axle::cli::github::TokenArgs {
+                    merge,
+                    workflows,
+                    org,
+                    token_stdin,
+                    print,
+                    no_browser,
+                },
+            )
+            .await?;
+            flow.outro("Done");
         }
         GithubCommand::Revoke { id, no_browser } => {
             axle::cli::github::revoke(&mut env, id, no_browser).await?;

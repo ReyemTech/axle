@@ -11,6 +11,7 @@
 //! the App manifest code, and opens GitHub pages in the browser.
 
 pub mod status;
+pub mod token;
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -22,6 +23,7 @@ use super::host::{Credential, GrantAsk, HostHooks, owner_credential_with, server
 use crate::client::{AxlDir, ClientError, resolve_host, resolve_server_url};
 
 pub use status::{StatusArgs, render_status, revoke, status};
+pub use token::{TokenArgs, TokenOutcome, token, token_template_url};
 
 const GITHUB_ASK: GrantAsk = GrantAsk {
     purpose: "github",
