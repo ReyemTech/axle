@@ -201,6 +201,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/usage", get(usage::usage_page))
         .route("/ui/metrics", get(process_metrics::metrics_page))
         .route("/ui/engine", get(engine::engine_page))
+        .route("/ui/engine/health", get(engine::engine_page))
+        .route("/ui/engine/health/panel", get(engine::health_panel))
         .route("/ui/engine/activity", get(engine::activity_page))
         .route("/ui/engine/shadow", get(engine::shadow_page))
         .route("/ui/tasks", post(actions::create_task))

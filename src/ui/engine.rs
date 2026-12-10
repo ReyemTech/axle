@@ -1,17 +1,23 @@
-//! The Engine page (`/ui/engine`): what the delivery engine decided and how its decisions
-//! compare with the GitHub poller's. Read-only. Each tab is one entry of [`ENGINE_TABS`];
-//! the page reads `state.store`, which is bound to the viewer's scope.
+//! The Engine page (`/ui/engine`): whether the delivery engine runs and how it is doing
+//! (Health), what it decided (Activity) and how its decisions compare with the GitHub
+//! poller's (Shadow). Read-only. Each tab is one entry of [`ENGINE_TABS`]; the page reads
+//! `state.store`, which is bound to the viewer's scope, and `state.engine`, this process's
+//! runtime for that scope.
 
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Query, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use time::OffsetDateTime;
 
 use super::SessionCtx;
 use super::views::{Pulse, UiError, UiResult, ago, html};
+use crate::delivery::engine::status::{CredentialBudget, ShareView};
 use crate::http::AppState;
+use crate::service::engine_health::{
+    EngineHealth, EngineMode, HealthWindow, QueueRow, QueueState, RepoNote, RepoRow, health,
+};
 use crate::service::settings;
 use crate::store::{
     ActionOutcome, DecisionKind, ENGINE_ACTIONS_LIMIT, EngineAction, EngineActionFilter, PrKey,
@@ -20,6 +26,7 @@ use crate::store::{
 
 /// The Engine page's tabs: (id, label, href). The first is what `/ui/engine` shows.
 pub(super) const ENGINE_TABS: &[(&str, &str, &str)] = &[
+    ("health", "Health", "/ui/engine"),
     ("activity", "Activity", "/ui/engine/activity"),
     ("shadow", "Shadow", "/ui/engine/shadow"),
 ];
@@ -122,6 +129,8 @@ struct EnginePage {
     verdicts: [ShadowVerdict; 4],
     activity: Option<ActivityView>,
     shadow: Option<ShadowView>,
+    /// The Health panel, rendered (`HealthPanel`), and its window for the refresh URL.
+    health: Option<(String, &'static str)>,
 }
 
 impl EnginePage {
@@ -186,6 +195,7 @@ async fn page(
     tab: &'static str,
     activity: Option<ActivityView>,
     shadow: Option<ShadowView>,
+    health: Option<(String, &'static str)>,
 ) -> UiResult<Response> {
     let theme = settings::effective_or_defaults(&*state.store, None)
         .await
@@ -214,6 +224,7 @@ async fn page(
         verdicts: VERDICTS,
         activity,
         shadow,
+        health,
     })
 }
 
@@ -295,14 +306,238 @@ async fn shadow_view(state: &AppState, q: &ShadowQuery) -> UiResult<ShadowView> 
     })
 }
 
-/// `/ui/engine`: the first tab.
+/// `/ui/engine` (and `/ui/engine/health`): the Health tab.
 pub(super) async fn engine_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
-    Query(q): Query<ActivityQuery>,
+    Query(q): Query<HealthQuery>,
 ) -> UiResult<Response> {
-    let view = activity_view(&state, &q).await?;
-    page(&state, session, "activity", Some(view), None).await
+    let window = health_window(&q)?;
+    let panel = health_panel_html(&state, window).await?;
+    page(
+        &state,
+        session,
+        "health",
+        None,
+        None,
+        Some((panel, window.as_str())),
+    )
+    .await
+}
+
+/// `/ui/engine/health/panel`: the Health tab's panel alone, for the live refresh.
+pub(super) async fn health_panel(
+    State(state): State<AppState>,
+    Query(q): Query<HealthQuery>,
+) -> UiResult<Response> {
+    let window = health_window(&q)?;
+    let body = health_panel_html(&state, window).await?;
+    Ok(axum::response::Html(body).into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct HealthQuery {
+    window: Option<String>,
+}
+
+fn health_window(q: &HealthQuery) -> UiResult<HealthWindow> {
+    match given(&q.window) {
+        None => Ok(HealthWindow::default()),
+        Some(w) => {
+            HealthWindow::parse(&w).ok_or(UiError::BadRequest("Window must be 1h, 24h or 7d."))
+        }
+    }
+}
+
+async fn health_panel_html(state: &AppState, window: HealthWindow) -> UiResult<String> {
+    let h = health(
+        &*state.store,
+        &state.config,
+        state.github.is_some(),
+        &state.engine,
+        window,
+        state.clock.now(),
+    )
+    .await;
+    Ok(HealthPanel { h }.render()?)
+}
+
+/// The Health tab's panel. Figures from memory (start, reconcile, budget) say "this
+/// server"; every time shows its age.
+#[derive(Template)]
+#[template(path = "_engine_health.html")]
+struct HealthPanel {
+    h: EngineHealth,
+}
+
+/// `90s`, `10m`, `2h`.
+fn every(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 3600 && secs % 3600 == 0 {
+        format!("{}h", secs / 3600)
+    } else if secs >= 60 && secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// `in 4m`; `due now` when `t` is not after `now`.
+fn until(now: OffsetDateTime, t: OffsetDateTime) -> String {
+    let secs = (t - now).whole_seconds();
+    match secs {
+        s if s <= 0 => "due now".to_string(),
+        s if s < 60 => format!("in {s}s"),
+        s if s < 3600 => format!("in {}m", (s + 59) / 60),
+        s if s < 86_400 => format!("in {}h", s / 3600),
+        s => format!("in {}d", s / 86_400),
+    }
+}
+
+/// `0.3s`, `1m 4s`.
+fn took(ms: i64) -> String {
+    let ms = ms.max(0);
+    if ms < 60_000 {
+        format!("{}.{}s", ms / 1000, (ms % 1000) / 100)
+    } else {
+        format!("{}m {}s", ms / 60_000, (ms % 60_000) / 1000)
+    }
+}
+
+impl HealthPanel {
+    fn ago(&self, t: &OffsetDateTime) -> String {
+        ago(self.h.now, *t)
+    }
+
+    fn until(&self, t: &OffsetDateTime) -> String {
+        until(self.h.now, *t)
+    }
+
+    fn took(&self, ms: &i64) -> String {
+        took(*ms)
+    }
+
+    fn every(&self) -> String {
+        every(self.h.reconcile.effective)
+    }
+
+    fn configured_every(&self) -> String {
+        every(self.h.reconcile.configured)
+    }
+
+    fn off(&self) -> bool {
+        self.h.mode == EngineMode::Off
+    }
+
+    fn running(&self) -> bool {
+        self.h.mode == EngineMode::Running
+    }
+
+    /// Off, or on and not running here, with nothing stored: only the status and how to
+    /// turn it on.
+    fn bare(&self) -> bool {
+        !self.running() && !self.h.has_stored()
+    }
+
+    fn mode_text(&self) -> String {
+        match &self.h.mode {
+            EngineMode::Off => "off".into(),
+            EngineMode::NotRunning { reason } => format!("on, not running: {reason}"),
+            EngineMode::Running => "shadow · reading only".into(),
+        }
+    }
+
+    fn webhooks_text(&self) -> &'static str {
+        match self.h.reconcile.webhooks_healthy {
+            Some(true) => "webhooks healthy",
+            Some(false) => "webhooks not healthy, so no longer than AXL_GITHUB_POLL_SECS",
+            None => "webhook health unknown",
+        }
+    }
+
+    fn next_reconcile(&self) -> Option<String> {
+        self.h.next_reconcile().map(|t| self.until(&t))
+    }
+
+    fn windows(&self) -> [HealthWindow; 3] {
+        HealthWindow::ALL
+    }
+
+    fn is_window(&self, w: &HealthWindow) -> bool {
+        *w == self.h.window
+    }
+
+    fn state_chip(&self, s: &QueueState) -> &'static str {
+        s.chip()
+    }
+
+    /// When a queue row runs next, in words.
+    fn when(&self, r: &QueueRow) -> String {
+        match (r.state, r.lease_until) {
+            (QueueState::Leased, Some(u)) => format!("lease ends {}", self.until(&u)),
+            (QueueState::LeaseExpired, Some(u)) => format!("lease ran out {}", self.ago(&u)),
+            _ => self.until(&r.not_before),
+        }
+    }
+
+    fn note_text(&self, r: &RepoRow) -> String {
+        match &r.note {
+            RepoNote::None => String::new(),
+            RepoNote::Never => "waiting for the first reconcile".into(),
+            RepoNote::Truncated => "more open PRs than one pass reads; rotating".into(),
+            RepoNote::Failed(_) => "the last observe failed".into(),
+            RepoNote::NoLongerRead => {
+                "no longer read (no stages, GitHub off or another host)".into()
+            }
+        }
+    }
+
+    fn note_chip(&self, r: &RepoRow) -> Option<(&'static str, String)> {
+        match &r.note {
+            RepoNote::Truncated => Some(("truncated", "truncated".into())),
+            RepoNote::Failed(class) => Some(("failed", class.clone())),
+            RepoNote::NoLongerRead => Some(("quiet", "not read".into())),
+            RepoNote::Never => Some(("quiet", "never".into())),
+            RepoNote::None => None,
+        }
+    }
+
+    fn api_label(&self, s: &ShareView) -> &'static str {
+        match s.api {
+            "graphql" => "GraphQL",
+            "rest" => "REST",
+            other => other,
+        }
+    }
+
+    fn window_reset(&self, s: &ShareView) -> String {
+        match s.window_reset {
+            None => "not known yet".into(),
+            Some(t) if t <= self.h.now => "ended; renews on the next request".into(),
+            Some(t) => self.until(&t),
+        }
+    }
+
+    fn share_text(&self, s: &ShareView) -> String {
+        match (s.share, s.window_start) {
+            (Some(share), Some(start)) => format!("{share} ({}% of {start})", s.percent),
+            _ => format!("{}% of a window not known yet", s.percent),
+        }
+    }
+
+    fn left(&self, s: &ShareView) -> String {
+        match (s.share, s.window_reset) {
+            (Some(_), Some(t)) if t <= self.h.now => "renews".into(),
+            (Some(share), _) => share
+                .saturating_sub(s.spent.saturating_add(s.reserved))
+                .to_string(),
+            (None, _) => "none".into(),
+        }
+    }
+
+    fn backoff(&self, b: &CredentialBudget) -> Option<(&'static str, String)> {
+        b.backoff.map(|(class, until)| (class, self.until(&until)))
+    }
 }
 
 pub(super) async fn activity_page(
@@ -311,7 +546,7 @@ pub(super) async fn activity_page(
     Query(q): Query<ActivityQuery>,
 ) -> UiResult<Response> {
     let view = activity_view(&state, &q).await?;
-    page(&state, session, "activity", Some(view), None).await
+    page(&state, session, "activity", Some(view), None, None).await
 }
 
 pub(super) async fn shadow_page(
@@ -320,5 +555,5 @@ pub(super) async fn shadow_page(
     Query(q): Query<ShadowQuery>,
 ) -> UiResult<Response> {
     let view = shadow_view(&state, &q).await?;
-    page(&state, session, "shadow", None, Some(view)).await
+    page(&state, session, "shadow", None, Some(view), None).await
 }

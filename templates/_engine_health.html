@@ -1,0 +1,190 @@
+<dl class="counters engine-status">
+  <div class="counter"><dt class="label">Engine</dt><dd class="value">{{ self.mode_text() }}</dd></div>
+  {% if !self.off() %}
+  <div class="counter"><dt class="label">Reconcile</dt><dd class="value">every {{ self.every() }} ({{ self.webhooks_text() }}{% if let Some(t) = h.reconcile.last_webhook %}; last delivery {{ self.ago(t) }}{% endif %})</dd></div>
+  {% endif %}
+  {% if let Some(rt) = h.runtime %}
+  <div class="counter"><dt class="label">Last reconcile</dt><dd class="value">{% if let Some(m) = rt.last_reconcile %}{{ self.ago(m.at) }} ({{ m.repos }} repos){% else %}none yet{% endif %}{% if let Some(n) = self.next_reconcile() %} · next {{ n }}{% endif %} · this server</dd></div>
+  <div class="counter"><dt class="label">Started</dt><dd class="value"><time datetime="{{ rt.started_at }}" title="{{ rt.started_at }}">{{ self.ago(rt.started_at) }}</time> on this server</dd></div>
+  {% endif %}
+  {% if !self.bare() %}
+  <div class="counter"><dt class="label">Log kept</dt><dd class="value">{% if h.retention_days == 0 %}forever{% else %}{{ h.retention_days }} days{% endif %}</dd></div>
+  {% endif %}
+</dl>
+{% if self.bare() %}
+{% if self.off() %}
+<p class="empty">The delivery engine is off. Set <code>AXL_ENGINE_SHADOW=true</code> (it needs <code>AXL_GITHUB_TOKEN</code>) and restart: it then reads your repos' pull requests and stores snapshots, and changes nothing.</p>
+{% else %}
+<p class="empty">Nothing is stored yet. The engine starts reading once this server runs it.</p>
+{% endif %}
+{% else %}
+{% if !self.running() %}
+<p class="muted engine-note">Not running. Showing what it stored before.</p>
+{% else if self.every() != self.configured_every() %}
+<p class="muted engine-note">Configured every {{ self.configured_every() }} (<code>AXL_ENGINE_RECONCILE_SECS</code>); webhooks are not healthy, so it reconciles every {{ self.every() }} (<code>AXL_GITHUB_POLL_SECS</code>).</p>
+{% endif %}
+
+<section aria-labelledby="engine-queue">
+  <div class="section-head">
+    <h2 id="engine-queue" class="section-title">Work queue</h2>
+    {% if let Ok(q) = h.queue %}<span class="muted">{{ q.counts.queued }} queued · {{ q.counts.leased }} leased · {{ q.counts.retrying }} retrying · {{ q.counts.lease_expired }} lease expired{% if q.capped %} (the first {{ q.rows.len() }} rows){% endif %}</span>{% endif %}
+  </div>
+  {% match h.queue %}
+  {% when Err(why) %}
+  <p class="empty">Work queue unavailable: {{ why }}.</p>
+  {% when Ok(q) %}
+  {% if q.rows.is_empty() %}
+  <p class="empty">Queue empty.{% if let Some(n) = self.next_reconcile() %} Next reconcile {{ n }}.{% endif %}</p>
+  {% else %}
+  <div class="usage-scroll">
+    <table class="usage-table engine-table">
+      <thead>
+        <tr>
+          <th scope="col">Repo or PR</th>
+          <th scope="col">Reason</th>
+          <th scope="col">State</th>
+          <th scope="col" class="num">Attempts</th>
+          <th scope="col">Runs</th>
+          <th scope="col">Last error</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in q.rows %}
+        <tr>
+          <th scope="row">{% if let Some(url) = r.pr_url %}<a href="{{ url }}" rel="noopener noreferrer">{{ r.target }}</a>{% else %}{{ r.target }}{% endif %}</th>
+          <td>{{ r.reason }}</td>
+          <td><span class="chip" data-chip="{{ self.state_chip(r.state) }}">{{ r.state.label() }}</span></td>
+          <td class="num">{{ r.attempts }}</td>
+          <td><time datetime="{{ r.not_before }}" title="{{ r.not_before }}">{{ self.when(r) }}</time></td>
+          <td class="engine-reason">{% if let Some(c) = r.error_class %}<span class="chip mono" data-chip="failed">{{ c }}</span> {% endif %}{% if let Some(e) = r.error %}{{ e }}{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% endmatch %}
+</section>
+
+<section aria-labelledby="engine-repos">
+  <div class="section-head">
+    <h2 id="engine-repos" class="section-title">Repos</h2>
+    <span class="muted">last observe of each repo and the snapshots stored</span>
+  </div>
+  {% match h.repos %}
+  {% when Err(why) %}
+  <p class="empty">Repos unavailable: {{ why }}.</p>
+  {% when Ok(repos) %}
+  {% if repos.is_empty() %}
+  <p class="empty">No repo is read yet: a project needs delivery stages, GitHub on and a repo.</p>
+  {% else %}
+  <div class="usage-scroll">
+    <table class="usage-table engine-table">
+      <thead>
+        <tr>
+          <th scope="col">Repo</th>
+          <th scope="col">Last observe</th>
+          <th scope="col" class="num">Took</th>
+          <th scope="col" class="num">PRs read</th>
+          <th scope="col" class="num">Snapshots</th>
+          <th scope="col">Note</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in repos %}
+        <tr>
+          <th scope="row">{{ r.repo }}</th>
+          <td>{% if let Some(o) = r.last %}<time datetime="{{ o.finished_at }}" title="{{ o.finished_at }}">{{ self.ago(o.finished_at) }}</time> · <span class="chip" data-chip="{% if o.outcome.as_str() == "failed" %}failed{% else %}quiet{% endif %}">{{ o.outcome }}</span>{% else %}never{% endif %}</td>
+          <td class="num">{% if let Some(o) = r.last %}{{ self.took(o.duration_ms) }}{% else %}<span class="muted">none</span>{% endif %}</td>
+          <td class="num">{% if let Some(o) = r.last %}{{ o.prs_read }}{% else %}<span class="muted">none</span>{% endif %}</td>
+          <td class="num">{{ r.snapshots_open }} open of {{ r.snapshots_total }}</td>
+          <td class="engine-reason">{% if let Some((chip, word)) = self.note_chip(r) %}<span class="chip{% if *chip == "failed" %} mono{% endif %}" data-chip="{{ chip }}">{{ word }}</span> {% endif %}{{ self.note_text(r) }}{% if let Some(o) = r.last %}{% if let Some(e) = o.error %}: {{ e }}{% endif %}{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% endmatch %}
+</section>
+
+<section aria-labelledby="engine-failures">
+  <div class="section-head">
+    <h2 id="engine-failures" class="section-title">Failures</h2>
+    {% if let Ok(f) = h.failures %}<span class="muted">{{ f.failed() }} of {{ f.observes }} observes failed in the {{ h.window.label() }}</span>{% endif %}
+  </div>
+  <nav class="segmented engine-windows" aria-label="Failure window">
+    {% for w in self.windows() %}<a href="/ui/engine?window={{ w.as_str() }}"{% if self.is_window(w) %} aria-current="page"{% endif %}>{{ w.title() }}</a>{% endfor %}
+  </nav>
+  {% match h.failures %}
+  {% when Err(why) %}
+  <p class="empty">Failures unavailable: {{ why }}.</p>
+  {% when Ok(f) %}
+  {% if f.failures.is_empty() %}
+  <p class="empty">No failures in the {{ h.window.label() }} ({{ f.observes }} observes).</p>
+  {% else %}
+  <div class="usage-scroll">
+    <table class="usage-table engine-table">
+      <thead><tr><th scope="col">Class</th><th scope="col" class="num">Count</th></tr></thead>
+      <tbody>
+        {% for (class, n) in f.failures %}
+        <tr><th scope="row" class="mono">{{ class }}</th><td class="num">{{ n }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% endmatch %}
+</section>
+
+{% if let Some(rt) = h.runtime %}
+<section aria-labelledby="engine-budget">
+  <div class="section-head">
+    <h2 id="engine-budget" class="section-title">Budget</h2>
+    <span class="muted">this server, current window, per credential</span>
+  </div>
+  {% if rt.budgets.is_empty() %}
+  <p class="empty">No request sent yet on this server.</p>
+  {% else %}
+  <div class="usage-scroll">
+    <table class="usage-table engine-table">
+      <thead>
+        <tr>
+          <th scope="col">Credential</th>
+          <th scope="col">API</th>
+          <th scope="col">Window resets</th>
+          <th scope="col">Share</th>
+          <th scope="col" class="num">Spent</th>
+          <th scope="col" class="num">Reserved</th>
+          <th scope="col" class="num">Left</th>
+          <th scope="col">Backoff</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for b in rt.budgets %}
+        {% for s in b.shares %}
+        <tr>
+          <th scope="row" class="mono">{{ b.credential }}</th>
+          <td>{{ self.api_label(s) }}</td>
+          <td>{{ self.window_reset(s) }}</td>
+          <td>{{ self.share_text(s) }}</td>
+          <td class="num">{{ s.spent }}</td>
+          <td class="num">{{ s.reserved }}</td>
+          <td class="num">{{ self.left(s) }}</td>
+          <td>{% if let Some((class, until)) = self.backoff(b) %}<span class="chip mono" data-chip="failed">{{ class }}</span> ends {{ until }}{% else %}none{% endif %}</td>
+        </tr>
+        {% else %}
+        <tr>
+          <th scope="row" class="mono">{{ b.credential }}</th>
+          <td colspan="6"><span class="muted">no budget share (uncapped)</span></td>
+          <td>{% if let Some((class, until)) = self.backoff(b) %}<span class="chip mono" data-chip="failed">{{ class }}</span> ends {{ until }}{% else %}none{% endif %}</td>
+        </tr>
+        {% endfor %}
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+{% endif %}
