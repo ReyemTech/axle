@@ -185,9 +185,9 @@ impl Projector {
     }
 
     /// Records the GitHub source's health from one observation of `repo` (`err`: why it
-    /// failed): the read credential's scope (`token`) for credential and limit errors, each
-    /// project of the repo for access errors (the token stays healthy), and both back to
-    /// healthy on success. A failure to record is logged by the caller.
+    /// failed): the read credential's scope (`token`) for the env token's and limit errors,
+    /// each project of the repo for access errors and for a failing App installation or
+    /// stored token (the token stays healthy), and both back to healthy on success. A failure to record is logged by the caller.
     pub async fn report_health(
         &self,
         repo: &ForgeRepo,
@@ -221,7 +221,22 @@ impl Projector {
             Some(ObserveError::NoCredential) => {
                 token(HealthState::Missing, None).await?;
             }
-            Some(ObserveError::InvalidCredential { .. } | ObserveError::Credential { .. }) => {
+            // An App installation or a stored token that fails (suspended, rejected, cannot
+            // mint or open) concerns only the repositories it serves: their projects show
+            // it, and the source stays healthy. The env or configured token is the source.
+            Some(ObserveError::Credential { .. }) => {
+                for p in projects().await? {
+                    d.set_health(&p, HealthState::Rejected, None).await?;
+                }
+            }
+            Some(ObserveError::InvalidCredential { credential })
+                if credential == "App" || credential.starts_with("Stored ") =>
+            {
+                for p in projects().await? {
+                    d.set_health(&p, HealthState::Rejected, None).await?;
+                }
+            }
+            Some(ObserveError::InvalidCredential { .. }) => {
                 token(HealthState::Rejected, None).await?;
             }
             Some(

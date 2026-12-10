@@ -852,6 +852,34 @@ store_matrix!(health_token_and_project_scopes, |store| async move {
         health(TOKEN_SCOPE.into()).await,
         Some(HealthState::RateLimited)
     );
+    // A suspended App installation concerns its repos' projects, not the source.
+    p.report_health(&repo(), None).await.unwrap();
+    p.report_health(
+        &repo(),
+        Some(&ObserveError::Credential {
+            class: "installation_suspended",
+            message: "suspended".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        health(f.project.id.to_string()).await,
+        Some(HealthState::Rejected)
+    );
+    assert_eq!(health(TOKEN_SCOPE.into()).await, Some(HealthState::Ok));
+    p.report_health(
+        &repo(),
+        Some(&ObserveError::InvalidCredential {
+            credential: "AXL_GITHUB_TOKEN".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        health(TOKEN_SCOPE.into()).await,
+        Some(HealthState::Rejected)
+    );
     p.report_health(&repo(), None).await.unwrap();
     assert_eq!(health(TOKEN_SCOPE.into()).await, Some(HealthState::Ok));
     assert_eq!(
