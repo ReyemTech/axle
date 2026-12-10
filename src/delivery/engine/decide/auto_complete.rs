@@ -75,7 +75,18 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
         return Some(format!("the review cap was reached on PR #{n}"));
     }
     let rounds = ctx.reviewer.rounds(s);
-    let last = rounds.iter().filter_map(|r| r.at).max();
+    // A request is answered only by a round on this head after it (as the legacy
+    // `requested_head` + `codex_reviewed(head)`): a late review of an earlier head does not
+    // answer a request made for this one.
+    let on_head = |sha: &str| {
+        let sha = sha.to_ascii_lowercase();
+        !sha.is_empty() && head.to_ascii_lowercase().starts_with(&sha)
+    };
+    let answered = |t: OffsetDateTime| {
+        rounds
+            .iter()
+            .any(|r| on_head(&r.sha) && r.at.is_none_or(|a| a > t))
+    };
     let pending = s
         .conversation
         .comments
@@ -88,10 +99,7 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
                 .is_some_and(|a| ctx.reviewer.is_reviewer(a))
         })
         .filter(|c| ctx.reviewer.is_request(&c.body))
-        .any(|c| match last {
-            None => rounds.is_empty(),
-            Some(l) => c.created_at > l,
-        });
+        .any(|c| !answered(c.created_at));
     if pending {
         return Some(format!("a review request on PR #{n} is not answered yet"));
     }
@@ -565,6 +573,31 @@ mod tests {
         assert_eq!(
             unclean(&clean(), &[cap], &ctx(TaskStatus::Claimed)).as_deref(),
             Some("the review cap was reached on PR #7")
+        );
+    }
+
+    #[test]
+    fn a_late_review_of_an_earlier_head_does_not_answer_this_heads_request() {
+        // A request at 10:05 for head aaaa; Codex's review of the earlier head 0ld0000 lands
+        // at 10:10. The request is still pending: aaaa has no round after it.
+        let mut s = clean();
+        s.conversation.comments.push(comment(
+            "c1",
+            person("octo", false),
+            "@codex review",
+            datetime!(2026-12-09 10:05 UTC),
+        ));
+        s.reviews.items.push(Review {
+            reviewer: person("chatgpt-codex-connector[bot]", true),
+            access: Access::None,
+            verdict: Verdict::Commented,
+            head_sha: Some("0ld00000".into()),
+            submitted_at: Some(datetime!(2026-12-09 10:10 UTC)),
+            comments: Some(0),
+        });
+        assert_eq!(
+            unclean(&s, &[], &ctx(TaskStatus::Claimed)).as_deref(),
+            Some("a review request on PR #7 is not answered yet")
         );
     }
 
