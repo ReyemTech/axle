@@ -721,24 +721,12 @@ async fn app_create_stores_and_opens_install() {
         !text.contains("cs_fromgithub"),
         "the client secret is not printed: {text}"
     );
-    // Until DE 5/8's OAuth storage lands, the server does not keep the OAuth client, so the
-    // CLI says so and keeps it owner-only on this machine instead of dropping it.
+    // The server keeps the OAuth client with the App, so nothing is left on this machine.
+    assert!(!text.contains("OAuth client"), "{text}");
     assert!(
-        text.contains("cannot store the App's OAuth client yet"),
-        "{text}"
+        !home.path().join(".axl/github-app-4242-oauth.env").exists(),
+        "no local OAuth file"
     );
-    let oauth = home.path().join(".axl/github-app-4242-oauth.env");
-    assert!(text.contains(&oauth.display().to_string()), "{text}");
-    assert_eq!(
-        std::fs::read_to_string(&oauth).unwrap(),
-        "AXL_GITHUB_APP_CLIENT_ID=Iv1.client42\nAXL_GITHUB_APP_CLIENT_SECRET=cs_fromgithub\n"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&oauth).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
     // The conversion went to the stub, unauthenticated; the App row is on the server.
     let conv = s
         .stub
@@ -757,6 +745,8 @@ async fn app_create_stores_and_opens_install() {
         .unwrap()
         .unwrap();
     assert_eq!(app.app_id, "4242");
+    let oauth = app.oauth().expect("the OAuth client is stored with the App");
+    assert_eq!(oauth.client_id, "Iv1.client42");
 }
 
 #[tokio::test]

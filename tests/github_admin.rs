@@ -361,6 +361,7 @@ async fn store_app_then_status_shows_it() {
     assert_eq!(body["credential"]["kind"], "app");
     assert_eq!(body["credential"]["account"], "axle-acme");
     assert_eq!(body["installations"], 1);
+    assert_eq!(body["oauth_stored"], false, "no OAuth client was sent");
     let (status, st) = s.owner("GET", "/v1/admin/github/status", None).await;
     assert_eq!(status, 200, "{st}");
     assert_eq!(st["info"]["app"]["app_id"], "123");
@@ -370,6 +371,50 @@ async fn store_app_then_status_shows_it() {
     assert_eq!(web["write"]["source"], "app:installation/7");
     assert_eq!(web["rate_limit"]["remaining"], 4321);
     assert_eq!(web["webhook"], Value::Null);
+}
+
+#[tokio::test]
+async fn store_app_keeps_its_oauth_client() {
+    let s = server().await;
+    s.github_ok();
+    s.stub.on(
+        "GET",
+        "/app",
+        vec![StubResponse::ok(json!({ "slug": "axle-acme" }))],
+    );
+    let (status, body) = s
+        .owner(
+            "POST",
+            "/v1/admin/github/app",
+            Some(json!({ "app_id": "123", "private_key": test_pem(),
+                         "client_id": " Iv1.abc ", "client_secret": "cs_kept" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["oauth_stored"], true, "{body}");
+    let app = s
+        .state
+        .credentials
+        .as_ref()
+        .unwrap()
+        .app()
+        .await
+        .unwrap()
+        .unwrap();
+    let oauth = app.oauth().expect("stored with the App");
+    assert_eq!(oauth.client_id, "Iv1.abc");
+
+    // Half a client is not kept, and the answer says so.
+    let (status, body) = s
+        .owner(
+            "POST",
+            "/v1/admin/github/app",
+            Some(json!({ "app_id": "123", "private_key": test_pem(),
+                         "client_id": "Iv1.abc", "client_secret": "  " })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["oauth_stored"], false, "{body}");
 }
 
 #[tokio::test]

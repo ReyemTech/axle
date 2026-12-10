@@ -489,34 +489,6 @@ pub async fn app_create(
                 app.slug
             ),
         );
-        if let (Some(id), Some(secret)) = (&app.client_id, &app.client_secret)
-            && answer["oauth_stored"].as_bool() != Some(true)
-        {
-            // The server cannot keep the OAuth client yet and GitHub shows its secret only
-            // once: keep it owner-only on this machine instead of dropping it.
-            let lines =
-                format!("AXL_GITHUB_APP_CLIENT_ID={id}\nAXL_GITHUB_APP_CLIENT_SECRET={secret}\n");
-            let kept = match save_secrets(&env.home, &format!("{app_id}-oauth"), &lines) {
-                Ok(path) => format!(
-                    "they are saved in {} (readable only by you): set them on the server as \
-                     env vars, then delete the file",
-                    path.display()
-                ),
-                Err(why) => format!(
-                    "they could not be saved ({why}): generate a new client secret in the \
-                     App's settings and set AXL_GITHUB_APP_CLIENT_ID and \
-                     AXL_GITHUB_APP_CLIENT_SECRET on the server"
-                ),
-            };
-            f.say(
-                env.out,
-                Level::Warning,
-                format!(
-                    "The server cannot store the App's OAuth client yet, which its install \
-                     callback needs to bind installations: {kept}"
-                ),
-            );
-        }
         if answer["env_app"].as_bool() == Some(true) {
             f.say(
                 env.out,

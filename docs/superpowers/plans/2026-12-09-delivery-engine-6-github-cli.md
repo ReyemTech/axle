@@ -92,7 +92,8 @@ store route to this step.
    printed as `AXL_GITHUB_APP_CLIENT_ID` / `AXL_GITHUB_APP_CLIENT_SECRET`). Until this
    branch is restacked onto #263/#264, the admin route's `store_app_with_oauth` shim stores
    the App only and answers `"oauth_stored": false`, and the CLI warns; after the restack
-   its body becomes one call to `ForgeCredentialService::store_app_with_oauth`. The store
+   its body becomes one call to `ForgeCredentialService::store_app_with_oauth` (done: the
+   route answers `"oauth_stored": true` and the CLI's local OAuth file is gone). The store
    route also runs `sync_installations` right after storing the App, and
    `GET /v1/admin/github/status` syncs installations first (15 s cap) when an App exists.
 8. **Webhook health shows "not set up"** until DE 5/8 records deliveries; the status JSON
