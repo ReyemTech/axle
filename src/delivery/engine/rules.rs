@@ -4,6 +4,7 @@
 //! compare with what the old poller did. It reads tasks, notes and `task_prs` and writes
 //! only `engine_actions` and `engine_shadow_diffs`.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::json;
@@ -30,8 +31,8 @@ use crate::delivery::links::RepoRef;
 use crate::domain::{MessageKind, TaskPr};
 use crate::store::completes_into_delivering;
 use crate::store::{
-    BranchSide, DecisionKind, EngineActionFilter, EngineMark, InFlight, PrKey, ShadowDiffWrite,
-    ShadowVerdict, Store, StoreResult,
+    BranchSide, DecisionKind, ENGINE_LIST_MAX, EngineAction, EngineActionFilter, EngineMark,
+    InFlight, PrKey, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, Store, StoreResult,
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -276,6 +277,9 @@ impl RulePass {
                 )),
             }
         }
+        if let Err(e) = self.sweep(&mut report).await {
+            (self.log)(format!("engine: rule pass: sweep: {e}"));
+        }
         report
     }
 
@@ -357,20 +361,7 @@ impl RulePass {
         report.prs += 1;
         report.decisions += decisions.len();
 
-        let notes: Vec<NoteSeen> = self
-            .store
-            .task_thread(f.task.id)
-            .await?
-            .into_iter()
-            .filter(|m| m.kind == MessageKind::System)
-            .filter_map(|m| {
-                m.subject.map(|subject| NoteSeen {
-                    subject,
-                    body: m.body,
-                    at: m.created_at,
-                })
-            })
-            .collect();
+        let notes = self.system_notes(f.task.id).await?;
         for rule in self.registry.rules().iter().map(|r| RuleId(r.id())) {
             let rows = self
                 .store
@@ -387,7 +378,7 @@ impl RulePass {
                 .into_iter()
                 .filter(|r| r.key.forge == key.forge && r.key.host == key.host)
                 .collect();
-            let evidence = |since: time::OffsetDateTime| OldEvidence {
+            let ev = OldEvidence {
                 repo: &f.pr.repo,
                 number,
                 head,
@@ -396,66 +387,206 @@ impl RulePass {
                 events: &events,
                 stages: &stages,
                 merge_sha: snap.change.merge_commit_sha.as_deref(),
-                since,
+                since: now,
             };
-            // (diff key, engine side, old side) per comparison; `auto_complete` compares its
-            // completion and its reopen apart, each with the old poller's matching event.
-            let mut comparisons: Vec<(&str, EngineSide, Option<OldSide>)> = Vec::new();
-            if rule == RuleId::AUTO_COMPLETE {
-                let (completion, reopens) = split_lifecycle(rows);
-                let first_completion = completion
-                    .iter()
-                    .filter(|r| r.decision == DecisionKind::Action)
-                    .map(|r| r.first_seen_at)
-                    .min();
-                if let Some(e) = engine_side(&completion) {
-                    let ev = evidence(e.first_seen - SHADOW_WINDOW);
-                    comparisons.push((rule.as_str(), e, old_side(rule, &ev)));
-                }
-                if let Some(e) = engine_reopen_side(&completion, &reopens) {
-                    let ev = evidence(e.first_seen - SHADOW_WINDOW);
-                    let o = old_reopen_side(&ev, old_completed_at(&ev).or(first_completion));
-                    // Neither side reopened: nothing to compare.
-                    if e.acted || o.acted {
-                        comparisons.push((AUTO_COMPLETE_REOPEN, e, Some(o)));
-                    }
-                }
-            } else if let Some(e) = engine_side(&rows) {
+            self.compare(&key, task_id, rule, rows, &ev, None, now, report)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Compares one (PR, head, rule)'s decision rows with the old poller's evidence `ev`
+    /// (its `since` is set here) and writes the diff once it has a verdict. `auto_complete`
+    /// compares its completion and its reopen apart. With `skip`, a diff already written
+    /// for the (PR, head, diff rule, task) is left alone.
+    #[allow(clippy::too_many_arguments)]
+    async fn compare(
+        &self,
+        key: &PrKey,
+        task_id: Uuid,
+        rule: RuleId,
+        rows: Vec<EngineAction>,
+        ev: &OldEvidence<'_>,
+        skip: Option<&HashSet<(PrKey, String, String, Uuid)>>,
+        now: time::OffsetDateTime,
+        report: &mut PassReport,
+    ) -> StoreResult<()> {
+        let evidence = |since: time::OffsetDateTime| OldEvidence { since, ..*ev };
+        let head = ev.head;
+        // (diff key, engine side, old side) per comparison; `auto_complete` compares its
+        // completion and its reopen apart, each with the old poller's matching event.
+        let mut comparisons: Vec<(&str, EngineSide, Option<OldSide>)> = Vec::new();
+        if rule == RuleId::AUTO_COMPLETE {
+            let (completion, reopens) = split_lifecycle(rows);
+            let first_completion = completion
+                .iter()
+                .filter(|r| r.decision == DecisionKind::Action)
+                .map(|r| r.first_seen_at)
+                .min();
+            if let Some(e) = engine_side(&completion) {
                 let ev = evidence(e.first_seen - SHADOW_WINDOW);
                 comparisons.push((rule.as_str(), e, old_side(rule, &ev)));
             }
-            for (diff_rule, e, old) in comparisons {
-                let (v, old_reason, old_kind) = match old {
-                    Some(o) => match verdict(&e, &o, now) {
-                        Some(v) => (v, o.reason, o.kind),
-                        None => continue,
-                    },
-                    // A rule the old poller does not have: its actions are engine-only, its
-                    // skips are not compared.
-                    None if e.decision == DecisionKind::Action || e.acted => {
-                        (ShadowVerdict::EngineOnly, NO_LEGACY.to_string(), None)
-                    }
-                    None => continue,
-                };
-                self.store
-                    .upsert_shadow_diff(&ShadowDiffWrite {
-                        key: &key,
-                        head_sha: head,
-                        rule: diff_rule,
-                        task_id: Some(task_id),
-                        verdict: v,
-                        engine_decision: e.decision,
-                        engine_reason: &e.reason,
-                        old_reason: &old_reason,
-                        engine_kind: e.kind.as_deref(),
-                        old_kind,
-                        engine_action_id: e.action_id,
-                        now,
-                    })
-                    .await?;
-                report.diffs += 1;
+            if let Some(e) = engine_reopen_side(&completion, &reopens) {
+                let ev = evidence(e.first_seen - SHADOW_WINDOW);
+                let o = old_reopen_side(&ev, old_completed_at(&ev).or(first_completion));
+                // Neither side reopened: nothing to compare.
+                if e.acted || o.acted {
+                    comparisons.push((AUTO_COMPLETE_REOPEN, e, Some(o)));
+                }
             }
+        } else if let Some(e) = engine_side(&rows) {
+            let ev = evidence(e.first_seen - SHADOW_WINDOW);
+            comparisons.push((rule.as_str(), e, old_side(rule, &ev)));
+        }
+        for (diff_rule, e, old) in comparisons {
+            if skip.is_some_and(|d| {
+                d.contains(&(
+                    key.clone(),
+                    head.to_string(),
+                    diff_rule.to_string(),
+                    task_id,
+                ))
+            }) {
+                continue;
+            }
+            let (v, old_reason, old_kind) = match old {
+                Some(o) => match verdict(&e, &o, now) {
+                    Some(v) => (v, o.reason, o.kind),
+                    None => continue,
+                },
+                // A rule the old poller does not have: its actions are engine-only, its
+                // skips are not compared.
+                None if e.decision == DecisionKind::Action || e.acted => {
+                    (ShadowVerdict::EngineOnly, NO_LEGACY.to_string(), None)
+                }
+                None => continue,
+            };
+            self.store
+                .upsert_shadow_diff(&ShadowDiffWrite {
+                    key,
+                    head_sha: head,
+                    rule: diff_rule,
+                    task_id: Some(task_id),
+                    verdict: v,
+                    engine_decision: e.decision,
+                    engine_reason: &e.reason,
+                    old_reason: &old_reason,
+                    engine_kind: e.kind.as_deref(),
+                    old_kind,
+                    engine_action_id: e.action_id,
+                    now,
+                })
+                .await?;
+            report.diffs += 1;
         }
         Ok(())
+    }
+
+    /// Closes the comparisons the per-PR pass no longer reaches: a (PR, head, rule) whose
+    /// head was replaced, or whose task left the in-flight set, inside the window. Each
+    /// recent decision group (the newest `ENGINE_LIST_MAX` rows) without a shadow diff is
+    /// compared once its window ran out, against the task's notes, events, stages and PR
+    /// row as they are now (what the old poller wrote for that head is still there).
+    async fn sweep(&self, report: &mut PassReport) -> StoreResult<()> {
+        let now = self.clock.now();
+        let rows = self
+            .store
+            .list_engine_actions(&EngineActionFilter {
+                limit: ENGINE_LIST_MAX,
+                ..EngineActionFilter::default()
+            })
+            .await?;
+        let diffs: HashSet<(PrKey, String, String, Uuid)> = self
+            .store
+            .list_shadow_diffs(&ShadowDiffFilter {
+                limit: ENGINE_LIST_MAX,
+                ..ShadowDiffFilter::default()
+            })
+            .await?
+            .into_iter()
+            .filter_map(|d| Some((d.key, d.head_sha, d.rule, d.task_id?)))
+            .collect();
+        type Group = (PrKey, String, String, Uuid);
+        let mut groups: HashMap<Group, Vec<EngineAction>> = HashMap::new();
+        for r in rows {
+            let Some(task) = r.task_id else { continue };
+            if r.key.host != self.host {
+                continue;
+            }
+            groups
+                .entry((r.key.clone(), r.head_sha.clone(), r.rule.clone(), task))
+                .or_default()
+                .push(r);
+        }
+        for ((key, head, rule, task), rows) in groups {
+            if diffs.contains(&(key.clone(), head.clone(), rule.clone(), task)) {
+                continue;
+            }
+            let Some(rule) = self
+                .registry
+                .rules()
+                .iter()
+                .map(|r| RuleId(r.id()))
+                .find(|r| r.as_str() == rule)
+            else {
+                continue;
+            };
+            // Only a window that ran out: a live one is the per-PR pass's.
+            let Some(e) = engine_side(&rows) else {
+                continue;
+            };
+            if now < e.acted_at.unwrap_or(e.first_seen) + SHADOW_WINDOW {
+                continue;
+            }
+            let task_id = crate::domain::TaskId::from(task);
+            let Some(pr) = self
+                .store
+                .task_prs(&[task_id])
+                .await?
+                .into_iter()
+                .find(|p| {
+                    p.number == Some(key.number)
+                        && RepoRef::parse(&p.repo).is_some_and(|r| r.to_string() == key.repo_path)
+                })
+            else {
+                continue;
+            };
+            let notes = self.system_notes(task_id).await?;
+            let events = self.store.task_events(task_id).await?;
+            let stages = self.store.task_stages(task_id).await?;
+            let ev = OldEvidence {
+                repo: &pr.repo,
+                number: key.number,
+                head: &head,
+                marks: &pr.review_marks,
+                notes: &notes,
+                events: &events,
+                stages: &stages,
+                merge_sha: pr.merge_commit_sha.as_deref(),
+                since: now,
+            };
+            self.compare(&key, task, rule, rows, &ev, Some(&diffs), now, report)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The task's system notes as the comparator reads them.
+    async fn system_notes(&self, task: crate::domain::TaskId) -> StoreResult<Vec<NoteSeen>> {
+        Ok(self
+            .store
+            .task_thread(task)
+            .await?
+            .into_iter()
+            .filter(|m| m.kind == MessageKind::System)
+            .filter_map(|m| {
+                m.subject.map(|subject| NoteSeen {
+                    subject,
+                    body: m.body,
+                    at: m.created_at,
+                })
+            })
+            .collect())
     }
 }

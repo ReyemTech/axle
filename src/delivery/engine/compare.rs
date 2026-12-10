@@ -129,6 +129,12 @@ fn links_pr(body: &str, repo: &str, number: i64) -> bool {
     })
 }
 
+/// `body` names commit `head` (the CI note's `Head:` line, full SHA, ignoring ASCII case).
+fn names_head(body: &str, head: &str) -> bool {
+    let want = format!("head: {}", head.to_ascii_lowercase());
+    body.to_ascii_lowercase().lines().any(|l| l.trim() == want)
+}
+
 /// The reason the old side carries for a rule the old poller does not have.
 pub const NO_LEGACY: &str = "no legacy rule";
 
@@ -146,11 +152,14 @@ pub fn old_side(rule: RuleId, ev: &OldEvidence) -> Option<OldSide> {
         since,
         ..
     } = *ev;
-    let note = |prefixes: &[String], kind: &'static str, none: String| match notes
+    // A CI note also names the head it is for (one note per head): a note for an earlier
+    // head written inside the window is not this head's.
+    let note = |prefixes: &[String], kind: &'static str, none: String, by_head: bool| match notes
         .iter()
         .filter(|n| n.at >= since)
         .filter(|n| prefixes.iter().any(|p| names_pr(&n.subject, p)))
         .filter(|n| links_pr(&n.body, repo, number))
+        .filter(|n| !by_head || names_head(&n.body, head))
         .min_by_key(|n| n.at)
     {
         Some(n) => OldSide {
@@ -171,9 +180,11 @@ pub fn old_side(rule: RuleId, ev: &OldEvidence) -> Option<OldSide> {
             &[format!("CI failing on PR #{number}")],
             "note_ci_failing",
             format!(
-                "no \"CI failing on PR #{number}\" note since {}",
+                "no \"CI failing on PR #{number}\" note for head {} since {}",
+                &head[..head.len().min(7)],
                 when(since)
             ),
+            true,
         ),
         RuleId::FINDINGS_NOTE => note(
             &[
@@ -185,6 +196,7 @@ pub fn old_side(rule: RuleId, ev: &OldEvidence) -> Option<OldSide> {
                 "no review-feedback note on PR #{number} since {}",
                 when(since)
             ),
+            false,
         ),
         RuleId::REVIEW_ROUND => {
             let on_head = |h: &Option<String>| {
@@ -529,7 +541,8 @@ mod tests {
         NoteSeen {
             subject: subject.into(),
             body: format!(
-                "{subject}: build\n\nChecks: https://github.com/{repo}/pull/{number}/checks"
+                "{subject}: build\n\nChecks: https://github.com/{repo}/pull/{number}/checks\n\n\
+                 Head: bbbbbbbb2"
             ),
             at,
         }
@@ -580,7 +593,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             o.reason,
-            "no \"CI failing on PR #7\" note since 2026-12-09T10:00:00Z"
+            "no \"CI failing on PR #7\" note for head bbbbbbb since 2026-12-09T10:00:00Z"
         );
         assert_eq!(e.reason, "CI is passing on head bbbbbbb");
         assert_eq!(verdict(&e, &o, T0), Some(ShadowVerdict::Match));
@@ -974,5 +987,19 @@ mod tests {
             verdict(&e, &o, acted + SHADOW_WINDOW),
             Some(ShadowVerdict::EngineOnly)
         );
+    }
+
+    #[test]
+    fn ci_note_for_an_earlier_head_is_not_this_heads() {
+        // A CI note for head aaaa written just before head bbbb appeared (inside the window)
+        // does not stand for bbbb.
+        let marks = ReviewMarks::default();
+        let mut n = note("CI failing on PR #7", T0);
+        n.body = n.body.replace("Head: bbbbbbbb2", "Head: aaaaaaaa1");
+        let notes = [n];
+        let mut ev = evidence(&notes, &[], &[], &marks);
+        assert!(!old_side(RuleId::CI_NOTE, &ev).unwrap().acted);
+        ev.head = "aaaaaaaa1";
+        assert!(old_side(RuleId::CI_NOTE, &ev).unwrap().acted);
     }
 }
