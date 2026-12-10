@@ -37,6 +37,8 @@ pub struct ShadowEngine {
     observer: Observer,
     host: String,
     reconcile: Duration,
+    /// The reconcile interval while webhooks are not healthy (`AXL_GITHUB_POLL_SECS`).
+    fallback: Duration,
     retention_days: u32,
     handle: PollerHandle,
     log: LogSink,
@@ -68,10 +70,28 @@ impl ShadowEngine {
             observer: Observer::new(state.store.clone(), state.clock.clone(), forge, log.clone()),
             host,
             reconcile: state.config.engine_reconcile,
+            fallback: state.config.github.poll,
             retention_days: state.config.engine_log_retention_days,
             handle,
             log,
         })
+    }
+
+    /// How long until the next reconcile: `AXL_ENGINE_RECONCILE_SECS` while this scope's
+    /// webhooks are healthy, else at most `AXL_GITHUB_POLL_SECS`
+    /// (`service::forge_webhooks::reconcile_interval`). A failed health read counts as not
+    /// healthy.
+    pub async fn reconcile_every(&self) -> Duration {
+        use crate::service::forge_webhooks::{reconcile_interval, summary};
+        let healthy =
+            match summary(&*self.store, ForgeKind::Github.as_str(), self.clock.now()).await {
+                Ok(s) => s.healthy,
+                Err(e) => {
+                    (self.log)(format!("engine: read webhook health: {e}"));
+                    false
+                }
+            };
+        reconcile_interval(self.reconcile, self.fallback, healthy)
     }
 
     fn reconcile_gap(&self) -> time::Duration {
@@ -181,7 +201,7 @@ impl ShadowEngine {
         loop {
             let reconcile = tokio::time::Instant::now() >= next_reconcile;
             if reconcile {
-                next_reconcile = tokio::time::Instant::now() + self.reconcile;
+                next_reconcile = tokio::time::Instant::now() + self.reconcile_every().await;
             }
             self.guarded_tick(reconcile).await;
             let now = tokio::time::Instant::now();
