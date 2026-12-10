@@ -1,27 +1,41 @@
-//! The rule pass: after each shadow drain, every in-flight PR with a stored snapshot goes
+//! The rule pass: after each shadow drain, every in-flight PR (and, for `SETTLED_FOLLOW`,
+//! every PR of a task that just left the in-flight set) with a stored snapshot goes
 //! through `decide`, the executor records the decisions, and the comparator writes how they
 //! compare with what the old poller did. It reads tasks, notes and `task_prs` and writes
 //! only `engine_actions` and `engine_shadow_diffs`.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::json;
 use uuid::Uuid;
 
-use super::compare::{CAP_COMMENT, NoteSeen, SHADOW_WINDOW, engine_side, old_side, verdict};
-use super::decide::marks::{PATCH_HASH, REVIEWED_COMMITS, REVIEWED_HEAD};
-use super::decide::{REVIEW_REQUEST_TIMEOUT, RULES, RuleContext, TaskLink, decide};
+use super::compare::{
+    AUTO_COMPLETE_REOPEN, CAP_COMMENT, EngineSide, NO_LEGACY, NoteSeen, OldEvidence, OldSide,
+    SETTLED_FOLLOW, SHADOW_WINDOW, engine_reopen_side, engine_side, old_completed_at,
+    old_reopen_side, old_side, split_lifecycle, verdict,
+};
+use super::decide::auto_complete::{parent_rank, stack_landing};
+use super::decide::marks::{
+    CAP_REACHED, PATCH_HASH, REQUESTED_HEAD, REVIEWED_COMMITS, REVIEWED_HEAD,
+};
+use super::decide::{
+    DeliveryContext, Extensions, MAX_PARENTS, REVIEW_REQUEST_TIMEOUT, RuleContext, RuleId,
+    StackMember, TaskLink, decide, no_extensions,
+};
 use super::execute::{Executor, PrDecisions};
-use super::model::{ForgeKind, ForgeRepo, PrSnapshot};
+use super::model::{CrState, ForgeKind, ForgeRepo, PrSnapshot};
+use super::registry::{ActionHandlers, RuleRegistry};
 use super::review::ReviewService;
 use crate::clock::Clock;
 use crate::delivery::github::credentials::{GithubCredentials, TokenPurpose};
 use crate::delivery::github::poller::LogSink;
 use crate::delivery::links::RepoRef;
 use crate::domain::{MessageKind, TaskPr};
+use crate::store::completes_into_delivering;
 use crate::store::{
-    ENGINE_LIST_MAX, EngineActionFilter, EngineMark, InFlight, PrKey, ShadowDiffFilter,
-    ShadowDiffWrite, Store, StoreResult,
+    BranchSide, DecisionKind, ENGINE_LIST_MAX, EngineAction, EngineActionFilter, EngineMark,
+    InFlight, PrKey, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, Store, StoreResult,
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -45,12 +59,17 @@ pub struct RulePass {
     write: Option<Arc<dyn GithubCredentials>>,
     reviewer: Arc<dyn ReviewService>,
     executor: Executor,
+    registry: Arc<RuleRegistry>,
+    extensions: Arc<Extensions>,
     log: LogSink,
 }
 
 /// The old poller's review marks on `pr` as in-memory engine marks: the commits Codex
-/// reviewed and the reviewed head's patch hash (the facts DE 7 backfills). Its request marks
-/// are left out: the engine proves a pending request from the snapshot.
+/// reviewed, the reviewed head's patch hash (the facts DE 7 backfills) and whether the review
+/// cap was reached, and the head it last asked the reviewer to review (`requested_head`,
+/// without a time: the old poller does not keep one). The snapshot reads only the latest
+/// conversation comments, so a request comment can be past it; the recorded head keeps that
+/// request pending until the reviewer has a round on it.
 pub fn virtual_marks(key: &PrKey, pr: &TaskPr, now: time::OffsetDateTime) -> Vec<EngineMark> {
     let marks = &pr.review_marks;
     let mut out = Vec::new();
@@ -73,7 +92,43 @@ pub fn virtual_marks(key: &PrKey, pr: &TaskPr, now: time::OffsetDateTime) -> Vec
             created_at: now,
         });
     }
+    if let Some(h) = marks.requested_head.as_ref().filter(|h| !h.is_empty()) {
+        out.push(EngineMark {
+            key: key.clone(),
+            head_sha: h.clone(),
+            rule: "review_round".into(),
+            detail: json!({ REQUESTED_HEAD: h }),
+            created_at: now,
+        });
+    }
+    if marks.cap_reached {
+        out.push(EngineMark {
+            key: key.clone(),
+            head_sha: head,
+            rule: "review_round".into(),
+            detail: json!({ CAP_REACHED: true }),
+            created_at: now,
+        });
+    }
     out
+}
+
+/// The merge commit the old poller's merged completion names: the stack's landing on the
+/// default branch (legacy `complete_on_merge` recorded the commit `stack_merge` landed with,
+/// which the task's Merged stage holds), not a follower's own merge into its parent's
+/// branch. The Merged stage's recorded commit, else `landing`, else the PR's own.
+pub fn landing_evidence(
+    stages: &[crate::domain::TaskStageRow],
+    landing: Option<String>,
+    own: Option<&str>,
+) -> Option<String> {
+    stages
+        .iter()
+        .find(|r| r.stage == crate::domain::DeliveryStage::Merged)
+        .and_then(|r| r.detail.as_ref())
+        .and_then(|d| d["sha"].as_str().map(str::to_string))
+        .or(landing)
+        .or(own.map(str::to_string))
 }
 
 /// The review-cap comment on `s`'s PR, as the comparator's `CAP_COMMENT` evidence entry.
@@ -102,6 +157,8 @@ impl RulePass {
     ) -> Self {
         Self {
             executor: Executor::shadow(store.clone()),
+            registry: Arc::new(RuleRegistry::builtin()),
+            extensions: Arc::new(no_extensions().clone()),
             store,
             clock,
             host,
@@ -109,6 +166,24 @@ impl RulePass {
             reviewer,
             log,
         }
+    }
+
+    /// Runs the rules in `registry` instead of the built-in ones.
+    pub fn with_rules(mut self, registry: Arc<RuleRegistry>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    /// Records custom action kinds with `handlers`.
+    pub fn with_handlers(mut self, handlers: Arc<ActionHandlers>) -> Self {
+        self.executor = Executor::shadow(self.store.clone()).with_handlers(handlers);
+        self
+    }
+
+    /// Hands `extensions` to every rule (`RuleContext::extensions`).
+    pub fn with_extensions(mut self, extensions: Arc<Extensions>) -> Self {
+        self.extensions = extensions;
+        self
     }
 
     /// The write credential's key (`CredentialSource::key`) for `repo`, or `None` (no provider,
@@ -124,17 +199,136 @@ impl RulePass {
         }
     }
 
+    /// The stored snapshot of `number` in `key`'s repository.
+    async fn snapshot_of(&self, key: &PrKey, number: i64) -> StoreResult<Option<PrSnapshot>> {
+        let k = PrKey {
+            number,
+            ..key.clone()
+        };
+        Ok(self
+            .store
+            .pr_snapshot(&k)
+            .await?
+            .and_then(|s| PrSnapshot::from_stored(&s).ok()))
+    }
+
+    /// The task's PRs in stack order with their stored snapshots and their own marks (the
+    /// stored engine marks plus the old poller's as `virtual_marks`), so a sibling's review
+    /// carried across a rebase-only push counts as the old poller counts it. Each member is
+    /// read under its own repository (a task can span repositories, and two of its PRs can
+    /// share a number), and a merged member carries its stack parents, so a task-level rule
+    /// can tell whether its work reached the default branch.
+    async fn stack(
+        &self,
+        f: &InFlight,
+        key: &PrKey,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Vec<StackMember>> {
+        let mut out = Vec::new();
+        for pr in self.store.task_prs(&[f.task.id]).await? {
+            let Some(number) = pr.number else { continue };
+            let Some(repo) = RepoRef::parse(&pr.repo) else {
+                continue;
+            };
+            let k = PrKey {
+                repo_path: repo.to_string(),
+                number,
+                ..key.clone()
+            };
+            let mut marks = self.store.engine_marks(&k).await?;
+            marks.extend(virtual_marks(&k, &pr, now));
+            let snapshot = self.snapshot_of(&k, number).await?;
+            let parents = match &snapshot {
+                Some(s) if s.change.state == CrState::Merged => {
+                    self.parents(&repo, s, pr.stacked_on.map(|(_, p)| p))
+                        .await?
+                }
+                _ => Vec::new(),
+            };
+            out.push(StackMember {
+                repo: k.repo_path.clone(),
+                number,
+                snapshot,
+                marks,
+                parents,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Stored snapshots of the PRs whose source branch `snap` targets, then theirs, nearest
+    /// first: linked PRs of any task, at most `MAX_PARENTS`.
+    /// `recorded`: the parent number the child's row records (`stacked_on`), which ranks
+    /// first (`parent_rank`); each parent's own row gives the next level's.
+    async fn parents(
+        &self,
+        repo: &RepoRef,
+        snap: &PrSnapshot,
+        recorded: Option<i64>,
+    ) -> StoreResult<Vec<PrSnapshot>> {
+        let key = snap.key();
+        let mut out: Vec<PrSnapshot> = Vec::new();
+        let mut branch = snap.change.target_branch.clone();
+        let mut want = recorded;
+        while out.len() < MAX_PARENTS {
+            let rows = self
+                .store
+                .prs_by_branch(&repo.to_string(), &branch, BranchSide::Head)
+                .await?;
+            let mut found: Option<(PrSnapshot, Option<i64>)> = None;
+            for pr in rows {
+                let Some(n) = pr.number else { continue };
+                if n == snap.change.number || out.iter().any(|p| p.change.number == n) {
+                    continue;
+                }
+                if let Some(s) = self.snapshot_of(&key, n).await?
+                    && s.change.source_branch == branch
+                {
+                    let better = found
+                        .as_ref()
+                        .is_none_or(|(f, _)| parent_rank(&s, want) > parent_rank(f, want));
+                    if better {
+                        found = Some((s, pr.stacked_on.map(|(_, p)| p)));
+                    }
+                }
+            }
+            let Some((parent, next)) = found else { break };
+            branch = parent.change.target_branch.clone();
+            want = next;
+            out.push(parent);
+        }
+        Ok(out)
+    }
+
     /// Decides, records and compares every in-flight PR with a snapshot. A failure on one PR
     /// is logged and the pass goes on.
     pub async fn run(&self) -> PassReport {
         let mut report = PassReport::default();
-        let in_flight = match self.store.delivery_in_flight().await {
+        let mut in_flight = match self.store.delivery_in_flight().await {
             Ok(rows) => rows,
             Err(e) => {
                 (self.log)(format!("engine: rule pass: {e}"));
                 return report;
             }
         };
+        // Tasks that just left the in-flight set are decided and compared a while longer.
+        match self
+            .store
+            .delivery_settled(self.clock.now() - SETTLED_FOLLOW)
+            .await
+        {
+            Ok(rows) => {
+                for f in rows {
+                    if !in_flight
+                        .iter()
+                        .any(|g| g.task.id == f.task.id && g.pr.url == f.pr.url)
+                    {
+                        in_flight.push(f);
+                    }
+                }
+            }
+            Err(e) => (self.log)(format!("engine: rule pass: settled tasks: {e}")),
+        }
         for f in &in_flight {
             match self.one(f, &mut report).await {
                 Ok(()) => {}
@@ -145,136 +339,10 @@ impl RulePass {
                 )),
             }
         }
-        match self.sweep(&mut report).await {
-            Ok(()) => {}
-            Err(e) => (self.log)(format!("engine: rule pass: sweep: {e}")),
+        if let Err(e) = self.sweep(&mut report).await {
+            (self.log)(format!("engine: rule pass: sweep: {e}"));
         }
         report
-    }
-
-    /// Closes the comparisons the per-PR pass no longer reaches: a (PR, head, rule) whose
-    /// head was replaced, or whose task left the in-flight set, inside the window. Each
-    /// recent decision group (the newest `ENGINE_LIST_MAX` rows) without a shadow diff is
-    /// compared once its window ran out, against the task's notes and its PR row as they are
-    /// now (a note or mark the old poller wrote for that head is still there).
-    async fn sweep(&self, report: &mut PassReport) -> StoreResult<()> {
-        use std::collections::{HashMap, HashSet};
-        let now = self.clock.now();
-        let rows = self
-            .store
-            .list_engine_actions(&EngineActionFilter {
-                limit: ENGINE_LIST_MAX,
-                ..EngineActionFilter::default()
-            })
-            .await?;
-        let diffs: HashSet<(PrKey, String, String, Option<Uuid>)> = self
-            .store
-            .list_shadow_diffs(&ShadowDiffFilter {
-                limit: ENGINE_LIST_MAX,
-                ..ShadowDiffFilter::default()
-            })
-            .await?
-            .into_iter()
-            .map(|d| (d.key, d.head_sha, d.rule, d.task_id))
-            .collect();
-        type Group = (PrKey, String, String, Uuid);
-        let mut groups: HashMap<Group, Vec<_>> = HashMap::new();
-        for r in rows {
-            let Some(task) = r.task_id else { continue };
-            if r.key.host != self.host {
-                continue;
-            }
-            groups
-                .entry((r.key.clone(), r.head_sha.clone(), r.rule.clone(), task))
-                .or_default()
-                .push(r);
-        }
-        let mut notes_of: HashMap<Uuid, Vec<NoteSeen>> = HashMap::new();
-        for ((key, head, rule, task), rows) in groups {
-            if diffs.contains(&(key.clone(), head.clone(), rule.clone(), Some(task))) {
-                continue;
-            }
-            let Some(rule) = RULES.iter().copied().find(|r| r.as_str() == rule) else {
-                continue;
-            };
-            let Some(e) = engine_side(&rows) else {
-                continue;
-            };
-            // Only a window that ran out: a live one is the per-PR pass's.
-            if now < e.acted_at.unwrap_or(e.first_seen) + SHADOW_WINDOW {
-                continue;
-            }
-            let task_id = crate::domain::TaskId::from(task);
-            let Some(pr) = self
-                .store
-                .task_prs(&[task_id])
-                .await?
-                .into_iter()
-                .find(|p| {
-                    p.number == Some(key.number)
-                        && RepoRef::parse(&p.repo).is_some_and(|r| r.to_string() == key.repo_path)
-                })
-            else {
-                continue;
-            };
-            if let std::collections::hash_map::Entry::Vacant(slot) = notes_of.entry(task) {
-                let notes = self
-                    .store
-                    .task_thread(task_id)
-                    .await?
-                    .into_iter()
-                    .filter(|m| m.kind == MessageKind::System)
-                    .filter_map(|m| {
-                        m.subject.map(|subject| NoteSeen {
-                            subject,
-                            body: m.body,
-                            at: m.created_at,
-                        })
-                    })
-                    .collect();
-                slot.insert(notes);
-            }
-            let mut notes = notes_of[&task].clone();
-            if let Some(snap) = self
-                .store
-                .pr_snapshot(&key)
-                .await?
-                .and_then(|s| PrSnapshot::from_stored(&s).ok())
-            {
-                notes.extend(cap_comment(&snap, &*self.reviewer));
-            }
-            let notes = &notes;
-            let o = old_side(
-                rule,
-                &pr.repo,
-                key.number,
-                &pr.review_marks,
-                notes,
-                &head,
-                e.first_seen - SHADOW_WINDOW,
-            );
-            let Some(v) = verdict(&e, &o, now) else {
-                continue;
-            };
-            self.store
-                .upsert_shadow_diff(&ShadowDiffWrite {
-                    key: &key,
-                    head_sha: &head,
-                    rule: rule.as_str(),
-                    task_id: Some(task),
-                    verdict: v,
-                    engine_decision: e.decision,
-                    engine_reason: &e.reason,
-                    old_reason: &o.reason,
-                    engine_kind: e.kind.as_deref(),
-                    old_kind: o.kind,
-                    engine_action_id: e.action_id,
-                    now,
-                })
-                .await?;
-            report.diffs += 1;
-        }
-        Ok(())
     }
 
     async fn one(&self, f: &InFlight, report: &mut PassReport) -> StoreResult<()> {
@@ -298,9 +366,26 @@ impl RulePass {
             }
         };
         let now = self.clock.now();
-        let max = crate::service::settings::effective(&*self.store, Some(f.task.project_id))
-            .await?
-            .review_max_rounds();
+        let settings =
+            crate::service::settings::effective(&*self.store, Some(f.task.project_id)).await?;
+        let max = settings.review_max_rounds();
+        let events = self.store.task_events(f.task.id).await?;
+        let stages = self.store.task_stages(f.task.id).await?;
+        let stage = stages
+            .iter()
+            .map(|r| r.stage)
+            .max()
+            .max(f.task.delivery_stage);
+        let completed_at = events
+            .iter()
+            .rev()
+            .find(|e| completes_into_delivering(e))
+            .map(|e| e.at);
+        let stack = self.stack(f, &key, now).await?;
+        let parents = self
+            .parents(&repo, &snap, f.pr.stacked_on.map(|(_, p)| p))
+            .await?;
+        let delivery = DeliveryContext::of(&f.delivery);
         let credential = self.write_key(&repo).await;
         let mut marks = self.store.engine_marks(&key).await?;
         marks.extend(virtual_marks(&key, &f.pr, now));
@@ -309,13 +394,21 @@ impl RulePass {
             task: Some(TaskLink {
                 task_id,
                 status: f.task.status,
+                stage,
+                completed_at,
             }),
             review_max_rounds: max,
             review_timeout: REVIEW_REQUEST_TIMEOUT,
             can_write: credential.is_some(),
             reviewer: &*self.reviewer,
+            auto_complete: settings.auto_complete(),
+            retarget_stacked: settings.retarget_stacked(),
+            stack: &stack,
+            parents: &parents,
+            delivery: &delivery,
+            extensions: &self.extensions,
         };
-        let decisions = decide(&snap, &marks, &ctx, now);
+        let decisions = decide(&self.registry, &snap, &marks, &ctx, now);
         let head = snap.change.head_sha.as_str();
         self.executor
             .record(
@@ -332,23 +425,14 @@ impl RulePass {
         report.prs += 1;
         report.decisions += decisions.len();
 
-        let notes: Vec<NoteSeen> = self
-            .store
-            .task_thread(f.task.id)
-            .await?
-            .into_iter()
-            .filter(|m| m.kind == MessageKind::System)
-            .filter_map(|m| {
-                m.subject.map(|subject| NoteSeen {
-                    subject,
-                    body: m.body,
-                    at: m.created_at,
-                })
-            })
-            .collect();
-        let mut notes = notes;
+        let mut notes = self.system_notes(f.task.id).await?;
         notes.extend(cap_comment(&snap, &*self.reviewer));
-        for rule in RULES {
+        let merged_sha = landing_evidence(
+            &stages,
+            stack_landing(&snap, &parents, &stack).and_then(|l| l.sha),
+            snap.change.merge_commit_sha.as_deref(),
+        );
+        for rule in self.registry.rules().iter().map(|r| RuleId(r.id())) {
             let rows = self
                 .store
                 .list_engine_actions(&EngineActionFilter {
@@ -364,33 +448,102 @@ impl RulePass {
                 .into_iter()
                 .filter(|r| r.key.forge == key.forge && r.key.host == key.host)
                 .collect();
-            let Some(e) = engine_side(&rows) else {
-                continue;
-            };
-            let o = old_side(
-                rule,
-                &f.pr.repo,
+            let ev = OldEvidence {
+                repo: &f.pr.repo,
                 number,
-                &f.pr.review_marks,
-                &notes,
                 head,
-                e.first_seen - SHADOW_WINDOW,
-            );
-            let Some(v) = verdict(&e, &o, now) else {
+                marks: &f.pr.review_marks,
+                notes: &notes,
+                events: &events,
+                stages: &stages,
+                merge_sha: merged_sha.as_deref(),
+                since: now,
+            };
+            self.compare(&key, task_id, rule, rows, &ev, None, now, report)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Compares one (PR, head, rule)'s decision rows with the old poller's evidence `ev`
+    /// (its `since` is set here) and writes the diff once it has a verdict. `auto_complete`
+    /// compares its completion and its reopen apart. With `skip`, a diff already written
+    /// for the (PR, head, diff rule, task) is left alone.
+    #[allow(clippy::too_many_arguments)]
+    async fn compare(
+        &self,
+        key: &PrKey,
+        task_id: Uuid,
+        rule: RuleId,
+        rows: Vec<EngineAction>,
+        ev: &OldEvidence<'_>,
+        skip: Option<&HashSet<(PrKey, String, String, Uuid)>>,
+        now: time::OffsetDateTime,
+        report: &mut PassReport,
+    ) -> StoreResult<()> {
+        let evidence = |since: time::OffsetDateTime| OldEvidence { since, ..*ev };
+        let head = ev.head;
+        // (diff key, engine side, old side) per comparison; `auto_complete` compares its
+        // completion and its reopen apart, each with the old poller's matching event.
+        let mut comparisons: Vec<(&str, EngineSide, Option<OldSide>)> = Vec::new();
+        if rule == RuleId::AUTO_COMPLETE {
+            let (completion, reopens) = split_lifecycle(rows);
+            let first_completion = completion
+                .iter()
+                .filter(|r| r.decision == DecisionKind::Action)
+                .map(|r| r.first_seen_at)
+                .min();
+            if let Some(e) = engine_side(&completion) {
+                let ev = evidence(e.first_seen - SHADOW_WINDOW);
+                comparisons.push((rule.as_str(), e, old_side(rule, &ev)));
+            }
+            if let Some(e) = engine_reopen_side(&completion, &reopens) {
+                let ev = evidence(e.first_seen - SHADOW_WINDOW);
+                let o = old_reopen_side(&ev, old_completed_at(&ev).or(first_completion));
+                // Neither side reopened: nothing to compare.
+                if e.acted || o.acted {
+                    comparisons.push((AUTO_COMPLETE_REOPEN, e, Some(o)));
+                }
+            }
+        } else if let Some(e) = engine_side(&rows) {
+            let ev = evidence(e.first_seen - SHADOW_WINDOW);
+            comparisons.push((rule.as_str(), e, old_side(rule, &ev)));
+        }
+        for (diff_rule, e, old) in comparisons {
+            if skip.is_some_and(|d| {
+                d.contains(&(
+                    key.clone(),
+                    head.to_string(),
+                    diff_rule.to_string(),
+                    task_id,
+                ))
+            }) {
                 continue;
+            }
+            let (v, old_reason, old_kind) = match old {
+                Some(o) => match verdict(&e, &o, now) {
+                    Some(v) => (v, o.reason, o.kind),
+                    None => continue,
+                },
+                // A rule the old poller does not have: its actions are engine-only, its
+                // skips are not compared.
+                None if e.decision == DecisionKind::Action || e.acted => {
+                    (ShadowVerdict::EngineOnly, NO_LEGACY.to_string(), None)
+                }
+                None => continue,
             };
             self.store
                 .upsert_shadow_diff(&ShadowDiffWrite {
-                    key: &key,
+                    key,
                     head_sha: head,
-                    rule: rule.as_str(),
+                    rule: diff_rule,
                     task_id: Some(task_id),
                     verdict: v,
                     engine_decision: e.decision,
                     engine_reason: &e.reason,
-                    old_reason: &o.reason,
+                    old_reason: &old_reason,
                     engine_kind: e.kind.as_deref(),
-                    old_kind: o.kind,
+                    old_kind,
                     engine_action_id: e.action_id,
                     now,
                 })
@@ -398,5 +551,225 @@ impl RulePass {
             report.diffs += 1;
         }
         Ok(())
+    }
+
+    /// Closes the comparisons the per-PR pass no longer reaches: a (PR, head, rule) whose
+    /// head was replaced, or whose task left the in-flight set, inside the window. Each
+    /// recent decision group (the newest `ENGINE_LIST_MAX` rows) without a shadow diff is
+    /// compared once its window ran out, against the task's notes, events, stages and PR
+    /// row as they are now (what the old poller wrote for that head is still there).
+    async fn sweep(&self, report: &mut PassReport) -> StoreResult<()> {
+        let now = self.clock.now();
+        let rows = self
+            .store
+            .list_engine_actions(&EngineActionFilter {
+                limit: ENGINE_LIST_MAX,
+                ..EngineActionFilter::default()
+            })
+            .await?;
+        let diffs: HashSet<(PrKey, String, String, Uuid)> = self
+            .store
+            .list_shadow_diffs(&ShadowDiffFilter {
+                limit: ENGINE_LIST_MAX,
+                ..ShadowDiffFilter::default()
+            })
+            .await?
+            .into_iter()
+            .filter_map(|d| Some((d.key, d.head_sha, d.rule, d.task_id?)))
+            .collect();
+        type Group = (PrKey, String, String, Uuid);
+        let mut groups: HashMap<Group, Vec<EngineAction>> = HashMap::new();
+        for r in rows {
+            let Some(task) = r.task_id else { continue };
+            if r.key.host != self.host {
+                continue;
+            }
+            groups
+                .entry((r.key.clone(), r.head_sha.clone(), r.rule.clone(), task))
+                .or_default()
+                .push(r);
+        }
+        for ((key, head, rule, task), rows) in groups {
+            // Every comparison of the group has its diff already: nothing to close. A
+            // lifecycle rule has a key per comparison (`auto_complete`'s completion and its
+            // reopen), each checked on its own; `compare` skips the ones written.
+            // (A reopen can be the old poller's alone, so `auto_complete` is skipped only with
+            // both diffs.)
+            let has = |r: &str| diffs.contains(&(key.clone(), head.clone(), r.to_string(), task));
+            if has(&rule) && (rule != RuleId::AUTO_COMPLETE.as_str() || has(AUTO_COMPLETE_REOPEN)) {
+                continue;
+            }
+            let Some(rule) = self
+                .registry
+                .rules()
+                .iter()
+                .map(|r| RuleId(r.id()))
+                .find(|r| r.as_str() == rule)
+            else {
+                continue;
+            };
+            // Only a window that ran out: a live one is the per-PR pass's.
+            let Some(e) = engine_side(&rows) else {
+                continue;
+            };
+            if now < e.acted_at.unwrap_or(e.first_seen) + SHADOW_WINDOW {
+                continue;
+            }
+            let task_id = crate::domain::TaskId::from(task);
+            let Some(pr) = self
+                .store
+                .task_prs(&[task_id])
+                .await?
+                .into_iter()
+                .find(|p| {
+                    p.number == Some(key.number)
+                        && RepoRef::parse(&p.repo).is_some_and(|r| r.to_string() == key.repo_path)
+                })
+            else {
+                continue;
+            };
+            let mut notes = self.system_notes(task_id).await?;
+            if let Some(snap) = self
+                .store
+                .pr_snapshot(&key)
+                .await?
+                .and_then(|s| PrSnapshot::from_stored(&s).ok())
+            {
+                notes.extend(cap_comment(&snap, &*self.reviewer));
+            }
+            let events = self.store.task_events(task_id).await?;
+            let stages = self.store.task_stages(task_id).await?;
+            let merged_sha = landing_evidence(&stages, None, pr.merge_commit_sha.as_deref());
+            let ev = OldEvidence {
+                repo: &pr.repo,
+                number: key.number,
+                head: &head,
+                marks: &pr.review_marks,
+                notes: &notes,
+                events: &events,
+                stages: &stages,
+                merge_sha: merged_sha.as_deref(),
+                since: now,
+            };
+            self.compare(&key, task, rule, rows, &ev, Some(&diffs), now, report)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The task's system notes as the comparator reads them.
+    async fn system_notes(&self, task: crate::domain::TaskId) -> StoreResult<Vec<NoteSeen>> {
+        Ok(self
+            .store
+            .task_thread(task)
+            .await?
+            .into_iter()
+            .filter(|m| m.kind == MessageKind::System)
+            .filter_map(|m| {
+                m.subject.map(|subject| NoteSeen {
+                    subject,
+                    body: m.body,
+                    at: m.created_at,
+                })
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod landing_evidence_tests {
+    use super::landing_evidence;
+    use crate::domain::{DeliveryStage, TaskId, TaskStageRow};
+
+    #[test]
+    fn merged_evidence_names_the_stack_landing_not_the_followers_own_merge() {
+        // A follower merged into its parent's branch as c0ffee01; the stack landed on main as
+        // 1a2d1a2d. The old poller's merged completion names 1a2d1a2d.
+        assert_eq!(
+            landing_evidence(&[], Some("1a2d1a2d".into()), Some("c0ffee01")).as_deref(),
+            Some("1a2d1a2d")
+        );
+        // The Merged stage's recorded commit wins (it is what the poller completed with).
+        let merged = TaskStageRow {
+            task_id: TaskId::new(),
+            stage: DeliveryStage::Merged,
+            reached_at: time::macros::datetime!(2026-12-09 10:00 UTC),
+            implied: false,
+            signal_id: None,
+            detail: Some(serde_json::json!({ "sha": "5ta6e000" })),
+        };
+        assert_eq!(
+            landing_evidence(&[merged], Some("1a2d1a2d".into()), Some("c0ffee01")).as_deref(),
+            Some("5ta6e000")
+        );
+        // Nothing else known: the PR's own merge.
+        assert_eq!(
+            landing_evidence(&[], None, Some("c0ffee01")).as_deref(),
+            Some("c0ffee01")
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::domain::{
+        CiState, PrLinkedBy, PrState, ProjectId, ReviewMarks, ReviewState, TaskId,
+    };
+
+    #[test]
+    fn virtual_marks_carry_the_old_pollers_requested_head() {
+        // The old poller's `requested_head` becomes a request mark for that head (no time),
+        // so a request whose comment is past the conversation read still counts as pending.
+        let now = datetime!(2026-12-09 12:00 UTC);
+        let key = PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 7,
+        };
+        let mut pr = TaskPr {
+            task_id: TaskId::new(),
+            project_id: ProjectId::new(),
+            repo: "acme/web".into(),
+            number: Some(7),
+            url: "https://github.com/acme/web/pull/7".into(),
+            linked_by: PrLinkedBy::Agent,
+            head_ref: None,
+            base_ref: Some("main".into()),
+            head_sha: Some("aaaaaaaa1".into()),
+            title: None,
+            state: PrState::Open,
+            merged_at: None,
+            merge_commit_sha: None,
+            ci_state: CiState::Passing,
+            ci_failing: Vec::new(),
+            checked_at: None,
+            mergeable: None,
+            review_state: ReviewState::Commented,
+            review_comment_cursor: 0,
+            review_cursor: 0,
+            review_rounds: 1,
+            review_marks: ReviewMarks {
+                requested_head: Some("aaaaaaaa1".into()),
+                ..Default::default()
+            },
+            linked_at: now,
+            position: 1,
+            of: 1,
+            stacked_on: None,
+            restack_sha: None,
+            default_branch: None,
+            ci_failing_since: None,
+            closed_at: None,
+        };
+        let marks = virtual_marks(&key, &pr, now);
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert_eq!(marks[0].head_sha, "aaaaaaaa1");
+        assert_eq!(marks[0].detail, json!({ REQUESTED_HEAD: "aaaaaaaa1" }));
+        pr.review_marks.requested_head = None;
+        assert!(virtual_marks(&key, &pr, now).is_empty());
     }
 }

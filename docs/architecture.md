@@ -302,12 +302,42 @@ permits, backoff and rate-budget share per credential, and `pr_snapshots.credent
 which one read the snapshot (a label such as `app:installation/7`, never token text).
 
 After each drain the rule pass (`rules.rs`) runs the pure decider (`decide/`: one module per
-rule, `decide(snapshot, marks, ctx, now)` returns one `Action` or `Skip` per rule) for every
-in-flight PR with a snapshot. The record-only executor (`execute.rs`) writes each decision to
+rule, `decide(registry, snapshot, marks, ctx, now)` returns one `Action`, `Skip` or
+`Satisfied` per registered rule) for every in-flight PR with a snapshot, and for
+`SETTLED_FOLLOW` (30 minutes) for tasks that just left the in-flight set
+(`Store::delivery_settled`). For merged PRs of projects with a GitHub Released or Deployed
+stage the observer also reads releases, deployments and compares into `PrSnapshot::delivery`,
+so the release rules stay pure. The record-only executor (`execute.rs`) writes each decision to
 `engine_actions`, one row per PR, head, rule, task and decision (a repeat only bumps `seen_count`),
 and the comparator (`compare.rs`) writes how it compares with what the old poller did to
 `engine_shadow_diffs`. Reviewer specifics (Codex's trigger, receipts and badges) sit behind the
 `ReviewService` trait (`review.rs`).
+
+### Extending the engine
+
+An embedder (a crate that uses `axle` as a library) adds its own rules, actions and snapshot
+facts without forking, through `AppState` (each defaults to the built-in behaviour):
+
+- **Rules.** `AppState::with_engine_rules(RuleRegistry)`. A rule implements
+  `delivery::engine::Rule` (`id`, `label`, and a pure `decide(snapshot, marks, ctx, now)` that
+  returns an action or a skip with its reason on every run). Start from
+  `RuleRegistry::builtin()` and `register` yours: ids are unique (`RegistryError::DuplicateRule`)
+  and stored as the rule word, and the label shows on the Engine page and the task page.
+  `RuleContext::extensions` carries embedder data to rules (`RulePass::with_extensions`).
+  Rules the old poller does not have get no shadow comparison for skips; their actions are
+  **engine only** with the reason "no legacy rule".
+- **Actions.** A rule returns `ActionKind::Custom { kind, payload }`, and
+  `AppState::with_action_handlers(ActionHandlers)` registers an `ActionHandler` per kind (a
+  built-in kind word is refused). In shadow the executor only records the action
+  (`pending`); a custom kind without a handler is recorded `skipped`, "no handler for action
+  kind …". Live mode (the cutover) calls `execute`.
+- **Snapshot facts.** `AppState::with_observer_extensions(vec![...])`. An
+  `ObserverExtension` (`key`, async `extend(repo, snapshot)`) runs after each forge read and
+  before the snapshot is stored, four calls at a time, each bounded by 5 seconds; its value
+  lands in `PrSnapshot::extra[key]`, which rules read with `snapshot.extra::<T>(key)`. A
+  failed or slow call leaves the key absent and records its error class in
+  `PrSnapshot::extra_errors`; it never fails the observe. Snapshots are stored as JSON, so
+  the extra facts need no migration.
 
 ## Event bus
 

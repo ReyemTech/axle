@@ -552,6 +552,10 @@ impl Store for SqliteStore {
         SqliteStore::delivery_in_flight(self).await
     }
 
+    async fn delivery_settled(&self, since: OffsetDateTime) -> StoreResult<Vec<InFlight>> {
+        SqliteStore::delivery_settled(self, since).await
+    }
+
     async fn fallback_candidates(&self, repo: &str) -> StoreResult<Vec<Task>> {
         SqliteStore::fallback_candidates(self, repo).await
     }

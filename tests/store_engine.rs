@@ -954,3 +954,32 @@ store_matrix!(prune_engine_log_prunes_shadow_diffs, |store: Arc<
         1
     );
 });
+
+store_matrix!(
+    shadow_diff_rule_filter_takes_sub_comparisons,
+    |store: Arc<dyn Store>| async move {
+        let k = key(7);
+        for rule in [
+            "auto_complete",
+            "auto_complete:reopen",
+            "auto_completeX",
+            "ci_note",
+        ] {
+            let mut w = diff(&k, ShadowVerdict::Match, "r", T0);
+            w.rule = rule;
+            store.upsert_shadow_diff(&w).await.unwrap();
+        }
+        let mut got: Vec<String> = store
+            .list_shadow_diffs(&ShadowDiffFilter {
+                rule: Some("auto_complete".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.rule)
+            .collect();
+        got.sort();
+        assert_eq!(got, vec!["auto_complete", "auto_complete:reopen"]);
+    }
+);

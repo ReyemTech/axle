@@ -35,6 +35,7 @@ pg_scope_matrix!(
         assert!(w.b.task_prs(&[w.task.id]).await.unwrap().is_empty());
         assert!(w.b.task_stages(w.task.id).await.unwrap().is_empty());
         assert!(w.b.delivery_in_flight().await.unwrap().is_empty());
+        assert!(w.b.delivery_settled(T0).await.unwrap().is_empty());
         assert!(w.b.list_project_delivery().await.unwrap().is_empty());
         assert!(
             w.b.get_project_delivery(w.project())

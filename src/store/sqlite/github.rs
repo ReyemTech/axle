@@ -154,6 +154,19 @@ impl SqliteStore {
     }
 
     pub(super) async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>> {
+        self.delivery_rows(None).await
+    }
+
+    pub(super) async fn delivery_settled(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<InFlight>> {
+        self.delivery_rows(Some(since)).await
+    }
+
+    /// In flight (`settled: None`), or settled since a time: `done`, or at the project's
+    /// last stage, and updated at or after it.
+    async fn delivery_rows(&self, settled: Option<OffsetDateTime>) -> StoreResult<Vec<InFlight>> {
         let in_scope = self.db.scope();
         let mut conn = self.db.read().await?;
         let rows = sqlx::query(
@@ -167,11 +180,14 @@ impl SqliteStore {
                FROM tasks t
                JOIN task_prs p ON p.scope_id = ?1 AND p.task_id = t.id
                JOIN project_delivery d ON d.scope_id = ?1 AND d.project_id = t.project_id
-              WHERE t.scope_id = ?1 AND t.status NOT IN ('done', 'cancelled')
+              WHERE t.scope_id = ?1
+                AND (CASE WHEN ?2 IS NULL THEN t.status NOT IN ('done', 'cancelled')
+                          ELSE t.status <> 'cancelled' AND t.updated_at >= ?2 END)
                 AND p.number IS NOT NULL
                 AND d.stages <> '[]' AND d.github_enabled = 1 AND d.repo IS NOT NULL",
         )
         .bind(in_scope)
+        .bind(settled.map(ts::enc))
         .fetch_all(&mut *conn)
         .await?;
         let mut out = Vec::new();
@@ -193,7 +209,12 @@ impl SqliteStore {
             let Some(last) = delivery.last_stage() else {
                 continue;
             };
-            if task.delivery_stage.is_some_and(|s| s >= last) {
+            let at_last = task.delivery_stage.is_some_and(|s| s >= last);
+            let keep = match settled {
+                None => !at_last,
+                Some(_) => at_last || task.status == crate::domain::TaskStatus::Done,
+            };
+            if !keep {
                 continue;
             }
             let waiting_since = waiting.map(ts::dec).transpose()?.unwrap_or(task.updated_at);

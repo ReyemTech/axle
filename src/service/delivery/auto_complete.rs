@@ -749,6 +749,7 @@ impl DeliveryService {
                 )),
                 payload: Some(serde_json::json!({
                     "number": number,
+                    "repo": pr.repo,
                     "head_sha": v.head_sha,
                     "threads": found,
                 })),

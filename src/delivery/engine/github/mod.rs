@@ -8,8 +8,10 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::forge::{Capabilities, Forge, KnownHead, KnownHeads, ObserveError, RepoObservation};
-use super::model::{ForgeKind, ForgeRepo, PrSnapshot};
+use super::forge::{
+    Capabilities, Forge, KnownHead, KnownHeads, ObserveError, ReleaseList, RepoObservation,
+};
+use super::model::{DeployState, DeploymentSeen, ForgeKind, ForgeRepo, PrSnapshot, ReleaseSeen};
 use crate::clock::Clock;
 use crate::delivery::github::api::PrFile;
 use crate::delivery::github::credentials::GithubCredentials;
@@ -18,6 +20,7 @@ use crate::delivery::patch::{self, FilePatch};
 
 mod map;
 mod query;
+pub mod releases;
 pub mod transport;
 pub mod webhook;
 
@@ -36,6 +39,9 @@ pub struct GithubForgeOptions {
     pub budget_percent: Option<u8>,
 }
 
+/// A settled deployment status and its URL.
+type SettledDeploy = (DeployState, Option<String>);
+
 /// The GitHub adapter. Each repository is read with the credential its provider resolves
 /// for it (an App installation, a stored or env token); the transport keeps one lane of
 /// permits, backoff and budget per credential.
@@ -47,6 +53,14 @@ pub struct GithubForge {
     /// from, after a pass stopped at the page cap. In memory: a restart only restarts the
     /// rotation.
     cursors: Mutex<HashMap<String, String>>,
+    /// Settled deployment statuses (success, or failed for good), keyed by the lowercased
+    /// repository path and the deployment id: a settled status is not read again. In memory.
+    deploy_states: Mutex<HashMap<(String, i64), SettledDeploy>>,
+    /// Per lowercased repository path and lowercased environment filter (empty for none),
+    /// the deployment whose status was read last: the next read for that environment goes
+    /// on after it, so deployments past the per-read cap are reached in turn. Keyed by
+    /// environment too, because each environment reads its own filtered list.
+    deploy_cursors: Mutex<HashMap<(String, String), i64>>,
 }
 
 impl GithubForge {
@@ -69,6 +83,8 @@ impl GithubForge {
             host,
             clock,
             cursors: Mutex::new(HashMap::new()),
+            deploy_states: Mutex::new(HashMap::new()),
+            deploy_cursors: Mutex::new(HashMap::new()),
         }
     }
 
@@ -366,6 +382,30 @@ impl Forge for GithubForge {
                     .await?,
             )),
         }
+    }
+    async fn releases(
+        &self,
+        repo: &ForgeRepo,
+        list: ReleaseList,
+    ) -> Result<Option<Vec<ReleaseSeen>>, ObserveError> {
+        self.read_releases(repo, list).await
+    }
+
+    async fn deployments(
+        &self,
+        repo: &ForgeRepo,
+        environment: Option<&str>,
+    ) -> Result<Option<Vec<DeploymentSeen>>, ObserveError> {
+        self.read_deployments(repo, environment).await
+    }
+
+    async fn contains(
+        &self,
+        repo: &ForgeRepo,
+        commit: &str,
+        target: &str,
+    ) -> Result<Option<bool>, ObserveError> {
+        self.read_contains(repo, commit, target).await
     }
 }
 

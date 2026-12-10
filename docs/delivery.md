@@ -809,22 +809,46 @@ repository at once.
 ### Shadow decisions (delivery engine)
 
 With `AXL_ENGINE_SHADOW=true` the new delivery engine runs beside the poller above and only
-records what it would do. After each read it runs its first three rules for every in-flight
-PR it has a snapshot of, whatever the task's status:
+records what it would do. After each read it runs its rules for every in-flight PR it has a
+snapshot of, whatever the task's status, and for 30 minutes more for a task that just left
+the poller's list (done, or at its last stage), so a quick poller action is still compared:
 
 | Rule | Acts when | Would do |
 |---|---|---|
 | `ci_note` | CI is failing on the head | note the failing checks in the task's thread and wake the owner |
 | `findings_note` | review threads not opened by the PR's author are unresolved, or someone asked for changes | note the open feedback and wake the owner |
 | `review_round` | Codex's last round had findings, every thread is settled, the head is not reviewed and no request is pending (a request lapses after 30 minutes) | comment `@codex review` (with a write credential), or tell the owner to (without one); at `review.max_rounds`, the cap note |
+| `stack_retarget` | the PR's stacked parent merged (a chain of merged parents is followed to the first branch still open) | retarget the PR (with `delivery.retarget_stacked` and a write credential), or tell the owner the `gh pr edit` command |
+| `conflict_note` | the PR conflicts with its base while the task is `claimed` or `delivering` (once per head) | note it and wake the owner; a PR on an open stacked parent is told to restack |
+| `auto_complete` | `delivery.auto_complete`: every open PR of a `claimed` task is clean; or the stack merged into the default branch while the task is `claimed` or `blocked`; or new unresolved threads appear on a `delivering` task before Merged | complete the task, or send it back to `claimed` |
+| `stage_merged` | the PR merged into the default branch (or through merged stacked parents) and no PR of the stack is open | record Merged |
+| `release_stage` | a GitHub release (or tag, per the release source) that is not a draft or prerelease and matches the tag pattern contains the merge commit | record Released with that version |
+| `deploy_stage` | a successful GitHub deployment to the required environment contains the merge commit | record Deployed |
+
+For `release_stage` and `deploy_stage` the engine reads, per repository and pass, one release
+(or tag) list, one deployment list (and up to 5 deployment statuses) and at most 10 compares,
+and keeps what it learned on the merged PR's snapshot. Releases and deployments fail
+separately: when one cannot be read (a token without the Deployments permission, a limit),
+the other is still kept and used, and that rule skips with "deployments unreadable:
+missing_permission" (or the class that failed) until a read works. A rule whose condition holds but whose
+effect is already there (the PR already targets the base, the task is already done or at the
+stage) records a skip that says so ("already …"), and that counts as a match for the poller's
+action; when its condition does not hold it skips with the reason, so a poller action the
+engine would not have taken shows as **old only**. Not compared yet: the restack note after a
+parent is rewritten.
 
 Every rule records a decision on every run, an action or a skip with its reason, in
 `engine_actions` (one row per PR, head, rule, task and decision; a repeat only counts). Nothing is
 sent: shadow actions show as "not sent (shadow)". The engine then compares each decision with
-what the poller did (its notes in the task's thread, and the review marks it keeps) and stores
-the result in `engine_shadow_diffs` as **match**, **both acted, differently** (both acted, with different
-actions), **engine only** or **old only**, with both sides' reasons and actions; a one-sided
-result waits 15 minutes for the other side first. Both are kept
+what the poller did (its notes in the task's thread, the task's conflict, completion and
+reopen events and its stages, and the review marks it keeps) and stores
+the result in `engine_shadow_diffs` as **match**, **both acted, differently** (both acted, with
+different actions), **engine only** or **old only**, with both sides' reasons and actions; a
+one-sided result waits 15 minutes for the other side first. A task can be completed and then
+reopened on one head, so `auto_complete` compares the two apart: the completion with the
+poller's completion, and the reopen (shown as **Auto-complete (reopen)**, rule
+`auto_complete:reopen`, listed under the `auto_complete` filter) with the poller's `reopened`
+event after that completion; the reopen row appears only once either side reopened. Both are kept
 for `AXL_ENGINE_LOG_RETENTION_DAYS`. See them on the **Engine** page (`/ui/engine`) and, per PR,
 under "What Axle did and why" on the task page.
 

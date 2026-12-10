@@ -7,51 +7,56 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::model::{CrState, PrSnapshot};
+use super::registry::RuleRegistry;
 use super::review::ReviewService;
-use crate::domain::TaskStatus;
+use crate::domain::{DeliveryStage, DeploySource, ProjectDelivery, ReleaseSource, TaskStatus};
 use crate::store::EngineMark;
 
+pub mod auto_complete;
 pub mod ci_note;
+pub mod conflict_note;
 pub mod findings_note;
+pub mod release_stage;
 pub mod review_round;
+pub mod stack_retarget;
+pub mod stage_merged;
+
+pub use auto_complete::AutoComplete;
+pub use ci_note::CiNote;
+pub use conflict_note::ConflictNote;
+pub use findings_note::FindingsNote;
+pub use release_stage::{DeployStage, ReleaseStage};
+pub use review_round::ReviewRound;
+pub use stack_retarget::StackRetarget;
+pub use stage_merged::StageMerged;
 
 /// How long a review request may go unanswered before the rule may ask again.
 pub const REVIEW_REQUEST_TIMEOUT: time::Duration = time::Duration::minutes(30);
+/// How many stacked parents the context follows.
+pub const MAX_PARENTS: usize = 5;
 /// Failing check names an action carries.
 pub const MAX_FAILING_NAMES: usize = 5;
 
+/// A rule's stored word. The built-in rules' ids are the associated constants; an
+/// embedder's rule has its own (see `registry::Rule`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RuleId {
-    CiNote,
-    FindingsNote,
-    ReviewRound,
-}
+pub struct RuleId(pub &'static str);
 
 impl RuleId {
+    pub const CI_NOTE: Self = Self("ci_note");
+    pub const FINDINGS_NOTE: Self = Self("findings_note");
+    pub const REVIEW_ROUND: Self = Self("review_round");
+    pub const STACK_RETARGET: Self = Self("stack_retarget");
+    pub const CONFLICT_NOTE: Self = Self("conflict_note");
+    pub const AUTO_COMPLETE: Self = Self("auto_complete");
+    pub const STAGE_MERGED: Self = Self("stage_merged");
+    pub const RELEASE_STAGE: Self = Self("release_stage");
+    pub const DEPLOY_STAGE: Self = Self("deploy_stage");
+
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CiNote => "ci_note",
-            Self::FindingsNote => "findings_note",
-            Self::ReviewRound => "review_round",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        RULES.into_iter().find(|r| r.as_str() == s)
-    }
-
-    /// The rule in a sentence: `CI note`.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::CiNote => "CI note",
-            Self::FindingsNote => "Findings note",
-            Self::ReviewRound => "Review round",
-        }
+        self.0
     }
 }
-
-/// Every rule, in the order `decide` runs them.
-pub const RULES: [RuleId; 3] = [RuleId::CiNote, RuleId::FindingsNote, RuleId::ReviewRound];
 
 /// What an action would do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,17 +74,80 @@ pub enum ActionKind {
     NoteReviewWanted { round: i64 },
     /// The "review cap reached" comment on the PR.
     NoteReviewCap { rounds: i64, max: i64 },
+    /// Retarget the PR onto `base` after its stacked parent `parent` merged.
+    RetargetPr { parent: i64, base: String },
+    /// No retarget is sent (setting off or no write credential): the owner is told the
+    /// command.
+    NoteRetargetCommand { parent: i64, base: String },
+    /// A note and a wake: the PR conflicts with its base (`parent`: an open stacked parent).
+    NoteConflict { base: String, parent: Option<i64> },
+    /// Complete the task: every open PR of its stack is clean.
+    CompleteClean { prs: Vec<i64> },
+    /// Complete the task: its stack merged into the default branch.
+    CompleteMerged {
+        number: i64,
+        merge_sha: Option<String>,
+    },
+    /// Back to `claimed`: new review findings after completion.
+    ReopenTask { threads: usize },
+    /// Record the Merged stage at merge commit `sha`.
+    AdvanceMerged { sha: Option<String> },
+    /// Record the Released stage by `release` (`release:<id>` or `tag:<name>`).
+    AdvanceReleased { version: String, release: String },
+    /// Record the Deployed stage by deployment `deployment` to `environment`.
+    AdvanceDeployed {
+        environment: String,
+        deployment: String,
+    },
+    /// An embedder's action, performed by the `ActionHandler` registered for `kind`.
+    Custom {
+        kind: String,
+        payload: serde_json::Value,
+    },
+}
+
+/// The built-in action-kind words; a custom kind may not reuse one.
+pub const BUILTIN_KINDS: &[&str] = &[
+    "note_ci_failing",
+    "note_findings",
+    "request_review",
+    "note_review_wanted",
+    "note_review_cap",
+    "retarget_pr",
+    "note_retarget_command",
+    "note_conflict",
+    "complete_clean",
+    "complete_merged",
+    "reopen_task",
+    "advance_merged",
+    "advance_released",
+    "advance_deployed",
+];
+
+/// Whether `kind` is a built-in action-kind word.
+pub fn builtin_kind(kind: &str) -> bool {
+    BUILTIN_KINDS.contains(&kind)
 }
 
 impl ActionKind {
     /// The stored action-kind word.
-    pub fn word(&self) -> &'static str {
+    pub fn word(&self) -> &str {
         match self {
+            Self::Custom { kind, .. } => kind,
             Self::NoteCiFailing { .. } => "note_ci_failing",
             Self::NoteFindings { .. } => "note_findings",
             Self::RequestReview { .. } => "request_review",
             Self::NoteReviewWanted { .. } => "note_review_wanted",
             Self::NoteReviewCap { .. } => "note_review_cap",
+            Self::RetargetPr { .. } => "retarget_pr",
+            Self::NoteRetargetCommand { .. } => "note_retarget_command",
+            Self::NoteConflict { .. } => "note_conflict",
+            Self::CompleteClean { .. } => "complete_clean",
+            Self::CompleteMerged { .. } => "complete_merged",
+            Self::ReopenTask { .. } => "reopen_task",
+            Self::AdvanceMerged { .. } => "advance_merged",
+            Self::AdvanceReleased { .. } => "advance_released",
+            Self::AdvanceDeployed { .. } => "advance_deployed",
         }
     }
 
@@ -87,7 +155,7 @@ impl ActionKind {
     pub fn forge_write(&self) -> bool {
         matches!(
             self,
-            Self::RequestReview { .. } | Self::NoteReviewCap { .. }
+            Self::RequestReview { .. } | Self::NoteReviewCap { .. } | Self::RetargetPr { .. }
         )
     }
 
@@ -102,6 +170,24 @@ impl ActionKind {
             Self::RequestReview { service, round } => json!({ "service": service, "round": round }),
             Self::NoteReviewWanted { round } => json!({ "round": round }),
             Self::NoteReviewCap { rounds, max } => json!({ "rounds": rounds, "max": max }),
+            Self::RetargetPr { parent, base } | Self::NoteRetargetCommand { parent, base } => {
+                json!({ "parent": parent, "base": base })
+            }
+            Self::NoteConflict { base, parent } => json!({ "base": base, "parent": parent }),
+            Self::CompleteClean { prs } => json!({ "prs": prs }),
+            Self::CompleteMerged { number, merge_sha } => {
+                json!({ "number": number, "merge_sha": merge_sha })
+            }
+            Self::ReopenTask { threads } => json!({ "threads": threads }),
+            Self::AdvanceMerged { sha } => json!({ "sha": sha }),
+            Self::AdvanceReleased { version, release } => {
+                json!({ "version": version, "release": release })
+            }
+            Self::AdvanceDeployed {
+                environment,
+                deployment,
+            } => json!({ "environment": environment, "deployment": deployment }),
+            Self::Custom { payload, .. } => payload.clone(),
         }
     }
 }
@@ -117,26 +203,43 @@ pub struct Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Act(Action),
-    Skip { rule: RuleId, reason: String },
+    Skip {
+        rule: RuleId,
+        reason: String,
+    },
+    /// The rule's condition holds but its effect is already there (GitHub or Axle shows
+    /// it): nothing to do. Recorded as a skip with `detail.satisfied = true`; the
+    /// comparator counts it as a match for an old-poller action.
+    Satisfied {
+        rule: RuleId,
+        reason: String,
+    },
 }
 
 impl Decision {
     pub fn rule(&self) -> RuleId {
         match self {
             Self::Act(a) => a.rule,
-            Self::Skip { rule, .. } => *rule,
+            Self::Skip { rule, .. } | Self::Satisfied { rule, .. } => *rule,
         }
     }
 
     pub fn reason(&self) -> &str {
         match self {
             Self::Act(a) => &a.reason,
-            Self::Skip { reason, .. } => reason,
+            Self::Skip { reason, .. } | Self::Satisfied { reason, .. } => reason,
         }
     }
 
     pub fn skip(rule: RuleId, reason: impl Into<String>) -> Self {
         Self::Skip {
+            rule,
+            reason: reason.into(),
+        }
+    }
+
+    pub fn satisfied(rule: RuleId, reason: impl Into<String>) -> Self {
+        Self::Satisfied {
             rule,
             reason: reason.into(),
         }
@@ -148,6 +251,73 @@ impl Decision {
 pub struct TaskLink {
     pub task_id: Uuid,
     pub status: TaskStatus,
+    /// The task's own furthest stage (its greatest `task_stages` row, else `delivery_stage`).
+    pub stage: Option<DeliveryStage>,
+    /// When the task was last completed into `delivering`.
+    pub completed_at: Option<OffsetDateTime>,
+}
+
+/// One PR of the task's stack, in stack order, with its stored snapshot and its own marks
+/// (stored engine marks plus the old poller's, translated by `rules::virtual_marks`), so a
+/// sibling's carried review counts as it does for the PR being decided.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StackMember {
+    /// The PR's repository, `owner/name`: a task can hold PRs with the same number in
+    /// different repositories, so a member is its repository and number together.
+    pub repo: String,
+    pub number: i64,
+    pub snapshot: Option<PrSnapshot>,
+    pub marks: Vec<EngineMark>,
+    /// The stored snapshots of the stack parents this member (when merged) merged through,
+    /// nearest first, as `RuleContext::parents` holds them for the PR being decided: what
+    /// `landing_commit` needs to tell where the member's work went.
+    pub parents: Vec<PrSnapshot>,
+}
+
+impl StackMember {
+    /// Whether this member is the PR of `s` (same repository, ignoring ASCII case, and
+    /// number).
+    pub fn is(&self, s: &PrSnapshot) -> bool {
+        self.number == s.change.number && self.repo.eq_ignore_ascii_case(&s.repo.path)
+    }
+}
+
+/// The project's delivery settings a rule reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryContext {
+    pub stages: Vec<DeliveryStage>,
+    pub release_source: ReleaseSource,
+    pub tag_pattern: Option<String>,
+    pub deploy_source: DeploySource,
+    pub required_environment: String,
+}
+
+impl DeliveryContext {
+    pub fn of(d: &ProjectDelivery) -> Self {
+        Self {
+            stages: d.stages.clone(),
+            release_source: d.release_source,
+            tag_pattern: d.tag_pattern.clone(),
+            deploy_source: d.deploy_source,
+            required_environment: d.required_environment.clone(),
+        }
+    }
+
+    pub fn has(&self, stage: DeliveryStage) -> bool {
+        self.stages.contains(&stage)
+    }
+}
+
+impl Default for DeliveryContext {
+    fn default() -> Self {
+        Self {
+            stages: vec![DeliveryStage::InPr, DeliveryStage::Merged],
+            release_source: ReleaseSource::None,
+            tag_pattern: None,
+            deploy_source: DeploySource::None,
+            required_environment: String::new(),
+        }
+    }
 }
 
 /// What a rule reads besides the snapshot and marks.
@@ -159,6 +329,27 @@ pub struct RuleContext<'a> {
     /// Whether a write credential covers the repo (forge writes are possible).
     pub can_write: bool,
     pub reviewer: &'a dyn ReviewService,
+    /// `delivery.auto_complete` for the task's project.
+    pub auto_complete: bool,
+    /// `delivery.retarget_stacked` for the task's project.
+    pub retarget_stacked: bool,
+    /// The task's PRs in stack order, this one included.
+    pub stack: &'a [StackMember],
+    /// Stored snapshots of same-repo PRs whose source branch is this PR's target, then
+    /// theirs, nearest first (at most `MAX_PARENTS`).
+    pub parents: &'a [PrSnapshot],
+    pub delivery: &'a DeliveryContext,
+    /// Data an embedder hands its own rules (empty for the built-in ones).
+    pub extensions: &'a Extensions,
+}
+
+/// Embedder data for rules, by name.
+pub type Extensions = std::collections::HashMap<String, serde_json::Value>;
+
+/// No extensions.
+pub fn no_extensions() -> &'static Extensions {
+    static EMPTY: std::sync::OnceLock<Extensions> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(Extensions::new)
 }
 
 /// The rule `review_round`'s mark words (see `review_round`).
@@ -172,6 +363,57 @@ pub mod marks {
     /// A request Axle sent: `{"requested_head", "at"}` (RFC 3339).
     pub const REQUESTED_HEAD: &str = "requested_head";
     pub const AT: &str = "at";
+    /// The review cap was reached on the PR (the old poller's `cap_reached`, persisted even
+    /// when no cap comment could be posted): `{"cap_reached": true}`.
+    pub const CAP_REACHED: &str = "cap_reached";
+    /// When a review was carried forward to `reviewed_head` (RFC 3339), on a carried-review
+    /// mark that knows it.
+    pub const CARRIED_AT: &str = "carried_at";
+}
+
+/// Whether a review request made at `asked` is answered on `head`: a reviewer round on
+/// `head` at or after it, or a review carried forward to `head` at or after it (a carry made
+/// before the request does not answer it). A request on an earlier head that was answered
+/// there is closed when `head` carries that review: the carry comes after that round. A
+/// carried-review mark that does not know when it was made (the old poller's) is taken as
+/// made at the reviewer's latest round, the earliest it can have been.
+pub fn request_answered(
+    asked: time::OffsetDateTime,
+    head: &str,
+    rounds: &[crate::delivery::engine::review::ReviewRound],
+    marks: &[EngineMark],
+) -> bool {
+    let head_lc = head.to_ascii_lowercase();
+    let on_head = |sha: &str| {
+        let sha = sha.to_ascii_lowercase();
+        !sha.is_empty() && head_lc.starts_with(&sha)
+    };
+    if rounds
+        .iter()
+        .any(|r| on_head(&r.sha) && r.at.is_none_or(|a| a >= asked))
+    {
+        return true;
+    }
+    let latest_round = rounds.iter().filter_map(|r| r.at).max();
+    marks
+        .iter()
+        .filter(|m| {
+            m.detail
+                .get(marks::REVIEWED_HEAD)
+                .and_then(|v| v.as_str())
+                .is_some_and(|h| h.eq_ignore_ascii_case(head))
+        })
+        .filter_map(|m| {
+            m.detail
+                .get(marks::CARRIED_AT)
+                .and_then(|v| v.as_str())
+                .and_then(|t| {
+                    time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339)
+                        .ok()
+                })
+                .or(latest_round)
+        })
+        .any(|carried| carried >= asked)
 }
 
 /// The first 7 characters of a SHA.
@@ -179,47 +421,55 @@ pub fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
 }
 
-/// `github.com/owner/name#7`: the host too, so two forges' same-named repositories never share
-/// an idempotency key.
+/// `github.com/owner/name#7`: the host is part of every key built from it, so the same path
+/// on two hosts (github.com and an Enterprise mirror) never shares an idempotency key.
 pub fn pr_label(s: &PrSnapshot) -> String {
     format!("{}/{}#{}", s.repo.host, s.repo.path, s.change.number)
 }
 
-/// The skip every rule shares, if one applies: no in-flight task, or the PR is not open.
-fn common_skip(s: &PrSnapshot, ctx: &RuleContext) -> Option<String> {
-    if ctx.task.is_none() {
-        return Some("no in-flight task is linked to this PR".into());
-    }
+/// The skip every rule shares: no in-flight task is linked to the PR.
+fn common_skip(ctx: &RuleContext) -> Option<String> {
+    ctx.task
+        .is_none()
+        .then(|| "no in-flight task is linked to this PR".to_string())
+}
+
+/// The skip of a rule that acts only on an open PR of an unfinished task, if it applies.
+/// (A finished task is decided only while the comparator follows it, `SETTLED_FOLLOW`.)
+pub fn open_skip(s: &PrSnapshot, ctx: &RuleContext) -> Option<String> {
     if s.change.state != CrState::Open {
         return Some(format!("PR is {}", s.change.state.as_str()));
     }
-    None
+    ctx.task
+        .filter(|t| matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled))
+        .map(|t| format!("task is {}", t.status.as_str()))
 }
 
-/// One decision per rule in `RULES`, in that order. An action that writes to the task's
-/// thread (not to the forge) carries the task id in its idempotency key, so a PR moved to
-/// another task notes that task too instead of reading as already done.
+/// One decision per rule in `registry`, in its order. The common skip applies to every rule.
+/// An action that does not write to the forge (a note in the task's thread, a task or stage
+/// change, an embedder's custom action) carries the task id in its idempotency key, so a PR
+/// moved to another task acts for that task too instead of reading as already done. A key
+/// the rule already built on the task id (a task or stage change) is kept as it is.
 pub fn decide(
+    registry: &RuleRegistry,
     s: &PrSnapshot,
     marks: &[EngineMark],
     ctx: &RuleContext,
     now: OffsetDateTime,
 ) -> Vec<Decision> {
-    RULES
-        .into_iter()
+    registry
+        .rules()
+        .iter()
         .map(|rule| {
-            if let Some(reason) = common_skip(s, ctx) {
-                return Decision::skip(rule, reason);
+            if let Some(reason) = common_skip(ctx) {
+                return Decision::skip(RuleId(rule.id()), reason);
             }
-            let mut d = match rule {
-                RuleId::CiNote => ci_note::rule(s),
-                RuleId::FindingsNote => findings_note::rule(s),
-                RuleId::ReviewRound => review_round::rule(s, marks, ctx, now),
-            };
-            if let (Decision::Act(a), Some(task)) = (&mut d, &ctx.task)
-                && !a.kind.forge_write()
-            {
-                a.idempotency_key = format!("{}:task:{}", a.idempotency_key, task.task_id);
+            let mut d = rule.decide(s, marks, ctx, now);
+            if let (Decision::Act(a), Some(task)) = (&mut d, &ctx.task) {
+                let task_id = task.task_id.to_string();
+                if !a.kind.forge_write() && !a.idempotency_key.contains(&task_id) {
+                    a.idempotency_key = format!("{}:task:{task_id}", a.idempotency_key);
+                }
             }
             d
         })
@@ -257,12 +507,25 @@ pub(crate) mod tests {
             task: Some(TaskLink {
                 task_id: Uuid::nil(),
                 status,
+                stage: None,
+                completed_at: None,
             }),
             review_max_rounds: 3,
             review_timeout: REVIEW_REQUEST_TIMEOUT,
             can_write: true,
             reviewer: &Codex,
+            auto_complete: true,
+            retarget_stacked: true,
+            stack: &[],
+            parents: &[],
+            delivery: default_delivery(),
+            extensions: no_extensions(),
         }
+    }
+
+    pub(crate) fn default_delivery() -> &'static DeliveryContext {
+        static D: std::sync::OnceLock<DeliveryContext> = std::sync::OnceLock::new();
+        D.get_or_init(DeliveryContext::default)
     }
 
     #[test]
@@ -278,6 +541,8 @@ pub(crate) mod tests {
             task: None,
             ..ctx(TaskStatus::Claimed)
         };
+        let registry = RuleRegistry::builtin();
+        let ids: Vec<&str> = registry.rules().iter().map(|r| r.id()).collect();
         for (s, c) in [
             (&open, ctx(TaskStatus::Claimed)),
             (&merged, ctx(TaskStatus::Claimed)),
@@ -285,15 +550,18 @@ pub(crate) mod tests {
             (&failing, ctx(TaskStatus::Blocked)),
             (&open, unlinked),
         ] {
-            let out = decide(s, &[], &c, NOW);
+            let out = decide(&registry, s, &[], &c, NOW);
             assert_eq!(
-                out.iter().map(Decision::rule).collect::<Vec<_>>(),
-                RULES.to_vec()
+                out.iter().map(|d| d.rule().as_str()).collect::<Vec<_>>(),
+                ids
             );
             assert!(out.iter().all(|d| !d.reason().is_empty()), "{out:?}");
         }
-        let out = decide(&merged, &[], &ctx(TaskStatus::Claimed), NOW);
-        assert!(out.iter().all(|d| d.reason() == "PR is merged"));
+        let out = decide(&registry, &merged, &[], &ctx(TaskStatus::Claimed), NOW);
+        for id in ["ci_note", "findings_note", "review_round"] {
+            let d = out.iter().find(|d| d.rule().as_str() == id).unwrap();
+            assert_eq!(d.reason(), "PR is merged");
+        }
     }
 
     #[test]
@@ -305,10 +573,12 @@ pub(crate) mod tests {
                 task: Some(TaskLink {
                     task_id,
                     status: TaskStatus::Claimed,
+                    stage: None,
+                    completed_at: None,
                 }),
                 ..ctx(TaskStatus::Claimed)
             };
-            match decide(&failing, &[], &c, NOW).remove(0) {
+            match decide(&RuleRegistry::builtin(), &failing, &[], &c, NOW).remove(0) {
                 Decision::Act(a) => a.idempotency_key,
                 d => panic!("{d:?}"),
             }
@@ -320,7 +590,7 @@ pub(crate) mod tests {
         );
         assert_ne!(ci_key(a), ci_key(b));
         let mut forge = Action {
-            rule: RuleId::ReviewRound,
+            rule: RuleId::REVIEW_ROUND,
             idempotency_key: "k".into(),
             reason: "r".into(),
             kind: ActionKind::NoteReviewCap { rounds: 3, max: 3 },
@@ -334,17 +604,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_key_already_on_the_task_is_not_suffixed_again() {
+        struct Stage;
+        impl crate::delivery::engine::registry::Rule for Stage {
+            fn id(&self) -> &'static str {
+                "acme.stage"
+            }
+            fn label(&self) -> &'static str {
+                "Stage"
+            }
+            fn decide(
+                &self,
+                _: &PrSnapshot,
+                _: &[EngineMark],
+                ctx: &RuleContext,
+                _: OffsetDateTime,
+            ) -> Decision {
+                let task = ctx.task.as_ref().unwrap().task_id;
+                Decision::Act(Action {
+                    rule: RuleId("acme.stage"),
+                    idempotency_key: format!("acme.stage:{task}"),
+                    reason: "r".into(),
+                    kind: ActionKind::AdvanceMerged { sha: None },
+                })
+            }
+        }
+        let registry = RuleRegistry::new()
+            .with(std::sync::Arc::new(Stage))
+            .unwrap();
+        let c = ctx(TaskStatus::Claimed);
+        let task = c.task.as_ref().unwrap().task_id;
+        match decide(&registry, &snapshot("aaaaaaaa1"), &[], &c, NOW).remove(0) {
+            Decision::Act(a) => assert_eq!(a.idempotency_key, format!("acme.stage:{task}")),
+            d => panic!("{d:?}"),
+        }
+    }
+
+    #[test]
+    fn keys_carry_the_host() {
+        let a = snapshot("aaaaaaaa1");
+        let mut b = snapshot("aaaaaaaa1");
+        b.repo.host = "ghe.example.com".into();
+        assert_eq!(pr_label(&a), "github.com/acme/web#7");
+        assert_ne!(pr_label(&a), pr_label(&b));
+    }
+
+    #[test]
     fn fingerprint_is_stable_and_order_sensitive() {
         assert_eq!(fingerprint(["a", "b"]), fingerprint(["a", "b"]));
         assert_ne!(fingerprint(["a", "b"]), fingerprint(["ab"]));
         assert_eq!(fingerprint(["a"]).len(), 16);
-    }
-
-    #[test]
-    fn rule_words_round_trip() {
-        for r in RULES {
-            assert_eq!(RuleId::parse(r.as_str()), Some(r));
-        }
-        assert_eq!(RuleId::parse("nope"), None);
     }
 }

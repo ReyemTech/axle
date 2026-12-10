@@ -699,7 +699,7 @@ impl PostgresStore {
             diff_cols!(),
             " FROM engine_shadow_diffs
               WHERE ($1::text IS NULL OR verdict = $1) AND ($2::text IS NULL OR repo_path = $2)
-                AND ($3::text IS NULL OR rule = $3)
+                AND ($3::text IS NULL OR rule = $3 OR starts_with(rule, $3 || ':'))
               ORDER BY last_seen_at DESC, id DESC
               LIMIT $4"
         ))

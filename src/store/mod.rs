@@ -566,6 +566,10 @@ pub trait Store: Send + Sync {
     /// `waiting_since` is the task's newest `task_stages.reached_at` (its `updated_at`
     /// without one).
     async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>>;
+    /// The rows `delivery_in_flight` would list for tasks that just left it: `done`, or at
+    /// their project's last stage (never `cancelled`), with `updated_at` at or after `since`.
+    /// The shadow engine decides and compares them a while longer.
+    async fn delivery_settled(&self, since: OffsetDateTime) -> StoreResult<Vec<InFlight>>;
     /// Fallback-match candidates in `repo` (`owner/name`): tasks that are not `done` /
     /// `cancelled`, with or without PRs (a branch match adds to a task's stack), in projects
     /// mapped to `repo` with enabled stages and `github_enabled`. Oldest first.

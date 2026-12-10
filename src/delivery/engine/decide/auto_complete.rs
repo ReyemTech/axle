@@ -1,0 +1,1120 @@
+//! `auto_complete`: `delivery.auto_complete` finishes a task its agent left `claimed`, and
+//! sends a completed one back on new findings (the old poller's `apply_stack_verdict` and
+//! `complete_on_merge`). Task-level, so it acts from one PR of the stack (call 9):
+//!
+//! - **Clean stack:** a `claimed` task whose every open PR is clean (open, not a draft, not
+//!   conflicting, CI passing, reviewed on its head, no change request, every thread read and
+//!   resolved, no unanswered review request, no cap note) → complete, from the top open PR.
+//! - **Merged stack:** a `claimed` or `blocked` task with no open PR whose PR merged into the
+//!   default branch (directly or through merged stacked parents) → complete, from the PR
+//!   that merged last.
+//! - **Reopen:** a `delivering` task before Merged whose open PR has unresolved threads,
+//!   still on the diff, opened after its completion → back to `claimed`.
+//!
+//! A task already `done` or `delivering` whose condition holds is `Satisfied`; one whose
+//! condition fails skips with that reason, so an old completion the engine would not have
+//! made shows as old-only.
+
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use super::marks::{AT, CAP_REACHED, REQUESTED_HEAD, REVIEWED_HEAD};
+use super::{Action, ActionKind, Decision, RuleContext, RuleId, StackMember, short};
+use crate::delivery::engine::model::{CheckRollup, CrState, MergeState, PrSnapshot, Verdict};
+use crate::domain::{DeliveryStage, TaskStatus};
+use crate::store::EngineMark;
+
+pub struct AutoComplete;
+
+fn when(t: OffsetDateTime) -> String {
+    t.format(&Rfc3339).unwrap_or_else(|_| t.to_string())
+}
+
+/// Why open PR `s` is not clean, or `None` when it is. `marks` are `s`'s own (a review
+/// carried forward to its head counts).
+pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Option<String> {
+    let n = s.change.number;
+    let head = s.change.head_sha.as_str();
+    if s.change.draft {
+        return Some(format!("PR #{n} is a draft"));
+    }
+    if s.change.merge_state == MergeState::Conflict {
+        return Some(format!("PR #{n} conflicts with its base"));
+    }
+    if s.checks.rollup != CheckRollup::Passing {
+        return Some(format!(
+            "CI is {} on PR #{n} at {}",
+            s.checks.rollup.as_str(),
+            short(head)
+        ));
+    }
+    if s.reviews
+        .items
+        .iter()
+        .any(|r| r.verdict == Verdict::ChangesRequested)
+    {
+        return Some(format!("a reviewer asked for changes on PR #{n}"));
+    }
+    if !s.threads.complete {
+        return Some(format!("not every review thread on PR #{n} was read"));
+    }
+    let open = s.threads.items.iter().filter(|t| !t.resolved).count();
+    if open > 0 {
+        return Some(format!("PR #{n} has {open} unresolved review thread(s)"));
+    }
+    // The cap comment, or the cap recorded without one (no write credential, or its post
+    // failed): either stops the PR from counting as clean.
+    if s.conversation
+        .comments
+        .iter()
+        .any(|c| ctx.reviewer.is_cap_note(&c.body))
+        || marks
+            .iter()
+            .any(|m| m.detail.get(CAP_REACHED) == Some(&serde_json::json!(true)))
+    {
+        return Some(format!("the review cap was reached on PR #{n}"));
+    }
+    let rounds = ctx.reviewer.rounds(s);
+    // A request is answered by a round on this head after it, or by a review carried to
+    // this head after it (`request_answered`): a late review of an earlier head does not
+    // answer a request made for this one, nor does a carry made before the request.
+    let answered = |t: OffsetDateTime| super::request_answered(t, head, &rounds, marks);
+    let pending = s
+        .conversation
+        .comments
+        .iter()
+        // Any author but the reviewer itself, as `review_round` reads it: Axle's request
+        // posted by the GitHub App (a bot) is pending too.
+        .filter(|c| {
+            !c.author
+                .as_ref()
+                .is_some_and(|a| ctx.reviewer.is_reviewer(a))
+        })
+        .filter(|c| ctx.reviewer.is_request(&c.body))
+        .any(|c| !answered(c.created_at))
+        // A request Axle recorded for this head (`REQUESTED_HEAD`): the conversation read
+        // keeps only the latest comments, so its comment can be past the read and still be
+        // unanswered. `requested_unanswered` says when it is.
+        || marks
+            .iter()
+            .any(|m| requested_unanswered(m, head, &rounds, marks));
+    if pending {
+        return Some(format!("a review request on PR #{n} is not answered yet"));
+    }
+    // A review carried forward to this head (a rebase-only push after a reviewed head).
+    let carried = marks.iter().any(|m| {
+        m.detail
+            .get(REVIEWED_HEAD)
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| h.eq_ignore_ascii_case(head))
+    });
+    let author = s.change.author.as_ref().map(|a| a.login.as_str());
+    let by_review = s.reviews.items.iter().any(|r| {
+        matches!(r.verdict, Verdict::Approved | Verdict::Commented)
+            && Some(r.reviewer.login.as_str()) != author
+            && r.head_sha
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(head))
+    });
+    let by_round = rounds.iter().any(|r| {
+        r.clean && {
+            let sha = r.sha.to_ascii_lowercase();
+            head.to_ascii_lowercase().starts_with(&sha)
+        }
+    });
+    if !(by_review || by_round || carried) {
+        return Some(format!("PR #{n} has no review on head {}", short(head)));
+    }
+    None
+}
+
+/// Whether `m` records a review request Axle made for `head` that is not answered yet. With
+/// its time (`AT`), it is answered as a request comment is (`request_answered`). Without one
+/// (the old poller's `requested_head`, carried by `rules::virtual_marks`), as the old poller
+/// read it: answered once the reviewer has a round on `head`.
+fn requested_unanswered(
+    m: &EngineMark,
+    head: &str,
+    rounds: &[crate::delivery::engine::review::ReviewRound],
+    marks: &[EngineMark],
+) -> bool {
+    let for_head = m
+        .detail
+        .get(REQUESTED_HEAD)
+        .and_then(|v| v.as_str())
+        .is_some_and(|h| !h.is_empty() && h.eq_ignore_ascii_case(head));
+    if !for_head {
+        return false;
+    }
+    let at = m
+        .detail
+        .get(AT)
+        .and_then(|v| v.as_str())
+        .and_then(|t| OffsetDateTime::parse(t, &Rfc3339).ok());
+    match at {
+        Some(at) => !super::request_answered(at, head, rounds, marks),
+        None => !super::request_answered(OffsetDateTime::UNIX_EPOCH, head, rounds, &[]),
+    }
+}
+
+/// One PR of the stack as the rule reads it: `me` marks the PR being decided (by
+/// repository and number: two PRs of a task can share a number in different repositories).
+struct Member<'a> {
+    number: i64,
+    me: bool,
+    snap: Option<&'a PrSnapshot>,
+    marks: &'a [EngineMark],
+}
+
+/// The stack's members, `s` standing for its own row (fresher than a stored copy), each
+/// with its own marks: `marks` for `s`, a sibling's from its `StackMember`.
+fn members<'a>(
+    s: &'a PrSnapshot,
+    marks: &'a [EngineMark],
+    stack: &'a [StackMember],
+) -> Vec<Member<'a>> {
+    let me = |number| Member {
+        number,
+        me: true,
+        snap: Some(s),
+        marks,
+    };
+    let mut out: Vec<Member<'a>> = stack
+        .iter()
+        .map(|m| {
+            if m.is(s) {
+                me(s.change.number)
+            } else {
+                Member {
+                    number: m.number,
+                    me: false,
+                    snap: m.snapshot.as_ref(),
+                    marks: m.marks.as_slice(),
+                }
+            }
+        })
+        .collect();
+    if !stack.iter().any(|m| m.is(s)) {
+        out.push(me(s.change.number));
+    }
+    out
+}
+
+/// Where a merged PR's work reached the default branch: the PR whose merge took it there
+/// (the PR itself, or the last merged parent of its stack) with that merge's commit and time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Landed {
+    pub by: i64,
+    /// The commit on the default branch that carries the work: the landing PR's merge
+    /// commit (a squash or rebase merge of a parent rewrites a follower's commits, so the
+    /// follower's own merge commit is not on the default branch).
+    pub sha: Option<String>,
+    pub at: Option<OffsetDateTime>,
+}
+
+/// Where `s` (merged) landed, directly or through its merged `parents` (nearest first): the
+/// legacy `landing`'s rule on snapshots. Merging into a parent's branch after that parent
+/// merged leaves the commits on that branch; an open parent's branch is still waiting; a
+/// closed parent's never lands.
+pub fn landing_commit(s: &PrSnapshot, parents: &[PrSnapshot]) -> Result<Landed, String> {
+    let default = s.change.default_branch.as_deref();
+    let mut cur = s;
+    for p in std::iter::once(None).chain(parents.iter().map(Some)) {
+        if let Some(p) = p {
+            let branch = cur.change.target_branch.as_str();
+            if p.change.source_branch != branch {
+                break;
+            }
+            match p.change.state {
+                CrState::Open => {
+                    return Err(format!(
+                        "merged into PR #{}'s branch `{branch}`; it follows that PR until it merges",
+                        p.change.number
+                    ));
+                }
+                CrState::Closed => {
+                    return Err(format!(
+                        "merged into PR #{}'s branch `{branch}`, which was closed without merging",
+                        p.change.number
+                    ));
+                }
+                CrState::Merged => {}
+            }
+            if let (Some(mine), Some(theirs)) = (cur.change.merged_at, p.change.merged_at)
+                && mine > theirs
+            {
+                return Err(format!(
+                    "merged into PR #{}'s branch `{branch}` after that PR merged; the commits \
+                     stayed on that branch",
+                    p.change.number
+                ));
+            }
+            cur = p;
+        }
+        if default.is_some() && Some(cur.change.target_branch.as_str()) == default {
+            return Ok(Landed {
+                by: cur.change.number,
+                sha: cur.change.merge_commit_sha.clone(),
+                at: cur.change.merged_at,
+            });
+        }
+    }
+    Err(format!(
+        "merged into `{}`, not the default branch",
+        s.change.target_branch
+    ))
+}
+
+/// `s`'s stack parents among `candidates` (snapshots of the same repository), nearest
+/// first and at most `MAX_PARENTS`: the PR whose source branch is the branch `s` targets,
+/// then its parent, as `RulePass` reads them from the store (an open PR wins over a merged
+/// one from the same branch, then the higher number).
+pub fn parent_chain(
+    s: &PrSnapshot,
+    candidates: &[PrSnapshot],
+    recorded: &dyn Fn(i64) -> Option<i64>,
+) -> Vec<PrSnapshot> {
+    let mut out: Vec<PrSnapshot> = Vec::new();
+    let mut child = s.change.number;
+    let mut branch = s.change.target_branch.as_str();
+    while out.len() < super::MAX_PARENTS {
+        let want = recorded(child);
+        let found = candidates
+            .iter()
+            .filter(|p| p.change.source_branch == branch)
+            .filter(|p| p.change.number != s.change.number)
+            .filter(|p| !out.iter().any(|o| o.change.number == p.change.number))
+            .max_by_key(|p| parent_rank(p, want));
+        let Some(parent) = found else { break };
+        out.push(parent.clone());
+        child = parent.change.number;
+        branch = out.last().map_or("", |p| p.change.target_branch.as_str());
+    }
+    out
+}
+
+/// How a candidate stack parent (a PR whose source branch the child targets) ranks, highest
+/// first: the parent the child's row records (`stacked_on`, `recorded`), as the legacy
+/// `landing::parent_of` does, so a new PR on a reused branch never displaces it; then an
+/// open PR over a merged or closed one; then the higher number. Shared by the rule pass and
+/// the observer.
+pub fn parent_rank(p: &PrSnapshot, recorded: Option<i64>) -> (bool, bool, i64) {
+    (
+        recorded == Some(p.change.number),
+        p.change.state == CrState::Open,
+        p.change.number,
+    )
+}
+
+/// Whether `s` (merged) landed on the default branch, directly or through merged parents.
+pub fn landed_on_default(s: &PrSnapshot, parents: &[PrSnapshot]) -> Result<(), String> {
+    landing_commit(s, parents).map(|_| ())
+}
+
+/// The first merged member of the stack other than `s` whose work did not reach the
+/// default branch (it follows another task's still-open PR, or a chain a closed PR cut
+/// off), with why: a task-level action waits for every merged member, as the legacy
+/// `stack_merge` did.
+pub fn sibling_not_landed(s: &PrSnapshot, stack: &[StackMember]) -> Option<String> {
+    stack
+        .iter()
+        .filter(|m| !m.is(s))
+        .filter_map(|m| m.snapshot.as_ref().map(|p| (m, p)))
+        .filter(|(_, p)| p.change.state == CrState::Merged)
+        .find_map(|(m, p)| {
+            landing_commit(p, &m.parents)
+                .err()
+                .map(|why| format!("PR #{} of the task's stack {why}", m.number))
+        })
+}
+
+/// Where the task's merged stack landed: of `s` and its merged members, the landing merged
+/// last (the legacy `stack_merge` recorded the last merge into the default branch). `None`
+/// when `s` itself did not land.
+pub fn stack_landing(
+    s: &PrSnapshot,
+    parents: &[PrSnapshot],
+    stack: &[StackMember],
+) -> Option<Landed> {
+    let own = landing_commit(s, parents).ok()?;
+    let others = stack
+        .iter()
+        .filter(|m| !m.is(s))
+        .filter_map(|m| m.snapshot.as_ref().map(|p| (m, p)))
+        .filter(|(_, p)| p.change.state == CrState::Merged)
+        .filter_map(|(m, p)| landing_commit(p, &m.parents).ok());
+    std::iter::once(own)
+        .chain(others)
+        .max_by_key(|l| (l.at, l.by))
+}
+
+/// The open members of the stack other than `s` (no snapshot counts as open: unknown).
+fn others_open(s: &PrSnapshot, stack: &[StackMember]) -> Option<i64> {
+    members(s, &[], stack)
+        .into_iter()
+        .filter(|m| !m.me)
+        .find(|m| m.snap.is_none_or(|p| p.change.state == CrState::Open))
+        .map(|m| m.number)
+}
+
+fn clean_stack(
+    s: &PrSnapshot,
+    marks: &[EngineMark],
+    ctx: &RuleContext,
+) -> Result<Vec<i64>, String> {
+    let mut prs = Vec::new();
+    for Member {
+        number: n,
+        snap,
+        marks: own,
+        ..
+    } in members(s, marks, ctx.stack)
+    {
+        match snap {
+            None => return Err(format!("PR #{n} has no snapshot yet")),
+            Some(p) if p.change.state != CrState::Open => {}
+            Some(p) => {
+                if let Some(why) = unclean(p, own, ctx) {
+                    return Err(why);
+                }
+                prs.push(n);
+            }
+        }
+    }
+    Ok(prs)
+}
+
+pub fn rule(
+    s: &PrSnapshot,
+    marks: &[EngineMark],
+    ctx: &RuleContext,
+    _now: OffsetDateTime,
+) -> Decision {
+    let id = RuleId::AUTO_COMPLETE;
+    let skip = |reason: String| Decision::skip(id, reason);
+    if !ctx.auto_complete {
+        return skip("delivery.auto_complete is off".into());
+    }
+    let Some(task) = ctx.task else {
+        return skip("no in-flight task is linked to this PR".into());
+    };
+    let n = s.change.number;
+    let head = s.change.head_sha.as_str();
+    let task_key = task.task_id;
+    match s.change.state {
+        CrState::Closed => skip("PR was closed without merging".into()),
+        CrState::Merged => {
+            if let Err(why) = landed_on_default(s, ctx.parents) {
+                return skip(why);
+            }
+            if let Some(why) = sibling_not_landed(s, ctx.stack) {
+                return skip(why);
+            }
+            if let Some(o) = others_open(s, ctx.stack) {
+                return skip(format!("PR #{o} of the task's stack is still open"));
+            }
+            let last = members(s, &[], ctx.stack)
+                .into_iter()
+                .filter(|m| m.snap.is_some_and(|p| p.change.state == CrState::Merged))
+                .max_by_key(|m| (m.snap.and_then(|p| p.change.merged_at), m.me, m.number));
+            if let Some(l) = last.filter(|l| !l.me) {
+                return skip(format!(
+                    "the task completes from PR #{}, merged last",
+                    l.number
+                ));
+            }
+            let sha = s.change.merge_commit_sha.clone();
+            match task.status {
+                TaskStatus::Claimed | TaskStatus::Blocked => Decision::Act(Action {
+                    rule: id,
+                    idempotency_key: format!(
+                        "auto_complete:{task_key}:merged@{}",
+                        sha.as_deref().unwrap_or(head)
+                    ),
+                    reason: format!(
+                        "PR #{n} merged into the default branch while the task is {}: complete it",
+                        task.status.as_str()
+                    ),
+                    kind: ActionKind::CompleteMerged {
+                        number: n,
+                        merge_sha: sha,
+                    },
+                }),
+                TaskStatus::Done | TaskStatus::Delivering => Decision::satisfied(
+                    id,
+                    format!(
+                        "task is already {}; PR #{n} merged into the default branch",
+                        task.status.as_str()
+                    ),
+                ),
+                other => skip(format!(
+                    "task is {}; a merge completes only a claimed or blocked task",
+                    other.as_str()
+                )),
+            }
+        }
+        CrState::Open => {
+            // The top open member: `None` when it is this PR (or none is open).
+            let top = members(s, &[], ctx.stack)
+                .into_iter()
+                .rev()
+                .find(|m| m.snap.is_none_or(|p| p.change.state == CrState::Open))
+                .filter(|m| !m.me)
+                .map(|m| m.number);
+            match task.status {
+                TaskStatus::Claimed => {
+                    if let Some(t) = top {
+                        return skip(format!("the task completes from its top open PR #{t}"));
+                    }
+                    match clean_stack(s, marks, ctx) {
+                        Err(why) => skip(format!("not clean: {why}")),
+                        Ok(prs) => {
+                            let names = prs
+                                .iter()
+                                .map(|p| format!("#{p}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            Decision::Act(Action {
+                                rule: id,
+                                idempotency_key: format!("auto_complete:{task_key}:clean@{head}"),
+                                reason: format!(
+                                    "every open PR is clean (CI green, reviewed, no unresolved \
+                                     threads): {names}; complete the task"
+                                ),
+                                kind: ActionKind::CompleteClean { prs },
+                            })
+                        }
+                    }
+                }
+                TaskStatus::Delivering | TaskStatus::Done => {
+                    if task.status == TaskStatus::Delivering {
+                        if task.stage.is_some_and(|st| st >= DeliveryStage::Merged) {
+                            return skip(
+                                "task is past Merged; review findings no longer reopen it".into(),
+                            );
+                        }
+                        if let Some(done_at) = task.completed_at {
+                            let found = s
+                                .threads
+                                .items
+                                .iter()
+                                .filter(|t| !t.resolved && !t.outdated)
+                                .filter(|t| {
+                                    t.first.as_ref().is_some_and(|c| c.created_at > done_at)
+                                })
+                                .count();
+                            if found > 0 {
+                                return Decision::Act(Action {
+                                    rule: id,
+                                    idempotency_key: format!(
+                                        "auto_complete:{task_key}:reopen@{head}:{}",
+                                        done_at.unix_timestamp()
+                                    ),
+                                    reason: format!(
+                                        "{found} unresolved review thread(s) on PR #{n} opened \
+                                         after the completion at {}: back to claimed",
+                                        when(done_at)
+                                    ),
+                                    kind: ActionKind::ReopenTask { threads: found },
+                                });
+                            }
+                        }
+                    }
+                    if top.is_some() {
+                        return skip(format!(
+                            "task is {}; it completes from its top open PR #{}",
+                            task.status.as_str(),
+                            top.unwrap_or_default()
+                        ));
+                    }
+                    match clean_stack(s, marks, ctx) {
+                        Ok(_) => Decision::satisfied(
+                            id,
+                            format!(
+                                "task is already {}; the stack is clean at head {}",
+                                task.status.as_str(),
+                                short(head)
+                            ),
+                        ),
+                        Err(why) => skip(format!(
+                            "task is {} with no new findings; the stack is not clean: {why}",
+                            task.status.as_str()
+                        )),
+                    }
+                }
+                other => skip(format!(
+                    "task is {}; auto-complete acts on a claimed task",
+                    other.as_str()
+                )),
+            }
+        }
+    }
+}
+
+impl crate::delivery::engine::registry::Rule for AutoComplete {
+    fn id(&self) -> &'static str {
+        RuleId::AUTO_COMPLETE.as_str()
+    }
+
+    fn label(&self) -> &'static str {
+        "Auto-complete"
+    }
+
+    fn decide(
+        &self,
+        s: &PrSnapshot,
+        marks: &[EngineMark],
+        ctx: &RuleContext,
+        now: OffsetDateTime,
+    ) -> Decision {
+        rule(s, marks, ctx, now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::delivery::engine::decide::tests::{NOW, ctx};
+    use crate::delivery::engine::decide::{StackMember, TaskLink};
+    use crate::delivery::engine::model::{Access, Review, Thread};
+    use crate::delivery::engine::review::tests::{comment, person, snapshot};
+
+    /// Open PR #7, CI passing, approved on its head by someone else.
+    fn clean() -> PrSnapshot {
+        let mut s = snapshot("aaaaaaaa1");
+        s.reviews.items.push(Review {
+            reviewer: person("rev", false),
+            access: Access::Collaborator,
+            verdict: Verdict::Approved,
+            head_sha: Some("aaaaaaaa1".into()),
+            submitted_at: Some(datetime!(2026-12-09 10:00 UTC)),
+            comments: Some(0),
+        });
+        s
+    }
+
+    fn act(d: Decision) -> Action {
+        match d {
+            Decision::Act(a) => a,
+            other => panic!("expected an action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_recorded_cap_without_a_comment_is_not_clean() {
+        // The old poller recorded the cap but could not post its comment (no write
+        // credential, or the post failed): the PR is not clean.
+        let cap = EngineMark {
+            key: crate::store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 7,
+            },
+            head_sha: "aaaaaaaa1".into(),
+            rule: "review_round".into(),
+            detail: serde_json::json!({ CAP_REACHED: true }),
+            created_at: NOW,
+        };
+        assert_eq!(
+            unclean(&clean(), &[cap], &ctx(TaskStatus::Claimed)).as_deref(),
+            Some("the review cap was reached on PR #7")
+        );
+    }
+
+    #[test]
+    fn the_recorded_parent_ranks_first_on_a_reused_branch() {
+        // Child #9 merged into feat/p through its recorded parent #5 (merged); a new open #12
+        // was opened later on the reused branch feat/p. The chain follows #5, so the child's
+        // work landed with #5's merge, not "waiting on #12".
+        let mut child = snapshot("cccccccc3");
+        child.change.number = 9;
+        child.change.state = CrState::Merged;
+        child.change.source_branch = "feat/c".into();
+        child.change.target_branch = "feat/p".into();
+        child.change.merged_at = Some(datetime!(2026-12-09 09:00 UTC));
+        let mut old = snapshot("aaaaaaaa1");
+        old.change.number = 5;
+        old.change.state = CrState::Merged;
+        old.change.source_branch = "feat/p".into();
+        old.change.target_branch = "main".into();
+        old.change.merge_commit_sha = Some("m5".into());
+        old.change.merged_at = Some(datetime!(2026-12-09 10:00 UTC));
+        let mut new = snapshot("bbbbbbbb2");
+        new.change.number = 12;
+        new.change.source_branch = "feat/p".into();
+        new.change.target_branch = "main".into();
+        let all = [old.clone(), new];
+        let recorded = |n: i64| (n == 9).then_some(5);
+        let chain = parent_chain(&child, &all, &recorded);
+        assert_eq!(chain[0].change.number, 5);
+        assert_eq!(
+            landing_commit(&child, &chain).map(|l| l.sha),
+            Ok(Some("m5".to_string()))
+        );
+        // Without the record, the open PR on the branch ranks first (the child waits on it).
+        let chain = parent_chain(&child, &all, &|_| None);
+        assert_eq!(chain[0].change.number, 12);
+    }
+
+    #[test]
+    fn a_request_is_pending_only_for_this_head_until_it_is_reviewed_or_carried() {
+        // Head aaaaaaaa1 is current; 0ld00000 the earlier head.
+        let codex = |sha: &str, at: OffsetDateTime| Review {
+            reviewer: person("chatgpt-codex-connector[bot]", true),
+            access: Access::None,
+            verdict: Verdict::Commented,
+            head_sha: Some(sha.into()),
+            submitted_at: Some(at),
+            comments: Some(0),
+        };
+        let request = |at| comment("c1", person("octo", false), "@codex review", at);
+        let carried = || EngineMark {
+            key: crate::store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 7,
+            },
+            head_sha: "aaaaaaaa1".into(),
+            rule: "review_round".into(),
+            detail: serde_json::json!({ REVIEWED_HEAD: "aaaaaaaa1", "patch_hash": "h" }),
+            created_at: NOW,
+        };
+        let t = |m| datetime!(2026-12-09 10:00 UTC) + time::Duration::minutes(m);
+        let pending = Some("a review request on PR #7 is not answered yet");
+        // (case, request at, Codex round (head, at), carried mark, pending?)
+        type Case<'a> = (
+            &'a str,
+            Option<i64>,
+            Option<(&'a str, i64)>,
+            bool,
+            Option<&'a str>,
+        );
+        let cases: [Case; 5] = [
+            (
+                "request on A answered, then a rebase-only push to B",
+                Some(1),
+                Some(("0ld00000", 2)),
+                true,
+                None,
+            ),
+            (
+                "request on B unanswered, a late review of A",
+                Some(5),
+                Some(("0ld00000", 10)),
+                false,
+                pending,
+            ),
+            (
+                "request on B answered on B",
+                Some(5),
+                Some(("aaaaaaaa1", 10)),
+                false,
+                None,
+            ),
+            ("no request, B carries the review", None, None, true, None),
+            (
+                "A's review carried to B, then a new request on B",
+                Some(5),
+                Some(("0ld00000", 2)),
+                true,
+                pending,
+            ),
+        ];
+        for (case, req, round, carry, want) in cases {
+            let mut s = clean();
+            if let Some(m) = req {
+                s.conversation.comments.push(request(t(m)));
+            }
+            if let Some((sha, m)) = round {
+                s.reviews.items.push(codex(sha, t(m)));
+            }
+            let marks = if carry { vec![carried()] } else { vec![] };
+            let got = unclean(&s, &marks, &ctx(TaskStatus::Claimed));
+            if want.is_some() {
+                assert_eq!(got.as_deref(), want, "{case}");
+            } else {
+                assert_ne!(got.as_deref(), pending, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_review_of_an_earlier_head_does_not_answer_this_heads_request() {
+        // A request at 10:05 for head aaaa; Codex's review of the earlier head 0ld0000 lands
+        // at 10:10. The request is still pending: aaaa has no round after it.
+        let mut s = clean();
+        s.conversation.comments.push(comment(
+            "c1",
+            person("octo", false),
+            "@codex review",
+            datetime!(2026-12-09 10:05 UTC),
+        ));
+        s.reviews.items.push(Review {
+            reviewer: person("chatgpt-codex-connector[bot]", true),
+            access: Access::None,
+            verdict: Verdict::Commented,
+            head_sha: Some("0ld00000".into()),
+            submitted_at: Some(datetime!(2026-12-09 10:10 UTC)),
+            comments: Some(0),
+        });
+        assert_eq!(
+            unclean(&s, &[], &ctx(TaskStatus::Claimed)).as_deref(),
+            Some("a review request on PR #7 is not answered yet")
+        );
+    }
+
+    #[test]
+    fn a_request_posted_by_the_app_is_pending() {
+        // Axle's `@codex review`, posted by the GitHub App (a bot account), is not answered
+        // yet: the PR is not clean.
+        let mut s = clean();
+        s.conversation.comments.push(comment(
+            "c1",
+            person("axle-app[bot]", true),
+            "@codex review",
+            datetime!(2026-12-09 10:05 UTC),
+        ));
+        assert_eq!(
+            unclean(&s, &[], &ctx(TaskStatus::Claimed)).as_deref(),
+            Some("a review request on PR #7 is not answered yet")
+        );
+    }
+
+    #[test]
+    fn a_recorded_request_past_the_conversation_read_stays_pending() {
+        // Axle's request for head aaaaaaaa1 is older than the latest comments read, so the
+        // snapshot does not show it (conversation incomplete). A human approval on the head
+        // does not make the PR clean while the recorded request is unanswered.
+        let mark = |detail: serde_json::Value| EngineMark {
+            key: crate::store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 7,
+            },
+            head_sha: "aaaaaaaa1".into(),
+            rule: "review_round".into(),
+            detail,
+            created_at: NOW,
+        };
+        let codex_on = |sha: &str| Review {
+            reviewer: person("chatgpt-codex-connector[bot]", true),
+            access: Access::None,
+            verdict: Verdict::Commented,
+            head_sha: Some(sha.into()),
+            submitted_at: Some(datetime!(2026-12-09 10:30 UTC)),
+            comments: Some(0),
+        };
+        let pending = Some("a review request on PR #7 is not answered yet");
+        let mut s = clean();
+        s.conversation.complete = false;
+        let c = ctx(TaskStatus::Claimed);
+        // The old poller's `requested_head` (no time), as `virtual_marks` carries it.
+        let legacy = mark(serde_json::json!({ REQUESTED_HEAD: "aaaaaaaa1" }));
+        assert_eq!(
+            unclean(&s, std::slice::from_ref(&legacy), &c).as_deref(),
+            pending
+        );
+        assert!(
+            !matches!(
+                rule(&s, std::slice::from_ref(&legacy), &c, NOW),
+                Decision::Act(_)
+            ),
+            "no completion while the recorded request is pending"
+        );
+        // Without the mark the same snapshot completes: the mark is what holds it.
+        assert!(matches!(rule(&s, &[], &c, NOW), Decision::Act(_)));
+        // A request recorded with its time.
+        let timed =
+            mark(serde_json::json!({ REQUESTED_HEAD: "aaaaaaaa1", AT: "2026-12-09T10:05:00Z" }));
+        assert_eq!(
+            unclean(&s, std::slice::from_ref(&timed), &c).as_deref(),
+            pending
+        );
+        // A request for another head is not this head's.
+        let other = mark(serde_json::json!({ REQUESTED_HEAD: "0ld00000" }));
+        assert_eq!(unclean(&s, &[other], &c), None);
+        // Codex's round on the head answers both.
+        let mut answered = s.clone();
+        answered.reviews.items.push(codex_on("aaaaaaaa1"));
+        assert_eq!(unclean(&answered, &[legacy], &c), None);
+        assert_eq!(unclean(&answered, std::slice::from_ref(&timed), &c), None);
+        // A round on an earlier head answers neither.
+        let mut late = s.clone();
+        late.reviews.items.push(codex_on("0ld00000"));
+        assert_eq!(unclean(&late, &[timed], &c).as_deref(), pending);
+    }
+
+    #[test]
+    fn auto_complete_clean_from_top_pr() {
+        let a = act(rule(&clean(), &[], &ctx(TaskStatus::Claimed), NOW));
+        assert_eq!(a.kind, ActionKind::CompleteClean { prs: vec![7] });
+        assert!(a.idempotency_key.ends_with(":clean@aaaaaaaa1"));
+    }
+
+    #[test]
+    fn auto_complete_other_pr_skips() {
+        let mut top = clean();
+        top.change.number = 8;
+        let stack = [
+            StackMember {
+                repo: "acme/web".into(),
+                number: 7,
+                parents: vec![],
+                snapshot: Some(clean()),
+                marks: vec![],
+            },
+            StackMember {
+                repo: "acme/web".into(),
+                number: 8,
+                parents: vec![],
+                snapshot: Some(top.clone()),
+                marks: vec![],
+            },
+        ];
+        let c = RuleContext {
+            stack: &stack,
+            ..ctx(TaskStatus::Claimed)
+        };
+        assert_eq!(
+            rule(&clean(), &[], &c, NOW).reason(),
+            "the task completes from its top open PR #8"
+        );
+        let a = act(rule(&top, &[], &c, NOW));
+        assert_eq!(a.kind, ActionKind::CompleteClean { prs: vec![7, 8] });
+    }
+
+    #[test]
+    fn auto_complete_counts_a_siblings_carried_review() {
+        use crate::store::EngineMark;
+        // #7 (lower) has no review on its head: it was carried there after a rebase-only push.
+        let lower = snapshot("aaaaaaaa1");
+        let mut top = clean();
+        top.change.number = 8;
+        top.change.head_sha = "bbbbbbbb2".into();
+        top.reviews.items[0].head_sha = Some("bbbbbbbb2".into());
+        let carried = EngineMark {
+            key: lower.key(),
+            head_sha: "aaaaaaaa1".into(),
+            rule: "review_round".into(),
+            detail: serde_json::json!({ REVIEWED_HEAD: "aaaaaaaa1", "patch_hash": "h" }),
+            created_at: NOW,
+        };
+        let stack = |marks: Vec<EngineMark>| {
+            [
+                StackMember {
+                    repo: "acme/web".into(),
+                    number: 7,
+                    parents: vec![],
+                    snapshot: Some(lower.clone()),
+                    marks,
+                },
+                StackMember {
+                    repo: "acme/web".into(),
+                    number: 8,
+                    parents: vec![],
+                    snapshot: Some(top.clone()),
+                    marks: vec![],
+                },
+            ]
+        };
+        let without = stack(vec![]);
+        let c = RuleContext {
+            stack: &without,
+            ..ctx(TaskStatus::Claimed)
+        };
+        assert_eq!(
+            rule(&top, &[], &c, NOW).reason(),
+            "not clean: PR #7 has no review on head aaaaaaa"
+        );
+        let with = stack(vec![carried]);
+        let c = RuleContext {
+            stack: &with,
+            ..ctx(TaskStatus::Claimed)
+        };
+        let a = act(rule(&top, &[], &c, NOW));
+        assert_eq!(a.kind, ActionKind::CompleteClean { prs: vec![7, 8] });
+    }
+
+    #[test]
+    fn auto_complete_not_clean_names_why() {
+        let mut s = clean();
+        s.checks.rollup = CheckRollup::Pending;
+        assert_eq!(
+            rule(&s, &[], &ctx(TaskStatus::Claimed), NOW).reason(),
+            "not clean: CI is pending on PR #7 at aaaaaaa"
+        );
+        let unreviewed = snapshot("aaaaaaaa1");
+        assert_eq!(
+            rule(&unreviewed, &[], &ctx(TaskStatus::Claimed), NOW).reason(),
+            "not clean: PR #7 has no review on head aaaaaaa"
+        );
+        let mut threads = clean();
+        threads.threads.items.push(Thread {
+            resolved: false,
+            outdated: true,
+            path: None,
+            line: None,
+            first: None,
+        });
+        assert_eq!(
+            rule(&threads, &[], &ctx(TaskStatus::Claimed), NOW).reason(),
+            "not clean: PR #7 has 1 unresolved review thread(s)"
+        );
+    }
+
+    #[test]
+    fn auto_complete_merged_stack() {
+        let mut s = snapshot("aaaaaaaa1");
+        s.change.state = CrState::Merged;
+        s.change.merge_commit_sha = Some("mmmmmmmm1".into());
+        let a = act(rule(&s, &[], &ctx(TaskStatus::Blocked), NOW));
+        assert_eq!(
+            a.kind,
+            ActionKind::CompleteMerged {
+                number: 7,
+                merge_sha: Some("mmmmmmmm1".into())
+            }
+        );
+        assert!(a.idempotency_key.ends_with(":merged@mmmmmmmm1"));
+        assert!(matches!(
+            rule(&s, &[], &ctx(TaskStatus::Done), NOW),
+            Decision::Satisfied { .. }
+        ));
+        s.change.target_branch = "release".into();
+        assert_eq!(
+            rule(&s, &[], &ctx(TaskStatus::Claimed), NOW).reason(),
+            "merged into `release`, not the default branch"
+        );
+    }
+
+    #[test]
+    fn same_number_in_another_repo_is_a_sibling() {
+        // acme/web#7 merged; acme/api#7 of the same task is still open: the merge does not
+        // complete the task, and the open api#7 (not web#7) is the top open PR.
+        let mut web = snapshot("aaaaaaaa1");
+        web.change.state = CrState::Merged;
+        web.change.merge_commit_sha = Some("mmmmmmmm1".into());
+        let mut api = snapshot("bbbbbbbb2");
+        api.repo.path = "acme/api".into();
+        let stack = [
+            StackMember {
+                repo: "acme/web".into(),
+                number: 7,
+                parents: vec![],
+                snapshot: Some(web.clone()),
+                marks: vec![],
+            },
+            StackMember {
+                repo: "acme/api".into(),
+                number: 7,
+                parents: vec![],
+                snapshot: Some(api.clone()),
+                marks: vec![],
+            },
+        ];
+        let c = RuleContext {
+            stack: &stack,
+            ..ctx(TaskStatus::Claimed)
+        };
+        assert_eq!(
+            rule(&web, &[], &c, NOW).reason(),
+            "PR #7 of the task's stack is still open"
+        );
+        // From web#7's side the top open PR is api#7 (another PR, though the same number).
+        let mut open_web = clean();
+        open_web.change.number = 7;
+        let stack = [
+            StackMember {
+                repo: "acme/web".into(),
+                number: 7,
+                parents: vec![],
+                snapshot: Some(open_web.clone()),
+                marks: vec![],
+            },
+            StackMember {
+                repo: "acme/api".into(),
+                number: 7,
+                parents: vec![],
+                snapshot: Some(api),
+                marks: vec![],
+            },
+        ];
+        let c = RuleContext {
+            stack: &stack,
+            ..ctx(TaskStatus::Claimed)
+        };
+        assert_eq!(
+            rule(&open_web, &[], &c, NOW).reason(),
+            "the task completes from its top open PR #7"
+        );
+    }
+
+    #[test]
+    fn reopen_on_new_threads() {
+        let mut s = clean();
+        let mut c = comment(
+            "t1",
+            person("rev", false),
+            "fix this",
+            datetime!(2026-12-09 11:00 UTC),
+        );
+        c.created_at = datetime!(2026-12-09 11:00 UTC);
+        s.threads.items.push(Thread {
+            resolved: false,
+            outdated: false,
+            path: None,
+            line: None,
+            first: Some(c),
+        });
+        let mut ctx = ctx(TaskStatus::Delivering);
+        ctx.task = Some(TaskLink {
+            completed_at: Some(datetime!(2026-12-09 10:30 UTC)),
+            stage: Some(DeliveryStage::InPr),
+            ..ctx.task.unwrap()
+        });
+        let a = act(rule(&s, &[], &ctx, NOW));
+        assert_eq!(a.kind, ActionKind::ReopenTask { threads: 1 });
+        // Past Merged nothing reopens.
+        ctx.task = Some(TaskLink {
+            stage: Some(DeliveryStage::Merged),
+            ..ctx.task.unwrap()
+        });
+        assert_eq!(
+            rule(&s, &[], &ctx, NOW).reason(),
+            "task is past Merged; review findings no longer reopen it"
+        );
+    }
+
+    #[test]
+    fn auto_complete_done_task_not_clean_is_plain_skip() {
+        let mut s = clean();
+        s.checks.rollup = CheckRollup::Failing;
+        let d = rule(&s, &[], &ctx(TaskStatus::Done), NOW);
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        assert_eq!(
+            d.reason(),
+            "task is done with no new findings; the stack is not clean: CI is failing on PR #7 at aaaaaaa"
+        );
+        assert!(matches!(
+            rule(&clean(), &[], &ctx(TaskStatus::Done), NOW),
+            Decision::Satisfied { .. }
+        ));
+    }
+
+    #[test]
+    fn auto_complete_off_skips() {
+        let c = RuleContext {
+            auto_complete: false,
+            ..ctx(TaskStatus::Claimed)
+        };
+        assert_eq!(
+            rule(&clean(), &[], &c, NOW).reason(),
+            "delivery.auto_complete is off"
+        );
+    }
+}

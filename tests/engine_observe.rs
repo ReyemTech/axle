@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axle::clock::TestClock;
-use axle::delivery::engine::forge::{Capabilities, KnownHead, KnownHeads, RepoObservation};
+use axle::delivery::engine::forge::{
+    Capabilities, KnownHead, KnownHeads, ReleaseList, RepoObservation,
+};
 use axle::delivery::engine::model::*;
 use axle::delivery::engine::observe::Observer;
 use axle::delivery::engine::queue::{enqueue_nudge, enqueue_reconcile};
@@ -79,6 +81,9 @@ fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
         },
         taken_at: T0,
         observed_with: "env:AXL_GITHUB_TOKEN".into(),
+        delivery: None,
+        extra: Default::default(),
+        extra_errors: Default::default(),
     }
 }
 
@@ -98,6 +103,17 @@ struct FakeForge {
     /// On every `observe_repo`: the states of these queue rows at that moment.
     probe: Mutex<Option<Probe>>,
     probed: Mutex<Vec<Vec<WorkState>>>,
+    /// What `releases` lists (`None`: unsupported).
+    releases: Mutex<Option<Vec<ReleaseSeen>>>,
+    /// `releases` fails with this.
+    releases_error: Mutex<Option<ObserveError>>,
+    /// What `deployments` lists (`None`: unsupported).
+    deployments: Mutex<Option<Vec<DeploymentSeen>>>,
+    /// `deployments` fails with this.
+    deployments_error: Mutex<Option<ObserveError>>,
+    /// `contains` answers by target; the targets it was asked about.
+    contains: Mutex<HashMap<String, bool>>,
+    compared: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -161,6 +177,36 @@ impl Forge for FakeForge {
             return Err(e.clone());
         }
         Ok(self.ones.lock().unwrap().get(&number).cloned())
+    }
+    async fn releases(
+        &self,
+        _repo: &ForgeRepo,
+        _list: ReleaseList,
+    ) -> Result<Option<Vec<ReleaseSeen>>, ObserveError> {
+        if let Some(e) = self.releases_error.lock().unwrap().clone() {
+            return Err(e);
+        }
+        Ok(self.releases.lock().unwrap().clone())
+    }
+    async fn deployments(
+        &self,
+        _repo: &ForgeRepo,
+        _environment: Option<&str>,
+    ) -> Result<Option<Vec<DeploymentSeen>>, ObserveError> {
+        if let Some(e) = self.deployments_error.lock().unwrap().clone() {
+            return Err(e);
+        }
+        Ok(self.deployments.lock().unwrap().clone())
+    }
+    async fn contains(
+        &self,
+        _repo: &ForgeRepo,
+        commit: &str,
+        target: &str,
+    ) -> Result<Option<bool>, ObserveError> {
+        assert_eq!(commit, "m9");
+        self.compared.lock().unwrap().push(target.to_string());
+        Ok(self.contains.lock().unwrap().get(target).copied())
     }
 }
 
@@ -741,3 +787,318 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    refresh_delivery_compares_a_followers_landing_commit,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let tasks = TaskService::new(
+            store.clone(),
+            clock.clone(),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        );
+        let delivery = DeliveryService::new(store.clone(), clock.clone());
+        let owner = IdentityService::resolve(
+            &*store,
+            &*clock,
+            IdentityInput {
+                project_key: Some("github.com/acme/web".into()),
+                host: "mac".into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token: common::token(&*store).await,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap();
+        let p = owner.project.clone().unwrap();
+        delivery
+            .set_stages(
+                &p,
+                vec![
+                    DeliveryStage::InPr,
+                    DeliveryStage::Merged,
+                    DeliveryStage::Released,
+                ],
+            )
+            .await
+            .unwrap();
+        let t = tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: p.id,
+                    title: "t".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        tasks.claim(&owner, t.id).await.unwrap();
+        delivery
+            .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/5")
+            .await
+            .unwrap();
+        delivery
+            .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/9")
+            .await
+            .unwrap();
+
+        // #9 merged into #5's branch, then #5 was squash-merged into main as m9: #9's own merge
+        // commit c9 is on no release. The fake forge asserts every compare is with m9.
+        let f = fx(store.clone());
+        let mut parent = snap("acme/web", 5, "z5", CrState::Merged);
+        parent.change.source_branch = "feat/parent".into();
+        parent.change.merge_commit_sha = Some("m9".into());
+        parent.change.merged_at = Some(T0);
+        let mut child = snap("acme/web", 9, "z9", CrState::Merged);
+        child.change.source_branch = "feat/child".into();
+        child.change.target_branch = "feat/parent".into();
+        child.change.merge_commit_sha = Some("c9".into());
+        child.change.merged_at = Some(T0 - Duration::minutes(10));
+        f.forge
+            .ones
+            .lock()
+            .unwrap()
+            .extend([(5, parent), (9, child)]);
+        *f.forge.releases.lock().unwrap() = Some(vec![ReleaseSeen {
+            id: "release:v2".into(),
+            tag: "v2".into(),
+            draft: false,
+            prerelease: false,
+            published_at: Some(T0 + Duration::hours(1)),
+            contains: None,
+        }]);
+        f.forge
+            .contains
+            .lock()
+            .unwrap()
+            .insert("v2".to_string(), true);
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        let s = store
+            .pr_snapshot(&repo("acme/web").key(9))
+            .await
+            .unwrap()
+            .unwrap();
+        let d = PrSnapshot::from_stored(&s).unwrap().delivery.unwrap();
+        assert_eq!(d.commit.as_deref(), Some("m9"));
+        assert_eq!(d.releases.unwrap()[0].contains, Some(true));
+    }
+);
+
+store_matrix!(refresh_delivery_records_contained_release, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(T0));
+    let tasks = TaskService::new(
+        store.clone(),
+        clock.clone(),
+        Duration::minutes(15),
+        Duration::hours(2),
+        Duration::seconds(90),
+    );
+    let delivery = DeliveryService::new(store.clone(), clock.clone());
+    let owner = IdentityService::resolve(
+        &*store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&*store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let p = owner.project.clone().unwrap();
+    delivery
+        .set_stages(
+            &p,
+            vec![
+                DeliveryStage::InPr,
+                DeliveryStage::Merged,
+                DeliveryStage::Released,
+            ],
+        )
+        .await
+        .unwrap();
+    let t = tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: p.id,
+                title: "t".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    tasks.claim(&owner, t.id).await.unwrap();
+    delivery
+        .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/9")
+        .await
+        .unwrap();
+
+    let f = fx(store.clone());
+    let mut merged = snap("acme/web", 9, "z9", CrState::Merged);
+    merged.change.merge_commit_sha = Some("m9".into());
+    merged.change.merged_at = Some(T0);
+    f.forge.ones.lock().unwrap().insert(9, merged);
+    let rel = |tag: &str, at: OffsetDateTime| ReleaseSeen {
+        id: format!("release:{tag}"),
+        tag: tag.into(),
+        draft: false,
+        prerelease: false,
+        published_at: Some(at),
+        contains: None,
+    };
+    *f.forge.releases.lock().unwrap() = Some(vec![
+        rel("v1", T0 - Duration::days(1)),
+        rel("v2", T0 + Duration::hours(1)),
+        rel("v3", T0 + Duration::hours(2)),
+        rel("v4", T0 + Duration::hours(3)),
+    ]);
+    f.forge
+        .contains
+        .lock()
+        .unwrap()
+        .extend([("v2".to_string(), false), ("v3".to_string(), true)]);
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+    // Published before the merge: not a candidate; after the first that contains it: not
+    // needed.
+    assert_eq!(*f.forge.compared.lock().unwrap(), vec!["v2", "v3"]);
+    let read = |store: Arc<dyn Store>| async move {
+        let s = store
+            .pr_snapshot(&repo("acme/web").key(9))
+            .await
+            .unwrap()
+            .unwrap();
+        PrSnapshot::from_stored(&s).unwrap()
+    };
+    let s = read(store.clone()).await;
+    let got: Vec<Option<bool>> = s
+        .delivery
+        .unwrap()
+        .releases
+        .unwrap()
+        .iter()
+        .map(|r| r.contains)
+        .collect();
+    assert_eq!(got, vec![None, Some(false), Some(true), None]);
+
+    // The next item reuses the stored compares and does not read the PR again.
+    f.clock.advance(Duration::minutes(5));
+    enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+        .await
+        .unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+    assert_eq!(f.forge.compared.lock().unwrap().len(), 2);
+    assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9]);
+    let s = read(store.clone()).await;
+    assert_eq!(s.delivery.unwrap().read_at, f.clock_now());
+});
+
+store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::delivery::engine::decide::release_stage::{deploy_rule, release_rule};
+    use axle::delivery::engine::decide::{
+        Decision, DeliveryContext, RuleContext, TaskLink, no_extensions,
+    };
+    use axle::delivery::engine::review::Codex;
+    use axle::domain::{DeploySource, ReleaseSource, TaskStatus};
+
+    link_prs(&store, &[9]).await;
+    let p = store.list_projects().await.unwrap().remove(0);
+    let mut d = store.get_project_delivery(p.id).await.unwrap().unwrap();
+    d.stages = vec![
+        DeliveryStage::InPr,
+        DeliveryStage::Merged,
+        DeliveryStage::Released,
+        DeliveryStage::Deployed,
+    ];
+    d.release_source = ReleaseSource::GithubReleases;
+    d.tag_pattern = None;
+    d.deploy_source = DeploySource::GithubDeployments;
+    d.required_environment = "production".into();
+    store.set_project_delivery(&d, None, None).await.unwrap();
+
+    let f = fx(store.clone());
+    let mut merged = snap("acme/web", 9, "z9", CrState::Merged);
+    merged.change.merge_commit_sha = Some("m9".into());
+    merged.change.merged_at = Some(T0);
+    f.forge.ones.lock().unwrap().insert(9, merged);
+    *f.forge.releases.lock().unwrap() = Some(vec![ReleaseSeen {
+        id: "release:v1".into(),
+        tag: "v1".into(),
+        draft: false,
+        prerelease: false,
+        published_at: Some(T0 + Duration::hours(1)),
+        contains: None,
+    }]);
+    f.forge.contains.lock().unwrap().insert("v1".into(), true);
+    // A credential without the Deployments permission: GitHub answers 403.
+    *f.forge.deployments_error.lock().unwrap() = Some(ObserveError::MissingPermission {
+        credential: "env:AXL_GITHUB_TOKEN".into(),
+        permission: Some("deployments".into()),
+    });
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+
+    let stored = store
+        .pr_snapshot(&repo("acme/web").key(9))
+        .await
+        .unwrap()
+        .unwrap();
+    let s = PrSnapshot::from_stored(&stored).unwrap();
+    let view = s.delivery.clone().expect("the delivery view is stored");
+    assert_eq!(view.releases.as_ref().unwrap()[0].contains, Some(true));
+    assert_eq!(view.releases_error, None);
+    assert_eq!(view.deployments, None);
+    assert_eq!(
+        view.deployments_error.as_deref(),
+        Some("missing_permission")
+    );
+    assert!(
+        f.logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("engine: deployments github.com/acme/web: missing_permission"))
+    );
+
+    let dc = DeliveryContext::of(&d);
+    let ctx = RuleContext {
+        task: Some(TaskLink {
+            task_id: uuid::Uuid::nil(),
+            status: TaskStatus::Delivering,
+            stage: Some(DeliveryStage::Merged),
+            completed_at: None,
+        }),
+        review_max_rounds: 3,
+        review_timeout: Duration::minutes(30),
+        can_write: false,
+        reviewer: &Codex,
+        auto_complete: true,
+        retarget_stacked: true,
+        stack: &[],
+        parents: &[],
+        delivery: &dc,
+        extensions: no_extensions(),
+    };
+    assert!(
+        matches!(release_rule(&s, &ctx), Decision::Act(_)),
+        "release_stage decides from the release facts"
+    );
+    assert_eq!(
+        deploy_rule(&s, &ctx).reason(),
+        "deployments unreadable: missing_permission"
+    );
+});

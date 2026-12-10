@@ -180,7 +180,7 @@ async fn shadow_tick_writes_only_snapshots() {
     assert_eq!((r.enqueued, r.finished, r.failed), (1, 1, 0));
     // The linked PR #7 went through the rules: one decision per rule, recorded only.
     assert_eq!(r.decided, 1);
-    assert_eq!(f.raw.count("SELECT count(*) FROM engine_actions").await, 3);
+    assert_eq!(f.raw.count("SELECT count(*) FROM engine_actions").await, 9);
     assert!(
         f.store
             .pr_snapshot(&key7(&host_of(&f)))

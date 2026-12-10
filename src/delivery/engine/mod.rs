@@ -5,16 +5,20 @@
 pub mod compare;
 pub mod decide;
 pub mod execute;
+pub mod extend;
 pub mod forge;
 pub mod github;
 pub mod hints;
 pub mod model;
 pub mod observe;
 pub mod queue;
+pub mod registry;
 pub mod review;
 pub mod rules;
 pub mod shadow;
 pub mod webhook;
 
+pub use extend::{ExtensionError, ObserverExtension};
 pub use forge::{Forge, ObserveError};
 pub use model::{ForgeRepo, PrSnapshot};
+pub use registry::{ActionHandler, ActionHandlers, Rule, RuleRegistry};

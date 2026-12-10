@@ -19,8 +19,8 @@ use axle::domain::{
     Actor, Address, DeliveryStage, Importance, Message, MessageId, MessageKind, SessionId, TaskId,
 };
 use axle::service::delivery::DeliveryService;
-use axle::service::identity::{IdentityInput, IdentityService};
-use axle::service::tasks::{Caller, NewTask, TaskService};
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
 use axle::store::{
     ActionMode, ActionOutcome, DecisionKind, EngineActionFilter, EngineActionWrite, PrKey,
     ShadowDiffFilter, ShadowVerdict, SnapshotWrite, Store,
@@ -43,15 +43,15 @@ fn key() -> PrKey {
 fn decisions() -> Vec<Decision> {
     vec![
         Decision::Act(Action {
-            rule: RuleId::CiNote,
+            rule: RuleId::CI_NOTE,
             kind: ActionKind::NoteCiFailing {
                 failing: vec!["lint".into()],
             },
             idempotency_key: "ci_note:acme/web#7@aaa".into(),
             reason: "CI failing on head aaa: lint".into(),
         }),
-        Decision::skip(RuleId::FindingsNote, "no open review feedback"),
-        Decision::skip(RuleId::ReviewRound, "waiting for Codex's first round"),
+        Decision::skip(RuleId::FINDINGS_NOTE, "no open review feedback"),
+        Decision::skip(RuleId::REVIEW_ROUND, "waiting for Codex's first round"),
     ]
 }
 
@@ -98,7 +98,7 @@ store_matrix!(executor_records_each_decision_once, |store: Arc<
     // A changed decision is one new row.
     let mut changed = decisions();
     changed[1] = Decision::skip(
-        RuleId::FindingsNote,
+        RuleId::FINDINGS_NOTE,
         "no open review feedback (2 threads resolved, outdated or the author's)",
     );
     let d = PrDecisions {
@@ -165,6 +165,14 @@ store_matrix!(
 
 /// A project `acme/web` with stages, a claimed task with PR #9 linked; returns the task.
 async fn linked(store: &Arc<dyn Store>, clock: &Arc<TestClock>) -> TaskId {
+    linked_with(store, clock).await.0
+}
+
+/// `linked`, with the owner and the services.
+async fn linked_with(
+    store: &Arc<dyn Store>,
+    clock: &Arc<TestClock>,
+) -> (TaskId, Resolved, TaskService, DeliveryService) {
     let tasks = TaskService::new(
         store.clone(),
         clock.clone(),
@@ -208,7 +216,7 @@ async fn linked(store: &Arc<dyn Store>, clock: &Arc<TestClock>) -> TaskId {
         .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/9")
         .await
         .unwrap();
-    t.id
+    (t.id, owner, tasks, delivery)
 }
 
 fn pr9() -> PrKey {
@@ -320,7 +328,7 @@ store_matrix!(pass_records_ci_note_for_linked_failing_pr, |store: Arc<
     let task = linked(&store, &clock).await;
     store_snapshot(&store, &snapshot("failing")).await;
     let r = pass(&store, &clock).run().await;
-    assert_eq!((r.prs, r.decisions), (1, 3));
+    assert_eq!((r.prs, r.decisions), (1, 9));
     let rows = store
         .list_engine_actions(&EngineActionFilter {
             rule: Some("ci_note".into()),
@@ -339,7 +347,7 @@ store_matrix!(pass_records_ci_note_for_linked_failing_pr, |store: Arc<
     );
     assert_eq!(ci.credential, None, "no write provider");
     // The engine-only result waits for the window.
-    assert_eq!(r.diffs, 2, "the two skips match the old poller's silence");
+    assert_eq!(r.diffs, 8, "the eight skips match the old poller's silence");
     clock.advance(Duration::minutes(16));
     pass(&store, &clock).run().await;
     let diffs = store
@@ -387,7 +395,7 @@ store_matrix!(
                 .old_reason
                 .starts_with("noted \"CI failing on PR #9\"")
         );
-        assert_eq!(store.shadow_diff_counts().await.unwrap().matches, 3);
+        assert_eq!(store.shadow_diff_counts().await.unwrap().matches, 9);
     }
 );
 
@@ -491,7 +499,7 @@ store_matrix_raw!(
             count("engine_marks").await,
         );
         assert_eq!(before, after);
-        assert_eq!(count("engine_actions").await, 3, "repeats only count");
+        assert_eq!(count("engine_actions").await, 9, "repeats only count");
     }
 );
 
@@ -511,6 +519,350 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(pass_compares_recently_settled_task, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, owner, tasks, delivery) = linked_with(&store, &clock).await;
+    // The old poller saw the merge first: Merged is the last stage, so the task is done
+    // and has left the in-flight set before the engine looks.
+    tasks
+        .complete(&owner, task, Completion::default())
+        .await
+        .unwrap();
+    delivery.advance(task).await.unwrap();
+    assert!(
+        store
+            .delivery_in_flight()
+            .await
+            .unwrap()
+            .iter()
+            .all(|f| f.task.id != task)
+    );
+    let mut s = snapshot("passing");
+    s.change.state = axle::delivery::engine::model::CrState::Merged;
+    s.change.merge_commit_sha = Some("mmmmmmmm1".into());
+    store_snapshot(&store, &s).await;
+    let r = pass(&store, &clock).run().await;
+    assert_eq!(r.prs, 1, "the settled task is still decided");
+    let diffs = store
+        .list_shadow_diffs(&ShadowDiffFilter {
+            rule: Some("stage_merged".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].verdict, ShadowVerdict::Match);
+    assert!(
+        diffs[0]
+            .engine_reason
+            .starts_with("task is already at merged"),
+        "{}",
+        diffs[0].engine_reason
+    );
+    assert!(
+        diffs[0].old_reason.starts_with("recorded merged"),
+        "{}",
+        diffs[0].old_reason
+    );
+    // Past the follow window it is left alone.
+    clock.advance(Duration::hours(2));
+    assert_eq!(pass(&store, &clock).run().await.prs, 0);
+});
+
+store_matrix!(
+    pass_old_only_auto_complete,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let task = linked(&store, &clock).await;
+        store_snapshot(&store, &snapshot("failing")).await;
+        // The old poller says it completed a clean stack on this head; the engine finds CI
+        // failing there.
+        store
+            .append_task_event(&axle::domain::TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: task,
+                at: T0,
+                actor: Actor::Human,
+                kind: axle::domain::TaskEventKind::Done,
+                note: None,
+                payload: Some(serde_json::json!({ "auto": "clean_pr", "head_sha": "aaaaaaaa1" })),
+            })
+            .await
+            .unwrap();
+        pass(&store, &clock).run().await;
+        clock.advance(Duration::minutes(16));
+        pass(&store, &clock).run().await;
+        let diffs = store
+            .list_shadow_diffs(&ShadowDiffFilter {
+                rule: Some("auto_complete".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].verdict, ShadowVerdict::OldOnly);
+        assert_eq!(
+            diffs[0].engine_reason,
+            "not clean: CI is failing on PR #9 at aaaaaaa"
+        );
+        assert!(
+            diffs[0]
+                .old_reason
+                .starts_with("auto-completed the clean stack at aaaaaaa")
+        );
+    }
+);
+
+store_matrix_raw!(
+    pass_counts_a_siblings_carried_review,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
+        delivery
+            .link_pr(Caller::Human, task, "https://github.com/acme/web/pull/10")
+            .await
+            .unwrap();
+        // #9 is the lower PR, #10 stacks on it. The old poller carried #9's review to its
+        // head after a rebase-only push (`review_diff_head`); #10 is approved on its head.
+        raw.execute(
+            "UPDATE task_prs SET head_ref = 'feat-a', base_ref = 'main', \
+             review_diff_head = 'aaaaaaaa1', review_diff_hash = 'h9' WHERE number = 9",
+        )
+        .await;
+        raw.execute(
+            "UPDATE task_prs SET head_ref = 'feat-b', base_ref = 'feat-a' WHERE number = 10",
+        )
+        .await;
+        let mut lower = snapshot("passing");
+        lower.checks.items.clear();
+        lower.change.source_branch = "feat-a".into();
+        store_snapshot(&store, &lower).await;
+        let mut top: PrSnapshot = lower.clone();
+        top.change.number = 10;
+        top.change.head_sha = "bbbbbbbb2".into();
+        top.change.source_branch = "feat-b".into();
+        top.change.target_branch = "feat-a".into();
+        top.reviews
+            .items
+            .push(axle::delivery::engine::model::Review {
+                reviewer: axle::delivery::engine::model::Person {
+                    login: "rev".into(),
+                    bot: false,
+                },
+                access: axle::delivery::engine::model::Access::Collaborator,
+                verdict: axle::delivery::engine::model::Verdict::Approved,
+                head_sha: Some("bbbbbbbb2".into()),
+                submitted_at: Some(T0),
+                comments: Some(0),
+            });
+        store_snapshot(&store, &top).await;
+        // The old poller completed the clean stack from #10's head.
+        store
+            .append_task_event(&axle::domain::TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: task,
+                at: T0,
+                actor: Actor::Human,
+                kind: axle::domain::TaskEventKind::Done,
+                note: None,
+                payload: Some(serde_json::json!({ "auto": "clean_pr", "head_sha": "bbbbbbbb2" })),
+            })
+            .await
+            .unwrap();
+        pass(&store, &clock).run().await;
+        let rows = store
+            .list_engine_actions(&EngineActionFilter {
+                rule: Some("auto_complete".into()),
+                number: Some(10),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].action_kind.as_deref(),
+            Some("complete_clean"),
+            "{}",
+            rows[0].reason
+        );
+        clock.advance(Duration::minutes(16));
+        pass(&store, &clock).run().await;
+        let diffs = store
+            .list_shadow_diffs(&ShadowDiffFilter {
+                rule: Some("auto_complete".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let top_diff = diffs
+            .iter()
+            .find(|d| d.key.number == 10)
+            .expect("a diff for the top PR");
+        assert_eq!(top_diff.verdict, ShadowVerdict::Match, "{top_diff:?}");
+    }
+);
+
+/// PR #9 clean on head `aaaaaaaa1`, approved there by `rev`.
+fn clean_snapshot() -> PrSnapshot {
+    use axle::delivery::engine::model::{Access, Person, Review, Verdict};
+    let mut s = snapshot("passing");
+    s.checks.items.clear();
+    s.reviews.items.push(Review {
+        reviewer: Person {
+            login: "rev".into(),
+            bot: false,
+        },
+        access: Access::Collaborator,
+        verdict: Verdict::Approved,
+        head_sha: Some("aaaaaaaa1".into()),
+        submitted_at: Some(T0),
+        comments: Some(0),
+    });
+    s
+}
+
+fn old_event(
+    task: TaskId,
+    at: OffsetDateTime,
+    kind: axle::domain::TaskEventKind,
+    payload: serde_json::Value,
+) -> axle::domain::TaskEvent {
+    axle::domain::TaskEvent {
+        id: uuid::Uuid::now_v7(),
+        task_id: task,
+        at,
+        actor: Actor::Human,
+        kind,
+        note: None,
+        payload: Some(payload),
+    }
+}
+
+/// Complete then (maybe) reopen on one head: the engine completes the clean PR, the task is
+/// completed (the old poller's clean completion recorded), then new findings arrive when
+/// `engine_reopens` and the old poller's `reopened` event is recorded when `old_reopens`.
+/// Returns the verdicts of the completion and the reopen comparisons.
+async fn complete_then_reopen(
+    store: &Arc<dyn Store>,
+    engine_reopens: bool,
+    old_reopens: bool,
+) -> (Option<ShadowVerdict>, Option<ShadowVerdict>) {
+    complete_then_reopen_on(store, engine_reopens, old_reopens, false).await
+}
+
+/// `complete_then_reopen`; with `move_head`, the PR moves to a new head right after the
+/// reopen, so only the window sweep can close the first head's comparisons.
+async fn complete_then_reopen_on(
+    store: &Arc<dyn Store>,
+    engine_reopens: bool,
+    old_reopens: bool,
+    move_head: bool,
+) -> (Option<ShadowVerdict>, Option<ShadowVerdict>) {
+    use axle::delivery::engine::model::{Comment, Person, Thread};
+    use axle::domain::TaskEventKind;
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, owner, tasks, _delivery) = linked_with(store, &clock).await;
+    store_snapshot(store, &clean_snapshot()).await;
+    pass(store, &clock).run().await;
+    tasks
+        .complete(&owner, task, Completion::default())
+        .await
+        .unwrap();
+    store
+        .append_task_event(&old_event(
+            task,
+            T0,
+            TaskEventKind::Done,
+            serde_json::json!({ "auto": "clean_pr", "head_sha": "aaaaaaaa1" }),
+        ))
+        .await
+        .unwrap();
+    clock.advance(Duration::minutes(5));
+    if engine_reopens {
+        let mut s = clean_snapshot();
+        s.threads.items.push(Thread {
+            resolved: false,
+            outdated: false,
+            path: None,
+            line: None,
+            first: Some(Comment {
+                id: "t1".into(),
+                author: Some(Person {
+                    login: "rev".into(),
+                    bot: false,
+                }),
+                body: "fix this".into(),
+                created_at: T0 + Duration::minutes(4),
+                url: None,
+            }),
+        });
+        store_snapshot(store, &s).await;
+    }
+    if old_reopens {
+        store
+            .append_task_event(&old_event(
+                task,
+                T0 + Duration::minutes(5),
+                TaskEventKind::Reopened,
+                serde_json::json!({ "number": 9, "head_sha": "aaaaaaaa1", "threads": 1 }),
+            ))
+            .await
+            .unwrap();
+    }
+    pass(store, &clock).run().await;
+    if move_head {
+        let mut s = clean_snapshot();
+        s.change.head_sha = "cccccccc3".into();
+        store_snapshot(store, &s).await;
+    }
+    clock.advance(Duration::minutes(30));
+    pass(store, &clock).run().await;
+    let diffs = store
+        .list_shadow_diffs(&ShadowDiffFilter {
+            rule: Some("auto_complete".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let of = |rule: &str| {
+        diffs
+            .iter()
+            .find(|d| d.rule == rule && d.head_sha == "aaaaaaaa1")
+            .map(|d| d.verdict)
+    };
+    (of("auto_complete"), of("auto_complete:reopen"))
+}
+
+store_matrix!(
+    pass_compares_an_old_only_reopen,
+    |store: Arc<dyn Store>| async move {
+        assert_eq!(
+            complete_then_reopen(&store, false, true).await,
+            (Some(ShadowVerdict::Match), Some(ShadowVerdict::OldOnly))
+        );
+    }
+);
+
+store_matrix!(pass_matches_a_reopen_on_both_sides, |store: Arc<
+    dyn Store,
+>| async move {
+    assert_eq!(
+        complete_then_reopen(&store, true, true).await,
+        (Some(ShadowVerdict::Match), Some(ShadowVerdict::Match))
+    );
+});
+
+store_matrix!(pass_compares_an_engine_only_reopen, |store: Arc<
+    dyn Store,
+>| async move {
+    assert_eq!(
+        complete_then_reopen(&store, true, false).await,
+        (Some(ShadowVerdict::Match), Some(ShadowVerdict::EngineOnly))
+    );
+});
 
 store_matrix!(
     pass_closes_a_comparison_whose_head_moved_inside_the_window,
@@ -546,5 +898,17 @@ store_matrix!(
         let old = ci_for(store.clone(), "aaaaaaaa1").await;
         assert_eq!(old.len(), 1, "{old:?}");
         assert_eq!(old[0].verdict, ShadowVerdict::EngineOnly);
+    }
+);
+
+store_matrix!(
+    pass_closes_a_pending_reopen_after_the_completion_diff,
+    |store: Arc<dyn Store>| async move {
+        // The completion was compared already; the reopen's window was still open when the
+        // head moved on. The sweep closes the reopen on its own key.
+        assert_eq!(
+            complete_then_reopen_on(&store, true, false, true).await,
+            (Some(ShadowVerdict::Match), Some(ShadowVerdict::EngineOnly))
+        );
     }
 );

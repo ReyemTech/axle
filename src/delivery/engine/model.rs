@@ -2,6 +2,7 @@
 //! engine reads about it. Names are neutral ("change request", "merge state", "checks"); an
 //! adapter maps its forge's words onto these.
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -252,6 +253,78 @@ pub struct PrSnapshot {
     #[serde(with = "time::serde::rfc3339")]
     pub taken_at: OffsetDateTime,
     pub observed_with: String,
+    /// Releases and deployments read for a merged PR (`None`: not read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliveryView>,
+    /// Facts observer extensions attached, by extension key (see `ObserverExtension`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+    /// The error class of each extension that failed on this read; its key is absent from
+    /// `extra`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_errors: BTreeMap<String, String>,
+}
+
+word_enum!(
+    /// A deployment's latest status, reduced.
+    DeployState {
+        Success => "success",
+        Failed => "failed",
+        Pending => "pending",
+    }
+);
+
+/// A release or tag as the forge lists it, with whether it contains the PR's merge commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseSeen {
+    /// `release:<id>` or `tag:<name>`.
+    pub id: String,
+    pub tag: String,
+    pub draft: bool,
+    pub prerelease: bool,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub published_at: Option<OffsetDateTime>,
+    /// `None`: not compared yet.
+    pub contains: Option<bool>,
+}
+
+/// A deployment with its latest status, and whether its commit contains the merge commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeploymentSeen {
+    /// `deployment:<id>`.
+    pub id: String,
+    pub environment: String,
+    pub sha: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    pub state: DeployState,
+    pub url: Option<String>,
+    pub contains: Option<bool>,
+}
+
+/// What the observer read about where a merged PR went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryView {
+    #[serde(with = "time::serde::rfc3339")]
+    pub read_at: OffsetDateTime,
+    /// Oldest first; `None`: not read (no GitHub release source, or the forge cannot).
+    pub releases: Option<Vec<ReleaseSeen>>,
+    /// Oldest first; `None`: not read.
+    pub deployments: Option<Vec<DeploymentSeen>>,
+    /// The error class when reading the releases (the list or a compare) failed on this
+    /// read; `releases` then holds what was read before the failure, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases_error: Option<String>,
+    /// The error class when reading the deployments (the list or a compare) failed on this
+    /// read; `deployments` then holds what was read before the failure, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployments_error: Option<String>,
+    /// The commit the releases and deployments were compared with: where the PR's work
+    /// landed on the default branch (for a stacked follower, its parent's merge commit).
+    /// The compares are reused only for the same commit. `None` on views read before it was
+    /// kept: those compared the PR's own merge commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 impl PrSnapshot {
@@ -266,6 +339,14 @@ impl PrSnapshot {
 
     pub fn from_stored(s: &store::StoredSnapshot) -> Result<Self, serde_json::Error> {
         serde_json::from_value(s.snapshot.clone())
+    }
+
+    /// The fact extension `key` attached, read as `T`; `None` when absent or of another
+    /// shape.
+    pub fn extra<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+        self.extra
+            .get(key)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
     }
 }
 
@@ -367,6 +448,9 @@ mod tests {
             },
             taken_at: datetime!(2026-12-09 12:00 UTC),
             observed_with: "env:AXL_GITHUB_TOKEN".into(),
+            delivery: None,
+            extra: Default::default(),
+            extra_errors: Default::default(),
         }
     }
 
@@ -508,6 +592,31 @@ mod tests {
         let back: PrSnapshot = serde_json::from_value(json).unwrap();
         assert_eq!(back.change.merged_at, None);
         assert_eq!(back.reviews.items[0].submitted_at, None);
+    }
+
+    #[test]
+    fn old_snapshot_without_delivery_or_extra_decodes() {
+        let mut json = snapshot().to_json();
+        let obj = json.as_object_mut().unwrap();
+        assert!(!obj.contains_key("extra"), "an empty map is not written");
+        obj.remove("delivery");
+        let back: PrSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(back.delivery, None);
+        assert!(back.extra.is_empty() && back.extra_errors.is_empty());
+    }
+
+    #[test]
+    fn extra_reads_typed() {
+        let mut s = snapshot();
+        s.extra
+            .insert("acme".into(), serde_json::json!({ "plan": "pro" }));
+        #[derive(serde::Deserialize, PartialEq, Debug)]
+        struct Plan {
+            plan: String,
+        }
+        assert_eq!(s.extra::<Plan>("acme"), Some(Plan { plan: "pro".into() }));
+        assert_eq!(s.extra::<u32>("acme"), None);
+        assert_eq!(s.extra::<Plan>("other"), None);
     }
 
     #[test]

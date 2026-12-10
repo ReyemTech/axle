@@ -78,6 +78,14 @@ pub struct AppState {
     /// How a server that serves several scopes hands forge deliveries and install callbacks
     /// to them (`forge::ForgeScopes`); `None`: this scope only.
     pub forge_scopes: Option<Arc<dyn forge::ForgeScopes>>,
+    /// The rules the delivery engine runs (`with_engine_rules`; the built-in ones by default).
+    pub engine_rules: Arc<crate::delivery::engine::registry::RuleRegistry>,
+    /// Handlers for the engine's custom action kinds (`with_action_handlers`; none by
+    /// default).
+    pub action_handlers: Arc<crate::delivery::engine::registry::ActionHandlers>,
+    /// Extensions that attach an embedder's facts to each PR snapshot the engine observes
+    /// (`with_observer_extensions`; none by default).
+    pub observer_extensions: crate::delivery::engine::extend::ObserverExtensions,
     /// This state's scope, when the embedder says (`with_scope_id`); the install callback
     /// compares a signed state with it when there is no `forge_scopes`.
     pub scope_id: Option<crate::domain::ScopeId>,
@@ -286,6 +294,9 @@ impl AppState {
             hook_limit: Arc::new(RateLimiter::per_minute(delivery::HOOK_PER_MINUTE)),
             forge_hook_limit: Arc::new(RateLimiter::per_minute(forge::FORGE_HOOK_PER_MINUTE)),
             forge_scopes: None,
+            engine_rules: Arc::new(crate::delivery::engine::registry::RuleRegistry::builtin()),
+            action_handlers: Arc::new(crate::delivery::engine::registry::ActionHandlers::new()),
+            observer_extensions: Vec::new(),
             scope_id: None,
             ui: Arc::new(UiState::new(crate::ui::cookie_name(
                 config.bind,
@@ -429,6 +440,35 @@ impl AppState {
     /// that serves several scopes from one process).
     pub fn with_forge_scopes(mut self, scopes: Arc<dyn forge::ForgeScopes>) -> Self {
         self.forge_scopes = Some(scopes);
+        self
+    }
+
+    /// Runs `rules` in the delivery engine instead of the built-in set (an embedder starts
+    /// from `RuleRegistry::builtin()` and registers its own).
+    pub fn with_engine_rules(
+        mut self,
+        rules: crate::delivery::engine::registry::RuleRegistry,
+    ) -> Self {
+        self.engine_rules = Arc::new(rules);
+        self
+    }
+
+    /// Performs the engine's custom action kinds with `handlers`.
+    pub fn with_action_handlers(
+        mut self,
+        handlers: crate::delivery::engine::registry::ActionHandlers,
+    ) -> Self {
+        self.action_handlers = Arc::new(handlers);
+        self
+    }
+
+    /// Runs `extensions` on every PR snapshot the delivery engine observes, before it is
+    /// stored (their facts land in `PrSnapshot::extra`).
+    pub fn with_observer_extensions(
+        mut self,
+        extensions: crate::delivery::engine::extend::ObserverExtensions,
+    ) -> Self {
+        self.observer_extensions = extensions;
         self
     }
 

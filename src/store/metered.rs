@@ -1577,6 +1577,11 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn delivery_settled(&self, since: OffsetDateTime) -> StoreResult<Vec<InFlight>> {
+        self.timed("delivery_settled", self.inner.delivery_settled(since))
+            .await
+    }
+
     async fn fallback_candidates(&self, repo: &str) -> StoreResult<Vec<Task>> {
         self.timed("fallback_candidates", self.inner.fallback_candidates(repo))
             .await

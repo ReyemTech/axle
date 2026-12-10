@@ -249,7 +249,9 @@ only reads; nothing on it changes a task or a pull request. It has two tabs:
 
 - **Activity** (`/ui/engine/activity`, also what `/ui/engine` opens): each rule's decision per
   pull request and head, newest first, up to the latest 200. A row shows when it was last
-  seen, the PR and head, the rule (**CI note**, **Findings note**, **Review round**), the
+  seen, the PR and head, the rule (**CI note**, **Findings note**, **Review round**, **Stack retarget**, **Conflict
+  note**, **Auto-complete**, **Merged stage**, **Released stage**, **Deployed stage**, and any
+  rule an embedder registered, by its label), the
   decision (**Action:** and what it would do, or **Skip**), the reason, the outcome (**not sent
   (shadow)** for every shadow action, **skipped** for a skip), the credential the action would
   use (`none` without a write credential) and how many runs reached the same decision. Filter
@@ -258,7 +260,8 @@ only reads; nothing on it changes a task or a pull request. It has two tabs:
   did, per pull request, head and rule: counts of **match**, **both acted, differently** (both acted with different
   actions), **engine only** and **old only**, a filter by verdict, and both sides' reasons on
   every row, with each side's action when it acted. A one-sided result appears only
-  after both sides had 15 minutes to act.
+  after both sides had 15 minutes to act. A rule the poller does not have (an embedder's) shows its actions as
+  **engine only** with the poller's side "no legacy rule".
 
 Rows follow `AXL_ENGINE_LOG_RETENTION_DAYS` (30 days by default). Reasons can quote check
 names and logins from GitHub; they are shown as text.

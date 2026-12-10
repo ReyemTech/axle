@@ -483,6 +483,21 @@ check; the owner can override any of them.
 
 Steps 5–6 can run in parallel with 3–4.
 
+## Built in DE 4/8 (notes)
+
+- **An open rule set** (owner, 2026-12-09): rules implement a `Rule` trait and run from an
+  ordered `RuleRegistry` (unique ids; `RuleRegistry::builtin()` holds the nine built-in
+  rules); custom actions are `ActionKind::Custom` performed by a registered `ActionHandler`;
+  `AppState::with_engine_rules` and `with_action_handlers` attach an embedder's. A rule with
+  no old-poller counterpart is engine-only, "no legacy rule".
+- **Snapshot extensions** (owner, 2026-12-09): an `ObserverExtension` attaches an embedder's
+  facts to each snapshot (`PrSnapshot::extra`, read with `extra::<T>(key)`), isolated by a
+  per-call timeout; `AppState::with_observer_extensions`. No migration: snapshots are JSON.
+- **Satisfied decisions:** a rule whose condition holds but whose effect is already there
+  records a skip marked `satisfied`, which matches the old poller's action. Release facts
+  live on the merged PR's snapshot (`PrSnapshot::delivery`); the plan lists the other calls
+  (`docs/superpowers/plans/2026-12-09-delivery-engine-4-rules.md`).
+
 ## Left to the builder
 
 - The exact GraphQL query shape, page sizes and the point-cost budget.

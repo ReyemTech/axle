@@ -217,6 +217,45 @@ store_matrix!(in_flight_selection, |store: Arc<dyn Store>| async move {
     assert!(f.iter().all(|f| f.waiting_since >= T0));
 });
 
+store_matrix!(settled_selection, |store: Arc<dyn Store>| async move {
+    let g = Gx::new(store.clone(), "github.com/acme/web").await;
+    g.stages(&g.project, &[DeliveryStage::InPr, DeliveryStage::Merged])
+        .await;
+    let review = g.linked(1).await;
+    let cancelled = g.linked(2).await;
+    g.tasks.cancel(Caller::Human, cancelled.id).await.unwrap();
+    let done = g.linked(4).await;
+    g.tasks
+        .complete(&g.owner, done.id, Completion::default())
+        .await
+        .unwrap();
+    g.delivery.mark_done(done.id).await.unwrap();
+
+    let settled = store.delivery_settled(T0).await.unwrap();
+    let ids: Vec<TaskId> = settled.iter().map(|f| f.task.id).collect();
+    assert_eq!(
+        ids,
+        vec![done.id],
+        "only the done task, not {review:?} or the cancelled one"
+    );
+    assert_eq!(settled[0].pr.number, Some(4));
+    // Updated before `since`: not listed.
+    let later = store
+        .delivery_settled(T0 + time::Duration::days(30))
+        .await
+        .unwrap();
+    assert!(later.is_empty(), "{later:?}");
+    // Nothing settled shows in flight.
+    assert!(
+        !store
+            .delivery_in_flight()
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.task.id == done.id)
+    );
+});
+
 store_matrix!(
     fallback_candidates_shared_repo,
     |store: Arc<dyn Store>| async move {
