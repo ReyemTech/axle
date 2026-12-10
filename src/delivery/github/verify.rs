@@ -2,8 +2,9 @@
 //! credential's rate limit, for `axl github token` and `axl github status`.
 //!
 //! Reads are probed with one small `GET` per permission. A merge token is also probed with
-//! writes to PR #0, which never exists: GitHub checks the permission first, so a 403 names
-//! the permission it lacks and a 404 or 422 means the permission was accepted. Nothing is
+//! writes to PR #0, which never exists: a 403 names the permission it lacks, but a 404 or
+//! 422 does not prove the permission (GitHub may answer 404 for a resource the token cannot
+//! touch), so those permissions are reported as unverified, never as granted. Nothing is
 //! ever written. A 403 names its permission from `x-accepted-github-permissions`, else the
 //! permission the probe stands for.
 
@@ -28,6 +29,10 @@ pub struct RepoCheck {
     pub missing: Vec<String>,
     /// Why the check could not finish (not visible, transport failure), never a URL.
     pub error: Option<String>,
+    /// Write permissions GitHub neither refused nor confirmed (a write probe answered 404 or
+    /// 422): the first real write shows whether the token has them.
+    #[serde(default)]
+    pub unverified: Vec<String>,
 }
 
 /// A credential's REST rate limit (`GET /rate_limit`, `resources.core`).
@@ -128,7 +133,9 @@ impl TokenVerifier {
         match self.send(token, p.method.clone(), &p.path).await {
             Err(e) => Outcome::Failed(e),
             Ok((status, headers, _)) => match status {
-                200..=299 | 409 | 422 => Outcome::Allowed,
+                200..=299 | 409 => Outcome::Allowed,
+                422 if p.method == reqwest::Method::GET => Outcome::Allowed,
+                422 => Outcome::NotFound,
                 404 => Outcome::NotFound,
                 401 => Outcome::Failed("GitHub rejected the token".into()),
                 403 => {
@@ -152,6 +159,7 @@ impl TokenVerifier {
             visible: false,
             missing: Vec::new(),
             error: None,
+            unverified: Vec::new(),
         };
         let default_branch = match self
             .send(token, reqwest::Method::GET, &format!("/repos/{repo}"))
@@ -232,7 +240,11 @@ impl TokenVerifier {
         }
         for p in &probes {
             match self.probe(token, p).await {
-                Outcome::Allowed | Outcome::NotFound => {}
+                Outcome::Allowed => {}
+                // A read probe that finds nothing still passed the permission check; a
+                // write probe on PR #0 proves nothing either way.
+                Outcome::NotFound if p.method == reqwest::Method::GET => {}
+                Outcome::NotFound => check.unverified.push(describe(p.permission)),
                 Outcome::Refused(what) => {
                     if !check.missing.contains(&what) {
                         check.missing.push(what);

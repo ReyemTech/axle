@@ -118,6 +118,10 @@ pub struct LaneStatus {
     pub missing: Option<Vec<String>>,
     /// Why the credential cannot be used or checked.
     pub error: Option<String>,
+    /// Permissions its check could neither refuse nor confirm (a stored merge token's
+    /// write probes).
+    #[serde(default)]
+    pub unverified: Vec<String>,
 }
 
 /// One project repository.
@@ -208,15 +212,19 @@ fn lane_missing(
     accounts: &[ForgeAccount],
     stored: &[ForgeCredentialInfo],
     wanted: &[(&str, &str)],
-) -> (Option<Vec<String>>, Option<String>) {
+) -> (Option<Vec<String>>, Option<String>, Vec<String>) {
     match source {
         CredentialSource::App {
             installation_id, ..
         } => {
             let id = installation_id.to_string();
             match accounts.iter().find(|a| a.external_id == id) {
-                Some(a) => (Some(missing_from_grants(&a.permissions, wanted)), None),
-                None => (None, None),
+                Some(a) => (
+                    Some(missing_from_grants(&a.permissions, wanted)),
+                    None,
+                    Vec::new(),
+                ),
+                None => (None, None, Vec::new()),
             }
         }
         CredentialSource::StoredPat { id, .. } => {
@@ -228,17 +236,18 @@ fn lane_missing(
                 .and_then(|r| serde_json::from_value::<Vec<RepoCheck>>(r.clone()).ok())
                 .and_then(|checks| checks.into_iter().find(|c| c.repo == repo));
             match check {
-                Some(c) if c.visible => (Some(c.missing), c.error),
-                Some(c) => (None, c.error),
+                Some(c) if c.visible => (Some(c.missing), c.error, c.unverified),
+                Some(c) => (None, c.error, Vec::new()),
                 None => (
                     None,
                     Some(format!(
                         "not checked on {repo}; run axl github token again to check it"
                     )),
+                    Vec::new(),
                 ),
             }
         }
-        CredentialSource::Env { .. } | CredentialSource::Static => (None, None),
+        CredentialSource::Env { .. } | CredentialSource::Static => (None, None, Vec::new()),
     }
 }
 
@@ -255,13 +264,14 @@ async fn lane(
     };
     match resolver.source_for(repo, purpose).await {
         Ok(Some(source)) => {
-            let (missing, error) =
+            let (missing, error, unverified) =
                 lane_missing(&source, &repo.to_string(), accounts, stored, wanted);
             LaneStatus {
                 source: Some(source.label()),
                 credential: Some(source.describe()),
                 missing,
                 error,
+                unverified,
             }
         }
         Ok(None) => LaneStatus::default(),

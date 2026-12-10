@@ -73,8 +73,9 @@ store route to this step.
    `x-accepted-github-permissions`. A merge token also gets **write probes on PR #0, which
    never exists**: `PUT /repos/{r}/pulls/0/merge` (Contents: write) and
    `PATCH /repos/{r}/pulls/0` (Pull requests: write). 403 names the missing permission;
-   404 or 422 means GitHub accepted the permission and found nothing to change. Nothing is
-   written. The result is stored in the credential's `permissions` JSON and shown by status.
+   404 or 422 proves nothing (GitHub may answer 404 for what the token cannot touch), so
+   that permission is reported in `unverified` ("not confirmed"), never as granted
+   (local review round 1). Nothing is written. The result is stored in the credential's `permissions` JSON and shown by status.
    A token that fails a check is still stored (the owner may add repos later); the CLI shows
    what it lacks. `GET /user` refusing it still refuses the store (DE 2/8).
 4. **`axl github token --print` checks without storing** (`"dry_run": true`) and prints the

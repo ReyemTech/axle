@@ -717,7 +717,9 @@ filled in ([the token](delivery.md#the-token), [the merge token](delivery.md#the
 `--org` sets the resource owner, `--workflows` adds Workflows to a merge token). Choose the
 repositories of your projects, click **Generate**, and paste the token into the hidden
 prompt. The server checks it against every project repository (reads; for a merge token,
-also writes to PR #0, which never exists, so nothing changes) and stores it sealed, even
+also writes to PR #0, which never exists, so nothing changes: a refusal names the missing
+permission, and any other answer leaves the write permission "not confirmed" until the
+first real write) and stores it sealed, even
 when it lacks something, so you can fix the token on GitHub without pasting it again. The
 CLI prints each repository's result:
 

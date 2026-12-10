@@ -102,6 +102,19 @@ fn check_line(c: &RepoCheck) -> (Level, String) {
     if let Some(e) = &c.error {
         parts.push(format!("check incomplete ({e})"));
     }
+    if !c.unverified.is_empty() && parts.is_empty() {
+        return (
+            Level::Info,
+            format!(
+                "{}: reads work; {} not confirmed (GitHub shows it at the first write)",
+                c.repo,
+                c.unverified.join(", ")
+            ),
+        );
+    }
+    if !c.unverified.is_empty() {
+        parts.push(format!("{} not confirmed", c.unverified.join(", ")));
+    }
     if parts.is_empty() {
         (
             Level::Success,

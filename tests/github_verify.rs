@@ -97,6 +97,8 @@ async fn merge_write_probes() {
         .check(&token(), "acme/web", TokenPurpose::Merge)
         .await;
     assert_eq!(check.missing, vec!["Contents: write".to_string()]);
+    // A 404 on PR #0 proves nothing: unverified, not granted.
+    assert_eq!(check.unverified, vec!["Pull requests: write".to_string()]);
     let methods: Vec<String> = stub
         .requests()
         .iter()

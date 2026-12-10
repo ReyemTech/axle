@@ -89,8 +89,12 @@ fn missing_text(l: &LaneStatus) -> String {
     match (&l.source, &l.missing) {
         (None, _) => "-".to_string(),
         (Some(_), None) => "unknown".to_string(),
-        (Some(_), Some(m)) if m.is_empty() => "none".to_string(),
-        (Some(_), Some(m)) => m.join(", "),
+        (Some(_), Some(m)) if m.is_empty() && l.unverified.is_empty() => "none".to_string(),
+        (Some(_), Some(m)) => {
+            let mut parts = m.clone();
+            parts.extend(l.unverified.iter().map(|u| format!("{u} (not confirmed)")));
+            parts.join(", ")
+        }
     }
 }
 
