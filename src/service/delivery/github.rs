@@ -578,7 +578,7 @@ impl DeliveryService {
         if from.is_none_or(|f| f < DeliveryStage::Merged)
             && self.poller_acts(task.project_id, "stage_merged").await?
         {
-            current = self.github_merge(task, from, m).await?;
+            current = self.github_merge(task, from, m, Uuid::now_v7()).await?;
         }
         if !self.poller_acts(task.project_id, "auto_complete").await? {
             return Ok(current);
@@ -640,15 +640,16 @@ impl DeliveryService {
         Ok(())
     }
 
-    /// The Merged move of `task` by its PR `m`, merged into the default branch.
+    /// The Merged move of `task` by its PR `m`, merged into the default branch, logged as
+    /// signal `signal_id`.
     pub(super) async fn github_merge(
         &self,
         task: &Task,
         from: Option<DeliveryStage>,
         m: &TaskPr,
+        signal_id: Uuid,
     ) -> Result<Option<Task>, DeliveryError> {
         let now = self.clock.now();
-        let signal_id = Uuid::now_v7();
         let to = DeliveryStage::Merged;
         let Some(moved) = self
             .store
@@ -668,20 +669,7 @@ impl DeliveryService {
             return Ok(None);
         };
         self.store
-            .insert_signal(&DeliverySignal {
-                id: signal_id,
-                project_id: task.project_id,
-                kind: signal_kind(to),
-                source: SignalSource::Github,
-                version: None,
-                sha: m.merge_commit_sha.clone(),
-                environment: None,
-                url: Some(cap_chars(&m.url, 2048)).filter(|u| u.starts_with("https://")),
-                delivery_id: None,
-                outcome: SignalOutcome::Applied,
-                matched: 1,
-                received_at: now,
-            })
+            .insert_signal(&merge_signal(task, m, signal_id, now))
             .await?;
         self.publish_unblocked(&moved.unblocked).await;
         let kind = if moved.delivered {
@@ -1361,6 +1349,29 @@ fn pr_overlaps(task: &Task, paths: &[String], prs: &[LiveReservation]) -> Vec<Ov
     prs.iter()
         .flat_map(|r| overlaps_with(task.id, task.project_id, paths, std::slice::from_ref(r)))
         .collect()
+}
+
+/// The GitHub signal logged with `task`'s Merged move by its PR `m`.
+pub(super) fn merge_signal(
+    task: &Task,
+    m: &TaskPr,
+    id: Uuid,
+    now: time::OffsetDateTime,
+) -> DeliverySignal {
+    DeliverySignal {
+        id,
+        project_id: task.project_id,
+        kind: signal_kind(DeliveryStage::Merged),
+        source: SignalSource::Github,
+        version: None,
+        sha: m.merge_commit_sha.clone(),
+        environment: None,
+        url: Some(cap_chars(&m.url, 2048)).filter(|u| u.starts_with("https://")),
+        delivery_id: None,
+        outcome: SignalOutcome::Applied,
+        matched: 1,
+        received_at: now,
+    }
 }
 
 #[cfg(test)]

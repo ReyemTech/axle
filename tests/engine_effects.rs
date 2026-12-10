@@ -292,10 +292,33 @@ store_matrix!(
         let ps = PausingStore::new(store);
         let f = fx(ps.clone()).await;
         let (t, pr) = (f.task().await, f.pr().await);
-        f.delivery
-            .engine_advance_merged(&t, &pr, Some("abc123"))
-            .await
-            .unwrap();
+        let merged = || async {
+            f.store
+                .recent_signals(t.project_id, 50)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.sha.as_deref() == Some("abc123"))
+                .count()
+        };
+        // Merged: the move lands, the signal write fails, the retry writes it once.
+        ps.fail_once("insert_signal");
+        assert!(
+            f.delivery
+                .engine_advance_merged(&t, &pr, Some("abc123"))
+                .await
+                .is_err()
+        );
+        assert_eq!(merged().await, 0);
+        for _ in 0..2 {
+            let e = f
+                .delivery
+                .engine_advance_merged(&f.task().await, &pr, Some("abc123"))
+                .await
+                .unwrap();
+            assert!(matches!(e, Effect::Already(_)), "{e:?}");
+            assert_eq!(merged().await, 1);
+        }
         let t = f.task().await;
         let released = |t: Task| {
             let d = f.delivery.clone();

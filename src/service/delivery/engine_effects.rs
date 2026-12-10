@@ -402,24 +402,31 @@ impl DeliveryService {
         )
     }
 
-    /// Records the Merged stage by `pr`'s merge at `sha` (the poller's merge move).
+    /// Records the Merged stage by `pr`'s merge at `sha` (the poller's merge move). Like
+    /// `engine_advance_stage`, a retry writes the signal a failed attempt left out.
     pub async fn engine_advance_merged(
         &self,
         task: &Task,
         pr: &TaskPr,
         sha: Option<&str>,
     ) -> Result<Effect, DeliveryError> {
-        let from = self.furthest(task).await?;
-        if from >= Some(DeliveryStage::Merged) {
-            return Ok(Effect::Already("the task reached Merged already".into()));
-        }
         let m = TaskPr {
             merge_commit_sha: sha
                 .map(str::to_string)
                 .or_else(|| pr.merge_commit_sha.clone()),
             ..pr.clone()
         };
-        Ok(match self.github_merge(task, from, &m).await? {
+        let signal_id = engine_signal_id(task, DeliveryStage::Merged);
+        let rows = self.store.task_stages(task.id).await?;
+        let from = rows.iter().map(|r| r.stage).max().max(task.delivery_stage);
+        if from >= Some(DeliveryStage::Merged) {
+            self.engine_signal_repair(&rows, DeliveryStage::Merged, || {
+                super::github::merge_signal(task, &m, signal_id, self.clock.now())
+            })
+            .await?;
+            return Ok(Effect::Already("the task reached Merged already".into()));
+        }
+        Ok(match self.github_merge(task, from, &m, signal_id).await? {
             Some(_) => Effect::Done("recorded Merged".into()),
             None => Effect::Moved("the stage move wrote nothing".into()),
         })
@@ -458,14 +465,8 @@ impl DeliveryService {
         let rows = self.store.task_stages(task.id).await?;
         let from = rows.iter().map(|r| r.stage).max().max(task.delivery_stage);
         if from >= Some(stage) {
-            // An earlier attempt of this action moved the stage: make sure its signal is
-            // there too (a no-op when it is).
-            if rows
-                .iter()
-                .any(|r| r.stage == stage && r.signal_id == Some(signal_id))
-            {
-                self.store.insert_signal(&signal(self.clock.now())).await?;
-            }
+            self.engine_signal_repair(&rows, stage, || signal(self.clock.now()))
+                .await?;
             return Ok(Effect::Already(format!(
                 "the task reached {} already",
                 stage.as_str()
@@ -511,16 +512,23 @@ impl DeliveryService {
         Ok(Effect::Done(format!("recorded {}", stage.as_str())))
     }
 
-    /// The task's furthest stage: its greatest `task_stages` row, else `delivery_stage`.
-    async fn furthest(&self, task: &Task) -> Result<Option<DeliveryStage>, DeliveryError> {
-        Ok(self
-            .store
-            .task_stages(task.id)
-            .await?
+    /// When an earlier attempt of an engine stage move moved `stage` (its row carries the
+    /// engine's signal id), writes that move's signal, which the attempt may have failed to
+    /// write after the move; a no-op when the signal is there.
+    async fn engine_signal_repair(
+        &self,
+        rows: &[crate::domain::TaskStageRow],
+        stage: DeliveryStage,
+        signal: impl FnOnce() -> DeliverySignal,
+    ) -> Result<(), DeliveryError> {
+        let signal = signal();
+        if rows
             .iter()
-            .map(|r| r.stage)
-            .max()
-            .max(task.delivery_stage))
+            .any(|r| r.stage == stage && r.signal_id == Some(signal.id))
+        {
+            self.store.insert_signal(&signal).await?;
+        }
+        Ok(())
     }
 }
 
