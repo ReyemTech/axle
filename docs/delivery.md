@@ -350,8 +350,10 @@ same trust as any agent on the server.
 Running the engine that does this (credentials, webhooks, failures, retention, upgrading):
 see the operator guide, [Delivery engine](engine.md).
 
-With `AXL_GITHUB_TOKEN` set ([configuration](configuration.md)), `axl serve` polls GitHub
-for the tasks in flight: tasks with a linked GitHub PR, in a project with stages on, whose
+With a GitHub credential configured (a GitHub App installation, a stored token or
+`AXL_GITHUB_TOKEN`, see [GitHub credentials](#github-credentials)), `axl serve` runs the
+delivery engine, which reads GitHub (webhooks, plus a periodic reconcile) for the tasks in
+flight: tasks with a linked GitHub PR, in a project with stages on, whose
 furthest stage is before the project's last one, in any status but `done` and `cancelled`
 (so CI shows while the task is still in review). It moves a task to **Merged** when its PR
 merges, tracks CI, reviews and mergeability, and posts review feedback into the task's
@@ -953,8 +955,8 @@ PR row again: if either shows the PR merged or closed, it records a skip ("not s
 is merged now") and sends nothing. Completing the task on merge and the Merged, Released and
 Deployed stages still act on a merged PR.
 
-**Upgrading from a server with the old GitHub poller (before 0.1.15).** Merge the release only
-after the deployed 0.1.14 server's **Shadow** tab shows no unexplained difference for any
+**Upgrading from a server with the old GitHub poller (before 0.1.16).** Merge the release only
+after the deployed 0.1.15 server's **Shadow** tab shows no unexplained difference for any
 rule. At its first start the new server backfills what the old poller did (its review marks,
 and every note, request, completion or stage it made for the same decision), so it never asks
 for a review or posts a note again. `AXL_ENGINE_SHADOW`, `AXL_ENGINE_RULES_FORCE_POLLER` and
