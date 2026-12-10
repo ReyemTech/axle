@@ -628,22 +628,30 @@ impl Observer {
             written: i64::try_from(report.written).unwrap_or(i64::MAX),
             truncated: report.truncated,
         };
-        match self
+        // Counted as finished only once the store took the finish (and its log row): a lost
+        // lease or a failed write did not finish the item, so it is not reported as done.
+        let finished = match self
             .store
             .finish_engine_work_logged(work.id, token, end, now, &log)
             .await
         {
-            Ok(true) => {}
-            Ok(false) => (self.log)(format!(
-                "engine: observe {}/{}: lease lost before finish; not logged",
-                work.key.host, work.key.repo_path
-            )),
-            Err(e) => (self.log)(format!(
-                "engine: observe {}/{}: store: {e}",
-                work.key.host, work.key.repo_path
-            )),
-        }
-        ok
+            Ok(true) => true,
+            Ok(false) => {
+                (self.log)(format!(
+                    "engine: observe {}/{}: lease lost before finish; not logged",
+                    work.key.host, work.key.repo_path
+                ));
+                false
+            }
+            Err(e) => {
+                (self.log)(format!(
+                    "engine: observe {}/{}: store: {e}",
+                    work.key.host, work.key.repo_path
+                ));
+                false
+            }
+        };
+        ok && finished
     }
 
     /// Claims due items and runs them, up to `parallel` at once. Returns (finished, failed).

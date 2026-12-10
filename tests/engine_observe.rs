@@ -1272,3 +1272,23 @@ async fn a_failed_finish_logs_nothing_and_the_retry_logs_once() {
         .unwrap();
     assert_eq!(tally[0].count, 1);
 }
+
+#[tokio::test]
+async fn an_ok_observe_whose_finish_failed_is_not_counted_finished() {
+    let (inner, _db) = common::sqlite_store().await;
+    let paused = common::pausing_store::PausingStore::new(inner);
+    let store: Arc<dyn Store> = paused.clone();
+    let f = fx(store.clone());
+    f.forge.repos.lock().unwrap().insert(
+        "acme/web".into(),
+        Ok(vec![snap("acme/web", 1, "a1", CrState::Open)]),
+    );
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    paused.fail_once("finish_engine_work_logged");
+    // The observe worked, but the item was not finished: it is not reported as done.
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
+    assert!(store.latest_engine_observations().await.unwrap().is_empty());
+    // Retried after the lease runs out, it finishes and counts once.
+    f.clock.advance(Duration::minutes(6));
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+}
