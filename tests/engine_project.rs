@@ -464,6 +464,8 @@ pub struct ScriptedForge {
     pub ones: std::sync::Mutex<Vec<PrSnapshot>>,
     pub recent: std::sync::Mutex<Vec<RecentChange>>,
     pub contains: std::sync::Mutex<Option<bool>>,
+    /// `contains` fails with a transient error.
+    pub contains_fails: std::sync::Mutex<bool>,
     /// `observe_one` of this number fails with a transient error.
     pub fail_one: std::sync::Mutex<Option<i64>>,
 }
@@ -526,6 +528,9 @@ impl Forge for ScriptedForge {
         _commit: &str,
         _target: &str,
     ) -> Result<Option<bool>, ObserveError> {
+        if *self.contains_fails.lock().unwrap() {
+            return Err(ObserveError::Transient("compare failed".into()));
+        }
         Ok(*self.contains.lock().unwrap())
     }
 }
@@ -750,6 +755,65 @@ store_matrix!(
         assert_eq!(row.restack_sha.as_deref(), Some("pppp2222"));
         // The parent's row moved on to the new head.
         assert_eq!(f.pr().await.head_sha.as_deref(), Some("pppp2222"));
+    }
+);
+
+store_matrix!(
+    restack_after_a_failed_containment_read_is_retried,
+    |store| async move {
+        // The containment read fails once: the row stays at the old head. The snapshot is
+        // stored already, so the next pass sees it unchanged; the upkeep is still due by the
+        // row, and the leaf is told then.
+        let f = fx(store).await;
+        let (child, forge, mut parent, kid) = f.stack().await;
+        let obs = f.observer(forge.clone(), EngineHandle::new());
+        f.drain(&obs).await;
+        parent.change.head_sha = "pppp2222".into();
+        *forge.open.lock().unwrap() = vec![parent.clone(), kid.clone()];
+        *forge.contains_fails.lock().unwrap() = true;
+        f.next_drain(&obs).await;
+        assert!(f.notes_titled(child, "Restack").await.is_empty());
+        assert_eq!(f.pr().await.head_sha.as_deref(), Some("pppp1111"));
+        *forge.contains_fails.lock().unwrap() = false;
+        *forge.contains.lock().unwrap() = Some(false);
+        f.next_drain(&obs).await;
+        let notes = f.notes_titled(child, "Restack after parent PR #9").await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(f.pr().await.head_sha.as_deref(), Some("pppp2222"));
+    }
+);
+
+store_matrix!(
+    files_apply_when_an_observed_pr_is_linked_later,
+    |store| async move {
+        // PR 12 was observed before any task held it; linked later, its next projection (same
+        // head, the stored snapshot unchanged) still reserves its files.
+        let f = fx(store).await;
+        let mut s = snap(12, "cccc1111");
+        s.change.source_branch = "feat/late".into();
+        s.change.files = vec![
+            serde_json::from_value(serde_json::json!(
+                {"path": "src/late.rs", "additions": 1, "deletions": 0, "change": "modified"}
+            ))
+            .unwrap(),
+        ];
+        assert!(f.projector().project(&s, None).await.unwrap().is_none());
+        let t = f.unlinked_task("late").await;
+        f.delivery
+            .link_pr(Caller::Human, t, "https://github.com/acme/web/pull/12")
+            .await
+            .unwrap();
+        f.projector().project(&s, Some(&s)).await.unwrap();
+        let live = f
+            .store
+            .live_reservations(Some(f.project.id), T0)
+            .await
+            .unwrap();
+        assert!(
+            live.iter()
+                .any(|r| r.task.id == t && r.paths == vec!["src/late.rs".to_string()]),
+            "{live:?}"
+        );
     }
 );
 

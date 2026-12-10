@@ -16,11 +16,12 @@ use super::review::ReviewService;
 use crate::delivery::github::findings::{finding_title, severity_badge};
 use crate::delivery::links::RepoRef;
 use crate::domain::{
-    CiState, FindingState, HealthState, PrState, ReviewState, Task, TaskPr, TaskStatus,
+    CiState, FindingState, HealthState, PrState, ReviewState, Task, TaskEventKind, TaskPr,
+    TaskStatus,
 };
 use crate::service::delivery::github::{MAX_FAILING, ReviewFacts};
 use crate::service::delivery::{DeliveryError, DeliveryService};
-use crate::store::BranchSide;
+use crate::store::{BranchSide, InFlight};
 use crate::store::{FINDING_TEXT_MAX, NewFinding, cap_chars};
 
 /// The health scope of the read credential (project scopes are project ids).
@@ -270,7 +271,7 @@ impl Projector {
     /// wake, once per new parent tip (`claim_restack`). `false` when that could not be done
     /// in full (the containment could not be read, an owner could not be woken): the row is
     /// then left at its old head, so the next observation tries again.
-    async fn restack(&self, snap: &PrSnapshot) -> Result<bool, DeliveryError> {
+    async fn restack(&self, snap: &PrSnapshot, rows: &[InFlight]) -> Result<bool, DeliveryError> {
         if snap.change.state != CrState::Open {
             return Ok(true);
         }
@@ -278,7 +279,6 @@ impl Projector {
         let repo = row_repo(&snap.repo.path);
         let number = snap.change.number;
         let new_head = snap.change.head_sha.as_str();
-        let rows = store.delivery_in_flight().await?;
         let Some(parent) = rows.iter().find(|f| {
             f.pr.repo == repo && f.pr.number == Some(number) && f.pr.state == PrState::Open
         }) else {
@@ -292,7 +292,7 @@ impl Projector {
         if old_head.eq_ignore_ascii_case(new_head) {
             return Ok(true);
         }
-        let children = restack::stack_descendants(&rows, parent, parent_ref);
+        let children = restack::stack_descendants(rows, parent, parent_ref);
         if children.is_empty() {
             return Ok(true);
         }
@@ -327,9 +327,9 @@ impl Projector {
             {
                 continue;
             }
-            let chain = restack::stack_chain(&rows, parent, parent_ref, leaf);
+            let chain = restack::stack_chain(rows, parent, parent_ref, leaf);
             let tip = |n: i64| (n == number).then(|| new_head.to_string());
-            let markers = restack::markers(&rows, &children, &chain, (number, new_head), &tip);
+            let markers = restack::markers(rows, &children, &chain, (number, new_head), &tip);
             self.delivery
                 .notify_restack(
                     &leaf.task, number, parent_ref, old_head, new_head, &chain, &markers,
@@ -351,14 +351,17 @@ impl Projector {
     /// The forge retargeted a stacked PR itself after its parent merged (its row's base was
     /// the merged parent's branch, and it now targets where that chain landed): its owner is
     /// told once, with the restack guidance, and its cross-task stack parent is cleared.
-    async fn noticed_retarget(&self, snap: &PrSnapshot) -> Result<(), DeliveryError> {
+    async fn noticed_retarget(
+        &self,
+        snap: &PrSnapshot,
+        rows: &[InFlight],
+    ) -> Result<(), DeliveryError> {
         if snap.change.state != CrState::Open {
             return Ok(());
         }
         let store = self.delivery.store();
         let repo = row_repo(&snap.repo.path);
         let number = snap.change.number;
-        let rows = store.delivery_in_flight().await?;
         let Some(child) = rows
             .iter()
             .find(|f| f.pr.repo == repo && f.pr.number == Some(number))
@@ -482,24 +485,37 @@ impl Projector {
     }
 
     /// Writes what `snap` says to the PR row it is linked to (nothing for a PR no task
-    /// holds). `previous` is the snapshot stored before it: the changed files are applied
-    /// once per head (and target), when the adapter read them in full.
+    /// holds). `previous` is the snapshot stored before it. What is pending is read from the
+    /// PR row and the task's records, never from `previous` alone: the snapshot is stored
+    /// before it is projected, so a projection that failed part-way would otherwise never
+    /// be tried again.
+    ///
+    /// - Stack upkeep (restack, a retarget the forge made) is due while the row's head or
+    ///   base differs from the snapshot's; it runs before the row moves, and a restack that
+    ///   could not finish leaves the row where it was, so the next pass tries again.
+    /// - The changed files are applied when the head their reservations were last recorded
+    ///   at is not this head (a PR linked after it was observed, or a failed write), or the
+    ///   head or target moved since `previous`.
     pub async fn project(
         &self,
         snap: &PrSnapshot,
         previous: Option<&PrSnapshot>,
     ) -> Result<Option<Task>, DeliveryError> {
         let row = row_snapshot(snap);
-        // Stack upkeep reads the row before it moves; only a new head or target can need it.
-        let moved = previous.is_none_or(|p| {
-            p.change.head_sha != snap.change.head_sha
-                || p.change.target_branch != snap.change.target_branch
-        });
-        if moved {
-            if !self.restack(snap).await? {
-                return Ok(None);
+        if snap.change.state == CrState::Open {
+            let rows = self.delivery.store().delivery_in_flight().await?;
+            let moved = rows.iter().any(|f| {
+                f.pr.repo == row.repo
+                    && f.pr.number == Some(row.number)
+                    && (f.pr.head_sha.as_deref() != Some(row.head_sha.as_str())
+                        || f.pr.base_ref.as_deref() != Some(row.base_ref.as_str()))
+            });
+            if moved {
+                if !self.restack(snap, &rows).await? {
+                    return Ok(None);
+                }
+                self.noticed_retarget(snap, &rows).await?;
             }
-            self.noticed_retarget(snap).await?;
         }
         let Some(task) = self.delivery.apply_change(&row).await? else {
             return Ok(None);
@@ -519,7 +535,7 @@ impl Projector {
             p.change.head_sha != snap.change.head_sha
                 || p.change.target_branch != snap.change.target_branch
         });
-        if new_head {
+        if new_head || self.files_head(&task, &row.repo, row.number).await? != Some(head.into()) {
             let (names, truncated) = files_of(snap);
             self.delivery
                 .apply_pr_files(&task, &pr, head, &names, truncated)
@@ -531,6 +547,32 @@ impl Projector {
             .record_reviews(&task, &pr, review_facts(snap, &*self.reviewer))
             .await?;
         Ok(Some(task))
+    }
+
+    /// The head this PR's file reservations were last recorded at (its newest `pr_paths`
+    /// event; `None`: never, or cleared since).
+    async fn files_head(
+        &self,
+        task: &Task,
+        repo: &str,
+        number: i64,
+    ) -> Result<Option<String>, DeliveryError> {
+        Ok(self
+            .delivery
+            .store()
+            .task_events(task.id)
+            .await?
+            .iter()
+            .rev()
+            .filter(|e| e.kind == TaskEventKind::PrPaths)
+            .filter_map(|e| e.payload.as_ref())
+            .find(|p| {
+                p["number"].as_i64() == Some(number)
+                    && p["repo"]
+                        .as_str()
+                        .is_none_or(|r| r.eq_ignore_ascii_case(repo))
+            })
+            .and_then(|p| p["head_sha"].as_str().map(str::to_string)))
     }
 
     async fn row(
