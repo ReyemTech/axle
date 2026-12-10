@@ -124,6 +124,9 @@ pub async fn stalls(
     Ok(out)
 }
 
+/// Events `task_activity` reads per page.
+const ACTIVITY_PAGE: u32 = 20;
+
 /// A claimed task's last activity: the latest of its owner session's last tool call, its last
 /// event and its last thread post (the task's own update time when it has none of these).
 async fn task_activity(store: &dyn Store, t: &Task) -> StoreResult<OffsetDateTime> {
@@ -133,14 +136,21 @@ async fn task_activity(store: &dyn Store, t: &Task) -> StoreResult<OffsetDateTim
     {
         at = at.max(session.last_tool_call_at);
     }
-    if let Some(e) = store
-        .task_events(t.id)
-        .await?
-        .iter()
-        .rev()
-        .find(|e| !e.kind.is_needs_you())
-    {
-        at = at.max(e.at);
+    // Newest first, a page at a time: a long-held task has a renewal event per lease
+    // renewal, and only the latest one that is not a Needs you event counts.
+    let mut before = None;
+    loop {
+        let page = store
+            .task_events_page(t.id, None, before, ACTIVITY_PAGE)
+            .await?;
+        if let Some(e) = page.iter().find(|e| !e.kind.is_needs_you()) {
+            at = at.max(e.at);
+            break;
+        }
+        match page.last() {
+            Some(e) if page.len() == ACTIVITY_PAGE as usize => before = Some(e.id),
+            _ => break,
+        }
     }
     if let Some(m) = store.task_thread_page(t.id, None, 1).await?.first() {
         at = at.max(m.created_at);

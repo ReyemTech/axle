@@ -1085,10 +1085,14 @@ async fn conflict_needs(
         };
         // The episode: the run of `conflicting: true` events for this PR up to the latest
         // one. A push that still conflicts records another start, which must not reset it.
-        let events = state.store.task_events(t.id).await?;
+        // Only its conflict events, newest first (not the whole history: a long-held task
+        // has an event per lease renewal).
+        let events = state
+            .store
+            .task_events_page(t.id, Some(TaskEventKind::PrConflict), None, u32::MAX)
+            .await?;
         let run: Vec<_> = events
             .iter()
-            .rev()
             // Only this PR's events: in a stack, another open PR's conflict episode is its own.
             .filter_map(|e| {
                 let p = e.payload.as_ref()?;

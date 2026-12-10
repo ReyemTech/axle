@@ -3847,3 +3847,156 @@ store_matrix!(human_mark_done_only_leaves_open_children, |store: Arc<
             .contains(&TaskEventKind::ChildrenComplete)
     );
 });
+
+// `list_tasks` picks a statement per filter shape (parent, status, neither) so the planner can
+// use an index; every shape must still apply every other filter.
+store_matrix!(
+    list_tasks_filter_shapes_agree,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac", "claude-code").await;
+        let other = env
+            .session_in(Some("github.com/reyemtech/other"), "mac", "codex")
+            .await;
+        let parent = env.task(&a, Eligibility::default()).await;
+        let first = child_of(&env, &parent).await;
+        env.clock.advance(Duration::seconds(1));
+        let second = child_of(&env, &parent).await;
+        env.clock.advance(Duration::seconds(1));
+        let elsewhere = env.task(&other, Eligibility::default()).await;
+        claimed(env.svc.claim(&a, second.id).await.unwrap());
+        let ids = |ts: Vec<Task>| ts.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        let list = |f: TaskFilter| {
+            let store = env.store.clone();
+            async move { ids(store.list_tasks(&f).await.unwrap()) }
+        };
+
+        // Parent: its children in creation order, with status and project still applied.
+        assert_eq!(
+            list(TaskFilter {
+                parent: Some(parent.id),
+                ..TaskFilter::default()
+            })
+            .await,
+            vec![first.id, second.id]
+        );
+        assert_eq!(
+            list(TaskFilter {
+                parent: Some(parent.id),
+                status: Some(TaskStatus::Claimed),
+                ..TaskFilter::default()
+            })
+            .await,
+            vec![second.id]
+        );
+        assert!(
+            list(TaskFilter {
+                parent: Some(parent.id),
+                project: Some(project_of(&other)),
+                ..TaskFilter::default()
+            })
+            .await
+            .is_empty()
+        );
+        // Status across projects, and with a project, owner, top level and limit.
+        assert_eq!(
+            list(TaskFilter {
+                status: Some(TaskStatus::Open),
+                ..TaskFilter::default()
+            })
+            .await,
+            vec![parent.id, first.id, elsewhere.id]
+        );
+        assert_eq!(
+            list(TaskFilter {
+                status: Some(TaskStatus::Open),
+                project: Some(project_of(&other)),
+                ..TaskFilter::default()
+            })
+            .await,
+            vec![elsewhere.id]
+        );
+        assert_eq!(
+            list(TaskFilter {
+                status: Some(TaskStatus::Open),
+                top_level: true,
+                limit: Some(1),
+                ..TaskFilter::default()
+            })
+            .await,
+            vec![parent.id]
+        );
+        assert_eq!(
+            list(TaskFilter {
+                status: Some(TaskStatus::Claimed),
+                owner: Some(a.agent.id),
+                ..TaskFilter::default()
+            })
+            .await,
+            vec![second.id]
+        );
+        // Neither: everything, paged by `after`.
+        assert_eq!(
+            list(TaskFilter {
+                after: Some(first.id),
+                ..TaskFilter::default()
+            })
+            .await,
+            vec![second.id, elsewhere.id]
+        );
+    }
+);
+
+/// The top bar, the board and Needs you list tasks by status or by parent on every page: on
+/// SQLite those statements must use an index, not scan every task the scope ever had.
+#[tokio::test]
+async fn status_and_parent_lists_use_an_index_sqlite() {
+    use axle::store::sqlite::{SqliteStore, list_tasks_sql};
+    use sqlx::Row;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    let path = std::env::temp_dir().join(format!("axle-test-{}.db", uuid::Uuid::now_v7()));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}?mode=rwc", path.display()))
+        .await
+        .unwrap();
+    let store = SqliteStore::from_pool(pool.clone()).await.unwrap();
+    let plan = |sql: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.get::<String, _>("detail"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    };
+    let by_status = plan(list_tasks_sql(&TaskFilter {
+        status: Some(TaskStatus::Blocked),
+        ..TaskFilter::default()
+    }))
+    .await;
+    let by_parent = plan(list_tasks_sql(&TaskFilter {
+        parent: Some(TaskId::new()),
+        ..TaskFilter::default()
+    }))
+    .await;
+    assert!(
+        by_status.contains("USING INDEX tasks_scope_status"),
+        "{by_status}"
+    );
+    assert!(
+        by_parent.contains("USING INDEX tasks_parent"),
+        "{by_parent}"
+    );
+
+    drop(store);
+    pool.close().await;
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}

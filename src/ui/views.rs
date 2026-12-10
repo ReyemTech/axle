@@ -179,6 +179,9 @@ pub(super) struct Labels<'a> {
     agents: HashMap<AgentId, Option<Agent>>,
     /// Task titles, fetched once per render.
     task_titles: HashMap<TaskId, Option<String>>,
+    /// Sessions' last heartbeats (`None`: no such session), fetched once per render: many
+    /// cards share an owner session.
+    heartbeats: HashMap<SessionId, Option<OffsetDateTime>>,
 }
 
 impl<'a> Labels<'a> {
@@ -195,7 +198,22 @@ impl<'a> Labels<'a> {
             projects,
             agents: HashMap::new(),
             task_titles: HashMap::new(),
+            heartbeats: HashMap::new(),
         })
+    }
+
+    /// Session `id`'s last heartbeat, read once per render.
+    pub(super) async fn heartbeat(&mut self, id: SessionId) -> StoreResult<Option<OffsetDateTime>> {
+        if let Some(at) = self.heartbeats.get(&id) {
+            return Ok(*at);
+        }
+        let at = self
+            .store
+            .get_session(id)
+            .await?
+            .map(|s| s.last_heartbeat_at);
+        self.heartbeats.insert(id, at);
+        Ok(at)
     }
 
     /// A task's title (`None` for an unknown task), read once per render.
@@ -637,10 +655,9 @@ async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult
     let owner_live = match task.owner_session_id {
         Some(s) if held => Some(
             labels
-                .store
-                .get_session(s)
+                .heartbeat(s)
                 .await?
-                .is_some_and(|s| s.last_heartbeat_at >= ctx.now - ctx.presence_stale),
+                .is_some_and(|at| at >= ctx.now - ctx.presence_stale),
         ),
         _ => None,
     };
@@ -2246,6 +2263,34 @@ async fn overview_data(state: &AppState) -> UiResult<(Counters, Vec<AgentCard>)>
         .into_iter()
         .map(|t| (t.session, t.tool))
         .collect();
+    // Each agent's most recently updated held task, from one read per held status (not one
+    // read of every task an agent ever owned, per agent).
+    let mut held: HashMap<AgentId, (OffsetDateTime, String)> = HashMap::new();
+    for status in [
+        TaskStatus::Planning,
+        TaskStatus::Claimed,
+        TaskStatus::Blocked,
+        TaskStatus::Review,
+    ] {
+        let tasks = state
+            .store
+            .list_tasks(&TaskFilter {
+                status: Some(status),
+                ..TaskFilter::default()
+            })
+            .await?;
+        for t in tasks {
+            let Some(owner) = t.owner_agent_id else {
+                continue;
+            };
+            match held.get(&owner) {
+                Some((at, _)) if *at > t.updated_at => {}
+                _ => {
+                    held.insert(owner, (t.updated_at, t.title));
+                }
+            }
+        }
+    }
     let mut agents = Vec::with_capacity(recent.len());
     for (agent, seen, session) in recent {
         let activity = match (active_at.get(&session), tools.get(&session)) {
@@ -2266,25 +2311,7 @@ async fn overview_data(state: &AppState) -> UiResult<(Counters, Vec<AgentCard>)>
             }
             None => None,
         };
-        let current_task = state
-            .store
-            .list_tasks(&TaskFilter {
-                owner: Some(agent.id),
-                ..TaskFilter::default()
-            })
-            .await?
-            .into_iter()
-            .filter(|t| {
-                matches!(
-                    t.status,
-                    TaskStatus::Planning
-                        | TaskStatus::Claimed
-                        | TaskStatus::Blocked
-                        | TaskStatus::Review
-                )
-            })
-            .max_by_key(|t| t.updated_at)
-            .map(|t| t.title);
+        let current_task = held.remove(&agent.id).map(|(_, title)| title);
         let label = labels.agent_label(agent.id).await?;
         let handoff = super::handoff::session_panel(state, agent.id, session, &label, now).await?;
         let threshold = crate::service::settings::effective(&*state.store, agent.project_id)

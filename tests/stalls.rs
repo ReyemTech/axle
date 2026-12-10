@@ -278,6 +278,42 @@ store_matrix!(needs_you_history_is_not_activity, |store: Arc<
     assert_eq!(got[0].since, since);
 });
 
+// Stalls read a task's events newest first, a page at a time: Needs you events filling more
+// than a page still leave the last real activity as the stall's start.
+store_matrix!(
+    needs_you_history_beyond_a_page_is_not_activity,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session(PROJECT).await;
+        let t = env.claimed(&a).await;
+        env.wait(31, &[]).await;
+        let since = env.stalls().await[0].since;
+        for i in 0..45 {
+            env.clock.advance(Duration::seconds(1));
+            let kind = if i % 2 == 0 {
+                axle::domain::TaskEventKind::NeedsYouHidden
+            } else {
+                axle::domain::TaskEventKind::NeedsYouRestored
+            };
+            env.store()
+                .append_task_event(&axle::domain::TaskEvent {
+                    id: uuid::Uuid::now_v7(),
+                    task_id: t.id,
+                    at: env.clock.now(),
+                    actor: axle::domain::Actor::Human,
+                    kind,
+                    note: None,
+                    payload: None,
+                })
+                .await
+                .unwrap();
+        }
+        let got = env.stalls().await;
+        assert_eq!(kinds(&got), vec![(StallKind::Task, t.id.as_uuid())]);
+        assert_eq!(got[0].since, since);
+    }
+);
+
 store_matrix!(release_and_redispatch_act_on_stalled_work, |store: Arc<
     dyn Store,
 >| async move {

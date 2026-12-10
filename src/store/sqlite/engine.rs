@@ -896,12 +896,16 @@ impl SqliteStore {
         let rows = sqlx::query(concat!(
             "SELECT ",
             observation_cols!(),
-            " FROM (SELECT o.*, ROW_NUMBER() OVER (
-                        PARTITION BY o.forge, o.host, o.repo_path
-                        ORDER BY o.finished_at DESC, o.id DESC) AS n_row
-                      FROM engine_observations o
-                     WHERE o.scope_id = ?1 AND o.number = 0)
-              WHERE n_row = 1
+            // Each repo's newest row through `engine_observations_repo`, one probe per repo,
+            // instead of numbering every row the retention keeps.
+            " FROM (SELECT o.* FROM (SELECT DISTINCT forge, host, repo_path
+                                        FROM engine_observations
+                                       WHERE scope_id = ?1 AND number = 0) k
+                      JOIN engine_observations o ON o.scope_id = ?1 AND o.id = (
+                           SELECT i.id FROM engine_observations i
+                            WHERE i.scope_id = ?1 AND i.forge = k.forge AND i.host = k.host
+                              AND i.repo_path = k.repo_path AND i.number = 0
+                            ORDER BY i.finished_at DESC, i.id DESC LIMIT 1))
               ORDER BY repo_path, host, forge"
         ))
         .bind(in_scope)

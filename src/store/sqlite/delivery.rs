@@ -623,8 +623,13 @@ impl SqliteStore {
         let rows = sqlx::query(concat!(
             "SELECT ",
             pr_cols!(),
-            " FROM task_prs WHERE scope_id = ?1 AND task_id IN (SELECT value
-             FROM json_each(?2)) ORDER BY task_id"
+            // Driven from the listed ids (`CROSS JOIN` keeps that order) through
+            // `task_prs_task`: with `task_id IN (…)` the planner took the scope's whole
+            // `task_prs_url` range, every PR ever linked.
+            " FROM (SELECT DISTINCT value AS listed_id FROM json_each(?2)) j
+              CROSS JOIN task_prs
+             WHERE task_prs.scope_id = ?1 AND task_prs.task_id = j.listed_id
+             ORDER BY task_id"
         ))
         .bind(in_scope)
         .bind(listed)
