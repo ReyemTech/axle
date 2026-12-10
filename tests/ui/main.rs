@@ -33,6 +33,7 @@ mod declutter;
 mod delegations;
 mod delivery_panel;
 mod delivery_signals;
+mod engine;
 mod github_source;
 mod handoff;
 mod history;

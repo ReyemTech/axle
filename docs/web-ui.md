@@ -24,7 +24,8 @@ your current session is still refused with "Missing or invalid CSRF token."
 ## The top bar
 
 Every page shares a bar with the sections (**Overview**, **Board**, **Needs you** with its
-count, **History**, **Usage**, **Inbox**, **Projects**, **Tokens**, **Settings**), a **Filter
+count, **History**, **Usage**, **Metrics**, **Engine**, **Inbox**, **Projects**, **Tokens**,
+**Settings**), a **Filter
 this page** box, and live counts: sessions **live**, tasks **blocked**, and items that **need
 you**. The last links to the [Needs you page](#the-needs-you-page).
 
@@ -239,6 +240,27 @@ review rounds by pull request, failing checks, observed same-head CI recovery
 and current stalled work. Select a project or all projects and a 7-, 30- or
 90-day period. The stall snapshot uses the current settings, and the refused
 wake count covers the selected period. [Metric definitions](process-metrics.md)
+
+## Engine
+
+**Engine** (`/ui/engine`) shows what the delivery engine decided while it runs in shadow
+(`AXL_ENGINE_SHADOW=true`, see [Delivery](delivery.md#shadow-decisions-delivery-engine)). It
+only reads; nothing on it changes a task or a pull request. It has two tabs:
+
+- **Activity** (`/ui/engine/activity`, also what `/ui/engine` opens): each rule's decision per
+  pull request and head, newest first, up to the latest 200. A row shows when it was last
+  seen, the PR and head, the rule (**CI note**, **Findings note**, **Review round**), the
+  decision (**Action:** and what it would do, or **Skip**), the reason, the outcome (**not sent
+  (shadow)** for every shadow action, **skipped** for a skip), the credential the action would
+  use (`none` without a write credential) and how many runs reached the same decision. Filter
+  by repository (`owner/name`), PR number, rule, outcome and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or `pat:stored/merge/<full id>` for a stored token).
+- **Shadow** (`/ui/engine/shadow`): how each decision compares with what the GitHub poller
+  did, per pull request, head and rule: counts of **match**, **engine only** and **old only**,
+  a filter by verdict, and both sides' reasons on every row. A one-sided result appears only
+  after both sides had 15 minutes to act.
+
+Rows follow `AXL_ENGINE_LOG_RETENTION_DAYS` (30 days by default). Reasons can quote check
+names and logins from GitHub; they are shown as text.
 
 ## Usage
 

@@ -1,0 +1,47 @@
+<section aria-labelledby="engine-shadow">
+  <div class="section-head">
+    <h2 id="engine-shadow" class="section-title">Shadow comparison</h2>
+    <span class="muted">The engine's decision and what the GitHub poller did, per pull request, head and rule{% if s.capped %} (the latest {{ s.rows.len() }}){% endif %}</span>
+  </div>
+  <dl class="counters">
+    <div class="counter" data-counter="match"><dt class="label">Match</dt><dd class="value">{{ s.counts.matches }}</dd></div>
+    <div class="counter" data-counter="engine-only"><dt class="label">Engine only</dt><dd class="value">{{ s.counts.engine_only }}</dd></div>
+    <div class="counter" data-counter="old-only"><dt class="label">Old only</dt><dd class="value">{{ s.counts.old_only }}</dd></div>
+  </dl>
+  <nav class="segmented engine-verdicts" aria-label="Filter by verdict">
+    <a href="/ui/engine/shadow"{% if s.verdict.is_empty() %} aria-current="page"{% endif %}>All</a>
+    {% for v in verdicts %}<a href="/ui/engine/shadow?verdict={{ v.as_str() }}"{% if v.as_str() == s.verdict %} aria-current="page"{% endif %}>{{ self.verdict_label(v) }}</a>{% endfor %}
+  </nav>
+  {% if s.rows.is_empty() %}
+  <p class="empty">No comparisons{% if !s.verdict.is_empty() || !s.repo.is_empty() || !s.rule.is_empty() %} match this filter{% else %} yet. A comparison is written once both sides had 15 minutes to act{% endif %}.</p>
+  {% else %}
+  <div class="usage-scroll">
+    <table class="usage-table engine-table">
+      <thead>
+        <tr>
+          <th scope="col">Last seen</th>
+          <th scope="col">PR</th>
+          <th scope="col">Head</th>
+          <th scope="col">Rule</th>
+          <th scope="col">Verdict</th>
+          <th scope="col">Engine</th>
+          <th scope="col">Old poller</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in s.rows %}
+        <tr>
+          <td><time datetime="{{ row.last_seen_at }}" title="{{ row.last_seen_at }}">{{ self.ago(row.last_seen_at) }}</time></td>
+          <td class="mono">{{ self.pr(row.key) }}</td>
+          <td class="mono" title="{{ row.head_sha }}">{{ self.short(row.head_sha) }}</td>
+          <td>{{ self.rule_label(row.rule) }}</td>
+          <td><span class="chip" data-chip="verdict-{{ row.verdict.as_str() }}">{{ self.verdict_label(row.verdict) }}</span></td>
+          <td class="engine-reason"><strong>{{ self.decision_word(row.engine_decision) }}:</strong> {{ row.engine_reason }}</td>
+          <td class="engine-reason">{{ row.old_reason }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
