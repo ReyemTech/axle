@@ -1,0 +1,802 @@
+//! `POST /v1/forge/{forge}/webhook` and `GET /v1/forge/{forge}/install/callback`, end to end
+//! through the router, with the GitHub stub standing in for the App API.
+
+#[allow(unused_macros)]
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use axle::clock::TestClock;
+use axle::config::ServerConfig;
+use axle::delivery::engine::github::github_host;
+use axle::delivery::engine::github::webhook::sign;
+use axle::delivery::engine::model::{ForgeKind, ForgeRepo};
+use axle::delivery::github::resolver::Binding;
+use axle::delivery::seal::SecretKey;
+use axle::domain::{DeliveryStage, Project, ScopeId, SessionId};
+use axle::http::forge::ForgeScopes;
+use axle::http::{AppState, router};
+use axle::service::identity::{IdentityInput, IdentityService};
+use axle::store::{
+    AccountBinding, AccountStatus, ForgeAccountWrite, REPO_WORK, RepoSelection, Store,
+    WebhookHealthRow, webhook_day,
+};
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use common::app_key::test_pem;
+use common::github_stub::{GithubStub, StubResponse};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use time::macros::datetime;
+use tower::ServiceExt;
+
+const T0: time::OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
+const SECRET: &str = "whsec_test";
+const SECRET_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+const URL: &str = "/v1/forge/github/webhook";
+
+struct App {
+    state: AppState,
+    store: Arc<dyn Store>,
+    stub: GithubStub,
+    project: Project,
+    host: String,
+    _db: common::TempDb,
+}
+
+async fn app_on(stub: GithubStub, env: &[(&str, &str)], repo: &str) -> App {
+    let (store, db) = common::sqlite_store().await;
+    let clock = Arc::new(TestClock::new(T0));
+    let url = stub.url.clone();
+    let env: Vec<(String, String)> = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        "AXL_PUBLIC_URL" => Some("https://axle.example.com".into()),
+        "AXL_GITHUB_API_URL" => Some(url.clone()),
+        other => env.iter().find(|(n, _)| n == other).map(|(_, v)| v.clone()),
+    })
+    .unwrap();
+    let state = AppState::new(store.clone(), clock.clone(), config);
+    let (tok, _) = state.auth.create("test").await.unwrap();
+    let owner = IdentityService::resolve(
+        &*store,
+        &*clock,
+        IdentityInput {
+            project_key: Some(format!("github.com/{repo}")),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: tok,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let project = owner.project.clone().unwrap();
+    state
+        .delivery
+        .set_stages(&project, vec![DeliveryStage::InPr])
+        .await
+        .unwrap();
+    let host = github_host(&url);
+    App {
+        state,
+        store,
+        stub,
+        project,
+        host,
+        _db: db,
+    }
+}
+
+/// The full App setup: env App and webhook secret, `AXL_SECRET_KEY`, the engine listening.
+fn app_env() -> Vec<(&'static str, String)> {
+    vec![
+        ("AXL_GITHUB_APP_ID", "123".into()),
+        ("AXL_GITHUB_APP_PRIVATE_KEY", test_pem()),
+        ("AXL_GITHUB_WEBHOOK_SECRET", SECRET.into()),
+        ("AXL_SECRET_KEY", SECRET_KEY.into()),
+    ]
+}
+
+async fn app() -> App {
+    let env = app_env();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let a = app_on(GithubStub::start().await, &env, "acme/web").await;
+    a.listen();
+    a
+}
+
+fn pr_body(number: i64, installation: Option<i64>) -> Value {
+    let mut v = json!({ "action": "synchronize", "number": number,
+                        "repository": { "full_name": "acme/web" } });
+    if let Some(i) = installation {
+        v["installation"] = json!({ "id": i });
+    }
+    v
+}
+
+struct Sent {
+    status: StatusCode,
+    body: Value,
+}
+
+impl App {
+    fn router(&self) -> Router {
+        router(self.state.clone())
+    }
+
+    fn listen(&self) {
+        self.state.poller.as_ref().expect("poller").listen_engine();
+    }
+
+    fn auto(&self) {
+        self.state
+            .credentials
+            .as_ref()
+            .unwrap()
+            .set_binding(Binding::Auto);
+    }
+
+    fn repo(&self) -> ForgeRepo {
+        ForgeRepo {
+            forge: ForgeKind::Github,
+            host: self.host.clone(),
+            path: "acme/web".into(),
+        }
+    }
+
+    async fn queued(&self, number: i64) -> bool {
+        self.store
+            .engine_work(&self.repo().key(number))
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    async fn health(&self) -> Vec<WebhookHealthRow> {
+        self.store
+            .webhook_health("github", webhook_day(T0))
+            .await
+            .unwrap()
+    }
+
+    async fn count(&self, pick: fn(&WebhookHealthRow) -> i64) -> i64 {
+        self.health().await.iter().map(pick).sum()
+    }
+
+    async fn bind(&self, id: &str, status: AccountStatus) {
+        self.store
+            .upsert_forge_account(&ForgeAccountWrite {
+                forge: "github",
+                host: &self.host,
+                external_id: id,
+                account_login: "acme",
+                account_kind: "organization",
+                app_id: "123",
+                selection: RepoSelection::All,
+                repositories: &[],
+                permissions: &json!({}),
+                events: &[],
+                status,
+                binding: AccountBinding::State,
+                now: T0,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+async fn send_to(
+    router: Router,
+    uri: &str,
+    event: &str,
+    delivery: Option<&str>,
+    body: &[u8],
+    signature: Option<String>,
+) -> Sent {
+    let mut req = Request::post(uri)
+        .header("content-type", "application/json")
+        .header("x-github-event", event);
+    if let Some(d) = delivery {
+        req = req.header("x-github-delivery", d);
+    }
+    if let Some(s) = signature {
+        req = req.header("x-hub-signature-256", s);
+    }
+    let res = router
+        .oneshot(req.body(Body::from(body.to_vec())).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Sent { status, body }
+}
+
+async fn send(a: &App, event: &str, delivery: Option<&str>, body: &Value) -> Sent {
+    let bytes = serde_json::to_vec(body).unwrap();
+    let sig = sign(SECRET.as_bytes(), &bytes);
+    send_to(a.router(), URL, event, delivery, &bytes, Some(sig)).await
+}
+
+#[tokio::test]
+async fn unknown_forge_is_404() {
+    let a = app().await;
+    let r = send_to(
+        a.router(),
+        "/v1/forge/gitlab/webhook",
+        "push",
+        None,
+        b"{}",
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn no_secret_is_404() {
+    // No App, no webhook secret, no key: nothing to verify with.
+    let a = app_on(
+        GithubStub::start().await,
+        &[("AXL_GITHUB_TOKEN", "ghp_x")],
+        "acme/web",
+    )
+    .await;
+    let body = serde_json::to_vec(&pr_body(1, None)).unwrap();
+    let sig = sign(SECRET.as_bytes(), &body);
+    let r = send_to(
+        a.router(),
+        URL,
+        "pull_request",
+        None,
+        &body,
+        Some(sig.clone()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // An unknown hook is 404 too.
+    let b = app().await;
+    let r = send_to(
+        b.router(),
+        &format!("{URL}?hook=0123456789abcdef0123456789abcdef"),
+        "pull_request",
+        None,
+        &body,
+        Some(sig),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn oversize_is_413() {
+    let a = app().await;
+    let big = vec![b' '; axle::http::forge::FORGE_HOOK_BODY_MAX + 1];
+    let r = send_to(a.router(), URL, "push", None, &big, None).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(
+        a.health().await.is_empty(),
+        "nothing recorded before the signature"
+    );
+}
+
+#[tokio::test]
+async fn bad_signature_is_401_and_counted() {
+    let a = app().await;
+    let body = serde_json::to_vec(&pr_body(7, Some(77))).unwrap();
+    let wrong = sign(b"not-the-secret", &body);
+    let r = send_to(
+        a.router(),
+        URL,
+        "pull_request",
+        Some("d1"),
+        &body,
+        Some(wrong),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = send_to(a.router(), URL, "pull_request", Some("d1"), &body, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let rows = a.health().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].source, "",
+        "the claimed installation is not trusted"
+    );
+    assert_eq!(rows[0].bad_signature, 2);
+    assert!(!a.queued(7).await);
+}
+
+#[tokio::test]
+async fn parse_error_is_400_and_counted() {
+    let a = app().await;
+    let r = send(
+        &a,
+        "pull_request",
+        Some("d1"),
+        &json!({ "repository": { "full_name": "acme/web" } }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = send(&a, "", Some("d2"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(a.count(|r| r.parse).await, 2);
+}
+
+#[tokio::test]
+async fn pr_event_enqueues_the_pr() {
+    let a = app().await;
+    a.auto();
+    let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    assert_eq!(r.body, json!({ "outcome": "accepted", "enqueued": 1 }));
+    assert!(a.queued(7).await);
+    let rows = a.health().await;
+    assert_eq!(rows[0].source, "77");
+    assert_eq!(rows[0].accepted, 1);
+    assert_eq!(rows[0].last_event.as_deref(), Some("pull_request"));
+}
+
+#[tokio::test]
+async fn engine_off_accepts_without_enqueue() {
+    let env = app_env();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let a = app_on(GithubStub::start().await, &env, "acme/web").await;
+    a.auto();
+    let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    assert_eq!(r.body, json!({ "outcome": "accepted", "enqueued": 0 }));
+    assert!(!a.queued(7).await);
+}
+
+#[tokio::test]
+async fn duplicate_delivery_is_200_duplicate() {
+    let a = app().await;
+    a.auto();
+    send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["outcome"], "duplicate");
+    assert_eq!(a.count(|r| r.duplicate).await, 1);
+    // No delivery id: no dedupe.
+    let r = send(&a, "pull_request", None, &pr_body(7, Some(77))).await;
+    assert_eq!(r.body["outcome"], "accepted");
+}
+
+#[tokio::test]
+async fn forged_delivery_does_not_claim_the_id() {
+    let a = app().await;
+    a.auto();
+    let body = serde_json::to_vec(&pr_body(7, Some(77))).unwrap();
+    let forged = sign(b"attacker", &body);
+    let r = send_to(
+        a.router(),
+        URL,
+        "pull_request",
+        Some("real-id"),
+        &body,
+        Some(forged),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = send(&a, "pull_request", Some("real-id"), &pr_body(7, Some(77))).await;
+    assert_eq!(r.body["outcome"], "accepted");
+    assert!(a.queued(7).await);
+}
+
+#[tokio::test]
+async fn unknown_event_is_ignored() {
+    let a = app().await;
+    a.auto();
+    let r = send(
+        &a,
+        "ping",
+        Some("d1"),
+        &json!({ "zen": "hi", "hook_id": 1 }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    assert_eq!(r.body["outcome"], "ignored");
+    let rows = a.health().await;
+    assert_eq!(rows[0].source, "app");
+    assert_eq!(rows[0].ignored, 1);
+    assert!(
+        rows[0].last_ok_at.is_some(),
+        "a ping proves the webhook works"
+    );
+}
+
+#[tokio::test]
+async fn untracked_repo_delivery_is_ignored() {
+    let a = app().await;
+    a.auto();
+    let body = json!({ "number": 3, "installation": { "id": 77 },
+                       "repository": { "full_name": "acme/other" } });
+    let r = send(&a, "pull_request", Some("d1"), &body).await;
+    assert_eq!(r.body["outcome"], "ignored");
+}
+
+#[tokio::test]
+async fn unbound_installation_is_dropped_and_counted() {
+    let a = app().await; // SignedState: AppState's default.
+    a.bind("88", AccountStatus::Active).await;
+    a.bind("99", AccountStatus::Removed).await;
+    for inst in [77, 99] {
+        let r = send(
+            &a,
+            "pull_request",
+            Some(&format!("d{inst}")),
+            &pr_body(7, Some(inst)),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::ACCEPTED);
+        assert_eq!(r.body["outcome"], "unbound", "{inst}");
+    }
+    assert!(!a.queued(7).await);
+    assert_eq!(a.count(|r| r.unbound).await, 2);
+}
+
+#[tokio::test]
+async fn redelivery_after_binding_is_accepted() {
+    let a = app().await;
+    let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    assert_eq!(r.body["outcome"], "unbound");
+    a.bind("77", AccountStatus::Active).await;
+    let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    assert_eq!(r.body["outcome"], "accepted");
+    assert!(a.queued(7).await);
+}
+
+#[tokio::test]
+async fn auto_binding_takes_any_installation() {
+    let a = app().await;
+    a.auto();
+    let r = send(
+        &a,
+        "check_run",
+        Some("d1"),
+        &json!({
+            "check_run": { "head_sha": "abc", "pull_requests": [] },
+            "installation": { "id": 4242 },
+            "repository": { "full_name": "Acme/Web" }
+        }),
+    )
+    .await;
+    assert_eq!(r.body["outcome"], "accepted");
+    // No snapshot has head abc: the repo item reads every open PR.
+    assert!(a.queued(REPO_WORK).await);
+}
+
+#[tokio::test]
+async fn installation_event_syncs() {
+    let a = app().await;
+    a.auto();
+    a.stub.on(
+        "GET",
+        "/app/installations?per_page=100&page=1",
+        vec![StubResponse::ok(json!([{
+            "id": 77, "account": { "login": "acme", "type": "Organization" },
+            "repository_selection": "all", "permissions": {}, "events": []
+        }]))],
+    );
+    let r = send(
+        &a,
+        "installation",
+        Some("d1"),
+        &json!({
+            "action": "created", "installation": { "id": 77 }
+        }),
+    )
+    .await;
+    assert_eq!(r.body["outcome"], "accepted");
+    let accounts = a
+        .store
+        .list_forge_accounts("github", &a.host)
+        .await
+        .unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].external_id, "77");
+    assert!(
+        a.stub
+            .requests()
+            .iter()
+            .any(|r| r.path_and_query.starts_with("/app/installations"))
+    );
+}
+
+#[tokio::test]
+async fn hook_secret_feeds_its_project_only() {
+    let a = app().await;
+    let (url, secret) = a.state.delivery.create_hook(&a.project).await.unwrap();
+    let hook = url.rsplit('/').next().unwrap().to_string();
+    let uri = format!("{URL}?hook={hook}");
+    let body = serde_json::to_vec(&pr_body(5, None)).unwrap();
+    // The App's secret does not open a hook URL.
+    let r = send_to(
+        a.router(),
+        &uri,
+        "pull_request",
+        Some("h1"),
+        &body,
+        Some(sign(SECRET.as_bytes(), &body)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = send_to(
+        a.router(),
+        &uri,
+        "pull_request",
+        Some("h1"),
+        &body,
+        Some(sign(secret.as_bytes(), &body)),
+    )
+    .await;
+    assert_eq!(
+        r.body["outcome"], "accepted",
+        "no installation needed: the hook is this scope's"
+    );
+    assert!(a.queued(5).await);
+    let other =
+        serde_json::to_vec(&json!({ "number": 6, "repository": { "full_name": "acme/else" } }))
+            .unwrap();
+    let r = send_to(
+        a.router(),
+        &uri,
+        "pull_request",
+        Some("h2"),
+        &other,
+        Some(sign(secret.as_bytes(), &other)),
+    )
+    .await;
+    assert_eq!(r.body["outcome"], "ignored");
+    let sources: Vec<String> = a.health().await.into_iter().map(|r| r.source).collect();
+    assert!(
+        sources.contains(&format!("hook:{}", a.project.id)),
+        "{sources:?}"
+    );
+}
+
+#[tokio::test]
+async fn accepted_delivery_wakes_only_the_engine() {
+    let a = app().await;
+    a.auto();
+    let poller = a.state.poller.clone().unwrap();
+    send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    tokio::time::timeout(std::time::Duration::from_secs(1), poller.engine_nudged())
+        .await
+        .expect("engine woken");
+    // The webhook wakes the engine through the store and `wake_engine`, not `nudge` (which
+    // would also record a repo for the old poller and the engine's nudge set); see
+    // `wake_engine_leaves_poller_nudges_empty`.
+    assert!(poller.take_engine_nudges().is_empty());
+}
+
+struct Scopes(Mutex<Vec<AppState>>);
+
+#[async_trait]
+impl ForgeScopes for Scopes {
+    async fn for_installation(&self, _: &str, _: &str, _: &str) -> Vec<AppState> {
+        self.0.lock().unwrap().clone()
+    }
+    async fn scope(&self, scope: ScopeId) -> Option<AppState> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.scope_id == Some(scope))
+            .cloned()
+    }
+}
+
+#[tokio::test]
+async fn router_fans_out_to_bound_scope() {
+    let env = app_env();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let stub = GithubStub::start().await;
+    let a = app_on(stub, &env, "acme/web").await;
+    let b = app_on(GithubStub::start().await, &env, "acme/web").await;
+    a.listen();
+    b.listen();
+    // Same host for both (the stub port differs); bind 77 in B only, under A's host words.
+    b.store
+        .upsert_forge_account(&ForgeAccountWrite {
+            forge: "github",
+            host: &a.host,
+            external_id: "77",
+            account_login: "acme",
+            account_kind: "organization",
+            app_id: "123",
+            selection: RepoSelection::All,
+            repositories: &[],
+            permissions: &json!({}),
+            events: &[],
+            status: AccountStatus::Active,
+            binding: AccountBinding::State,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    let scopes = Arc::new(Scopes(Mutex::new(vec![a.state.clone(), b.state.clone()])));
+    let receiving = a.state.clone().with_forge_scopes(scopes);
+    let bytes = serde_json::to_vec(&pr_body(7, Some(77))).unwrap();
+    let r = send_to(
+        router(receiving),
+        URL,
+        "pull_request",
+        Some("d1"),
+        &bytes,
+        Some(sign(SECRET.as_bytes(), &bytes)),
+    )
+    .await;
+    assert_eq!(r.body, json!({ "outcome": "accepted", "enqueued": 1 }));
+    let key = a.repo().key(7);
+    assert!(
+        b.store.engine_work(&key).await.unwrap().is_some(),
+        "B holds it"
+    );
+    assert!(
+        a.store.engine_work(&key).await.unwrap().is_none(),
+        "A does not"
+    );
+    assert_eq!(a.count(|r| r.unbound).await, 1);
+}
+
+fn key() -> SecretKey {
+    SecretKey::from_base64(SECRET_KEY).unwrap()
+}
+
+async fn get(router: Router, uri: &str) -> (StatusCode, String) {
+    let res = router
+        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+const CB: &str = "/v1/forge/github/install/callback";
+
+fn one_installation(stub: &GithubStub, id: i64) {
+    stub.on(
+        "GET",
+        &format!("/app/installations/{id}"),
+        vec![StubResponse::ok(json!({
+            "id": id, "account": { "login": "acme", "type": "Organization" },
+            "repository_selection": "all", "permissions": {}, "events": []
+        }))],
+    );
+}
+
+#[tokio::test]
+async fn callback_auto_syncs() {
+    let a = app().await;
+    a.auto();
+    a.stub.on(
+        "GET",
+        "/app/installations?per_page=100&page=1",
+        vec![StubResponse::ok(json!([{
+            "id": 77, "account": { "login": "acme", "type": "Organization" },
+            "repository_selection": "all", "permissions": {}, "events": []
+        }]))],
+    );
+    let (status, text) = get(
+        a.router(),
+        &format!("{CB}?installation_id=77&setup_action=install"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("installation 77"), "{text}");
+    let accounts = a
+        .store
+        .list_forge_accounts("github", &a.host)
+        .await
+        .unwrap();
+    assert_eq!(accounts[0].binding, AccountBinding::Auto);
+}
+
+#[tokio::test]
+async fn callback_signed_binds_named_scope() {
+    let scope = ScopeId::new();
+    let a = app().await;
+    let state = a.state.clone().with_scope_id(scope);
+    one_installation(&a.stub, 77);
+    let signed = axle::delivery::install_state::sign(&key(), scope, T0);
+    let (status, text) = get(
+        router(state),
+        &format!("{CB}?installation_id=77&state={signed}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let accounts = a
+        .store
+        .list_forge_accounts("github", &a.host)
+        .await
+        .unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].binding, AccountBinding::State);
+}
+
+#[tokio::test]
+async fn callback_bad_state_is_400() {
+    let scope = ScopeId::new();
+    let a = app().await;
+    let state = a.state.clone().with_scope_id(scope);
+    one_installation(&a.stub, 77);
+    let good = axle::delivery::install_state::sign(&key(), scope, T0);
+    let expired = axle::delivery::install_state::sign(&key(), scope, T0 - time::Duration::hours(2));
+    let mut tampered = good.clone().into_bytes();
+    tampered[2] = if tampered[2] == b'A' { b'B' } else { b'A' };
+    let tampered = String::from_utf8(tampered).unwrap();
+    for s in [expired, tampered, "garbage".to_string()] {
+        let (status, text) = get(
+            router(state.clone()),
+            &format!("{CB}?installation_id=77&state={s}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(!text.contains(&s), "the state is not echoed");
+    }
+    // No state at all in signed mode.
+    let (status, _) = get(router(state.clone()), &format!("{CB}?installation_id=77")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        a.store
+            .list_forge_accounts("github", &a.host)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn callback_other_scope_without_router_is_400() {
+    let a = app().await;
+    let state = a.state.clone().with_scope_id(ScopeId::new());
+    one_installation(&a.stub, 77);
+    let signed = axle::delivery::install_state::sign(&key(), ScopeId::new(), T0);
+    let (status, _) = get(
+        router(state),
+        &format!("{CB}?installation_id=77&state={signed}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        a.store
+            .list_forge_accounts("github", &a.host)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn callback_without_key_in_signed_mode_is_404() {
+    let a = app_on(
+        GithubStub::start().await,
+        &[
+            ("AXL_GITHUB_APP_ID", "123"),
+            ("AXL_GITHUB_APP_PRIVATE_KEY", &test_pem()),
+        ],
+        "acme/web",
+    )
+    .await;
+    let (status, _) = get(a.router(), &format!("{CB}?installation_id=77&state=x.y")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn callback_needs_installation_id() {
+    let a = app().await;
+    let (status, _) = get(a.router(), CB).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = get(a.router(), &format!("{CB}?installation_id=abc")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

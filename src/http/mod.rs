@@ -5,6 +5,7 @@ pub mod admin;
 pub mod backup;
 pub mod delivery;
 pub mod enroll;
+pub mod forge;
 pub mod install_script;
 mod process_metrics;
 pub mod rate_limit;
@@ -72,6 +73,14 @@ pub struct AppState {
     pub enroll_limit: Arc<RateLimiter<std::net::IpAddr>>,
     /// Per-hook limit on the signed delivery webhook (60 a minute).
     pub hook_limit: Arc<RateLimiter<String>>,
+    /// Per-App and per-hook limit on the forge webhook (`forge::FORGE_HOOK_PER_MINUTE`).
+    pub forge_hook_limit: Arc<RateLimiter<String>>,
+    /// How a server that serves several scopes hands forge deliveries and install callbacks
+    /// to them (`forge::ForgeScopes`); `None`: this scope only.
+    pub forge_scopes: Option<Arc<dyn forge::ForgeScopes>>,
+    /// This state's scope, when the embedder says (`with_scope_id`); the install callback
+    /// compares a signed state with it when there is no `forge_scopes`.
+    pub scope_id: Option<crate::domain::ScopeId>,
     /// Web UI sessions and login limits.
     pub ui: Arc<UiState>,
     /// This scope's GitHub credentials (see `with_github`); `None` turns the GitHub source
@@ -275,6 +284,9 @@ impl AppState {
             )),
             enroll_limit: Arc::new(RateLimiter::per_minute(enroll::ENROLL_PER_MINUTE)),
             hook_limit: Arc::new(RateLimiter::per_minute(delivery::HOOK_PER_MINUTE)),
+            forge_hook_limit: Arc::new(RateLimiter::per_minute(forge::FORGE_HOOK_PER_MINUTE)),
+            forge_scopes: None,
+            scope_id: None,
             ui: Arc::new(UiState::new(crate::ui::cookie_name(
                 config.bind,
                 config.public_url.as_deref(),
@@ -413,6 +425,19 @@ impl AppState {
         Ok(out)
     }
 
+    /// Hands forge deliveries and install callbacks to the scopes `scopes` names (a server
+    /// that serves several scopes from one process).
+    pub fn with_forge_scopes(mut self, scopes: Arc<dyn forge::ForgeScopes>) -> Self {
+        self.forge_scopes = Some(scopes);
+        self
+    }
+
+    /// Records which scope this state serves.
+    pub fn with_scope_id(mut self, scope: crate::domain::ScopeId) -> Self {
+        self.scope_id = Some(scope);
+        self
+    }
+
     /// Uses `prices` instead of the built-in table.
     pub fn with_prices(mut self, prices: PriceTable) -> Self {
         self.usage = Arc::new(UsageService::new(
@@ -449,6 +474,7 @@ pub fn router(state: AppState) -> Router {
             v1::routes()
                 .route_layer(middleware::from_fn_with_state(state.clone(), require_token))
                 .merge(enroll::routes())
+                .merge(forge::routes())
                 .merge(admin::routes(state.clone()))
                 .layer(middleware::from_fn(require_compatible_client)),
         )
