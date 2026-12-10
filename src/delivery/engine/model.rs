@@ -311,6 +311,14 @@ pub struct DeliveryView {
     pub releases: Option<Vec<ReleaseSeen>>,
     /// Oldest first; `None`: not read.
     pub deployments: Option<Vec<DeploymentSeen>>,
+    /// The error class when reading the releases (the list or a compare) failed on this
+    /// read; `releases` then holds what was read before the failure, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases_error: Option<String>,
+    /// The error class when reading the deployments (the list or a compare) failed on this
+    /// read; `deployments` then holds what was read before the failure, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployments_error: Option<String>,
 }
 
 impl PrSnapshot {

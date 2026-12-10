@@ -107,6 +107,10 @@ struct FakeForge {
     releases: Mutex<Option<Vec<ReleaseSeen>>>,
     /// `releases` fails with this.
     releases_error: Mutex<Option<ObserveError>>,
+    /// What `deployments` lists (`None`: unsupported).
+    deployments: Mutex<Option<Vec<DeploymentSeen>>>,
+    /// `deployments` fails with this.
+    deployments_error: Mutex<Option<ObserveError>>,
     /// `contains` answers by target; the targets it was asked about.
     contains: Mutex<HashMap<String, bool>>,
     compared: Mutex<Vec<String>>,
@@ -183,6 +187,16 @@ impl Forge for FakeForge {
             return Err(e);
         }
         Ok(self.releases.lock().unwrap().clone())
+    }
+    async fn deployments(
+        &self,
+        _repo: &ForgeRepo,
+        _environment: Option<&str>,
+    ) -> Result<Option<Vec<DeploymentSeen>>, ObserveError> {
+        if let Some(e) = self.deployments_error.lock().unwrap().clone() {
+            return Err(e);
+        }
+        Ok(self.deployments.lock().unwrap().clone())
     }
     async fn contains(
         &self,
@@ -887,4 +901,102 @@ store_matrix!(refresh_delivery_records_contained_release, |store: Arc<
     assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9]);
     let s = read(store.clone()).await;
     assert_eq!(s.delivery.unwrap().read_at, f.clock_now());
+});
+
+store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::delivery::engine::decide::release_stage::{deploy_rule, release_rule};
+    use axle::delivery::engine::decide::{
+        Decision, DeliveryContext, RuleContext, TaskLink, no_extensions,
+    };
+    use axle::delivery::engine::review::Codex;
+    use axle::domain::{DeploySource, ReleaseSource, TaskStatus};
+
+    link_prs(&store, &[9]).await;
+    let p = store.list_projects().await.unwrap().remove(0);
+    let mut d = store.get_project_delivery(p.id).await.unwrap().unwrap();
+    d.stages = vec![
+        DeliveryStage::InPr,
+        DeliveryStage::Merged,
+        DeliveryStage::Released,
+        DeliveryStage::Deployed,
+    ];
+    d.release_source = ReleaseSource::GithubReleases;
+    d.tag_pattern = None;
+    d.deploy_source = DeploySource::GithubDeployments;
+    d.required_environment = "production".into();
+    store.set_project_delivery(&d, None, None).await.unwrap();
+
+    let f = fx(store.clone());
+    let mut merged = snap("acme/web", 9, "z9", CrState::Merged);
+    merged.change.merge_commit_sha = Some("m9".into());
+    merged.change.merged_at = Some(T0);
+    f.forge.ones.lock().unwrap().insert(9, merged);
+    *f.forge.releases.lock().unwrap() = Some(vec![ReleaseSeen {
+        id: "release:v1".into(),
+        tag: "v1".into(),
+        draft: false,
+        prerelease: false,
+        published_at: Some(T0 + Duration::hours(1)),
+        contains: None,
+    }]);
+    f.forge.contains.lock().unwrap().insert("v1".into(), true);
+    // A credential without the Deployments permission: GitHub answers 403.
+    *f.forge.deployments_error.lock().unwrap() = Some(ObserveError::MissingPermission {
+        credential: "env:AXL_GITHUB_TOKEN".into(),
+        permission: Some("deployments".into()),
+    });
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+
+    let stored = store
+        .pr_snapshot(&repo("acme/web").key(9))
+        .await
+        .unwrap()
+        .unwrap();
+    let s = PrSnapshot::from_stored(&stored).unwrap();
+    let view = s.delivery.clone().expect("the delivery view is stored");
+    assert_eq!(view.releases.as_ref().unwrap()[0].contains, Some(true));
+    assert_eq!(view.releases_error, None);
+    assert_eq!(view.deployments, None);
+    assert_eq!(
+        view.deployments_error.as_deref(),
+        Some("missing_permission")
+    );
+    assert!(
+        f.logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("engine: deployments github.com/acme/web: missing_permission"))
+    );
+
+    let dc = DeliveryContext::of(&d);
+    let ctx = RuleContext {
+        task: Some(TaskLink {
+            task_id: uuid::Uuid::nil(),
+            status: TaskStatus::Delivering,
+            stage: Some(DeliveryStage::Merged),
+            completed_at: None,
+        }),
+        review_max_rounds: 3,
+        review_timeout: Duration::minutes(30),
+        can_write: false,
+        reviewer: &Codex,
+        auto_complete: true,
+        retarget_stacked: true,
+        stack: &[],
+        parents: &[],
+        delivery: &dc,
+        extensions: no_extensions(),
+    };
+    assert!(
+        matches!(release_rule(&s, &ctx), Decision::Act(_)),
+        "release_stage decides from the release facts"
+    );
+    assert_eq!(
+        deploy_rule(&s, &ctx).reason(),
+        "deployments unreadable: missing_permission"
+    );
 });

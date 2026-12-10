@@ -270,25 +270,13 @@ impl Observer {
                     .collect();
                 // PRs observed in this item are already stored; only a changed delivery
                 // view is written again. The release side is extra: a failed read (a missing
-                // Contents permission, a limit) is logged, keeps what it found before the
-                // failure, and never fails the item.
+                // Contents or Deployments permission, a limit) is logged and recorded on the
+                // PR's delivery view per source, keeps what was read, and never fails the item.
                 let before: Vec<Option<DeliveryView>> =
                     snaps.iter().map(|s| s.delivery.clone()).collect();
-                let mut refreshed = match self
+                let mut refreshed = self
                     .refresh_delivery(&repo, &linked, &mut snaps, &stored)
-                    .await
-                {
-                    Ok(refreshed) => refreshed,
-                    Err(e) => {
-                        (self.log)(format!(
-                            "engine: releases and deployments {}/{}: {}: {e}",
-                            repo.host,
-                            repo.path,
-                            e.class()
-                        ));
-                        Vec::new()
-                    }
-                };
+                    .await;
                 self.extend(&mut refreshed).await;
                 let changed = snaps
                     .iter()
@@ -321,25 +309,35 @@ impl Observer {
     /// one contains the merge commit. A compare stored on the PR's last snapshot for the same
     /// release or deployment is reused. A PR observed in this item (`snaps`) is updated in
     /// place; any other's stored snapshot is returned with its new `delivery`.
+    ///
+    /// Each source (releases, deployments) fails on its own: a failed list read or compare is
+    /// logged and its error class recorded on the PR's view (`releases_error`,
+    /// `deployments_error`), with whatever that source read before the failure; the other
+    /// source and the other PRs carry on. A failed list read is not repeated for later PRs.
     async fn refresh_delivery(
         &self,
         repo: &super::model::ForgeRepo,
         linked: &[&InFlight],
         snaps: &mut [PrSnapshot],
         stored: &[StoredSnapshot],
-    ) -> Result<Vec<PrSnapshot>, ItemError> {
+    ) -> Vec<PrSnapshot> {
+        type Listed<T> = Result<Option<Vec<T>>, &'static str>;
         let mut out: Vec<PrSnapshot> = Vec::new();
-        let mut lists: std::collections::HashMap<
-            &'static str,
-            Option<Vec<super::model::ReleaseSeen>>,
-        > = std::collections::HashMap::new();
-        let mut deploys: std::collections::HashMap<
-            String,
-            Option<Vec<super::model::DeploymentSeen>>,
-        > = std::collections::HashMap::new();
+        let mut lists: std::collections::HashMap<&'static str, Listed<super::model::ReleaseSeen>> =
+            std::collections::HashMap::new();
+        let mut deploys: std::collections::HashMap<String, Listed<super::model::DeploymentSeen>> =
+            std::collections::HashMap::new();
         let mut compares = 0usize;
         let mut seen: HashSet<i64> = HashSet::new();
         let now = self.clock.now();
+        let log_failure = |what: &str, e: &ObserveError| {
+            (self.log)(format!(
+                "engine: {what} {}/{}: {}: {e}",
+                repo.host,
+                repo.path,
+                e.class()
+            ));
+        };
         for f in linked {
             let Some(n) = f.pr.number else { continue };
             if !seen.insert(n) {
@@ -400,6 +398,8 @@ impl Observer {
                 read_at: now,
                 releases: None,
                 deployments: None,
+                releases_error: None,
+                deployments_error: None,
             };
             if let Some(list) = releases_from {
                 let word = match list {
@@ -407,42 +407,47 @@ impl Observer {
                     ReleaseList::Tags => "tags",
                 };
                 if !lists.contains_key(word) {
-                    let got = self
-                        .forge
-                        .releases(repo, list)
-                        .await
-                        .map_err(ItemError::Observe)?;
+                    let got = self.forge.releases(repo, list).await.map_err(|e| {
+                        log_failure(word, &e);
+                        e.class()
+                    });
                     lists.insert(word, got);
                 }
-                if let Some(all) = lists[word].clone() {
-                    let mut rows = all;
-                    let mut found = false;
-                    for r in rows.iter_mut() {
-                        let eligible = !r.draft
-                            && !r.prerelease
-                            && crate::delivery::github::poller::releases::tag_matches(
-                                d.tag_pattern.as_deref(),
-                                &r.tag,
-                            )
-                            && match (r.published_at, merged_at) {
-                                (Some(p), Some(m)) => p >= m,
-                                _ => true,
-                            };
-                        if !eligible || found {
-                            continue;
+                match lists[word].clone() {
+                    Err(class) => view.releases_error = Some(class.to_string()),
+                    Ok(None) => {}
+                    Ok(Some(all)) => {
+                        let mut rows = all;
+                        let mut found = false;
+                        for r in rows.iter_mut() {
+                            let eligible = !r.draft
+                                && !r.prerelease
+                                && crate::delivery::github::poller::releases::tag_matches(
+                                    d.tag_pattern.as_deref(),
+                                    &r.tag,
+                                )
+                                && match (r.published_at, merged_at) {
+                                    (Some(p), Some(m)) => p >= m,
+                                    _ => true,
+                                };
+                            if !eligible || found || view.releases_error.is_some() {
+                                continue;
+                            }
+                            r.contains = known(&r.id);
+                            if r.contains.is_none() && compares < MAX_COMPARES {
+                                compares += 1;
+                                match self.forge.contains(repo, &merge_sha, &r.tag).await {
+                                    Ok(c) => r.contains = c,
+                                    Err(e) => {
+                                        log_failure(&format!("compare #{n} with {}", r.tag), &e);
+                                        view.releases_error = Some(e.class().to_string());
+                                    }
+                                }
+                            }
+                            found = r.contains == Some(true);
                         }
-                        r.contains = known(&r.id);
-                        if r.contains.is_none() && compares < MAX_COMPARES {
-                            compares += 1;
-                            r.contains = self
-                                .forge
-                                .contains(repo, &merge_sha, &r.tag)
-                                .await
-                                .map_err(ItemError::Observe)?;
-                        }
-                        found = r.contains == Some(true);
+                        view.releases = Some(rows);
                     }
-                    view.releases = Some(rows);
                 }
             }
             if deploys_on {
@@ -452,29 +457,42 @@ impl Observer {
                         .forge
                         .deployments(repo, Some(env.as_str()).filter(|e| !e.is_empty()))
                         .await
-                        .map_err(ItemError::Observe)?;
+                        .map_err(|e| {
+                            log_failure("deployments", &e);
+                            e.class()
+                        });
                     deploys.insert(env.clone(), got);
                 }
-                if let Some(all) = deploys[&env].clone() {
-                    let mut rows = all;
-                    let mut found = false;
-                    for dep in rows.iter_mut() {
-                        let after = merged_at.is_none_or(|m| dep.created_at >= m);
-                        if dep.state != DeployState::Success || !after || found {
-                            continue;
+                match deploys[&env].clone() {
+                    Err(class) => view.deployments_error = Some(class.to_string()),
+                    Ok(None) => {}
+                    Ok(Some(all)) => {
+                        let mut rows = all;
+                        let mut found = false;
+                        for dep in rows.iter_mut() {
+                            let after = merged_at.is_none_or(|m| dep.created_at >= m);
+                            if dep.state != DeployState::Success
+                                || !after
+                                || found
+                                || view.deployments_error.is_some()
+                            {
+                                continue;
+                            }
+                            dep.contains = known(&dep.id);
+                            if dep.contains.is_none() && compares < MAX_COMPARES {
+                                compares += 1;
+                                match self.forge.contains(repo, &merge_sha, &dep.sha).await {
+                                    Ok(c) => dep.contains = c,
+                                    Err(e) => {
+                                        log_failure(&format!("compare #{n} with {}", dep.id), &e);
+                                        view.deployments_error = Some(e.class().to_string());
+                                    }
+                                }
+                            }
+                            found = dep.contains == Some(true);
                         }
-                        dep.contains = known(&dep.id);
-                        if dep.contains.is_none() && compares < MAX_COMPARES {
-                            compares += 1;
-                            dep.contains = self
-                                .forge
-                                .contains(repo, &merge_sha, &dep.sha)
-                                .await
-                                .map_err(ItemError::Observe)?;
-                        }
-                        found = dep.contains == Some(true);
+                        view.deployments = Some(rows);
                     }
-                    view.deployments = Some(rows);
                 }
             }
             snap.delivery = Some(view);
@@ -483,7 +501,7 @@ impl Observer {
                 None => out.push(snap),
             }
         }
-        Ok(out)
+        out
     }
 
     async fn run_and_finish(&self, work: EngineWork, reconcile: time::Duration) -> bool {

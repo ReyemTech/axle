@@ -827,7 +827,10 @@ the poller's list (done, or at its last stage), so a quick poller action is stil
 
 For `release_stage` and `deploy_stage` the engine reads, per repository and pass, one release
 (or tag) list, one deployment list (and up to 5 deployment statuses) and at most 10 compares,
-and keeps what it learned on the merged PR's snapshot. A rule whose condition holds but whose
+and keeps what it learned on the merged PR's snapshot. Releases and deployments fail
+separately: when one cannot be read (a token without the Deployments permission, a limit),
+the other is still kept and used, and that rule skips with "deployments unreadable:
+missing_permission" (or the class that failed) until a read works. A rule whose condition holds but whose
 effect is already there (the PR already targets the base, the task is already done or at the
 stage) records a skip that says so ("already …"), and that counts as a match for the poller's
 action; when its condition does not hold it skips with the reason, so a poller action the

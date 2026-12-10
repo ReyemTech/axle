@@ -66,8 +66,17 @@ pub fn release_rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
             ctx.delivery.release_source.as_str()
         ));
     }
+    // A failed read keeps what it read before the failure; only a found containment is
+    // acted on, any other answer waits for a read that works.
+    let unreadable = s
+        .delivery
+        .as_ref()
+        .and_then(|d| d.releases_error.as_deref())
+        .map(|class| format!("releases unreadable: {class}"));
     let Some(releases) = s.delivery.as_ref().and_then(|d| d.releases.as_ref()) else {
-        return skip("the releases have not been read for this PR yet".into());
+        return skip(
+            unreadable.unwrap_or_else(|| "the releases have not been read for this PR yet".into()),
+        );
     };
     let eligible: Vec<_> = releases
         .iter()
@@ -98,6 +107,7 @@ pub fn release_rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
                 release: r.id.clone(),
             },
         }),
+        None if unreadable.is_some() => skip(unreadable.unwrap_or_default()),
         None => {
             let open = eligible.iter().filter(|r| r.contains.is_none()).count();
             if open > 0 {
@@ -132,8 +142,18 @@ pub fn deploy_rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
             ctx.delivery.deploy_source.as_str()
         ));
     }
+    // A failed read keeps what it read before the failure; only a found containment is
+    // acted on, any other answer waits for a read that works.
+    let unreadable = s
+        .delivery
+        .as_ref()
+        .and_then(|d| d.deployments_error.as_deref())
+        .map(|class| format!("deployments unreadable: {class}"));
     let Some(deployments) = s.delivery.as_ref().and_then(|d| d.deployments.as_ref()) else {
-        return skip("the deployments have not been read for this PR yet".into());
+        return skip(
+            unreadable
+                .unwrap_or_else(|| "the deployments have not been read for this PR yet".into()),
+        );
     };
     let want = ctx.delivery.required_environment.trim();
     let env_ok = |e: &str| want.is_empty() || e.eq_ignore_ascii_case(want);
@@ -172,6 +192,7 @@ pub fn deploy_rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
                 deployment: d.id.clone(),
             },
         }),
+        None if unreadable.is_some() => skip(unreadable.unwrap_or_default()),
         None => {
             let open = candidates.iter().filter(|d| d.contains.is_none()).count();
             if open > 0 {
@@ -273,6 +294,8 @@ mod tests {
             read_at: datetime!(2026-12-09 12:00 UTC),
             releases: Some(releases),
             deployments: Some(deployments),
+            releases_error: None,
+            deployments_error: None,
         });
         s
     }
@@ -366,6 +389,39 @@ mod tests {
             release_rule(&unread, &at(DeliveryStage::Merged, &d)).reason(),
             "the releases have not been read for this PR yet"
         );
+    }
+
+    #[test]
+    fn unreadable_source_skips_with_its_class() {
+        let d = delivery();
+        let mut s = merged(vec![rel("v1.0.0", Some(true))], vec![]);
+        let view = s.delivery.as_mut().unwrap();
+        view.deployments = None;
+        view.deployments_error = Some("missing_permission".into());
+        assert!(matches!(
+            release_rule(&s, &at(DeliveryStage::Merged, &d)),
+            Decision::Act(_)
+        ));
+        assert_eq!(
+            deploy_rule(&s, &at(DeliveryStage::Released, &d)).reason(),
+            "deployments unreadable: missing_permission"
+        );
+        // A compare that failed part-way: what was found still acts, else it skips.
+        let mut s = merged(
+            vec![rel("v1.0.0", Some(false)), rel("v1.1.0", None)],
+            vec![],
+        );
+        s.delivery.as_mut().unwrap().releases_error = Some("rate_limited".into());
+        assert_eq!(
+            release_rule(&s, &at(DeliveryStage::Merged, &d)).reason(),
+            "releases unreadable: rate_limited"
+        );
+        let mut s = merged(vec![rel("v1.0.0", Some(true)), rel("v1.1.0", None)], vec![]);
+        s.delivery.as_mut().unwrap().releases_error = Some("rate_limited".into());
+        assert!(matches!(
+            release_rule(&s, &at(DeliveryStage::Merged, &d)),
+            Decision::Act(_)
+        ));
     }
 
     #[test]
