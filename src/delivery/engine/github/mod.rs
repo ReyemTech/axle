@@ -11,7 +11,7 @@ use serde_json::json;
 use super::forge::{
     Capabilities, Forge, KnownHead, KnownHeads, ObserveError, ReleaseList, RepoObservation,
 };
-use super::model::{DeploymentSeen, ForgeKind, ForgeRepo, PrSnapshot, ReleaseSeen};
+use super::model::{DeployState, DeploymentSeen, ForgeKind, ForgeRepo, PrSnapshot, ReleaseSeen};
 use crate::clock::Clock;
 use crate::delivery::github::api::PrFile;
 use crate::delivery::github::credentials::GithubCredentials;
@@ -39,6 +39,9 @@ pub struct GithubForgeOptions {
     pub budget_percent: Option<u8>,
 }
 
+/// A settled deployment status and its URL.
+type SettledDeploy = (DeployState, Option<String>);
+
 /// The GitHub adapter. Each repository is read with the credential its provider resolves
 /// for it (an App installation, a stored or env token); the transport keeps one lane of
 /// permits, backoff and budget per credential.
@@ -50,6 +53,12 @@ pub struct GithubForge {
     /// from, after a pass stopped at the page cap. In memory: a restart only restarts the
     /// rotation.
     cursors: Mutex<HashMap<String, String>>,
+    /// Settled deployment statuses (success, or failed for good), keyed by the lowercased
+    /// repository path and the deployment id: a settled status is not read again. In memory.
+    deploy_states: Mutex<HashMap<(String, i64), SettledDeploy>>,
+    /// Per lowercased repository path, the deployment whose status was read last: the next
+    /// read goes on after it, so deployments past the per-read cap are reached in turn.
+    deploy_cursors: Mutex<HashMap<String, i64>>,
 }
 
 impl GithubForge {
@@ -72,6 +81,8 @@ impl GithubForge {
             host,
             clock,
             cursors: Mutex::new(HashMap::new()),
+            deploy_states: Mutex::new(HashMap::new()),
+            deploy_cursors: Mutex::new(HashMap::new()),
         }
     }
 

@@ -1486,3 +1486,78 @@ async fn releases_tags_deployments_and_compare() {
     assert_eq!(f.contains(&r, "m1", "gone").await.unwrap(), Some(false));
     assert_eq!(f.contains(&r, "m1", "../x").await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn deployment_statuses_rotate_past_the_cap_to_an_older_success() {
+    use axle::delivery::engine::model::DeployState;
+    // Seven production deployments, newest first: the five newest stay in progress, the
+    // oldest succeeded. Five statuses are read per read; the next read goes on after the
+    // last one read, so the old success is reached, and a settled status is not read again.
+    let stub = GithubStub::start().await;
+    let list: Vec<_> = (1..=7)
+        .rev()
+        .map(|id| {
+            json!({ "id": id, "sha": format!("d{id}"), "environment": "production",
+                    "created_at": format!("2026-12-09T1{id}:00:00Z") })
+        })
+        .collect();
+    stub.on(
+        "GET",
+        "/repos/acme/web/deployments?per_page=30",
+        vec![StubResponse::ok(json!(list))],
+    );
+    for id in 2..=7 {
+        stub.on(
+            "GET",
+            &format!("/repos/acme/web/deployments/{id}/statuses?per_page=1"),
+            vec![StubResponse::ok(json!([{ "state": "in_progress" }]))],
+        );
+    }
+    stub.on(
+        "GET",
+        "/repos/acme/web/deployments/1/statuses?per_page=1",
+        vec![StubResponse::ok(json!([
+            { "state": "success", "environment_url": "https://web.example", "target_url": null }
+        ]))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let r = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: "github.com".into(),
+        path: "acme/web".into(),
+    };
+    let status_reads = |stub: &GithubStub| {
+        stub.paths()
+            .into_iter()
+            .filter(|p| p.contains("/statuses"))
+            .collect::<Vec<_>>()
+    };
+    let first = f.deployments(&r, None).await.unwrap().unwrap();
+    assert_eq!(first.len(), 7);
+    assert!(first.iter().all(|d| d.state == DeployState::Pending));
+    assert_eq!(status_reads(&stub).len(), 5);
+    let second = f.deployments(&r, None).await.unwrap().unwrap();
+    let old = second.iter().find(|d| d.id == "deployment:1").unwrap();
+    assert_eq!(old.state, DeployState::Success);
+    assert_eq!(old.url.as_deref(), Some("https://web.example"));
+    assert_eq!(status_reads(&stub).len(), 10);
+    // Settled: the success is not read again.
+    let _ = f.deployments(&r, None).await.unwrap().unwrap();
+    let reads = status_reads(&stub);
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|p| p.contains("/deployments/1/"))
+            .count(),
+        1,
+        "{reads:?}"
+    );
+    let third = f.deployments(&r, None).await.unwrap().unwrap();
+    assert_eq!(
+        third
+            .iter()
+            .find(|d| d.id == "deployment:1")
+            .map(|d| d.state),
+        Some(DeployState::Success)
+    );
+}

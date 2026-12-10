@@ -16,7 +16,8 @@ pub const RELEASES_PATH: &str = "releases?per_page=20";
 pub const TAGS_PATH: &str = "tags?per_page=50";
 /// Deployments read.
 pub const DEPLOYMENTS_PATH: &str = "deployments?per_page=30";
-/// Deployments whose latest status is read, newest first.
+/// Deployments whose latest status is read per read, newest first after the cursor
+/// (`GithubForge::deploy_cursors`); settled statuses are remembered and not read again.
 pub const MAX_DEPLOYMENT_STATUSES: usize = 5;
 
 #[derive(Deserialize)]
@@ -140,32 +141,75 @@ impl GithubForge {
             .transport
             .rest_get(&r, &format!("{base}{DEPLOYMENTS_PATH}"))
             .await?;
-        let mut out = Vec::new();
-        for d in rows
+        let repo_key = repo.path.to_ascii_lowercase();
+        // Newest first, as GitHub lists them.
+        let rows: Vec<Deployment> = rows
             .into_iter()
             .filter(|d| environment.is_none_or(|e| d.environment.eq_ignore_ascii_case(e)))
-            .take(MAX_DEPLOYMENT_STATUSES)
-        {
-            let (statuses, _): (Vec<Status>, _) = self
-                .transport
-                .rest_get(
-                    &r,
-                    &format!("{base}deployments/{}/statuses?per_page=1", d.id),
-                )
-                .await?;
-            let latest = statuses.into_iter().next();
+            .collect();
+        let settled = |id: i64| {
+            self.deploy_states
+                .lock()
+                .map(|m| m.get(&(repo_key.clone(), id)).cloned())
+                .unwrap_or_default()
+        };
+        // The deployments whose status is read now: at most `MAX_DEPLOYMENT_STATUSES` not
+        // yet settled, starting after the one read last, so a run of pending or failing
+        // newer deployments does not hide an older success for good.
+        let mut unsettled: Vec<i64> = rows
+            .iter()
+            .map(|d| d.id)
+            .filter(|id| settled(*id).is_none())
+            .collect();
+        let cursor = self
+            .deploy_cursors
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&repo_key).copied());
+        if let Some(i) = cursor.and_then(|c| unsettled.iter().position(|id| *id == c)) {
+            unsettled.rotate_left(i + 1);
+        }
+        unsettled.truncate(MAX_DEPLOYMENT_STATUSES);
+        let mut out = Vec::new();
+        for d in rows {
             let Some(created_at) = parse(Some(&d.created_at)) else {
                 continue;
+            };
+            let (state, url) = match settled(d.id) {
+                Some(known) => known,
+                None if unsettled.contains(&d.id) => {
+                    let (statuses, _): (Vec<Status>, _) = self
+                        .transport
+                        .rest_get(
+                            &r,
+                            &format!("{base}deployments/{}/statuses?per_page=1", d.id),
+                        )
+                        .await?;
+                    if let Ok(mut m) = self.deploy_cursors.lock() {
+                        m.insert(repo_key.clone(), d.id);
+                    }
+                    let latest = statuses.into_iter().next();
+                    let state = latest
+                        .as_ref()
+                        .map_or(DeployState::Pending, |s| deploy_state(&s.state));
+                    let url = latest.and_then(|s| s.environment_url.or(s.target_url));
+                    if state != DeployState::Pending
+                        && let Ok(mut m) = self.deploy_states.lock()
+                    {
+                        m.insert((repo_key.clone(), d.id), (state, url.clone()));
+                    }
+                    (state, url)
+                }
+                // Not read on this pass: a later pass reaches it.
+                None => (DeployState::Pending, None),
             };
             out.push(DeploymentSeen {
                 id: format!("deployment:{}", d.id),
                 environment: d.environment,
                 sha: d.sha,
                 created_at,
-                state: latest
-                    .as_ref()
-                    .map_or(DeployState::Pending, |s| deploy_state(&s.state)),
-                url: latest.and_then(|s| s.environment_url.or(s.target_url)),
+                state,
+                url,
                 contains: None,
             });
         }
