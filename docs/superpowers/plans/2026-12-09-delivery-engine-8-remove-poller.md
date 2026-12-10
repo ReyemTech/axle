@@ -75,11 +75,13 @@ rule runs on the engine … Then the old poller's code is removed"; delivery pla
 ## Calls (mine, for the owner to check)
 
 1. **`delivery.engine_rules` stays, for embedder rules only.** Built-in rules are always
-   `engine`; a stored `poller` or `shadow` for a built-in rule is accepted on read and shown
-   as ignored on the Engine page; saving a new value refuses `poller` (it names nothing).
+   `engine`; a stored entry for a built-in rule is accepted and shown as ignored on the
+   Engine page. `poller` is still accepted as a word (so existing settings keep loading) and
+   reads as `shadow`.
 2. **`AXL_ENGINE_RULES_FORCE_POLLER` is removed.** There is nothing to fall back to; a pause
    switch would leave tasks unowned and is not asked for. Set, it is ignored with a startup
-   warning.
+   warning (as is `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE`). `Cutover` is gone:
+   `owners::owner(settings, rule)` is a pure function.
 3. **`AXL_ENGINE_SHADOW` is removed**: the engine runs whenever a GitHub credential exists.
    Set, it is ignored with a startup warning.
 4. **No switch grace.** It covered a poller cycle mid-flight; there is none. Backfill still
@@ -96,7 +98,12 @@ rule runs on the engine … Then the old poller's code is removed"; delivery pla
 8. **Releases go through `apply_release` / `apply_deploy`** with delivery id
    `github:release:<id>:<task short id>` (one per task, so two tasks in one release are both
    applied), so versions, the signal log and deploy-by-version keep working.
-9. **Left in place for a future cleanup:** `github_etags` (poller ETag cache), the
+9. **UI merges record the PR row at once** (`apply_change`); the Merged stage and the merge
+   completion follow on the engine's next pass (the merge nudges it), since `stage_merged`
+   and `auto_complete` are engine rules now.
+10. **Order of a drain:** merged and closed snapshots are projected before open ones, so a
+   stacked child read in the same pass sees its parent's merge.
+11. **Left in place for a future cleanup:** `github_etags` (poller ETag cache), the
    `review_cursor`/`review_comment_cursor` columns, `engine_shadow_diffs` rows of built-in
    rules (pruned by retention).
 
@@ -113,6 +120,9 @@ rule runs on the engine … Then the old poller's code is removed"; delivery pla
    healthy (Task 4 test).
 
 ---
+
+Built in this order: Tasks 2–5 first (the engine took on each duty while the poller still
+existed), then Task 1 with Task 6 (the handle replaced `PollerHandle` when the poller went).
 
 ### Task 1: The engine handle
 
@@ -195,19 +205,22 @@ docs, Helm. Tests: delete the old poller test files only with the map below sati
 
 | Old test (file) | Behaviour | Engine test |
 |---|---|---|
-| `github_poller`: `pr_state_and_ci_read…`, `merge_into_default_moves_to_merged`, `merge_completes_at_last_stage`, `merge_during_review_recorded` | state, CI, Merged | `engine_project::projects_state_head_and_mergeable`, `ci_word_and_failing_since`; `engine_decide` stage_merged tests; `engine_ownership` |
+| `github_poller`: `pr_state_and_ci_read…`, `merge_into_default_moves_to_merged`, `merge_completes_at_last_stage`, `merge_during_review_recorded` | state, CI, Merged | `engine_project::projects_state_head_and_mergeable`, `ci_word_and_failing_since`; `engine_decide` stage_merged tests; `engine_ownership::release_stage_moves_by_the_engine` (Merged then Released) |
 | `merge_into_other_branch_stalls`, `closed_unmerged_stalls` | stall shown | `engine_project::projects_state_head_and_mergeable` (state rows feed `stack_stall`, unit-tested in `service::delivery::github`) |
-| `ci_failing_note_once_per_sha`, `ci_failing_wakes_*`, `passing_ci_does_not_wake` | CI note | `engine_cutover::engine_effect_ci_note_once`, `engine_decide` ci_note |
-| `review_comments_posted_once`, `review_activity_wakes_the_owner`, `own_review_replies_do_not_wake_the_owner` | findings note | `engine_cutover::engine_effect_findings_note`, `engine_decide` findings_note (author-opened threads excluded) |
+| `ci_failing_note_once_per_sha`, `ci_failing_wakes_*`, `passing_ci_does_not_wake` | CI note | `engine_effects::engine_effect_ci_note_once`, `engine_decide` ci_note |
+| `review_comments_posted_once`, `review_activity_wakes_the_owner`, `own_review_replies_do_not_wake_the_owner` | findings note | `engine_effects::engine_effect_findings_note`, `engine_decide` findings_note (author-opened threads excluded) |
 | `branch_match_links`, `title_match_links`, `two_matches_link_nothing`, `fallback_never_replaces_reported_link`, `candidates_come_back_after_a_restart` | fallback | Task 3 tests |
-| `rate_limit_pauses_until_reset`, `unauthorized_stops_and_retries`, `not_found_marks_no_access`, `token_never_logged` | health, backoff, secrets | `engine_observe::health_token_and_project_scopes`, `engine_github` transport limit tests, `engine_observe` error-class tests |
-| `nudge_puts_the_repo_first` | Recheck now | `engine_shadow` nudge tests; `handle::nudges_are_taken_once` |
+| `rate_limit_pauses_until_reset`, `unauthorized_stops_and_retries`, `not_found_marks_no_access`, `token_never_logged` | health, backoff, secrets | `engine_project::health_token_and_project_scopes`, `engine_github` transport limit tests, `engine_observe` error-class tests |
+| `nudge_puts_the_repo_first` | Recheck now | `engine_runner::nudge_enqueues_without_reconcile`; `handle::nudges_are_taken_once` |
 | `review_rounds_and_findings_are_counted…`, `older_findings_settle…`, `open_findings_are_refreshed…` | rounds, findings | `engine_project::review_state_rounds_and_codex_commits`, `findings_recorded_answered_outdated_and_gone` |
 | `pr_files_become_reservations…`, `a_merged_pr_ends_its_reservations`, `pr_files_follow_pages…`, `overlapping_open_prs…`, `pr_files_longer_than_one_cycle…` | reservations | `engine_project::files_once_per_head_with_renames`, `merge_ends_reservations`; `store_pr_reservations` (store, unchanged) |
 | ETag/cap/pagination mechanics (`cycle_respects_cap…`, `cap_follows_remaining_budget`, `not_modified_changes_nothing`, `deferred_work_advances…`, `*_pagination*`, `ci_refetch…`, `*_etags`, `review_pages_never_push…`, `cycle_once_*`) | poller internals | superseded: engine transport budget and GraphQL paging (`engine_github`, `engine_observe`) |
-| `github_auto_complete` (clean/receipt/head/threads/blocked/setting/reopen/merge completion/races) | auto-complete | `engine_decide` auto_complete tests, `engine_cutover::engine_effect_completes_and_reopens` |
-| `github_auto_complete` conflict tests | conflict episodes and note | `engine_project::conflict_episode_once_per_head`, `engine_cutover::engine_effect_conflict_note` |
-| `github_auto_complete` review-round tests | rounds | `engine_decide` review_round tests, `engine_cutover::engine_effect_review_request_uses_the_review_mark`, `engine_ownership::codex_review_comment_is_posted_to_github` |
-| `github_releases` | releases, tags, deployments, versions | `engine_decide` release/deploy tests, Task 5 tests, `engine_observe` release-read tests |
+| `github_auto_complete` (clean/receipt/head/threads/blocked/setting/reopen/merge completion/races) | auto-complete | `engine_decide` auto_complete tests, `engine_effects::engine_effect_completes_and_reopens` |
+| `github_auto_complete` conflict tests | conflict episodes and note | `engine_project::conflict_episode_once_per_head`, `engine_effects::engine_effect_conflict_note` |
+| `github_auto_complete` review-round tests | rounds | `engine_decide` review_round tests, `engine_effects::engine_effect_review_request_uses_the_review_mark`, `engine_ownership::codex_review_comment_is_posted_to_github` |
+| `github_releases` | releases, tags, deployments, versions | `release_stage` unit tests (incl. carry and other-environment note), `engine_release_effects::{two_tasks_in_one_release_both_move, released_task_carried_into_a_later_version, deploy_moves_and_another_environment_is_noted}`, `engine_ownership::{release_stage_moves_by_the_engine, deploy_stage_moves_by_the_engine}`, `engine_observe` release-read tests; `release_follows_the_merge_into_the_default_branch` → the observer compares the task's recorded Merged commit (`InFlight::merged_sha`) |
 | `github_stacked_merges` | followers, stalls | `engine_decide` stage_merged/auto_complete landing tests |
-| `github_pr_stack_follow` | stacks, retarget, fallback child | `engine_decide` stack tests, Task 3/4 tests, `engine_ownership::stack_retarget_is_sent_once_by_the_engine` |
+| `github_pr_stack_follow` | stacks, retarget, fallback child | `engine_decide` stack tests, `engine_project::{fallback_link_then_projects, cross_task_stack_parent_set_and_cleared, force_pushed_parent_notes_the_leaf_once, fast_forward_parent_is_quiet, github_retargeted_child_is_told_once}`, `restack::guidance_names_merge_commits_or_squash`, `engine_ownership::stack_retarget_is_sent_once_by_the_engine` |
+| `engine_cutover` (DE 7/8: `poller_skips_*`) | the poller skipping engine-owned rules | removed with the poller; ownership is `engine_live::executor_per_rule_owners` |
+| `github_contain` | the poller's release containment planner | removed with the poller; containment is `Forge::contains` (`engine_github`, `engine_observe`) |
+| `metrics::a_poller_cycle_counts_requests_and_304s` | request metrics, tick timing | `metrics::github_reads_count_requests_and_304s_and_the_engine_tick_is_timed` |

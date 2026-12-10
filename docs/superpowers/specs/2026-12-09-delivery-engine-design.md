@@ -547,6 +547,21 @@ Steps 5–6 can run in parallel with 3–4.
   `sent` ledger rows for what the poller already did) before acting.
 - The plan lists the calls (`docs/superpowers/plans/2026-12-09-delivery-engine-7-cutover.md`).
 
+## Built in DE 8/8 (notes)
+
+- **The old poller is removed;** the engine runs whenever a GitHub credential is configured
+  (`AXL_ENGINE_SHADOW`, `AXL_ENGINE_RULES_FORCE_POLLER` and `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE`
+  are no longer read). Every built-in rule is on the engine; `delivery.engine_rules` only
+  moves an embedder's rule from `shadow` to `engine`.
+- **The projector** (`delivery::engine::project`) writes Axle's own rows from each stored
+  snapshot (PR state, conflict episodes, CI, file reservations, review state, rounds and
+  findings, stack parents, the fallback match, source health) and the two notes that need the
+  row's previous state (restack after a force-push; GitHub retargeted a stacked PR).
+- **Releases and deployments** go through the signal service (`apply_release`,
+  `apply_deploy`), so versions record their tasks and deploy-by-version keeps working.
+- The plan has the full duty inventory and the test map
+  (`docs/superpowers/plans/2026-12-09-delivery-engine-8-remove-poller.md`).
+
 ## Left to the builder
 
 - The exact GraphQL query shape, page sizes and the point-cost budget.

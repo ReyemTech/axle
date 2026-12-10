@@ -1067,7 +1067,7 @@ Subagent delegations that were still running arrive as `lost`, since their subag
 ran against the old server; their history is kept.
 
 **What does not move:** pending one-time codes and device logins (create new ones), generic
-deploy webhook secrets (rotate each hook on the new server), the GitHub poller's cache and
+deploy webhook secrets (rotate each hook on the new server), the delivery engine's GitHub cache and
 health (rebuilt on its next pass), the admin secret, UI sessions and the GitHub token (set
 them on the new server). `axl move` is a migration, not a backup: see
 [back up and restore](deploy/backup.md).

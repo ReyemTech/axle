@@ -3,7 +3,7 @@
 <section aria-labelledby="engine-shadow">
   <div class="section-head">
     <h2 id="engine-shadow" class="section-title">Shadow comparison</h2>
-    <span class="muted">The engine's decision and what the GitHub poller did, per pull request, head and rule{% if s.capped %} (the latest {{ s.rows.len() }}){% endif %}</span>
+    <span class="muted">The engine's decision for rules recorded in shadow, and what was seen, per pull request, head and rule (rows from before the old poller was removed stay until they are pruned){% if s.capped %} (the latest {{ s.rows.len() }}){% endif %}</span>
   </div>
   <dl class="counters">
     <div class="counter" data-counter="match"><dt class="label">Match</dt><dd class="value">{{ s.counts.matches }}</dd></div>
@@ -27,7 +27,7 @@
           <th scope="col">Rule</th>
           <th scope="col">Verdict</th>
           <th scope="col">Engine</th>
-          <th scope="col">Old poller</th>
+          <th scope="col">Other side</th>
         </tr>
       </thead>
       <tbody>

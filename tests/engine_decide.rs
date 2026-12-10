@@ -11,10 +11,10 @@ use axle::clock::TestClock;
 use axle::delivery::engine::compare::SHADOW_WINDOW;
 use axle::delivery::engine::decide::{Action, ActionKind, Decision, RuleId};
 use axle::delivery::engine::execute::{Executor, PrDecisions};
+use axle::delivery::engine::log::LogSink;
 use axle::delivery::engine::model::PrSnapshot;
 use axle::delivery::engine::review::Codex;
 use axle::delivery::engine::rules::RulePass;
-use axle::delivery::github::poller::LogSink;
 use axle::domain::{
     Actor, Address, DeliveryStage, Importance, Message, MessageId, MessageKind, SessionId, TaskId,
 };

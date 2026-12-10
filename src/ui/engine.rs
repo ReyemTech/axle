@@ -1,8 +1,8 @@
 //! The Engine page (`/ui/engine`): whether the delivery engine runs and how it is doing
-//! (Health), what it decided (Activity) and how its decisions compare with the GitHub
-//! poller's (Shadow). Read-only. Each tab is one entry of [`ENGINE_TABS`]; the page reads
-//! `state.store`, which is bound to the viewer's scope, and `state.engine`, this process's
-//! runtime for that scope.
+//! (Health), what it decided and did (Activity) and, for rules recorded in shadow, how their
+//! decisions compare (Shadow). Read-only. Each tab is one entry of [`ENGINE_TABS`]; the page
+//! reads `state.store`, which is bound to the viewer's scope, and `state.engine`, this
+//! process's runtime for that scope.
 
 use super::components::{Nav, PickerOptions, Shell};
 use askama::Template;
@@ -117,9 +117,9 @@ impl RuleOption {
 pub(super) struct OwnerRow {
     id: &'static str,
     label: &'static str,
-    /// `poller`, `shadow` or `engine`.
+    /// `shadow` or `engine`.
     word: &'static str,
-    /// The owner in words (`Engine acts, poller skips`).
+    /// The owner in words (`Engine acts`).
     text: &'static str,
     why: String,
 }
@@ -148,8 +148,6 @@ struct EnginePage {
     health: Option<(String, &'static str)>,
     owners: Vec<OwnerRow>,
     overrides: Vec<OwnerOverride>,
-    /// The kill switch is on.
-    forced: bool,
 }
 
 impl EnginePage {
@@ -246,7 +244,6 @@ async fn page(
         health,
         owners,
         overrides,
-        forced: state.delivery.cutover().force_poller(),
     })
 }
 
@@ -256,19 +253,19 @@ async fn owners(
     state: &AppState,
     defaults: &crate::settings::Effective,
 ) -> UiResult<(Vec<OwnerRow>, Vec<OwnerOverride>)> {
-    let cutover = state.delivery.cutover();
+    use crate::delivery::engine::owners::{owner, why};
     let rows = state
         .engine_rules
         .rules()
         .iter()
         .map(|r| {
-            let o = cutover.owner(defaults, r.id());
+            let o = owner(defaults, r.id());
             OwnerRow {
                 id: r.id(),
                 label: r.label(),
                 word: o.as_str(),
                 text: o.label(),
-                why: cutover.why(defaults, r.id()),
+                why: why(defaults, r.id()),
             }
         })
         .collect();
@@ -292,7 +289,7 @@ async fn owners(
             overrides.push(OwnerOverride {
                 project: p.display_name.clone(),
                 rules: if rules.is_empty() {
-                    "every rule on the poller".into()
+                    "no rule set".into()
                 } else {
                     rules
                 },
@@ -435,35 +432,11 @@ async fn health_panel_html(state: &AppState, window: HealthWindow) -> UiResult<S
         state.clock.now(),
     )
     .await;
-    let acting = if h.mode == EngineMode::Running {
-        engine_acts(state).await
-    } else {
-        Some(false)
-    };
     let app_settings = state.app_drift.summary().map(|(_, missing)| match missing {
         0 => "in sync".to_string(),
         n => format!("{n} missing (run axl github app sync)"),
     });
-    Ok(HealthPanel {
-        h,
-        acting,
-        app_settings,
-    }
-    .render()?)
-}
-
-/// Whether the engine acts for any rule: one set to engine in the owner's defaults or in a
-/// project's own value, unless the kill switch is on. `None`: the settings could not be read.
-async fn engine_acts(state: &AppState) -> Option<bool> {
-    if state.delivery.cutover().force_poller() {
-        return Some(false);
-    }
-    let defaults = settings::effective_or_defaults(&*state.store, None).await;
-    let (rows, overrides) = owners(state, &defaults).await.ok()?;
-    Some(
-        rows.iter().any(|r| r.word == "engine")
-            || overrides.iter().any(|o| o.rules.contains("=engine")),
-    )
+    Ok(HealthPanel { h, app_settings }.render()?)
 }
 
 /// The Health tab's panel. Figures from memory (start, reconcile, budget) say "this
@@ -472,8 +445,6 @@ async fn engine_acts(state: &AppState) -> Option<bool> {
 #[template(path = "_engine_health.html")]
 struct HealthPanel {
     h: EngineHealth,
-    /// While it runs: whether it acts for any rule (`None`: unknown).
-    acting: Option<bool>,
     /// The GitHub App's settings against the manifest (`service::github_app_sync`): "in
     /// sync" or "N missing"; `None` before the server checked an App.
     app_settings: Option<String>,
@@ -542,21 +513,17 @@ impl HealthPanel {
         self.h.mode == EngineMode::Running
     }
 
-    /// Off, or on and not running here, with nothing stored: only the status and how to
-    /// turn it on.
+    /// Off, or not running here, with nothing stored: only the status and how to turn it
+    /// on.
     fn bare(&self) -> bool {
         !self.running() && !self.h.has_stored()
     }
 
     fn mode_text(&self) -> String {
         match &self.h.mode {
-            EngineMode::Off => "off".into(),
-            EngineMode::NotRunning { reason } => format!("on, not running: {reason}"),
-            EngineMode::Running => match self.acting {
-                Some(false) => "shadow · reading only".into(),
-                Some(true) => "running · acts for the rules set to engine, records the rest".into(),
-                None => "running (rule owners unavailable)".into(),
-            },
+            EngineMode::Off => "off: no GitHub credential".into(),
+            EngineMode::NotRunning { reason } => format!("not running: {reason}"),
+            EngineMode::Running => "running · acts for every delivery rule".into(),
         }
     }
 

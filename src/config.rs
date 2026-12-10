@@ -54,11 +54,6 @@ pub enum ConfigError {
     #[error("AXL_ENGINE_RECONCILE_SECS must be a whole number of seconds, at least 60, got {0:?}")]
     EngineReconcileSecs(String),
     #[error(
-        "AXL_GITHUB_MAX_REQUESTS_PER_CYCLE must be a whole number from 2 to 100 (one CI read \
-         is two requests), got {0:?}"
-    )]
-    GithubMaxRequests(String),
-    #[error(
         "AXL_GITHUB_API_URL must be an https address (http only for a loopback host), with no \
          user, query or fragment, got {0:?}"
     )]
@@ -356,17 +351,16 @@ pub struct ServerConfig {
     pub trusted_proxy_header: Option<String>,
     /// Price overrides merged over the built-in table (`AXL_PRICES_FILE`; blank = none).
     pub prices_file: Option<std::path::PathBuf>,
+    /// Variables earlier releases read and this one ignores (set, they are named in a
+    /// startup warning): `AXL_ENGINE_SHADOW`, `AXL_ENGINE_RULES_FORCE_POLLER`,
+    /// `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE` (DE 8/8 removed the old GitHub poller).
+    pub retired_env: Vec<&'static str>,
     /// The GitHub delivery source (`AXL_GITHUB_*`).
     pub github: crate::delivery::github::GithubConfig,
-    /// AXL_ENGINE_SHADOW (default false): run the delivery engine in shadow (reads only).
-    pub engine_shadow: bool,
     /// AXL_ENGINE_RECONCILE_SECS (default 600, at least 60).
     pub engine_reconcile: std::time::Duration,
     /// AXL_ENGINE_LOG_RETENTION_DAYS (default 30; 0 keeps forever).
     pub engine_log_retention_days: u32,
-    /// AXL_ENGINE_RULES_FORCE_POLLER (default false): the emergency kill switch that hands
-    /// every delivery rule back to the old poller, whatever `delivery.engine_rules` says.
-    pub engine_rules_force_poller: bool,
     /// The key that seals delivery webhook secrets (`AXL_SECRET_KEY`); webhooks are off
     /// without it.
     pub secret_key: Option<crate::delivery::seal::SecretKey>,
@@ -572,8 +566,15 @@ impl ServerConfig {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from),
+            retired_env: [
+                "AXL_ENGINE_SHADOW",
+                "AXL_ENGINE_RULES_FORCE_POLLER",
+                "AXL_GITHUB_MAX_REQUESTS_PER_CYCLE",
+            ]
+            .into_iter()
+            .filter(|name| get(name).is_some())
+            .collect(),
             github: crate::delivery::github::GithubConfig::from_lookup(&get)?,
-            engine_shadow: boolean(&get, "AXL_ENGINE_SHADOW", false)?,
             engine_reconcile: match get("AXL_ENGINE_RECONCILE_SECS") {
                 None => std::time::Duration::from_secs(600),
                 Some(raw) => match raw.trim().parse::<u64>() {
@@ -582,7 +583,6 @@ impl ServerConfig {
                 },
             },
             engine_log_retention_days: non_negative(&get, "AXL_ENGINE_LOG_RETENTION_DAYS", 30)?,
-            engine_rules_force_poller: boolean(&get, "AXL_ENGINE_RULES_FORCE_POLLER", false)?,
             secret_key: match get("AXL_SECRET_KEY") {
                 Some(raw) if !raw.trim().is_empty() => {
                     Some(crate::delivery::seal::SecretKey::from_base64(&raw)?)
@@ -788,10 +788,9 @@ mod tests {
             ("AXL_ADMIN_SECRET", "s3cret-s3cret-s3cret"),
         ]))
         .unwrap();
-        assert!(!c.engine_shadow);
         assert_eq!(c.engine_reconcile, std::time::Duration::from_secs(600));
         assert_eq!(c.engine_log_retention_days, 30);
-        assert!(!c.engine_rules_force_poller);
+        assert!(c.retired_env.is_empty());
     }
 
     #[test]
@@ -805,23 +804,23 @@ mod tests {
             ServerConfig::from_lookup(lookup(&vars))
         };
         let c = with(&[
-            ("AXL_ENGINE_SHADOW", "true"),
             ("AXL_ENGINE_RECONCILE_SECS", "120"),
             ("AXL_ENGINE_LOG_RETENTION_DAYS", "0"),
-            ("AXL_ENGINE_RULES_FORCE_POLLER", "1"),
         ])
         .unwrap();
-        assert!(c.engine_rules_force_poller);
-        assert!(c.engine_shadow);
         assert_eq!(c.engine_reconcile, std::time::Duration::from_secs(120));
         assert_eq!(c.engine_log_retention_days, 0);
+        let c = with(&[
+            ("AXL_ENGINE_SHADOW", "true"),
+            ("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "1"),
+        ])
+        .unwrap();
+        assert_eq!(
+            c.retired_env,
+            vec!["AXL_ENGINE_SHADOW", "AXL_GITHUB_MAX_REQUESTS_PER_CYCLE"]
+        );
         let e = with(&[("AXL_ENGINE_RECONCILE_SECS", "59")]).unwrap_err();
         assert!(matches!(e, ConfigError::EngineReconcileSecs(_)), "{e}");
-        let e = with(&[("AXL_ENGINE_SHADOW", "yes")]).unwrap_err();
-        assert!(
-            matches!(e, ConfigError::BadBool("AXL_ENGINE_SHADOW", _)),
-            "{e}"
-        );
     }
 
     #[test]

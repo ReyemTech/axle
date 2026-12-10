@@ -12,11 +12,11 @@ use axle::clock::TestClock;
 use axle::delivery::engine::forge::{
     Capabilities, KnownHead, KnownHeads, ReleaseList, RepoObservation,
 };
+use axle::delivery::engine::log::LogSink;
 use axle::delivery::engine::model::*;
 use axle::delivery::engine::observe::Observer;
 use axle::delivery::engine::queue::{enqueue_nudge, enqueue_reconcile};
 use axle::delivery::engine::{Forge, ObserveError};
-use axle::delivery::github::poller::LogSink;
 use axle::domain::{DeliveryStage, ProjectDelivery, SessionId};
 use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService};

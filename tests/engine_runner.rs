@@ -1,4 +1,5 @@
-//! The shadow engine against the GitHub stub: it reads, stores snapshots and nothing else.
+//! The delivery engine's loop against the GitHub stub: it runs whenever a GitHub credential
+//! is configured, observes, projects into Axle's rows and runs the rules.
 
 #[allow(unused_macros)]
 mod common;
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use axle::clock::TestClock;
 use axle::config::ServerConfig;
 use axle::delivery::engine::model::{ForgeKind, ForgeRepo};
-use axle::delivery::engine::shadow::{MIN_WAKE, ShadowEngine};
+use axle::delivery::engine::runner::{Engine, MIN_WAKE};
 use axle::delivery::links::RepoRef;
 use axle::domain::{DeliveryStage, SessionId};
 use axle::http::AppState;
@@ -152,14 +153,17 @@ async fn counts(raw: &common::RawDb) -> Vec<i64> {
 }
 
 #[tokio::test]
-async fn shadow_off_by_default() {
+async fn engine_runs_whenever_github_is_configured() {
     let f = fx(&[], &["acme/web"]).await;
-    assert!(ShadowEngine::from_state(&f.state).is_none());
+    assert!(Engine::from_state(&f.state).is_some());
+    let mut off = f.state.clone();
+    off.github = None;
+    assert!(Engine::from_state(&off).is_none());
 }
 
 #[tokio::test]
-async fn shadow_tick_writes_only_snapshots() {
-    let f = fx(&[("AXL_ENGINE_SHADOW", "true")], &["acme/web"]).await;
+async fn engine_tick_observes_projects_and_decides() {
+    let f = fx(&[], &["acme/web"]).await;
     f.stub
         .on("POST", "/graphql", vec![page(vec![gql_pr(7)], 4999)]);
     f.stub.get(
@@ -174,11 +178,15 @@ async fn shadow_tick_writes_only_snapshots() {
             json!({"head": {"sha": "aaa"}, "base": {"ref": "main"}}),
         )],
     );
-    let engine = ShadowEngine::from_state(&f.state).expect("shadow on");
+    f.stub.get(
+        "/repos/acme/web/pulls?state=all&sort=updated&direction=desc&per_page=50",
+        vec![StubResponse::ok(json!([]))],
+    );
+    let engine = Engine::from_state(&f.state).expect("engine on");
     let before = counts(&f.raw).await;
     let r = engine.tick_once(true).await;
     assert_eq!((r.enqueued, r.finished, r.failed), (1, 1, 0));
-    // The linked PR #7 went through the rules: one decision per rule, recorded only.
+    // The linked PR #7 went through the rules: one decision per rule.
     assert_eq!(r.decided, 1);
     assert_eq!(f.raw.count("SELECT count(*) FROM engine_actions").await, 9);
     assert!(
@@ -193,10 +201,30 @@ async fn shadow_tick_writes_only_snapshots() {
         let ok = (r.method == "POST" && r.path_and_query.starts_with("/graphql"))
             || (r.method == "GET"
                 && (r.path_and_query.contains("/pulls/7/files")
-                    || r.path_and_query == "/repos/acme/web/pulls/7"));
+                    || r.path_and_query == "/repos/acme/web/pulls/7"
+                    || r.path_and_query.contains("/pulls?state=all")));
         assert!(ok, "unexpected request {} {}", r.method, r.path_and_query);
     }
-    assert_eq!(counts(&f.raw).await, before);
+    // The projector wrote the PR row from the snapshot.
+    let row = f
+        .store
+        .delivery_in_flight()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|x| x.pr.number == Some(7))
+        .unwrap();
+    assert_eq!(row.pr.head_sha.as_deref(), Some("aaa"));
+    assert_eq!(row.pr.mergeable.as_deref(), Some("clean"));
+    // Nothing was due on a clean open PR: no note and no mark; the only event is the
+    // projector's record of the PR's changed files.
+    let after = counts(&f.raw).await;
+    assert_eq!((after[1], after[2]), (before[1], before[2]));
+    let kinds = f
+        .raw
+        .count("SELECT count(*) FROM task_events WHERE kind <> 'pr_paths'")
+        .await;
+    assert_eq!(kinds, before[0], "only a pr_paths event is new");
     let work = f
         .store
         .engine_work(
@@ -214,7 +242,7 @@ async fn shadow_tick_writes_only_snapshots() {
 
 #[tokio::test]
 async fn nudge_enqueues_without_reconcile() {
-    let f = fx(&[("AXL_ENGINE_SHADOW", "true")], &["acme/web"]).await;
+    let f = fx(&[], &["acme/web"]).await;
     // PR 7 is open, so no one-by-one read of the linked PR follows the repo read.
     f.stub
         .on("POST", "/graphql", vec![page(vec![gql_pr(7)], 4999)]);
@@ -228,7 +256,7 @@ async fn nudge_enqueues_without_reconcile() {
             json!({"head": {"sha": "aaa"}, "base": {"ref": "main"}}),
         )],
     );
-    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    let engine = Engine::from_state(&f.state).unwrap();
     let posts = |f: &Fx| {
         f.stub
             .requests()
@@ -237,7 +265,7 @@ async fn nudge_enqueues_without_reconcile() {
             .count()
     };
     f.state
-        .poller
+        .engine_handle
         .as_ref()
         .unwrap()
         .nudge(RepoRef::parse("acme/web").unwrap());
@@ -248,14 +276,10 @@ async fn nudge_enqueues_without_reconcile() {
 }
 
 #[tokio::test]
-async fn shadow_respects_budget_share() {
-    let f = fx(
-        &[("AXL_ENGINE_SHADOW", "true")],
-        &["acme/web", "acme/api", "acme/cli"],
-    )
-    .await;
+async fn engine_respects_budget_share() {
+    let f = fx(&[], &["acme/web", "acme/api", "acme/cli"]).await;
     f.stub.on("POST", "/graphql", vec![page(vec![], 10)]);
-    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    let engine = Engine::from_state(&f.state).unwrap();
     let r = engine.tick_once(true).await;
     assert_eq!((r.enqueued, r.finished, r.failed), (3, 2, 1));
     let mut capped = 0;
@@ -281,7 +305,7 @@ async fn shadow_respects_budget_share() {
 
 #[tokio::test]
 async fn prune_once_uses_retention() {
-    let f = fx(&[("AXL_ENGINE_SHADOW", "true")], &["acme/web"]).await;
+    let f = fx(&[], &["acme/web"]).await;
     f.stub
         .on("POST", "/graphql", vec![page(vec![gql_pr(7)], 4999)]);
     f.stub.get(
@@ -294,7 +318,7 @@ async fn prune_once_uses_retention() {
             json!({"head": {"sha": "aaa"}, "base": {"ref": "main"}}),
         )],
     );
-    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    let engine = Engine::from_state(&f.state).unwrap();
     engine.tick_once(true).await;
     assert_eq!(engine.prune_once().await.unwrap().snapshots, 0);
     f.clock.advance(Duration::days(40));
@@ -305,14 +329,7 @@ async fn prune_once_uses_retention() {
         "the observe log ages out with the rest"
     );
 
-    let g = fx(
-        &[
-            ("AXL_ENGINE_SHADOW", "true"),
-            ("AXL_ENGINE_LOG_RETENTION_DAYS", "0"),
-        ],
-        &["acme/web"],
-    )
-    .await;
+    let g = fx(&[("AXL_ENGINE_LOG_RETENTION_DAYS", "0")], &["acme/web"]).await;
     g.stub
         .on("POST", "/graphql", vec![page(vec![gql_pr(7)], 4999)]);
     g.stub.get(
@@ -325,7 +342,7 @@ async fn prune_once_uses_retention() {
             json!({"head": {"sha": "aaa"}, "base": {"ref": "main"}}),
         )],
     );
-    let e = ShadowEngine::from_state(&g.state).unwrap();
+    let e = Engine::from_state(&g.state).unwrap();
     e.tick_once(true).await;
     g.clock.advance(Duration::days(400));
     assert_eq!(e.prune_once().await.unwrap().snapshots, 0);
@@ -333,8 +350,8 @@ async fn prune_once_uses_retention() {
 
 #[tokio::test]
 async fn a_queued_retry_wakes_the_loop_before_the_reconcile() {
-    let f = fx(&[("AXL_ENGINE_SHADOW", "true")], &["acme/web"]).await;
-    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    let f = fx(&[], &["acme/web"]).await;
+    let engine = Engine::from_state(&f.state).unwrap();
     let interval = std::time::Duration::from_secs(600);
     assert_eq!(
         engine.next_wake_in(interval).await,
@@ -369,16 +386,9 @@ async fn a_queued_retry_wakes_the_loop_before_the_reconcile() {
 }
 
 #[tokio::test]
-async fn shadow_reconciles_fast_without_webhooks() {
-    let f = fx(
-        &[
-            ("AXL_ENGINE_SHADOW", "true"),
-            ("AXL_ENGINE_RECONCILE_SECS", "600"),
-        ],
-        &["acme/web"],
-    )
-    .await;
-    let engine = ShadowEngine::from_state(&f.state).unwrap();
+async fn engine_reconciles_fast_without_webhooks() {
+    let f = fx(&[("AXL_ENGINE_RECONCILE_SECS", "600")], &["acme/web"]).await;
+    let engine = Engine::from_state(&f.state).unwrap();
     // AXL_GITHUB_POLL_SECS defaults to 90.
     assert_eq!(
         engine.reconcile_every().await,
@@ -387,17 +397,10 @@ async fn shadow_reconciles_fast_without_webhooks() {
 }
 
 #[tokio::test]
-async fn shadow_slows_once_webhooks_healthy() {
+async fn engine_slows_once_webhooks_healthy() {
     use axle::store::{WebhookOutcome, WebhookRecord};
-    let f = fx(
-        &[
-            ("AXL_ENGINE_SHADOW", "true"),
-            ("AXL_ENGINE_RECONCILE_SECS", "600"),
-        ],
-        &["acme/web"],
-    )
-    .await;
-    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    let f = fx(&[("AXL_ENGINE_RECONCILE_SECS", "600")], &["acme/web"]).await;
+    let engine = Engine::from_state(&f.state).unwrap();
     let record = |outcome, now| {
         let store = f.store.clone();
         async move {
@@ -480,9 +483,9 @@ async fn prune_once_drops_old_webhook_rows() {
 }
 
 #[tokio::test]
-async fn shadow_attaches_runtime_and_notes_reconcile() {
+async fn engine_attaches_runtime_and_notes_reconcile() {
     use axle::delivery::engine::status::ReconcileMark;
-    let f = fx(&[("AXL_ENGINE_SHADOW", "true")], &["acme/web"]).await;
+    let f = fx(&[], &["acme/web"]).await;
     assert!(f.state.engine.view().is_none());
     f.stub
         .on("POST", "/graphql", vec![page(vec![gql_pr(7)], 1000)]);
@@ -496,7 +499,7 @@ async fn shadow_attaches_runtime_and_notes_reconcile() {
             json!({"head": {"sha": "aaa"}, "base": {"ref": "main"}}),
         )],
     );
-    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    let engine = Engine::from_state(&f.state).unwrap();
     let v = f.state.engine.view().expect("attached");
     assert_eq!(v.started_at, T0);
     assert_eq!(v.last_reconcile, None);
@@ -520,15 +523,17 @@ async fn shadow_attaches_runtime_and_notes_reconcile() {
 }
 
 #[tokio::test]
-async fn shadow_off_leaves_runtime_detached() {
+async fn no_credential_leaves_runtime_detached() {
     let f = fx(&[], &["acme/web"]).await;
-    assert!(ShadowEngine::from_state(&f.state).is_none());
+    let mut off = f.state.clone();
+    off.github = None;
+    assert!(Engine::from_state(&off).is_none());
     assert!(f.state.engine.view().is_none());
 }
 
 #[tokio::test]
-async fn shadow_tick_emits_one_activity_event() {
-    let f = fx(&[("AXL_ENGINE_SHADOW", "true")], &["acme/web"]).await;
+async fn engine_tick_emits_one_activity_event() {
+    let f = fx(&[], &["acme/web"]).await;
     f.stub
         .on("POST", "/graphql", vec![page(vec![gql_pr(7)], 4999)]);
     f.stub.get(
@@ -541,7 +546,7 @@ async fn shadow_tick_emits_one_activity_event() {
             json!({"head": {"sha": "aaa"}, "base": {"ref": "main"}}),
         )],
     );
-    let engine = ShadowEngine::from_state(&f.state).unwrap();
+    let engine = Engine::from_state(&f.state).unwrap();
     let mut rx = f.state.bus.subscribe();
     engine.tick_once(true).await;
     let mut seen = vec![];

@@ -1,9 +1,8 @@
-//! The rule pass: after each shadow drain, every in-flight PR (and, for `SETTLED_FOLLOW`,
-//! every PR of a task that just left the in-flight set) with a stored snapshot goes
-//! through `decide`, the executor records the decisions, and the comparator writes how they
-//! compare with what the old poller did. It reads tasks, notes and `task_prs` and, for the
-//! rules in shadow, writes only `engine_actions` and `engine_shadow_diffs`; a live pass
-//! (`with_live`) also performs the actions of rules set to `engine`.
+//! The rule pass: after each drain, every in-flight PR (and, for `SETTLED_FOLLOW`, every PR
+//! of a task that just left the in-flight set) with a stored snapshot goes through `decide`.
+//! A live pass (`with_live`) performs the actions of the rules the engine owns (every
+//! built-in rule, and an embedder's rule set to `engine`); the rest are recorded in shadow,
+//! and an embedder's rule in shadow gets an engine-only shadow diff for its actions.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -26,14 +25,14 @@ use super::decide::{
     StackMember, TaskLink, decide, no_extensions,
 };
 use super::execute::{Executor, LivePr, PrDecisions};
+use super::log::LogSink;
 use super::model::{CrState, ForgeKind, ForgeRepo, PrSnapshot};
-use super::owners::{Cutover, Owner};
+use super::owners::{Owner, owner};
 use super::perform::Performer;
 use super::registry::{ActionHandlers, RuleRegistry};
 use super::review::ReviewService;
 use crate::clock::Clock;
 use crate::delivery::github::credentials::{GithubCredentials, TokenPurpose};
-use crate::delivery::github::poller::LogSink;
 use crate::delivery::links::RepoRef;
 use crate::domain::{MessageKind, TaskPr};
 use crate::store::completes_into_delivering;
@@ -66,8 +65,9 @@ pub struct RulePass {
     reviewer: Arc<dyn ReviewService>,
     executor: Executor,
     handlers: Arc<ActionHandlers>,
-    /// Who owns each rule; `None`: every rule in shadow (the record-only pass).
-    cutover: Option<Arc<Cutover>>,
+    /// Whether rules the engine owns are performed (`with_live`); otherwise every rule is
+    /// recorded in shadow.
+    live: bool,
     registry: Arc<RuleRegistry>,
     extensions: Arc<Extensions>,
     log: LogSink,
@@ -167,7 +167,7 @@ impl RulePass {
         Self {
             executor: Executor::shadow(store.clone()),
             handlers: Arc::new(ActionHandlers::new()),
-            cutover: None,
+            live: false,
             registry: Arc::new(RuleRegistry::builtin()),
             extensions: Arc::new(no_extensions().clone()),
             store,
@@ -192,18 +192,13 @@ impl RulePass {
         self
     }
 
-    /// Performs the actions of rules `cutover` puts on the engine with `performer`, `grace`
-    /// after each switch (`execute` has the rules); call after `with_handlers`.
-    pub fn with_live(
-        mut self,
-        cutover: Arc<Cutover>,
-        performer: Arc<dyn Performer>,
-        grace: time::Duration,
-    ) -> Self {
+    /// Performs the actions of the rules the engine owns (`owners::owner`) with `performer`;
+    /// call after `with_handlers`.
+    pub fn with_live(mut self, performer: Arc<dyn Performer>) -> Self {
         self.executor = Executor::shadow(self.store.clone())
             .with_handlers(self.handlers.clone())
-            .live(performer, grace);
-        self.cutover = Some(cutover);
+            .live(performer);
+        self.live = true;
         self
     }
 
@@ -465,14 +460,14 @@ impl RulePass {
         };
         let decisions = decide(&self.registry, &snap, &marks, &ctx, now);
         let head = snap.change.head_sha.as_str();
-        let owners: HashMap<String, Owner> = match &self.cutover {
-            Some(c) => self
-                .registry
+        let owners: HashMap<String, Owner> = if self.live {
+            self.registry
                 .rules()
                 .iter()
-                .map(|r| (r.id().to_string(), c.owner(&settings, r.id())))
-                .collect(),
-            None => HashMap::new(),
+                .map(|r| (r.id().to_string(), owner(&settings, r.id())))
+                .collect()
+        } else {
+            HashMap::new()
         };
         let on_engine = self.executor.is_live() && owners.values().any(|o| *o == Owner::Engine);
         if on_engine {
@@ -526,7 +521,7 @@ impl RulePass {
                     credential: credential.as_deref(),
                     decisions: &decisions,
                 },
-                self.cutover.is_some().then_some(&live),
+                self.live.then_some(&live),
                 now,
             )
             .await?;
@@ -540,7 +535,15 @@ impl RulePass {
             stack_landing(&snap, &parents, &stack).and_then(|l| l.sha),
             snap.change.merge_commit_sha.as_deref(),
         );
-        for rule in self.registry.rules().iter().map(|r| RuleId(r.id())) {
+        // Only rules recorded in shadow are compared; there is no other system to compare the
+        // engine's own actions with.
+        for rule in self
+            .registry
+            .rules()
+            .iter()
+            .map(|r| RuleId(r.id()))
+            .filter(|r| owners.get(r.as_str()) != Some(&Owner::Engine))
+        {
             let rows = self
                 .store
                 .list_engine_actions(&EngineActionFilter {
@@ -736,6 +739,15 @@ impl RulePass {
             else {
                 continue;
             };
+            // As in the per-PR pass, only a rule recorded in shadow is compared: the engine's
+            // own actions have no other system to be compared with.
+            if self.live {
+                let settings =
+                    crate::service::settings::effective(&*self.store, Some(pr.project_id)).await?;
+                if owner(&settings, rule.as_str()) == Owner::Engine {
+                    continue;
+                }
+            }
             let mut notes = self.system_notes(task_id).await?;
             if let Some(snap) = self
                 .store

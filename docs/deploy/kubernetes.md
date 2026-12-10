@@ -242,7 +242,7 @@ Example queries:
 sum by (trigger) (increase(axl_wakes_total{outcome="failed"}[1h]))
 # Tasks autonomy is holding, by reason
 sum by (reason) (axl_autonomy_held_tasks)
-# GitHub poller budget left
+# GitHub budget left (the GitHub client's last reading)
 axl_github_rate_limit_remaining
 ```
 
@@ -274,7 +274,7 @@ spec:
           expr: axl_github_rate_limit_remaining < 500
           for: 10m
           annotations:
-            summary: "GitHub poller has {{ $value }} requests left this hour"
+            summary: "GitHub has {{ $value }} requests left this hour"
         - alert: AxleNoBridges
           expr: axl_sse_subscribers{stream="v1"} == 0
           for: 30m

@@ -132,9 +132,6 @@ pub struct DeliveryService {
     merge_locks: [tokio::sync::Mutex<()>; 32],
     /// The request path's renewal throttle, reset for a session a change hands a lease.
     throttle: Option<Arc<crate::service::throttle::SessionThrottle>>,
-    /// Which system acts for each delivery rule (`delivery::engine::owners`), shared with the
-    /// engine.
-    cutover: Arc<crate::delivery::engine::owners::Cutover>,
 }
 
 impl DeliveryService {
@@ -151,7 +148,6 @@ impl DeliveryService {
             secret_key: None,
             base_url: None,
             merge_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
-            cutover: Arc::new(crate::delivery::engine::owners::Cutover::default()),
         }
     }
 
@@ -163,9 +159,6 @@ impl DeliveryService {
             presence_stale: cfg.presence_stale,
             secret_key: cfg.secret_key.clone(),
             base_url: cfg.advertised_url(None).ok(),
-            cutover: Arc::new(crate::delivery::engine::owners::Cutover::new(
-                cfg.engine_rules_force_poller,
-            )),
             ..Self::new(store, clock)
         }
     }
@@ -183,27 +176,9 @@ impl DeliveryService {
         self.notifier().unblocked(unblocked).await;
     }
 
-    /// The rule-owner lookup the old poller and the engine share.
     /// The store this service writes.
     pub fn store(&self) -> &Arc<dyn Store> {
         &self.store
-    }
-
-    pub fn cutover(&self) -> &Arc<crate::delivery::engine::owners::Cutover> {
-        &self.cutover
-    }
-
-    /// Uses `cutover` as the rule-owner lookup.
-    pub fn with_cutover(mut self, cutover: Arc<crate::delivery::engine::owners::Cutover>) -> Self {
-        self.cutover = cutover;
-        self
-    }
-
-    /// Whether the old poller acts for `rule` in `project` (no settings read while the engine
-    /// does not run). A read failure is an error, so neither system acts on it this time.
-    pub async fn poller_acts(&self, project: ProjectId, rule: &str) -> Result<bool, DeliveryError> {
-        Ok(self.cutover.owner_for(&*self.store, project, rule).await?
-            == crate::delivery::engine::owners::Owner::Poller)
     }
 
     /// Publishes `TaskChanged` on `bus` after every change this service makes.
@@ -268,7 +243,7 @@ impl DeliveryService {
     }
 
     /// Recomputes delivery completion using the current stages read inside the store write.
-    /// Used by the GitHub poller to repair tasks left at their final stage across restarts.
+    /// Used by the delivery engine at start to repair tasks left at their final stage across restarts.
     pub(crate) async fn reconcile_final_stages(
         &self,
         project: ProjectId,

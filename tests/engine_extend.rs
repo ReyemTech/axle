@@ -14,6 +14,7 @@ use axle::config::ServerConfig;
 use axle::delivery::engine::decide::{Action, ActionKind, Decision, RuleContext, RuleId};
 use axle::delivery::engine::extend::ObserverExtensions;
 use axle::delivery::engine::forge::{Capabilities, KnownHead, KnownHeads, RepoObservation};
+use axle::delivery::engine::log::LogSink;
 use axle::delivery::engine::model::PrSnapshot;
 use axle::delivery::engine::model::{ForgeKind, ForgeRepo};
 use axle::delivery::engine::observe::Observer;
@@ -24,7 +25,6 @@ use axle::delivery::engine::registry::{
 use axle::delivery::engine::review::Codex;
 use axle::delivery::engine::rules::RulePass;
 use axle::delivery::engine::{ExtensionError, Forge, ObserveError, ObserverExtension};
-use axle::delivery::github::poller::LogSink;
 use axle::delivery::links::RepoRef;
 use axle::domain::{DeliveryStage, SessionId};
 use axle::http::{AppState, router};

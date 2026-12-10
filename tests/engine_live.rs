@@ -1,8 +1,7 @@
-//! The engine's live executor, per rule: with the default settings every rule is recorded in
-//! shadow and nothing is performed; a rule set to `engine` is performed once (claimed in the
-//! send ledger first) and recorded as `live`; switching back records it in shadow again; the
-//! kill switch keeps everything on the poller. Also the switch grace, backoff with a named
-//! error class, one failure not stopping the others, and taking over a lost attempt.
+//! The engine's live executor, per rule: every built-in rule is performed once (claimed in
+//! the send ledger first) and recorded as `live`, whatever `delivery.engine_rules` says; an
+//! embedder's rule is recorded in shadow until it is set to `engine`. Also backoff with a
+//! named error class, one failure not stopping the others, and taking over a lost attempt.
 
 #[macro_use]
 mod common;
@@ -15,7 +14,7 @@ use axle::clock::TestClock;
 use axle::delivery::engine::decide::{Action, ActionKind, Decision, RuleId};
 use axle::delivery::engine::execute::{Executor, LivePr, PrDecisions, send_key};
 use axle::delivery::engine::model::PrSnapshot;
-use axle::delivery::engine::owners::{BUILTIN_RULES, Cutover, Owner};
+use axle::delivery::engine::owners::{BUILTIN_RULES, Owner, owner};
 use axle::delivery::engine::perform::{PerformTarget, Performed, Performer};
 use axle::domain::{SessionId, Task, TaskPr};
 use axle::service::delivery::DeliveryService;
@@ -251,14 +250,14 @@ impl Fx {
         .unwrap();
     }
 
-    /// One pass: owners from the settings through `cutover`, then the executor.
-    async fn pass(&self, ex: &Executor, cutover: &Cutover) {
+    /// One pass: owners from the settings (`owners::owner`), then the executor.
+    async fn pass(&self, ex: &Executor) {
         let e = axle::service::settings::effective(&*self.store, Some(self.task.project_id))
             .await
             .unwrap();
         let owners: HashMap<String, Owner> = rules()
             .into_iter()
-            .map(|r| (r.to_string(), cutover.owner(&e, r)))
+            .map(|r| (r.to_string(), owner(&e, r)))
             .collect();
         let k = key();
         let ds = decisions();
@@ -299,45 +298,18 @@ impl Fx {
     }
 }
 
-fn running(force: bool) -> Cutover {
-    let c = Cutover::new(force);
-    c.set_engine_running(true);
-    c
-}
-
 store_matrix!(
-    executor_per_rule_cutover,
+    executor_per_rule_owners,
     |store: Arc<dyn Store>| async move {
         let f = fx(store).await;
         let fake = Arc::new(Fake::default());
-        let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::ZERO);
-        let cutover = running(false);
+        let ex = Executor::shadow(f.store.clone()).live(fake.clone());
 
-        // Default: every rule in shadow, nothing performed.
-        f.pass(&ex, &cutover).await;
-        for r in rules() {
-            assert_eq!(fake.count(r), 0, "{r}");
-            let row = f.newest(r).await;
-            // A custom kind with no handler in the shadow executor is recorded as skipped.
-            let want = if r == CUSTOM {
-                ActionOutcome::Skipped
-            } else {
-                ActionOutcome::Pending
-            };
-            assert_eq!((row.mode, row.outcome), (ActionMode::Shadow, want), "{r}");
-        }
-
-        // The kill switch keeps everything off the engine whatever the setting says.
-        f.set("engine").await;
-        f.pass(&ex, &running(true)).await;
-        for r in rules() {
-            assert_eq!(fake.count(r), 0, "kill switch: {r}");
-        }
-
-        // On the engine: each rule performed once, recorded live.
-        f.pass(&ex, &cutover).await;
-        f.pass(&ex, &cutover).await;
-        for r in rules() {
+        // Default: every built-in rule performed once and recorded live; the embedder's rule
+        // recorded in shadow (no handler: skipped).
+        f.pass(&ex).await;
+        f.pass(&ex).await;
+        for r in BUILTIN_RULES {
             assert_eq!(fake.count(r), 1, "{r}");
             let row = f.newest(r).await;
             assert_eq!(row.mode, ActionMode::Live, "{r}");
@@ -348,6 +320,12 @@ store_matrix!(
                 row.reason
             );
         }
+        assert_eq!(fake.count(CUSTOM), 0);
+        let row = f.newest(CUSTOM).await;
+        assert_eq!(
+            (row.mode, row.outcome),
+            (ActionMode::Shadow, ActionOutcome::Skipped)
+        );
         let rows = f
             .store
             .list_engine_actions(&EngineActionFilter {
@@ -356,51 +334,23 @@ store_matrix!(
             })
             .await
             .unwrap();
-        assert_eq!(rows.len(), rules().len());
+        assert_eq!(rows.len(), BUILTIN_RULES.len());
 
-        // Back to the poller: recorded in shadow, nothing performed.
+        // A pre-DE 8/8 `poller` (or `shadow`) for a built-in rule is ignored.
         f.set("poller").await;
-        f.pass(&ex, &cutover).await;
-        for r in rules() {
-            assert_eq!(fake.count(r), 1, "{r}");
-            assert_eq!(f.newest(r).await.mode, ActionMode::Shadow, "{r}");
+        f.clock.advance(Duration::minutes(1));
+        f.pass(&ex).await;
+        for r in BUILTIN_RULES {
+            assert_eq!(f.newest(r).await.mode, ActionMode::Live, "{r}");
         }
+
+        // The embedder's rule set to `engine` is performed.
+        f.set("engine").await;
+        f.pass(&ex).await;
+        assert_eq!(fake.count(CUSTOM), 1);
+        assert_eq!(f.newest(CUSTOM).await.mode, ActionMode::Live);
     }
 );
-
-store_matrix!(executor_grace_waits_after_a_switch, |store: Arc<
-    dyn Store,
->| async move {
-    let f = fx(store).await;
-    let fake = Arc::new(Fake::default());
-    let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::minutes(10));
-    let cutover = running(false);
-    f.set("engine").await;
-    f.pass(&ex, &cutover).await;
-    assert_eq!(fake.count("ci_note"), 0);
-    let row = f.newest("ci_note").await;
-    assert_eq!(row.mode, ActionMode::Shadow);
-    assert!(
-        row.reason.contains("switching to the engine"),
-        "{}",
-        row.reason
-    );
-    f.clock.advance(Duration::minutes(11));
-    f.pass(&ex, &cutover).await;
-    assert_eq!(fake.count("ci_note"), 1);
-    // Leaving the engine starts the wait again on the next switch.
-    f.set("poller").await;
-    f.pass(&ex, &cutover).await;
-    f.set("engine").await;
-    f.clock.advance(Duration::minutes(1));
-    f.pass(&ex, &cutover).await;
-    assert!(
-        f.newest("ci_note")
-            .await
-            .reason
-            .contains("switching to the engine")
-    );
-});
 
 store_matrix!(
     executor_failure_backs_off_and_names_the_class,
@@ -423,10 +373,9 @@ store_matrix!(
                 retry: false,
             },
         );
-        let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::ZERO);
-        let cutover = running(false);
+        let ex = Executor::shadow(f.store.clone()).live(fake.clone());
         f.set("engine").await;
-        f.pass(&ex, &cutover).await;
+        f.pass(&ex).await;
         // One failure does not stop the others.
         assert_eq!(fake.count("ci_note"), 1);
         assert_eq!(fake.count("deploy_stage"), 1);
@@ -436,11 +385,11 @@ store_matrix!(
         assert!(row.reason.contains("next attempt at"), "{}", row.reason);
         // Inside the backoff: not tried again.
         f.clock.advance(Duration::seconds(30));
-        f.pass(&ex, &cutover).await;
+        f.pass(&ex).await;
         assert_eq!(fake.count("review_round"), 1);
         // After it: tried again.
         f.clock.advance(Duration::minutes(1));
-        f.pass(&ex, &cutover).await;
+        f.pass(&ex).await;
         assert_eq!(fake.count("review_round"), 2);
         // The retry is told when the send was first claimed: the failed attempt's comment
         // may be on the PR though GitHub's answer was lost.
@@ -450,7 +399,7 @@ store_matrix!(
         assert_eq!(tries[1].1, Some(T0), "{calls:?}");
         // A failure not worth retrying is never tried again.
         f.clock.advance(Duration::hours(2));
-        f.pass(&ex, &cutover).await;
+        f.pass(&ex).await;
         assert_eq!(fake.count("stack_retarget"), 1);
         let row = f.newest("stack_retarget").await;
         assert_eq!(row.error_class.as_deref(), Some("not_found"));
@@ -481,16 +430,15 @@ store_matrix!(
             .unwrap();
         assert!(matches!(c, SendClaim::Claimed { attempt: 1, .. }));
         let fake = Arc::new(Fake::default());
-        let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::ZERO);
-        let cutover = running(false);
+        let ex = Executor::shadow(f.store.clone()).live(fake.clone());
         f.set("engine").await;
         // Inside its lease: another attempt holds it.
-        f.pass(&ex, &cutover).await;
+        f.pass(&ex).await;
         assert_eq!(fake.count("ci_note"), 0);
         assert_eq!(f.newest("ci_note").await.outcome, ActionOutcome::Pending);
         // After it: taken over, and the performer learns when the lost attempt started.
         f.clock.advance(Duration::minutes(3));
-        f.pass(&ex, &cutover).await;
+        f.pass(&ex).await;
         let calls = fake.calls.lock().unwrap().clone();
         assert!(
             calls.contains(&("ci_note".to_string(), Some(T0))),
@@ -506,9 +454,9 @@ store_matrix!(
         let fake = Arc::new(Fake::default());
         let sk = send_key("ci_note:github.com/acme/web#9@aaa");
         *fake.takeover.lock().unwrap() = Some((f.store.clone(), sk.clone()));
-        let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::ZERO);
+        let ex = Executor::shadow(f.store.clone()).live(fake.clone());
         f.set("engine").await;
-        f.pass(&ex, &running(false)).await;
+        f.pass(&ex).await;
         let row = f.newest("ci_note").await;
         assert_eq!(row.outcome, ActionOutcome::Pending, "{}", row.reason);
         assert!(row.reason.contains("lost its claim"), "{}", row.reason);

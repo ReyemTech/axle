@@ -979,8 +979,7 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
         state.shutdown.clone(),
     );
     state.autonomy.clone().spawn_ticker(state.shutdown.clone());
-    start_github_poller(&state);
-    start_engine_shadow(&state);
+    start_delivery_engine(&state);
     start_forge_webhooks(&state).await;
     let metrics = match state.config.metrics_bind {
         Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
@@ -1118,23 +1117,6 @@ async fn start_github_credentials(state: &AppState) {
     app_checks();
 }
 
-/// Starts the GitHub poller when `AXL_GITHUB_TOKEN` is set. Without one the GitHub source
-/// is off; the UI says so wherever a project with stages would use it.
-fn start_github_poller(state: &AppState) {
-    use axle::delivery::github::poller::{Poller, stderr_log};
-    let github = &state.config.github;
-    let Some(poller) = Poller::from_state(state, stderr_log()) else {
-        eprintln!("axl: GitHub source: off (no GitHub credential)");
-        return;
-    };
-    eprintln!(
-        "axl: GitHub source: on, polling {} every {}s",
-        github.api_url,
-        github.poll.as_secs()
-    );
-    tokio::spawn(Arc::new(poller).run(state.shutdown.clone()));
-}
-
 /// Says whether the forge webhook endpoint can verify anything (the App's webhook secret, or
 /// projects' hook secrets under `AXL_SECRET_KEY`), and prunes its log hourly.
 async fn start_forge_webhooks(state: &AppState) {
@@ -1157,10 +1139,10 @@ async fn start_forge_webhooks(state: &AppState) {
     eprintln!(
         "axl: forge webhooks: POST /v1/forge/github/webhook, verified with {}{}",
         with.join(" and "),
-        if state.config.engine_shadow {
+        if state.github.is_some() {
             ""
         } else {
-            "; the engine is off, so deliveries are only counted"
+            "; the engine is off (no GitHub credential), so deliveries are only counted"
         }
     );
     tokio::spawn(axle::service::forge_webhooks::run_prune(
@@ -1171,22 +1153,26 @@ async fn start_forge_webhooks(state: &AppState) {
     ));
 }
 
-/// Starts the shadow delivery engine when `AXL_ENGINE_SHADOW` is on and a GitHub read
-/// credential exists. It only reads and stores snapshots.
-fn start_engine_shadow(state: &AppState) {
-    use axle::delivery::engine::shadow::ShadowEngine;
-    let Some(engine) = ShadowEngine::from_state(state) else {
-        if state.config.engine_shadow {
-            eprintln!("axl: delivery engine: off (AXL_ENGINE_SHADOW set but no GitHub credential)");
-        } else {
-            eprintln!("axl: delivery engine: off");
-        }
+/// Starts the delivery engine when a GitHub credential exists (a token or an App); without
+/// one the GitHub source is off and the UI says so wherever a project with stages would use
+/// it. Names the variables earlier releases read and this one ignores.
+fn start_delivery_engine(state: &AppState) {
+    use axle::delivery::engine::runner::Engine;
+    for name in &state.config.retired_env {
+        eprintln!(
+            "axl: warning: {name} is set but no longer read: the delivery engine runs whenever \
+             a GitHub credential is configured (see docs/delivery.md)"
+        );
+    }
+    let Some(engine) = Engine::from_state(state) else {
+        eprintln!("axl: delivery engine: off (no GitHub credential)");
         return;
     };
     let fallback = state.config.engine_reconcile.min(state.config.github.poll);
     eprintln!(
-        "axl: delivery engine: shadow on (reads only, reconcile every {}s while webhooks are \
-         healthy, else every {}s)",
+        "axl: delivery engine: on, {} (reconcile every {}s while webhooks are healthy, else \
+         every {}s)",
+        state.config.github.api_url,
         state.config.engine_reconcile.as_secs(),
         fallback.as_secs()
     );

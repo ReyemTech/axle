@@ -610,8 +610,8 @@ async fn delivery_panel(
         }
         None => None,
     };
-    let candidates = match (&state.poller, &pr) {
-        (Some(poller), None) => poller.candidates(task.id),
+    let candidates = match (&state.engine_handle, &pr) {
+        (Some(engine), None) => engine.candidates(task.id),
         _ => Vec::new(),
     };
     let tracked = !enabled.is_empty();
@@ -646,7 +646,7 @@ async fn delivery_panel(
             .and_then(|p| super::delivery::review_status(p, effective.review_max_rounds())),
         findings,
         candidates,
-        can_recheck: tracked && open && github.is_some() && state.poller.is_some(),
+        can_recheck: tracked && open && github.is_some() && state.engine_handle.is_some(),
         notice,
         merge: state
             .delivery
@@ -889,13 +889,13 @@ pub struct TaskQuery {
 fn notice_of(q: &TaskQuery) -> Option<(&'static str, &'static str)> {
     if q.merged.is_some() {
         Some((
-            "Merged on GitHub. The poller records the Merged stage on its next turn.",
+            "Merged on GitHub. The delivery engine records the Merged stage on its next pass.",
             "ok",
         ))
     } else if q.queued.is_some() {
         Some((
             "Added to the merge queue. GitHub merges the PR once the queue's checks pass; the \
-             poller records the Merged stage then.",
+             delivery engine records the Merged stage then.",
             "ok",
         ))
     } else if q.merge_failed.is_some() {
@@ -905,7 +905,7 @@ fn notice_of(q: &TaskQuery) -> Option<(&'static str, &'static str)> {
         ))
     } else if q.rechecked.is_some() {
         Some((
-            "Recheck requested: GitHub is read on the poller's next turn.",
+            "Recheck requested: the delivery engine reads GitHub now.",
             "ok",
         ))
     } else {

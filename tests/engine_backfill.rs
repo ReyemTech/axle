@@ -247,7 +247,7 @@ async fn backfill_then_run_staged(
     let again = backfill(&*f.store, &b).await.unwrap();
     assert_eq!((again.marks, again.seeded), (0, 0), "idempotent");
     let fake = Arc::new(Fake::default());
-    let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::ZERO);
+    let ex = Executor::shadow(f.store.clone()).live(fake.clone());
     let owners = ds
         .iter()
         .map(|d| (d.rule().as_str().to_string(), Owner::Engine))
@@ -508,10 +508,9 @@ store_matrix!(backfill_ignores_an_episode_without_a_note, |store: Arc<
     assert_eq!((calls, seeded), (1, 0));
 });
 
-store_matrix!(backfill_at_start_for_engine_rules, |store: Arc<
+store_matrix!(backfill_at_start_for_every_in_flight_pr, |store: Arc<
     dyn Store,
 >| async move {
-    use axle::delivery::engine::owners::Cutover;
     use axle::delivery::engine::review::Codex;
     use axle::delivery::engine::rules::RulePass;
     let f = fx(store).await;
@@ -546,8 +545,8 @@ store_matrix!(backfill_at_start_for_engine_rules, |store: Arc<
         })
         .await
         .unwrap();
-    let pass = |cutover: Arc<Cutover>, fake: Arc<Fake>| {
-        let log: axle::delivery::github::poller::LogSink = Arc::new(|_| {});
+    let pass = |fake: Arc<Fake>| {
+        let log: axle::delivery::engine::log::LogSink = Arc::new(|_| {});
         RulePass::new(
             f.store.clone(),
             f.clock.clone(),
@@ -556,29 +555,11 @@ store_matrix!(backfill_at_start_for_engine_rules, |store: Arc<
             Arc::new(Codex),
             log,
         )
-        .with_live(cutover, fake, Duration::ZERO)
+        .with_live(fake)
     };
-    let cutover = Arc::new(Cutover::new(false));
-    cutover.set_engine_running(true);
     let fake = Arc::new(Fake::default());
-    // Nothing on the engine: nothing backfilled.
-    assert_eq!(
-        pass(cutover.clone(), fake.clone())
-            .backfill_all()
-            .await
-            .backfilled,
-        0
-    );
-    axle::service::settings::set(
-        &*f.store,
-        T0,
-        axle::settings::SettingScope::Project(f.task.project_id),
-        "delivery.engine_rules",
-        &serde_json::json!({"review_round": "engine"}),
-    )
-    .await
-    .unwrap();
-    let r = pass(cutover.clone(), fake.clone()).backfill_all().await;
+    // Every built-in rule is on the engine: a pre-DE 8/8 server's review marks are read.
+    let r = pass(fake.clone()).backfill_all().await;
     assert!(r.backfilled >= 1, "{r:?}");
     assert_eq!(
         *fake.0.lock().unwrap(),
@@ -594,11 +575,7 @@ store_matrix!(backfill_at_start_for_engine_rules, |store: Arc<
     );
     let marks = f.store.engine_marks(&key()).await.unwrap();
     assert!(marks.iter().any(|m| m.detail["requested_head"] == HEAD));
-    assert_eq!(
-        pass(cutover, fake).backfill_all().await.backfilled,
-        0,
-        "idempotent"
-    );
+    assert_eq!(pass(fake).backfill_all().await.backfilled, 0, "idempotent");
 });
 
 store_matrix!(

@@ -336,7 +336,7 @@ async fn apply_in_scope(
                         break 'decide (WebhookOutcome::Ignored, 0);
                     }
                 }
-                let listening = t.poller.as_ref().is_some_and(|p| p.engine_listening());
+                let listening = t.engine_handle.as_ref().is_some_and(|e| e.running());
                 if !listening {
                     // The engine is off: verified and counted, nothing queued.
                     break 'decide (WebhookOutcome::Accepted, 0);
@@ -345,8 +345,8 @@ async fn apply_in_scope(
                 if !r.tracked {
                     break 'decide (WebhookOutcome::Ignored, 0);
                 }
-                if let Some(p) = &t.poller {
-                    p.wake_engine();
+                if let Some(e) = &t.engine_handle {
+                    e.wake();
                 }
                 (WebhookOutcome::Accepted, r.enqueued)
             }

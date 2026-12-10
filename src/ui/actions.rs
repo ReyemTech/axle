@@ -779,7 +779,7 @@ pub async fn advance_stage(
     delivery_outcome(&state, session, id, result).await
 }
 
-/// **Recheck now**: asks the GitHub poller to read the task's repo at once.
+/// **Recheck now**: asks the delivery engine to observe the task's repo at once.
 pub async fn recheck(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
@@ -792,13 +792,13 @@ pub async fn recheck(
         .await?
         .filter(|pr| pr.number.is_some())
         .and_then(|pr| crate::delivery::links::RepoRef::parse(&pr.repo));
-    let refusal = match (&state.poller, repo) {
+    let refusal = match (&state.engine_handle, repo) {
         (None, _) => {
             "The GitHub source is off: set AXL_GITHUB_TOKEN (or a GitHub App) and restart the server."
         }
         (Some(_), None) => "This task has no GitHub pull request to recheck.",
-        (Some(poller), Some(repo)) => {
-            poller.nudge(repo);
+        (Some(engine), Some(repo)) => {
+            engine.nudge(repo);
             return Ok(see_other(&format!("/ui/tasks/{id}?rechecked=1")));
         }
     };
@@ -828,15 +828,15 @@ pub async fn merge_pr(
         .await
     {
         Ok(outcome) => {
-            if let (Some(poller), Some(repo)) = (
-                &state.poller,
+            if let (Some(engine), Some(repo)) = (
+                &state.engine_handle,
                 state
                     .store
                     .task_pr(id)
                     .await?
                     .and_then(|pr| crate::delivery::links::RepoRef::parse(&pr.repo)),
             ) {
-                poller.nudge(repo);
+                engine.nudge(repo);
             }
             let notice = match outcome {
                 crate::service::delivery::merge::MergeOutcome::Merged(_) => "?merged=1",

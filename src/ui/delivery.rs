@@ -11,8 +11,8 @@ use time::OffsetDateTime;
 
 use super::views::{PrChip, StackStall, UiResult};
 use super::views::{ago, html};
+use crate::delivery::engine::project::TOKEN_SCOPE;
 use crate::delivery::github::client::hhmm;
-use crate::delivery::github::poller::TOKEN_SCOPE;
 use crate::domain::{
     CiState, DeliveryStage, FindingState, GithubHealth, HealthState, ProjectId, ReviewFinding,
     ReviewState, Severity, TaskPr,

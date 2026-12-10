@@ -23,9 +23,6 @@
 //!   the executor reads the PR's stored snapshot and Axle's PR row again; if either now shows
 //!   the PR merged or closed (the snapshot the decision read was older), it records a live
 //!   skip and sends nothing. The send ledger is not touched, so a reopened PR can still act.
-//! - **Switching:** a (project, rule) the executor sees on the engine for the first time is
-//!   only recorded until `grace` has passed (a poller cycle that read the old setting may
-//!   still be acting); a rule that leaves the engine starts that wait again next time.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -82,9 +79,6 @@ pub struct LivePr<'a> {
 
 struct Live {
     performer: Arc<dyn Performer>,
-    grace: time::Duration,
-    /// When each (project, rule) was first seen on the engine.
-    switched: Mutex<HashMap<(ProjectId, String), OffsetDateTime>>,
 }
 
 /// One PR's decisions at one head.
@@ -119,47 +113,15 @@ impl Executor {
         }
     }
 
-    /// Performs actions of rules the engine owns with `performer`, after `grace` from the
-    /// switch (see the module comment).
-    pub fn live(mut self, performer: Arc<dyn Performer>, grace: time::Duration) -> Self {
-        self.live = Some(Live {
-            performer,
-            grace,
-            switched: Mutex::new(HashMap::new()),
-        });
+    /// Performs actions of rules the engine owns with `performer`.
+    pub fn live(mut self, performer: Arc<dyn Performer>) -> Self {
+        self.live = Some(Live { performer });
         self
     }
 
     /// Whether this executor performs actions of engine-owned rules.
     pub fn is_live(&self) -> bool {
         self.live.is_some()
-    }
-
-    /// The time left before (project, rule), on the engine now, may act; `None`: it may.
-    fn settling(
-        &self,
-        project: ProjectId,
-        rule: &str,
-        now: OffsetDateTime,
-    ) -> Option<OffsetDateTime> {
-        let live = self.live.as_ref()?;
-        let mut map = live
-            .switched
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let since = *map.entry((project, rule.to_string())).or_insert(now);
-        let until = since + live.grace;
-        (now < until).then_some(until)
-    }
-
-    /// Forgets the switch time of (project, rule): it is not on the engine now.
-    fn forget(&self, project: ProjectId, rule: &str) {
-        if let Some(live) = &self.live {
-            live.switched
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&(project, rule.to_string()));
-        }
     }
 
     /// Uses `handlers` for custom action kinds.
@@ -203,11 +165,6 @@ impl Executor {
         for decision in d.decisions {
             let rule = decision.rule().as_str();
             let owner = live.and_then(|l| l.owners.get(rule).copied());
-            if let Some(l) = live
-                && owner != Some(Owner::Engine)
-            {
-                self.forget(l.project, rule);
-            }
             if let (Some(l), Some(Owner::Engine), Decision::Act(a), true) =
                 (live, owner, decision, self.live.is_some())
             {
@@ -378,8 +335,8 @@ impl Executor {
         Ok(None)
     }
 
-    /// One action of a rule the engine owns: wait out the switch, check the PR is still open
-    /// (`pr_not_open`), claim, perform, finish, record.
+    /// One action of a rule the engine owns: check the PR is still open (`pr_not_open`),
+    /// claim, perform, finish, record.
     async fn act(
         &self,
         d: &PrDecisions<'_>,
@@ -414,20 +371,6 @@ impl Executor {
                         .await
                 }
             };
-        if let Some(until) = self.settling(l.project, rule, now) {
-            return write(
-                ActionMode::Shadow,
-                ActionOutcome::Pending,
-                None,
-                format!(
-                    "{} (switching to the engine: recorded only until {}, while the poller \
-                     may still be acting)",
-                    a.reason,
-                    stamp(until)
-                ),
-            )
-            .await;
-        }
         if let Some(why) = self.pr_not_open(d, l, a).await? {
             return write(ActionMode::Live, ActionOutcome::Skipped, None, why).await;
         }

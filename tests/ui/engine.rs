@@ -123,7 +123,7 @@ async fn engine_pages_are_empty_safe() {
     let cookie = app.login().await;
     let text = app.get("/ui/engine/activity", Some(&cookie)).await.text();
     assert!(text.contains("No engine decisions yet"), "{text}");
-    assert!(text.contains("AXL_ENGINE_SHADOW=true"));
+    assert!(text.contains("on whenever a GitHub credential is configured"));
     let text = app.get("/ui/engine/shadow", Some(&cookie)).await.text();
     assert!(text.contains("No comparisons yet"));
     for label in [
@@ -534,7 +534,7 @@ async fn engine_off_explains_how_to_turn_it_on() {
     assert_eq!(page.status, StatusCode::OK);
     let text = page.text();
     assert!(text.contains("The delivery engine is off"), "{text}");
-    assert!(text.contains("AXL_ENGINE_SHADOW=true"));
+    assert!(text.contains("runs whenever a GitHub credential is configured"));
     assert!(text.contains("AXL_GITHUB_TOKEN"));
     assert!(!text.contains("Work queue"));
     // The panel re-reads on the engine hint and every 30 s.
@@ -574,18 +574,18 @@ async fn engine_off_with_stored_rows_shows_them() {
 }
 
 #[tokio::test]
-async fn engine_on_without_token_says_why() {
-    let app = app_with(|c| c.engine_shadow = true).await;
+async fn engine_without_a_credential_says_why() {
+    let app = app().await;
     let cookie = app.login().await;
     let text = app.get("/ui/engine", Some(&cookie)).await.text();
-    assert!(text.contains("on, not running"), "{text}");
+    assert!(text.contains("off: no GitHub credential"), "{text}");
     assert!(text.contains("AXL_GITHUB_TOKEN"));
 }
 
 #[tokio::test]
 async fn health_shows_queue_repos_failures_and_budget() {
     use axle::store::{NewEngineWork, WorkEnd, WorkReason};
-    let app = app_with(|c| c.engine_shadow = true).await;
+    let app = app().await;
     app.state.engine.attach(
         NOW - time::Duration::hours(2),
         "github.com".into(),
@@ -666,7 +666,7 @@ async fn health_shows_queue_repos_failures_and_budget() {
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     let text = page.text();
     for want in [
-        "shadow · reading only",
+        "running · acts for every delivery rule",
         "this server",
         "Work queue",
         "retrying",
@@ -806,17 +806,14 @@ async fn engine_page_lists_rule_owners() {
     assert!(tabs_at < owners_at, "the owners come after the tab strip");
     let owners = select_texts(&page, "table.engine-owners tbody td:nth-child(2)");
     assert_eq!(owners.len(), 9, "{owners:?}");
-    // The engine does not run in this test server: every rule is on the poller, in words.
+    // Every built-in rule runs on the engine, in words.
     assert!(
         owners
             .iter()
-            .all(|o| o.contains("poller") && o.contains("Poller acts, engine records")),
+            .all(|o| o.contains("engine") && o.contains("Engine acts")),
         "{owners:?}"
     );
-    let text = page.text();
-    assert!(text.contains("the engine is not running"), "{text}");
     // A project with its own value is listed with it.
-    app.state.delivery.cutover().set_engine_running(true);
     let p = app
         .state
         .store
@@ -832,7 +829,7 @@ async fn engine_page_lists_rule_owners() {
         time::OffsetDateTime::now_utc(),
         axle::settings::SettingScope::User,
         "delivery.engine_rules",
-        &serde_json::json!({"ci_note": "engine"}),
+        &serde_json::json!({"ci_note": "poller"}),
     )
     .await
     .unwrap();
@@ -847,38 +844,24 @@ async fn engine_page_lists_rule_owners() {
     .unwrap();
     let page = app.get("/ui/engine", Some(&cookie)).await;
     let ci = select_texts(&page, "tr[data-rule='ci_note'] td:nth-child(2)");
-    assert_eq!(ci, ["engine Engine acts, poller skips"]);
+    assert_eq!(ci, ["engine Engine acts"]);
     let text = page.text();
+    assert!(text.contains("the setting `poller` is ignored"), "{text}");
     assert!(text.contains("review_round=engine"), "{text}");
 }
 
 #[tokio::test]
-async fn health_says_when_the_engine_acts_for_a_rule() {
-    let app = app_with(|c| c.engine_shadow = true).await;
+async fn health_says_the_engine_acts_for_every_rule() {
+    let app = app().await;
     app.state.engine.attach(
         NOW - time::Duration::hours(2),
         "github.com".into(),
         Arc::new(FakeBudget),
     );
-    app.state.delivery.cutover().set_engine_running(true);
     let cookie = app.login().await;
     let status = |page: &Page| select_texts(page, "dl.engine-status div:first-child dd");
     let page = app.get("/ui/engine", Some(&cookie)).await;
-    assert_eq!(status(&page), ["shadow · reading only"]);
-    axle::service::settings::set(
-        &*app.state.store,
-        time::OffsetDateTime::now_utc(),
-        axle::settings::SettingScope::User,
-        "delivery.engine_rules",
-        &serde_json::json!({"ci_note": "engine"}),
-    )
-    .await
-    .unwrap();
-    let page = app.get("/ui/engine", Some(&cookie)).await;
-    assert_eq!(
-        status(&page),
-        ["running · acts for the rules set to engine, records the rest"]
-    );
+    assert_eq!(status(&page), ["running · acts for every delivery rule"]);
 }
 
 #[tokio::test]

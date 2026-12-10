@@ -419,3 +419,33 @@ mod tests {
         assert!(err.starts_with("tasks "), "{err}");
     }
 }
+
+/// Whether `tag` matches the project's tag prefix: anything without one; `prefix*` by its
+/// prefix; a pattern without `*` only itself.
+pub fn tag_matches(pattern: Option<&str>, tag: &str) -> bool {
+    match pattern.map(str::trim).filter(|p| !p.is_empty()) {
+        None => true,
+        Some(p) => match p.strip_suffix('*') {
+            Some(prefix) => tag.starts_with(prefix),
+            None => tag == p,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::tag_matches;
+
+    #[test]
+    fn tag_prefixes() {
+        assert!(tag_matches(None, "anything"));
+        assert!(tag_matches(Some(""), "anything"));
+        assert!(tag_matches(Some("v*"), "v1.2.0"));
+        assert!(!tag_matches(Some("v*"), "web-v1.2.0"));
+        assert!(tag_matches(Some("web-v*"), "web-v2.0.0"));
+        assert!(!tag_matches(Some("web-v*"), "api-v2.0.0"));
+        assert!(tag_matches(Some("*"), "x"));
+        assert!(tag_matches(Some("stable"), "stable"));
+        assert!(!tag_matches(Some("stable"), "stable-2"));
+    }
+}

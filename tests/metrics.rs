@@ -1,6 +1,6 @@
 //! Prometheus metrics: the `AXL_METRICS_BIND` listener, `GET /metrics` as OpenMetrics text,
 //! and the metrics it reports: wakes, SSE streams, store gauges, autonomy passes, handoff
-//! transitions, the GitHub poller, store query latency, background tick durations, and the
+//! transitions, GitHub reads, the delivery engine's tick, store query latency, background tick durations, and the
 //! database pool, table-size and WAL gauges.
 
 #[allow(unused_macros)]
@@ -14,7 +14,6 @@ use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
 use axle::delivery::github::client::GithubClient;
 use axle::delivery::github::credentials::{SecretToken, StaticToken};
-use axle::delivery::github::poller::Poller;
 use axle::domain::{DeliveryStage, HandoffBy, HandoffTrigger, SessionId};
 use axle::http::{AppState, router};
 use axle::service::identity::{IdentityInput, IdentityService};
@@ -559,7 +558,7 @@ async fn handoff_transitions_are_counted_by_target_state() {
 }
 
 #[tokio::test]
-async fn a_poller_cycle_counts_requests_and_304s() {
+async fn github_reads_count_requests_and_304s_and_the_engine_tick_is_timed() {
     let stub = GithubStub::start().await;
     let (store, db) = common::sqlite_store().await;
     let url = stub.url.clone();
@@ -608,8 +607,10 @@ async fn a_poller_cycle_counts_requests_and_304s() {
         Arc::new(StaticToken(Some(SecretToken::new("t0k".into())))),
         app.state.store.clone(),
         app.state.clock.clone(),
-    );
-    let poller = Poller::new(&app.state, client, Arc::new(|_| {}));
+    )
+    .with_metrics(app.state.metrics.clone());
+    let repo = axle::delivery::links::RepoRef::parse("acme/web").unwrap();
+    let path = "/pulls?state=all&sort=updated&direction=desc&per_page=50";
     let sent = "axl_github_requests_total{result=\"sent\"}";
     let not_modified = "axl_github_requests_total{result=\"not_modified\"}";
     let remaining = "axl_github_rate_limit_remaining";
@@ -618,43 +619,27 @@ async fn a_poller_cycle_counts_requests_and_304s() {
     assert_eq!(sample(&body, not_modified), Some(0.0));
     assert_eq!(sample(&body, remaining), None, "no reading yet");
 
-    let first = poller.cycle().await;
-    assert!(first.requests >= 1);
+    let got = client.get::<serde_json::Value>(&repo, path).await.unwrap();
+    if let axle::delivery::github::client::Fetched::Fresh { key, etag, .. } = got {
+        client.commit_etag(&key, &etag.unwrap()).await.unwrap();
+    }
     let body = app.body().await;
-    assert_eq!(sample(&body, sent), Some(f64::from(first.requests)));
-    assert_eq!(sample(&body, not_modified), Some(0.0));
-    assert_eq!(
-        sample(&body, "axl_github_cycle_requests"),
-        Some(f64::from(first.requests))
-    );
-    assert_eq!(
-        sample(&body, "axl_github_cycle_deferred"),
-        Some(f64::from(first.deferred))
-    );
+    assert_eq!(sample(&body, sent), Some(1.0));
     assert_eq!(sample(&body, remaining), Some(4321.0));
-
-    app.clock.advance(time::Duration::minutes(2));
-    let second = poller.cycle().await;
-    assert!(second.not_modified >= 1, "{second:?}");
+    client.get::<serde_json::Value>(&repo, path).await.unwrap();
     let body = app.body().await;
-    assert_eq!(
-        sample(&body, not_modified),
-        Some(f64::from(second.not_modified))
-    );
-    assert_eq!(
-        sample(&body, sent),
-        Some(f64::from(
-            first.requests + second.requests - second.not_modified
-        ))
-    );
-    assert_eq!(
-        sample(&body, "axl_github_cycle_requests"),
-        Some(f64::from(second.requests))
-    );
+    assert_eq!(sample(&body, not_modified), Some(1.0));
     assert_eq!(sample(&body, remaining), Some(4320.0));
+
+    // One engine tick is timed under its own loop name.
+    let engine = axle::delivery::engine::runner::Engine::from_state(&app.state).expect("engine");
+    engine.tick_once(true).await;
     assert_eq!(
-        sample(&body, "axl_tick_seconds_count{loop=\"github_poller\"}"),
-        Some(2.0)
+        sample(
+            &app.body().await,
+            "axl_tick_seconds_count{loop=\"delivery_engine\"}"
+        ),
+        Some(1.0)
     );
 }
 

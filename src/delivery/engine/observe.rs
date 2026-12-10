@@ -14,10 +14,10 @@ use super::compare::SETTLED_FOLLOW;
 use super::decide::auto_complete::{Landed, landing_commit, parent_chain};
 use super::extend::{EXTENSION_TIMEOUT, ObserverExtensions, apply};
 use super::forge::{Forge, KnownHead, KnownHeads, ObserveError, ReleaseList};
+use super::log::LogSink;
 use super::model::{CrState, DeliveryView, DeployState, PrSnapshot};
 use super::queue::{WORK_LEASE, retry_at, work_target};
 use crate::clock::Clock;
-use crate::delivery::github::poller::LogSink;
 use crate::delivery::links::RepoRef;
 use crate::domain::{DeliveryStage, DeploySource, ReleaseSource};
 use crate::store::{
@@ -200,7 +200,10 @@ impl Observer {
                 return;
             }
         };
-        if let Err(e) = p.project(latest.as_ref().unwrap_or(snap), previous.as_ref()).await {
+        if let Err(e) = p
+            .project(latest.as_ref().unwrap_or(snap), previous.as_ref())
+            .await
+        {
             (self.log)(format!(
                 "engine: project {}#{}: {e}",
                 snap.repo.path, snap.change.number

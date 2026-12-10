@@ -835,8 +835,8 @@ Reservations **warn, they never block**: nothing is refused because of an overla
 - **History:** each declaration that changes the set records a `paths_declared` event with
   the new set and what was added and removed.
 - **From a pull request:** with the [GitHub source](delivery.md#github) on, the files a
-  task's linked open PR changes are reservations too (source `pr`), read by the poller
-  whenever the PR's head commit moves (at most 300 files; a renamed file reserves its old
+  task's linked open PR changes are reservations too (source `pr`), read by the delivery
+  engine whenever the PR's head commit moves (at most 300 files; a renamed file reserves its old
   path as well). They are live while the PR is open and the task is neither done nor
   cancelled, whatever its lease, so a `delivering` task's PR still reserves its files; they
   end when the PR merges, closes or is unlinked. With a stack of PRs, each PR reserves its

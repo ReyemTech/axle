@@ -18,7 +18,7 @@
 </dl>
 {% if self.bare() %}
 {% if self.off() %}
-{% call ui::empty_with() %}The delivery engine is off. Set <code>AXL_ENGINE_SHADOW=true</code> (it needs <code>AXL_GITHUB_TOKEN</code>) and restart: it then reads your repos' pull requests and stores snapshots, and acts only for the rules you set to engine in Settings (delivery engine rules).{% endcall %}
+{% call ui::empty_with() %}The delivery engine is off: it runs whenever a GitHub credential is configured (<code>AXL_GITHUB_TOKEN</code>, a stored token or the GitHub App). It then reads your repos' pull requests, keeps the tasks' delivery up to date and acts for every delivery rule.{% endcall %}
 {% else %}
 {% call ui::empty("Nothing is stored yet. The engine starts reading once this server runs it.") %}{% endcall %}
 {% endif %}

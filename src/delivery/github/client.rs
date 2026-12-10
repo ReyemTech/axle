@@ -14,9 +14,8 @@ use time::OffsetDateTime;
 
 use super::api::{
     AsyncMergeResponse, CompareResult, ENQUEUE_PULL_REQUEST, GqlEnqueueResponse, GqlError,
-    GqlMergeQueueEntryResponse, GqlMergeQueueResponse, GqlPull, GqlResponse, GqlThreads,
-    GqlThreadsResponse, MERGE_QUEUE_ENTRY_QUERY, MERGE_QUEUE_QUERY, MergeQueueEntry, MergeResult,
-    REVIEW_STATE_QUERY, REVIEW_THREADS_QUERY,
+    GqlMergeQueueEntryResponse, GqlMergeQueueResponse, MERGE_QUEUE_ENTRY_QUERY, MERGE_QUEUE_QUERY,
+    MergeQueueEntry, MergeResult,
 };
 use super::credentials::{
     CredentialError, CredentialSource, GithubCredentials, Resolved, TokenPurpose,
@@ -408,29 +407,6 @@ impl GithubClient {
         Err(classify(resp.status(), resp.headers(), self.clock.now()))
     }
 
-    /// Number of parents on GitHub's recorded merge commit: more than one is a merge commit,
-    /// one (or unavailable) is a squash or rebase merge.
-    pub async fn merge_parent_count(
-        &self,
-        repo: &RepoRef,
-        merge_sha: &str,
-    ) -> Result<usize, GhError> {
-        if !sha_segment(merge_sha) {
-            return Err(GhError::NotFound);
-        }
-        let response: serde_json::Value = self
-            .get_fresh(repo, &format!("/commits/{merge_sha}"))
-            .await
-            .and_then(|fetched| match fetched {
-                Fetched::Fresh { body, .. } => Ok(body),
-                Fetched::NotModified => Err(GhError::Unexpected(304)),
-            })?;
-        Ok(response
-            .get("parents")
-            .and_then(serde_json::Value::as_array)
-            .map_or(0, Vec::len))
-    }
-
     async fn fetch<T: DeserializeOwned>(
         &self,
         repo: &RepoRef,
@@ -499,54 +475,6 @@ impl GithubClient {
             key,
             next_page,
         })
-    }
-
-    /// The review state of PR `number` (`REVIEW_STATE_QUERY`, one GraphQL `POST` with the
-    /// read token): head, author, reviews and their commits, the conversation and the first
-    /// 100 review threads (`pr_review_threads` reads the rest). `None` when GitHub shows no
-    /// such PR.
-    pub async fn pr_review_state(
-        &self,
-        repo: &RepoRef,
-        number: i64,
-    ) -> Result<Option<GqlPull>, GhError> {
-        let body: GqlResponse = self
-            .graphql(
-                repo,
-                TokenPurpose::Read,
-                REVIEW_STATE_QUERY,
-                serde_json::json!({ "owner": repo.owner, "name": repo.name, "number": number }),
-            )
-            .await?;
-        Ok(body
-            .data
-            .and_then(|d| d.repository)
-            .and_then(|r| r.pull_request))
-    }
-
-    /// The page of PR `number`'s review threads after cursor `after`
-    /// (`REVIEW_THREADS_QUERY`), as `pr_review_state` reads them.
-    pub async fn pr_review_threads(
-        &self,
-        repo: &RepoRef,
-        number: i64,
-        after: &str,
-    ) -> Result<Option<GqlThreads>, GhError> {
-        let body: GqlThreadsResponse = self
-            .graphql(
-                repo,
-                TokenPurpose::Read,
-                REVIEW_THREADS_QUERY,
-                serde_json::json!({
-                    "owner": repo.owner, "name": repo.name, "number": number, "after": after,
-                }),
-            )
-            .await?;
-        Ok(body
-            .data
-            .and_then(|d| d.repository)
-            .and_then(|r| r.pull_request)
-            .map(|p| p.review_threads))
     }
 
     /// The current state of PR `number`'s merge-queue entry, when it has one.
@@ -1017,7 +945,7 @@ impl GithubClient {
         })
     }
 
-    /// Stores the ETag of a result the poller has applied.
+    /// Stores the ETag of a result the caller has applied.
     pub async fn commit_etag(&self, key: &str, etag: &str) -> Result<(), GhError> {
         self.store
             .put_etag(key, etag, self.clock.now())

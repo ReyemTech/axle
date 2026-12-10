@@ -1,4 +1,4 @@
-//! The parts of GitHub's REST responses the poller reads. Unknown fields are ignored; every
+//! The parts of GitHub's REST responses Axle reads (the engine's adapter, Merge PR). Unknown fields are ignored; every
 //! string here is third-party text, capped and rendered as text wherever it is shown.
 
 use serde::Deserialize;
@@ -56,57 +56,9 @@ pub struct BaseRepo {
     pub default_branch: String,
 }
 
-/// `GET /repos/{o}/{r}/commits/{sha}/check-runs`.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct CheckRuns {
-    #[serde(default)]
-    pub check_runs: Vec<CheckRun>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CheckRun {
-    pub name: String,
-    /// `queued`, `in_progress` or `completed`.
-    pub status: String,
-    pub conclusion: Option<String>,
-}
-
-/// `GET /repos/{o}/{r}/commits/{sha}/status`.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct CombinedStatus {
-    /// `failure`, `pending` or `success` (`pending` also when there are no statuses).
-    #[serde(default)]
-    pub state: String,
-    #[serde(default)]
-    pub statuses: Vec<Status>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct Status {
-    pub context: String,
-    /// `error`, `failure`, `pending` or `success`.
-    pub state: String,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct User {
     pub login: String,
-}
-
-/// `GET /repos/{o}/{r}/pulls/{n}/reviews` (oldest first).
-#[derive(Debug, Clone, Deserialize)]
-pub struct Review {
-    pub id: i64,
-    pub user: Option<User>,
-    /// `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED` or `PENDING`.
-    pub state: String,
-    #[serde(default)]
-    pub body: Option<String>,
-    /// The commit the review was left on.
-    #[serde(default)]
-    pub commit_id: Option<String>,
-    #[serde(default)]
-    pub html_url: Option<String>,
 }
 
 /// One entry of `GET /repos/{o}/{r}/pulls/{n}/files` (a changed file; GitHub lists at most
@@ -122,36 +74,6 @@ pub struct PrFile {
     /// The file's unified diff hunks; GitHub leaves it out for a binary or very large file.
     #[serde(default)]
     pub patch: Option<String>,
-}
-
-/// `GET /repos/{o}/{r}/pulls/{n}/comments` (review comments on the diff).
-#[derive(Debug, Clone, Deserialize)]
-pub struct ReviewComment {
-    pub id: i64,
-    pub user: Option<User>,
-    #[serde(default)]
-    pub body: String,
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub line: Option<i64>,
-    /// The line it was left on; `line` is null once GitHub no longer places it on the diff.
-    #[serde(default)]
-    pub original_line: Option<i64>,
-    /// The comment it answers, for a reply in a thread.
-    #[serde(default)]
-    pub in_reply_to_id: Option<i64>,
-    #[serde(default)]
-    pub html_url: Option<String>,
-}
-
-/// `GET /repos/{o}/{r}/issues/{n}/comments` (the PR's conversation, oldest first).
-#[derive(Debug, Clone, Deserialize)]
-pub struct IssueComment {
-    pub id: i64,
-    pub user: Option<User>,
-    #[serde(default)]
-    pub body: String,
 }
 
 /// `GET /repos/{o}/{r}`: the merge methods the repository allows.
@@ -216,38 +138,6 @@ pub struct CompareResult {
     #[serde(default)]
     pub behind_by: u64,
 }
-
-/// The GraphQL read of one PR's review state (`GithubClient::pr_review_state`): what
-/// `delivery.auto_complete_on_clean_pr` decides from. GraphQL is needed because the REST API
-/// does not say whether a review thread is resolved.
-pub const REVIEW_STATE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      state isDraft mergeable headRefOid author { login }
-      reviews(last: 100) {
-        nodes { state author { login } commit { oid } submittedAt comments { totalCount } }
-      }
-      comments(last: 50) { nodes { author { __typename login } body createdAt } }
-      reviewThreads(first: 100) {
-        totalCount pageInfo { hasNextPage endCursor }
-        nodes { isResolved isOutdated comments(first: 1) { nodes { createdAt } } }
-      }
-    }
-  }
-}";
-
-/// A further page of one PR's review threads, after `REVIEW_STATE_QUERY`'s first 100.
-pub const REVIEW_THREADS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, \
-                                        $after: String!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      reviewThreads(first: 100, after: $after) {
-        totalCount pageInfo { hasNextPage endCursor }
-        nodes { isResolved isOutdated comments(first: 1) { nodes { createdAt } } }
-      }
-    }
-  }
-}";
 
 /// The current merge-queue entry for the task page (null when the PR is not in a queue).
 pub const MERGE_QUEUE_ENTRY_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
@@ -356,146 +246,6 @@ pub struct GqlMergeQueuePullRequest {
 #[derive(Debug, Clone, Deserialize)]
 pub struct GqlMergeQueueEntry {
     pub state: String,
-}
-
-/// GraphQL's answer to `REVIEW_THREADS_QUERY`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct GqlThreadsResponse {
-    pub data: Option<GqlThreadsData>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct GqlThreadsData {
-    pub repository: Option<GqlThreadsRepository>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GqlThreadsRepository {
-    pub pull_request: Option<GqlThreadsPull>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GqlThreadsPull {
-    pub review_threads: GqlThreads,
-}
-
-/// GraphQL's answer to `REVIEW_STATE_QUERY`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct GqlResponse {
-    pub data: Option<GqlData>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct GqlData {
-    pub repository: Option<GqlRepository>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GqlRepository {
-    pub pull_request: Option<GqlPull>,
-}
-
-/// One PR's review state as GraphQL reports it.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GqlPull {
-    /// `OPEN`, `CLOSED` or `MERGED`.
-    pub state: String,
-    #[serde(default)]
-    pub is_draft: bool,
-    /// `MERGEABLE`, `CONFLICTING` or `UNKNOWN` (still being computed).
-    #[serde(default)]
-    pub mergeable: Option<String>,
-    pub head_ref_oid: String,
-    pub author: Option<GqlActor>,
-    pub reviews: GqlNodes<GqlReview>,
-    pub comments: GqlNodes<GqlComment>,
-    pub review_threads: GqlThreads,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct GqlNodes<T> {
-    #[serde(default = "Vec::new")]
-    pub nodes: Vec<T>,
-}
-
-/// A login, and for an issue comment's author whether it is a `Bot`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct GqlActor {
-    #[serde(rename = "__typename", default)]
-    pub typename: Option<String>,
-    pub login: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct GqlReview {
-    /// `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED` or `PENDING`.
-    pub state: String,
-    pub author: Option<GqlActor>,
-    /// The commit the review was left on.
-    pub commit: Option<GqlCommit>,
-    #[serde(default, rename = "submittedAt")]
-    pub submitted_at: Option<String>,
-    /// How many review comments it holds (`None` when GitHub left it out).
-    #[serde(default)]
-    pub comments: Option<GqlCount>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GqlCount {
-    pub total_count: i64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct GqlCommit {
-    pub oid: String,
-}
-
-/// A comment in the PR's conversation.
-#[derive(Debug, Clone, Deserialize)]
-pub struct GqlComment {
-    pub author: Option<GqlActor>,
-    #[serde(default)]
-    pub body: String,
-    #[serde(default, rename = "createdAt")]
-    pub created_at: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GqlThreads {
-    pub total_count: i64,
-    pub page_info: GqlPageInfo,
-    #[serde(default = "Vec::new")]
-    pub nodes: Vec<GqlThread>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GqlPageInfo {
-    pub has_next_page: bool,
-    /// Where the next page starts.
-    #[serde(default)]
-    pub end_cursor: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GqlThread {
-    pub is_resolved: bool,
-    pub is_outdated: bool,
-    /// The thread's first comment (when it was opened).
-    pub comments: GqlNodes<GqlThreadComment>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GqlThreadComment {
-    pub created_at: Option<String>,
 }
 
 /// `GET /repos/{o}/{r}/releases`.

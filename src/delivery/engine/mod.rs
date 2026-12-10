@@ -22,7 +22,7 @@ pub mod registry;
 pub mod restack;
 pub mod review;
 pub mod rules;
-pub mod shadow;
+pub mod runner;
 pub mod status;
 pub mod webhook;
 

@@ -3,7 +3,7 @@
 <section aria-labelledby="engine-owners">
   <div class="section-head">
     <h2 id="engine-owners" class="section-title">Rule owners</h2>
-    <span class="muted">Who acts for each rule under your defaults (<a href="/ui/settings#setting-delivery.engine_rules">delivery engine rules</a>){% if forced %}; AXL_ENGINE_RULES_FORCE_POLLER is on, so every rule is on the poller{% endif %}</span>
+    <span class="muted">Who acts for each rule under your defaults (<a href="/ui/settings#setting-delivery.engine_rules">delivery engine rules</a>): built-in rules always run on the engine</span>
   </div>
   {% call layout::table("Rule owners", "engine-table engine-owners") %}
       <thead>

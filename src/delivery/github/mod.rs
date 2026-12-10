@@ -1,19 +1,15 @@
-//! The GitHub source: PR state, CI, reviews and merges, read with a token by polling.
-//!
-//! Credentials come only through `credentials::GithubCredentials`. `client::GithubClient`
-//! sends conditional GETs to `AXL_GITHUB_API_URL`; `poller::Poller` plans each cycle under
-//! an adaptive cap (`budget`) and hands what it read to `DeliveryService`.
+//! GitHub plumbing shared by the delivery engine's GitHub adapter (`delivery::engine::github`)
+//! and the UI merge: credentials (`credentials::GithubCredentials`, App installations,
+//! stored tokens), the write client (`client::GithubClient`: review requests, retargets,
+//! merges), the REST types and the review-text rules (`findings`).
 
 pub mod api;
 pub mod app;
 pub mod app_sync;
-pub mod budget;
 pub mod client;
-pub mod contain;
 pub mod credentials;
 pub mod findings;
 pub mod permissions;
-pub mod poller;
 pub mod resolver;
 pub mod verify;
 
@@ -27,11 +23,6 @@ pub const DEFAULT_API_URL: &str = "https://api.github.com";
 /// `AXL_GITHUB_POLL_SECS` default and floor.
 pub const DEFAULT_POLL_SECS: u64 = 90;
 pub const MIN_POLL_SECS: u64 = 30;
-/// `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE` default, which is also the highest value allowed.
-pub const MAX_REQUESTS_CEILING: u32 = 100;
-/// The lowest `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE`: one CI read (check runs and combined
-/// status, planned together), which a lower ceiling could never fit.
-pub const MIN_REQUESTS_PER_CYCLE: u32 = 2;
 
 /// The GitHub source's settings (`ServerConfig.github`).
 #[derive(Debug, Clone)]
@@ -41,10 +32,9 @@ pub struct GithubConfig {
     /// `AXL_GITHUB_MERGE_TOKEN`: the write-capable token the task page's **Merge PR** uses;
     /// `None` when unset or blank (nothing merges from the UI).
     pub merge_token: Option<SecretToken>,
-    /// `AXL_GITHUB_POLL_SECS`.
+    /// `AXL_GITHUB_POLL_SECS`: the engine's reconcile interval while webhooks are not
+    /// healthy.
     pub poll: Duration,
-    /// `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE`: lowers the per-cycle ceiling.
-    pub max_requests: u32,
     /// `AXL_GITHUB_API_URL`, without a trailing `/`.
     pub api_url: String,
     /// `AXL_GITHUB_APP_ID` with `AXL_GITHUB_APP_PRIVATE_KEY`: a GitHub App from env, which
@@ -63,7 +53,6 @@ impl Default for GithubConfig {
             token: None,
             merge_token: None,
             poll: Duration::from_secs(DEFAULT_POLL_SECS),
-            max_requests: MAX_REQUESTS_CEILING,
             api_url: DEFAULT_API_URL.to_string(),
             app: None,
             webhook_secret: None,
@@ -88,13 +77,6 @@ impl GithubConfig {
             Some(raw) => match raw.trim().parse::<u64>() {
                 Ok(n) if n >= MIN_POLL_SECS => n,
                 _ => return Err(ConfigError::GithubPollSecs(raw)),
-            },
-        };
-        let max_requests = match get("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE") {
-            None => MAX_REQUESTS_CEILING,
-            Some(raw) => match raw.trim().parse::<u32>() {
-                Ok(n) if (MIN_REQUESTS_PER_CYCLE..=MAX_REQUESTS_CEILING).contains(&n) => n,
-                _ => return Err(ConfigError::GithubMaxRequests(raw)),
             },
         };
         let api_url = match get("AXL_GITHUB_API_URL") {
@@ -133,7 +115,6 @@ impl GithubConfig {
             token,
             merge_token,
             poll: Duration::from_secs(poll),
-            max_requests,
             api_url,
             app,
             webhook_secret,
@@ -189,7 +170,6 @@ mod tests {
         let c = cfg(&[]).unwrap();
         assert!(c.token.is_none());
         assert_eq!(c.poll, Duration::from_secs(90));
-        assert_eq!(c.max_requests, 100);
         assert_eq!(c.api_url, "https://api.github.com");
         assert!(cfg(&[("AXL_GITHUB_TOKEN", "  ")]).unwrap().token.is_none());
         let t = cfg(&[("AXL_GITHUB_TOKEN", "ghp_x\n")])
@@ -206,30 +186,6 @@ mod tests {
         assert!(cfg(&[("AXL_GITHUB_POLL_SECS", "abc")]).is_err());
         let c = cfg(&[("AXL_GITHUB_POLL_SECS", "30")]).unwrap();
         assert_eq!(c.poll, Duration::from_secs(30));
-    }
-
-    #[test]
-    fn github_max_requests_range() {
-        for bad in ["0", "1", "101", "-1", "x"] {
-            let e = cfg(&[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", bad)]).unwrap_err();
-            assert!(e.to_string().contains("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE"));
-        }
-        let c = cfg(&[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "25")]).unwrap();
-        assert_eq!(c.max_requests, 25);
-    }
-
-    #[test]
-    fn github_max_requests_fits_one_ci_read() {
-        // CI is two requests (check runs and combined status); a ceiling of one never fits.
-        let e = cfg(&[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "1")]).unwrap_err();
-        let words = e.to_string();
-        assert!(
-            words.contains("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE"),
-            "{words}"
-        );
-        assert!(words.contains("2 to 100"), "{words}");
-        let c = cfg(&[("AXL_GITHUB_MAX_REQUESTS_PER_CYCLE", "2")]).unwrap();
-        assert_eq!(c.max_requests, 2);
     }
 
     #[test]

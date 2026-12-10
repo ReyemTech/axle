@@ -173,7 +173,7 @@ impl DeliveryService {
         }
         // While the engine owns `conflict_note` the episode is recorded but the note and the
         // wake are the engine's.
-        if !may_note || !self.poller_acts(task.project_id, "conflict_note").await? {
+        if !may_note {
             self.notifier()
                 .changed(task, TaskEventKind::PrConflict)
                 .await;

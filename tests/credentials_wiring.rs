@@ -161,7 +161,7 @@ async fn app_state_env_only_unchanged() {
     );
     assert!(github.merge.is_none());
     assert!(state.merger.is_none());
-    assert!(state.poller.is_some());
+    assert!(state.engine_handle.is_some());
     assert!(state.credentials.is_some());
     // Adopting finds nothing stored and changes nothing.
     let state = state.adopt_stored_credentials().await;

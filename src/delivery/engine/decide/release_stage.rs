@@ -10,7 +10,7 @@ use super::{Action, ActionKind, Decision, RuleContext, RuleId, short};
 use crate::delivery::engine::model::{
     CrState, DeployState, DeploymentSeen, PrSnapshot, ReleaseSeen,
 };
-use crate::delivery::github::poller::releases::tag_matches;
+use crate::delivery::signal::tag_matches;
 use crate::domain::{DeliveryStage, DeploySource, ReleaseSource};
 use crate::store::EngineMark;
 

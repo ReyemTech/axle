@@ -1399,6 +1399,11 @@ async fn merging_a_stacks_bottom_pr_leaves_the_task_open_for_the_next() {
         vec![merged()],
     );
     assert_eq!(f.merge(&t).await.unwrap().number, 13);
-    let task = f.store.get_task(t.id).await.unwrap().unwrap();
-    assert_eq!(task.delivery_stage, Some(DeliveryStage::Merged));
+    // The merge is on the PR rows at once; the engine's `stage_merged` rule moves the stage
+    // on its next pass (the UI nudges it).
+    let prs = f.store.task_prs(&[t.id]).await.unwrap();
+    assert!(
+        prs.iter().all(|p| p.state == axle::domain::PrState::Merged),
+        "{prs:?}"
+    );
 }

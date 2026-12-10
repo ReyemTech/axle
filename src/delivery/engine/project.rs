@@ -38,19 +38,6 @@ pub struct Projector {
     forge: Option<Arc<dyn Forge>>,
 }
 
-/// The old REST list rows as recent changes.
-pub fn recent_of(pulls: &[crate::delivery::github::api::PullRequest]) -> Vec<RecentChange> {
-    pulls
-        .iter()
-        .map(|p| RecentChange {
-            number: p.number,
-            title: p.title.clone(),
-            source_branch: p.head.ref_.clone(),
-            open: p.state == "open" && p.merged_at.is_none(),
-        })
-        .collect()
-}
-
 /// `owner/name` the way Axle's PR rows hold it (lowercased by `RepoRef`).
 pub fn row_repo(path: &str) -> String {
     RepoRef::parse(path).map_or_else(|| path.to_string(), |r| r.to_string())

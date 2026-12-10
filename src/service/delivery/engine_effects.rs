@@ -1,9 +1,7 @@
-//! What the delivery engine does when it acts for a rule it owns (DE 7/8 cutover). Each
-//! effect is the old poller's own effect where the poller's call can be reused (review
-//! requests and the cap note, completions, reopen, stage moves, the retarget note), and an
-//! engine-composed note with the poller's subject where the poller's call is tied to its own
-//! bookkeeping (the CI, findings and conflict notes, which the poller writes as part of its
-//! CI-change, review-cursor and conflict-episode records).
+//! What the delivery engine does when it acts for a rule: review requests and the cap note,
+//! completions, reopen, stage moves through guarded writes, releases and deployments through
+//! the signal service, the retarget and its note, and the CI, findings and conflict notes
+//! (under the subjects the old GitHub poller used, so a pre-0.1.15 note is recognised).
 //!
 //! Every effect is safe to run again after a crash between the effect and the engine's
 //! record of it: notes are checked against the thread since the lost attempt's claim
@@ -350,13 +348,11 @@ impl DeliveryService {
         let Some(task) = self.store.get_task(task.id).await? else {
             return Ok(Effect::Already("the task is gone".into()));
         };
-        let rows = self.store.task_prs(&[task.id]).await?;
-        if let Some(why) = stale_clean(&rows, decided) {
+        let prs = self.store.task_prs(&[task.id]).await?;
+        if let Some(why) = stale_clean(&prs, decided) {
             return Ok(Effect::Moved(why));
         }
-        let reads: Vec<(TaskPr, Option<super::auto_complete::Verdict>)> =
-            rows.into_iter().map(|p| (p, None)).collect();
-        Ok(match self.complete_clean(&task, &reads).await? {
+        Ok(match self.complete_clean(&task, &prs).await? {
             AutoOutcome::Completed(_) => Effect::Done("completed the clean task".into()),
             AutoOutcome::Missed => Effect::Moved("the task changed since it was read".into()),
             _ => Effect::Already("no open PR to complete from".into()),

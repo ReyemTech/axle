@@ -35,7 +35,7 @@
     <div class="field usage-actions"><button type="submit" class="secondary">Apply filters</button></div>
   </form>
   {% if a.rows.is_empty() %}
-  {% call ui::empty_with() %}No engine decisions{% if !a.filters.repo.is_empty() || !a.filters.pr.is_empty() || !a.filters.rule.is_empty() || !a.filters.outcome.is_empty() || !a.filters.credential.is_empty() %} match these filters{% else %} yet. They appear once the shadow engine (<code>AXL_ENGINE_SHADOW=true</code>) has a snapshot of an in-flight pull request{% endif %}.{% endcall %}
+  {% call ui::empty_with() %}No engine decisions{% if !a.filters.repo.is_empty() || !a.filters.pr.is_empty() || !a.filters.rule.is_empty() || !a.filters.outcome.is_empty() || !a.filters.credential.is_empty() %} match these filters{% else %} yet. They appear once the engine (on whenever a GitHub credential is configured) has a snapshot of an in-flight pull request{% endif %}.{% endcall %}
   {% else %}
   {% call layout::table("Engine decisions", "engine-table") %}
       <thead>
