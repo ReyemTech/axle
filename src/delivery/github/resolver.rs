@@ -81,6 +81,9 @@ pub struct CredentialResolver {
     env: PurposeTokens,
     env_app: Option<AppSecrets>,
     env_webhook: Option<SecretToken>,
+    /// `AXL_GITHUB_APP_CLIENT_ID` and `AXL_GITHUB_APP_CLIENT_SECRET`: override the stored
+    /// App's OAuth client.
+    env_oauth: Option<crate::delivery::github::app::OAuthClient>,
     secret_key: Option<SecretKey>,
     client: AppClient,
     tokens: TokenCache,
@@ -108,6 +111,7 @@ impl CredentialResolver {
             env,
             env_app,
             env_webhook,
+            env_oauth: None,
             secret_key,
             client: AppClient::new(api_url),
             tokens: TokenCache::new(),
@@ -115,6 +119,16 @@ impl CredentialResolver {
             caches: Mutex::new(Caches::default()),
             touched: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The App's OAuth client from env (`AXL_GITHUB_APP_CLIENT_ID`/`_SECRET`), over a stored
+    /// one.
+    pub fn with_env_oauth(
+        mut self,
+        oauth: Option<crate::delivery::github::app::OAuthClient>,
+    ) -> Self {
+        self.env_oauth = oauth;
+        self
     }
 
     pub fn with_binding(self, binding: Binding) -> Self {
@@ -186,7 +200,11 @@ impl CredentialResolver {
             .as_ref()
             .map(|s| SecretString::from(s.expose().to_string()));
         if let Some(app) = &self.env_app {
-            return Ok(Some(app.clone().with_webhook_secret(env_webhook)));
+            return Ok(Some(
+                app.clone()
+                    .with_webhook_secret(env_webhook)
+                    .with_oauth(self.env_oauth.clone()),
+            ));
         }
         let now = self.clock.now();
         if let Some(app) = Self::fresh(&self.caches().app, now, APP_CACHE_TTL) {
@@ -220,7 +238,10 @@ impl CredentialResolver {
                     .map_err(|e| open_error(e, what()))?;
                 let app =
                     AppSecrets::from_stored_json(&plain).map_err(|_| CredentialError::AppKey)?;
-                Some(app.with_webhook_secret(env_webhook))
+                Some(
+                    app.with_webhook_secret(env_webhook)
+                        .with_oauth(self.env_oauth.clone()),
+                )
             }
         };
         self.caches().app = Some(Cached {

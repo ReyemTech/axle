@@ -310,7 +310,12 @@ token ([webhooks](delivery.md#webhooks)).
   two minutes processes it again. A replayed delivery can at most queue a read again.
 - **Scopes.** A delivery counts for a scope only when the sending installation is bound to
   it; otherwise it is dropped and counted as `unbound`. An installation is bound only on a
-  single-scope server, or through the install callback with a valid signed `state`.
+  single-scope server, or through the install callback with a valid signed `state` **and**
+  proof that the installing user can access that installation: the OAuth `code` GitHub
+  sends with the install is exchanged for the user's token, and the installation id must be
+  in that user's `GET /user/installations`. The signed state alone only says which scope
+  started the install, so without the proof a tenant could bind another tenant's
+  installation id. The code and token are used once and never stored, logged or shown.
 - **Limits and logging.** Bodies over 2 MiB are refused (`413`), 600 requests a minute per
   App or hook (`429`), both before the signature and not recorded. Health rows keep only
   counts, event names and times; requests that fail the signature are counted under no

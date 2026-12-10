@@ -104,7 +104,48 @@ fn app_env() -> Vec<(&'static str, String)> {
         ("AXL_GITHUB_APP_PRIVATE_KEY", test_pem()),
         ("AXL_GITHUB_WEBHOOK_SECRET", SECRET.into()),
         ("AXL_SECRET_KEY", SECRET_KEY.into()),
+        ("AXL_GITHUB_APP_CLIENT_ID", "Iv1.client".into()),
+        ("AXL_GITHUB_APP_CLIENT_SECRET", "client-secret".into()),
     ]
+}
+
+/// GitHub's OAuth side: `good-code` buys the user token `ghu_user`, whose installations are
+/// 55 and 77 (over two pages); any other code is refused the way GitHub refuses it.
+fn oauth(stub: &GithubStub) {
+    stub.on(
+        "POST",
+        "/login/oauth/access_token",
+        vec![StubResponse::ok(
+            json!({ "error": "bad_verification_code" }),
+        )],
+    );
+    stub.on_body(
+        "POST",
+        "/login/oauth/access_token",
+        "good-code",
+        vec![StubResponse::ok(
+            json!({ "access_token": "ghu_user", "token_type": "bearer" }),
+        )],
+    );
+    stub.on_as(
+        "GET",
+        "/user/installations?per_page=100&page=1",
+        "Bearer ghu_user",
+        vec![
+            StubResponse::ok(json!({ "total_count": 2, "installations": [{ "id": 55 }] })).header(
+                "link",
+                "<https://api.github.com/user/installations?per_page=100&page=2>; rel=\"next\"",
+            ),
+        ],
+    );
+    stub.on_as(
+        "GET",
+        "/user/installations?per_page=100&page=2",
+        "Bearer ghu_user",
+        vec![StubResponse::ok(
+            json!({ "total_count": 2, "installations": [{ "id": 77 }] }),
+        )],
+    );
 }
 
 async fn app() -> App {
@@ -710,20 +751,112 @@ async fn callback_signed_binds_named_scope() {
     let a = app().await;
     let state = a.state.clone().with_scope_id(scope);
     one_installation(&a.stub, 77);
+    oauth(&a.stub);
     let signed = axle::delivery::install_state::sign(&key(), scope, T0);
     let (status, text) = get(
         router(state),
-        &format!("{CB}?installation_id=77&state={signed}"),
+        &format!("{CB}?installation_id=77&state={signed}&code=good-code&setup_action=install"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        !text.contains("good-code") && !text.contains("ghu_user"),
+        "{text}"
+    );
     let accounts = a
         .store
         .list_forge_accounts("github", &a.host)
         .await
         .unwrap();
     assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].external_id, "77");
     assert_eq!(accounts[0].binding, AccountBinding::State);
+}
+
+#[tokio::test]
+async fn callback_refuses_an_installation_the_user_cannot_access() {
+    let scope = ScopeId::new();
+    let a = app().await;
+    let state = a.state.clone().with_scope_id(scope);
+    one_installation(&a.stub, 88);
+    oauth(&a.stub);
+    let signed = axle::delivery::install_state::sign(&key(), scope, T0);
+    let (status, text) = get(
+        router(state),
+        &format!("{CB}?installation_id=88&state={signed}&code=good-code"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    assert!(text.contains("cannot access installation 88"), "{text}");
+    assert!(
+        a.store
+            .list_forge_accounts("github", &a.host)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Installation 88 was never even read: the proof comes first.
+    assert!(
+        !a.stub
+            .requests()
+            .iter()
+            .any(|r| r.path_and_query == "/app/installations/88")
+    );
+}
+
+#[tokio::test]
+async fn callback_refuses_a_missing_or_bad_code() {
+    let scope = ScopeId::new();
+    let a = app().await;
+    let state = a.state.clone().with_scope_id(scope);
+    one_installation(&a.stub, 77);
+    oauth(&a.stub);
+    let signed = axle::delivery::install_state::sign(&key(), scope, T0);
+    for tail in ["", "&code=", "&code=bad-code"] {
+        let (status, text) = get(
+            router(state.clone()),
+            &format!("{CB}?installation_id=77&state={signed}{tail}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{tail}: {text}");
+        assert!(!text.contains("bad-code"), "{text}");
+    }
+    assert!(
+        a.store
+            .list_forge_accounts("github", &a.host)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn callback_without_an_oauth_client_is_403() {
+    let scope = ScopeId::new();
+    let env: Vec<(&str, String)> = app_env()
+        .into_iter()
+        .filter(|(k, _)| !k.starts_with("AXL_GITHUB_APP_CLIENT"))
+        .collect();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let a = app_on(GithubStub::start().await, &env, "acme/web").await;
+    let state = a.state.clone().with_scope_id(scope);
+    one_installation(&a.stub, 77);
+    oauth(&a.stub);
+    let signed = axle::delivery::install_state::sign(&key(), scope, T0);
+    let (status, text) = get(
+        router(state),
+        &format!("{CB}?installation_id=77&state={signed}&code=good-code"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    assert!(text.contains("AXL_GITHUB_APP_CLIENT_ID"), "{text}");
+    assert!(
+        a.store
+            .list_forge_accounts("github", &a.host)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

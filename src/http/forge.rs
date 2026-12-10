@@ -30,7 +30,7 @@ use crate::delivery::engine::webhook::{WebhookDelivery, WebhookKind};
 use crate::delivery::github::resolver::{Binding, FORGE};
 use crate::delivery::links::RepoRef;
 use crate::domain::{ProjectId, ScopeId};
-use crate::service::forge_credentials::{ForgeCredentialService, error_class};
+use crate::service::forge_credentials::{ForgeCredentialService, InstallerProof, error_class};
 use crate::store::{AccountStatus, WebhookOutcome, WebhookRecord};
 
 /// The largest webhook body accepted (GitHub's push payloads stay well under it).
@@ -396,6 +396,9 @@ async fn sync_installations(t: &AppState) {
 pub struct CallbackQuery {
     installation_id: Option<String>,
     state: Option<String>,
+    /// The OAuth code GitHub adds when the App requests user authorization during install
+    /// (`request_oauth_on_install`). Never logged or echoed.
+    code: Option<String>,
 }
 
 fn text(status: StatusCode, body: &str) -> Response {
@@ -412,8 +415,16 @@ fn text(status: StatusCode, body: &str) -> Response {
 
 /// `GET /v1/forge/{forge}/install/callback`: the App's setup URL. Under `Binding::Auto`
 /// (one scope) it syncs the App's installations; a `state` that is present must still
-/// verify. Under `SignedState` the `state` must verify and name a scope served here, which
-/// then binds the installation. Answers a short text page.
+/// verify. No proof of who installed is needed there: every installation of the App belongs
+/// to the one scope anyway, so a substituted id gains nothing.
+///
+/// Under `SignedState` (several scopes share one App) the `state` must verify and name a
+/// scope served here, and the OAuth `code` GitHub sends with it must prove that the user who
+/// completed the install can access `installation_id` (`GET /user/installations` with the
+/// user-to-server token the code buys). Without that, anyone holding a valid install link
+/// for their own scope could bind another tenant's installation id. A missing or refused
+/// code, an id the user cannot access, or an App without an OAuth client is `403`. Answers a
+/// short text page.
 pub async fn install_callback(
     State(state): State<AppState>,
     Path(forge): Path<String>,
@@ -502,6 +513,51 @@ pub async fn install_callback(
     };
     let service =
         ForgeCredentialService::new(target.store.clone(), target.clock.clone(), target_resolver);
+    let Some(code) = q.code.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
+        return text(
+            StatusCode::FORBIDDEN,
+            "GitHub sent no authorization with this install, so Axle cannot confirm who \
+             installed it. The App must request user authorization during installation; start \
+             the install again from Axle.",
+        );
+    };
+    match service.confirm_installer(code, installation).await {
+        Ok(InstallerProof::Confirmed) => {}
+        Ok(InstallerProof::NotListed) => {
+            return text(
+                StatusCode::FORBIDDEN,
+                &format!(
+                    "The GitHub account that authorized this install cannot access installation \
+                     {installation}, so it was not connected."
+                ),
+            );
+        }
+        Ok(InstallerProof::BadCode) => {
+            return text(
+                StatusCode::FORBIDDEN,
+                "GitHub did not accept the authorization from this install (it may have expired \
+                 or been used). Start the install again from Axle.",
+            );
+        }
+        Ok(InstallerProof::NoOAuthClient) => {
+            return text(
+                StatusCode::FORBIDDEN,
+                "This server has no OAuth client ID and secret for the GitHub App, so it cannot \
+                 confirm who installed it. Set AXL_GITHUB_APP_CLIENT_ID and \
+                 AXL_GITHUB_APP_CLIENT_SECRET, or store the App with them.",
+            );
+        }
+        Err(e) => {
+            eprintln!("axl: GitHub App: confirm install: {}: {e}", error_class(&e));
+            return text(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "Axle could not confirm the install with GitHub ({}). Try again in a minute.",
+                    error_class(&e)
+                ),
+            );
+        }
+    }
     match service.bind_installation(installation).await {
         Ok(a) => text(
             StatusCode::OK,

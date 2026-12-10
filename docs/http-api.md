@@ -887,13 +887,16 @@ webhook secret. Other headers: `X-GitHub-Event` (required), `X-GitHub-Delivery` 
 ## `GET /v1/forge/{forge}/install/callback`
 
 The GitHub App's **Setup URL**. Query: `installation_id` (required), `state` (the signed
-install state from Axle's install link), `setup_action`. On a single-scope server it
-refreshes the App's installations; a `state` that is present must verify. On a hosted
-server the `state` must verify and name a scope served here, which then binds the
-installation. Answers a short plain-text page: `200` when connected; `400` for a missing
-installation id or a state that is malformed, tampered with, expired or names another
-scope; `404` for another forge, no GitHub App, or a hosted server without `AXL_SECRET_KEY`;
-`502` when GitHub could not be read.
+install state from Axle's install link), `code` (GitHub's OAuth code, sent when the App
+requests user authorization during installation), `setup_action`. On a single-scope server
+it refreshes the App's installations; a `state` that is present must verify. On a hosted
+server the `state` must verify and name a scope served here, and the `code` must prove that
+the installing user can access the installation; then it is bound. Answers a short
+plain-text page: `200` when connected; `400` for a missing installation id or a state that
+is malformed, tampered with, expired or names another scope; `403` (hosted) for a missing or
+refused code, an installation the user cannot access, or an App without an OAuth client;
+`404` for another forge, no GitHub App, or a hosted server without `AXL_SECRET_KEY`; `502`
+when GitHub could not be read. The code and the token it buys are never logged or shown.
 
 ## `POST /v1/usage`
 

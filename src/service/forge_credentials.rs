@@ -12,7 +12,7 @@ use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
 use crate::clock::Clock;
-use crate::delivery::github::app::{AppKeyError, AppSecrets, Installation};
+use crate::delivery::github::app::{AppKeyError, AppSecrets, Installation, OAuthClient};
 use crate::delivery::github::credentials::{CredentialError, SecretToken, TokenPurpose};
 use crate::delivery::github::resolver::{Binding, CredentialResolver, FORGE};
 use crate::delivery::seal;
@@ -42,6 +42,19 @@ pub enum ForgeCredentialError {
     NoInstallation(i64),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+/// What `confirm_installer` found out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallerProof {
+    /// The installing user can access the installation.
+    Confirmed,
+    /// The user's installations of this App do not include it.
+    NotListed,
+    /// GitHub refused the code (expired, used, another App's) or the token it gave.
+    BadCode,
+    /// The App has no OAuth client ID and secret, so nothing can be confirmed.
+    NoOAuthClient,
 }
 
 /// What one installation sync did.
@@ -144,11 +157,27 @@ impl ForgeCredentialService {
         webhook_secret: Option<String>,
         by: &str,
     ) -> Result<ForgeCredentialInfo, ForgeCredentialError> {
+        self.store_app_with_oauth(app_id, private_key_pem, webhook_secret, None, by)
+            .await
+    }
+
+    /// `store_app`, plus the App's OAuth client (the manifest conversion's `client_id` and
+    /// `client_secret`), sealed with the rest. A hosted server's install callback needs it to
+    /// confirm who installed the App.
+    pub async fn store_app_with_oauth(
+        &self,
+        app_id: String,
+        private_key_pem: &str,
+        webhook_secret: Option<String>,
+        oauth: Option<OAuthClient>,
+        by: &str,
+    ) -> Result<ForgeCredentialInfo, ForgeCredentialError> {
         let key = self
             .resolver
             .secret_key()
             .ok_or(ForgeCredentialError::NoSecretKey)?;
-        let app = AppSecrets::new(app_id.trim().to_string(), private_key_pem, webhook_secret)?;
+        let app = AppSecrets::new(app_id.trim().to_string(), private_key_pem, webhook_secret)?
+            .with_oauth(oauth);
         let slug = self
             .resolver
             .app_client()
@@ -304,6 +333,33 @@ impl ForgeCredentialService {
         }
         self.resolver.invalidate();
         Ok(report)
+    }
+
+    /// Whether the user who completed an install can access `installation_id`: exchanges the
+    /// OAuth `code` GitHub sent to the install callback for a user-to-server token and reads
+    /// `GET /user/installations`. Neither the code nor the token is kept or logged.
+    pub async fn confirm_installer(
+        &self,
+        code: &str,
+        installation_id: i64,
+    ) -> Result<InstallerProof, ForgeCredentialError> {
+        let app = self
+            .resolver
+            .app()
+            .await?
+            .ok_or(ForgeCredentialError::NoApp)?;
+        let Some(oauth) = app.oauth() else {
+            return Ok(InstallerProof::NoOAuthClient);
+        };
+        let client = self.resolver.app_client();
+        let Some(token) = client.exchange_oauth_code(oauth, code).await? else {
+            return Ok(InstallerProof::BadCode);
+        };
+        Ok(match client.user_installation_ids(&token).await? {
+            None => InstallerProof::BadCode,
+            Some(ids) if ids.contains(&installation_id) => InstallerProof::Confirmed,
+            Some(_) => InstallerProof::NotListed,
+        })
     }
 
     /// Binds installation `installation_id` to this scope, for a caller that has already

@@ -140,6 +140,23 @@ call 10 (neutral hints; the adapter never touches the store).
     short text page; failures name the reason (`malformed`, `bad signature`, `expired`,
     unknown scope) without echoing input. Without `AXL_SECRET_KEY` a SignedState server
     answers `404`.
+12a. *(Review fix, P1.)* **The callback proves who installed.** In SignedState mode a valid
+    state is not enough: it names the scope that started an install, not the installation.
+    The App must request user authorization during installation, so GitHub adds `code`; the
+    callback exchanges it (`POST <github>/login/oauth/access_token` with the App's OAuth
+    client ID and secret) for a user-to-server token and binds only when
+    `GET /user/installations` (all pages) lists `installation_id`. Missing or refused code,
+    an unlisted id, or no OAuth client → `403` plain text, nothing bound, the code and token
+    never logged. The OAuth client is stored sealed with the App
+    (`ForgeCredentialService::store_app_with_oauth`, `AppSecrets::oauth`), with env
+    overrides `AXL_GITHUB_APP_CLIENT_ID`/`AXL_GITHUB_APP_CLIENT_SECRET`. Auto mode is
+    unchanged: every installation is the one scope's, so a substituted id gains nothing.
+    **Note for DE 6/8 (the App manifest, built on a sibling branch; no manifest exists on
+    this branch):** set `request_oauth_on_install: true`, `setup_url` to
+    `<AXL_PUBLIC_URL>/v1/forge/github/install/callback`, keep `setup_on_update` as wanted,
+    and pass the conversion's `client_id` and `client_secret` to `store_app_with_oauth`
+    (or print them as `AXL_GITHUB_APP_CLIENT_ID`/`_SECRET` for operators who keep secrets
+    outside Axle).
 13. **UI:** a "GitHub webhooks" block at the top of **Projects**, shown when the server has
     a GitHub credential resolver or any health row: one row per source for the last 24 h
     with "last delivery 3 min ago (pull_request)", counts in words ("120 accepted · 2 bad

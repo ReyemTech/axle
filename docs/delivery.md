@@ -451,7 +451,15 @@ one scope, so every installation is its own. On a hosted server an installation 
 through the install callback, `GET /v1/forge/github/install/callback`, which is the App's
 **Setup URL**: GitHub sends the browser there after an install, with the signed `state`
 from Axle's install link, and Axle binds the installation to the scope the state names
-(the link is valid for an hour). On `axl serve` the callback refreshes the installations.
+(the link is valid for an hour). Because several scopes share one App there, the App must
+also **request user authorization (OAuth) during installation**: GitHub then adds a `code`,
+which Axle exchanges (with the App's OAuth client ID and secret,
+`AXL_GITHUB_APP_CLIENT_ID`/`AXL_GITHUB_APP_CLIENT_SECRET` or the stored App's) for the
+installing user's token, and it binds the installation only if that user can access it
+(`GET /user/installations`). A missing or refused code, or an installation the user cannot
+see, is refused with `403`, so a valid install link cannot be used to claim someone else's
+installation. On `axl serve` the callback only refreshes the installations: every
+installation of the App is that server's anyway, so no proof is needed.
 
 **Health.** Projects shows a **GitHub webhooks** block: per installation (or repository
 webhook) the last delivery and the last day's counts by outcome (accepted, ignored,

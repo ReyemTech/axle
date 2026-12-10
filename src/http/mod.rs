@@ -650,18 +650,21 @@ fn credentials_from_config(
     if gh.token.is_none() && gh.app.is_none() && config.secret_key.is_none() {
         return (None, None);
     }
-    let resolver = Arc::new(CredentialResolver::new(
-        store.clone(),
-        clock.clone(),
-        gh.api_url.clone(),
-        PurposeTokens {
-            read: gh.token.clone(),
-            merge: gh.merge_token.clone(),
-        },
-        gh.app.clone(),
-        gh.webhook_secret.clone(),
-        config.secret_key.clone(),
-    ));
+    let resolver = Arc::new(
+        CredentialResolver::new(
+            store.clone(),
+            clock.clone(),
+            gh.api_url.clone(),
+            PurposeTokens {
+                read: gh.token.clone(),
+                merge: gh.merge_token.clone(),
+            },
+            gh.app.clone(),
+            gh.webhook_secret.clone(),
+            config.secret_key.clone(),
+        )
+        .with_env_oauth(gh.app_oauth.clone()),
+    );
     let github = (gh.token.is_some() || gh.app.is_some()).then(|| {
         let read = resolver.clone() as Arc<dyn GithubCredentials>;
         let merge = (gh.merge_token.is_some() || gh.app.is_some())
