@@ -12,7 +12,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use super::client::REQUEST_TIMEOUT;
+use super::client::{REQUEST_TIMEOUT, rate_limit};
 use super::credentials::{CredentialError, SecretToken, TokenPurpose};
 use super::permissions::describe;
 
@@ -142,6 +142,12 @@ impl TokenVerifier {
     async fn probe(&self, token: &SecretToken, p: &Probe) -> Outcome {
         match self.send(token, p.method.clone(), &p.path).await {
             Err(e) => Outcome::Failed(e),
+            // A rate limit says nothing about permissions: the check is incomplete.
+            Ok((status, headers, body))
+                if let Some(e) = rate_limit(status, &headers, &body, OffsetDateTime::now_utc()) =>
+            {
+                Outcome::Failed(e.to_string())
+            }
             Ok((status, headers, _)) => match status {
                 200..=299 | 409 => Outcome::Allowed,
                 422 if p.method == reqwest::Method::GET => Outcome::Allowed,
@@ -196,6 +202,12 @@ impl TokenVerifier {
             }
             Ok((401, _, _)) => {
                 check.error = Some("GitHub rejected the token".into());
+                return check;
+            }
+            Ok((status, headers, body))
+                if let Some(e) = rate_limit(status, &headers, &body, OffsetDateTime::now_utc()) =>
+            {
+                check.error = Some(e.to_string());
                 return check;
             }
             Ok((403, headers, _)) => {

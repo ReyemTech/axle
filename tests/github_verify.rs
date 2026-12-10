@@ -150,3 +150,73 @@ async fn reserved_characters_stay_in_the_repo_segment() {
         .await;
     assert_eq!(stub.requests()[0].path_and_query, "/repos/acme/we%20b%231");
 }
+
+#[tokio::test]
+async fn rate_limited_probe_is_an_incomplete_check_not_a_missing_permission() {
+    // A probe answered with the primary limit spent, a retry-after, or a secondary limit in
+    // the body: the check could not finish; nothing is reported missing.
+    for limited in [
+        StubResponse::json(403, json!({ "message": "API rate limit exceeded" }))
+            .header("x-ratelimit-remaining", "0")
+            .header("x-ratelimit-reset", "4102444800"),
+        StubResponse::json(403, json!({ "message": "slow down" })).header("retry-after", "60"),
+        StubResponse::json(
+            403,
+            json!({ "message": "You have exceeded a secondary rate limit." }),
+        ),
+        StubResponse::json(429, json!({ "message": "Too many requests" })),
+    ] {
+        let stub = GithubStub::start().await;
+        readable(&stub);
+        stub.get("/repos/acme/web/pulls?per_page=1", vec![limited]);
+        let check = TokenVerifier::new(stub.url.clone())
+            .check(&token(), "acme/web", TokenPurpose::Read)
+            .await;
+        assert!(check.missing.is_empty(), "{check:?}");
+        assert!(
+            check
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("rate limit")),
+            "{check:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rate_limited_repo_read_is_not_a_missing_metadata_permission() {
+    let stub = GithubStub::start().await;
+    stub.get(
+        "/repos/acme/web",
+        vec![
+            StubResponse::json(403, json!({ "message": "API rate limit exceeded" }))
+                .header("x-ratelimit-remaining", "0")
+                .header("x-ratelimit-reset", "4102444800"),
+        ],
+    );
+    let check = TokenVerifier::new(stub.url.clone())
+        .check(&token(), "acme/web", TokenPurpose::Read)
+        .await;
+    assert!(check.missing.is_empty(), "{check:?}");
+    assert!(
+        check
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("rate limit")),
+        "{check:?}"
+    );
+    assert_eq!(stub.requests().len(), 1, "stops after the repo read");
+    // A plain 403 still names Metadata.
+    let stub = GithubStub::start().await;
+    stub.get(
+        "/repos/acme/web",
+        vec![StubResponse::json(
+            403,
+            json!({ "message": "Resource not accessible by personal access token" }),
+        )],
+    );
+    let check = TokenVerifier::new(stub.url.clone())
+        .check(&token(), "acme/web", TokenPurpose::Read)
+        .await;
+    assert_eq!(check.missing.len(), 1, "{check:?}");
+}
