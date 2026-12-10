@@ -78,6 +78,7 @@ pub struct CredentialResolver {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     host: String,
+    api_url: String,
     env: PurposeTokens,
     env_app: Option<AppSecrets>,
     env_webhook: Option<SecretToken>,
@@ -108,12 +109,13 @@ impl CredentialResolver {
             store,
             clock,
             host,
+            api_url: api_url.trim_end_matches('/').to_string(),
             env,
             env_app,
             env_webhook,
             env_oauth: None,
             secret_key,
-            client: AppClient::new(api_url),
+            client: AppClient::new(api_url.clone()),
             tokens: TokenCache::new(),
             binding: Mutex::new(Binding::SignedState),
             caches: Mutex::new(Caches::default()),
@@ -148,6 +150,11 @@ impl CredentialResolver {
     /// The host this resolver's credentials and accounts are keyed by.
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// The REST API base this resolver's requests go to (`AXL_GITHUB_API_URL`).
+    pub fn api_url(&self) -> &str {
+        &self.api_url
     }
 
     pub fn secret_key(&self) -> Option<&SecretKey> {

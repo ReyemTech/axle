@@ -129,7 +129,12 @@ async fn store_pat_refused_without_key() {
     let f = fx(false, false, Binding::Auto).await;
     let err = f
         .svc
-        .store_pat(TokenPurpose::Read, SecretString::from("ghp_abcd"), "owner")
+        .store_pat(
+            TokenPurpose::Read,
+            SecretString::from("ghp_abcd"),
+            "owner",
+            None,
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, ForgeCredentialError::NoSecretKey), "{err}");
@@ -154,6 +159,7 @@ async fn store_pat_verifies_and_seals() {
             TokenPurpose::Read,
             SecretString::from("ghp_SECRETwxyz"),
             "owner",
+            None,
         )
         .await
         .unwrap();
@@ -198,7 +204,12 @@ async fn store_pat_rejected_token() {
     f.stub.on("GET", "/user", vec![StubResponse::status(401)]);
     let err = f
         .svc
-        .store_pat(TokenPurpose::Merge, SecretString::from("ghp_bad1"), "owner")
+        .store_pat(
+            TokenPurpose::Merge,
+            SecretString::from("ghp_bad1"),
+            "owner",
+            None,
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, ForgeCredentialError::Rejected), "{err}");
@@ -241,7 +252,12 @@ async fn revoke_credential() {
     );
     let info = f
         .svc
-        .store_pat(TokenPurpose::Read, SecretString::from("ghp_abcd"), "owner")
+        .store_pat(
+            TokenPurpose::Read,
+            SecretString::from("ghp_abcd"),
+            "owner",
+            None,
+        )
         .await
         .unwrap();
     assert!(f.svc.revoke(info.id).await.unwrap());
@@ -399,4 +415,103 @@ async fn bind_unknown_installation_refused() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// `acme/web` answers every read probe; `acme/api` refuses Checks.
+fn probes(stub: &GithubStub) {
+    stub.on(
+        "GET",
+        "/user",
+        vec![StubResponse::ok(json!({ "login": "mario" }))],
+    );
+    for repo in ["acme/web", "acme/api"] {
+        stub.get(
+            &format!("/repos/{repo}"),
+            vec![StubResponse::ok(json!({ "default_branch": "main" }))],
+        );
+        for p in [
+            "pulls?per_page=1",
+            "commits?per_page=1",
+            "deployments?per_page=1",
+            "commits/main/check-runs?per_page=1",
+            "commits/main/status",
+        ] {
+            stub.get(
+                &format!("/repos/{repo}/{p}"),
+                vec![StubResponse::ok(json!([]))],
+            );
+        }
+    }
+    stub.get(
+        "/repos/acme/api/commits/main/check-runs?per_page=1",
+        vec![
+            StubResponse::json(403, json!({}))
+                .header("x-accepted-github-permissions", "checks=read"),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn check_pat_reports_each_repo() {
+    let f = fx(true, false, Binding::Auto).await;
+    probes(&f.stub);
+    let check = f
+        .svc
+        .check_pat(
+            TokenPurpose::Read,
+            &SecretString::from("ghp_abcd"),
+            &["acme/web".to_string(), "acme/api".to_string()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(check.login, "mario");
+    assert_eq!(check.repos.len(), 2);
+    assert!(check.repos[0].missing.is_empty());
+    assert_eq!(check.repos[1].missing, vec!["Checks: read".to_string()]);
+    assert!(
+        f.svc.list().await.unwrap().is_empty(),
+        "checking stores nothing"
+    );
+}
+
+#[tokio::test]
+async fn check_pat_needs_no_key() {
+    let f = fx(false, false, Binding::Auto).await;
+    probes(&f.stub);
+    let check = f
+        .svc
+        .check_pat(
+            TokenPurpose::Read,
+            &SecretString::from("ghp_abcd"),
+            &["acme/web".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(check.repos.len(), 1);
+}
+
+#[tokio::test]
+async fn store_pat_keeps_verified_permissions() {
+    let f = fx(true, false, Binding::Auto).await;
+    probes(&f.stub);
+    let token = SecretString::from("ghp_abcd");
+    let check = f
+        .svc
+        .check_pat(TokenPurpose::Read, &token, &["acme/api".into()])
+        .await
+        .unwrap();
+    let info = f
+        .svc
+        .store_pat(
+            TokenPurpose::Read,
+            token,
+            "owner",
+            Some(check.stored_json(T0)),
+        )
+        .await
+        .unwrap();
+    let perms = info.permissions.unwrap();
+    assert_eq!(perms["repos"][0]["repo"], "acme/api");
+    assert_eq!(perms["repos"][0]["missing"][0], "Checks: read");
+    assert_eq!(perms["checked_at"], "2026-12-09T09:00:00Z");
 }

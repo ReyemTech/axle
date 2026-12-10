@@ -8,6 +8,7 @@ pub mod delivery;
 pub mod enroll;
 pub mod forge_credentials;
 pub mod forge_webhooks;
+pub mod forge_status;
 pub mod handoff;
 pub mod hosts;
 pub mod identity;

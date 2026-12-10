@@ -15,6 +15,7 @@ use crate::clock::Clock;
 use crate::delivery::github::app::{AppKeyError, AppSecrets, Installation, OAuthClient};
 use crate::delivery::github::credentials::{CredentialError, SecretToken, TokenPurpose};
 use crate::delivery::github::resolver::{Binding, CredentialResolver, FORGE};
+use crate::delivery::github::verify::{RepoCheck, TokenVerifier};
 use crate::delivery::seal;
 use crate::http::Shutdown;
 use crate::store::{
@@ -55,6 +56,27 @@ pub enum InstallerProof {
     BadCode,
     /// The App has no OAuth client ID and secret, so nothing can be confirmed.
     NoOAuthClient,
+}
+
+/// What `check_pat` found: whose token it is, when it expires, and what it may do per repo.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TokenCheck {
+    pub login: String,
+    #[serde(with = "time::serde::rfc3339::option", default)]
+    pub expires_at: Option<time::OffsetDateTime>,
+    pub repos: Vec<RepoCheck>,
+}
+
+impl TokenCheck {
+    /// The `permissions` JSON a stored token keeps: `{"checked_at": …, "repos": [RepoCheck]}`.
+    pub fn stored_json(&self, checked_at: time::OffsetDateTime) -> serde_json::Value {
+        serde_json::json!({
+            "checked_at": checked_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default(),
+            "repos": self.repos,
+        })
+    }
 }
 
 /// What one installation sync did.
@@ -100,13 +122,44 @@ impl ForgeCredentialService {
         &self.resolver
     }
 
+    /// Checks a personal token without storing it: `GET /user` must accept it (else
+    /// `Rejected`), then each of `repos` is probed for `purpose` (`github::verify`). Needs no
+    /// `AXL_SECRET_KEY`.
+    pub async fn check_pat(
+        &self,
+        purpose: TokenPurpose,
+        token: &SecretString,
+        repos: &[String],
+    ) -> Result<TokenCheck, ForgeCredentialError> {
+        let secret = SecretToken::new(token.expose_secret().trim().to_string());
+        let user = self
+            .resolver
+            .app_client()
+            .token_user(&secret)
+            .await?
+            .ok_or(ForgeCredentialError::Rejected)?;
+        let verifier = TokenVerifier::new(self.resolver.api_url().to_string());
+        let mut checks = Vec::with_capacity(repos.len());
+        for repo in repos {
+            checks.push(verifier.check(&secret, repo, purpose).await);
+        }
+        Ok(TokenCheck {
+            login: user.login,
+            expires_at: user.expires_at,
+            repos: checks,
+        })
+    }
+
     /// Stores a personal token for `purpose`, after `GET /user` accepts it. Refused without
     /// `AXL_SECRET_KEY` (nothing is sent then). Replaces the purpose's current token.
+    /// `permissions` is what `check_pat` found (`TokenCheck::stored_json`), kept for
+    /// `axl github status`.
     pub async fn store_pat(
         &self,
         purpose: TokenPurpose,
         token: SecretString,
         by: &str,
+        permissions: Option<serde_json::Value>,
     ) -> Result<ForgeCredentialInfo, ForgeCredentialError> {
         let key = self
             .resolver
@@ -138,7 +191,7 @@ impl ForgeCredentialService {
                 key_id: &sealed.key_id,
                 last4: Some(&last4),
                 account_login: Some(&user.login),
-                permissions: None,
+                permissions: permissions.as_ref(),
                 expires_at: user.expires_at,
                 created_by: by,
                 now: self.clock.now(),
