@@ -453,10 +453,7 @@ store_matrix!(
         let f = fx(store).await;
         let k = key();
         // An attempt claimed the CI note at T0 and the process died before finishing it.
-        let sk = send_key(
-            Some(f.task.id.as_uuid()),
-            "ci_note:github.com/acme/web#9@aaa",
-        );
+        let sk = send_key("ci_note:github.com/acme/web#9@aaa");
         let c = f
             .store
             .claim_engine_send(&EngineSendClaim {
@@ -497,10 +494,7 @@ store_matrix!(
     |store: Arc<dyn Store>| async move {
         let f = fx(store).await;
         let fake = Arc::new(Fake::default());
-        let sk = send_key(
-            Some(f.task.id.as_uuid()),
-            "ci_note:github.com/acme/web#9@aaa",
-        );
+        let sk = send_key("ci_note:github.com/acme/web#9@aaa");
         *fake.takeover.lock().unwrap() = Some((f.store.clone(), sk.clone()));
         let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::ZERO);
         f.set("engine").await;

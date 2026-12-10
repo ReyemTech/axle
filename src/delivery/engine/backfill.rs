@@ -179,7 +179,7 @@ pub async fn backfill(store: &dyn Store, b: &BackfillPr<'_>) -> StoreResult<Back
         let Some(reason) = done_by_poller(a, b) else {
             continue;
         };
-        let key = send_key(Some(b.task_id), &a.idempotency_key);
+        let key = send_key(&a.idempotency_key);
         if store
             .seed_engine_send(&EngineSendSeed {
                 key: b.key,

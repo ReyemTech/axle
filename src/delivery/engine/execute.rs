@@ -47,13 +47,14 @@ pub fn backoff(attempt: i64) -> time::Duration {
     (FIRST_BACKOFF * 2_i32.pow(doublings)).min(MAX_BACKOFF)
 }
 
-/// The ledger key of an action: the task and the action's idempotency key (which names the
-/// forge host, repo and PR or task). The scope is the ledger row's own.
-pub fn send_key(task_id: Option<Uuid>, idempotency_key: &str) -> String {
-    match task_id {
-        Some(t) => format!("{t}/{idempotency_key}"),
-        None => format!("-/{idempotency_key}"),
-    }
+/// The ledger key of an action: its idempotency key, which names the forge host, repo and PR,
+/// and already carries the task for every action that is about the task (a note in its
+/// thread, a task or stage change: `decide` adds it), so a PR moved to another task acts for
+/// that task too. A forge write (a review request, the review cap note, a retarget) is about
+/// the PR alone and stays sent once for it, whichever task holds the PR. The task is the
+/// ledger row's own column, and the scope too.
+pub fn send_key(idempotency_key: &str) -> String {
+    idempotency_key.to_string()
 }
 
 /// What the live path needs about one PR: its project, the owner of each rule, and what an
@@ -337,7 +338,7 @@ impl Executor {
             )
             .await;
         }
-        let key = send_key(d.task_id, &a.idempotency_key);
+        let key = send_key(&a.idempotency_key);
         let claim = self
             .store
             .claim_engine_send(&EngineSendClaim {
