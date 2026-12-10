@@ -13,7 +13,7 @@ pub struct ConflictNote;
 
 pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
     let skip = |reason: String| Decision::skip(RuleId::CONFLICT_NOTE, reason);
-    if let Some(reason) = open_skip(s) {
+    if let Some(reason) = open_skip(s, ctx) {
         return skip(reason);
     }
     let status = ctx.task.map(|t| t.status);

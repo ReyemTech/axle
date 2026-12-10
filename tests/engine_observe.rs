@@ -105,6 +105,8 @@ struct FakeForge {
     probed: Mutex<Vec<Vec<WorkState>>>,
     /// What `releases` lists (`None`: unsupported).
     releases: Mutex<Option<Vec<ReleaseSeen>>>,
+    /// `releases` fails with this.
+    releases_error: Mutex<Option<ObserveError>>,
     /// `contains` answers by target; the targets it was asked about.
     contains: Mutex<HashMap<String, bool>>,
     compared: Mutex<Vec<String>>,
@@ -177,6 +179,9 @@ impl Forge for FakeForge {
         _repo: &ForgeRepo,
         _list: ReleaseList,
     ) -> Result<Option<Vec<ReleaseSeen>>, ObserveError> {
+        if let Some(e) = self.releases_error.lock().unwrap().clone() {
+            return Err(e);
+        }
         Ok(self.releases.lock().unwrap().clone())
     }
     async fn contains(

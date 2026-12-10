@@ -269,12 +269,26 @@ impl Observer {
                     .filter(|f| norm(&f.pr.repo) == repo_norm)
                     .collect();
                 // PRs observed in this item are already stored; only a changed delivery
-                // view is written again.
+                // view is written again. The release side is extra: a failed read (a missing
+                // Contents permission, a limit) is logged, keeps what it found before the
+                // failure, and never fails the item.
                 let before: Vec<Option<DeliveryView>> =
                     snaps.iter().map(|s| s.delivery.clone()).collect();
-                let mut refreshed = self
+                let mut refreshed = match self
                     .refresh_delivery(&repo, &linked, &mut snaps, &stored)
-                    .await?;
+                    .await
+                {
+                    Ok(refreshed) => refreshed,
+                    Err(e) => {
+                        (self.log)(format!(
+                            "engine: releases and deployments {}/{}: {}: {e}",
+                            repo.host,
+                            repo.path,
+                            e.class()
+                        ));
+                        Vec::new()
+                    }
+                };
                 self.extend(&mut refreshed).await;
                 let changed = snaps
                     .iter()

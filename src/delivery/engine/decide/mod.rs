@@ -365,9 +365,15 @@ fn common_skip(ctx: &RuleContext) -> Option<String> {
         .then(|| "no in-flight task is linked to this PR".to_string())
 }
 
-/// The skip of a rule that acts only on an open PR, if it applies.
-pub fn open_skip(s: &PrSnapshot) -> Option<String> {
-    (s.change.state != CrState::Open).then(|| format!("PR is {}", s.change.state.as_str()))
+/// The skip of a rule that acts only on an open PR of an unfinished task, if it applies.
+/// (A finished task is decided only while the comparator follows it, `SETTLED_FOLLOW`.)
+pub fn open_skip(s: &PrSnapshot, ctx: &RuleContext) -> Option<String> {
+    if s.change.state != CrState::Open {
+        return Some(format!("PR is {}", s.change.state.as_str()));
+    }
+    ctx.task
+        .filter(|t| matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled))
+        .map(|t| format!("task is {}", t.status.as_str()))
 }
 
 /// One decision per rule in `registry`, in its order. The common skip applies to every rule.

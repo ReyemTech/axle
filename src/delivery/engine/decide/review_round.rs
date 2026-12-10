@@ -228,7 +228,7 @@ impl crate::delivery::engine::registry::Rule for ReviewRound {
         ctx: &super::RuleContext,
         now: time::OffsetDateTime,
     ) -> Decision {
-        if let Some(reason) = super::open_skip(s) {
+        if let Some(reason) = super::open_skip(s, ctx) {
             return Decision::skip(RuleId("review_round"), reason);
         }
         rule(s, marks, ctx, now)

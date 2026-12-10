@@ -29,7 +29,7 @@ pub fn landing_branch(parents: &[PrSnapshot]) -> String {
 
 pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
     let skip = |reason: String| Decision::skip(RuleId::STACK_RETARGET, reason);
-    if let Some(reason) = open_skip(s) {
+    if let Some(reason) = open_skip(s, ctx) {
         return skip(reason);
     }
     let number = s.change.number;
