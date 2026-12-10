@@ -790,8 +790,20 @@ async fn engine_activity_is_an_engine_frame() {
 async fn engine_page_lists_rule_owners() {
     let app = app().await;
     let cookie = app.login().await;
-    let page = app.get("/ui/engine/shadow", Some(&cookie)).await;
+    // Only on the Health tab, under the tab strip: the other tabs start with their content.
+    for other in ["/ui/engine/activity", "/ui/engine/shadow"] {
+        let page = app.get(other, Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert!(!page.body.contains("engine-owners"), "{other}");
+    }
+    let page = app.get("/ui/engine", Some(&cookie)).await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let tabs_at = page
+        .body
+        .find("aria-label=\"Engine views\"")
+        .expect("tab strip");
+    let owners_at = page.body.find("engine-owners").expect("owners");
+    assert!(tabs_at < owners_at, "the owners come after the tab strip");
     let owners = select_texts(&page, "table.engine-owners tbody td:nth-child(2)");
     assert_eq!(owners.len(), 9, "{owners:?}");
     // The engine does not run in this test server: every rule is on the poller, in words.

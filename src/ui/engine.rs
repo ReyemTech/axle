@@ -220,7 +220,13 @@ async fn page(
 ) -> UiResult<Response> {
     let defaults = settings::effective_or_defaults(&*state.store, None).await;
     let theme = defaults.theme();
-    let (owners, overrides) = owners(state, &defaults).await?;
+    // The rule owners sit on the Health tab, under its panel: the other tabs start with
+    // their own content.
+    let (owners, overrides) = if health.is_some() {
+        owners(state, &defaults).await?
+    } else {
+        (Vec::new(), Vec::new())
+    };
     html(&EnginePage {
         csrf: Some(session.csrf),
         notice: session.notice,

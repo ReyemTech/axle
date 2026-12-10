@@ -248,7 +248,7 @@ runs (`AXL_ENGINE_SHADOW=true`, see
 [Delivery](delivery.md#shadow-decisions-delivery-engine)). It only reads; nothing on it
 changes a task or a pull request.
 
-Above the tabs, **Rule owners** lists every rule with who acts for it under your defaults,
+On the **Health** tab, under its panel, **Rule owners** lists every rule with who acts for it under your defaults,
 as a word and in words: **poller** (the GitHub poller acts, the engine records), **shadow**
 (the engine records only: an embedder's rule) or **engine** (the engine acts, the poller skips
 it), and why (not set, set in `delivery.engine_rules`, the engine is not running, or the
