@@ -464,6 +464,8 @@ pub struct ScriptedForge {
     pub ones: std::sync::Mutex<Vec<PrSnapshot>>,
     pub recent: std::sync::Mutex<Vec<RecentChange>>,
     pub contains: std::sync::Mutex<Option<bool>>,
+    /// `observe_one` of this number fails with a transient error.
+    pub fail_one: std::sync::Mutex<Option<i64>>,
 }
 
 #[async_trait::async_trait]
@@ -499,6 +501,9 @@ impl Forge for ScriptedForge {
         number: i64,
         _known: Option<&KnownHead>,
     ) -> Result<Option<PrSnapshot>, ObserveError> {
+        if *self.fail_one.lock().unwrap() == Some(number) {
+            return Err(ObserveError::Transient("boom".into()));
+        }
         let all: Vec<PrSnapshot> = self
             .ones
             .lock()
@@ -887,3 +892,36 @@ store_matrix!(health_token_and_project_scopes, |store| async move {
         Some(HealthState::Ok)
     );
 });
+
+store_matrix!(
+    a_failing_linked_read_still_projects_the_open_prs,
+    |store| async move {
+        let f = fx(store).await;
+        // PR 9 is open (read with the repository); PR 11 is linked, not open, and its own read
+        // fails: the item fails, but PR 9's row and files are written.
+        let other = f.unlinked_task("other").await;
+        f.delivery
+            .link_pr(Caller::Human, other, "https://github.com/acme/web/pull/11")
+            .await
+            .unwrap();
+        let forge = Arc::new(ScriptedForge::default());
+        let mut s = snap(9, "aaaa1111");
+        s.change.files = vec![
+            serde_json::from_value(serde_json::json!(
+                {"path": "src/a.rs", "additions": 1, "deletions": 0, "change": "modified"}
+            ))
+            .unwrap(),
+        ];
+        *forge.open.lock().unwrap() = vec![s];
+        *forge.fail_one.lock().unwrap() = Some(11);
+        let obs = f.observer(forge, EngineHandle::new());
+        f.drain(&obs).await;
+        assert_eq!(f.pr().await.head_sha.as_deref(), Some("aaaa1111"));
+        let live = f
+            .store
+            .live_reservations(Some(f.project.id), T0)
+            .await
+            .unwrap();
+        assert_eq!(live.len(), 1, "{live:?}");
+    }
+);

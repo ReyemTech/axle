@@ -381,7 +381,12 @@ impl Observer {
                                 repo.host, repo.path
                             ));
                         }
-                        Err(e) => return Err(ItemError::Observe(e)),
+                        Err(e) => {
+                            // What is stored is projected before the item fails, so the
+                            // retry (which finds these heads already stored) loses nothing.
+                            self.project_all(&repo, &snaps, &stored).await;
+                            return Err(ItemError::Observe(e));
+                        }
                     }
                 }
                 let linked: Vec<&InFlight> = linked
