@@ -139,7 +139,8 @@ impl PostgresStore {
         let n = sqlx::query(
             "UPDATE engine_sends
                 SET state = $3, error_class = $4, reason = $5, next_attempt_at = $6,
-                    lease_until = NULL, finished_at = $7, updated_at = $8
+                    lease_until = NULL, finished_at = $7, updated_at = $8,
+                    attempts = attempts - $9
               WHERE send_key = $1 AND attempts = $2 AND state = 'sending'",
         )
         .bind(f.send_key)
@@ -150,6 +151,7 @@ impl PostgresStore {
         .bind(f.next_attempt_at)
         .bind(finished)
         .bind(f.now)
+        .bind(i64::from(f.refund))
         .execute(&mut *tx)
         .await?
         .rows_affected();

@@ -56,6 +56,7 @@ async fn finish(
             error_class: (state == SendState::Failed).then_some("unreachable"),
             reason: "r",
             next_attempt_at: next,
+            refund: false,
             now,
         })
         .await
@@ -307,4 +308,35 @@ store_matrix!(send_concurrent_claims_have_one_winner, |store: Arc<
         }
     }
     assert_eq!(won, 1, "exactly one claim wins");
+});
+
+store_matrix!(send_deferred_attempt_is_refunded, |store: Arc<
+    dyn Store,
+>| async move {
+    let k = key();
+    for _ in 0..5 {
+        let SendClaim::Claimed { attempt, .. } = store
+            .claim_engine_send(&claim(&k, "t/a", T0))
+            .await
+            .unwrap()
+        else {
+            panic!("claimable");
+        };
+        assert_eq!(attempt, 1, "a deferred attempt does not count");
+        assert!(
+            store
+                .finish_engine_send(&EngineSendFinish {
+                    send_key: "t/a",
+                    attempt,
+                    state: SendState::Failed,
+                    error_class: Some("deferred"),
+                    reason: "row behind",
+                    next_attempt_at: Some(T0),
+                    refund: true,
+                    now: T0,
+                })
+                .await
+                .unwrap()
+        );
+    }
 });

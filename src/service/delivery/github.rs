@@ -1038,7 +1038,10 @@ impl DeliveryService {
             new_comments.clear();
         }
         // While the engine owns `findings_note` the cursors and findings are still recorded,
-        // but the note and the wake are the engine's.
+        // but the note and the wake are the engine's. The engine does not read these cursors:
+        // it decides from the open feedback in its own snapshot of the PR on every pass, and a
+        // failed note is retried from its send ledger, so moving them on loses nothing; it
+        // keeps a switch back to the poller from noting what the engine already noted.
         let note_it = self.poller_acts(task.project_id, "findings_note").await?;
         let own_replies = own_replies && note_it;
         let note = (note_it && (!new_reviews.is_empty() || !new_comments.is_empty())).then(|| {

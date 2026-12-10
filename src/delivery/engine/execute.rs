@@ -417,7 +417,15 @@ impl Executor {
             resumed_from,
         };
         let performed = live.performer.perform(a, &target).await;
+        let refund = matches!(performed, Performed::Deferred(_));
         let (state, class, reason, next, outcome) = match &performed {
+            Performed::Deferred(why) => (
+                SendState::Failed,
+                Some("deferred".to_string()),
+                why.clone(),
+                Some(now + FIRST_BACKOFF),
+                ActionOutcome::Pending,
+            ),
             Performed::Sent(what) => (
                 SendState::Sent,
                 None,
@@ -464,10 +472,12 @@ impl Executor {
                 error_class: class.as_deref(),
                 reason: &reason,
                 next_attempt_at: next,
+                refund,
                 now,
             })
             .await?;
         let reason = match next {
+            Some(at) if refund => format!("not yet: {reason}; next look at {}", stamp(at)),
             Some(at) => format!(
                 "attempt {attempt} failed: {reason}; next attempt at {}",
                 stamp(at)

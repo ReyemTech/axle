@@ -40,6 +40,9 @@ pub enum Performed {
     Sent(String),
     /// Nothing to do: the effect is there already, or there is nothing to act on (why).
     Skipped(String),
+    /// Not yet: Axle's own records have not caught up (the PR row is at another head, the
+    /// task changed since it was read). Tried again shortly, without counting an attempt.
+    Deferred(String),
     /// It failed; `retry` says whether trying again later may help. `class` is a stable word
     /// (`unreachable`, `no_write_credential`, a credential error's own class).
     Failed {
@@ -134,11 +137,26 @@ impl ServicePerformer {
     ) -> Result<Option<Effect>, DeliveryError> {
         let d = &self.delivery;
         let (task, pr, head, since) = (t.task, t.pr, t.head_sha, t.resumed_from);
-        // A write that names the head waits until Axle's PR row is at it.
+        // An effect about the head waits until Axle's PR row is at it: the note and the marks
+        // then name the head the task row shows.
         let row_behind = !pr
             .head_sha
             .as_deref()
             .is_some_and(|h| h.eq_ignore_ascii_case(head));
+        let head_bound = matches!(
+            action.kind,
+            ActionKind::NoteCiFailing { .. }
+                | ActionKind::NoteFindings { .. }
+                | ActionKind::NoteConflict { .. }
+                | ActionKind::RequestReview { .. }
+                | ActionKind::NoteReviewWanted { .. }
+                | ActionKind::NoteReviewCap { .. }
+        );
+        if row_behind && head_bound {
+            return Ok(Some(Effect::Moved(
+                "Axle's PR row is not at this head yet".into(),
+            )));
+        }
         Ok(Some(match &action.kind {
             ActionKind::NoteCiFailing { failing } => {
                 d.engine_ci_note(task, pr, failing, since).await?
@@ -158,20 +176,12 @@ impl ServicePerformer {
                 let Some(client) = &self.write else {
                     return Ok(None);
                 };
-                if row_behind {
-                    Effect::Moved("Axle's PR row is not at this head yet".into())
-                } else {
-                    d.engine_request_review(client, task, pr, head, *round)
-                        .await?
-                }
+                d.engine_request_review(client, task, pr, head, *round)
+                    .await?
             }
             ActionKind::NoteReviewWanted { round } => {
-                if row_behind {
-                    Effect::Moved("Axle's PR row is not at this head yet".into())
-                } else {
-                    d.engine_review_wanted(task, pr, head, *round, t.review_max_rounds)
-                        .await?
-                }
+                d.engine_review_wanted(task, pr, head, *round, t.review_max_rounds)
+                    .await?
             }
             ActionKind::NoteReviewCap { rounds, max } => {
                 let Some(client) = &self.write else {
@@ -259,11 +269,7 @@ impl Performer for ServicePerformer {
             Ok(None) => Self::no_write(),
             Ok(Some(Effect::Done(what))) => Performed::Sent(what),
             Ok(Some(Effect::Already(why))) => Performed::Skipped(why),
-            Ok(Some(Effect::Moved(why))) => Performed::Failed {
-                class: "moved".into(),
-                message: why,
-                retry: true,
-            },
+            Ok(Some(Effect::Moved(why))) => Performed::Deferred(why),
             Ok(Some(Effect::Forge(e))) => Performed::Failed {
                 class: gh_class(&e),
                 retry: !matches!(e, GhError::NotFound),

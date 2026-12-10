@@ -138,7 +138,8 @@ impl SqliteStore {
         let n = sqlx::query(
             "UPDATE engine_sends
                 SET state = ?4, error_class = ?5, reason = ?6, next_attempt_at = ?7,
-                    lease_until = NULL, finished_at = ?8, updated_at = ?9
+                    lease_until = NULL, finished_at = ?8, updated_at = ?9,
+                    attempts = attempts - ?10
               WHERE scope_id = ?1 AND send_key = ?2 AND attempts = ?3 AND state = 'sending'",
         )
         .bind(in_scope)
@@ -150,6 +151,7 @@ impl SqliteStore {
         .bind(f.next_attempt_at.map(ts::enc))
         .bind(finished)
         .bind(ts::enc(f.now))
+        .bind(i64::from(f.refund))
         .execute(&mut *tx)
         .await?
         .rows_affected();

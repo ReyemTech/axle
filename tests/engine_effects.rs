@@ -335,5 +335,21 @@ store_matrix!(engine_effect_no_write_credential_is_named, |store: Arc<
         p.perform(&custom, &target).await,
         Performed::Skipped("no handler for action kind `acme.ping`".into())
     );
+    // A head Axle's PR row has not reached yet: deferred, not noted.
+    let ahead = PerformTarget {
+        head_sha: "bbbbbbbb2",
+        ..target
+    };
+    let ci = Action {
+        rule: RuleId::CI_NOTE,
+        kind: ActionKind::NoteCiFailing { failing: vec![] },
+        idempotency_key: "k2".into(),
+        reason: "r".into(),
+    };
+    assert!(matches!(
+        p.perform(&ci, &ahead).await,
+        Performed::Deferred(_)
+    ));
+    assert_eq!(f.notes("CI failing on PR #9").await, 0);
     let _ = f.clock.now();
 });

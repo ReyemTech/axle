@@ -560,6 +560,8 @@ pub struct EngineSendFinish<'a> {
     pub reason: &'a str,
     /// For `Failed`: when it may be tried again.
     pub next_attempt_at: Option<OffsetDateTime>,
+    /// The attempt does not count toward `max_attempts` (it was deferred, not failed).
+    pub refund: bool,
     pub now: OffsetDateTime,
 }
 
