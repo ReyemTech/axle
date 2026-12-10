@@ -120,7 +120,7 @@ const MAX_FILE_PAGES: u32 = 30;
 struct FilesRead {
     /// `None` when a file's patch is unknown or the list ran past `MAX_FILE_PAGES`.
     hash: Option<String>,
-    /// The first `MAX_PR_FILES` files, renames with their old path.
+    /// The leading files naming at most `MAX_PR_FILES` paths, renames with their old path.
     files: Vec<ChangedFile>,
     /// `files` is every file the PR changes.
     complete: bool,
@@ -169,12 +169,16 @@ impl GithubForge {
         Ok(same.then_some(read))
     }
 
-    /// The patch hash of `number`'s files as GitHub lists them now, and the first
-    /// `MAX_PR_FILES` of the files (`complete` when that is all of them).
+    /// The patch hash of `number`'s files as GitHub lists them now, and the leading files
+    /// that name at most `MAX_PR_FILES` paths, a rename's old path included (`complete` when
+    /// that is all of them).
     async fn read_files(&self, r: &RepoRef, number: i64) -> Result<FilesRead, ObserveError> {
         let mut digests = Vec::new();
         let mut files: Vec<ChangedFile> = Vec::new();
         let mut listed = 0;
+        // Paths `files` names (a rename names two), at most `MAX_PR_FILES`.
+        let mut names = 0;
+        let mut full = false;
         let mut page = 1;
         for _ in 0..MAX_FILE_PAGES {
             let path = format!(
@@ -191,14 +195,22 @@ impl GithubForge {
                     patch: f.patch.as_deref(),
                 })
             }));
-            let room = MAX_PR_FILES.saturating_sub(files.len());
-            files.extend(got.into_iter().take(room).map(|f| ChangedFile {
-                path: f.filename,
-                additions: 0,
-                deletions: 0,
-                change: f.status.unwrap_or_default(),
-                previous_path: f.previous_filename,
-            }));
+            for f in got {
+                // A rename counts its old path too; a pair is kept whole or left out.
+                let need = 1 + usize::from(f.previous_filename.is_some());
+                if full || names + need > MAX_PR_FILES {
+                    full = true;
+                    continue;
+                }
+                names += need;
+                files.push(ChangedFile {
+                    path: f.filename,
+                    additions: 0,
+                    deletions: 0,
+                    change: f.status.unwrap_or_default(),
+                    previous_path: f.previous_filename,
+                });
+            }
             match next {
                 Some(n) => page = n,
                 None => {

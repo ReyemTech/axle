@@ -1675,8 +1675,10 @@ async fn token_expiry_follows_the_latest_answer() {
     assert_eq!(f.transport().token_expires(), None);
 }
 
-/// A PR touching more files than `MAX_PR_FILES` keeps the first `MAX_PR_FILES` it read,
-/// marked incomplete, as the removed poller reserved them; not the query's first page.
+/// A PR touching more files than `MAX_PR_FILES` keeps the leading files naming at most
+/// `MAX_PR_FILES` paths, marked incomplete, as the removed poller reserved them; not the
+/// query's first page. A rename's two paths are kept together, and an unchanged head
+/// carries the cut list without reading it again.
 #[tokio::test]
 async fn oversized_pr_keeps_the_capped_file_list() {
     let stub = GithubStub::start().await;
@@ -1686,9 +1688,14 @@ async fn oversized_pr_keeps_the_capped_file_list() {
         vec![page(vec![gql_pr(7, "aaa")], false)],
     );
     for p in 1..=4u32 {
-        let names: Vec<Value> = (0..if p < 4 { 100 } else { 50 })
+        let mut names: Vec<Value> = (0..if p < 4 { 100 } else { 50 })
             .map(|i| file(&format!("f{p}_{i}"), Some("+x")))
             .collect();
+        if p == 3 {
+            // The 300th file is a rename: its two paths do not fit in the one slot left.
+            names[99]["status"] = json!("renamed");
+            names[99]["previous_filename"] = json!("old/f3_99");
+        }
         let mut res = StubResponse::ok(json!(names));
         if p < 4 {
             res = res.header(
@@ -1707,14 +1714,46 @@ async fn oversized_pr_keeps_the_capped_file_list() {
         .observe_repo(&forge_repo(&stub), &KnownHeads::new())
         .await
         .unwrap();
-    let c = &obs.snapshots[0].change;
-    assert_eq!(c.files.len(), axle::store::MAX_PR_FILES);
+    let s = obs.snapshots[0].clone();
+    let c = &s.change;
+    assert_eq!(c.files.len(), axle::store::MAX_PR_FILES - 1);
     assert_eq!(c.files[0].path, "f1_0");
-    assert_eq!(c.files[299].path, "f3_99");
+    assert_eq!(c.files[298].path, "f3_98", "the rename's pair is not split");
     assert!(!c.files_complete, "the cut list is marked incomplete");
     assert!(c.files_listed);
-    let (names, truncated) = axle::delivery::engine::project::files_of(&obs.snapshots[0]);
-    assert_eq!(names.len(), axle::store::MAX_PR_FILES);
+    let (names, truncated) = axle::delivery::engine::project::files_of(&s);
+    assert_eq!(names.len(), axle::store::MAX_PR_FILES - 1);
+    assert!(truncated);
+
+    // The same head again: the cut list is carried, not read again.
+    stub.clear();
+    let again = f
+        .observe_repo(&forge_repo(&stub), &known_from(&s))
+        .await
+        .unwrap();
+    assert_eq!(
+        file_gets(&stub),
+        0,
+        "an unchanged oversized PR reads no files"
+    );
+    assert_eq!(again.snapshots[0].change.files, s.change.files);
+    assert!(!again.snapshots[0].change.files_complete);
+
+    // Projection never splits a rename at the cap either.
+    let mut full = s.clone();
+    full.change
+        .files
+        .push(axle::delivery::engine::model::ChangedFile {
+            path: "new.rs".into(),
+            additions: 0,
+            deletions: 0,
+            change: "renamed".into(),
+            previous_path: Some("old.rs".into()),
+        });
+    full.change.files_complete = true;
+    let (names, truncated) = axle::delivery::engine::project::files_of(&full);
+    assert_eq!(names.len(), axle::store::MAX_PR_FILES - 1);
+    assert!(!names.contains(&"new.rs".to_string()));
     assert!(truncated);
 }
 
