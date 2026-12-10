@@ -381,6 +381,7 @@ impl RulePass {
                 .filter(|r| r.key.forge == key.forge && r.key.host == key.host)
                 .collect();
             let evidence = |since: time::OffsetDateTime| OldEvidence {
+                repo: &f.pr.repo,
                 number,
                 head,
                 marks: &f.pr.review_marks,
