@@ -595,7 +595,7 @@ impl Observer {
                         for r in rows.iter_mut() {
                             let eligible = !r.draft
                                 && !r.prerelease
-                                && crate::delivery::github::poller::releases::tag_matches(
+                                && crate::delivery::signal::tag_matches(
                                     d.tag_pattern.as_deref(),
                                     &r.tag,
                                 )
