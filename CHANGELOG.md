@@ -7,6 +7,188 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.15](https://github.com/ReyemTech/axle/compare/v0.1.14...v0.1.15) - 2026-12-10
+
+### Added
+
+- show each rule's owner on the Engine page
+- backfill engine marks from the old poller's state
+- run engine-owned rules for real
+- perform engine actions through the delivery service
+- skip a rule's action in the old poller once the engine owns it
+- add the engine send ledger
+- add the delivery.engine_rules setting and the rule owner lookup
+- add the Health tab to the Engine page
+- assemble the engine health view
+- expose the engine's runtime status and budget use, and send an engine hint to open pages
+- record each engine observe in the log
+- add the engine observation log and the queue and snapshot reads
+- show each repository's webhook health in github status and warn about Workflows at App create
+- store the GitHub App's OAuth client from the admin route
+- the App manifest asks for the OAuth install callback and carries its client
+- axl github app create registers a GitHub App from a manifest
+- axl github token stores a checked fine-grained token
+- axl github status and revoke
+- owner admin routes to store, check, revoke and inspect GitHub credentials
+- forge credential checks and per-repo GitHub status in the service
+- check a GitHub token's permissions per repo and read its rate limit
+- open the engine's rules, actions and snapshot facts to embedders, and run the remaining rules in shadow
+- list tasks that just left the delivery in-flight set
+- show the engine's latest decisions on the task page
+- add the Engine page with Activity and Shadow tabs
+- run the first engine rules in shadow and compare them
+- compare engine decisions with the old poller's actions
+- record engine decisions per repo in shadow mode
+- decide CI notes, findings notes and review rounds in pure rules
+- add the review service seam with a Codex adapter
+- read review comment counts into engine snapshots
+- store engine decisions, marks and shadow diffs
+- show webhook health on Projects
+- forge webhook endpoint feeds the shadow engine; install callback binds installations
+- webhook health decides the engine's reconcile interval
+- engine resolves webhook hints to PR work
+- GitHub webhook signature check and neutral hints
+- webhook dedupe and health tables
+- resolve GitHub credentials per repo for the poller, Merge PR and engine
+- engine reads with the resolved credential, one lane each
+- forge credential service, installation sync and signed install state
+- per-repo GitHub credential resolution (App, stored PAT, env)
+- GitHub App JWT and cached installation tokens
+- name GitHub credential sources and their errors
+- seal forge credentials under AXL_SECRET_KEY with a key id
+- forge accounts (installation bindings) in the store
+- encrypted forge credential rows in the store
+- forge_accounts and forge_credentials tables
+- delivery engine shadow mode behind AXL_ENGINE_SHADOW
+- engine work queue triggers and observer
+- GitHub engine adapter observes PRs in one batched query
+- GitHub engine transport with error classes and budget share
+- neutral change-request model and Forge observe trait
+- pr_snapshots and engine log prune in the store
+- delivery engine work queue in the store
+- delivery engine tables (engine_work, pr_snapshots, engine_marks, engine_actions)
+- add process metrics report
+- *(ui)* say on the projects page when review rounds cannot be requested
+- paginate Hermes inbox with a cursor
+- add recipient-safe inbox cursors
+- *(store)* review jobs and receipts for the local reviewer
+- *(cli)* guided cliclack flows for install, login, move and upgrade
+
+### Fixed
+
+- tell successive change requests on the same head apart in the findings note key
+- keep noting reviewer replies in existing threads from the poller while the engine owns findings notes
+- backfill a release or deployment send only on the poller's record of that one
+- replay a stack retarget whose note failed after the PR was retargeted
+- release and deploy engine-owned stages through the signal service, so versions record their tasks
+- let the backfill match a note written before notes named their head
+- give the backfill the review-cap comment as evidence
+- carry the PR link into retarget notes and match backfilled notes and episodes by head and repository
+- let a timeout re-request through the review mark, and match a clean decision's PRs by repository and number
+- scope a completion after a reopen and a timeout re-request to their own attempt, and match backfilled notes by repository
+- check for an earlier attempt's effect on every engine retry
+- finish an engine stage send whose signal failed after the move
+- complete a clean task only at the heads the engine decided on
+- write the Merged signal a failed engine attempt left out on retry
+- write an engine stage signal a failed attempt left out on retry
+- show the rule owners on the Engine page's Health tab, under its panel
+- say on the Health tab when the engine acts for a rule
+- key engine sends by the task-aware idempotency key alone
+- record nothing for an engine attempt that lost its send claim
+- defer engine effects about a head Axle's PR row has not reached, without spending an attempt
+- name the reconcile interval once on the engine Health tab
+- count an engine work item finished only once the store took its finish
+- count snapshots a delivery refresh changed in the observe log
+- finish an engine work item and log its observe in one transaction
+- log an engine observe whose queue finish failed in the store
+- satisfy clippy in the engine page and store tests
+- read the status's rate limits concurrently under one deadline, keeping partial results
+- never count a read probe's 404 on a visible repository as a granted permission
+- let axl github token wait for a check of every project repository
+- keep the token check within the MSRV (no if-let guards)
+- report a rate-limited token check as incomplete, not as a missing permission
+- keep owner-approval prompts out of JSON and --print stdout
+- read each credential's rate limit once by its full key in github status
+- keep the App's OAuth client on this machine while the server cannot store it
+- keep a created App's secrets when the server refuses them
+- encode repository names in token probes and bound status and check waits
+- a merge token's write probe on PR #0 never counts as a granted permission
+- keep a recorded review request pending when its comment is past the conversation read
+- keep deployment status cursors per environment
+- rank the recorded stack parent first when following a PR's parent chain
+- a carried review answers only requests made before the carry
+- let a review carried to this head answer an earlier request
+- compare merged completions with the stack's landing commit
+- keep a review request pending until this head has a round after it
+- tie the review-cap evidence to its head, and keep a capped PR or an App-posted pending request from counting as clean
+- tie every old-poller evidence source to its PR's repository and head, and close each lifecycle comparison on its own key
+- judge release and deploy containment by the task's recorded landing commit
+- tell a task's PRs apart by repository and number in auto-complete
+- match CI notes by head and close shadow comparisons the per-PR pass no longer reaches, for every shadow rule
+- compare releases and record Merged with the commit the stack landed on the default branch, and hold task-level actions for a sibling that did not land
+- rotate deployment status reads past the cap and remember settled statuses
+- match old-poller notes by repository and time the engine-only window from the first action for every shadow rule
+- compare an auto-complete reopen apart from the completion
+- judge each stack member with its own carried-review marks
+- keep release facts when the deployment read fails
+- put the host in engine idempotency keys, keep one observer extension per key, and reuse compares only for the same merge commit
+- keep PR snapshots when the release read fails, and skip note rules on finished tasks
+- tie the old poller's review-cap note to the head it was posted on
+- accept a review carried forward to the current head
+- name the head in review-feedback notes and match them by it
+- close shadow comparisons whose head moved or whose task settled inside the window
+- name the head in CI notes and match old-poller CI notes by it
+- match old-poller notes by repository and time the engine-only window from the first action
+- say when the findings note saw only part of the review threads
+- record both sides acting differently as a shadow mismatch, not engine-only
+- keep a change request open until its reviewer approves or asks again on the head
+- list a task's engine decisions per repository, not only per PR number
+- key engine decisions, comparisons and task notes on the task
+- count only open change requests on the head as review feedback
+- the install callback binds only an installation the installing user can access
+- a webhook delivery claim left processing is taken over after two minutes
+- group webhook rows by source across hosts
+- name both reconcile intervals in the startup line
+- mark App installations removed only after a complete listing
+- do not count revoked stored credentials as GitHub sources
+- store engine snapshots before linked-PR reads can fail
+- retry an engine patch read that failed for an unchanged head
+- report credentials GitHub rejects from the poller and Merge PR
+- back off only the repositories a failing credential serves
+- key engine credential lanes by the full credential id
+- an all-repositories App installation covers only its own account
+- keep engine observation progress when a pass stops part-way
+- re-read the engine patch hash when a PR is retargeted
+- wake the shadow engine when queued retries become due
+- carry an engine patch hash only for the recorded head
+- charge engine requests that fail after being sent
+- rotate the engine's open-PR read past the page cap
+- drop the engine patch hash when the head moved during the files read
+- reserve engine budget before admitting concurrent requests
+- log truncated observes and match linked PRs case-insensitively
+- claim engine work lazily and never drop an unknown forge silently
+- wrap commit authors in nodes so GitHub accepts the observe queries
+- derive required checks from branch protection, keep dropped data visible
+- charge failed answers to the engine budget share
+- tolerate missing optional timestamps in stored snapshots
+- normalize SQLite turn report timestamps
+- *(github)* keep a head's patch hash and its applied files together
+- *(github)* post review requests with the merge token, not the read token
+- preserve filtered inbox deliveries across folds
+- preserve inbox order with urgent bypass
+- retain urgent inbox messages past assignment batch
+- preserve inbox sequence archive portability
+- checkpoint inbox by delivery order
+
+### Other
+
+- format the engine stage signal retry
+- name the engine send key as the plain idempotency key
+- format the cutover and satisfy clippy
+- format the engine log and runtime changes
+- bump serde off yanked 1.0.229
+- skip duplicate SQLite turn reports
+
 ## [0.1.14](https://github.com/ReyemTech/axle/compare/v0.1.13...v0.1.14) - 2026-12-08
 
 ### Added
