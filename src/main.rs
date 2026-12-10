@@ -1058,9 +1058,12 @@ fn start_engine_shadow(state: &AppState) {
         }
         return;
     };
+    let fallback = state.config.engine_reconcile.min(state.config.github.poll);
     eprintln!(
-        "axl: delivery engine: shadow on (reads only, reconcile every {}s)",
-        state.config.engine_reconcile.as_secs()
+        "axl: delivery engine: shadow on (reads only, reconcile every {}s while webhooks are \
+         healthy, else every {}s)",
+        state.config.engine_reconcile.as_secs(),
+        fallback.as_secs()
     );
     tokio::spawn(Arc::new(engine).run(state.shutdown.clone()));
 }
