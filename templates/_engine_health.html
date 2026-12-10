@@ -21,7 +21,7 @@
 {% if !self.running() %}
 <p class="muted engine-note">Not running. Showing what it stored before.</p>
 {% else if self.every() != self.configured_every() %}
-<p class="muted engine-note">Configured every {{ self.configured_every() }} (<code>AXL_ENGINE_RECONCILE_SECS</code>); webhooks are not healthy, so it reconciles every {{ self.every() }} (<code>AXL_GITHUB_POLL_SECS</code>).</p>
+<p class="muted engine-note">Configured every {{ self.configured_every() }} (<code>AXL_ENGINE_RECONCILE_SECS</code>); webhooks are not healthy, so <code>AXL_GITHUB_POLL_SECS</code> caps it.</p>
 {% endif %}
 
 <section aria-labelledby="engine-queue">
