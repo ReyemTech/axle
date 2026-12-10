@@ -24,6 +24,7 @@ use super::decide::{
     DeliveryContext, Extensions, MAX_PARENTS, REVIEW_REQUEST_TIMEOUT, RuleContext, RuleId,
     StackMember, TaskLink, decide, no_extensions,
 };
+use super::backfill::{BackfillPr, backfill};
 use super::execute::{Executor, LivePr, PrDecisions};
 use super::owners::{Cutover, Owner};
 use super::perform::Performer;
@@ -48,6 +49,8 @@ pub struct PassReport {
     pub decisions: usize,
     /// Shadow diffs written.
     pub diffs: usize,
+    /// Marks and sends the backfill wrote.
+    pub backfilled: usize,
 }
 
 pub struct RulePass {
@@ -324,9 +327,37 @@ impl RulePass {
         Ok(out)
     }
 
+    /// The system notes in `task`'s thread, as the comparator and the backfill read them.
+    async fn system_notes(&self, task: crate::domain::TaskId) -> StoreResult<Vec<NoteSeen>> {
+        Ok(self
+            .store
+            .task_thread(task)
+            .await?
+            .into_iter()
+            .filter(|m| m.kind == MessageKind::System)
+            .filter_map(|m| {
+                m.subject.map(|subject| NoteSeen {
+                    subject,
+                    body: m.body,
+                    at: m.created_at,
+                })
+            })
+            .collect())
+    }
+
     /// Decides, records and compares every in-flight PR with a snapshot. A failure on one PR
     /// is logged and the pass goes on.
     pub async fn run(&self) -> PassReport {
+        self.pass(true).await
+    }
+
+    /// Backfills every in-flight PR's marks for the rules on the engine, acting on nothing
+    /// (`backfill`); the engine runs it once at start.
+    pub async fn backfill_all(&self) -> PassReport {
+        self.pass(false).await
+    }
+
+    async fn pass(&self, act: bool) -> PassReport {
         let mut report = PassReport::default();
         let mut in_flight = match self.store.delivery_in_flight().await {
             Ok(rows) => rows,
@@ -354,7 +385,7 @@ impl RulePass {
             Err(e) => (self.log)(format!("engine: rule pass: settled tasks: {e}")),
         }
         for f in &in_flight {
-            match self.one(f, &mut report).await {
+            match self.one(f, &mut report, act).await {
                 Ok(()) => {}
                 Err(e) => (self.log)(format!(
                     "engine: rule pass {}#{}: {e}",
@@ -369,7 +400,7 @@ impl RulePass {
         report
     }
 
-    async fn one(&self, f: &InFlight, report: &mut PassReport) -> StoreResult<()> {
+    async fn one(&self, f: &InFlight, report: &mut PassReport, act: bool) -> StoreResult<()> {
         let (Some(number), Some(repo)) = (f.pr.number, RepoRef::parse(&f.pr.repo)) else {
             return Ok(());
         };
@@ -443,6 +474,39 @@ impl RulePass {
                 .collect(),
             None => HashMap::new(),
         };
+        let on_engine = self.executor.is_live() && owners.values().any(|o| *o == Owner::Engine);
+        if on_engine {
+            let notes = self.system_notes(f.task.id).await?;
+            let evidence = OldEvidence {
+                number,
+                head,
+                marks: &f.pr.review_marks,
+                notes: &notes,
+                events: &events,
+                stages: &stages,
+                merge_sha: snap.change.merge_commit_sha.as_deref(),
+                since: time::OffsetDateTime::UNIX_EPOCH,
+            };
+            let owner = |r: &str| owners.get(r).copied().unwrap_or(Owner::Shadow);
+            let done = backfill(
+                &*self.store,
+                &BackfillPr {
+                    key: &key,
+                    task_id,
+                    pr: &f.pr,
+                    snapshot: &snap,
+                    decisions: &decisions,
+                    owner: &owner,
+                    evidence: &evidence,
+                    now,
+                },
+            )
+            .await?;
+            report.backfilled += done.marks + done.seeded;
+        }
+        if !act {
+            return Ok(());
+        }
         let live = LivePr {
             project: f.task.project_id,
             owners: &owners,

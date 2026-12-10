@@ -281,6 +281,12 @@ impl ShadowEngine {
                 }
             }
         });
+        // What the old poller already did for the rules already on the engine, before the
+        // first pass may act.
+        let backfilled = self.rules.backfill_all().await.backfilled;
+        if backfilled > 0 {
+            (self.log)(format!("engine: backfilled {backfilled} marks and sends"));
+        }
         let mut next_reconcile = tokio::time::Instant::now();
         loop {
             let reconcile = tokio::time::Instant::now() >= next_reconcile;
