@@ -529,5 +529,8 @@ impl DeliveryService {
 /// another path wrote and write the signal a failed attempt left out.
 fn engine_signal_id(task: &Task, stage: DeliveryStage) -> Uuid {
     const NS: Uuid = Uuid::from_u128(0x8d6c_31a2_5f0e_4b7c_9a41_e2d0_77b3_c5f1);
-    Uuid::new_v5(&NS, format!("engine-stage/{}/{}", task.id, stage.as_str()).as_bytes())
+    Uuid::new_v5(
+        &NS,
+        format!("engine-stage/{}/{}", task.id, stage.as_str()).as_bytes(),
+    )
 }
