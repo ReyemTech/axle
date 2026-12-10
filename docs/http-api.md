@@ -148,7 +148,7 @@ are `Cache-Control: no-store`.
 
 | Route | What it does |
 |---|---|
-| `POST /v1/admin/grant/start` `{"host","purpose"}` | No auth, per-IP limited like enrollment. `purpose` is `move` (the default), `host-rename` or `backup`; a `host-rename` grant opens only `/v1/admin/host/rename`, a `backup` grant only `/v1/admin/backup`. Returns `device_code`, `user_code`, `verify_url` (`/ui/move-grant`), `interval`, `expires_in` (600). |
+| `POST /v1/admin/grant/start` `{"host","purpose"}` | No auth, per-IP limited like enrollment. `purpose` is `move` (the default), `host-rename`, `backup` or `github`; a `host-rename` grant opens only `/v1/admin/host/rename`, a `backup` grant only `/v1/admin/backup`, a `github` grant only `/v1/admin/github*`. Returns `device_code`, `user_code`, `verify_url` (`/ui/move-grant`), `interval`, `expires_in` (600). |
 | `POST /v1/admin/grant/poll` `{"device_code"}` | `{"grant":"axlo_…"}` once the owner approved at `verify_url` (handed out once, valid one hour); otherwise 400 `authorization_pending`, `denied` or `expired`. |
 | `GET /v1/admin/info` | `axle_version`, `format_version`, `backend`, `migrations`, `counts` per table, `empty`, `blocking` (the tables that make it not empty), and `import_modes` (`["fresh","merge"]`; a server without it cannot merge). |
 | `GET /v1/admin/export` | The whole server as `application/x-ndjson`, streamed from one snapshot. |
@@ -162,6 +162,26 @@ migration versions, record counts, `created_at`, the source's highest outbox seq
 `token_hashes_included` and the tables left out), one `row` line per record
 (`{"type":"row","table":"tasks","row":{…}}`) in dependency order, and an `end` line with
 the row total. See `docs/superpowers/specs/2026-11-29-move-design.md` for the format.
+
+## GitHub credentials: `/v1/admin/github*`
+
+The routes `axl github` uses ([`axl github`](cli.md#axl-github)). Owner auth as above: a
+`github` or `move` grant, or the admin secret; an agent token gets 403. They act on the
+server's one scope. No answer holds a token, private key, webhook secret or sealed value.
+Errors are `{"error": class, "detail": text}`.
+
+| Route | What it does |
+|---|---|
+| `GET /v1/admin/github` | `host`, `api_url`, `web_url`, `webhook_url` (`AXL_PUBLIC_URL` + `/v1/forge/github/webhook`, or null), `secret_key` (bool), `source_on` (whether the GitHub source started on), `app` (`{"app_id","from":"env"\|"stored"}` or null), `binding` (`auto` or `signed_state`), `app_error`. Calls no GitHub API. |
+| `GET /v1/admin/github/status` | `{"info", "credentials", "installations", "repos"}`. Each repo: `read` and `write` (`source` label, `credential` in words, `missing` permissions or null when unknown, `error`), `rate_limit` (`limit`, `remaining`, `reset_at`) or `rate_limit_error`, `webhook` (null: not set up), `last_observed_at`. Reads the App's installations first (at most 15 s) and each read credential's rate limit once. |
+| `GET /v1/admin/github/credentials` | `{"credentials": [{"id","kind","purpose","last4","account","status","status_reason","expires_at","last_used_at","created_by","created_at"}]}`. |
+| `POST /v1/admin/github/tokens` `{"purpose":"read"\|"merge","token","dry_run"}` | Checks the token (`GET /user`, then every project repository) and stores it sealed: `{"check":{"login","expires_at","repos":[{"repo","visible","missing","error"}]},"credential","restart"}`. `dry_run` checks only (`credential` null) and works without `AXL_SECRET_KEY`. 409 `no_secret_key` to store without the key; 422 `invalid_credential` when GitHub rejects the token; 400 `invalid_purpose` or `invalid_token`. |
+| `POST /v1/admin/github/app` `{"app_id","private_key","webhook_secret"}` | Checks the App with GitHub (`GET /app`), stores it sealed (replacing a stored App) and reads its installations: `{"credential","installations","restart","env_app"}` (`installations` null when the read failed; `env_app` true when `AXL_GITHUB_APP_ID` overrides the stored App). 422 `app_key_invalid` or `app_auth_failed`. |
+| `DELETE /v1/admin/github/credentials/{id}` | Revokes a stored credential: `{"revoked":true}`; 404 when it is unknown or revoked already. |
+
+`restart` is true when the server started without a GitHub credential of that kind (none
+at all, or none that writes for a merge token or App): the new one is used from the next
+start.
 
 ## Enrollment and install
 

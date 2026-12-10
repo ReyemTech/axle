@@ -21,6 +21,7 @@ set up a machine. This page covers the setup commands and the server and token c
 | [`axl watch`](#axl-watch) | Wait for this session's next wake and print it (monitor harnesses) |
 | [`axl gemini`](#axl-gemini) | Start a Gemini CLI session with Axle setup |
 | [`axl db backup`](#axl-db-backup) | Write a consistent copy of a SQLite server's database to a file |
+| [`axl github`](#axl-github) | Connect the server to GitHub: create a GitHub App, store a token, see which credential serves each repository |
 | [`axl move`](#moving-to-another-server) | Move all Axle data to another server |
 | [`axl serve`](#server-and-tokens) | Run the server in the foreground |
 | [`axl token`](#server-and-tokens) | Create, list and revoke tokens, and grant them scopes, by hand |
@@ -668,6 +669,87 @@ file is then opened and checked with `PRAGMA integrity_check`, and the command p
 size, SHA-256 and schema version (the highest migration it holds). A PostgreSQL server
 answers 501 and a PostgreSQL `DATABASE_URL` is refused: back those up with `pg_dump` as a
 superuser ([Postgres backups](deploy/backup.md#postgres)).
+
+## `axl github`
+
+```sh
+axl github app create [--org ORG] [--name NAME] [--webhook-url URL] [--workflows] [--print] [--no-browser]
+axl github token [--merge [--workflows]] [--org ORG] [--token-stdin] [--print] [--no-browser]
+axl github status [--json] [--no-browser]
+axl github revoke <id> [--no-browser]
+```
+
+Connects the current server (`axl --server <name>`, `AXL_SERVER_URL`, or the one `axl server
+use` chose) to GitHub ([GitHub credentials](delivery.md#github-credentials)). Every command
+acts as the owner, never with an agent token: `AXL_ADMIN_SECRET` when it is set in your
+shell, otherwise the CLI prints a code and opens the approval page (the one `axl move`
+uses) for a `github` grant, which opens only the GitHub credential routes
+([`/v1/admin/github`](http-api.md#github-credentials-v1admingithub)). Storing needs
+`AXL_SECRET_KEY` on the server; without it the commands stop before opening anything,
+unless you pass `--print`.
+
+**`axl github app create`** registers a GitHub App for Axle through GitHub's manifest flow:
+
+1. It starts a page on `127.0.0.1` and opens it; the page sends Axle's App manifest to
+   GitHub's new-App form (yours, or the organization's with `--org`). The manifest holds
+   the permissions (Metadata read, Contents and Pull requests read and write, Checks read,
+   Commit statuses read and write, Deployments read; Workflows read and write with
+   `--workflows`), the webhook events and the webhook URL.
+2. You click **Create** on GitHub. GitHub sends the browser back to the local page with a
+   one-time code; a redirect that does not carry the request's own `state` is ignored.
+3. The CLI exchanges the code with GitHub for the App's ID, private key and webhook secret,
+   and sends them to the server, which stores them sealed and reads the App's
+   installations. With `--print` it prints them as `AXL_GITHUB_APP_ID=…`,
+   `AXL_GITHUB_APP_PRIVATE_KEY='…'` and `AXL_GITHUB_WEBHOOK_SECRET=…` instead, for your own
+   secret store (Vault, a Kubernetes Secret), and stores nothing.
+4. It opens the App's **Install** page: install it on the repositories of your projects.
+
+The webhook URL is `AXL_PUBLIC_URL` (when set on the server), else the server URL the CLI
+uses, plus `/v1/forge/github/webhook`; `--webhook-url` replaces it. A `localhost` or
+`127.x` URL is sent inactive, with a warning, since GitHub cannot reach it. GitHub App
+names are unique: the default is `Axle <org>` (or `Axle bot`); pass `--name` or change it on
+GitHub's form. The CLI waits 10 minutes for GitHub.
+
+**`axl github token`** stores a fine-grained personal token: the read token, or with
+`--merge` the token that writes (merges, review requests, retargets). It opens GitHub's
+new-token form with the name, a 90-day expiry and the permissions Axle needs already
+filled in ([the token](delivery.md#the-token), [the merge token](delivery.md#the-merge-token);
+`--org` sets the resource owner, `--workflows` adds Workflows to a merge token). Choose the
+repositories of your projects, click **Generate**, and paste the token into the hidden
+prompt. The server checks it against every project repository (reads; for a merge token,
+also writes to PR #0, which never exists, so nothing changes) and stores it sealed, even
+when it lacks something, so you can fix the token on GitHub without pasting it again. The
+CLI prints each repository's result:
+
+```text
+acme/web: every permission Axle needs
+acme/api: lacks Checks: read
+Stored the read token …WXYZ; status: axl github status
+```
+
+`--token-stdin` reads the token from stdin instead (for scripts; nothing is opened). Without
+a terminal and without `--token-stdin` the command stops and says so. `--print` checks the
+token, stores nothing and prints `AXL_GITHUB_TOKEN=…` (or `AXL_GITHUB_MERGE_TOKEN=…`). The
+token is never taken as an argument.
+
+**`axl github status`** shows the server's GitHub setup, then per project repository: the
+credential that reads and the one that writes (`app:installation/7`,
+`pat:stored/read/…`, `env:AXL_GITHUB_TOKEN`), the permissions each lacks (from the App
+installation's grants or the stored token's check; `unknown` for an env token), the read
+credential's rate limit, webhook health (`not set up` until webhooks report it) and when
+Axle last observed a PR there. Problems (a suspended installation, a token GitHub rejected,
+a token stored under another `AXL_SECRET_KEY`) are listed under it, followed by the stored
+credentials (id, kind, `…last4`, status; never a secret) and the App's installations. It
+reads the App's installations first. On a terminal the repositories are a table;
+`--json` prints the server's answer.
+
+**`axl github revoke <id>`** revokes a stored credential (its sealed value is wiped); the id
+comes from `axl github status`.
+
+A credential stored while the server's GitHub source is off (it started with no GitHub
+credential at all), or a writing one while it started without one that writes, is used from
+the server's next restart; the CLI says so. Replacing a stored App or token takes effect
+without a restart.
 
 ## `axl project`
 
