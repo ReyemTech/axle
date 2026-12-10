@@ -65,7 +65,7 @@ impl PausingStore {
     }
 
     /// Makes the next call to `method` fail with a store error, before it reaches the inner
-    /// store. Only `record_version` and `metrics_counts` check it.
+    /// store. Only `record_version`, `metrics_counts` and `insert_signal` check it.
     pub fn fail_once(&self, method: &'static str) {
         *self.failing.lock().unwrap() = Some(method);
     }
@@ -1679,6 +1679,7 @@ impl Store for PausingStore {
 
     async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert> {
         self.before("insert_signal").await;
+        self.maybe_fail("insert_signal")?;
         self.inner.insert_signal(s).await
     }
 

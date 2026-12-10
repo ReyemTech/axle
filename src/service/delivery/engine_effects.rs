@@ -427,6 +427,11 @@ impl DeliveryService {
 
     /// Records `stage` (Released or Deployed) for `task`, by `version` (`detail` names the
     /// release or deployment), as a GitHub signal.
+    ///
+    /// The stage move and the signal are two writes. The signal's id is derived from the task
+    /// and the stage (`engine_signal_id`), so when an earlier attempt moved the stage and
+    /// then failed to write its signal, a retry finds the stage row carrying that id and
+    /// writes the missing signal; `insert_signal` ignores an id that is already there.
     pub async fn engine_advance_stage(
         &self,
         task: &Task,
@@ -435,15 +440,38 @@ impl DeliveryService {
         environment: Option<&str>,
         detail: serde_json::Value,
     ) -> Result<Effect, DeliveryError> {
-        let from = self.furthest(task).await?;
+        let signal_id = engine_signal_id(task, stage);
+        let signal = |now| DeliverySignal {
+            id: signal_id,
+            project_id: task.project_id,
+            kind: signal_kind(stage),
+            source: SignalSource::Github,
+            version: Some(cap_chars(version, 200)),
+            sha: None,
+            environment: environment.map(|e| cap_chars(e, 200)),
+            url: None,
+            delivery_id: None,
+            outcome: SignalOutcome::Applied,
+            matched: 1,
+            received_at: now,
+        };
+        let rows = self.store.task_stages(task.id).await?;
+        let from = rows.iter().map(|r| r.stage).max().max(task.delivery_stage);
         if from >= Some(stage) {
+            // An earlier attempt of this action moved the stage: make sure its signal is
+            // there too (a no-op when it is).
+            if rows
+                .iter()
+                .any(|r| r.stage == stage && r.signal_id == Some(signal_id))
+            {
+                self.store.insert_signal(&signal(self.clock.now())).await?;
+            }
             return Ok(Effect::Already(format!(
                 "the task reached {} already",
                 stage.as_str()
             )));
         }
         let now = self.clock.now();
-        let signal_id = Uuid::now_v7();
         let Some(moved) = self
             .store
             .advance_stage(&StageMove {
@@ -461,22 +489,7 @@ impl DeliveryService {
         else {
             return Ok(Effect::Moved("the stage move wrote nothing".into()));
         };
-        self.store
-            .insert_signal(&DeliverySignal {
-                id: signal_id,
-                project_id: task.project_id,
-                kind: signal_kind(stage),
-                source: SignalSource::Github,
-                version: Some(cap_chars(version, 200)),
-                sha: None,
-                environment: environment.map(|e| cap_chars(e, 200)),
-                url: None,
-                delivery_id: None,
-                outcome: SignalOutcome::Applied,
-                matched: 1,
-                received_at: now,
-            })
-            .await?;
+        self.store.insert_signal(&signal(now)).await?;
         self.publish_unblocked(&moved.unblocked).await;
         let kind = if moved.delivered {
             TaskEventKind::Delivered
@@ -509,4 +522,12 @@ impl DeliveryService {
             .max()
             .max(task.delivery_stage))
     }
+}
+
+/// The id of the signal the engine logs when it moves `task` to `stage`: the same on every
+/// attempt (a task reaches a stage once), so a retry can tell its own stage row from one
+/// another path wrote and write the signal a failed attempt left out.
+fn engine_signal_id(task: &Task, stage: DeliveryStage) -> Uuid {
+    const NS: Uuid = Uuid::from_u128(0x8d6c_31a2_5f0e_4b7c_9a41_e2d0_77b3_c5f1);
+    Uuid::new_v5(&NS, format!("engine-stage/{}/{}", task.id, stage.as_str()).as_bytes())
 }

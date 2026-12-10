@@ -161,7 +161,7 @@ pub struct StageMoved {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalInsert {
     Inserted,
-    /// The project already logged this `delivery_id`.
+    /// The project already logged this `delivery_id`, or a signal with this id exists.
     Duplicate,
 }
 

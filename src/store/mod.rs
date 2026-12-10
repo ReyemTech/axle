@@ -405,7 +405,8 @@ pub trait Store: Send + Sync {
         unblock: Option<UnblockRule>,
     ) -> StoreResult<Option<Transitioned>>;
     /// Appends `s` to the delivery log. `Duplicate` (nothing written) when the project already
-    /// logged a signal with the same `delivery_id`; signals without one never collide.
+    /// logged a signal with the same `delivery_id`, or a signal with the same `id` exists (so
+    /// a retry that writes the same signal again is harmless).
     async fn insert_signal(&self, s: &DeliverySignal) -> StoreResult<SignalInsert>;
 
     // ---- delivery: generic signals ----

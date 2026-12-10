@@ -285,6 +285,65 @@ store_matrix!(engine_effect_stages, |store: Arc<dyn Store>| async move {
     assert!(stages.iter().any(|r| r.stage == DeliveryStage::Released));
 });
 
+store_matrix!(engine_effect_stage_retry_writes_a_lost_signal, |store: Arc<
+    dyn Store,
+>| async move {
+    use common::pausing_store::PausingStore;
+    let ps = PausingStore::new(store);
+    let f = fx(ps.clone()).await;
+    let (t, pr) = (f.task().await, f.pr().await);
+    f.delivery
+        .engine_advance_merged(&t, &pr, Some("abc123"))
+        .await
+        .unwrap();
+    let t = f.task().await;
+    let released = |t: Task| {
+        let d = f.delivery.clone();
+        async move {
+            d.engine_advance_stage(
+                &t,
+                DeliveryStage::Released,
+                "v1.2.0",
+                None,
+                serde_json::json!({"version": "v1.2.0", "release": "release:1"}),
+            )
+            .await
+        }
+    };
+    let releases = || async {
+        f.store
+            .recent_signals(t.project_id, 50)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.version.as_deref() == Some("v1.2.0"))
+            .collect::<Vec<_>>()
+    };
+    // The stage move lands, then the signal write fails: the attempt errs.
+    ps.fail_once("insert_signal");
+    assert!(released(t.clone()).await.is_err());
+    let row = f
+        .store
+        .task_stages(f.task)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.stage == DeliveryStage::Released)
+        .expect("the stage move landed");
+    assert!(releases().await.is_empty());
+    // The retry sees the stage reached and writes the missing signal, under the id the
+    // stage row names.
+    let e = released(f.task().await).await.unwrap();
+    assert!(matches!(e, Effect::Already(_)), "{e:?}");
+    let logged = releases().await;
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(Some(logged[0].id), row.signal_id);
+    // Another retry writes nothing more.
+    let e = released(f.task().await).await.unwrap();
+    assert!(matches!(e, Effect::Already(_)), "{e:?}");
+    assert_eq!(releases().await.len(), 1);
+});
+
 store_matrix!(engine_effect_no_write_credential_is_named, |store: Arc<
     dyn Store,
 >| async move {
