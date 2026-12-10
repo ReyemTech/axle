@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the image, runs it, and checks the basics end to end. Exits non-zero on any failure.
-# Set AXL_SMOKE_IMAGE to test an image that is already built (CI builds it with a layer cache).
+# Set AXL_SMOKE_IMAGE to test a prebuilt image; CI builds one from the archived axl binary.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
