@@ -19,8 +19,12 @@ use crate::delivery::github::permissions::{
 use crate::delivery::github::resolver::{Binding, CredentialResolver, FORGE};
 use crate::delivery::github::verify::{RateLimit, RepoCheck, TokenVerifier, web_url};
 use crate::delivery::links::RepoRef;
+use crate::domain::ProjectDelivery;
 use crate::service::forge_credentials::{ForgeCredentialError, ForgeCredentialService};
-use crate::store::{ForgeAccount, ForgeCredentialInfo, Store, StoreError};
+use crate::service::forge_webhooks::{WEBHOOK_HEALTHY_WINDOW, WebhookSummary, summarize};
+use crate::store::{
+    ForgeAccount, ForgeCredentialInfo, Store, StoreError, WebhookHealthRow, webhook_day,
+};
 
 /// How long one credential's rate-limit read may take before status reports it unknown.
 /// Status reads no repository: sources come from the store, so this is its only wait.
@@ -136,7 +140,9 @@ pub struct RepoStatus {
     pub write: LaneStatus,
     pub rate_limit: Option<RateLimit>,
     pub rate_limit_error: Option<String>,
-    /// Webhook delivery health; `None` until webhooks record it ("not set up").
+    /// Webhook delivery health over the last day, from the deliveries of the App
+    /// installation that reads the repo and of the repository webhooks of its projects
+    /// (`webhook_json`); `None` when none was recorded ("not set up").
     pub webhook: Option<serde_json::Value>,
     #[serde(with = "time::serde::rfc3339::option", default)]
     pub last_observed_at: Option<OffsetDateTime>,
@@ -290,6 +296,82 @@ async fn lane(
     }
 }
 
+/// The webhook health of `repo` on `host`: the buckets of the App installation in `read_key`
+/// (`app:installation/<id>`) and of the repository webhooks of the projects on `repo`.
+fn repo_webhook(
+    rows: &[WebhookHealthRow],
+    host: &str,
+    repo: &str,
+    read_key: Option<&str>,
+    deliveries: &[ProjectDelivery],
+    now: OffsetDateTime,
+) -> Option<serde_json::Value> {
+    let mut sources: Vec<String> = deliveries
+        .iter()
+        .filter(|d| {
+            d.repo
+                .as_deref()
+                .and_then(RepoRef::parse)
+                .is_some_and(|r| r.to_string() == repo)
+        })
+        .map(|d| format!("hook:{}", d.project_id))
+        .collect();
+    if let Some(id) = read_key.and_then(|k| k.strip_prefix("app:installation/")) {
+        sources.push(id.to_string());
+    }
+    let mine: Vec<WebhookHealthRow> = rows
+        .iter()
+        .filter(|r| r.host == host && sources.contains(&r.source))
+        .cloned()
+        .collect();
+    if mine.is_empty() {
+        return None;
+    }
+    Some(webhook_json(&summarize(&mine, now)))
+}
+
+/// The status JSON of a webhook summary: `healthy`, a one-line `summary`, the last verified
+/// delivery and failure, and the counts by outcome. Failure reasons are Axle's own words.
+pub fn webhook_json(s: &WebhookSummary) -> serde_json::Value {
+    let at = |t: Option<OffsetDateTime>| {
+        t.and_then(|t| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+    };
+    let last = match (at(s.last_ok_at), &s.last_event) {
+        (Some(t), Some(e)) => format!("last delivery {t} ({e})"),
+        (Some(t), None) => format!("last delivery {t}"),
+        (None, _) => "no verified delivery in the last day".to_string(),
+    };
+    let summary = if s.healthy {
+        format!("healthy, {last}")
+    } else {
+        match (at(s.last_failure_at), &s.last_failure_reason) {
+            (Some(t), Some(r)) => format!("unhealthy, {last}; failed {t}: {r}"),
+            (Some(t), None) => format!("unhealthy, {last}; failed {t}"),
+            _ => format!("unhealthy, {last}"),
+        }
+    };
+    let c = &s.counts;
+    serde_json::json!({
+        "healthy": s.healthy,
+        "summary": summary,
+        "last_ok_at": at(s.last_ok_at),
+        "last_event": s.last_event,
+        "last_failure_at": at(s.last_failure_at),
+        "last_failure_reason": s.last_failure_reason,
+        "counts": {
+            "accepted": c.accepted,
+            "ignored": c.ignored,
+            "duplicate": c.duplicate,
+            "bad_signature": c.bad_signature,
+            "unbound": c.unbound,
+            "parse": c.parse,
+        },
+    })
+}
+
 /// The full status. `source_on` is whether the GitHub source started on. Calls GitHub once
 /// per distinct read credential (its rate limit); never writes.
 pub async fn status(
@@ -305,13 +387,17 @@ pub async fn status(
     let accounts = store.list_forge_accounts(FORGE, &host).await?;
     let verifier = TokenVerifier::new(resolver.api_url().to_string());
     let mut limits: HashMap<String, Result<RateLimit, String>> = HashMap::new();
+    let now = svc.now();
+    let hooks = store
+        .webhook_health(FORGE, webhook_day(now - WEBHOOK_HEALTHY_WINDOW))
+        .await?;
+    let deliveries = store.list_project_delivery().await?;
     let mut repos = Vec::new();
     for path in project_repos(&**store).await? {
         let Some(repo) = RepoRef::parse(&path) else {
             continue;
         };
-        let (read, read_key) =
-            lane(resolver, &repo, TokenPurpose::Read, &accounts, &stored).await;
+        let (read, read_key) = lane(resolver, &repo, TokenPurpose::Read, &accounts, &stored).await;
         let (write, _) = lane(resolver, &repo, TokenPurpose::Merge, &accounts, &stored).await;
         // One rate-limit read per credential, by its full key: two stored tokens can share
         // the short label's id prefix.
@@ -346,13 +432,14 @@ pub async fn status(
             .iter()
             .map(|s| s.taken_at)
             .max();
+        let webhook = repo_webhook(&hooks, &host, &path, read_key.as_deref(), &deliveries, now);
         repos.push(RepoStatus {
             repo: path,
             read,
             write,
             rate_limit,
             rate_limit_error,
-            webhook: None,
+            webhook,
             last_observed_at,
         });
     }

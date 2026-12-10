@@ -396,6 +396,15 @@ pub async fn app_create(
             ),
         );
     }
+    if !args.workflows {
+        // Least privilege by default, but say what it costs before the App exists.
+        f.say(
+            env.out,
+            Level::Warning,
+            "The App will not have Workflows permission, so it cannot merge PRs that change \
+             .github/workflows/; pass --workflows if your projects' PRs do",
+        );
+    }
     let name = args
         .name
         .clone()

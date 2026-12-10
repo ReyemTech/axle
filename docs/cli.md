@@ -694,7 +694,8 @@ unless you pass `--print`.
    GitHub's new-App form (yours, or the organization's with `--org`). The manifest holds
    the permissions (Metadata read, Contents and Pull requests read and write, Checks read,
    Commit statuses read and write, Deployments read; Workflows read and write with
-   `--workflows`), the webhook events, the webhook URL, and the install callback
+   `--workflows`, without which the App cannot merge PRs that change `.github/workflows/`,
+   and the command says so), the webhook events, the webhook URL, and the install callback
    (`/v1/forge/github/install/callback` as setup URL and OAuth callback, with "request
    user authorization during installation" and "redirect on update" on), through which the
    server learns who installed the App.
@@ -747,7 +748,9 @@ token is never taken as an argument.
 credential that reads and the one that writes (`app:installation/7`,
 `pat:stored/read/…`, `env:AXL_GITHUB_TOKEN`), the permissions each lacks (from the App
 installation's grants or the stored token's check; `unknown` for an env token), the read
-credential's rate limit, webhook health (`not set up` until webhooks report it) and when
+credential's rate limit, webhook health over the last day (`healthy` or `unhealthy` with the last delivery and
+failure, from the deliveries of the installation that reads the repository and of its
+projects' repository webhooks; `not set up` when none arrived) and when
 Axle last observed a PR there. Problems (a suspended installation, a token GitHub rejected,
 a token stored under another `AXL_SECRET_KEY`) are listed under it, followed by the stored
 credentials (id, kind, `…last4`, status; never a secret) and the App's installations. It

@@ -125,6 +125,11 @@ impl ForgeCredentialService {
         &self.resolver
     }
 
+    /// The service clock's current time.
+    pub fn now(&self) -> time::OffsetDateTime {
+        self.clock.now()
+    }
+
     /// Checks a personal token without storing it: `GET /user` must accept it (else
     /// `Rejected`), then each of `repos` is probed for `purpose` (`github::verify`). Needs no
     /// `AXL_SECRET_KEY`.

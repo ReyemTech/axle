@@ -710,6 +710,10 @@ async fn app_create_stores_and_opens_install() {
         "a loopback webhook URL is flagged: {text}"
     );
     assert!(
+        text.contains("cannot merge PRs that change .github/workflows/"),
+        "an App without --workflows says what it cannot merge: {text}"
+    );
+    assert!(
         text.contains("Stored the GitHub App axle-acme (4242)"),
         "{text}"
     );
@@ -745,7 +749,9 @@ async fn app_create_stores_and_opens_install() {
         .unwrap()
         .unwrap();
     assert_eq!(app.app_id, "4242");
-    let oauth = app.oauth().expect("the OAuth client is stored with the App");
+    let oauth = app
+        .oauth()
+        .expect("the OAuth client is stored with the App");
     assert_eq!(oauth.client_id, "Iv1.client42");
 }
 

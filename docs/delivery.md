@@ -423,9 +423,11 @@ axl github status                    # every repo now reads and writes as app:in
 
 The App gets Metadata read, Contents and Pull requests read and write, Checks read, Commit
 statuses read and write and Deployments read (add `--workflows` for Workflows read and
-write), and its webhook points at `/v1/forge/github/webhook` on the server. Install it on
+write; without it the App cannot merge PRs that change `.github/workflows/`), and its webhook points at `/v1/forge/github/webhook` on the server. Install it on
 the repositories of your projects from the page the command opens; `axl serve` picks the
-installation up at its hourly refresh, or at once when you run `axl github status`. A
+installation up at its hourly refresh, or at once when you run `axl github status`. `axl github status` also shows each repository's webhook health over the last day:
+the deliveries of the App installation that reads it and of its projects' repository
+webhooks. A
 repository whose branch rules let only named people merge can keep merging with a token:
 set [`delivery.write_credential`](web-ui.md#settings) to `pat` and store a merge token.
 

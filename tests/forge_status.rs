@@ -16,6 +16,7 @@ use axle::service::forge_credentials::ForgeCredentialService;
 use axle::service::forge_status::{GithubStatus, status};
 use axle::store::{
     AccountBinding, AccountStatus, ForgeAccountWrite, PrKey, RepoSelection, SnapshotWrite, Store,
+    WebhookOutcome, WebhookRecord,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -293,6 +294,91 @@ async fn status_webhook_not_set_up() {
     f.rate_limit("Bearer ghp_envread", 100);
     let s = f.status().await;
     assert!(s.repos.iter().all(|r| r.webhook.is_none()));
+}
+
+async fn hook(f: &Fx, source: &str, outcome: WebhookOutcome, at: OffsetDateTime) {
+    let host = f.host();
+    f.store
+        .record_webhook(&WebhookRecord {
+            forge: FORGE,
+            host: &host,
+            source,
+            event: Some("pull_request"),
+            outcome,
+            now: at,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn status_webhook_health_per_repo() {
+    let f = fx(None, true).await;
+    f.installation("7", &["acme/web"], serde_json::from_str(FULL_APP).unwrap())
+        .await;
+    f.stored_read(&[]).await;
+    f.mint(7, "ghs_7");
+    f.rate_limit("Bearer ghs_7", 4999);
+    f.rate_limit("Bearer ghp_storedREAD", 4000);
+    // acme/web reads through installation 7, which delivered; acme/api's project hook
+    // delivered, then a request failed its signature check; another installation's
+    // deliveries count for neither.
+    let api = f
+        .store
+        .list_project_delivery()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.repo.as_deref() == Some("acme/api"))
+        .unwrap()
+        .project_id;
+    hook(
+        &f,
+        "7",
+        WebhookOutcome::Accepted,
+        T0 - time::Duration::hours(1),
+    )
+    .await;
+    hook(&f, "99", WebhookOutcome::BadSignature, T0).await;
+    let api_hook = format!("hook:{api}");
+    hook(
+        &f,
+        &api_hook,
+        WebhookOutcome::Accepted,
+        T0 - time::Duration::hours(2),
+    )
+    .await;
+    hook(
+        &f,
+        &api_hook,
+        WebhookOutcome::BadSignature,
+        T0 - time::Duration::hours(1),
+    )
+    .await;
+    let s = f.status().await;
+    let web = repo(&s, "acme/web")
+        .webhook
+        .clone()
+        .expect("installation 7 delivered");
+    assert_eq!(web["healthy"], true, "{web}");
+    assert_eq!(web["counts"]["accepted"], 1, "{web}");
+    assert_eq!(web["counts"]["bad_signature"], 0, "{web}");
+    assert!(
+        web["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("healthy, last delivery")
+    );
+    let api = repo(&s, "acme/api")
+        .webhook
+        .clone()
+        .expect("the project hook delivered");
+    assert_eq!(api["healthy"], false, "{api}");
+    assert_eq!(api["counts"]["bad_signature"], 1, "{api}");
+    assert!(
+        api["summary"].as_str().unwrap().starts_with("unhealthy"),
+        "{api}"
+    );
 }
 
 #[tokio::test]
