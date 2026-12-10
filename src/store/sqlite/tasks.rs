@@ -12,17 +12,23 @@ use crate::store::{
     AddProjectsRequest, Blocker, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover,
     EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome,
     PriorityRequest, ProjectsAdded, StoreError, StoreResult, SubtreeDone, SubtreeDoneRequest,
-    TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, claim_event, edit_payload,
-    eligible, like_pattern, parent_above_rows, priority_note, priority_payload,
+    TaskActivity, TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, claim_event,
+    edit_payload, eligible, like_pattern, parent_above_rows, priority_note, priority_payload,
     projects_added_note, projects_added_payload, subtree_step,
 };
 
 use super::SqliteStore;
 use super::common::{
     insert_blocked_by, insert_event, insert_message, insert_task_row, live_agent, live_project,
-    live_task, opt_uuid, parse_text, record_event, task_from, task_locked, transition_in, ts,
-    unsatisfied_in, uuid_of, write_task_rows,
+    live_task, opt_ts, opt_uuid, parse_text, record_event, task_from, task_locked, transition_in,
+    ts, unsatisfied_in, uuid_of, write_task_rows,
 };
+
+/// Task ids as the JSON array `json_each` reads.
+pub(super) fn listed(ids: &[TaskId]) -> String {
+    serde_json::to_string(&ids.iter().map(|i| i.to_string()).collect::<Vec<_>>())
+        .expect("strings serialize")
+}
 
 /// `req` with its claimant's agent and home project resolved.
 async fn live_claim(
@@ -917,6 +923,105 @@ impl SqliteStore {
         .iter()
         .map(event_from)
         .collect()
+    }
+
+    pub(super) async fn latest_task_events(
+        &self,
+        ids: &[TaskId],
+        kind: TaskEventKind,
+    ) -> StoreResult<Vec<TaskEvent>> {
+        let in_scope = self.db.scope();
+        // Driven from the listed ids, each through `task_events_page`'s order.
+        sqlx::query(
+            "SELECT e.id, e.task_id, e.kind, e.actor_agent_id, e.actor_session_id, e.note,
+                    e.payload, e.created_at
+               FROM (SELECT DISTINCT value AS listed_id FROM json_each(?2)) j
+               CROSS JOIN task_events e
+              WHERE e.scope_id = ?1
+                AND e.id = (SELECT b.id FROM task_events b
+                             WHERE b.scope_id = ?1 AND b.task_id = j.listed_id AND b.kind = ?3
+                             ORDER BY b.created_at DESC, b.id DESC LIMIT 1)",
+        )
+        .bind(in_scope)
+        .bind(listed(ids))
+        .bind(kind.as_str())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(event_from)
+        .collect()
+    }
+
+    pub(super) async fn task_events_of_kind(
+        &self,
+        ids: &[TaskId],
+        kind: TaskEventKind,
+    ) -> StoreResult<Vec<TaskEvent>> {
+        sqlx::query(
+            "SELECT id, task_id, kind, actor_agent_id, actor_session_id, note, payload, created_at
+               FROM task_events
+              WHERE scope_id = ?1 AND kind = ?3
+                AND task_id IN (SELECT value FROM json_each(?2))
+              ORDER BY created_at, id",
+        )
+        .bind(self.db.scope())
+        .bind(listed(ids))
+        .bind(kind.as_str())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(event_from)
+        .collect()
+    }
+
+    pub(super) async fn children_of(&self, parents: &[TaskId]) -> StoreResult<Vec<Task>> {
+        sqlx::query(concat!(
+            "SELECT ",
+            task_cols!(),
+            " FROM tasks WHERE scope_id = ?1
+                AND parent_id IN (SELECT value FROM json_each(?2))
+              ORDER BY created_at, id"
+        ))
+        .bind(self.db.scope())
+        .bind(listed(parents))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(task_from)
+        .collect()
+    }
+
+    pub(super) async fn task_activity(&self, ids: &[TaskId]) -> StoreResult<Vec<TaskActivity>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(
+            "SELECT t.id AS task_id,
+                    (SELECT s.last_tool_call_at FROM sessions s
+                      WHERE s.scope_id = ?1 AND s.id = t.owner_session_id) AS tool_at,
+                    (SELECT e.created_at FROM task_events e
+                      WHERE e.scope_id = ?1 AND e.task_id = t.id
+                        AND e.kind NOT IN ('needs_you_hidden', 'needs_you_restored')
+                      ORDER BY e.created_at DESC, e.id DESC LIMIT 1) AS event_at,
+                    (SELECT m.created_at FROM messages m
+                      WHERE m.scope_id = ?1 AND m.task_id = t.id
+                      ORDER BY m.seq DESC LIMIT 1) AS post_at
+               FROM (SELECT DISTINCT value AS listed_id FROM json_each(?2)) j
+               CROSS JOIN tasks t
+              WHERE t.scope_id = ?1 AND t.id = j.listed_id",
+        )
+        .bind(in_scope)
+        .bind(listed(ids))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(TaskActivity {
+                    task_id: uuid_of(row.try_get("task_id")?)?,
+                    owner_tool_call_at: opt_ts(row, "tool_at")?,
+                    last_event_at: opt_ts(row, "event_at")?,
+                    last_post_at: opt_ts(row, "post_at")?,
+                })
+            })
+            .collect()
     }
 
     pub(super) async fn claim_task(

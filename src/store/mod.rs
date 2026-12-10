@@ -188,6 +188,14 @@ pub trait Store: Send + Sync {
     /// `token_scopes` of every unrevoked token `list_tokens` returns, in one read: the
     /// active scopes each is granted, by name. A token with no active scope is absent.
     async fn listed_token_scopes(&self) -> StoreResult<HashMap<TokenId, Vec<ScopeInfo>>>;
+    /// `check_token` and `token_scopes` in one read: the unrevoked token whose hash is
+    /// `hash`, granted this handle's scope while that scope is active, with the active scopes
+    /// it is granted (by name). `None` exactly when `check_token` is. Every request runs it,
+    /// so like `check_token` it is never cached.
+    async fn check_token_scopes(
+        &self,
+        hash: &str,
+    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>)>>;
     /// Grants `token` the scope `scope`: `true` when newly granted, `false` when it already
     /// was. `NotFound` for an unknown token or scope.
     async fn grant_token_scope(
@@ -762,6 +770,8 @@ pub trait Store: Send + Sync {
     /// life, which matters for clients without a heartbeating bridge).
     async fn touch_tool_call(&self, id: SessionId, now: OffsetDateTime) -> StoreResult<()>;
     async fn get_session(&self, id: SessionId) -> StoreResult<Option<Session>>;
+    /// `get_session` of every listed id, in one read: the sessions that exist, in no order.
+    async fn get_sessions(&self, ids: &[SessionId]) -> StoreResult<Vec<Session>>;
     /// Sessions with their agents, oldest first. `Some(p)`: only agents whose home project
     /// is `p`; `None`: every session.
     async fn list_sessions(&self, project: Option<ProjectId>)
@@ -970,6 +980,8 @@ pub trait Store: Send + Sync {
     /// The newest `sent` wake (kind `wake`) to `session`, if any: what a later outcome row
     /// for the same wake (claimed, expired, delivered, failed) takes its trigger from.
     async fn last_wake_sent(&self, session: SessionId) -> StoreResult<Option<WakeAttempt>>;
+    /// `last_wake_sent` of every listed session that has one, in one read.
+    async fn last_wakes_sent(&self, sessions: &[SessionId]) -> StoreResult<Vec<WakeAttempt>>;
     /// How many wake-log rows match `q`.
     async fn count_wake_attempts(&self, q: &AttemptQuery) -> StoreResult<u32>;
     /// Deletes this scope's wake-log rows created before `before`, at most `batch` per
@@ -1157,6 +1169,26 @@ pub trait Store: Send + Sync {
         before: Option<uuid::Uuid>,
         limit: u32,
     ) -> StoreResult<Vec<TaskEvent>>;
+    /// For each listed task that has one, its newest event of `kind`: the first that
+    /// `task_events_page(id, Some(kind), None, 1)` gives, for all the tasks in one read.
+    async fn latest_task_events(
+        &self,
+        ids: &[TaskId],
+        kind: TaskEventKind,
+    ) -> StoreResult<Vec<TaskEvent>>;
+    /// Every event of `kind` of the listed tasks, oldest first (each task's in
+    /// `task_events` order), in one read.
+    async fn task_events_of_kind(
+        &self,
+        ids: &[TaskId],
+        kind: TaskEventKind,
+    ) -> StoreResult<Vec<TaskEvent>>;
+    /// The children of every listed task, as `list_tasks` with `parent` set gives each
+    /// task's (every status, oldest first), for all the tasks in one read.
+    async fn children_of(&self, parents: &[TaskId]) -> StoreResult<Vec<Task>>;
+    /// For each listed task that exists, what its stall check reads (`TaskActivity`), in
+    /// one read.
+    async fn task_activity(&self, ids: &[TaskId]) -> StoreResult<Vec<crate::store::TaskActivity>>;
 
     /// The spec §8 guarded claim. In one transaction: locks and reads the task, runs the
     /// guarded `UPDATE … RETURNING`, and on success appends the event from `claim_event`.
@@ -1428,6 +1460,13 @@ pub trait Store: Send + Sync {
         before: Option<MessageId>,
         limit: u32,
     ) -> StoreResult<Vec<Message>>;
+    /// For each listed task whose thread has one, its newest message of `kind` (the last
+    /// such in `task_thread`), for all the tasks in one read.
+    async fn latest_thread_messages(
+        &self,
+        ids: &[TaskId],
+        kind: crate::domain::MessageKind,
+    ) -> StoreResult<Vec<Message>>;
     /// Every message (or only those whose `project_id` is `project`), newest first; with
     /// `before`, only messages sent before that one. An unknown `before` gives nothing.
     async fn list_messages(
@@ -1544,6 +1583,9 @@ pub trait Store: Send + Sync {
     async fn create_handoff(&self, h: &NewHandoff) -> StoreResult<Option<Handoff>>;
     /// The session's live handoff, if any.
     async fn live_handoff(&self, session: SessionId) -> StoreResult<Option<Handoff>>;
+    /// Every handoff a listed session sent or received (`session_id` or `to_session_id`),
+    /// newest first, in one read.
+    async fn handoffs_of_sessions(&self, sessions: &[SessionId]) -> StoreResult<Vec<Handoff>>;
     async fn get_handoff(&self, id: crate::domain::HandoffId) -> StoreResult<Option<Handoff>>;
     /// Moves the handoff to `c.to` when its state is one of `from` and the move is a legal
     /// edge (`handoff_edge_ok`); one guarded UPDATE. `None` when it was not.

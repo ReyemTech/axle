@@ -158,6 +158,29 @@ impl SqliteStore {
         Ok(out)
     }
 
+    pub(super) async fn handoffs_of_sessions(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<Handoff>> {
+        let listed =
+            serde_json::to_string(&sessions.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .expect("strings serialise");
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            cols!(),
+            " FROM session_handoffs
+             WHERE scope_id = ?1
+               AND (session_id IN (SELECT value FROM json_each(?2))
+                    OR to_session_id IN (SELECT value FROM json_each(?2)))
+             ORDER BY created_at DESC, id DESC"
+        ))
+        .bind(self.db.scope())
+        .bind(listed)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(handoff_from).collect()
+    }
+
     pub(super) async fn live_handoff(&self, session: SessionId) -> StoreResult<Option<Handoff>> {
         let in_scope = self.db.scope();
         let mut c = self.db.read().await?;

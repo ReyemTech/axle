@@ -10,6 +10,18 @@ use crate::domain::{
 
 use super::completes_into_delivering;
 
+/// What `Store::task_activity` reads for one task: the inputs of its stall check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskActivity {
+    pub task_id: TaskId,
+    /// Its owner session's last tool call (`None`: no owner session, or no such session).
+    pub owner_tool_call_at: Option<OffsetDateTime>,
+    /// Its newest event that is not a Needs you event (`TaskEventKind::is_needs_you`).
+    pub last_event_at: Option<OffsetDateTime>,
+    /// Its thread's newest message.
+    pub last_post_at: Option<OffsetDateTime>,
+}
+
 /// Whether `claimant` may claim `task`, whose extra participating projects are
 /// `extra_projects`: the task's harness and host filters (when set) match exactly, and the
 /// claimant's home project is the task's home project or one of the extra ones. A claimant

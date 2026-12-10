@@ -621,6 +621,54 @@ impl DeliveryService {
         }))
     }
 
+    /// `view` of each of `tasks` without its stage timeline (what a list shows): one read of
+    /// their PRs and one of each project's delivery settings, not three reads per task. A
+    /// task whose project has delivery off is absent.
+    pub async fn list_views(
+        &self,
+        tasks: &[Task],
+    ) -> Result<std::collections::HashMap<TaskId, DeliveryView>, DeliveryError> {
+        let mut enabled: std::collections::HashMap<ProjectId, Vec<DeliveryStage>> =
+            std::collections::HashMap::new();
+        for t in tasks {
+            if enabled.contains_key(&t.project_id) {
+                continue;
+            }
+            let project = self
+                .store
+                .get_project(t.project_id)
+                .await?
+                .ok_or(TaskError::UnknownProject)?;
+            enabled.insert(t.project_id, self.settings(&project).await?.stages);
+        }
+        let on: Vec<&Task> = tasks
+            .iter()
+            .filter(|t| enabled.get(&t.project_id).is_some_and(|s| !s.is_empty()))
+            .collect();
+        let ids: Vec<TaskId> = on.iter().map(|t| t.id).collect();
+        let prs = if ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            crate::store::current_by_task(&self.store.task_prs(&ids).await?)
+        };
+        Ok(on
+            .into_iter()
+            .map(|t| {
+                let stages_enabled = enabled[&t.project_id].clone();
+                (
+                    t.id,
+                    DeliveryView {
+                        stage: t.delivery_stage,
+                        column: column(&stages_enabled, t.delivery_stage),
+                        stages_enabled,
+                        pr: prs.get(&t.id).cloned(),
+                        timeline: Vec::new(),
+                    },
+                )
+            })
+            .collect())
+    }
+
     /// The task, which must be `delivering`.
     async fn delivering(&self, task: TaskId) -> Result<Task, DeliveryError> {
         let current = self

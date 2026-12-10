@@ -192,6 +192,13 @@ impl Store for PostgresStore {
         PostgresStore::token_scopes(self, token).await
     }
 
+    async fn check_token_scopes(
+        &self,
+        hash: &str,
+    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>)>> {
+        PostgresStore::check_token_scopes(self, hash).await
+    }
+
     async fn listed_token_scopes(
         &self,
     ) -> StoreResult<std::collections::HashMap<TokenId, Vec<ScopeInfo>>> {
@@ -775,6 +782,10 @@ impl Store for PostgresStore {
         PostgresStore::touch_tool_call(self, id, now).await
     }
 
+    async fn get_sessions(&self, ids: &[SessionId]) -> StoreResult<Vec<Session>> {
+        PostgresStore::get_sessions(self, ids).await
+    }
+
     async fn get_session(&self, id: SessionId) -> StoreResult<Option<Session>> {
         PostgresStore::get_session(self, id).await
     }
@@ -926,6 +937,10 @@ impl Store for PostgresStore {
 
     async fn insert_wake_attempt(&self, a: &WakeAttempt) -> StoreResult<()> {
         PostgresStore::insert_wake_attempt(self, a).await
+    }
+
+    async fn last_wakes_sent(&self, sessions: &[SessionId]) -> StoreResult<Vec<WakeAttempt>> {
+        PostgresStore::last_wakes_sent(self, sessions).await
     }
 
     async fn last_wake_sent(&self, session: SessionId) -> StoreResult<Option<WakeAttempt>> {
@@ -1144,6 +1159,30 @@ impl Store for PostgresStore {
         limit: u32,
     ) -> StoreResult<Vec<TaskEvent>> {
         PostgresStore::task_events_page(self, id, kind, before, limit).await
+    }
+
+    async fn latest_task_events(
+        &self,
+        ids: &[TaskId],
+        kind: TaskEventKind,
+    ) -> StoreResult<Vec<TaskEvent>> {
+        PostgresStore::latest_task_events(self, ids, kind).await
+    }
+
+    async fn task_events_of_kind(
+        &self,
+        ids: &[TaskId],
+        kind: TaskEventKind,
+    ) -> StoreResult<Vec<TaskEvent>> {
+        PostgresStore::task_events_of_kind(self, ids, kind).await
+    }
+
+    async fn children_of(&self, parents: &[TaskId]) -> StoreResult<Vec<Task>> {
+        PostgresStore::children_of(self, parents).await
+    }
+
+    async fn task_activity(&self, ids: &[TaskId]) -> StoreResult<Vec<crate::store::TaskActivity>> {
+        PostgresStore::task_activity(self, ids).await
     }
 
     async fn claim_task(&self, task: TaskId, req: &ClaimRequest) -> StoreResult<ClaimAttempt> {
@@ -1391,6 +1430,14 @@ impl Store for PostgresStore {
         PostgresStore::task_thread_page(self, task, before, limit).await
     }
 
+    async fn latest_thread_messages(
+        &self,
+        ids: &[TaskId],
+        kind: crate::domain::MessageKind,
+    ) -> StoreResult<Vec<Message>> {
+        PostgresStore::latest_thread_messages(self, ids, kind).await
+    }
+
     async fn list_messages(
         &self,
         project: Option<ProjectId>,
@@ -1580,6 +1627,13 @@ impl Store for PostgresStore {
 
     async fn create_handoff(&self, h: &super::NewHandoff) -> StoreResult<Option<super::Handoff>> {
         PostgresStore::create_handoff(self, h).await
+    }
+
+    async fn handoffs_of_sessions(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<crate::store::Handoff>> {
+        PostgresStore::handoffs_of_sessions(self, sessions).await
     }
 
     async fn live_handoff(&self, session: SessionId) -> StoreResult<Option<super::Handoff>> {

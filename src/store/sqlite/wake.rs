@@ -272,6 +272,33 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub(super) async fn last_wakes_sent(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<WakeAttempt>> {
+        let listed =
+            serde_json::to_string(&sessions.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .expect("strings serialize");
+        sqlx::query(
+            "SELECT w.id, w.kind, w.trigger, w.task_id, w.session_id, w.from_agent_id,
+                    w.runner_id, w.run_id, w.outcome, w.detail, w.pr_url, w.created_at
+               FROM (SELECT DISTINCT value AS listed_id FROM json_each(?2)) j
+               CROSS JOIN wake_attempts w
+              WHERE w.scope_id = ?1
+                AND w.id = (SELECT b.id FROM wake_attempts b
+                             WHERE b.scope_id = ?1 AND b.session_id = j.listed_id
+                               AND b.kind = 'wake' AND b.outcome = 'sent'
+                             ORDER BY b.created_at DESC, b.id DESC LIMIT 1)",
+        )
+        .bind(self.db.scope())
+        .bind(listed)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(attempt_from)
+        .collect()
+    }
+
     pub(super) async fn last_wake_sent(
         &self,
         session: SessionId,

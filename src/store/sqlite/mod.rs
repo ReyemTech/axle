@@ -177,6 +177,13 @@ impl Store for SqliteStore {
         SqliteStore::token_scopes(self, token).await
     }
 
+    async fn check_token_scopes(
+        &self,
+        hash: &str,
+    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>)>> {
+        SqliteStore::check_token_scopes(self, hash).await
+    }
+
     async fn listed_token_scopes(
         &self,
     ) -> StoreResult<std::collections::HashMap<TokenId, Vec<ScopeInfo>>> {
@@ -759,6 +766,10 @@ impl Store for SqliteStore {
         SqliteStore::touch_tool_call(self, id, now).await
     }
 
+    async fn get_sessions(&self, ids: &[SessionId]) -> StoreResult<Vec<Session>> {
+        SqliteStore::get_sessions(self, ids).await
+    }
+
     async fn get_session(&self, id: SessionId) -> StoreResult<Option<Session>> {
         SqliteStore::get_session(self, id).await
     }
@@ -910,6 +921,10 @@ impl Store for SqliteStore {
 
     async fn insert_wake_attempt(&self, a: &WakeAttempt) -> StoreResult<()> {
         SqliteStore::insert_wake_attempt(self, a).await
+    }
+
+    async fn last_wakes_sent(&self, sessions: &[SessionId]) -> StoreResult<Vec<WakeAttempt>> {
+        SqliteStore::last_wakes_sent(self, sessions).await
     }
 
     async fn last_wake_sent(&self, session: SessionId) -> StoreResult<Option<WakeAttempt>> {
@@ -1128,6 +1143,30 @@ impl Store for SqliteStore {
         limit: u32,
     ) -> StoreResult<Vec<TaskEvent>> {
         SqliteStore::task_events_page(self, id, kind, before, limit).await
+    }
+
+    async fn latest_task_events(
+        &self,
+        ids: &[TaskId],
+        kind: TaskEventKind,
+    ) -> StoreResult<Vec<TaskEvent>> {
+        SqliteStore::latest_task_events(self, ids, kind).await
+    }
+
+    async fn task_events_of_kind(
+        &self,
+        ids: &[TaskId],
+        kind: TaskEventKind,
+    ) -> StoreResult<Vec<TaskEvent>> {
+        SqliteStore::task_events_of_kind(self, ids, kind).await
+    }
+
+    async fn children_of(&self, parents: &[TaskId]) -> StoreResult<Vec<Task>> {
+        SqliteStore::children_of(self, parents).await
+    }
+
+    async fn task_activity(&self, ids: &[TaskId]) -> StoreResult<Vec<crate::store::TaskActivity>> {
+        SqliteStore::task_activity(self, ids).await
     }
 
     async fn claim_task(&self, task: TaskId, req: &ClaimRequest) -> StoreResult<ClaimAttempt> {
@@ -1375,6 +1414,14 @@ impl Store for SqliteStore {
         SqliteStore::task_thread_page(self, task, before, limit).await
     }
 
+    async fn latest_thread_messages(
+        &self,
+        ids: &[TaskId],
+        kind: crate::domain::MessageKind,
+    ) -> StoreResult<Vec<Message>> {
+        SqliteStore::latest_thread_messages(self, ids, kind).await
+    }
+
     async fn list_messages(
         &self,
         project: Option<ProjectId>,
@@ -1564,6 +1611,13 @@ impl Store for SqliteStore {
 
     async fn create_handoff(&self, h: &super::NewHandoff) -> StoreResult<Option<super::Handoff>> {
         SqliteStore::create_handoff(self, h).await
+    }
+
+    async fn handoffs_of_sessions(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<crate::store::Handoff>> {
+        SqliteStore::handoffs_of_sessions(self, sessions).await
     }
 
     async fn live_handoff(&self, session: SessionId) -> StoreResult<Option<super::Handoff>> {

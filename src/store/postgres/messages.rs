@@ -6,7 +6,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::domain::{
-    Actor, Address, Importance, InboxItem, Message, MessageId, ProjectId, TaskId, TokenId,
+    Actor, Address, Importance, InboxItem, Message, MessageId, MessageKind, ProjectId, TaskId,
+    TokenId,
 };
 use crate::store::{
     AttentionThresholds, InboxFilter, MessageReceipt, Recipient, StoreError, StoreResult,
@@ -414,6 +415,27 @@ impl PostgresStore {
             " FROM messages m WHERE m.task_id = $1 ORDER BY m.seq"
         ))
         .bind(task.as_uuid())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(message_from)
+        .collect()
+    }
+
+    pub(super) async fn latest_thread_messages(
+        &self,
+        ids: &[TaskId],
+        kind: MessageKind,
+    ) -> StoreResult<Vec<Message>> {
+        let ids: Vec<Uuid> = ids.iter().map(|t| t.as_uuid()).collect();
+        sqlx::query(concat!(
+            "SELECT DISTINCT ON (m.task_id) ",
+            message_cols!(),
+            " FROM messages m WHERE m.task_id = ANY($1) AND m.kind = $2
+             ORDER BY m.task_id, m.seq DESC"
+        ))
+        .bind(&ids)
+        .bind(kind.as_str())
         .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()

@@ -13,8 +13,8 @@ use crate::store::{
     AddProjectsRequest, Blocker, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover,
     EditRequest, InsertParentRequest, MoveRequest, Moved, ParentInserted, PriorityOutcome,
     PriorityRequest, ProjectsAdded, StoreError, StoreResult, SubtreeDone, SubtreeDoneRequest,
-    TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, claim_event, edit_payload,
-    eligible, like_pattern, parent_above_rows, priority_note, priority_payload,
+    TaskActivity, TaskFilter, TaskInsert, TaskOrder, TransitionRequest, Transitioned, claim_event,
+    edit_payload, eligible, like_pattern, parent_above_rows, priority_note, priority_payload,
     projects_added_note, projects_added_payload, subtree_step,
 };
 
@@ -837,6 +837,96 @@ impl PostgresStore {
         .iter()
         .map(event_from)
         .collect()
+    }
+
+    pub(super) async fn latest_task_events(
+        &self,
+        ids: &[TaskId],
+        kind: TaskEventKind,
+    ) -> StoreResult<Vec<TaskEvent>> {
+        let ids: Vec<Uuid> = ids.iter().map(|t| t.as_uuid()).collect();
+        // Each task's first row in `task_events_page`'s order.
+        sqlx::query(
+            "SELECT DISTINCT ON (task_id) id, task_id, kind, actor_agent_id, actor_session_id,
+                    note, payload::text AS payload, created_at
+               FROM task_events
+              WHERE task_id = ANY($1) AND kind = $2
+              ORDER BY task_id, created_at DESC, id DESC",
+        )
+        .bind(&ids)
+        .bind(kind.as_str())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(event_from)
+        .collect()
+    }
+
+    pub(super) async fn task_events_of_kind(
+        &self,
+        ids: &[TaskId],
+        kind: TaskEventKind,
+    ) -> StoreResult<Vec<TaskEvent>> {
+        let ids: Vec<Uuid> = ids.iter().map(|t| t.as_uuid()).collect();
+        sqlx::query(
+            "SELECT id, task_id, kind, actor_agent_id, actor_session_id, note,
+                    payload::text AS payload, created_at
+               FROM task_events
+              WHERE task_id = ANY($1) AND kind = $2
+              ORDER BY created_at, id",
+        )
+        .bind(&ids)
+        .bind(kind.as_str())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(event_from)
+        .collect()
+    }
+
+    pub(super) async fn children_of(&self, parents: &[TaskId]) -> StoreResult<Vec<Task>> {
+        let ids: Vec<Uuid> = parents.iter().map(|t| t.as_uuid()).collect();
+        sqlx::query(concat!(
+            "SELECT ",
+            task_cols!(),
+            " FROM tasks WHERE parent_id = ANY($1) ORDER BY created_at, id"
+        ))
+        .bind(&ids)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(task_from)
+        .collect()
+    }
+
+    pub(super) async fn task_activity(&self, ids: &[TaskId]) -> StoreResult<Vec<TaskActivity>> {
+        let ids: Vec<Uuid> = ids.iter().map(|t| t.as_uuid()).collect();
+        let rows = sqlx::query(
+            "SELECT t.id AS task_id,
+                    (SELECT s.last_tool_call_at FROM sessions s
+                      WHERE s.id = t.owner_session_id) AS tool_at,
+                    (SELECT e.created_at FROM task_events e
+                      WHERE e.task_id = t.id
+                        AND e.kind NOT IN ('needs_you_hidden', 'needs_you_restored')
+                      ORDER BY e.created_at DESC, e.id DESC LIMIT 1) AS event_at,
+                    (SELECT m.created_at FROM messages m
+                      WHERE m.task_id = t.id ORDER BY m.seq DESC LIMIT 1) AS post_at
+               FROM tasks t
+              WHERE t.id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(TaskActivity {
+                    task_id: row.try_get::<Uuid, _>("task_id")?.into(),
+                    owner_tool_call_at: row.try_get("tool_at")?,
+                    last_event_at: row.try_get("event_at")?,
+                    last_post_at: row.try_get("post_at")?,
+                })
+            })
+            .collect()
     }
 
     pub(super) async fn claim_task(

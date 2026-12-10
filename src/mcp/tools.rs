@@ -985,17 +985,23 @@ impl AxleMcp {
                 ..TaskFilter::default()
             })
             .await?;
+        let mine: Vec<Task> = held
+            .into_iter()
+            .filter(|t| {
+                t.owner_session_id == Some(me.session.id)
+                    && matches!(
+                        t.status,
+                        TaskStatus::Planning
+                            | TaskStatus::Claimed
+                            | TaskStatus::Blocked
+                            | TaskStatus::Review
+                    )
+            })
+            .collect();
+        // Their titles' editors in one read.
+        labels.prefetch_editors(&mine).await?;
         let mut leases = vec![];
-        for t in held.iter().filter(|t| {
-            t.owner_session_id == Some(me.session.id)
-                && matches!(
-                    t.status,
-                    TaskStatus::Planning
-                        | TaskStatus::Claimed
-                        | TaskStatus::Blocked
-                        | TaskStatus::Review
-                )
-        }) {
+        for t in &mine {
             leases.push(json!({
                 "id": t.id,
                 "title": labels.task_title(t).await?,
@@ -1288,22 +1294,28 @@ impl AxleMcp {
         Ok(v)
     }
 
+    /// `summary` of each of `tasks`, with their editors and delivery read for all of them at
+    /// once (a few reads, not several per task).
+    async fn summaries(
+        &self,
+        labels: &mut Labels<'_>,
+        tasks: &[Task],
+    ) -> Result<Vec<Value>, ToolError> {
+        labels.prefetch_editors(tasks).await?;
+        let mut views = self.state.delivery.list_views(tasks).await?;
+        let mut out = Vec::with_capacity(tasks.len());
+        for t in tasks {
+            let mut v = labels.task_summary(t).await?;
+            delivery_fields(&mut v, t, views.remove(&t.id));
+            out.push(v);
+        }
+        Ok(out)
+    }
+
     /// `short_id` and `delivery`. The PR's title is third-party text and is left out.
     async fn add_delivery(&self, v: &mut Value, t: &Task) -> Result<(), ToolError> {
-        v["short_id"] = json!(short_id(t.id));
-        v["delivery"] = match self.state.delivery.view(t).await? {
-            None => Value::Null,
-            Some(d) => json!({
-                "stage": d.stage,
-                "stages_enabled": d.stages_enabled,
-                "pr": d.pr.map(|pr| json!({
-                    "url": pr.url,
-                    "number": pr.number,
-                    "state": pr.state,
-                    "ci": pr.ci_state,
-                })),
-            }),
-        };
+        let view = self.state.delivery.view(t).await?;
+        delivery_fields(v, t, view);
         Ok(())
     }
 
@@ -1465,10 +1477,7 @@ impl AxleMcp {
         let mut tasks = self.state.tasks.list(filter).await?;
         let next = more(&mut tasks, limit as usize).map(|last| last.id);
         let mut labels = self.labels();
-        let mut out = Vec::with_capacity(tasks.len());
-        for t in &tasks {
-            out.push(self.summary(&mut labels, t).await?);
-        }
+        let out = self.summaries(&mut labels, &tasks).await?;
         Ok(json!({ "tasks": out, "next": next }))
     }
 
@@ -1478,10 +1487,7 @@ impl AxleMcp {
         let thread = self.state.messages.thread(id).await?;
         let mut labels = self.labels();
         let project = Some(detail.task.project_id);
-        let mut children = vec![];
-        for c in &detail.children {
-            children.push(self.summary(&mut labels, c).await?);
-        }
+        let children = self.summaries(&mut labels, &detail.children).await?;
         let mut events = vec![];
         for e in &detail.events {
             let note = match &e.note {
@@ -2272,4 +2278,23 @@ fn stack_words(pr: &crate::domain::TaskPr) -> String {
         .number
         .map_or_else(|| "this PR".to_string(), |n| format!("PR #{n}"));
     format!("{name} is {} of {} of this task", pr.position, pr.of)
+}
+
+/// `short_id` and `delivery` of `t`, from its delivery `view` (`None`: delivery is off).
+/// The PR's title is third-party text and is left out.
+fn delivery_fields(v: &mut Value, t: &Task, view: Option<crate::service::delivery::DeliveryView>) {
+    v["short_id"] = json!(short_id(t.id));
+    v["delivery"] = match view {
+        None => Value::Null,
+        Some(d) => json!({
+            "stage": d.stage,
+            "stages_enabled": d.stages_enabled,
+            "pr": d.pr.map(|pr| json!({
+                "url": pr.url,
+                "number": pr.number,
+                "state": pr.state,
+                "ci": pr.ci_state,
+            })),
+        }),
+    };
 }

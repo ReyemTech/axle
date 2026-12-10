@@ -182,6 +182,12 @@ pub(super) struct Labels<'a> {
     /// Sessions' last heartbeats (`None`: no such session), fetched once per render: many
     /// cards share an owner session.
     heartbeats: HashMap<SessionId, Option<OffsetDateTime>>,
+    /// `tasks_in`'s reads.
+    by_status: HashMap<TaskStatus, Vec<Task>>,
+    /// Each prefetched task's children (`prefetch_children`).
+    children: HashMap<TaskId, Vec<Task>>,
+    /// `task_prs`'s reads: each task's PRs in stack order (empty: none).
+    prs: HashMap<TaskId, Vec<crate::domain::TaskPr>>,
 }
 
 impl<'a> Labels<'a> {
@@ -199,7 +205,115 @@ impl<'a> Labels<'a> {
             agents: HashMap::new(),
             task_titles: HashMap::new(),
             heartbeats: HashMap::new(),
+            by_status: HashMap::new(),
+            prs: HashMap::new(),
+            children: HashMap::new(),
         })
+    }
+
+    /// The tasks in `status` (every project), read once per render: Needs you and the top
+    /// bar read each status from several places.
+    pub(super) async fn tasks_in(&mut self, status: TaskStatus) -> StoreResult<Vec<Task>> {
+        if let Some(tasks) = self.by_status.get(&status) {
+            return Ok(tasks.clone());
+        }
+        let tasks = self
+            .store
+            .list_tasks(&TaskFilter {
+                status: Some(status),
+                ..TaskFilter::default()
+            })
+            .await?;
+        self.by_status.insert(status, tasks.clone());
+        Ok(tasks)
+    }
+
+    /// `Store::task_prs` of `ids`, each task's PRs read once per render: the tasks not read
+    /// yet are read together.
+    pub(super) async fn task_prs(
+        &mut self,
+        ids: &[TaskId],
+    ) -> StoreResult<Vec<crate::domain::TaskPr>> {
+        let mut wanted: Vec<TaskId> = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !wanted.contains(id) {
+                wanted.push(*id);
+            }
+        }
+        let missing: Vec<TaskId> = wanted
+            .iter()
+            .filter(|id| !self.prs.contains_key(id))
+            .copied()
+            .collect();
+        if !missing.is_empty() {
+            let rows = self.store.task_prs(&missing).await?;
+            for id in &missing {
+                self.prs.insert(*id, Vec::new());
+            }
+            for p in rows {
+                self.prs.entry(p.task_id).or_default().push(p);
+            }
+        }
+        Ok(wanted
+            .iter()
+            .flat_map(|id| self.prs.get(id).cloned().unwrap_or_default())
+            .collect())
+    }
+
+    /// Reads the children of every task in `tasks` not read yet, and their holders'
+    /// heartbeats, in one read each, for the cards about to be built (`children`,
+    /// `heartbeat`).
+    pub(super) async fn prefetch_children(&mut self, tasks: &[Task]) -> StoreResult<()> {
+        let missing: Vec<TaskId> = tasks
+            .iter()
+            .map(|t| t.id)
+            .filter(|id| !self.children.contains_key(id))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let rows = self.store.children_of(&missing).await?;
+        for id in &missing {
+            self.children.insert(*id, Vec::new());
+        }
+        for t in rows {
+            if let Some(parent) = t.parent_id {
+                self.children.entry(parent).or_default().push(t);
+            }
+        }
+        // The holders' heartbeats (`heartbeat`), for the same cards.
+        let sessions: Vec<SessionId> = tasks
+            .iter()
+            .filter_map(|t| t.owner_session_id)
+            .filter(|s| !self.heartbeats.contains_key(s))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !sessions.is_empty() {
+            let found = self.store.get_sessions(&sessions).await?;
+            for s in &sessions {
+                self.heartbeats.insert(*s, None);
+            }
+            for s in found {
+                self.heartbeats.insert(s.id, Some(s.last_heartbeat_at));
+            }
+        }
+        Ok(())
+    }
+
+    /// `task`'s children, oldest first: prefetched, else read now.
+    pub(super) async fn children(&mut self, task: TaskId) -> StoreResult<Vec<Task>> {
+        if let Some(c) = self.children.get(&task) {
+            return Ok(c.clone());
+        }
+        self.store
+            .list_tasks(&TaskFilter {
+                parent: Some(task),
+                ..TaskFilter::default()
+            })
+            .await
     }
 
     /// Session `id`'s last heartbeat, read once per render.
@@ -608,13 +722,7 @@ impl CardCtx {
 }
 
 async fn card(labels: &mut Labels<'_>, ctx: CardCtx, task: &Task) -> StoreResult<CardView> {
-    let children = labels
-        .store
-        .list_tasks(&TaskFilter {
-            parent: Some(task.id),
-            ..TaskFilter::default()
-        })
-        .await?;
+    let children = labels.children(task.id).await?;
     let progress = if children.is_empty() {
         None
     } else {
@@ -1511,6 +1619,7 @@ async fn columns(
         // One read of the blockers of every open card in the column.
         let blocked_by = BlockedBy::load(&*state.store, &tasks).await?;
         let mut cards = Vec::with_capacity(tasks.len());
+        labels.prefetch_children(&tasks).await?;
         for t in &tasks {
             let mut c = card(labels, ctx, t).await?;
             c.blocked_by = blocked_by.of(t.id);
@@ -1563,6 +1672,7 @@ async fn columns(
                 .await?;
             asks.retain(|t| t.parent_id.is_none());
             asks.sort_by_key(|t| (Reverse(t.priority.rank()), t.created_at, t.id));
+            labels.prefetch_children(&asks).await?;
             for t in &asks {
                 requested.push(card(labels, ctx, t).await?);
             }
@@ -1866,6 +1976,8 @@ impl StageBoard {
             return Ok(None);
         }
         let mut ranked = Vec::with_capacity(self.tagged.len());
+        let tasks: Vec<Task> = self.tagged.iter().map(|(t, _)| t.clone()).collect();
+        labels.prefetch_children(&tasks).await?;
         for (t, tag) in &self.tagged {
             let mut c = card(labels, ctx, t).await?;
             c.stage = t.delivery_stage.map(|s| s.label());
@@ -1924,6 +2036,8 @@ impl StageBoard {
         show_project: bool,
     ) -> StoreResult<Vec<ColumnView>> {
         let mut out = Vec::with_capacity(self.stages.len());
+        let tasks: Vec<Task> = self.placed.iter().map(|p| p.2.clone()).collect();
+        labels.prefetch_children(&tasks).await?;
         for stage in &self.stages {
             let mut cards = Vec::new();
             let mut here: Vec<_> = self.placed.iter().filter(|p| p.0 == *stage).collect();
@@ -2025,11 +2139,12 @@ pub async fn board(
     let board_projects = board_project_options(&state, &labels, filter_id).await?;
     let projects = project_options(&labels, filter_id);
     let needs = Needs::load(&state, &mut labels).await?;
+    let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
     html(&BoardPage {
         logout: session.logout,
         notice: session.notice,
         csrf: Some(session.csrf),
-        pulse: Some(pulse_counts(&state).await?),
+        pulse: Some(pulse),
         nav: "board",
         board_projects,
         project_switcher_oob: false,
@@ -2293,6 +2408,31 @@ async fn overview_data(state: &AppState) -> UiResult<(Counters, Vec<AgentCard>)>
             }
         }
     }
+    // What each card shows of its session (last wake, handoff, context) in one read each,
+    // not several per agent.
+    let (wakes, handoffs, runtime) = if ids.is_empty() {
+        (HashMap::new(), Vec::new(), HashMap::new())
+    } else {
+        let wakes: HashMap<SessionId, crate::domain::WakeAttempt> = state
+            .store
+            .last_wakes_sent(&ids)
+            .await?
+            .into_iter()
+            .filter_map(|w| Some((w.session_id?, w)))
+            .collect();
+        let runtime: HashMap<SessionId, crate::store::SessionRuntime> = state
+            .store
+            .session_runtime(&ids)
+            .await?
+            .into_iter()
+            .map(|r| (r.session_id, r))
+            .collect();
+        (
+            wakes,
+            state.store.handoffs_of_sessions(&ids).await?,
+            runtime,
+        )
+    };
     let mut agents = Vec::with_capacity(recent.len());
     for (agent, seen, session) in recent {
         let activity = match (active_at.get(&session), tools.get(&session)) {
@@ -2300,7 +2440,7 @@ async fn overview_data(state: &AppState) -> UiResult<(Counters, Vec<AgentCard>)>
             (Some(at), None) => format!("last activity {}", ago(now, *at)),
             (None, _) => String::new(),
         };
-        let woken = match state.store.last_wake_sent(session).await? {
+        let woken = match wakes.get(&session) {
             Some(w) => {
                 let task = match w.task_id {
                     Some(t) => labels.task_title(t).await?,
@@ -2315,12 +2455,12 @@ async fn overview_data(state: &AppState) -> UiResult<(Counters, Vec<AgentCard>)>
         };
         let current_task = held.remove(&agent.id).map(|(_, title)| title);
         let label = labels.agent_label(agent.id).await?;
-        let handoff = super::handoff::session_panel(state, agent.id, session, &label, now).await?;
+        let handoff = super::handoff::session_panel_from(&handoffs, agent.id, session, &label, now);
         let threshold = crate::service::settings::effective(&*state.store, agent.project_id)
             .await?
             .handoff()
             .context_percent;
-        let context = super::handoff::context_chip(state, session, threshold, now).await?;
+        let context = super::handoff::context_chip_from(runtime.get(&session), threshold, now);
         agents.push(AgentCard {
             session_id: session.to_string(),
             label,
@@ -2348,11 +2488,12 @@ pub async fn overview(
     let (counters, agents) = overview_data(&state).await?;
     let mut labels = Labels::load(&*state.store).await?;
     let needs = Needs::load(&state, &mut labels).await?;
+    let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
     html(&OverviewPage {
         logout: session.logout,
         notice: session.notice,
         csrf: Some(session.csrf),
-        pulse: Some(pulse_counts(&state).await?),
+        pulse: Some(pulse),
         nav: "overview",
         counters,
         agents,
@@ -2391,6 +2532,18 @@ pub struct Pulse {
 }
 
 pub async fn pulse_counts(state: &AppState) -> StoreResult<Pulse> {
+    let mut labels = Labels::load(&*state.store).await?;
+    let need = Needs::load(state, &mut labels).await?.len();
+    pulse_with(state, &mut labels, need).await
+}
+
+/// `pulse_counts` for a page that already loaded Needs you (`need` cards) with `labels`, so
+/// the top bar does not build it again.
+pub(super) async fn pulse_with(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    need: usize,
+) -> StoreResult<Pulse> {
     let live_since = state.clock.now() - state.config.presence_stale;
     let live: HashSet<AgentId> = state
         .store
@@ -2400,16 +2553,7 @@ pub async fn pulse_counts(state: &AppState) -> StoreResult<Pulse> {
         .filter(|(_, s)| s.last_heartbeat_at >= live_since)
         .map(|(a, _)| a.id)
         .collect();
-    let blocked = state
-        .store
-        .list_tasks(&TaskFilter {
-            status: Some(TaskStatus::Blocked),
-            ..TaskFilter::default()
-        })
-        .await?
-        .len();
-    let mut labels = Labels::load(&*state.store).await?;
-    let need = Needs::load(state, &mut labels).await?.len();
+    let blocked = labels.tasks_in(TaskStatus::Blocked).await?.len();
     Ok(Pulse {
         live: live.len(),
         blocked,

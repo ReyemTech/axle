@@ -209,6 +209,24 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub(super) async fn get_sessions(&self, ids: &[SessionId]) -> StoreResult<Vec<Session>> {
+        let listed = serde_json::to_string(&ids.iter().map(|i| i.to_string()).collect::<Vec<_>>())
+            .expect("strings serialize");
+        sqlx::query(concat!(
+            "SELECT ",
+            session_cols!(),
+            " FROM sessions s WHERE s.scope_id = ?1
+                AND s.id IN (SELECT value FROM json_each(?2))"
+        ))
+        .bind(self.db.scope())
+        .bind(listed)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(session_from)
+        .collect()
+    }
+
     pub(super) async fn get_session(&self, id: SessionId) -> StoreResult<Option<Session>> {
         sqlx::query(concat!(
             "SELECT ",

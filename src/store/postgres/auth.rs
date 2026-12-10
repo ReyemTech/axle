@@ -414,6 +414,35 @@ impl PostgresStore {
         Ok(out)
     }
 
+    pub(super) async fn check_token_scopes(
+        &self,
+        hash: &str,
+    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>)>> {
+        // `check_token`'s conditions, joined to every active grant: when the token passes,
+        // this handle's scope is one of the rows, so no rows means `check_token`'s `None`.
+        let rows = sqlx::query(
+            "SELECT t.id AS token_id, s.id, s.name, s.state, s.created_at
+               FROM tokens t
+               JOIN token_grants g ON g.token_id = t.id
+               JOIN scopes s ON s.id = g.scope_id
+              WHERE t.hash = $1 AND t.revoked_at IS NULL AND s.state = 'active'
+                AND EXISTS (SELECT 1 FROM token_grants h
+                             WHERE h.token_id = t.id AND h.scope_id = axl_current_scope())
+                AND EXISTS (SELECT 1 FROM scopes c
+                             WHERE c.id = axl_current_scope() AND c.state = 'active')
+              ORDER BY s.name",
+        )
+        .bind(hash)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        let token: TokenId = first.try_get::<Uuid, _>("token_id")?.into();
+        let scopes = rows.iter().map(scope_from).collect::<StoreResult<_>>()?;
+        Ok(Some((token, scopes)))
+    }
+
     pub(super) async fn grant_token_scope(
         &self,
         token: TokenId,

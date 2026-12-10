@@ -8,7 +8,9 @@
 //! With a [`StoreCache`] (`with_cache`, which `AppState::new` sets), it also serves the
 //! settings and per-host `account_limits` reads from the cache and clears it after the
 //! writes that change them. A cache hit is not a query, so it is not timed: the histogram
-//! counts only the reads that reached the database.
+//! counts only the reads that reached the database. The cache also holds the server settings
+//! and the identity rows (projects, agents, host aliases; see `store::cache`), cleared after
+//! the writes that change them here.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -17,7 +19,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use time::{Duration, OffsetDateTime};
 
-use super::cache::StoreCache;
+use super::cache::{IdentityKey, IdentityRow, StoreCache};
 use super::*;
 use crate::domain::*;
 use crate::metrics::Metrics;
@@ -61,6 +63,64 @@ impl MeteredStore {
         }
     }
 
+    /// After a write that can change an existing project, agent or host alias.
+    fn clear_identity(&self) {
+        if let Some(c) = &self.cache {
+            c.clear_identity();
+        }
+    }
+
+    /// After a call that may have created a project.
+    fn clear_project_list(&self) {
+        if let Some(c) = &self.cache {
+            c.clear_project_list();
+        }
+    }
+
+    /// `read` (timed under `method`) through the identity cache under `key`: `to_row` says
+    /// what of its result is kept (`None`: nothing, as for a row not found), `from_row`
+    /// turns a kept entry back into the result.
+    async fn identity_read<T>(
+        &self,
+        method: &'static str,
+        key: IdentityKey,
+        read: impl Future<Output = StoreResult<T>>,
+        to_row: impl Fn(&T) -> Option<IdentityRow>,
+        from_row: impl Fn(IdentityRow) -> Option<T>,
+    ) -> StoreResult<T> {
+        Ok(self
+            .identity_read_or_miss(method, key, read, to_row, from_row)
+            .await?
+            .0)
+    }
+
+    /// `identity_read`, and whether `read` ran (a miss).
+    async fn identity_read_or_miss<T>(
+        &self,
+        method: &'static str,
+        key: IdentityKey,
+        read: impl Future<Output = StoreResult<T>>,
+        to_row: impl Fn(&T) -> Option<IdentityRow>,
+        from_row: impl Fn(IdentityRow) -> Option<T>,
+    ) -> StoreResult<(T, bool)> {
+        let Some(cache) = &self.cache else {
+            return Ok((self.timed(method, read).await?, true));
+        };
+        let ticket = match cache.identity(&key) {
+            Ok(row) => match from_row(row) {
+                Some(hit) => return Ok((hit, false)),
+                // Never: each key holds one kind of row. Read through, keep nothing.
+                None => return Ok((self.timed(method, read).await?, true)),
+            },
+            Err(ticket) => ticket,
+        };
+        let out = self.timed(method, read).await?;
+        if let Some(row) = to_row(&out) {
+            cache.put_identity(key, row, ticket);
+        }
+        Ok((out, true))
+    }
+
     /// Runs `call` and records its duration under `method`, whether it failed or not, and
     /// in the request's [`StoreTally`] when one is in scope.
     async fn timed<T>(&self, method: &'static str, call: impl Future<Output = T>) -> T {
@@ -70,6 +130,18 @@ impl MeteredStore {
         self.metrics.store_query(method, took);
         let _ = REQUEST_TALLY.try_with(|t| t.record(took));
         out
+    }
+}
+
+/// What of a project lookup the identity cache keeps: the project, never its absence.
+fn opt_project_row(p: &Option<Project>) -> Option<IdentityRow> {
+    p.clone().map(IdentityRow::Project)
+}
+
+fn row_opt_project(row: IdentityRow) -> Option<Option<Project>> {
+    match row {
+        IdentityRow::Project(p) => Some(Some(p)),
+        _ => None,
     }
 }
 
@@ -143,8 +215,11 @@ impl Store for MeteredStore {
     }
 
     async fn revoke_token(&self, id: TokenId, now: OffsetDateTime) -> StoreResult<()> {
-        self.timed("revoke_token", self.inner.revoke_token(id, now))
-            .await
+        let out = self
+            .timed("revoke_token", self.inner.revoke_token(id, now))
+            .await;
+        self.clear_identity();
+        out
     }
 
     async fn list_tokens(&self) -> StoreResult<Vec<TokenInfo>> {
@@ -153,6 +228,14 @@ impl Store for MeteredStore {
 
     async fn token_scopes(&self, token: TokenId) -> StoreResult<Vec<ScopeInfo>> {
         self.timed("token_scopes", self.inner.token_scopes(token))
+            .await
+    }
+
+    async fn check_token_scopes(
+        &self,
+        hash: &str,
+    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>)>> {
+        self.timed("check_token_scopes", self.inner.check_token_scopes(hash))
             .await
     }
 
@@ -276,33 +359,71 @@ impl Store for MeteredStore {
         display_name: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Project> {
-        self.timed(
-            "upsert_project",
-            self.inner.upsert_project(key, display_name, now),
-        )
-        .await
+        // Once the project exists this is `get_project_by_key`: the same entry serves both.
+        let out = self
+            .identity_read_or_miss(
+                "upsert_project",
+                IdentityKey::ProjectByKey(key.into()),
+                self.inner.upsert_project(key, display_name, now),
+                |p: &Project| Some(IdentityRow::Project(p.clone())),
+                |row| row_opt_project(row).flatten(),
+            )
+            .await;
+        // A miss may have created the project (a failed one too, before it failed).
+        if !matches!(out, Ok((_, false))) {
+            self.clear_project_list();
+        }
+        out.map(|(p, _)| p)
     }
 
     async fn get_project_by_key(&self, key: &str) -> StoreResult<Option<Project>> {
-        self.timed("get_project_by_key", self.inner.get_project_by_key(key))
-            .await
+        self.identity_read(
+            "get_project_by_key",
+            IdentityKey::ProjectByKey(key.into()),
+            self.inner.get_project_by_key(key),
+            opt_project_row,
+            row_opt_project,
+        )
+        .await
     }
 
     async fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>> {
-        self.timed("get_project", self.inner.get_project(id)).await
+        self.identity_read(
+            "get_project",
+            IdentityKey::Project(id),
+            self.inner.get_project(id),
+            opt_project_row,
+            row_opt_project,
+        )
+        .await
     }
 
     async fn list_projects(&self) -> StoreResult<Vec<Project>> {
-        self.timed("list_projects", self.inner.list_projects())
-            .await
+        let Some(cache) = &self.cache else {
+            return self
+                .timed("list_projects", self.inner.list_projects())
+                .await;
+        };
+        let ticket = match cache.projects() {
+            Ok(rows) => return Ok(rows),
+            Err(ticket) => ticket,
+        };
+        let rows = self
+            .timed("list_projects", self.inner.list_projects())
+            .await?;
+        cache.put_projects(rows.clone(), ticket);
+        Ok(rows)
     }
 
     async fn rename_project(&self, id: ProjectId, display_name: &str) -> StoreResult<()> {
-        self.timed(
-            "rename_project",
-            self.inner.rename_project(id, display_name),
-        )
-        .await
+        let out = self
+            .timed(
+                "rename_project",
+                self.inner.rename_project(id, display_name),
+            )
+            .await;
+        self.clear_identity();
+        out
     }
 
     async fn local_project(
@@ -313,18 +434,38 @@ impl Store for MeteredStore {
         display_name: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Project> {
-        self.timed(
-            "local_project",
-            self.inner
-                .local_project(host, folder, key, display_name, now),
-        )
-        .await
+        let entry = IdentityKey::LocalUpsert {
+            host: host.into(),
+            folder: folder.into(),
+            key: key.into(),
+        };
+        let out = self
+            .identity_read_or_miss(
+                "local_project",
+                entry,
+                self.inner
+                    .local_project(host, folder, key, display_name, now),
+                |p: &Project| Some(IdentityRow::Project(p.clone())),
+                |row| row_opt_project(row).flatten(),
+            )
+            .await;
+        // A miss may have created the project.
+        if !matches!(out, Ok((_, false))) {
+            self.clear_project_list();
+        }
+        out.map(|(p, _)| p)
     }
 
     async fn find_local_project(&self, host: &str, folder: &str) -> StoreResult<Option<Project>> {
-        self.timed(
+        self.identity_read(
             "find_local_project",
+            IdentityKey::LocalProject {
+                host: host.into(),
+                folder: folder.into(),
+            },
             self.inner.find_local_project(host, folder),
+            opt_project_row,
+            row_opt_project,
         )
         .await
     }
@@ -343,8 +484,11 @@ impl Store for MeteredStore {
     }
 
     async fn note_adoption(&self, id: ProjectId, key: &str) -> StoreResult<()> {
-        self.timed("note_adoption", self.inner.note_adoption(id, key))
-            .await
+        let out = self
+            .timed("note_adoption", self.inner.note_adoption(id, key))
+            .await;
+        self.clear_identity();
+        out
     }
 
     async fn adopt_project(
@@ -361,6 +505,7 @@ impl Store for MeteredStore {
             )
             .await;
         self.clear_settings();
+        self.clear_identity();
         out
     }
 
@@ -371,15 +516,35 @@ impl Store for MeteredStore {
         harness: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Agent> {
-        self.timed(
+        self.identity_read(
             "upsert_agent",
+            IdentityKey::AgentByName {
+                project,
+                host: host.into(),
+                harness: harness.into(),
+            },
             self.inner.upsert_agent(project, host, harness, now),
+            |a: &Agent| Some(IdentityRow::Agent(a.clone())),
+            |row| match row {
+                IdentityRow::Agent(a) => Some(a),
+                _ => None,
+            },
         )
         .await
     }
 
     async fn get_agent(&self, id: AgentId) -> StoreResult<Option<Agent>> {
-        self.timed("get_agent", self.inner.get_agent(id)).await
+        self.identity_read(
+            "get_agent",
+            IdentityKey::Agent(id),
+            self.inner.get_agent(id),
+            |a: &Option<Agent>| a.clone().map(IdentityRow::Agent),
+            |row| match row {
+                IdentityRow::Agent(a) => Some(Some(a)),
+                _ => None,
+            },
+        )
+        .await
     }
 
     async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>> {
@@ -411,6 +576,11 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn get_sessions(&self, ids: &[SessionId]) -> StoreResult<Vec<Session>> {
+        self.timed("get_sessions", self.inner.get_sessions(ids))
+            .await
+    }
+
     async fn get_session(&self, id: SessionId) -> StoreResult<Option<Session>> {
         self.timed("get_session", self.inner.get_session(id)).await
     }
@@ -433,8 +603,11 @@ impl Store for MeteredStore {
         to: &str,
         now: OffsetDateTime,
     ) -> StoreResult<crate::store::HostRename> {
-        self.timed("rename_host", self.inner.rename_host(token, to, now))
-            .await
+        let out = self
+            .timed("rename_host", self.inner.rename_host(token, to, now))
+            .await;
+        self.clear_identity();
+        out
     }
 
     async fn release_host(
@@ -443,18 +616,38 @@ impl Store for MeteredStore {
         host: &str,
         now: OffsetDateTime,
     ) -> StoreResult<crate::store::HostRelease> {
-        self.timed("release_host", self.inner.release_host(token, host, now))
-            .await
+        let out = self
+            .timed("release_host", self.inner.release_host(token, host, now))
+            .await;
+        self.clear_identity();
+        out
     }
 
     async fn host_alias(&self, token: TokenId, host: &str) -> StoreResult<Option<String>> {
-        self.timed("host_alias", self.inner.host_alias(token, host))
-            .await
+        // Its absence is kept too: only a rename or a release adds an alias, and both clear.
+        self.identity_read(
+            "host_alias",
+            IdentityKey::HostAlias {
+                token,
+                host: host.into(),
+            },
+            self.inner.host_alias(token, host),
+            |a: &Option<String>| Some(IdentityRow::Alias(a.clone())),
+            |row| match row {
+                IdentityRow::Alias(a) => Some(a),
+                _ => None,
+            },
+        )
+        .await
     }
 
     async fn replace_token(&self, old: TokenId, new_hash: &str) -> StoreResult<()> {
-        self.timed("replace_token", self.inner.replace_token(old, new_hash))
-            .await
+        // A host alias is held by the token's machine family, which this changes.
+        let out = self
+            .timed("replace_token", self.inner.replace_token(old, new_hash))
+            .await;
+        self.clear_identity();
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -535,8 +728,20 @@ impl Store for MeteredStore {
     }
 
     async fn server_settings(&self) -> StoreResult<ServerSettings> {
-        self.timed("server_settings", self.inner.server_settings())
-            .await
+        let Some(cache) = &self.cache else {
+            return self
+                .timed("server_settings", self.inner.server_settings())
+                .await;
+        };
+        let ticket = match cache.server_settings() {
+            Ok(s) => return Ok(s),
+            Err(ticket) => ticket,
+        };
+        let s = self
+            .timed("server_settings", self.inner.server_settings())
+            .await?;
+        cache.put_server_settings(s, ticket);
+        Ok(s)
     }
 
     async fn put_server_settings(
@@ -544,15 +749,23 @@ impl Store for MeteredStore {
         s: &ServerSettings,
         now: OffsetDateTime,
     ) -> StoreResult<()> {
-        self.timed(
-            "put_server_settings",
-            self.inner.put_server_settings(s, now),
-        )
-        .await
+        let out = self
+            .timed(
+                "put_server_settings",
+                self.inner.put_server_settings(s, now),
+            )
+            .await;
+        self.clear_settings();
+        out
     }
 
     async fn insert_wake_attempt(&self, a: &WakeAttempt) -> StoreResult<()> {
         self.timed("insert_wake_attempt", self.inner.insert_wake_attempt(a))
+            .await
+    }
+
+    async fn last_wakes_sent(&self, sessions: &[SessionId]) -> StoreResult<Vec<WakeAttempt>> {
+        self.timed("last_wakes_sent", self.inner.last_wakes_sent(sessions))
             .await
     }
 
@@ -877,6 +1090,40 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn latest_task_events(
+        &self,
+        ids: &[TaskId],
+        kind: TaskEventKind,
+    ) -> StoreResult<Vec<TaskEvent>> {
+        self.timed(
+            "latest_task_events",
+            self.inner.latest_task_events(ids, kind),
+        )
+        .await
+    }
+
+    async fn task_events_of_kind(
+        &self,
+        ids: &[TaskId],
+        kind: TaskEventKind,
+    ) -> StoreResult<Vec<TaskEvent>> {
+        self.timed(
+            "task_events_of_kind",
+            self.inner.task_events_of_kind(ids, kind),
+        )
+        .await
+    }
+
+    async fn children_of(&self, parents: &[TaskId]) -> StoreResult<Vec<Task>> {
+        self.timed("children_of", self.inner.children_of(parents))
+            .await
+    }
+
+    async fn task_activity(&self, ids: &[TaskId]) -> StoreResult<Vec<TaskActivity>> {
+        self.timed("task_activity", self.inner.task_activity(ids))
+            .await
+    }
+
     async fn claim_task(&self, task: TaskId, req: &ClaimRequest) -> StoreResult<ClaimAttempt> {
         self.timed("claim_task", self.inner.claim_task(task, req))
             .await
@@ -1077,6 +1324,18 @@ impl Store for MeteredStore {
         self.timed(
             "task_thread_page",
             self.inner.task_thread_page(task, before, limit),
+        )
+        .await
+    }
+
+    async fn latest_thread_messages(
+        &self,
+        ids: &[TaskId],
+        kind: MessageKind,
+    ) -> StoreResult<Vec<Message>> {
+        self.timed(
+            "latest_thread_messages",
+            self.inner.latest_thread_messages(ids, kind),
         )
         .await
     }
@@ -1337,6 +1596,7 @@ impl Store for MeteredStore {
             .await;
         self.clear_settings();
         self.clear_limits();
+        self.clear_identity();
         out
     }
 
@@ -2032,6 +2292,14 @@ impl Store for MeteredStore {
     async fn create_handoff(&self, h: &NewHandoff) -> StoreResult<Option<Handoff>> {
         self.timed("create_handoff", self.inner.create_handoff(h))
             .await
+    }
+
+    async fn handoffs_of_sessions(&self, sessions: &[SessionId]) -> StoreResult<Vec<Handoff>> {
+        self.timed(
+            "handoffs_of_sessions",
+            self.inner.handoffs_of_sessions(sessions),
+        )
+        .await
     }
 
     async fn live_handoff(&self, session: SessionId) -> StoreResult<Option<Handoff>> {

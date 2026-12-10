@@ -1,5 +1,6 @@
-//! [`StoreCache`]: short-lived copies of the settings rows and each host's `account_limits`,
-//! which nearly every API call and background pass reads and which change rarely.
+//! [`StoreCache`]: short-lived copies of the settings rows, the server settings, each host's
+//! `account_limits`, and the identity rows (projects, agents, host aliases), which nearly every
+//! API call, page and background pass reads and which change rarely.
 //!
 //! `AppState::new` gives one to its [`MeteredStore`](super::metered::MeteredStore), so the
 //! cache belongs to one scope's store: two scopes never share an entry. The store serves
@@ -17,6 +18,20 @@
 //! keeps its rows only if no write cleared the cache meanwhile, so a read that raced a write
 //! never stores the rows from before it.
 
+//! The identity part ([`IdentityKey`]) holds what resolving a caller and labelling a page
+//! read over and over: projects by id, key and local folder, the project list, agents by id
+//! and by `(project, host, harness)`, and host aliases by `(token, host)`. Only rows that
+//! exist are kept (a host alias's absence too, since a rename is what adds one), so creating
+//! a project or an agent never leaves a stale "not found" behind; creating one clears only
+//! the project list. Every write that can change an existing identity row in this process
+//! (a project rename, adoption or merge, a host rename or release, token replacement or
+//! revocation, an archive import) clears the whole identity part. Sessions are never cached:
+//! their turn, wake and presence fields change on every beat. Tokens are never cached either:
+//! a revocation must refuse the very next request.
+//!
+//! Each map holds at most [`MAX_ENTRIES`]; past it the expired entries go, then all of them,
+//! so keys taken from request headers cannot grow it without bound.
+//!
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
@@ -25,6 +40,7 @@ use time::{Duration, OffsetDateTime};
 
 use super::AccountLimit;
 use crate::clock::Clock;
+use crate::domain::{Agent, AgentId, Project, ProjectId, ServerSettings, TokenId};
 use crate::settings::{SettingScope, StoredSetting};
 
 /// How long a settings read is reused without a write from this process.
@@ -33,17 +49,61 @@ pub const SETTINGS_TTL: Duration = Duration::seconds(30);
 /// How long one host's `account_limits` read is reused without a write from this process.
 pub const LIMITS_TTL: Duration = Duration::seconds(60);
 
+/// How long an identity row is reused without a write from this process.
+pub const IDENTITY_TTL: Duration = Duration::seconds(30);
+
+/// Most entries one map holds (see the module docs).
+pub const MAX_ENTRIES: usize = 4096;
+
+/// What an identity entry is: the store read it answers, with that read's arguments. The
+/// cache belongs to one scope's store, so every key is within that scope.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum IdentityKey {
+    /// `get_project(id)`.
+    Project(ProjectId),
+    /// `get_project_by_key(key)`, and `upsert_project(key, ..)` once it exists.
+    ProjectByKey(String),
+    /// `find_local_project(host, folder)`.
+    LocalProject { host: String, folder: String },
+    /// `local_project(host, folder, key, ..)` once it exists.
+    LocalUpsert {
+        host: String,
+        folder: String,
+        key: String,
+    },
+    /// `get_agent(id)`.
+    Agent(AgentId),
+    /// `upsert_agent(project, host, harness, ..)` once it exists.
+    AgentByName {
+        project: Option<ProjectId>,
+        host: String,
+        harness: String,
+    },
+    /// `host_alias(token, host)`, found or not.
+    HostAlias { token: TokenId, host: String },
+}
+
+/// An identity entry's value.
+#[derive(Debug, Clone)]
+pub enum IdentityRow {
+    Project(Project),
+    Agent(Agent),
+    Alias(Option<String>),
+}
+
 /// What a settings entry holds: one scope's rows, or every scope's (`all_settings`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SettingsKey {
     Scope(SettingScope),
     All,
+    Server,
 }
 
 #[derive(Debug, Clone)]
 enum SettingsRows {
     Scope(Vec<StoredSetting>),
     All(Vec<(SettingScope, StoredSetting)>),
+    Server(ServerSettings),
 }
 
 /// The outcome of a lookup: the cached value, or the generation a miss must hand back to
@@ -80,9 +140,18 @@ impl<K: Eq + Hash, V: Clone> TtlMap<K, V> {
     }
 
     fn put(&mut self, key: K, value: V, generation: u64, now: OffsetDateTime) {
-        if generation == self.generation {
-            self.entries.insert(key, (now, value));
+        if generation != self.generation {
+            return;
         }
+        if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(&key) {
+            let ttl = self.ttl;
+            self.entries
+                .retain(|_, (at, _)| *at <= now && now - *at < ttl);
+            if self.entries.len() >= MAX_ENTRIES {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(key, (now, value));
     }
 
     fn clear(&mut self) {
@@ -96,6 +165,9 @@ pub struct StoreCache {
     clock: Arc<dyn Clock>,
     settings: Mutex<TtlMap<SettingsKey, SettingsRows>>,
     limits: Mutex<TtlMap<String, Vec<AccountLimit>>>,
+    identity: Mutex<TtlMap<IdentityKey, IdentityRow>>,
+    /// `list_projects`, apart from `identity`: creating a project clears only this.
+    projects: Mutex<TtlMap<(), Vec<Project>>>,
 }
 
 /// A miss: where to store what the database returned.
@@ -108,6 +180,8 @@ impl StoreCache {
             clock,
             settings: Mutex::new(TtlMap::new(SETTINGS_TTL)),
             limits: Mutex::new(TtlMap::new(LIMITS_TTL)),
+            identity: Mutex::new(TtlMap::new(IDENTITY_TTL)),
+            projects: Mutex::new(TtlMap::new(IDENTITY_TTL)),
         }
     }
 
@@ -116,7 +190,7 @@ impl StoreCache {
         let now = self.clock.now();
         match lock(&self.settings).get(&SettingsKey::Scope(scope), now) {
             Lookup::Hit(SettingsRows::Scope(rows)) => Ok(rows),
-            Lookup::Hit(SettingsRows::All(_)) => unreachable!("keyed by scope"),
+            Lookup::Hit(_) => unreachable!("keyed by scope"),
             Lookup::Miss(g) => Err(Ticket(g)),
         }
     }
@@ -136,7 +210,7 @@ impl StoreCache {
         let now = self.clock.now();
         match lock(&self.settings).get(&SettingsKey::All, now) {
             Lookup::Hit(SettingsRows::All(rows)) => Ok(rows),
-            Lookup::Hit(SettingsRows::Scope(_)) => unreachable!("keyed as all"),
+            Lookup::Hit(_) => unreachable!("keyed as all"),
             Lookup::Miss(g) => Err(Ticket(g)),
         }
     }
@@ -146,7 +220,22 @@ impl StoreCache {
         lock(&self.settings).put(SettingsKey::All, SettingsRows::All(rows), ticket.0, now);
     }
 
-    /// Drops every cached settings read.
+    /// The cached server settings, or the ticket to store them with.
+    pub fn server_settings(&self) -> Result<ServerSettings, Ticket> {
+        let now = self.clock.now();
+        match lock(&self.settings).get(&SettingsKey::Server, now) {
+            Lookup::Hit(SettingsRows::Server(s)) => Ok(s),
+            Lookup::Hit(_) => unreachable!("keyed as server"),
+            Lookup::Miss(g) => Err(Ticket(g)),
+        }
+    }
+
+    pub fn put_server_settings(&self, s: ServerSettings, ticket: Ticket) {
+        let now = self.clock.now();
+        lock(&self.settings).put(SettingsKey::Server, SettingsRows::Server(s), ticket.0, now);
+    }
+
+    /// Drops every cached settings read (the server settings too).
     pub fn clear_settings(&self) {
         lock(&self.settings).clear();
     }
@@ -168,6 +257,45 @@ impl StoreCache {
     /// Drops every cached `account_limits` read.
     pub fn clear_limits(&self) {
         lock(&self.limits).clear();
+    }
+
+    /// The cached identity row for `key`, or the ticket to store it with.
+    pub fn identity(&self, key: &IdentityKey) -> Result<IdentityRow, Ticket> {
+        let now = self.clock.now();
+        match lock(&self.identity).get(key, now) {
+            Lookup::Hit(row) => Ok(row),
+            Lookup::Miss(g) => Err(Ticket(g)),
+        }
+    }
+
+    pub fn put_identity(&self, key: IdentityKey, row: IdentityRow, ticket: Ticket) {
+        let now = self.clock.now();
+        lock(&self.identity).put(key, row, ticket.0, now);
+    }
+
+    /// The cached `list_projects`, or the ticket to store it with.
+    pub fn projects(&self) -> Result<Vec<Project>, Ticket> {
+        let now = self.clock.now();
+        match lock(&self.projects).get(&(), now) {
+            Lookup::Hit(rows) => Ok(rows),
+            Lookup::Miss(g) => Err(Ticket(g)),
+        }
+    }
+
+    pub fn put_projects(&self, rows: Vec<Project>, ticket: Ticket) {
+        let now = self.clock.now();
+        lock(&self.projects).put((), rows, ticket.0, now);
+    }
+
+    /// Drops the cached project list (a project was created).
+    pub fn clear_project_list(&self) {
+        lock(&self.projects).clear();
+    }
+
+    /// Drops every cached identity row and the project list.
+    pub fn clear_identity(&self) {
+        lock(&self.identity).clear();
+        lock(&self.projects).clear();
     }
 }
 
@@ -248,6 +376,97 @@ mod tests {
         cache.put_limits("mac", Vec::new(), t);
         assert!(cache.limits("mac").is_ok());
         assert!(cache.limits("studio").is_err());
+    }
+
+    fn project(name: &str) -> Project {
+        Project {
+            id: ProjectId::new(),
+            key: format!("github.com/acme/{name}"),
+            display_name: name.into(),
+            created_at: T0,
+            local_host: None,
+            adopt_key: None,
+        }
+    }
+
+    #[test]
+    fn identity_entries_are_keyed_apart_and_a_raced_read_is_not_kept() {
+        let cache = StoreCache::new(Arc::new(TestClock::new(T0)));
+        let a = project("a");
+        let key = IdentityKey::Project(a.id);
+        let t = cache.identity(&key).unwrap_err();
+        cache.put_identity(key.clone(), IdentityRow::Project(a.clone()), t);
+        assert!(matches!(cache.identity(&key), Ok(IdentityRow::Project(p)) if p == a));
+        // Another id, the same key text under another kind: misses.
+        assert!(
+            cache
+                .identity(&IdentityKey::Project(ProjectId::new()))
+                .is_err()
+        );
+        assert!(
+            cache
+                .identity(&IdentityKey::ProjectByKey(a.id.to_string()))
+                .is_err()
+        );
+        // A read that raced a clear is dropped.
+        let before = cache
+            .identity(&IdentityKey::ProjectByKey(a.key.clone()))
+            .unwrap_err();
+        cache.clear_identity();
+        cache.put_identity(
+            IdentityKey::ProjectByKey(a.key.clone()),
+            IdentityRow::Project(a.clone()),
+            before,
+        );
+        assert!(cache.identity(&IdentityKey::ProjectByKey(a.key)).is_err());
+        assert!(cache.identity(&key).is_err());
+    }
+
+    #[test]
+    fn the_project_list_clears_alone_or_with_the_identity_rows() {
+        let cache = StoreCache::new(Arc::new(TestClock::new(T0)));
+        let a = project("a");
+        let key = IdentityKey::Project(a.id);
+        let t = cache.identity(&key).unwrap_err();
+        cache.put_identity(key.clone(), IdentityRow::Project(a.clone()), t);
+        let t = cache.projects().unwrap_err();
+        cache.put_projects(vec![a.clone()], t);
+        cache.clear_project_list();
+        assert!(cache.projects().is_err());
+        assert!(cache.identity(&key).is_ok());
+        let t = cache.projects().unwrap_err();
+        cache.put_projects(vec![a], t);
+        cache.clear_identity();
+        assert!(cache.projects().is_err());
+        assert!(cache.identity(&key).is_err());
+    }
+
+    #[test]
+    fn a_full_map_drops_expired_entries_then_everything() {
+        let clock = Arc::new(TestClock::new(T0));
+        let cache = StoreCache::new(clock.clone());
+        let alias = |i: usize| IdentityKey::HostAlias {
+            token: crate::domain::TokenId::new(),
+            host: format!("h{i}"),
+        };
+        let first = alias(0);
+        let t = cache.identity(&first).unwrap_err();
+        cache.put_identity(first.clone(), IdentityRow::Alias(None), t);
+        clock.advance(IDENTITY_TTL);
+        for i in 1..MAX_ENTRIES {
+            let t = cache.identity(&first).unwrap_err();
+            cache.put_identity(alias(i), IdentityRow::Alias(None), t);
+        }
+        let len = |c: &StoreCache| lock(&c.identity).entries.len();
+        assert_eq!(len(&cache), MAX_ENTRIES);
+        // Full: the expired first entry goes, the fresh ones stay.
+        let t = cache.identity(&first).unwrap_err();
+        cache.put_identity(alias(MAX_ENTRIES), IdentityRow::Alias(None), t);
+        assert_eq!(len(&cache), MAX_ENTRIES);
+        // Full of fresh entries: all go.
+        let t = cache.identity(&first).unwrap_err();
+        cache.put_identity(alias(MAX_ENTRIES + 1), IdentityRow::Alias(None), t);
+        assert_eq!(len(&cache), 1);
     }
 
     #[test]

@@ -141,6 +141,24 @@ impl PostgresStore {
         Ok(out)
     }
 
+    pub(super) async fn handoffs_of_sessions(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<Handoff>> {
+        let ids: Vec<uuid::Uuid> = sessions.iter().map(|s| s.as_uuid()).collect();
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            cols!(),
+            " FROM session_handoffs
+             WHERE session_id = ANY($1) OR to_session_id = ANY($1)
+             ORDER BY created_at DESC, id DESC"
+        ))
+        .bind(&ids)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(handoff_from).collect()
+    }
+
     pub(super) async fn live_handoff(&self, session: SessionId) -> StoreResult<Option<Handoff>> {
         let mut c = self.db.read().await?;
         let row = sqlx::query(concat!(

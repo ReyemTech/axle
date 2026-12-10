@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::{ApiError, AppState, AuthToken};
-use crate::domain::TokenId;
+use crate::domain::{ScopeInfo, TokenId};
 
 /// The request header that names the scope.
 pub const SCOPE_HEADER: &str = "x-axl-scope";
@@ -128,14 +128,22 @@ pub async fn list(
     Ok(Json(json!({ "scopes": scopes })).into_response())
 }
 
-/// Checks the request's scope for `token`: on success the request carries a
-/// `RequestScope` and this is `None`; otherwise it is the refusal to send.
-pub(crate) async fn admit(state: &AppState, token: TokenId, req: &mut Request) -> Option<Response> {
-    let granted = match granted_scopes(state, token).await {
-        Ok(g) => g,
-        Err(e) => return Some(e.into_response()),
-    };
-    match check_scope(req.headers(), &granted) {
+/// Checks the request's scope against the token's active grants (read with the token by
+/// `Store::check_token_scopes`): on success the request carries a `RequestScope` and this
+/// is `None`; otherwise it is the refusal to send.
+pub(crate) fn admit_granted(granted: Vec<ScopeInfo>, req: &mut Request) -> Option<Response> {
+    let granted: Vec<GrantedScope> = granted
+        .into_iter()
+        .map(|s| GrantedScope {
+            id: s.id.to_string(),
+            name: s.name,
+        })
+        .collect();
+    admit_scopes(&granted, req)
+}
+
+fn admit_scopes(granted: &[GrantedScope], req: &mut Request) -> Option<Response> {
+    match check_scope(req.headers(), granted) {
         Ok(scope) => {
             req.extensions_mut().insert(RequestScope(scope));
             None

@@ -300,3 +300,164 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    identity_rows_are_read_once_and_a_rename_here_is_seen_at_once,
+    |store: Arc<dyn Store>| async move {
+        let f = fixture(store);
+        let me = resolve(&*f.cached, "github.com/acme/a", "mac").await;
+        let p = me.project.clone().unwrap();
+        let reached = |m: &str| f.counted.calls(m);
+        let (projects, agents, aliases, sessions) = (
+            reached("upsert_project"),
+            reached("upsert_agent"),
+            reached("host_alias"),
+            reached("create_session"),
+        );
+        // The same caller again: only its session is read (sessions are never cached).
+        let again = IdentityService::resolve(
+            &*f.cached,
+            &*f.clock,
+            IdentityInput {
+                project_key: Some("github.com/acme/a".into()),
+                host: "mac".into(),
+                harness: "codex".into(),
+                session: me.session.id,
+                token: me.session.token_id,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(again, me);
+        assert_eq!(reached("upsert_project"), projects);
+        assert_eq!(reached("upsert_agent"), agents);
+        assert_eq!(reached("host_alias"), aliases);
+        assert_eq!(reached("create_session"), sessions + 1);
+
+        // Reads by id are served once.
+        for _ in 0..3 {
+            assert_eq!(f.cached.get_project(p.id).await.unwrap().unwrap(), p);
+            assert_eq!(
+                f.cached.get_agent(me.agent.id).await.unwrap().unwrap(),
+                me.agent
+            );
+        }
+        assert_eq!(reached("get_project"), 1);
+        assert_eq!(reached("get_agent"), 1);
+
+        // A rename through the cached store is read back at once, everywhere.
+        f.cached.rename_project(p.id, "Acme A").await.unwrap();
+        assert_eq!(
+            f.cached
+                .get_project(p.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .display_name,
+            "Acme A"
+        );
+        assert_eq!(
+            f.cached
+                .get_project_by_key("github.com/acme/a")
+                .await
+                .unwrap()
+                .unwrap()
+                .display_name,
+            "Acme A"
+        );
+        let listed = f.cached.list_projects().await.unwrap();
+        assert_eq!(listed[0].display_name, "Acme A");
+    }
+);
+
+store_matrix!(
+    a_new_project_joins_the_cached_list_and_a_bypassing_rename_waits_for_the_ttl,
+    |store: Arc<dyn Store>| async move {
+        let f = fixture(store);
+        let a = project(&*f.cached, "github.com/acme/a").await;
+        assert_eq!(f.cached.list_projects().await.unwrap().len(), 1);
+        // Created through the cached store: the list is read again.
+        project(&*f.cached, "github.com/acme/b").await;
+        assert_eq!(f.cached.list_projects().await.unwrap().len(), 2);
+        // A project unknown to the cache is never remembered as missing.
+        assert!(
+            f.cached
+                .get_project_by_key("github.com/acme/c")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        project(&*f.raw, "github.com/acme/c").await;
+        assert!(
+            f.cached
+                .get_project_by_key("github.com/acme/c")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // A rename that bypasses the cache (another process) shows within the TTL.
+        let name = f.cached.get_project(a).await.unwrap().unwrap().display_name;
+        f.raw.rename_project(a, "Renamed").await.unwrap();
+        f.clock
+            .advance(axle::store::cache::IDENTITY_TTL - Duration::seconds(1));
+        assert_eq!(
+            f.cached.get_project(a).await.unwrap().unwrap().display_name,
+            name
+        );
+        f.clock.advance(Duration::seconds(1));
+        assert_eq!(
+            f.cached.get_project(a).await.unwrap().unwrap().display_name,
+            "Renamed"
+        );
+    }
+);
+
+store_matrix!(
+    host_aliases_follow_a_rename_here_and_server_settings_a_write_here,
+    |store: Arc<dyn Store>| async move {
+        let f = fixture(store);
+        let me = resolve(&*f.cached, "github.com/acme/a", "mac").await;
+        assert_eq!(
+            f.cached
+                .host_alias(me.session.token_id, "mac")
+                .await
+                .unwrap(),
+            None
+        );
+        // Renaming the machine adds an alias from its old name: seen at once.
+        f.cached
+            .rename_host(me.session.token_id, "studio", f.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(
+            f.cached
+                .host_alias(me.session.token_id, "mac")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("studio")
+        );
+        // The agent moved with it.
+        assert_eq!(
+            f.cached.get_agent(me.agent.id).await.unwrap().unwrap().host,
+            "studio"
+        );
+
+        let before = f.cached.server_settings().await.unwrap();
+        assert!(!before.wake_paused);
+        let paused = axle::domain::ServerSettings {
+            wake_paused: true,
+            ..before
+        };
+        f.cached
+            .put_server_settings(&paused, f.clock.now())
+            .await
+            .unwrap();
+        assert!(f.cached.server_settings().await.unwrap().wake_paused);
+        assert_eq!(f.counted.calls("server_settings"), 2);
+        assert!(f.cached.server_settings().await.unwrap().wake_paused);
+        assert_eq!(f.counted.calls("server_settings"), 2);
+    }
+);
