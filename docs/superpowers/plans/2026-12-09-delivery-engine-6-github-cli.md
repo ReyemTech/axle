@@ -329,11 +329,11 @@ store route to this step.
 
 **Interfaces:**
 - Produces:
-  - `pub fn manifest(name: &str, webhook_url: &str, redirect_url: &str, workflows: bool) -> serde_json::Value`
+  - `pub fn manifest(name: &str, home_url: &str, webhook_url: &str, webhook_active: bool, redirect_url: &str, workflows: bool) -> serde_json::Value`
   - `pub fn new_app_url(web_url: &str, org: Option<&str>, state: &str) -> String`
     (`{web}/settings/apps/new?state=…` or `{web}/organizations/{org}/settings/apps/new?state=…`)
-  - `pub struct Callback` (loopback server): `start(form_action: String, manifest: Value) -> io::Result<Callback>`,
-    `url() -> String`, `async fn code(self, wait: Duration) -> Result<String, ClientError>`.
+  - `pub struct Callback` (loopback server): `async fn start(form: impl FnOnce(&str /* redirect */, &str /* state */) -> String) -> Result<Callback, ClientError>`,
+    `url() -> String`, `state() -> &str`, `async fn code(self, wait: Duration) -> Result<String, ClientError>`.
   - `pub struct AppCreateArgs { org, name: Option<String>, webhook_url: Option<String>, workflows, print, no_browser }`
   - `pub async fn app_create(env, AppCreateArgs) -> Result<AppCreateOutcome, ClientError>`,
     `AppCreateOutcome { app_id: String, slug: String, stored: bool, install_url: String }`.

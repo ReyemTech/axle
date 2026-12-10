@@ -537,3 +537,270 @@ async fn token_rejected_names_it() {
         "{err}"
     );
 }
+
+#[test]
+fn manifest_has_permissions_and_events() {
+    use axle::cli::github::app::manifest;
+    let m = manifest(
+        "Axle acme",
+        "https://axle.example.com",
+        "https://axle.example.com/v1/forge/github/webhook",
+        true,
+        "http://127.0.0.1:5000/callback",
+        false,
+    );
+    assert_eq!(
+        m["default_permissions"],
+        json!({ "metadata": "read", "contents": "write", "pull_requests": "write",
+                "checks": "read", "statuses": "write", "deployments": "read" })
+    );
+    assert_eq!(
+        m["hook_attributes"]["url"],
+        "https://axle.example.com/v1/forge/github/webhook"
+    );
+    assert_eq!(m["hook_attributes"]["active"], true);
+    assert_eq!(m["redirect_url"], "http://127.0.0.1:5000/callback");
+    assert_eq!(m["public"], false);
+    let events: Vec<&str> = m["default_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap())
+        .collect();
+    assert!(events.contains(&"pull_request") && events.contains(&"check_run"));
+    let w = manifest("a", "u", "w", false, "r", true);
+    assert_eq!(w["default_permissions"]["workflows"], "write");
+}
+
+#[test]
+fn new_app_url_user_and_org() {
+    use axle::cli::github::app::new_app_url;
+    assert_eq!(
+        new_app_url("https://github.com/", None, "s1"),
+        "https://github.com/settings/apps/new?state=s1"
+    );
+    assert_eq!(
+        new_app_url("https://github.com", Some("acme"), "s1"),
+        "https://github.com/organizations/acme/settings/apps/new?state=s1"
+    );
+}
+
+#[tokio::test]
+async fn callback_rejects_wrong_state() {
+    use axle::cli::github::app::Callback;
+    let cb = Callback::start(|redirect, state| format!("{redirect}|{state}"))
+        .await
+        .unwrap();
+    let base = cb.url();
+    let state = cb.state().to_string();
+    let http = reqwest::Client::new();
+    let page = http.get(&base).send().await.unwrap().text().await.unwrap();
+    assert_eq!(page, format!("{base}callback|{state}"));
+    let wrong = http
+        .get(format!("{base}callback?code=abc&state=nope"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status().as_u16(), 400);
+    let missing = http
+        .get(format!("{base}callback?code=abc"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status().as_u16(), 400);
+    let right = http
+        .get(format!("{base}callback?code=abc&state={state}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(right.status().as_u16(), 200);
+    assert_eq!(cb.code(Duration::from_secs(5)).await.unwrap(), "abc");
+}
+
+/// A browser that, on the loopback page, reads the `state` from the form GitHub would get
+/// and follows GitHub's redirect back with `code=abc`.
+fn github_browser() -> Browser {
+    Box::new(|url: &str| {
+        if !(url.starts_with("http://127.0.0.1") && url.ends_with('/')) {
+            return;
+        }
+        let url = url.to_string();
+        tokio::spawn(async move {
+            let page = reqwest::get(&url).await.unwrap().text().await.unwrap();
+            assert!(page.contains("name=manifest"), "{page}");
+            let state = page
+                .split("state=")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .unwrap()
+                .to_string();
+            let back = reqwest::get(format!("{url}callback?code=abc&state={state}"))
+                .await
+                .unwrap();
+            assert_eq!(back.status().as_u16(), 200);
+        });
+    })
+}
+
+fn conversion(stub: &GithubStub) {
+    stub.on(
+        "POST",
+        "/app-manifests/abc/conversions",
+        vec![StubResponse::json(
+            201,
+            json!({ "id": 4242, "slug": "axle-acme", "pem": common::app_key::test_pem(),
+                    "webhook_secret": "whsec_fromgithub",
+                    "html_url": "https://github.com/apps/axle-acme" }),
+        )],
+    );
+}
+
+fn app_args() -> axle::cli::github::AppCreateArgs {
+    axle::cli::github::AppCreateArgs {
+        org: Some("acme".into()),
+        name: None,
+        webhook_url: None,
+        workflows: false,
+        print: false,
+        no_browser: true,
+    }
+}
+
+#[tokio::test]
+async fn app_create_stores_and_opens_install() {
+    let s = server_with(false, true).await;
+    conversion(&s.stub);
+    s.stub.on(
+        "GET",
+        "/app",
+        vec![StubResponse::ok(json!({ "slug": "axle-acme" }))],
+    );
+    let home = TempHome::new();
+    let hooks = Hooks {
+        browser: Some(github_browser()),
+        ..Hooks::owner()
+    };
+    let mut out = Vec::new();
+    let got = axle::cli::github::app_create(&mut env(&home, &s, &mut out, &hooks), app_args())
+        .await
+        .unwrap();
+    assert_eq!(got.app_id, "4242");
+    assert!(got.stored);
+    assert_eq!(
+        got.install_url,
+        "https://github.com/apps/axle-acme/installations/new"
+    );
+    let opened = hooks.opened();
+    assert_eq!(opened.len(), 2, "{opened:?}");
+    assert_eq!(opened[1], got.install_url);
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("starts inactive"),
+        "a loopback webhook URL is flagged: {text}"
+    );
+    assert!(
+        text.contains("Stored the GitHub App axle-acme (4242)"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("BEGIN RSA"),
+        "the key is not printed: {text}"
+    );
+    // The conversion went to the stub, unauthenticated; the App row is on the server.
+    let conv = s
+        .stub
+        .requests()
+        .into_iter()
+        .find(|r| r.path_and_query == "/app-manifests/abc/conversions")
+        .unwrap();
+    assert_eq!(conv.authorization, None);
+    let app = s
+        .state
+        .credentials
+        .as_ref()
+        .unwrap()
+        .app()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(app.app_id, "4242");
+}
+
+#[tokio::test]
+async fn app_create_print_writes_env_lines() {
+    let s = server_with(false, false).await;
+    conversion(&s.stub);
+    let home = TempHome::new();
+    let hooks = Hooks {
+        browser: Some(github_browser()),
+        ..Hooks::owner()
+    };
+    let mut out = Vec::new();
+    let got = axle::cli::github::app_create(
+        &mut env(&home, &s, &mut out, &hooks),
+        axle::cli::github::AppCreateArgs {
+            print: true,
+            webhook_url: Some("https://axle.example.com/v1/forge/github/webhook".into()),
+            ..app_args()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!got.stored);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("AXL_GITHUB_APP_ID=4242\n"), "{text}");
+    assert!(
+        text.contains("AXL_GITHUB_APP_PRIVATE_KEY='-----BEGIN RSA PRIVATE KEY-----"),
+        "{text}"
+    );
+    assert!(
+        text.contains("AXL_GITHUB_WEBHOOK_SECRET=whsec_fromgithub\n"),
+        "{text}"
+    );
+    assert!(!text.contains("starts inactive"), "{text}");
+    assert!(
+        s.state
+            .store
+            .list_forge_credentials()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn app_create_needs_secret_key_before_browser() {
+    let s = server_with(false, false).await;
+    let home = TempHome::new();
+    let hooks = Hooks::owner();
+    let mut out = Vec::new();
+    let err = axle::cli::github::app_create(&mut env(&home, &s, &mut out, &hooks), app_args())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("AXL_SECRET_KEY"), "{err}");
+    assert!(hooks.opened().is_empty());
+}
+
+#[tokio::test]
+async fn app_create_refused_code_is_named() {
+    let s = server_with(false, true).await;
+    s.stub.on(
+        "POST",
+        "/app-manifests/abc/conversions",
+        vec![StubResponse::status(404)],
+    );
+    let home = TempHome::new();
+    let hooks = Hooks {
+        browser: Some(github_browser()),
+        ..Hooks::owner()
+    };
+    let mut out = Vec::new();
+    let err = axle::cli::github::app_create(&mut env(&home, &s, &mut out, &hooks), app_args())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("GitHub refused the manifest code (HTTP 404)"),
+        "{err}"
+    );
+}
