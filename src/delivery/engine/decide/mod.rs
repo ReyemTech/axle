@@ -257,11 +257,14 @@ pub struct TaskLink {
     pub completed_at: Option<OffsetDateTime>,
 }
 
-/// One PR of the task's stack, in stack order, with its stored snapshot.
+/// One PR of the task's stack, in stack order, with its stored snapshot and its own marks
+/// (stored engine marks plus the old poller's, translated by `rules::virtual_marks`), so a
+/// sibling's carried review counts as it does for the PR being decided.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StackMember {
     pub number: i64,
     pub snapshot: Option<PrSnapshot>,
+    pub marks: Vec<EngineMark>,
 }
 
 /// The project's delivery settings a rule reads.

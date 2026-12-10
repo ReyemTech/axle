@@ -152,19 +152,36 @@ impl RulePass {
             .and_then(|s| PrSnapshot::from_stored(&s).ok()))
     }
 
-    /// The task's PRs in stack order with their stored snapshots.
-    async fn stack(&self, f: &InFlight, key: &PrKey) -> StoreResult<Vec<StackMember>> {
+    /// The task's PRs in stack order with their stored snapshots and their own marks (the
+    /// stored engine marks plus the old poller's as `virtual_marks`), so a sibling's review
+    /// carried across a rebase-only push counts as the old poller counts it.
+    async fn stack(
+        &self,
+        f: &InFlight,
+        key: &PrKey,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Vec<StackMember>> {
         let mut out = Vec::new();
         for pr in self.store.task_prs(&[f.task.id]).await? {
             let Some(number) = pr.number else { continue };
             let same_repo =
                 RepoRef::parse(&pr.repo).is_some_and(|r| r.to_string() == key.repo_path);
-            let snapshot = if same_repo {
-                self.snapshot_of(key, number).await?
+            let (snapshot, marks) = if same_repo {
+                let k = PrKey {
+                    number,
+                    ..key.clone()
+                };
+                let mut marks = self.store.engine_marks(&k).await?;
+                marks.extend(virtual_marks(&k, &pr, now));
+                (self.snapshot_of(key, number).await?, marks)
             } else {
-                None
+                (None, Vec::new())
             };
-            out.push(StackMember { number, snapshot });
+            out.push(StackMember {
+                number,
+                snapshot,
+                marks,
+            });
         }
         Ok(out)
     }
@@ -289,7 +306,7 @@ impl RulePass {
             .rev()
             .find(|e| completes_into_delivering(e))
             .map(|e| e.at);
-        let stack = self.stack(f, &key).await?;
+        let stack = self.stack(f, &key, now).await?;
         let parents = self.parents(&repo, &snap).await?;
         let delivery = DeliveryContext::of(&f.delivery);
         let credential = self.write_key(&repo).await;

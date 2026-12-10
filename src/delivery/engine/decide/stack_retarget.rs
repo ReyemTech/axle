@@ -260,10 +260,12 @@ mod tests {
             StackMember {
                 number: 5,
                 snapshot: Some(pr(5, "feat/parent", "main", CrState::Merged)),
+                marks: vec![],
             },
             StackMember {
                 number: 8,
                 snapshot: Some(done.clone()),
+                marks: vec![],
             },
         ];
         let c = RuleContext {

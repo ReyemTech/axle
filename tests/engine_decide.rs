@@ -612,3 +612,92 @@ store_matrix!(
         );
     }
 );
+
+store_matrix_raw!(
+    pass_counts_a_siblings_carried_review,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, _owner, _tasks, delivery) = linked_with(&store, &clock).await;
+        delivery
+            .link_pr(Caller::Human, task, "https://github.com/acme/web/pull/10")
+            .await
+            .unwrap();
+        // #9 is the lower PR, #10 stacks on it. The old poller carried #9's review to its
+        // head after a rebase-only push (`review_diff_head`); #10 is approved on its head.
+        raw.execute(
+            "UPDATE task_prs SET head_ref = 'feat-a', base_ref = 'main', \
+             review_diff_head = 'aaaaaaaa1', review_diff_hash = 'h9' WHERE number = 9",
+        )
+        .await;
+        raw.execute(
+            "UPDATE task_prs SET head_ref = 'feat-b', base_ref = 'feat-a' WHERE number = 10",
+        )
+        .await;
+        let mut lower = snapshot("passing");
+        lower.checks.items.clear();
+        lower.change.source_branch = "feat-a".into();
+        store_snapshot(&store, &lower).await;
+        let mut top: PrSnapshot = lower.clone();
+        top.change.number = 10;
+        top.change.head_sha = "bbbbbbbb2".into();
+        top.change.source_branch = "feat-b".into();
+        top.change.target_branch = "feat-a".into();
+        top.reviews
+            .items
+            .push(axle::delivery::engine::model::Review {
+                reviewer: axle::delivery::engine::model::Person {
+                    login: "rev".into(),
+                    bot: false,
+                },
+                access: axle::delivery::engine::model::Access::Collaborator,
+                verdict: axle::delivery::engine::model::Verdict::Approved,
+                head_sha: Some("bbbbbbbb2".into()),
+                submitted_at: Some(T0),
+                comments: Some(0),
+            });
+        store_snapshot(&store, &top).await;
+        // The old poller completed the clean stack from #10's head.
+        store
+            .append_task_event(&axle::domain::TaskEvent {
+                id: uuid::Uuid::now_v7(),
+                task_id: task,
+                at: T0,
+                actor: Actor::Human,
+                kind: axle::domain::TaskEventKind::Done,
+                note: None,
+                payload: Some(serde_json::json!({ "auto": "clean_pr", "head_sha": "bbbbbbbb2" })),
+            })
+            .await
+            .unwrap();
+        pass(&store, &clock).run().await;
+        let rows = store
+            .list_engine_actions(&EngineActionFilter {
+                rule: Some("auto_complete".into()),
+                number: Some(10),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].action_kind.as_deref(),
+            Some("complete_clean"),
+            "{}",
+            rows[0].reason
+        );
+        clock.advance(Duration::minutes(16));
+        pass(&store, &clock).run().await;
+        let diffs = store
+            .list_shadow_diffs(&ShadowDiffFilter {
+                rule: Some("auto_complete".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let top_diff = diffs
+            .iter()
+            .find(|d| d.key.number == 10)
+            .expect("a diff for the top PR");
+        assert_eq!(top_diff.verdict, ShadowVerdict::Match, "{top_diff:?}");
+    }
+);

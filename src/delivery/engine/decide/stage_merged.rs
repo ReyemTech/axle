@@ -173,10 +173,12 @@ mod tests {
             StackMember {
                 number: 7,
                 snapshot: None,
+                marks: vec![],
             },
             StackMember {
                 number: 8,
                 snapshot: Some(open),
+                marks: vec![],
             },
         ];
         let c = RuleContext {

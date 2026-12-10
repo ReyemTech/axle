@@ -116,19 +116,31 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
 
 /// The stack's members, with `s` standing for its own row (fresher than a stored copy).
 fn members<'a>(s: &'a PrSnapshot, stack: &'a [StackMember]) -> Vec<(i64, Option<&'a PrSnapshot>)> {
+    members_with_marks(s, &[], stack)
+        .into_iter()
+        .map(|(n, p, _)| (n, p))
+        .collect()
+}
+
+/// `members`, each with its own marks: `marks` for `s`, a sibling's from its `StackMember`.
+fn members_with_marks<'a>(
+    s: &'a PrSnapshot,
+    marks: &'a [EngineMark],
+    stack: &'a [StackMember],
+) -> Vec<(i64, Option<&'a PrSnapshot>, &'a [EngineMark])> {
     let n = s.change.number;
-    let mut out: Vec<(i64, Option<&PrSnapshot>)> = stack
+    let mut out: Vec<(i64, Option<&PrSnapshot>, &[EngineMark])> = stack
         .iter()
         .map(|m| {
             if m.number == n {
-                (n, Some(s))
+                (n, Some(s), marks)
             } else {
-                (m.number, m.snapshot.as_ref())
+                (m.number, m.snapshot.as_ref(), m.marks.as_slice())
             }
         })
         .collect();
-    if !out.iter().any(|(m, _)| *m == n) {
-        out.push((n, Some(s)));
+    if !out.iter().any(|(m, _, _)| *m == n) {
+        out.push((n, Some(s), marks));
     }
     out
 }
@@ -185,12 +197,11 @@ fn clean_stack(
     ctx: &RuleContext,
 ) -> Result<Vec<i64>, String> {
     let mut prs = Vec::new();
-    for (n, snap) in members(s, ctx.stack) {
+    for (n, snap, own) in members_with_marks(s, marks, ctx.stack) {
         match snap {
             None => return Err(format!("PR #{n} has no snapshot yet")),
             Some(p) if p.change.state != CrState::Open => {}
             Some(p) => {
-                let own: &[EngineMark] = if n == s.change.number { marks } else { &[] };
                 if let Some(why) = unclean(p, own, ctx) {
                     return Err(why);
                 }
@@ -430,10 +441,12 @@ mod tests {
             StackMember {
                 number: 7,
                 snapshot: Some(clean()),
+                marks: vec![],
             },
             StackMember {
                 number: 8,
                 snapshot: Some(top.clone()),
+                marks: vec![],
             },
         ];
         let c = RuleContext {
@@ -444,6 +457,54 @@ mod tests {
             rule(&clean(), &[], &c, NOW).reason(),
             "the task completes from its top open PR #8"
         );
+        let a = act(rule(&top, &[], &c, NOW));
+        assert_eq!(a.kind, ActionKind::CompleteClean { prs: vec![7, 8] });
+    }
+
+    #[test]
+    fn auto_complete_counts_a_siblings_carried_review() {
+        use crate::store::EngineMark;
+        // #7 (lower) has no review on its head: it was carried there after a rebase-only push.
+        let lower = snapshot("aaaaaaaa1");
+        let mut top = clean();
+        top.change.number = 8;
+        top.change.head_sha = "bbbbbbbb2".into();
+        top.reviews.items[0].head_sha = Some("bbbbbbbb2".into());
+        let carried = EngineMark {
+            key: lower.key(),
+            head_sha: "aaaaaaaa1".into(),
+            rule: "review_round".into(),
+            detail: serde_json::json!({ REVIEWED_HEAD: "aaaaaaaa1", "patch_hash": "h" }),
+            created_at: NOW,
+        };
+        let stack = |marks: Vec<EngineMark>| {
+            [
+                StackMember {
+                    number: 7,
+                    snapshot: Some(lower.clone()),
+                    marks,
+                },
+                StackMember {
+                    number: 8,
+                    snapshot: Some(top.clone()),
+                    marks: vec![],
+                },
+            ]
+        };
+        let without = stack(vec![]);
+        let c = RuleContext {
+            stack: &without,
+            ..ctx(TaskStatus::Claimed)
+        };
+        assert_eq!(
+            rule(&top, &[], &c, NOW).reason(),
+            "not clean: PR #7 has no review on head aaaaaaa"
+        );
+        let with = stack(vec![carried]);
+        let c = RuleContext {
+            stack: &with,
+            ..ctx(TaskStatus::Claimed)
+        };
         let a = act(rule(&top, &[], &c, NOW));
         assert_eq!(a.kind, ActionKind::CompleteClean { prs: vec![7, 8] });
     }
