@@ -486,7 +486,13 @@ pub const TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "engine_marks",
-        decision: Decision::Skipped("empty until DE 3/8; that step decides whether marks move"),
+        decision: Decision::Skipped(
+            "empty in shadow; DE 7 backfills marks from the moved task_prs columns",
+        ),
+    },
+    TableSpec {
+        name: "engine_shadow_diffs",
+        decision: Decision::Skipped("operational log, rebuilt by the next shadow pass"),
     },
     TableSpec {
         name: "forge_webhook_deliveries",

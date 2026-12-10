@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Engine{% endblock %}
+{% block theme %} data-theme="{{ theme }}"{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">Engine</h1>
+  <p class="muted">The delivery engine runs in shadow: it records what it would do and compares it with the GitHub poller. It sends nothing.</p>
+</div>
+{% if self.tab_strip() %}
+<nav class="segmented engine-tabs" aria-label="Engine views">
+  {% for (id, label, href) in tabs %}<a href="{{ href }}"{% if *id == tab %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}
+</nav>
+{% endif %}
+{% if let Some(a) = activity %}{% include "_engine_activity.html" %}{% endif %}
+{% if let Some(s) = shadow %}{% include "_engine_shadow.html" %}{% endif %}
+{% endblock %}

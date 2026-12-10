@@ -6,8 +6,10 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::store::{
-    EnginePruned, EngineWork, NewEngineWork, PrKey, SnapshotWrite, StoreError, StoreResult,
-    StoredSnapshot, WorkEnd,
+    ActionOutcome, EngineAction, EngineActionFilter, EngineActionWrite, EngineMark,
+    EngineMarkWrite, EnginePruned, EngineWork, NewEngineWork, PrKey, ShadowCounts, ShadowDiff,
+    ShadowDiffFilter, ShadowDiffWrite, SnapshotWrite, StoreError, StoreResult, StoredSnapshot,
+    WorkEnd,
 };
 
 use super::SqliteStore;
@@ -370,7 +372,417 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        let shadow_diffs = sqlx::query(
+            "DELETE FROM engine_shadow_diffs WHERE scope_id = ?1 AND rowid IN (
+                 SELECT rowid FROM engine_shadow_diffs
+                  WHERE scope_id = ?1 AND last_seen_at < ?2 LIMIT ?3)",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(before))
+        .bind(batch)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         tx.commit().await?;
-        Ok(EnginePruned { actions, snapshots })
+        Ok(EnginePruned {
+            actions,
+            snapshots,
+            shadow_diffs,
+        })
     }
+}
+
+macro_rules! action_cols {
+    () => {
+        "id, forge, host, repo_path, number, head_sha, rule, task_id, decision, action_kind, \
+         idempotency_key, reason, mode, outcome, error_class, credential, detail, \
+         first_seen_at, last_seen_at, seen_count, finished_at"
+    };
+}
+
+fn key_from(r: &SqliteRow) -> StoreResult<PrKey> {
+    Ok(PrKey {
+        forge: r.try_get("forge")?,
+        host: r.try_get("host")?,
+        repo_path: r.try_get("repo_path")?,
+        number: r.try_get("number")?,
+    })
+}
+
+fn json_of(r: &SqliteRow, col: &str) -> StoreResult<serde_json::Value> {
+    let text: &str = r.try_get(col)?;
+    serde_json::from_str(text).map_err(|e| StoreError::Corrupt(format!("{col}: {e}")))
+}
+
+fn opt_ts(r: &SqliteRow, col: &str) -> StoreResult<Option<OffsetDateTime>> {
+    let v: Option<&str> = r.try_get(col)?;
+    v.map(ts::dec).transpose()
+}
+
+fn action_from(r: &SqliteRow) -> StoreResult<EngineAction> {
+    Ok(EngineAction {
+        id: uuid_of(r.try_get("id")?)?,
+        key: key_from(r)?,
+        head_sha: r.try_get("head_sha")?,
+        rule: r.try_get("rule")?,
+        task_id: opt_uuid(r, "task_id")?,
+        decision: parse_text(r.try_get("decision")?)?,
+        action_kind: r.try_get("action_kind")?,
+        idempotency_key: r.try_get("idempotency_key")?,
+        reason: r.try_get("reason")?,
+        mode: parse_text(r.try_get("mode")?)?,
+        outcome: parse_text(r.try_get("outcome")?)?,
+        error_class: r.try_get("error_class")?,
+        credential: r.try_get("credential")?,
+        detail: json_of(r, "detail")?,
+        first_seen_at: ts::dec(r.try_get("first_seen_at")?)?,
+        last_seen_at: ts::dec(r.try_get("last_seen_at")?)?,
+        seen_count: r.try_get("seen_count")?,
+        finished_at: opt_ts(r, "finished_at")?,
+    })
+}
+
+macro_rules! diff_cols {
+    () => {
+        "id, forge, host, repo_path, number, head_sha, rule, task_id, verdict, \
+         engine_decision, engine_reason, old_reason, engine_kind, old_kind, engine_action_id, \
+         first_seen_at, last_seen_at, seen_count"
+    };
+}
+
+fn diff_from(r: &SqliteRow) -> StoreResult<ShadowDiff> {
+    Ok(ShadowDiff {
+        id: uuid_of(r.try_get("id")?)?,
+        key: key_from(r)?,
+        head_sha: r.try_get("head_sha")?,
+        rule: r.try_get("rule")?,
+        task_id: opt_uuid(r, "task_id")?,
+        verdict: parse_text(r.try_get("verdict")?)?,
+        engine_decision: parse_text(r.try_get("engine_decision")?)?,
+        engine_reason: r.try_get("engine_reason")?,
+        old_reason: r.try_get("old_reason")?,
+        engine_kind: r.try_get("engine_kind")?,
+        old_kind: r.try_get("old_kind")?,
+        engine_action_id: opt_uuid(r, "engine_action_id")?,
+        first_seen_at: ts::dec(r.try_get("first_seen_at")?)?,
+        last_seen_at: ts::dec(r.try_get("last_seen_at")?)?,
+        seen_count: r.try_get("seen_count")?,
+    })
+}
+
+impl SqliteStore {
+    pub(super) async fn record_engine_action(
+        &self,
+        w: &EngineActionWrite<'_>,
+    ) -> StoreResult<EngineAction> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        // The write lock is held, so the newest-row check and the change see one state.
+        let bumped = sqlx::query(concat!(
+            "UPDATE engine_actions
+                SET last_seen_at = ?14, seen_count = seen_count + 1
+              WHERE scope_id = ?1 AND id = (
+                    SELECT e.id FROM engine_actions e
+                     WHERE e.scope_id = ?1 AND e.forge = ?2 AND e.host = ?3
+                       AND e.repo_path = ?4 AND e.number = ?5 AND e.head_sha = ?6
+                       AND e.rule = ?7 AND e.task_id IS ?17
+                     ORDER BY e.first_seen_at DESC, e.id DESC LIMIT 1)
+                AND decision = ?8 AND action_kind IS ?9 AND idempotency_key IS ?10
+                AND reason = ?11 AND mode = ?12 AND outcome = ?13 AND error_class IS ?15
+                AND credential IS ?16
+             RETURNING ",
+            action_cols!()
+        ))
+        .bind(in_scope)
+        .bind(&w.key.forge)
+        .bind(&w.key.host)
+        .bind(&w.key.repo_path)
+        .bind(w.key.number)
+        .bind(w.head_sha)
+        .bind(w.rule)
+        .bind(w.decision.as_str())
+        .bind(w.action_kind)
+        .bind(w.idempotency_key)
+        .bind(w.reason)
+        .bind(w.mode.as_str())
+        .bind(w.outcome.as_str())
+        .bind(ts::enc(w.now))
+        .bind(w.error_class)
+        .bind(w.credential)
+        .bind(w.task_id.map(|t| t.to_string()))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let row = match bumped {
+            Some(row) => row,
+            None => {
+                let finished = (w.outcome != ActionOutcome::Pending).then(|| ts::enc(w.now));
+                sqlx::query(concat!(
+                    "INSERT INTO engine_actions
+                         (scope_id, id, forge, host, repo_path, number, head_sha, rule, task_id,
+                          decision, action_kind, idempotency_key, reason, mode, outcome,
+                          error_class, credential, detail, first_seen_at, last_seen_at,
+                          seen_count, finished_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                             ?16, ?17, ?18, ?19, ?19, 1, ?20)
+                     RETURNING ",
+                    action_cols!()
+                ))
+                .bind(in_scope)
+                .bind(Uuid::now_v7().to_string())
+                .bind(&w.key.forge)
+                .bind(&w.key.host)
+                .bind(&w.key.repo_path)
+                .bind(w.key.number)
+                .bind(w.head_sha)
+                .bind(w.rule)
+                .bind(w.task_id.map(|t| t.to_string()))
+                .bind(w.decision.as_str())
+                .bind(w.action_kind)
+                .bind(w.idempotency_key)
+                .bind(w.reason)
+                .bind(w.mode.as_str())
+                .bind(w.outcome.as_str())
+                .bind(w.error_class)
+                .bind(w.credential)
+                .bind(w.detail.to_string())
+                .bind(ts::enc(w.now))
+                .bind(finished)
+                .fetch_one(&mut *tx)
+                .await?
+            }
+        };
+        tx.commit().await?;
+        action_from(&row)
+    }
+
+    pub(super) async fn engine_action_done(&self, idempotency_key: &str) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM engine_actions
+              WHERE scope_id = ?1 AND idempotency_key = ?2 AND outcome = 'done'",
+        )
+        .bind(in_scope)
+        .bind(idempotency_key)
+        .fetch_one(&mut *self.db.read().await?)
+        .await?;
+        Ok(n > 0)
+    }
+
+    pub(super) async fn list_engine_actions(
+        &self,
+        f: &EngineActionFilter,
+    ) -> StoreResult<Vec<EngineAction>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            action_cols!(),
+            " FROM engine_actions
+              WHERE scope_id = ?1
+                AND (?2 IS NULL OR repo_path = ?2) AND (?3 IS NULL OR number = ?3)
+                AND (?4 IS NULL OR head_sha = ?4) AND (?5 IS NULL OR rule = ?5)
+                AND (?6 IS NULL OR outcome = ?6) AND (?7 IS NULL OR credential = ?7)
+                AND (?8 IS NULL OR task_id = ?8)
+              ORDER BY last_seen_at DESC, id DESC
+              LIMIT ?9"
+        ))
+        .bind(in_scope)
+        .bind(f.repo_path.as_deref())
+        .bind(f.number)
+        .bind(f.head_sha.as_deref())
+        .bind(f.rule.as_deref())
+        .bind(f.outcome.map(ActionOutcome::as_str))
+        .bind(f.credential.as_deref())
+        .bind(f.task_id.map(|t| t.to_string()))
+        .bind(f.row_limit())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(action_from).collect()
+    }
+
+    pub(super) async fn latest_engine_actions_for_task(
+        &self,
+        task: Uuid,
+    ) -> StoreResult<Vec<EngineAction>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            action_cols!(),
+            " FROM (SELECT e.*, ROW_NUMBER() OVER (
+                        PARTITION BY e.forge, e.host, e.repo_path, e.number, e.rule
+                        ORDER BY e.last_seen_at DESC, e.id DESC) AS n_row
+                      FROM engine_actions e
+                     WHERE e.scope_id = ?1 AND e.task_id = ?2)
+              WHERE n_row = 1
+              ORDER BY forge, host, repo_path, number, rule"
+        ))
+        .bind(in_scope)
+        .bind(task.to_string())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(action_from).collect()
+    }
+
+    pub(super) async fn put_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let n = sqlx::query(
+            "INSERT INTO engine_marks
+                 (scope_id, id, forge, host, repo_path, number, head_sha, rule, detail,
+                  created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (scope_id, forge, host, repo_path, number, head_sha, rule) DO NOTHING",
+        )
+        .bind(in_scope)
+        .bind(Uuid::now_v7().to_string())
+        .bind(&m.key.forge)
+        .bind(&m.key.host)
+        .bind(&m.key.repo_path)
+        .bind(m.key.number)
+        .bind(m.head_sha)
+        .bind(m.rule)
+        .bind(m.detail.to_string())
+        .bind(ts::enc(m.now))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
+    pub(super) async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(
+            "SELECT forge, host, repo_path, number, head_sha, rule, detail, created_at
+               FROM engine_marks
+              WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND repo_path = ?4
+                AND number = ?5
+              ORDER BY created_at, id",
+        )
+        .bind(in_scope)
+        .bind(&key.forge)
+        .bind(&key.host)
+        .bind(&key.repo_path)
+        .bind(key.number)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(EngineMark {
+                    key: key_from(r)?,
+                    head_sha: r.try_get("head_sha")?,
+                    rule: r.try_get("rule")?,
+                    detail: json_of(r, "detail")?,
+                    created_at: ts::dec(r.try_get("created_at")?)?,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn upsert_shadow_diff(
+        &self,
+        d: &ShadowDiffWrite<'_>,
+    ) -> StoreResult<ShadowDiff> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        // One upsert: the `CASE`s are the rule. The same comparison only counts; a changed
+        // one replaces the row's verdict and reasons and starts counting again.
+        let row = sqlx::query(concat!(
+            "INSERT INTO engine_shadow_diffs
+                 (scope_id, id, forge, host, repo_path, number, head_sha, rule, task_id,
+                  verdict, engine_decision, engine_reason, old_reason, engine_action_id,
+                  first_seen_at, last_seen_at, seen_count, engine_kind, old_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, 1, ?16,
+                     ?17)
+             ON CONFLICT (scope_id, forge, host, repo_path, number, head_sha, rule) DO UPDATE SET
+                 seen_count = CASE
+                     WHEN engine_shadow_diffs.verdict = excluded.verdict
+                      AND engine_shadow_diffs.engine_reason = excluded.engine_reason
+                      AND engine_shadow_diffs.old_reason = excluded.old_reason
+                      AND engine_shadow_diffs.engine_kind IS excluded.engine_kind
+                      AND engine_shadow_diffs.old_kind IS excluded.old_kind
+                     THEN engine_shadow_diffs.seen_count + 1 ELSE 1 END,
+                 verdict = excluded.verdict,
+                 engine_decision = excluded.engine_decision,
+                 engine_reason = excluded.engine_reason,
+                 old_reason = excluded.old_reason,
+                 engine_kind = excluded.engine_kind,
+                 old_kind = excluded.old_kind,
+                 engine_action_id = excluded.engine_action_id,
+                 task_id = COALESCE(excluded.task_id, engine_shadow_diffs.task_id),
+                 last_seen_at = excluded.last_seen_at
+             RETURNING ",
+            diff_cols!()
+        ))
+        .bind(in_scope)
+        .bind(Uuid::now_v7().to_string())
+        .bind(&d.key.forge)
+        .bind(&d.key.host)
+        .bind(&d.key.repo_path)
+        .bind(d.key.number)
+        .bind(d.head_sha)
+        .bind(d.rule)
+        .bind(d.task_id.map(|t| t.to_string()))
+        .bind(d.verdict.as_str())
+        .bind(d.engine_decision.as_str())
+        .bind(d.engine_reason)
+        .bind(d.old_reason)
+        .bind(d.engine_action_id.map(|t| t.to_string()))
+        .bind(ts::enc(d.now))
+        .bind(d.engine_kind)
+        .bind(d.old_kind)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        diff_from(&row)
+    }
+
+    pub(super) async fn list_shadow_diffs(
+        &self,
+        f: &ShadowDiffFilter,
+    ) -> StoreResult<Vec<ShadowDiff>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            diff_cols!(),
+            " FROM engine_shadow_diffs
+              WHERE scope_id = ?1 AND (?2 IS NULL OR verdict = ?2)
+                AND (?3 IS NULL OR repo_path = ?3) AND (?4 IS NULL OR rule = ?4)
+              ORDER BY last_seen_at DESC, id DESC
+              LIMIT ?5"
+        ))
+        .bind(in_scope)
+        .bind(f.verdict.map(|v| v.as_str()))
+        .bind(f.repo_path.as_deref())
+        .bind(f.rule.as_deref())
+        .bind(f.row_limit())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(diff_from).collect()
+    }
+
+    pub(super) async fn shadow_diff_counts(&self) -> StoreResult<ShadowCounts> {
+        let in_scope = self.db.scope();
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT verdict, COUNT(*) FROM engine_shadow_diffs WHERE scope_id = ?1
+              GROUP BY verdict",
+        )
+        .bind(in_scope)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        Ok(counts_of(&rows))
+    }
+}
+
+fn counts_of(rows: &[(String, i64)]) -> ShadowCounts {
+    let mut c = ShadowCounts::default();
+    for (verdict, n) in rows {
+        match verdict.as_str() {
+            "match" => c.matches = *n,
+            "engine_only" => c.engine_only = *n,
+            "old_only" => c.old_only = *n,
+            "mismatch" => c.mismatch = *n,
+            _ => {}
+        }
+    }
+    c
 }

@@ -1712,6 +1712,57 @@ impl Store for PostgresStore {
         PostgresStore::prune_engine_log(self, before, batch).await
     }
 
+    async fn record_engine_action(
+        &self,
+        w: &super::EngineActionWrite<'_>,
+    ) -> StoreResult<super::EngineAction> {
+        PostgresStore::record_engine_action(self, w).await
+    }
+
+    async fn engine_action_done(&self, idempotency_key: &str) -> StoreResult<bool> {
+        PostgresStore::engine_action_done(self, idempotency_key).await
+    }
+
+    async fn list_engine_actions(
+        &self,
+        f: &super::EngineActionFilter,
+    ) -> StoreResult<Vec<super::EngineAction>> {
+        PostgresStore::list_engine_actions(self, f).await
+    }
+
+    async fn latest_engine_actions_for_task(
+        &self,
+        task: uuid::Uuid,
+    ) -> StoreResult<Vec<super::EngineAction>> {
+        PostgresStore::latest_engine_actions_for_task(self, task).await
+    }
+
+    async fn put_engine_mark(&self, m: &super::EngineMarkWrite<'_>) -> StoreResult<bool> {
+        PostgresStore::put_engine_mark(self, m).await
+    }
+
+    async fn engine_marks(&self, key: &super::PrKey) -> StoreResult<Vec<super::EngineMark>> {
+        PostgresStore::engine_marks(self, key).await
+    }
+
+    async fn upsert_shadow_diff(
+        &self,
+        d: &super::ShadowDiffWrite<'_>,
+    ) -> StoreResult<super::ShadowDiff> {
+        PostgresStore::upsert_shadow_diff(self, d).await
+    }
+
+    async fn list_shadow_diffs(
+        &self,
+        f: &super::ShadowDiffFilter,
+    ) -> StoreResult<Vec<super::ShadowDiff>> {
+        PostgresStore::list_shadow_diffs(self, f).await
+    }
+
+    async fn shadow_diff_counts(&self) -> StoreResult<super::ShadowCounts> {
+        PostgresStore::shadow_diff_counts(self).await
+    }
+
     async fn put_forge_credential(
         &self,
         c: &super::NewForgeCredential<'_>,

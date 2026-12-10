@@ -679,6 +679,8 @@ async fn delivery_panel(
 #[template(path = "task.html")]
 struct TaskPage {
     delivery: DeliveryPanel,
+    /// "What Axle did and why": the delivery engine's newest decision per PR and rule.
+    engine: Vec<EngineDecisionRow>,
     csrf: Option<String>,
     logout: bool,
     /// A one-line notice above the page (after a session refresh).
@@ -729,6 +731,40 @@ struct TaskPage {
     addable: Vec<ProjectOption>,
     /// Projects a subtask may be created in.
     child_projects: Vec<ProjectOption>,
+}
+
+/// One row of "What Axle did and why". `reason` can quote GitHub text; askama escapes it.
+pub struct EngineDecisionRow {
+    pub pr: String,
+    pub rule: String,
+    pub decision: String,
+    pub reason: String,
+    pub outcome: &'static str,
+    pub at: Stamp,
+}
+
+impl EngineDecisionRow {
+    fn of(now: OffsetDateTime, a: crate::store::EngineAction) -> Self {
+        use crate::delivery::engine::decide::RuleId;
+        use crate::store::{ActionOutcome, DecisionKind};
+        Self {
+            pr: format!("{}#{}", a.key.repo_path, a.key.number),
+            rule: RuleId::parse(&a.rule).map_or_else(|| a.rule.clone(), |r| r.label().to_string()),
+            decision: match (a.decision, a.action_kind.as_deref()) {
+                (DecisionKind::Action, Some(kind)) => format!("Action: {kind}"),
+                (DecisionKind::Action, None) => "Action".into(),
+                (DecisionKind::Skip, _) => "Skip".into(),
+            },
+            reason: a.reason,
+            outcome: match a.outcome {
+                ActionOutcome::Pending => "not sent (shadow)",
+                ActionOutcome::Done => "done",
+                ActionOutcome::Failed => "failed",
+                ActionOutcome::Skipped => "skipped",
+            },
+            at: Stamp::new(now, a.last_seen_at),
+        }
+    }
 }
 
 /// Globs of each side an overlap row lists (a PR can reserve hundreds).
@@ -1295,7 +1331,15 @@ pub(super) async fn render_task_page_with(
         format!("/ui/tasks/{id}?{}", cursors.join("&"))
     };
 
+    let engine = state
+        .store
+        .latest_engine_actions_for_task(task.id.as_uuid())
+        .await?
+        .into_iter()
+        .map(|a| EngineDecisionRow::of(now, a))
+        .collect();
     html(&TaskPage {
+        engine,
         delivery: delivery_panel(state, &task, now, error, notice_of(&q)).await?,
         refresh,
         logout: session.logout,

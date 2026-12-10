@@ -1,0 +1,71 @@
+<section aria-labelledby="engine-activity">
+  <div class="section-head">
+    <h2 id="engine-activity" class="section-title">Activity</h2>
+    <span class="muted">Each rule's decision per pull request and head, newest first{% if a.capped %} (the latest {{ a.rows.len() }}){% endif %}</span>
+  </div>
+  <form class="usage-filters" method="get" action="/ui/engine/activity">
+    <div class="field">
+      <label for="engine-repo">Repository</label>
+      <input id="engine-repo" type="text" name="repo" value="{{ a.filters.repo }}" placeholder="owner/name">
+    </div>
+    <div class="field">
+      <label for="engine-pr">PR</label>
+      <input id="engine-pr" type="text" name="pr" value="{{ a.filters.pr }}" placeholder="number" inputmode="numeric">
+    </div>
+    <div class="field">
+      <label for="engine-rule">Rule</label>
+      <select id="engine-rule" name="rule">
+        <option value="">All rules</option>
+        {% for r in rules %}<option value="{{ r.as_str() }}"{% if r.as_str() == a.filters.rule %} selected{% endif %}>{{ r.label() }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="engine-outcome">Outcome</label>
+      <select id="engine-outcome" name="outcome">
+        <option value="">All outcomes</option>
+        {% for o in outcomes %}<option value="{{ o.as_str() }}"{% if o.as_str() == a.filters.outcome %} selected{% endif %}>{{ self.outcome(o) }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="engine-credential">Credential</label>
+      <input id="engine-credential" type="text" name="credential" value="{{ a.filters.credential }}" placeholder="app:installation/7">
+    </div>
+    <div class="field usage-actions"><button type="submit" class="secondary">Apply filters</button></div>
+  </form>
+  {% if a.rows.is_empty() %}
+  <p class="empty">No engine decisions{% if !a.filters.repo.is_empty() || !a.filters.pr.is_empty() || !a.filters.rule.is_empty() || !a.filters.outcome.is_empty() || !a.filters.credential.is_empty() %} match these filters{% else %} yet. They appear once the shadow engine (<code>AXL_ENGINE_SHADOW=true</code>) has a snapshot of an in-flight pull request{% endif %}.</p>
+  {% else %}
+  <div class="usage-scroll">
+    <table class="usage-table engine-table">
+      <thead>
+        <tr>
+          <th scope="col">Last seen</th>
+          <th scope="col">PR</th>
+          <th scope="col">Head</th>
+          <th scope="col">Rule</th>
+          <th scope="col">Decision</th>
+          <th scope="col">Reason</th>
+          <th scope="col">Outcome</th>
+          <th scope="col">Credential</th>
+          <th scope="col" class="num">Seen</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in a.rows %}
+        <tr>
+          <td><time datetime="{{ row.last_seen_at }}" title="{{ row.last_seen_at }}">{{ self.ago(row.last_seen_at) }}</time></td>
+          <td class="mono">{{ self.pr(row.key) }}</td>
+          <td class="mono" title="{{ row.head_sha }}">{{ self.short(row.head_sha) }}</td>
+          <td>{{ self.rule_label(row.rule) }}</td>
+          <td class="mono">{{ self.decision(row) }}</td>
+          <td class="engine-reason">{{ row.reason }}</td>
+          <td><span class="chip" data-chip="outcome-{{ row.outcome.as_str() }}">{{ self.outcome(row.outcome) }}</span></td>
+          <td class="mono">{% if let Some(c) = row.credential %}{{ c }}{% else %}<span class="muted">none</span>{% endif %}</td>
+          <td class="num" title="first seen {{ row.first_seen_at }}">{{ row.seen_count }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>

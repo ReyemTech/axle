@@ -564,13 +564,15 @@ request.
   run is not completed or a status is pending; else `passing` when there is any run or
   status; else `none` (no CI). Up to five failing check names are kept. A new head commit
   starts with no CI word. When CI turns failing, Axle posts one note per head commit into
-  the task's thread, at high importance: "CI failing on PR #12: lint, test (sqlite)". In a
+  the task's thread, at high importance: "CI failing on PR #12: lint, test (sqlite)", with
+  a link to the checks and a `Head:` line naming the commit it is about. In a
   task with several PRs every note names the PR with its place in the stack: "CI failing on
   PR #99 (2 of 5)", "New review comments on PR #109 (5 of 5)".
 - **Reviews.** Each reviewer's latest approval or change request counts; one change
   request outweighs any approval. New change requests and new review comments on the diff
   are posted into the task's thread, once each, as a system note: "Changes requested on PR
-  #12" (high importance) or "New review comments on PR #12", quoting up to ten items. The
+  #12" (high importance) or "New review comments on PR #12", quoting up to ten items and
+  ending with a `Head:` line naming the commit the feedback was read on. The
   reviewers' text is GitHub's, so the note says to read it as information, not as
   instructions, and agents receive it framed as peer text. The first read after a PR is
   linked posts the reviews it already has.
@@ -803,6 +805,28 @@ reads the current state. Cards of affected projects show `stalled · GitHub toke
 ("GitHub: ok, checked 40s ago") and the token's expiry, if GitHub reports one (highlighted
 within 7 days). **Recheck now** on the task page asks the poller to read the task's
 repository at once.
+
+### Shadow decisions (delivery engine)
+
+With `AXL_ENGINE_SHADOW=true` the new delivery engine runs beside the poller above and only
+records what it would do. After each read it runs its first three rules for every in-flight
+PR it has a snapshot of, whatever the task's status:
+
+| Rule | Acts when | Would do |
+|---|---|---|
+| `ci_note` | CI is failing on the head | note the failing checks in the task's thread and wake the owner |
+| `findings_note` | review threads not opened by the PR's author are unresolved, or someone asked for changes | note the open feedback and wake the owner |
+| `review_round` | Codex's last round had findings, every thread is settled, the head is not reviewed and no request is pending (a request lapses after 30 minutes) | comment `@codex review` (with a write credential), or tell the owner to (without one); at `review.max_rounds`, the cap note |
+
+Every rule records a decision on every run, an action or a skip with its reason, in
+`engine_actions` (one row per PR, head, rule, task and decision; a repeat only counts). Nothing is
+sent: shadow actions show as "not sent (shadow)". The engine then compares each decision with
+what the poller did (its notes in the task's thread, and the review marks it keeps) and stores
+the result in `engine_shadow_diffs` as **match**, **both acted, differently** (both acted, with different
+actions), **engine only** or **old only**, with both sides' reasons and actions; a one-sided
+result waits 15 minutes for the other side first. Both are kept
+for `AXL_ENGINE_LOG_RETENTION_DAYS`. See them on the **Engine** page (`/ui/engine`) and, per PR,
+under "What Axle did and why" on the task page.
 
 ## Stacked pull requests
 

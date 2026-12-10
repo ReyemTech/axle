@@ -194,6 +194,10 @@ pub struct Review {
     pub head_sha: Option<String>,
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub submitted_at: Option<OffsetDateTime>,
+    /// How many review comments the review holds (`None`: not read). A reviewer's round
+    /// with none is clean.
+    #[serde(default)]
+    pub comments: Option<i64>,
 }
 
 /// The latest verdict per reviewer.
@@ -344,6 +348,7 @@ mod tests {
                     verdict: Verdict::Approved,
                     head_sha: Some("aaa".into()),
                     submitted_at: Some(datetime!(2026-12-09 10:30 UTC)),
+                    comments: Some(0),
                 }],
             },
             threads: Threads {
@@ -503,6 +508,17 @@ mod tests {
         let back: PrSnapshot = serde_json::from_value(json).unwrap();
         assert_eq!(back.change.merged_at, None);
         assert_eq!(back.reviews.items[0].submitted_at, None);
+    }
+
+    #[test]
+    fn old_snapshot_without_comment_count_decodes() {
+        let mut json = snapshot().to_json();
+        json["reviews"]["items"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("comments");
+        let back: PrSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(back.reviews.items[0].comments, None);
     }
 
     #[test]

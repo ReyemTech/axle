@@ -49,7 +49,7 @@ flowchart TB
 | Services | `src/service/` | Business rules shared by MCP, `/v1` and the UI: identity, tasks and leases, receiver leases for `axl watch` (`receiver.rs`, on the session row), messages, tokens, token usage (ingest, totals, repricing), settings. |
 | Settings registry | `src/settings.rs` | Every settings key with its type, validator and default, and how the owner's defaults and project overrides resolve. |
 | Store | `src/store/` | A `Store` trait (`mod.rs`), the shared request and outcome types by area (`tasks.rs`, `delivery.rs`, …), and the `sqlite/` and `postgres/` implementations, each split into the same area modules plus `common.rs`; migrations in `migrations/`; `metered.rs` wraps any `Store` to time each call into `axl_store_query_seconds`, and serves the settings and per-host `account_limits` reads from `cache.rs` (30 s and 60 s TTLs, cleared by this process's writes and by `SettingsChanged`). |
-| Delivery engine | `src/delivery/engine/` | The forge-neutral delivery engine (shadow only so far): neutral model and `Forge` trait, the GitHub adapter (`github/`), the work queue (`queue.rs`), the observer (`observe.rs`) and the shadow loop (`shadow.rs`). Off unless `AXL_ENGINE_SHADOW`. |
+| Delivery engine | `src/delivery/engine/` | The forge-neutral delivery engine (shadow only so far): neutral model and `Forge` trait, the GitHub adapter (`github/`), the work queue (`queue.rs`), the observer (`observe.rs`), the decider (`decide/`), the record-only executor (`execute.rs`), the comparator (`compare.rs`), the rule pass (`rules.rs`), the review-service seam (`review.rs`) and the shadow loop (`shadow.rs`). Off unless `AXL_ENGINE_SHADOW`. |
 | Engine store area | `src/store/engine.rs`, `src/store/{sqlite,postgres}/engine.rs` | `engine_work` (queue), `pr_snapshots`, and the still-empty `engine_marks` and `engine_actions`; the log prune. |
 | GitHub credentials | `src/delivery/github/{credentials,resolver,app,permissions}.rs`, `src/delivery/seal.rs`, `src/delivery/install_state.rs`, `src/service/forge_credentials.rs` | Per-repo resolution (App installation, stored token, env token; no fallback after a failure), App JWT and cached installation tokens, credential sealing under `AXL_SECRET_KEY`, the signed install `state`, and storing, revoking and syncing credentials. |
 | Forge store area | `src/store/forge.rs`, `src/store/{sqlite,postgres}/forge.rs` | `forge_accounts` (App installations bound to the scope) and `forge_credentials` (sealed, write-only). |
@@ -300,6 +300,14 @@ Each repository is read with the credential `CredentialResolver` picks for it (t
 installation, a stored token or the env token); the adapter's transport keeps one lane of
 permits, backoff and rate-budget share per credential, and `pr_snapshots.credential` records
 which one read the snapshot (a label such as `app:installation/7`, never token text).
+
+After each drain the rule pass (`rules.rs`) runs the pure decider (`decide/`: one module per
+rule, `decide(snapshot, marks, ctx, now)` returns one `Action` or `Skip` per rule) for every
+in-flight PR with a snapshot. The record-only executor (`execute.rs`) writes each decision to
+`engine_actions`, one row per PR, head, rule, task and decision (a repeat only bumps `seen_count`),
+and the comparator (`compare.rs`) writes how it compares with what the old poller did to
+`engine_shadow_diffs`. Reviewer specifics (Codex's trigger, receipts and badges) sit behind the
+`ReviewService` trait (`review.rs`).
 
 ## Event bus
 
