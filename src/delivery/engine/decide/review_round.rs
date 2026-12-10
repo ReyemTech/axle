@@ -60,6 +60,17 @@ pub fn rule(
     if reviewed(&rounds, head) || extra.iter().any(|c| same(c, head)) {
         return skip(format!("{name} reviewed head {}", short(head)));
     }
+    // A review carried forward to this head (the old poller's `set_review_diff` after a
+    // rebase-only push, as a reviewed-head mark for it).
+    if marks
+        .iter()
+        .any(|m| mark_str(m, REVIEWED_HEAD).is_some_and(|h| same(h, head)))
+    {
+        return skip(format!(
+            "a review was carried forward to head {}",
+            short(head)
+        ));
+    }
     if rounds.is_empty() && extra.is_empty() {
         return skip(format!(
             "waiting for {name}'s first round; round 1 is its own"
@@ -442,6 +453,18 @@ mod tests {
         );
         let other = mark(json!({"reviewed_head": "aaaaaaaa1", "patch_hash": "hash-0"}));
         assert!(matches!(rule(&due(), &[other], &c, NOW), Decision::Act(_)));
+    }
+
+    #[test]
+    fn review_round_accepts_a_review_carried_to_this_head() {
+        // The old poller carried the review across a rebase-only push to head bbbb (its
+        // `set_review_diff`, read as a reviewed-head mark for this head): no new round.
+        let c = ctx(TaskStatus::Claimed);
+        let carried = mark(json!({"reviewed_head": "bbbbbbbb2", "patch_hash": "hash-0"}));
+        assert_eq!(
+            rule(&due(), &[carried], &c, NOW).reason(),
+            "a review was carried forward to head bbbbbbb"
+        );
     }
 
     #[test]
