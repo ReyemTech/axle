@@ -35,6 +35,7 @@ use super::budget::{
     Backoff, PRIORITY_MOVED, PRIORITY_REST, PRIORITY_UNCLEAN, WorkItem, WorkKind, cycle_cap, plan,
 };
 use super::client::{Fetched, GhError, GithubClient};
+use super::credentials::{CredentialError, CredentialSource};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
 use crate::domain::{
@@ -360,6 +361,13 @@ impl PollState {
     }
 }
 
+/// What a credential failure is scoped to (see `Poller::credential_scope`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CredentialScope {
+    Source(String),
+    Error(CredentialError),
+}
+
 /// What to do after a failed request.
 enum Flow {
     /// End the cycle (the token or GitHub itself is the problem).
@@ -379,6 +387,9 @@ struct Run {
     skip: HashSet<String>,
     /// Repos rechecked this cycle (a nudge): every read goes out unconditionally.
     fresh_repos: HashSet<String>,
+    /// Every qualifying repo of the cycle with its projects, so a credential failure can
+    /// skip the other repos that credential serves.
+    repos: Vec<(String, RepoRef, Vec<ProjectId>)>,
 }
 
 impl Run {
@@ -587,6 +598,10 @@ impl Poller {
             stopped: false,
             ok_repos: HashSet::new(),
             fresh_repos: nudged.clone(),
+            repos: repos
+                .iter()
+                .map(|(k, w)| (k.clone(), w.repo.clone(), w.projects.clone()))
+                .collect(),
             skip: repos
                 .keys()
                 .filter(|r| st.repo_skip.get(*r).is_some_and(|until| now < *until))
@@ -1815,7 +1830,7 @@ impl Poller {
         }
         let key = repo.to_string();
         let projects = repos.get(&key).map_or(&[][..], |w| &w.projects[..]);
-        match self.on_error(st, repo, projects, e).await {
+        match self.on_error(st, run, repo, projects, e).await {
             Flow::Stop => run.stopped = true,
             Flow::SkipRepo => {
                 run.skip.insert(key.clone());
@@ -2698,7 +2713,7 @@ impl Poller {
             }
             Err(GhError::NotFound) if missing_ok => Some(None),
             Err(e) => {
-                match self.on_error(st, repo, projects, e).await {
+                match self.on_error(st, run, repo, projects, e).await {
                     Flow::Stop => run.stopped = true,
                     Flow::SkipRepo => {
                         run.skip.insert(repo.to_string());
@@ -2714,6 +2729,7 @@ impl Poller {
     async fn on_error(
         &self,
         st: &mut PollState,
+        run: &mut Run,
         repo: &RepoRef,
         projects: &[ProjectId],
         e: GhError,
@@ -2727,6 +2743,26 @@ impl Poller {
                 Flow::Stop
             }
             GhError::Unauthorized | GhError::Credential(_) => {
+                // A failure of one App installation or stored token backs off only the repos
+                // it serves; the rest of the cycle goes on with the other credentials.
+                if let Some(scope) = self.credential_scope(repo).await {
+                    let until = now + RETRY;
+                    for (key, other, other_projects) in run.repos.clone() {
+                        let affected = key == repo.to_string()
+                            || self.credential_scope(&other).await.as_ref() == Some(&scope);
+                        if !affected {
+                            continue;
+                        }
+                        st.repo_skip.insert(key.clone(), until);
+                        run.skip.insert(key.clone());
+                        run.ok_repos.remove(&key);
+                        for p in &other_projects {
+                            self.health(&p.to_string(), HealthState::Rejected, Some(until))
+                                .await;
+                        }
+                    }
+                    return Flow::SkipRepo;
+                }
                 st.backoff.on_until(now + RETRY);
                 self.health(TOKEN_SCOPE, HealthState::Rejected, Some(now + RETRY))
                     .await;
@@ -2761,6 +2797,21 @@ impl Poller {
             GhError::Unexpected(_) | GhError::Decode | GhError::Graphql | GhError::Store(_) => {
                 Flow::Next
             }
+        }
+    }
+
+    /// The credential a failure for `repo` is scoped to, when it is not the whole source: an
+    /// App installation or stored token `repo` resolves to (its key), or the named error it
+    /// fails with (a suspended installation, a stored token that does not open). `None` for
+    /// an env or static token, or when the provider is unreachable: those back off the
+    /// whole poller.
+    async fn credential_scope(&self, repo: &RepoRef) -> Option<CredentialScope> {
+        match self.client.read_source(repo).await {
+            Ok(Some(
+                source @ (CredentialSource::App { .. } | CredentialSource::StoredPat { .. }),
+            )) => Some(CredentialScope::Source(source.key())),
+            Ok(_) | Err(CredentialError::Unavailable) => None,
+            Err(e) => Some(CredentialScope::Error(e)),
         }
     }
 

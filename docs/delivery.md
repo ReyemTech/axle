@@ -714,10 +714,11 @@ top bar says why:
 | Failure | What happens | Banner |
 |---|---|---|
 | No token | The source is off | GitHub token missing — delivery stages are paused. |
-| `401` | Polling stops; retried every 15 minutes | GitHub token rejected since 10:02 — … |
+| `401` (the env token) | Polling stops; retried every 15 minutes | GitHub token rejected since 10:02 — … |
 | Rate limit (`403`/`429` with remaining 0, or `retry-after`) | Paused until the reset | GitHub rate limited until 10:40 — … |
 | Secondary rate limit, `5xx`, unreachable | Back off 1, 2, 4, 8, then every 15 minutes | GitHub rate limited / unreachable since 10:02 — … |
 | `404` for one repository | That repository is skipped for 15 minutes | GitHub: no access to acme/web-app — its delivery stages are paused. |
+| An App installation or stored token fails (suspended, rejected, cannot mint or open) | Only the repositories that credential serves are skipped for 15 minutes; the others keep polling | The project shows `GitHub token rejected`; the log names the credential once |
 
 The banner clears on the next good poll. Nothing is lost while paused: the next good poll
 reads the current state. Cards of affected projects show `stalled · GitHub token rejected`

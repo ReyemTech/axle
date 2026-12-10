@@ -2801,3 +2801,124 @@ async fn cycle_once_reports_rate() {
         "{failed:?}"
     );
 }
+
+/// `acme/web` reads with the env token; `acme/secret` is served by a suspended App
+/// installation. Records the repos each lookup was for.
+#[derive(Default)]
+struct SplitCreds {
+    asked: Mutex<Vec<String>>,
+}
+
+impl SplitCreds {
+    fn suspended() -> CredentialError {
+        CredentialError::InstallationSuspended {
+            installation_id: 7,
+            account: "acme".into(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl GithubCredentials for SplitCreds {
+    async fn token_for(
+        &self,
+        repo: &RepoRef,
+        purpose: TokenPurpose,
+    ) -> Result<Option<SecretToken>, CredentialError> {
+        Ok(self.resolve(repo, purpose).await?.map(|r| r.token))
+    }
+
+    async fn resolve(
+        &self,
+        repo: &RepoRef,
+        _purpose: TokenPurpose,
+    ) -> Result<Option<axle::delivery::github::credentials::Resolved>, CredentialError> {
+        self.asked.lock().unwrap().push(repo.to_string());
+        if repo.name == "secret" {
+            return Err(Self::suspended());
+        }
+        Ok(Some(axle::delivery::github::credentials::Resolved {
+            token: SecretToken::new("t0k".into()),
+            source: axle::delivery::github::credentials::CredentialSource::Env {
+                var: "AXL_GITHUB_TOKEN",
+            },
+        }))
+    }
+
+    async fn source_for(
+        &self,
+        repo: &RepoRef,
+        _purpose: TokenPurpose,
+    ) -> Result<Option<axle::delivery::github::credentials::CredentialSource>, CredentialError>
+    {
+        if repo.name == "secret" {
+            return Err(Self::suspended());
+        }
+        Ok(Some(
+            axle::delivery::github::credentials::CredentialSource::Env {
+                var: "AXL_GITHUB_TOKEN",
+            },
+        ))
+    }
+}
+
+/// A suspended installation backs off only the repos it serves: the env-token repo still
+/// gets its PR and CI read in the same cycle, and the poller's own health stays ok.
+#[tokio::test]
+async fn suspended_installation_backs_off_only_its_repos() {
+    let creds = Arc::new(SplitCreds::default());
+    let f = fx_providers(
+        creds.clone(),
+        None,
+        &[DeliveryStage::InPr, DeliveryStage::Merged],
+    )
+    .await;
+    let other = f
+        .store
+        .upsert_project("github.com/acme/secret", "secret", T0)
+        .await
+        .unwrap();
+    f.state
+        .delivery
+        .set_stages(&other, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+        .await
+        .unwrap();
+    let t = f.delivering(12).await;
+    f.quiet(12, "aa1");
+    f.stub.get(
+        &checks_path("aa1"),
+        vec![StubResponse::ok(checks(&[(
+            "lint",
+            "completed",
+            Some("success"),
+        )]))],
+    );
+    let report = f.poller.cycle().await;
+    assert!(report.retry_at.is_none(), "{report:?}");
+    let pr = f.store.task_pr(t.id).await.unwrap().unwrap();
+    assert_eq!(pr.head_sha.as_deref(), Some("aa1"));
+    assert_eq!(pr.ci_state, CiState::Passing);
+    assert_eq!(f.health("token").await.unwrap().state, HealthState::Ok);
+    assert_eq!(
+        f.health(&other.id.to_string()).await.unwrap().state,
+        HealthState::Rejected
+    );
+    let suspended_logs = f
+        .logs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains("suspended"))
+        .count();
+    assert_eq!(suspended_logs, 1, "the named error is recorded once");
+
+    // The next cycle skips the suspended installation's repo and keeps polling the other.
+    creds.asked.lock().unwrap().clear();
+    f.stub.clear();
+    f.clock.advance(time::Duration::minutes(2));
+    f.poller.handle().nudge(RepoRef::parse("acme/web").unwrap());
+    f.poller.cycle().await;
+    let asked = creds.asked.lock().unwrap().clone();
+    assert!(!asked.iter().any(|r| r == "acme/secret"), "{asked:?}");
+    assert!(asked.iter().any(|r| r == "acme/web"), "{asked:?}");
+}

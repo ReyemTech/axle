@@ -889,6 +889,15 @@ impl GithubClient {
         )
     }
 
+    /// Which credential reads `repo`, without minting or opening one (the poller scopes a
+    /// credential failure to the repos it serves).
+    pub async fn read_source(
+        &self,
+        repo: &RepoRef,
+    ) -> Result<Option<CredentialSource>, CredentialError> {
+        self.creds.source_for(repo, TokenPurpose::Read).await
+    }
+
     /// A 403 refusal names the credential when it is not the env merge token (whose words
     /// stay as they were).
     async fn name_refusal<T>(
