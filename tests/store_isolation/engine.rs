@@ -263,6 +263,24 @@ pg_scope_matrix!(
         // The same id from B neither shows A's row nor changes it.
         b.record_engine_observation(&o).await.unwrap();
 
+        // B cannot finish (and log under) A's lease.
+        let leased = a
+            .claim_engine_work(T0, Duration::minutes(5))
+            .await
+            .unwrap()
+            .expect("A claims its row");
+        let token = leased.lease_token.unwrap();
+        let theirs = NewEngineObservation {
+            id: token,
+            ..o.clone()
+        };
+        assert!(
+            !b.finish_engine_work_logged(leased.id, token, WorkEnd::Done, T0, &theirs)
+                .await
+                .unwrap()
+        );
+        assert!(b.latest_engine_observations().await.unwrap().is_empty());
+        assert_eq!(a.latest_engine_observations().await.unwrap().len(), 1);
         assert!(b.list_engine_work(10).await.unwrap().is_empty());
         assert!(b.engine_snapshot_counts().await.unwrap().is_empty());
         assert!(b.latest_engine_observations().await.unwrap().is_empty());
