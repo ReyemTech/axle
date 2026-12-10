@@ -10,7 +10,8 @@ use crate::delivery::engine::model::{PrSnapshot, Verdict};
 /// One item of open review feedback the rule counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
-    /// `thread:<first comment id>` or `changes:<login>@<head>`: what the key fingerprints.
+    /// `thread:<first comment id>` or `changes:<login>@<head>@<submitted, unix seconds>`: what
+    /// the key fingerprints.
     pub id: String,
     pub who: String,
     /// `path:line`, `path`, or nothing (a change request).
@@ -71,11 +72,16 @@ pub fn items(s: &PrSnapshot) -> Vec<Item> {
                             .is_some_and(|h| h.eq_ignore_ascii_case(&s.change.head_sha))
                 })
             })
+            // The review's submission time is part of the id: the same reviewer's next
+            // change request on an unchanged head (after an approval, or with no new thread)
+            // is new feedback, so it must not fingerprint as the one already noted.
             .map(|r| Item {
                 id: format!(
-                    "changes:{}@{}",
+                    "changes:{}@{}@{}",
                     r.reviewer.login,
-                    r.head_sha.as_deref().unwrap_or("")
+                    r.head_sha.as_deref().unwrap_or(""),
+                    r.submitted_at
+                        .map_or_else(String::new, |t| t.unix_timestamp().to_string())
                 ),
                 who: r.reviewer.login.clone(),
                 place: None,
@@ -278,6 +284,40 @@ mod tests {
                 changes_requested: true
             }
         ));
+    }
+
+    #[test]
+    fn a_later_change_request_on_the_same_head_is_a_new_decision() {
+        // The same reviewer asks for changes on an unchanged head, approves, then asks for
+        // changes again with no new thread: the second request is new feedback, so its key
+        // differs from the first's (a finished send must not swallow it).
+        let mut s = snapshot("bbbbbbbb2");
+        let mut first = review(
+            person("rev", false),
+            "bbbbbbbb2",
+            Some(0),
+            datetime!(2026-12-09 10:00 UTC),
+        );
+        first.verdict = Verdict::ChangesRequested;
+        s.reviews.items = vec![first.clone()];
+        let Decision::Act(a) = rule(&s) else {
+            panic!("expected an action")
+        };
+        let mut approve = first.clone();
+        approve.verdict = Verdict::Approved;
+        approve.submitted_at = Some(datetime!(2026-12-09 10:30 UTC));
+        let mut again = first.clone();
+        again.submitted_at = Some(datetime!(2026-12-09 11:00 UTC));
+        s.reviews.items = vec![first, approve, again];
+        let Decision::Act(b) = rule(&s) else {
+            panic!("expected an action")
+        };
+        assert_ne!(a.idempotency_key, b.idempotency_key);
+        assert_eq!(
+            rule(&s),
+            Decision::Act(b),
+            "the same review decides the same"
+        );
     }
 
     #[test]
