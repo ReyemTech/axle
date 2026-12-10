@@ -788,6 +788,8 @@ async fn complete_then_reopen_on(
             outdated: false,
             path: None,
             line: None,
+            number: None,
+            repliers: Vec::new(),
             first: Some(Comment {
                 id: "t1".into(),
                 author: Some(Person {
