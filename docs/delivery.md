@@ -376,7 +376,9 @@ tokens **stored** in its database. For each repository and purpose (read, or wri
 merge) it picks one credential, in this order:
 
 1. **The GitHub App**, when an installation of it bound to this server covers the
-   repository. It reads and writes, merges included. For writes, a project can opt out with
+   repository: an installation granting "all repositories" covers only the repositories
+   of the account it is installed on; one granting selected repositories covers those it
+   lists. It reads and writes, merges included. For writes, a project can opt out with
    [`delivery.write_credential`](web-ui.md#settings) set to `pat`, for branch rules that let
    only named people merge; merges then appear as the token's user.
 2. **A stored token** of that purpose (read or merge), sealed with `AXL_SECRET_KEY`.

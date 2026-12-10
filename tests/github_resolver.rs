@@ -169,6 +169,29 @@ impl Fx {
             .unwrap();
     }
 
+    /// An installation on `login` granting all of that account's repositories.
+    async fn account_all(&self, id: &str, app_id: &str, login: &str, status: AccountStatus) {
+        let host = self.host();
+        self.store
+            .upsert_forge_account(&ForgeAccountWrite {
+                forge: FORGE,
+                host: &host,
+                external_id: id,
+                account_login: login,
+                account_kind: "organization",
+                app_id,
+                selection: RepoSelection::All,
+                repositories: &[],
+                permissions: &json!({}),
+                events: &[],
+                status,
+                binding: AccountBinding::Auto,
+                now: self.clock_now(),
+            })
+            .await
+            .unwrap();
+    }
+
     fn clock_now(&self) -> OffsetDateTime {
         use axle::clock::Clock;
         self.clock.now()
@@ -277,6 +300,74 @@ async fn app_covers_repo_wins() {
         .unwrap();
     assert_eq!(label(&api), "env:AXL_GITHUB_TOKEN");
     assert_eq!(fx.posts(), 1, "one mint, cached");
+}
+
+#[tokio::test]
+async fn all_installation_does_not_cover_another_account() {
+    let fx = Fx::new().await;
+    fx.account_all("7", "123", "acme", AccountStatus::Active)
+        .await;
+    fx.mint_ok(7, "ghs_acme");
+    let r = fx.resolver(env(Some("ghp_read"), None), Some(test_app("123")), None);
+    let other = r
+        .resolve(&RepoRef::parse("other/web").unwrap(), TokenPurpose::Read)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.token, tok("ghp_read"));
+    assert_eq!(other.source.label(), "env:AXL_GITHUB_TOKEN");
+    let own = r
+        .resolve(&RepoRef::parse("ACME/Web").unwrap(), TokenPurpose::Read)
+        .await
+        .unwrap();
+    assert_eq!(label(&own), "app:installation/7");
+    // A suspended installation on another account does not block that account's repos.
+    fx.account_all("9", "123", "acme-suspended", AccountStatus::Suspended)
+        .await;
+    r.invalidate();
+    let still = r
+        .resolve(&RepoRef::parse("other/web").unwrap(), TokenPurpose::Read)
+        .await
+        .unwrap();
+    assert_eq!(label(&still), "env:AXL_GITHUB_TOKEN");
+}
+
+#[tokio::test]
+async fn all_installations_pick_the_repo_owner() {
+    let fx = Fx::new().await;
+    fx.account_all("7", "123", "acme", AccountStatus::Active)
+        .await;
+    fx.account_all("8", "123", "other", AccountStatus::Active)
+        .await;
+    fx.mint_ok(7, "ghs_acme");
+    fx.mint_ok(8, "ghs_other");
+    let r = fx.resolver(env(None, None), Some(test_app("123")), None);
+    let acme = r
+        .resolve(&web(), TokenPurpose::Read)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(acme.token, tok("ghs_acme"));
+    assert_eq!(
+        acme.source,
+        CredentialSource::App {
+            installation_id: 7,
+            account: "acme".into()
+        }
+    );
+    let other = r
+        .resolve(&RepoRef::parse("Other/Web").unwrap(), TokenPurpose::Read)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.token, tok("ghs_other"));
+    assert_eq!(
+        other.source,
+        CredentialSource::App {
+            installation_id: 8,
+            account: "other".into()
+        }
+    );
 }
 
 #[tokio::test]

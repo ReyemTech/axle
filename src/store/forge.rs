@@ -194,10 +194,14 @@ pub struct ForgeAccount {
 
 impl ForgeAccount {
     /// Whether the account grants `repo_path` (`owner/name`, ASCII case-insensitive):
-    /// `All`, or listed. Status is not considered.
+    /// with `All`, a repo the account itself owns (GitHub's "all repositories" grant
+    /// covers only the installation account's repos); with `Selected`, a listed one.
+    /// Status is not considered.
     pub fn covers(&self, repo_path: &str) -> bool {
         match self.selection {
-            RepoSelection::All => true,
+            RepoSelection::All => repo_path.split_once('/').is_some_and(|(owner, name)| {
+                !name.is_empty() && owner.eq_ignore_ascii_case(&self.account_login)
+            }),
             RepoSelection::Selected => self
                 .repositories
                 .iter()
@@ -275,7 +279,17 @@ mod tests {
         assert!(selected.covers("Acme/Web"));
         assert!(!selected.covers("acme/api"));
         assert!(!selected.covers("acme/web2"));
+    }
+
+    #[test]
+    fn all_covers_only_the_installation_account() {
         let all = account(RepoSelection::All, &[]);
-        assert!(all.covers("anyone/anything"));
+        assert!(all.covers("acme/web"));
+        assert!(all.covers("ACME/Web"));
+        assert!(!all.covers("other/web"));
+        assert!(!all.covers("acme2/web"));
+        assert!(!all.covers("acm/web"));
+        assert!(!all.covers("acme"));
+        assert!(!all.covers("acme/"));
     }
 }
