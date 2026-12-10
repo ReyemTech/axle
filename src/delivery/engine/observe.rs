@@ -612,49 +612,57 @@ impl Observer {
                     .await
             }
         };
-        match finished {
-            // Logged only under the lease this worker still held, and keyed by its token: a
-            // lease another worker took over is logged by that worker, and a repeated write
-            // of this claim keeps one row.
-            Ok(true) => {
-                let (class, message) = match &failure {
-                    Some((c, m)) => (Some(*c), Some(m.as_str())),
-                    None => (None, None),
-                };
-                let logged = self
-                    .store
-                    .record_engine_observation(&NewEngineObservation {
-                        id: token,
-                        key: &work.key,
-                        reason: work.reason,
-                        attempt: work.attempts,
-                        started_at,
-                        finished_at: now,
-                        duration_ms,
-                        outcome: if ok {
-                            ObserveOutcome::Ok
-                        } else {
-                            ObserveOutcome::Failed
-                        },
-                        error_class: class,
-                        error: message,
-                        prs_read: i64::try_from(report.read).unwrap_or(i64::MAX),
-                        written: i64::try_from(report.written).unwrap_or(i64::MAX),
-                        truncated: report.truncated,
-                    })
-                    .await;
-                if let Err(e) = logged {
-                    (self.log)(format!("engine: record observation: {e}"));
-                }
+        // Logged unless the lease was lost (the worker that took it over logs the item), and
+        // keyed by this claim's token, so a repeated write keeps one row. A finish that
+        // failed in the store still logs the read it completed: the lease is still this
+        // worker's until it runs out, and the retry is another claim with its own token.
+        let log = match finished {
+            Ok(true) => true,
+            Ok(false) => {
+                (self.log)(format!(
+                    "engine: observe {}/{}: lease lost before finish; not logged",
+                    work.key.host, work.key.repo_path
+                ));
+                false
             }
-            Ok(false) => (self.log)(format!(
-                "engine: observe {}/{}: lease lost before finish; not logged",
-                work.key.host, work.key.repo_path
-            )),
-            Err(e) => (self.log)(format!(
-                "engine: observe {}/{}: store: {e}",
-                work.key.host, work.key.repo_path
-            )),
+            Err(e) => {
+                (self.log)(format!(
+                    "engine: observe {}/{}: store: {e}",
+                    work.key.host, work.key.repo_path
+                ));
+                true
+            }
+        };
+        if log {
+            let (class, message) = match &failure {
+                Some((c, m)) => (Some(*c), Some(m.as_str())),
+                None => (None, None),
+            };
+            let logged = self
+                .store
+                .record_engine_observation(&NewEngineObservation {
+                    id: token,
+                    key: &work.key,
+                    reason: work.reason,
+                    attempt: work.attempts,
+                    started_at,
+                    finished_at: now,
+                    duration_ms,
+                    outcome: if ok {
+                        ObserveOutcome::Ok
+                    } else {
+                        ObserveOutcome::Failed
+                    },
+                    error_class: class,
+                    error: message,
+                    prs_read: i64::try_from(report.read).unwrap_or(i64::MAX),
+                    written: i64::try_from(report.written).unwrap_or(i64::MAX),
+                    truncated: report.truncated,
+                })
+                .await;
+            if let Err(e) = logged {
+                (self.log)(format!("engine: record observation: {e}"));
+            }
         }
         ok
     }

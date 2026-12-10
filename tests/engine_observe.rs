@@ -1234,3 +1234,25 @@ store_matrix!(observer_does_not_log_a_lost_lease, |store: Arc<
     assert_eq!(tally.len(), 1);
     assert_eq!(tally[0].count, 1);
 });
+
+#[tokio::test]
+async fn a_failed_finish_still_logs_the_read() {
+    use axle::store::ObserveOutcome;
+    let (inner, _db) = common::sqlite_store().await;
+    let paused = common::pausing_store::PausingStore::new(inner);
+    let store: Arc<dyn Store> = paused.clone();
+    let f = fx(store.clone());
+    f.forge.repos.lock().unwrap().insert(
+        "acme/web".into(),
+        Err(ObserveError::Query {
+            messages: vec!["boom".into()],
+        }),
+    );
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    paused.fail_once("finish_engine_work");
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
+    let rows = store.latest_engine_observations().await.unwrap();
+    assert_eq!(rows.len(), 1, "the failed read is logged");
+    assert_eq!(rows[0].outcome, ObserveOutcome::Failed);
+    assert_eq!(rows[0].error_class.as_deref(), Some("query"));
+}

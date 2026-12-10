@@ -1920,6 +1920,7 @@ impl Store for PausingStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         self.before("finish_engine_work").await;
+        self.maybe_fail("finish_engine_work")?;
         self.inner
             .finish_engine_work(id, lease_token, end, now)
             .await
