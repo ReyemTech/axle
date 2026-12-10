@@ -1,7 +1,8 @@
 //! `findings_note`: open review feedback → a note in the task's thread and a wake. The
 //! feedback is the unresolved threads still on the diff that the PR's author did not open,
-//! plus change requests on the head by anyone but the author (each reviewer's newest review). The idempotency key fingerprints the set,
-//! so a new comment is a new decision and the same set is the same one.
+//! plus change requests on the head by anyone but the author that the same reviewer has not
+//! since answered with an approval or change request on the head. The idempotency key
+//! fingerprints the set, so a new comment is a new decision and the same set is the same one.
 
 use super::{Action, ActionKind, Decision, RuleId, fingerprint, pr_label};
 use crate::delivery::engine::model::{PrSnapshot, Verdict};
@@ -18,31 +19,38 @@ pub fn rule(s: &PrSnapshot) -> Decision {
         .filter(|c| c.author.as_ref().is_some_and(|a| not_author(&a.login)))
         .map(|c| format!("thread:{}", c.id))
         .collect();
-    let requests: Vec<String> =
-        s.reviews
-            .items
-            .iter()
-            .filter(|r| r.verdict == Verdict::ChangesRequested && not_author(&r.reviewer.login))
-            // Only a change request on the head, and the reviewer's newest review: one left on an
-            // earlier head, or followed by a later review, was answered.
-            .filter(|r| {
-                r.head_sha
-                    .as_deref()
-                    .is_some_and(|h| h.eq_ignore_ascii_case(&s.change.head_sha))
+    let requests: Vec<String> = s
+        .reviews
+        .items
+        .iter()
+        .filter(|r| r.verdict == Verdict::ChangesRequested && not_author(&r.reviewer.login))
+        // Only a change request on the head that the same reviewer has not since answered
+        // with an approval or change request on that head. One left on an earlier head was
+        // answered by the push; a later plain comment, or a review of another commit, does
+        // not clear it (GitHub keeps it standing too).
+        .filter(|r| {
+            r.head_sha
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&s.change.head_sha))
+        })
+        .filter(|r| {
+            !s.reviews.items.iter().any(|o| {
+                o.reviewer.login == r.reviewer.login
+                    && o.submitted_at > r.submitted_at
+                    && o.verdict != Verdict::Commented
+                    && o.head_sha
+                        .as_deref()
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&s.change.head_sha))
             })
-            .filter(|r| {
-                !s.reviews.items.iter().any(|o| {
-                    o.reviewer.login == r.reviewer.login && o.submitted_at > r.submitted_at
-                })
-            })
-            .map(|r| {
-                format!(
-                    "changes:{}@{}",
-                    r.reviewer.login,
-                    r.head_sha.as_deref().unwrap_or("")
-                )
-            })
-            .collect();
+        })
+        .map(|r| {
+            format!(
+                "changes:{}@{}",
+                r.reviewer.login,
+                r.head_sha.as_deref().unwrap_or("")
+            )
+        })
+        .collect();
     if threads.is_empty() && requests.is_empty() {
         let settled = s.threads.items.len();
         return Decision::skip(
@@ -181,6 +189,23 @@ mod tests {
         later.verdict = Verdict::Approved;
         s.reviews.items = vec![here.clone(), later];
         assert!(matches!(rule(&s), Decision::Skip { .. }));
+        // A later plain comment, or a review of another commit, leaves it standing.
+        let mut comment = review(
+            person("rev", false),
+            "bbbbbbbb2",
+            Some(1),
+            datetime!(2026-12-09 11:00 UTC),
+        );
+        comment.verdict = Verdict::Commented;
+        let mut elsewhere = review(
+            person("rev", false),
+            "cccccccc3",
+            Some(0),
+            datetime!(2026-12-09 11:30 UTC),
+        );
+        elsewhere.verdict = Verdict::Approved;
+        s.reviews.items = vec![here.clone(), comment, elsewhere];
+        assert!(matches!(rule(&s), Decision::Act(_)));
         s.reviews.items = vec![here];
         assert!(matches!(rule(&s), Decision::Act(_)));
     }
