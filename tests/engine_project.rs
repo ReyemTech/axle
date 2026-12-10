@@ -1155,3 +1155,27 @@ store_matrix!(
         assert_eq!(row.merge_commit_sha.as_deref(), Some("c50"));
     }
 );
+
+// A snapshot stored but never projected (the item failed between the two): the next pass
+// reads the same head, and the upsert takes it again (`taken_at` at least the stored one),
+// so it is projected then. Nothing is lost to an "unchanged" snapshot.
+store_matrix!(
+    a_stored_unprojected_snapshot_is_projected_next_pass,
+    |store| async move {
+        let f = fx(store).await;
+        let forge = Arc::new(ScriptedForge::default());
+        *forge.open.lock().unwrap() = vec![snap(9, "aaaa1111")];
+        let bare = Observer::new(
+            f.store.clone(),
+            f.clock.clone(),
+            forge.clone(),
+            Arc::new(|_| {}),
+        );
+        f.drain(&bare).await;
+        assert!(f.store.pr_snapshot(&repo().key(9)).await.unwrap().is_some());
+        assert_eq!(f.pr().await.head_sha, None, "stored, not projected");
+        let obs = f.observer(forge, EngineHandle::new());
+        f.drain(&obs).await;
+        assert_eq!(f.pr().await.head_sha.as_deref(), Some("aaaa1111"));
+    }
+);

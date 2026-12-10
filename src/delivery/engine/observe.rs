@@ -355,12 +355,12 @@ impl Observer {
                         report.written += 1;
                     }
                 }
-                // What is stored is projected whether the rest of the item succeeds or
-                // fails (a linked read, a store error after the upserts): the retry finds
-                // these heads already stored and would not project them again.
                 // Stored merged or closed snapshots of linked rows still open: projected
                 // with the rest, never read again.
                 let mut cached: Vec<PrSnapshot> = Vec::new();
+                // What is stored is projected whether the rest of the item succeeds or
+                // fails (a linked read, a store error after the upserts): the retry finds
+                // these heads already stored and would not project them again.
                 let rest: Result<(), ItemError> = async {
                     // The fallback match links unreported PRs before the linked set is read, so
                     // a PR linked now is observed in this same item.
