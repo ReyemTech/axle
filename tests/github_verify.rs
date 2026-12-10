@@ -220,3 +220,54 @@ async fn rate_limited_repo_read_is_not_a_missing_metadata_permission() {
         .await;
     assert_eq!(check.missing.len(), 1, "{check:?}");
 }
+
+#[tokio::test]
+async fn read_probe_404_on_a_visible_repo_is_never_granted() {
+    // The repository is visible, but the pulls list answers 404 (GitHub's answer to a
+    // fine-grained token without Pull requests: read on a private repo) and the deployments
+    // list 422: neither permission counts as granted.
+    let stub = GithubStub::start().await;
+    readable(&stub);
+    stub.get(
+        "/repos/acme/web/pulls?per_page=1",
+        vec![StubResponse::json(404, json!({ "message": "Not Found" }))],
+    );
+    stub.get(
+        "/repos/acme/web/deployments?per_page=1",
+        vec![StubResponse::json(
+            422,
+            json!({ "message": "Unprocessable" }),
+        )],
+    );
+    let check = TokenVerifier::new(stub.url.clone())
+        .check(&token(), "acme/web", TokenPurpose::Read)
+        .await;
+    assert!(check.visible);
+    assert!(check.missing.is_empty(), "{check:?}");
+    assert_eq!(
+        check.unverified,
+        vec![
+            "Pull requests: read".to_string(),
+            "Deployments: read".to_string()
+        ]
+    );
+    assert_eq!(check.error, None);
+}
+
+#[tokio::test]
+async fn only_a_success_answer_grants_a_read() {
+    // 401 and 5xx end the check as incomplete; none of them grants the permission.
+    for (status, want) in [(401, "GitHub rejected the token"), (502, "HTTP 502")] {
+        let stub = GithubStub::start().await;
+        readable(&stub);
+        stub.get(
+            "/repos/acme/web/commits?per_page=1",
+            vec![StubResponse::json(status, json!({ "message": "x" }))],
+        );
+        let check = TokenVerifier::new(stub.url.clone())
+            .check(&token(), "acme/web", TokenPurpose::Read)
+            .await;
+        assert_eq!(check.error.as_deref(), Some(want), "{check:?}");
+        assert!(check.missing.is_empty() && check.unverified.is_empty());
+    }
+}

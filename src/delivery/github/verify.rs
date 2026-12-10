@@ -29,8 +29,10 @@ pub struct RepoCheck {
     pub missing: Vec<String>,
     /// Why the check could not finish (not visible, transport failure), never a URL.
     pub error: Option<String>,
-    /// Write permissions GitHub neither refused nor confirmed (a write probe answered 404 or
-    /// 422): the first real write shows whether the token has them.
+    /// Permissions GitHub neither refused nor confirmed: a write probe on PR #0 answered 404
+    /// or 422, or a read probe answered 404 or 422 although the repository is visible (GitHub
+    /// answers 404 for a private resource a fine-grained token may not read, so a read 404
+    /// likely means the permission is missing). Never counted as granted.
     #[serde(default)]
     pub unverified: Vec<String>,
 }
@@ -150,10 +152,10 @@ impl TokenVerifier {
         match sent {
             Err(e) => Outcome::Failed(e),
             Ok((status, headers, _)) => match status {
+                // Only a 2xx, or 409 (an empty repository's commits, a merge conflict: the
+                // permission check passed), counts as granted.
                 200..=299 | 409 => Outcome::Allowed,
-                422 if p.method == reqwest::Method::GET => Outcome::Allowed,
-                422 => Outcome::NotFound,
-                404 => Outcome::NotFound,
+                404 | 422 => Outcome::NotFound,
                 401 => Outcome::Failed("GitHub rejected the token".into()),
                 403 => {
                     let named = headers
@@ -272,10 +274,15 @@ impl TokenVerifier {
         for p in &probes {
             match self.probe(token, p).await {
                 Outcome::Allowed => {}
-                // A read probe that finds nothing still passed the permission check; a
-                // write probe on PR #0 proves nothing either way.
-                Outcome::NotFound if p.method == reqwest::Method::GET => {}
-                Outcome::NotFound => check.unverified.push(describe(p.permission)),
+                // The repository is visible, so a read probe's 404 (or 422) likely means the
+                // permission is missing; a write probe on PR #0 proves nothing either way.
+                // Neither is granted.
+                Outcome::NotFound => {
+                    let what = describe(p.permission);
+                    if !check.unverified.contains(&what) {
+                        check.unverified.push(what);
+                    }
+                }
                 Outcome::Refused(what) => {
                     if !check.missing.contains(&what) {
                         check.missing.push(what);

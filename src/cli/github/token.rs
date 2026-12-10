@@ -102,6 +102,31 @@ fn check_line(c: &RepoCheck) -> (Level, String) {
     if let Some(e) = &c.error {
         parts.push(format!("check incomplete ({e})"));
     }
+    // A read probe's 404 on a visible repository: the token likely lacks that permission.
+    let reads: Vec<&String> = c
+        .unverified
+        .iter()
+        .filter(|u| u.ends_with(": read"))
+        .collect();
+    if !reads.is_empty() {
+        parts.push(format!(
+            "{} likely missing (GitHub answered 404)",
+            reads
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let c = &RepoCheck {
+        unverified: c
+            .unverified
+            .iter()
+            .filter(|u| !u.ends_with(": read"))
+            .cloned()
+            .collect(),
+        ..c.clone()
+    };
     if !c.unverified.is_empty() && parts.is_empty() {
         return (
             Level::Info,
