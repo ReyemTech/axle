@@ -15,6 +15,7 @@ use super::compare::{
     SETTLED_FOLLOW, SHADOW_WINDOW, engine_reopen_side, engine_side, old_completed_at,
     old_reopen_side, old_side, split_lifecycle, verdict,
 };
+use super::decide::auto_complete::stack_landing;
 use super::decide::marks::{CAP_REACHED, PATCH_HASH, REVIEWED_COMMITS, REVIEWED_HEAD};
 use super::decide::{
     DeliveryContext, Extensions, MAX_PARENTS, REVIEW_REQUEST_TIMEOUT, RuleContext, RuleId,
@@ -97,6 +98,24 @@ pub fn virtual_marks(key: &PrKey, pr: &TaskPr, now: time::OffsetDateTime) -> Vec
         });
     }
     out
+}
+
+/// The merge commit the old poller's merged completion names: the stack's landing on the
+/// default branch (legacy `complete_on_merge` recorded the commit `stack_merge` landed with,
+/// which the task's Merged stage holds), not a follower's own merge into its parent's
+/// branch. The Merged stage's recorded commit, else `landing`, else the PR's own.
+pub fn landing_evidence(
+    stages: &[crate::domain::TaskStageRow],
+    landing: Option<String>,
+    own: Option<&str>,
+) -> Option<String> {
+    stages
+        .iter()
+        .find(|r| r.stage == crate::domain::DeliveryStage::Merged)
+        .and_then(|r| r.detail.as_ref())
+        .and_then(|d| d["sha"].as_str().map(str::to_string))
+        .or(landing)
+        .or(own.map(str::to_string))
 }
 
 /// The review-cap comment on `s`'s PR, as the comparator's `CAP_COMMENT` evidence entry.
@@ -388,6 +407,11 @@ impl RulePass {
 
         let mut notes = self.system_notes(f.task.id).await?;
         notes.extend(cap_comment(&snap, &*self.reviewer));
+        let merged_sha = landing_evidence(
+            &stages,
+            stack_landing(&snap, &parents, &stack).and_then(|l| l.sha),
+            snap.change.merge_commit_sha.as_deref(),
+        );
         for rule in self.registry.rules().iter().map(|r| RuleId(r.id())) {
             let rows = self
                 .store
@@ -412,7 +436,7 @@ impl RulePass {
                 notes: &notes,
                 events: &events,
                 stages: &stages,
-                merge_sha: snap.change.merge_commit_sha.as_deref(),
+                merge_sha: merged_sha.as_deref(),
                 since: now,
             };
             self.compare(&key, task_id, rule, rows, &ev, None, now, report)
@@ -595,6 +619,7 @@ impl RulePass {
             }
             let events = self.store.task_events(task_id).await?;
             let stages = self.store.task_stages(task_id).await?;
+            let merged_sha = landing_evidence(&stages, None, pr.merge_commit_sha.as_deref());
             let ev = OldEvidence {
                 repo: &pr.repo,
                 number: key.number,
@@ -603,7 +628,7 @@ impl RulePass {
                 notes: &notes,
                 events: &events,
                 stages: &stages,
-                merge_sha: pr.merge_commit_sha.as_deref(),
+                merge_sha: merged_sha.as_deref(),
                 since: now,
             };
             self.compare(&key, task, rule, rows, &ev, Some(&diffs), now, report)
@@ -628,5 +653,39 @@ impl RulePass {
                 })
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod landing_evidence_tests {
+    use super::landing_evidence;
+    use crate::domain::{DeliveryStage, TaskId, TaskStageRow};
+
+    #[test]
+    fn merged_evidence_names_the_stack_landing_not_the_followers_own_merge() {
+        // A follower merged into its parent's branch as c0ffee01; the stack landed on main as
+        // 1a2d1a2d. The old poller's merged completion names 1a2d1a2d.
+        assert_eq!(
+            landing_evidence(&[], Some("1a2d1a2d".into()), Some("c0ffee01")).as_deref(),
+            Some("1a2d1a2d")
+        );
+        // The Merged stage's recorded commit wins (it is what the poller completed with).
+        let merged = TaskStageRow {
+            task_id: TaskId::new(),
+            stage: DeliveryStage::Merged,
+            reached_at: time::macros::datetime!(2026-12-09 10:00 UTC),
+            implied: false,
+            signal_id: None,
+            detail: Some(serde_json::json!({ "sha": "5ta6e000" })),
+        };
+        assert_eq!(
+            landing_evidence(&[merged], Some("1a2d1a2d".into()), Some("c0ffee01")).as_deref(),
+            Some("5ta6e000")
+        );
+        // Nothing else known: the PR's own merge.
+        assert_eq!(
+            landing_evidence(&[], None, Some("c0ffee01")).as_deref(),
+            Some("c0ffee01")
+        );
     }
 }
