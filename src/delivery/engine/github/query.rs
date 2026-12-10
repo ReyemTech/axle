@@ -23,7 +23,7 @@ macro_rules! fragment {
     "contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ",
     "... on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } } ",
     "... on StatusContext { context state targetUrl } } } } } } } ",
-    "latestReviews(first: 50) { nodes { author { __typename login } authorAssociation state submittedAt commit { oid } } } ",
+    "latestReviews(first: 50) { nodes { author { __typename login } authorAssociation state submittedAt commit { oid } comments { totalCount } } } ",
     "reviewThreads(first: 50) { totalCount nodes { isResolved isOutdated path line ",
     "comments(first: 1) { nodes { id author { __typename login } body createdAt url } } } } ",
     "comments(last: 50) { totalCount nodes { id author { __typename login } body createdAt url } } ",
@@ -294,6 +294,15 @@ pub(crate) struct GqlReview {
     pub state: String,
     pub submitted_at: Option<String>,
     pub commit: Option<GqlOid>,
+    #[serde(default)]
+    pub comments: Option<GqlTotal>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlTotal {
+    #[serde(default)]
+    pub total_count: i64,
 }
 
 #[derive(Debug, Deserialize)]

@@ -209,6 +209,7 @@ pub(crate) fn to_snapshot(
                     verdict,
                     head_sha: r.commit.as_ref().map(|c| c.oid.clone()),
                     submitted_at: parse_time(r.submitted_at.as_deref()),
+                    comments: r.comments.as_ref().map(|c| c.total_count),
                 })
             })
             .collect(),
@@ -444,6 +445,17 @@ mod tests {
             COMMENT_BODY_MAX
         );
         assert!(s.conversation.comments[0].author.as_ref().unwrap().bot);
+    }
+
+    #[test]
+    fn reviews_carry_comment_counts() {
+        let p = pr(json!({"latestReviews": {"nodes": [
+            {"author": {"__typename": "Bot", "login": "codex"}, "state": "COMMENTED",
+             "commit": {"oid": "aaa"}, "comments": {"totalCount": 2}},
+            {"author": {"__typename": "User", "login": "r"}, "state": "APPROVED"}]}}));
+        let items = snap(&p).reviews.items;
+        assert_eq!(items[0].comments, Some(2));
+        assert_eq!(items[1].comments, None);
     }
 
     #[test]
