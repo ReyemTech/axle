@@ -75,27 +75,10 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
         return Some(format!("the review cap was reached on PR #{n}"));
     }
     let rounds = ctx.reviewer.rounds(s);
-    // A request is answered only by a round on this head after it (as the legacy
-    // `requested_head` + `codex_reviewed(head)`): a late review of an earlier head does not
-    // answer a request made for this one.
-    let on_head = |sha: &str| {
-        let sha = sha.to_ascii_lowercase();
-        !sha.is_empty() && head.to_ascii_lowercase().starts_with(&sha)
-    };
-    // A review carried forward to this head (a rebase-only push after a reviewed head)
-    // answers too: the request was for the patch it carries.
-    let carried = marks.iter().any(|m| {
-        m.detail
-            .get(REVIEWED_HEAD)
-            .and_then(|v| v.as_str())
-            .is_some_and(|h| h.eq_ignore_ascii_case(head))
-    });
-    let answered = |t: OffsetDateTime| {
-        carried
-            || rounds
-                .iter()
-                .any(|r| on_head(&r.sha) && r.at.is_none_or(|a| a > t))
-    };
+    // A request is answered by a round on this head after it, or by a review carried to
+    // this head after it (`request_answered`): a late review of an earlier head does not
+    // answer a request made for this one, nor does a carry made before the request.
+    let answered = |t: OffsetDateTime| super::request_answered(t, head, &rounds, marks);
     let pending = s
         .conversation
         .comments
@@ -112,6 +95,13 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
     if pending {
         return Some(format!("a review request on PR #{n} is not answered yet"));
     }
+    // A review carried forward to this head (a rebase-only push after a reviewed head).
+    let carried = marks.iter().any(|m| {
+        m.detail
+            .get(REVIEWED_HEAD)
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| h.eq_ignore_ascii_case(head))
+    });
     let author = s.change.author.as_ref().map(|a| a.login.as_str());
     let by_review = s.reviews.items.iter().any(|r| {
         matches!(r.verdict, Verdict::Approved | Verdict::Commented)
@@ -613,7 +603,7 @@ mod tests {
             bool,
             Option<&'a str>,
         );
-        let cases: [Case; 4] = [
+        let cases: [Case; 5] = [
             (
                 "request on A answered, then a rebase-only push to B",
                 Some(1),
@@ -636,6 +626,13 @@ mod tests {
                 None,
             ),
             ("no request, B carries the review", None, None, true, None),
+            (
+                "A's review carried to B, then a new request on B",
+                Some(5),
+                Some(("0ld00000", 2)),
+                true,
+                pending,
+            ),
         ];
         for (case, req, round, carry, want) in cases {
             let mut s = clean();

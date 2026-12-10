@@ -366,6 +366,54 @@ pub mod marks {
     /// The review cap was reached on the PR (the old poller's `cap_reached`, persisted even
     /// when no cap comment could be posted): `{"cap_reached": true}`.
     pub const CAP_REACHED: &str = "cap_reached";
+    /// When a review was carried forward to `reviewed_head` (RFC 3339), on a carried-review
+    /// mark that knows it.
+    pub const CARRIED_AT: &str = "carried_at";
+}
+
+/// Whether a review request made at `asked` is answered on `head`: a reviewer round on
+/// `head` at or after it, or a review carried forward to `head` at or after it (a carry made
+/// before the request does not answer it). A request on an earlier head that was answered
+/// there is closed when `head` carries that review: the carry comes after that round. A
+/// carried-review mark that does not know when it was made (the old poller's) is taken as
+/// made at the reviewer's latest round, the earliest it can have been.
+pub fn request_answered(
+    asked: time::OffsetDateTime,
+    head: &str,
+    rounds: &[crate::delivery::engine::review::ReviewRound],
+    marks: &[EngineMark],
+) -> bool {
+    let head_lc = head.to_ascii_lowercase();
+    let on_head = |sha: &str| {
+        let sha = sha.to_ascii_lowercase();
+        !sha.is_empty() && head_lc.starts_with(&sha)
+    };
+    if rounds
+        .iter()
+        .any(|r| on_head(&r.sha) && r.at.is_none_or(|a| a >= asked))
+    {
+        return true;
+    }
+    let latest_round = rounds.iter().filter_map(|r| r.at).max();
+    marks
+        .iter()
+        .filter(|m| {
+            m.detail
+                .get(marks::REVIEWED_HEAD)
+                .and_then(|v| v.as_str())
+                .is_some_and(|h| h.eq_ignore_ascii_case(head))
+        })
+        .filter_map(|m| {
+            m.detail
+                .get(marks::CARRIED_AT)
+                .and_then(|v| v.as_str())
+                .and_then(|t| {
+                    time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339)
+                        .ok()
+                })
+                .or(latest_round)
+        })
+        .any(|carried| carried >= asked)
 }
 
 /// The first 7 characters of a SHA.
