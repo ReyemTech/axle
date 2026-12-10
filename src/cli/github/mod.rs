@@ -148,8 +148,21 @@ impl OwnerClient {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, ClientError> {
+        self.send_with(method, path, body, None).await
+    }
+
+    async fn send_with(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Value, ClientError> {
         let url = format!("{}{path}", self.base);
         let mut req = self.http.request(method, &url);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
         req = match &self.cred {
             Credential::Grant(g) => req.bearer_auth(g),
             Credential::Secret(s) => req.header(crate::http::admin::SECRET_HEADER, s),
@@ -169,6 +182,17 @@ impl OwnerClient {
         } else {
             Err(server_error(status, &body))
         }
+    }
+
+    /// `post`, waiting up to `timeout` instead of the client's default.
+    pub async fn post_waiting(
+        &self,
+        path: &str,
+        body: &Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, ClientError> {
+        self.send_with(reqwest::Method::POST, path, Some(body), Some(timeout))
+            .await
     }
 
     pub async fn get(&self, path: &str) -> Result<Value, ClientError> {

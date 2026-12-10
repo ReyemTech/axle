@@ -173,9 +173,10 @@ pub async fn token(env: &mut GithubEnv<'_>, args: TokenArgs) -> Result<TokenOutc
     }
     let spinner = f.spinner("Checking the token on each project repository");
     let answer = client
-        .post(
+        .post_waiting(
             "/v1/admin/github/tokens",
             &json!({ "purpose": which, "token": token, "dry_run": args.print }),
+            token_check_wait(info.check_repos),
         )
         .await;
     let answer = match answer {
@@ -237,4 +238,40 @@ pub async fn token(env: &mut GithubEnv<'_>, args: TokenArgs) -> Result<TokenOutc
         restart,
         repos: check.repos,
     })
+}
+
+/// How long `axl github token` waits for the server's check: the server reads
+/// `CHECK_CONCURRENCY` repositories at a time, each with up to six sequential requests of up
+/// to `REQUEST_TIMEOUT`, plus a minute of margin; at least the client's usual minute, at most
+/// half an hour.
+pub(crate) fn token_check_wait(repos: usize) -> std::time::Duration {
+    use crate::delivery::github::client::REQUEST_TIMEOUT;
+    use crate::service::forge_credentials::CHECK_CONCURRENCY;
+    const PROBES_PER_REPO: u32 = 6;
+    const MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
+    const CAP: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+    let batches = u32::try_from(repos.div_ceil(CHECK_CONCURRENCY)).unwrap_or(u32::MAX);
+    REQUEST_TIMEOUT
+        .saturating_mul(PROBES_PER_REPO.saturating_mul(batches))
+        .saturating_add(MARGIN)
+        .clamp(std::time::Duration::from_secs(60), CAP)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::token_check_wait;
+
+    #[test]
+    fn token_check_wait_grows_with_the_repos() {
+        // No repos, or one batch: the usual minute is enough (2 min 60 s at worst).
+        assert_eq!(token_check_wait(0), Duration::from_secs(60));
+        assert_eq!(token_check_wait(4), Duration::from_secs(6 * 20 + 60));
+        // Nine slow repos are three batches of four: 3 × 6 × 20 s, plus the margin, which
+        // the old fixed minute cut short.
+        assert_eq!(token_check_wait(9), Duration::from_secs(3 * 6 * 20 + 60));
+        // Bounded.
+        assert_eq!(token_check_wait(10_000), Duration::from_secs(30 * 60));
+    }
 }

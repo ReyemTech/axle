@@ -61,6 +61,10 @@ pub struct GithubInfo {
     pub binding: Option<String>,
     /// Why the App could not be read (a stored App under another key, …).
     pub app_error: Option<String>,
+    /// How many project repositories a token check reads (`GET /v1/admin/github` fills it;
+    /// the CLI sizes its wait for `POST /v1/admin/github/tokens` from it).
+    #[serde(default)]
+    pub check_repos: usize,
 }
 
 /// A stored credential as an answer shows it: no secret, no sealed value.
@@ -191,6 +195,7 @@ pub async fn info(
         app: None,
         binding: None,
         app_error: None,
+        check_repos: 0,
     };
     let Some(resolver) = resolver else {
         return out;

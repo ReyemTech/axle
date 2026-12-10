@@ -259,6 +259,8 @@ async fn store_without_key_is_409() {
     let (status, info) = s.owner("GET", "/v1/admin/github", None).await;
     assert_eq!(status, 200);
     assert_eq!(info["secret_key"], false);
+    // The CLI sizes its wait for a token check from the repos the check reads.
+    assert_eq!(info["check_repos"], 1);
     // The status still lists the repos, each without a credential.
     let (status, st) = s.owner("GET", "/v1/admin/github/status", None).await;
     assert_eq!(status, 200, "{st}");

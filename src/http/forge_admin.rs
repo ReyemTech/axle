@@ -141,12 +141,16 @@ fn restart_needed(state: &AppState, writes: bool) -> bool {
 }
 
 async fn info(State(state): State<AppState>) -> Response {
-    let info = forge_status::info(
+    let mut info = forge_status::info(
         state.credentials.as_deref(),
         &state.config,
         source_on(&state),
     )
     .await;
+    info.check_repos = match forge_status::project_repos(&*state.store).await {
+        Ok(r) => r.len(),
+        Err(e) => return super::ApiError::internal(e).into_response(),
+    };
     Json(info).into_response()
 }
 
