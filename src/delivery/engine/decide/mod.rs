@@ -363,6 +363,9 @@ pub mod marks {
     /// A request Axle sent: `{"requested_head", "at"}` (RFC 3339).
     pub const REQUESTED_HEAD: &str = "requested_head";
     pub const AT: &str = "at";
+    /// The review cap was reached on the PR (the old poller's `cap_reached`, persisted even
+    /// when no cap comment could be posted): `{"cap_reached": true}`.
+    pub const CAP_REACHED: &str = "cap_reached";
 }
 
 /// The first 7 characters of a SHA.

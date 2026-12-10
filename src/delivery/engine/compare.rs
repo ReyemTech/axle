@@ -92,6 +92,11 @@ pub struct OldEvidence<'a> {
     pub since: OffsetDateTime,
 }
 
+/// The subject of the evidence entry the rule pass adds for the review-cap comment on the
+/// PR (when it was posted): `cap_noted` is one flag per PR, so the comment's time is what
+/// ties the cap to the head being compared. Not a real note's subject (it starts with NUL).
+pub const CAP_COMMENT: &str = "\u{0}review cap comment";
+
 /// What the old poller did for one (PR, head, rule).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OldSide {
@@ -223,8 +228,17 @@ pub fn old_side(rule: RuleId, ev: &OldEvidence) -> Option<OldSide> {
                     Some("note_review_wanted"),
                     format!("told the owner a round is needed on head {short}"),
                 )
-            } else if marks.cap_noted {
-                (Some("note_review_cap"), "posted the review-cap note".into())
+            } else if marks.cap_noted
+                && let Some(at) = notes
+                    .iter()
+                    .filter(|n| n.subject == CAP_COMMENT && n.at >= since)
+                    .map(|n| n.at)
+                    .min()
+            {
+                (
+                    Some("note_review_cap"),
+                    format!("posted the review-cap note at {}", when(at)),
+                )
             } else {
                 (
                     None,
@@ -1052,5 +1066,25 @@ mod tests {
         ev.repo = "acme/API";
         assert!(old_side(RuleId::CONFLICT_NOTE, &ev).unwrap().acted);
         assert!(old_reopen_side(&ev, None).acted);
+    }
+
+    #[test]
+    fn cap_note_counts_only_for_the_head_it_was_posted_on() {
+        // The cap was noted (one flag per PR) with a comment at T0, on an earlier head; for a
+        // head first seen an hour later it is not this head's action.
+        let marks = ReviewMarks {
+            cap_noted: true,
+            ..ReviewMarks::default()
+        };
+        let cap = [NoteSeen {
+            subject: CAP_COMMENT.into(),
+            body: String::new(),
+            at: T0,
+        }];
+        let later = T0 + time::Duration::hours(1);
+        let o = old(RuleId::REVIEW_ROUND, &marks, &cap, later - SHADOW_WINDOW).unwrap();
+        assert_eq!(o.kind, None, "{o:?}");
+        let o = old(RuleId::REVIEW_ROUND, &marks, &cap, T0 - SHADOW_WINDOW).unwrap();
+        assert_eq!(o.kind, Some("note_review_cap"));
     }
 }

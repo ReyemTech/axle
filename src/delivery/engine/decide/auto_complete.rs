@@ -18,7 +18,7 @@
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::marks::REVIEWED_HEAD;
+use super::marks::{CAP_REACHED, REVIEWED_HEAD};
 use super::{Action, ActionKind, Decision, RuleContext, RuleId, StackMember, short};
 use crate::delivery::engine::model::{CheckRollup, CrState, MergeState, PrSnapshot, Verdict};
 use crate::domain::{DeliveryStage, TaskStatus};
@@ -62,10 +62,15 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
     if open > 0 {
         return Some(format!("PR #{n} has {open} unresolved review thread(s)"));
     }
+    // The cap comment, or the cap recorded without one (no write credential, or its post
+    // failed): either stops the PR from counting as clean.
     if s.conversation
         .comments
         .iter()
         .any(|c| ctx.reviewer.is_cap_note(&c.body))
+        || marks
+            .iter()
+            .any(|m| m.detail.get(CAP_REACHED) == Some(&serde_json::json!(true)))
     {
         return Some(format!("the review cap was reached on PR #{n}"));
     }
@@ -75,10 +80,12 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
         .conversation
         .comments
         .iter()
+        // Any author but the reviewer itself, as `review_round` reads it: Axle's request
+        // posted by the GitHub App (a bot) is pending too.
         .filter(|c| {
             !c.author
                 .as_ref()
-                .is_some_and(|a| a.bot || ctx.reviewer.is_reviewer(a))
+                .is_some_and(|a| ctx.reviewer.is_reviewer(a))
         })
         .filter(|c| ctx.reviewer.is_request(&c.body))
         .any(|c| match last {
@@ -537,6 +544,45 @@ mod tests {
             Decision::Act(a) => a,
             other => panic!("expected an action, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_recorded_cap_without_a_comment_is_not_clean() {
+        // The old poller recorded the cap but could not post its comment (no write
+        // credential, or the post failed): the PR is not clean.
+        let cap = EngineMark {
+            key: crate::store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 7,
+            },
+            head_sha: "aaaaaaaa1".into(),
+            rule: "review_round".into(),
+            detail: serde_json::json!({ CAP_REACHED: true }),
+            created_at: NOW,
+        };
+        assert_eq!(
+            unclean(&clean(), &[cap], &ctx(TaskStatus::Claimed)).as_deref(),
+            Some("the review cap was reached on PR #7")
+        );
+    }
+
+    #[test]
+    fn a_request_posted_by_the_app_is_pending() {
+        // Axle's `@codex review`, posted by the GitHub App (a bot account), is not answered
+        // yet: the PR is not clean.
+        let mut s = clean();
+        s.conversation.comments.push(comment(
+            "c1",
+            person("axle-app[bot]", true),
+            "@codex review",
+            datetime!(2026-12-09 10:05 UTC),
+        ));
+        assert_eq!(
+            unclean(&s, &[], &ctx(TaskStatus::Claimed)).as_deref(),
+            Some("a review request on PR #7 is not answered yet")
+        );
     }
 
     #[test]

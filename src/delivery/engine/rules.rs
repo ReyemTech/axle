@@ -11,11 +11,11 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::compare::{
-    AUTO_COMPLETE_REOPEN, EngineSide, NO_LEGACY, NoteSeen, OldEvidence, OldSide, SETTLED_FOLLOW,
-    SHADOW_WINDOW, engine_reopen_side, engine_side, old_completed_at, old_reopen_side, old_side,
-    split_lifecycle, verdict,
+    AUTO_COMPLETE_REOPEN, CAP_COMMENT, EngineSide, NO_LEGACY, NoteSeen, OldEvidence, OldSide,
+    SETTLED_FOLLOW, SHADOW_WINDOW, engine_reopen_side, engine_side, old_completed_at,
+    old_reopen_side, old_side, split_lifecycle, verdict,
 };
-use super::decide::marks::{PATCH_HASH, REVIEWED_COMMITS, REVIEWED_HEAD};
+use super::decide::marks::{CAP_REACHED, PATCH_HASH, REVIEWED_COMMITS, REVIEWED_HEAD};
 use super::decide::{
     DeliveryContext, Extensions, MAX_PARENTS, REVIEW_REQUEST_TIMEOUT, RuleContext, RuleId,
     StackMember, TaskLink, decide, no_extensions,
@@ -62,8 +62,9 @@ pub struct RulePass {
 }
 
 /// The old poller's review marks on `pr` as in-memory engine marks: the commits Codex
-/// reviewed and the reviewed head's patch hash (the facts DE 7 backfills). Its request marks
-/// are left out: the engine proves a pending request from the snapshot.
+/// reviewed, the reviewed head's patch hash (the facts DE 7 backfills) and whether the review
+/// cap was reached. Its request marks are left out: the engine proves a pending request from
+/// the snapshot.
 pub fn virtual_marks(key: &PrKey, pr: &TaskPr, now: time::OffsetDateTime) -> Vec<EngineMark> {
     let marks = &pr.review_marks;
     let mut out = Vec::new();
@@ -86,7 +87,31 @@ pub fn virtual_marks(key: &PrKey, pr: &TaskPr, now: time::OffsetDateTime) -> Vec
             created_at: now,
         });
     }
+    if marks.cap_reached {
+        out.push(EngineMark {
+            key: key.clone(),
+            head_sha: head,
+            rule: "review_round".into(),
+            detail: json!({ CAP_REACHED: true }),
+            created_at: now,
+        });
+    }
     out
+}
+
+/// The review-cap comment on `s`'s PR, as the comparator's `CAP_COMMENT` evidence entry.
+fn cap_comment(s: &PrSnapshot, reviewer: &dyn ReviewService) -> Option<NoteSeen> {
+    s.conversation
+        .comments
+        .iter()
+        .filter(|c| reviewer.is_cap_note(&c.body))
+        .map(|c| c.created_at)
+        .min()
+        .map(|at| NoteSeen {
+            subject: CAP_COMMENT.to_string(),
+            body: String::new(),
+            at,
+        })
 }
 
 impl RulePass {
@@ -361,7 +386,8 @@ impl RulePass {
         report.prs += 1;
         report.decisions += decisions.len();
 
-        let notes = self.system_notes(f.task.id).await?;
+        let mut notes = self.system_notes(f.task.id).await?;
+        notes.extend(cap_comment(&snap, &*self.reviewer));
         for rule in self.registry.rules().iter().map(|r| RuleId(r.id())) {
             let rows = self
                 .store
@@ -558,7 +584,15 @@ impl RulePass {
             else {
                 continue;
             };
-            let notes = self.system_notes(task_id).await?;
+            let mut notes = self.system_notes(task_id).await?;
+            if let Some(snap) = self
+                .store
+                .pr_snapshot(&key)
+                .await?
+                .and_then(|s| PrSnapshot::from_stored(&s).ok())
+            {
+                notes.extend(cap_comment(&snap, &*self.reviewer));
+            }
             let events = self.store.task_events(task_id).await?;
             let stages = self.store.task_stages(task_id).await?;
             let ev = OldEvidence {
