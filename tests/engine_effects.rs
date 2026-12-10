@@ -454,32 +454,16 @@ async fn store_snapshot(f: &Fx, snap: &PrSnapshot) {
         .unwrap();
 }
 
-/// A live rule pass with `rules` on the engine, performing through the delivery service.
-async fn live_pass(f: &Fx, rules: &[&str]) -> axle::delivery::engine::rules::RulePass {
-    use axle::delivery::engine::owners::Cutover;
+/// A live rule pass (every built-in rule acts), performing through the delivery service.
+fn live_pass(f: &Fx) -> axle::delivery::engine::rules::RulePass {
     use axle::delivery::engine::review::Codex;
     use axle::delivery::engine::rules::RulePass;
-    let map: serde_json::Map<String, serde_json::Value> = rules
-        .iter()
-        .map(|r| (r.to_string(), serde_json::json!("engine")))
-        .collect();
-    axle::service::settings::set(
-        &*f.store,
-        f.clock.now(),
-        axle::settings::SettingScope::Project(f.task().await.project_id),
-        "delivery.engine_rules",
-        &serde_json::Value::Object(map),
-    )
-    .await
-    .unwrap();
-    let cutover = Arc::new(Cutover::new(false));
-    cutover.set_engine_running(true);
     let performer = Arc::new(ServicePerformer::new(
         f.delivery.clone(),
         None,
         Arc::new(ActionHandlers::new()),
     ));
-    let log: axle::delivery::github::poller::LogSink = Arc::new(|_| {});
+    let log: axle::delivery::engine::log::LogSink = Arc::new(|_| {});
     RulePass::new(
         f.store.clone(),
         f.clock.clone(),
@@ -488,7 +472,7 @@ async fn live_pass(f: &Fx, rules: &[&str]) -> axle::delivery::engine::rules::Rul
         Arc::new(Codex),
         log,
     )
-    .with_live(cutover, performer, Duration::ZERO)
+    .with_live(performer)
 }
 
 /// PR #9 open at `head`, CI passing, approved on `head` by a reviewer.
@@ -535,7 +519,7 @@ store_matrix!(
     engine_clean_completion_waits_for_the_rows_head,
     |store: Arc<dyn Store>| async move {
         let f = fx(store).await;
-        let pass = live_pass(&f, &["auto_complete"]).await;
+        let pass = live_pass(&f);
         // The engine's snapshot still shows head A clean; the poller already saw a push to B.
         store_snapshot(&f, &clean_at("aaaaaaaa1")).await;
         row_at(&f, "bbbbbbbb2").await;
@@ -576,8 +560,8 @@ store_matrix!(
     }
 );
 
-/// The engine's snapshot of PR #9, merged into main at `abc123`, with release v1.2.0
-/// containing it.
+/// The engine's snapshot of PR #9, merged into main at `abc123`, with release v1.2.0 and
+/// a successful deployment to production containing it.
 fn merged_released() -> PrSnapshot {
     let mut s = snapshot();
     s.change = serde_json::from_value(serde_json::json!({
@@ -596,7 +580,9 @@ fn merged_released() -> PrSnapshot {
             "releases": [{"id": "release:1", "tag": "v1.2.0", "draft": false,
                           "prerelease": false, "published_at": "2026-12-09T08:58:00Z",
                           "contains": true}],
-            "deployments": null
+            "deployments": [{"id": "deployment:1", "environment": "production",
+                             "sha": "abc123", "created_at": "2026-12-09T08:59:00Z",
+                             "state": "success", "url": null, "contains": true}]
         }))
         .unwrap(),
     );
@@ -606,6 +592,7 @@ fn merged_released() -> PrSnapshot {
 store_matrix!(
     engine_pass_finishes_a_stage_send_whose_signal_failed,
     |store: Arc<dyn Store>| async move {
+        use axle::domain::{DeliverySignal, SignalKind, SignalOutcome};
         use axle::store::SendState;
         use common::pausing_store::PausingStore;
         let ps = PausingStore::new(store);
@@ -620,7 +607,7 @@ store_matrix!(
         d.release_source = axle::domain::ReleaseSource::GithubReleases;
         f.store.set_project_delivery(&d, None, None).await.unwrap();
         store_snapshot(&f, &merged_released()).await;
-        let signals = |pick: fn(&axle::domain::DeliverySignal) -> bool| {
+        let signals = |pick: fn(&DeliverySignal) -> bool| {
             let store = f.store.clone();
             async move {
                 store
@@ -636,48 +623,132 @@ store_matrix!(
             let store = f.store.clone();
             async move { store.engine_send(&key).await.unwrap().expect("a send row") }
         };
+        let reached = |stage: DeliveryStage| {
+            let store = f.store.clone();
+            async move {
+                store
+                    .task_stages(t.id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.stage == stage)
+            }
+        };
         let merged_key = format!("stage_merged:{}", t.id.as_uuid());
         let released_key = format!("release_stage:{}@release:1", t.id.as_uuid());
+        let merged =
+            |s: &DeliverySignal| s.sha.as_deref() == Some("abc123") && s.kind == SignalKind::Merged;
+        let released = |s: &DeliverySignal| {
+            s.kind == SignalKind::Released && s.outcome == SignalOutcome::Applied
+        };
+        let pass = live_pass(&f);
 
         // Merged: the pass moves the stage, the signal write fails.
-        let pass = live_pass(&f, &["stage_merged"]).await;
         ps.fail_once("insert_signal");
         pass.run().await;
-        let stages = f.store.task_stages(f.task).await.unwrap();
-        assert!(stages.iter().any(|r| r.stage == DeliveryStage::Merged));
-        assert_eq!(signals(|s| s.sha.as_deref() == Some("abc123")).await, 0);
+        assert!(reached(DeliveryStage::Merged).await);
+        assert_eq!(signals(merged).await, 0);
         assert_eq!(send(merged_key.clone()).await.state, SendState::Failed);
         // The next pass sees Merged reached, yet replays the unfinished send: the signal is
-        // written and the send finished.
+        // written and the send finished. Released moves in the same pass, and its signal's
+        // settle fails.
         f.clock.advance(Duration::minutes(2));
-        pass.run().await;
-        assert_eq!(signals(|s| s.sha.as_deref() == Some("abc123")).await, 1);
-        assert_ne!(send(merged_key.clone()).await.state, SendState::Failed);
-
-        // Released goes through the signal service (its version records the task): the stage
-        // moves, then settling the claimed signal fails; the next pass, with Released
-        // reached, replays the unfinished send and settles it.
-        let released = |s: &axle::domain::DeliverySignal| {
-            s.version.as_deref() == Some("v1.2.0")
-                && s.outcome == axle::domain::SignalOutcome::Applied
-        };
-        let pass = live_pass(&f, &["stage_merged", "release_stage"]).await;
-        f.clock.advance(Duration::minutes(1));
         ps.fail_once("settle_signal");
         pass.run().await;
-        let stages = f.store.task_stages(f.task).await.unwrap();
-        assert!(stages.iter().any(|r| r.stage == DeliveryStage::Released));
+        assert_eq!(signals(merged).await, 1);
+        assert_ne!(send(merged_key.clone()).await.state, SendState::Failed);
+        assert!(reached(DeliveryStage::Released).await);
         assert_eq!(signals(released).await, 0);
         assert_eq!(send(released_key.clone()).await.state, SendState::Failed);
+        // Released is reached: the replay settles the signal through the signal service.
         f.clock.advance(Duration::minutes(2));
         pass.run().await;
         assert_eq!(signals(released).await, 1);
         let finished = send(released_key.clone()).await;
         assert_ne!(finished.state, SendState::Failed, "{finished:?}");
+
         // Later passes write nothing more.
         f.clock.advance(Duration::minutes(5));
         pass.run().await;
-        assert_eq!(signals(|s| s.sha.as_deref() == Some("abc123")).await, 1);
+        assert_eq!(signals(merged).await, 1);
         assert_eq!(signals(released).await, 1);
+    }
+);
+
+store_matrix!(
+    engine_pass_finishes_a_deploy_send_whose_signal_failed,
+    |store: Arc<dyn Store>| async move {
+        use axle::domain::{DeliverySignal, SignalKind, SignalOutcome};
+        use axle::store::SendState;
+        use common::pausing_store::PausingStore;
+        let ps = PausingStore::new(store);
+        let f = fx(ps.clone()).await;
+        let t = f.task().await;
+        let mut d = f
+            .store
+            .get_project_delivery(t.project_id)
+            .await
+            .unwrap()
+            .unwrap();
+        d.stages.push(DeliveryStage::Deployed);
+        d.release_source = axle::domain::ReleaseSource::GithubReleases;
+        d.deploy_source = axle::domain::DeploySource::GithubDeployments;
+        d.required_environment = "production".into();
+        f.store.set_project_delivery(&d, None, None).await.unwrap();
+        // Merged and released first, before any deployment is seen.
+        let mut snap = merged_released();
+        if let Some(v) = snap.delivery.as_mut() {
+            v.deployments = Some(vec![]);
+        }
+        store_snapshot(&f, &snap).await;
+        let pass = live_pass(&f);
+        for _ in 0..2 {
+            pass.run().await;
+            f.clock.advance(Duration::minutes(1));
+        }
+        let stage = |stage: DeliveryStage| {
+            let store = f.store.clone();
+            async move {
+                store
+                    .task_stages(t.id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.stage == stage)
+            }
+        };
+        assert!(stage(DeliveryStage::Released).await);
+        let deployed = || {
+            let store = f.store.clone();
+            async move {
+                store
+                    .recent_signals(t.project_id, 50)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|s: &DeliverySignal| {
+                        s.kind == SignalKind::Deployed && s.outcome == SignalOutcome::Applied
+                    })
+                    .count()
+            }
+        };
+        let key = format!("deploy_stage:{}@deployment:1", t.id.as_uuid());
+        // The deployment shows up: the move lands, its signal's settle fails.
+        store_snapshot(&f, &merged_released()).await;
+        ps.fail_once("settle_signal");
+        pass.run().await;
+        assert!(stage(DeliveryStage::Deployed).await);
+        assert_eq!(deployed().await, 0);
+        let send = f.store.engine_send(&key).await.unwrap().unwrap();
+        assert_eq!(send.state, SendState::Failed, "{send:?}");
+        // Deployed is reached: the replay settles the signal.
+        f.clock.advance(Duration::minutes(2));
+        pass.run().await;
+        assert_eq!(deployed().await, 1);
+        let send = f.store.engine_send(&key).await.unwrap().unwrap();
+        assert_ne!(send.state, SendState::Failed, "{send:?}");
+        f.clock.advance(Duration::minutes(5));
+        pass.run().await;
+        assert_eq!(deployed().await, 1);
     }
 );
