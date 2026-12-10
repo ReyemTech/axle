@@ -1783,6 +1783,16 @@ impl Store for PostgresStore {
         PostgresStore::claim_webhook_delivery(self, forge, host, delivery_id, now).await
     }
 
+    async fn finish_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        PostgresStore::finish_webhook_delivery(self, forge, host, delivery_id, now).await
+    }
+
     async fn record_webhook(&self, r: &super::WebhookRecord<'_>) -> StoreResult<()> {
         PostgresStore::record_webhook(self, r).await
     }

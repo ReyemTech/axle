@@ -302,6 +302,7 @@ async fn apply_in_scope(
     host: &str,
 ) -> Result<Applied, crate::store::StoreError> {
     let now = t.clock.now();
+    let mut claimed = false;
     let outcome = 'decide: {
         let concerns_engine = !matches!(delivery.kind, WebhookKind::Ignored);
         if matches!(verified, Verified::App)
@@ -310,10 +311,11 @@ async fn apply_in_scope(
         {
             break 'decide (WebhookOutcome::Unbound, 0);
         }
-        if let Some(id) = delivery_id
-            && !t.store.claim_webhook_delivery(FORGE, host, id, now).await?
-        {
-            break 'decide (WebhookOutcome::Duplicate, 0);
+        if let Some(id) = delivery_id {
+            if !t.store.claim_webhook_delivery(FORGE, host, id, now).await? {
+                break 'decide (WebhookOutcome::Duplicate, 0);
+            }
+            claimed = true;
         }
         match &delivery.kind {
             WebhookKind::Ignored => (WebhookOutcome::Ignored, 0),
@@ -350,6 +352,16 @@ async fn apply_in_scope(
             }
         }
     };
+    // The work is queued (or there was none): a redelivery is a duplicate from now on. A
+    // failure before this point leaves the claim `processing`, and a redelivery after
+    // `WEBHOOK_CLAIM_STALE` takes it over; queueing again is harmless.
+    if let Some(id) = delivery_id
+        && claimed
+    {
+        t.store
+            .finish_webhook_delivery(FORGE, host, id, now)
+            .await?;
+    }
     t.store
         .record_webhook(&WebhookRecord {
             forge: FORGE,

@@ -39,6 +39,7 @@ const URL: &str = "/v1/forge/github/webhook";
 
 struct App {
     state: AppState,
+    clock: Arc<TestClock>,
     store: Arc<dyn Store>,
     stub: GithubStub,
     project: Project,
@@ -87,6 +88,7 @@ async fn app_on(stub: GithubStub, env: &[(&str, &str)], repo: &str) -> App {
     let host = github_host(&url);
     App {
         state,
+        clock,
         store,
         stub,
         project,
@@ -799,4 +801,28 @@ async fn callback_needs_installation_id() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = get(a.router(), &format!("{CB}?installation_id=abc")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_claim_left_processing_is_reprocessed_after_the_window() {
+    let a = app().await;
+    a.auto();
+    // A worker claimed d1 and died before queueing anything.
+    assert!(
+        a.store
+            .claim_webhook_delivery("github", &a.host, "d1", T0)
+            .await
+            .unwrap()
+    );
+    let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    assert_eq!(r.body["outcome"], "duplicate", "inside the window");
+    assert!(!a.queued(7).await);
+    a.clock.advance(time::Duration::minutes(3));
+    let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    assert_eq!(r.body["outcome"], "accepted");
+    assert!(a.queued(7).await);
+    // Finished now: a later redelivery is a duplicate for good.
+    a.clock.advance(time::Duration::hours(1));
+    let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    assert_eq!(r.body["outcome"], "duplicate");
 }

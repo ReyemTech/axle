@@ -218,3 +218,90 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    crashed_claim_is_taken_over_after_the_window,
+    |store: Arc<dyn Store>| async move {
+        // Claimed, then the worker died before finishing.
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "c", T0)
+                .await
+                .unwrap()
+        );
+        // A redelivery inside the window is a duplicate…
+        assert!(
+            !store
+                .claim_webhook_delivery("github", "github.com", "c", T0 + Duration::seconds(119))
+                .await
+                .unwrap()
+        );
+        // …after it, it is claimed again and can be processed.
+        let later = T0 + Duration::minutes(2) + Duration::seconds(1);
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "c", later)
+                .await
+                .unwrap()
+        );
+        // That claim is fresh again.
+        assert!(
+            !store
+                .claim_webhook_delivery("github", "github.com", "c", later + Duration::seconds(5))
+                .await
+                .unwrap()
+        );
+    }
+);
+
+store_matrix!(
+    done_delivery_is_a_duplicate,
+    |store: Arc<dyn Store>| async move {
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "d", T0)
+                .await
+                .unwrap()
+        );
+        store
+            .finish_webhook_delivery("github", "github.com", "d", T0 + Duration::seconds(1))
+            .await
+            .unwrap();
+        // Done is final, however late the redelivery.
+        assert!(
+            !store
+                .claim_webhook_delivery("github", "github.com", "d", T0 + Duration::days(1))
+                .await
+                .unwrap()
+        );
+    }
+);
+
+store_matrix!(
+    processing_delivery_within_window_is_a_duplicate,
+    |store: Arc<dyn Store>| async move {
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "p", T0)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_webhook_delivery("github", "github.com", "p", T0 + Duration::seconds(30))
+                .await
+                .unwrap()
+        );
+        // Finishing an unknown id changes nothing and does not fail.
+        store
+            .finish_webhook_delivery("github", "github.com", "nope", T0)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_webhook_delivery("github", "github.com", "nope", T0)
+                .await
+                .unwrap()
+        );
+    }
+);

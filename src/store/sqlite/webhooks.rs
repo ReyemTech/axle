@@ -5,7 +5,9 @@ use sqlx::sqlite::SqliteRow;
 use time::macros::format_description;
 use time::{Date, OffsetDateTime};
 
-use crate::store::{StoreError, StoreResult, WebhookHealthRow, WebhookRecord, webhook_day};
+use crate::store::{
+    StoreError, StoreResult, WEBHOOK_CLAIM_STALE, WebhookHealthRow, WebhookRecord, webhook_day,
+};
 
 use super::SqliteStore;
 use super::common::{opt_ts, ts};
@@ -51,10 +53,42 @@ impl SqliteStore {
     ) -> StoreResult<bool> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
+        // One upsert: a new id is claimed; an existing one only when its `processing` claim
+        // has gone stale (the `WHERE` is the rule).
         let done = sqlx::query(
-            "INSERT INTO forge_webhook_deliveries (scope_id, forge, host, delivery_id, received_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (scope_id, forge, host, delivery_id) DO NOTHING",
+            "INSERT INTO forge_webhook_deliveries
+                 (scope_id, forge, host, delivery_id, received_at, claimed_at, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'processing')
+             ON CONFLICT (scope_id, forge, host, delivery_id) DO UPDATE SET
+                 claimed_at = excluded.claimed_at
+             WHERE forge_webhook_deliveries.state = 'processing'
+               AND forge_webhook_deliveries.claimed_at < ?6",
+        )
+        .bind(in_scope)
+        .bind(forge)
+        .bind(host)
+        .bind(delivery_id)
+        .bind(ts::enc(now))
+        .bind(ts::enc(now - WEBHOOK_CLAIM_STALE))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
+    }
+
+    pub(super) async fn finish_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        sqlx::query(
+            "UPDATE forge_webhook_deliveries SET state = 'done', claimed_at = ?5
+              WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND delivery_id = ?4",
         )
         .bind(in_scope)
         .bind(forge)
@@ -62,10 +96,9 @@ impl SqliteStore {
         .bind(delivery_id)
         .bind(ts::enc(now))
         .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .await?;
         tx.commit().await?;
-        Ok(done == 1)
+        Ok(())
     }
 
     pub(super) async fn record_webhook(&self, r: &WebhookRecord<'_>) -> StoreResult<()> {

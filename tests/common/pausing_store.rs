@@ -2039,6 +2039,19 @@ impl Store for PausingStore {
             .await
     }
 
+    async fn finish_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.before("finish_webhook_delivery").await;
+        self.inner
+            .finish_webhook_delivery(forge, host, delivery_id, now)
+            .await
+    }
+
     async fn record_webhook(&self, r: &WebhookRecord<'_>) -> StoreResult<()> {
         self.before("record_webhook").await;
         self.inner.record_webhook(r).await

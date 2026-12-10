@@ -441,7 +441,9 @@ What each event does:
 
 A head or branch Axle has no snapshot for reads the whole repository instead. Only
 repositories of projects with delivery stages are read; a delivery for any other repository
-is ignored. A delivery GitHub sends again (same `X-GitHub-Delivery`) is applied once.
+is ignored. A delivery GitHub sends again (same `X-GitHub-Delivery`) is applied once; if
+Axle failed while handling the first one, a redelivery two minutes or more later is handled
+again.
 
 **Hosted servers.** A delivery counts for a scope only when the App installation that sent
 it is bound to that scope; others are dropped and counted as *unbound*. `axl serve` serves

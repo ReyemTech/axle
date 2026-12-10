@@ -79,6 +79,10 @@ pub struct WebhookHealthRow {
     pub updated_at: OffsetDateTime,
 }
 
+/// How long a `processing` delivery claim holds before a redelivery may take it over (its
+/// worker crashed or failed before `Store::finish_webhook_delivery`).
+pub const WEBHOOK_CLAIM_STALE: time::Duration = time::Duration::minutes(2);
+
 /// Rows deleted per batch by `Store::prune_webhook_log`.
 pub const WEBHOOK_PRUNE_BATCH: u32 = 5_000;
 

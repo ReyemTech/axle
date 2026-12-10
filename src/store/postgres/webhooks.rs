@@ -4,7 +4,9 @@ use sqlx::Row;
 use sqlx::postgres::PgRow;
 use time::{Date, OffsetDateTime};
 
-use crate::store::{StoreResult, WebhookHealthRow, WebhookRecord, webhook_day};
+use crate::store::{
+    StoreResult, WEBHOOK_CLAIM_STALE, WebhookHealthRow, WebhookRecord, webhook_day,
+};
 
 use super::PostgresStore;
 use super::common::begin;
@@ -38,20 +40,49 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
+        // One upsert: a new id is claimed; an existing one only when its `processing` claim
+        // has gone stale (the `WHERE` is the rule).
         let done = sqlx::query(
-            "INSERT INTO forge_webhook_deliveries (forge, host, delivery_id, received_at)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (scope_id, forge, host, delivery_id) DO NOTHING",
+            "INSERT INTO forge_webhook_deliveries
+                 (forge, host, delivery_id, received_at, claimed_at, state)
+             VALUES ($1, $2, $3, $4, $4, 'processing')
+             ON CONFLICT (scope_id, forge, host, delivery_id) DO UPDATE SET
+                 claimed_at = excluded.claimed_at
+             WHERE forge_webhook_deliveries.state = 'processing'
+               AND forge_webhook_deliveries.claimed_at < $5",
+        )
+        .bind(forge)
+        .bind(host)
+        .bind(delivery_id)
+        .bind(now)
+        .bind(now - WEBHOOK_CLAIM_STALE)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(done == 1)
+    }
+
+    pub(super) async fn finish_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let mut tx = begin(&self.db).await?;
+        sqlx::query(
+            "UPDATE forge_webhook_deliveries SET state = 'done', claimed_at = $4
+              WHERE forge = $1 AND host = $2 AND delivery_id = $3",
         )
         .bind(forge)
         .bind(host)
         .bind(delivery_id)
         .bind(now)
         .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .await?;
         tx.commit().await?;
-        Ok(done == 1)
+        Ok(())
     }
 
     pub(super) async fn record_webhook(&self, r: &WebhookRecord<'_>) -> StoreResult<()> {

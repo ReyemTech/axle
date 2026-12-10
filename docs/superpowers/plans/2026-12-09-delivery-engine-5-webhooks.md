@@ -78,6 +78,11 @@ call 10 (neutral hints; the adapter never touches the store).
    `forge_webhook_deliveries` per scope after verification, so a forged request cannot burn
    a real delivery's id. A delivery whose processing is refused as `unbound` claims nothing,
    so GitHub's **Redeliver** works once the installation is bound.
+   *(Review fix, P2.)* The claim is `processing` (with `claimed_at`) until the work is
+   queued, then `done` (`Store::finish_webhook_delivery`). A redelivery that finds a
+   `processing` claim older than `WEBHOOK_CLAIM_STALE` (2 min) takes it over and processes
+   it again (queueing is an idempotent nudge); `done`, or a fresher claim, is a duplicate.
+   So a crash or store failure between claim and enqueue no longer loses the delivery.
 4. **Binding.** With `Binding::Auto` (`axl serve`, one scope) every installation of the App
    is this scope's. With `Binding::SignedState` a delivery's installation must have a
    `forge_accounts` row in the scope with status other than `removed`; otherwise its hints

@@ -1767,6 +1767,16 @@ impl Store for SqliteStore {
         SqliteStore::claim_webhook_delivery(self, forge, host, delivery_id, now).await
     }
 
+    async fn finish_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        SqliteStore::finish_webhook_delivery(self, forge, host, delivery_id, now).await
+    }
+
     async fn record_webhook(&self, r: &super::WebhookRecord<'_>) -> StoreResult<()> {
         SqliteStore::record_webhook(self, r).await
     }

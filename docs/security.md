@@ -305,8 +305,9 @@ token ([webhooks](delivery.md#webhooks)).
   project's repository.
 - **Replay.** GitHub signatures carry no timestamp. A delivery id is kept for
   `AXL_ENGINE_LOG_RETENTION_DAYS` and is applied once per scope; it is recorded only after
-  its signature checks, so a forged request cannot use up a real delivery's id. A replayed
-  delivery can at most queue a read again.
+  its signature checks, so a forged request cannot use up a real delivery's id. An id stays
+  `processing` until its work is queued; if the server fails in between, a redelivery after
+  two minutes processes it again. A replayed delivery can at most queue a read again.
 - **Scopes.** A delivery counts for a scope only when the sending installation is bound to
   it; otherwise it is dropped and counted as `unbound`. An installation is bound only on a
   single-scope server, or through the install callback with a valid signed `state`.

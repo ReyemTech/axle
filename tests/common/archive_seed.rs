@@ -564,8 +564,9 @@ pub async fn seed_all(raw: &RawDb) {
 pub async fn seed_webhooks(raw: &RawDb) {
     let stmts = [
         format!(
-            "INSERT INTO forge_webhook_deliveries (forge, host, delivery_id, received_at) \
-             VALUES ('github', 'github.com', 'd-1', {})",
+            "INSERT INTO forge_webhook_deliveries (forge, host, delivery_id, received_at, \
+             claimed_at, state) VALUES ('github', 'github.com', 'd-1', {}, {}, 'done')",
+            ts(30),
             ts(30)
         ),
         format!(
