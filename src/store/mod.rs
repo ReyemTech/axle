@@ -1744,6 +1744,17 @@ pub trait Store: Send + Sync {
     /// Logs one finished work item with id `o.id` (the claim's lease token); a second write
     /// of the same id keeps the first row. `error` is cut to `OBSERVATION_ERROR_MAX` chars.
     async fn record_engine_observation(&self, o: &NewEngineObservation<'_>) -> StoreResult<()>;
+    /// `finish_engine_work`, and when it applies (the lease was still `lease_token`'s),
+    /// `log` written in the same transaction: a finish and its observe-log row commit
+    /// together or not at all.
+    async fn finish_engine_work_logged(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        end: WorkEnd<'_>,
+        now: OffsetDateTime,
+        log: &NewEngineObservation<'_>,
+    ) -> StoreResult<bool>;
     /// The newest observation (by `finished_at`, then `id`) of each repo-level item
     /// (`number = REPO_WORK`) per (forge, host, repo_path), ordered by `repo_path`.
     async fn latest_engine_observations(&self) -> StoreResult<Vec<EngineObservation>>;

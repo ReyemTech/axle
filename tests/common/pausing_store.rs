@@ -2019,6 +2019,21 @@ impl Store for PausingStore {
         self.inner.record_engine_observation(o).await
     }
 
+    async fn finish_engine_work_logged(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        end: WorkEnd<'_>,
+        now: OffsetDateTime,
+        log: &NewEngineObservation<'_>,
+    ) -> StoreResult<bool> {
+        self.before("finish_engine_work_logged").await;
+        self.maybe_fail("finish_engine_work_logged")?;
+        self.inner
+            .finish_engine_work_logged(id, lease_token, end, now, log)
+            .await
+    }
+
     async fn latest_engine_observations(&self) -> StoreResult<Vec<EngineObservation>> {
         self.before("latest_engine_observations").await;
         self.maybe_fail("latest_engine_observations")?;

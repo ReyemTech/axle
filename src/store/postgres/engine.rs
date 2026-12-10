@@ -128,6 +128,19 @@ impl PostgresStore {
         end: WorkEnd<'_>,
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
+        self.finish_engine_work_logged(id, lease_token, end, now, None)
+            .await
+    }
+
+    /// `finish_engine_work`, and, when the finish applies, `log` in the same transaction.
+    pub(super) async fn finish_engine_work_logged(
+        &self,
+        id: Uuid,
+        lease_token: Uuid,
+        end: WorkEnd<'_>,
+        now: OffsetDateTime,
+        log: Option<&NewEngineObservation<'_>>,
+    ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
         let n = match end {
             WorkEnd::Done => {
@@ -189,6 +202,11 @@ impl PostgresStore {
             .await?
             .rows_affected(),
         };
+        if n == 1
+            && let Some(o) = log
+        {
+            observation_insert(o).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         Ok(n == 1)
     }
@@ -746,6 +764,35 @@ impl PostgresStore {
     }
 }
 
+/// The insert of one observe-log row; a second insert of the same id does nothing.
+fn observation_insert<'q>(
+    o: &'q NewEngineObservation<'q>,
+) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    sqlx::query(
+        "INSERT INTO engine_observations
+             (id, forge, host, repo_path, number, reason, attempt, started_at, finished_at,
+              duration_ms, outcome, error_class, error, prs_read, written, truncated)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(o.id)
+    .bind(&o.key.forge)
+    .bind(&o.key.host)
+    .bind(&o.key.repo_path)
+    .bind(o.key.number)
+    .bind(o.reason.as_str())
+    .bind(int4(o.attempt))
+    .bind(o.started_at)
+    .bind(o.finished_at)
+    .bind(o.duration_ms.max(0))
+    .bind(o.outcome.as_str())
+    .bind(o.error_class)
+    .bind(o.error.map(cut_observation_error))
+    .bind(int4(o.prs_read))
+    .bind(int4(o.written))
+    .bind(o.truncated)
+}
+
 macro_rules! observation_cols {
     () => {
         "id, forge, host, repo_path, number, reason, attempt, started_at, finished_at, \
@@ -782,31 +829,7 @@ impl PostgresStore {
         o: &NewEngineObservation<'_>,
     ) -> StoreResult<()> {
         let mut tx = begin(&self.db).await?;
-        sqlx::query(
-            "INSERT INTO engine_observations
-                 (id, forge, host, repo_path, number, reason, attempt, started_at, finished_at,
-                  duration_ms, outcome, error_class, error, prs_read, written, truncated)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-             ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(o.id)
-        .bind(&o.key.forge)
-        .bind(&o.key.host)
-        .bind(&o.key.repo_path)
-        .bind(o.key.number)
-        .bind(o.reason.as_str())
-        .bind(int4(o.attempt))
-        .bind(o.started_at)
-        .bind(o.finished_at)
-        .bind(o.duration_ms.max(0))
-        .bind(o.outcome.as_str())
-        .bind(o.error_class)
-        .bind(o.error.map(cut_observation_error))
-        .bind(int4(o.prs_read))
-        .bind(int4(o.written))
-        .bind(o.truncated)
-        .execute(&mut *tx)
-        .await?;
+        observation_insert(o).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }

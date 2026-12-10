@@ -1252,3 +1252,60 @@ store_matrix!(
         assert_eq!(counts, vec![c("acme/api", 1, 0), c("acme/web", 3, 2)]);
     }
 );
+
+store_matrix!(finish_logged_writes_with_the_finish_only, |store: Arc<
+    dyn Store,
+>| async move {
+    let k = repo_key("acme/web", 0);
+    enqueue(&store, &k, WorkReason::Reconcile, T0, T0).await;
+    let w = store.claim_engine_work(T0, LEASE).await.unwrap().unwrap();
+    let token = w.lease_token.unwrap();
+    let mut o = obs(&k, T0, None);
+    o.id = token;
+    // A stale token finishes nothing and logs nothing.
+    assert!(
+        !store
+            .finish_engine_work_logged(w.id, Uuid::now_v7(), WorkEnd::Done, T0, &o)
+            .await
+            .unwrap()
+    );
+    assert!(store.latest_engine_observations().await.unwrap().is_empty());
+    // The live token finishes the row and logs it, once.
+    assert!(
+        store
+            .finish_engine_work_logged(w.id, token, WorkEnd::Done, T0, &o)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .finish_engine_work_logged(w.id, token, WorkEnd::Done, T0, &o)
+            .await
+            .unwrap()
+    );
+    let latest = store.latest_engine_observations().await.unwrap();
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].id, token);
+    assert!(store.engine_work(&k).await.unwrap().is_none());
+});
+
+store_matrix!(latest_observations_keep_hosts_apart, |store: Arc<
+    dyn Store,
+>| async move {
+    // The same path on two hosts is two repos.
+    let a = repo_key("acme/web", 0);
+    let b = PrKey {
+        host: "ghe.example.com".into(),
+        ..repo_key("acme/web", 0)
+    };
+    store
+        .record_engine_observation(&obs(&a, T0, None))
+        .await
+        .unwrap();
+    store
+        .record_engine_observation(&obs(&b, T0 + Duration::minutes(1), Some("not_found")))
+        .await
+        .unwrap();
+    let latest = store.latest_engine_observations().await.unwrap();
+    assert_eq!(latest.len(), 2, "{latest:?}");
+});

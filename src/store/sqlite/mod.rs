@@ -1758,6 +1758,17 @@ impl Store for SqliteStore {
         SqliteStore::record_engine_observation(self, o).await
     }
 
+    async fn finish_engine_work_logged(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        end: super::WorkEnd<'_>,
+        now: OffsetDateTime,
+        log: &super::NewEngineObservation<'_>,
+    ) -> StoreResult<bool> {
+        SqliteStore::finish_engine_work_logged(self, id, lease_token, end, now, Some(log)).await
+    }
+
     async fn latest_engine_observations(&self) -> StoreResult<Vec<super::EngineObservation>> {
         SqliteStore::latest_engine_observations(self).await
     }

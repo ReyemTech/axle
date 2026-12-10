@@ -2223,6 +2223,22 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn finish_engine_work_logged(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        end: super::WorkEnd<'_>,
+        now: OffsetDateTime,
+        log: &super::NewEngineObservation<'_>,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "finish_engine_work_logged",
+            self.inner
+                .finish_engine_work_logged(id, lease_token, end, now, log),
+        )
+        .await
+    }
+
     async fn latest_engine_observations(&self) -> StoreResult<Vec<super::EngineObservation>> {
         self.timed(
             "latest_engine_observations",

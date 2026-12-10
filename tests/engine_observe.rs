@@ -1236,7 +1236,7 @@ store_matrix!(observer_does_not_log_a_lost_lease, |store: Arc<
 });
 
 #[tokio::test]
-async fn a_failed_finish_still_logs_the_read() {
+async fn a_failed_finish_logs_nothing_and_the_retry_logs_once() {
     use axle::store::ObserveOutcome;
     let (inner, _db) = common::sqlite_store().await;
     let paused = common::pausing_store::PausingStore::new(inner);
@@ -1249,10 +1249,26 @@ async fn a_failed_finish_still_logs_the_read() {
         }),
     );
     enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
-    paused.fail_once("finish_engine_work");
+    // The finish and its log row commit together: a failed finish leaves neither.
+    paused.fail_once("finish_engine_work_logged");
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
+    assert!(store.latest_engine_observations().await.unwrap().is_empty());
+    let w = queued(&store, "acme/web").await;
+    assert_eq!(
+        w.state,
+        WorkState::Leased,
+        "the lease runs out, not finished"
+    );
+    // Once the lease runs out the item is claimed again and logged once.
+    f.clock.advance(Duration::minutes(6));
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
     let rows = store.latest_engine_observations().await.unwrap();
-    assert_eq!(rows.len(), 1, "the failed read is logged");
+    assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].outcome, ObserveOutcome::Failed);
     assert_eq!(rows[0].error_class.as_deref(), Some("query"));
+    let tally = store
+        .engine_observation_tally(T0 - Duration::hours(1))
+        .await
+        .unwrap();
+    assert_eq!(tally[0].count, 1);
 }
