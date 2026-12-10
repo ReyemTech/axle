@@ -41,7 +41,7 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
     else {
         // Retargeted already? A merged PR earlier in this task's stack merged into the
         // branch this PR targets now.
-        let position = ctx.stack.iter().position(|m| m.number == number);
+        let position = ctx.stack.iter().position(|m| m.is(s));
         let earlier = position.map_or(&[][..], |i| &ctx.stack[..i]);
         if let Some(p) = earlier.iter().rev().find_map(|m| {
             m.snapshot
@@ -258,12 +258,16 @@ mod tests {
         let done = pr(8, "feat/child", "main", CrState::Open);
         let stack = [
             StackMember {
+                repo: "acme/web".into(),
                 number: 5,
+                parents: vec![],
                 snapshot: Some(pr(5, "feat/parent", "main", CrState::Merged)),
                 marks: vec![],
             },
             StackMember {
+                repo: "acme/web".into(),
                 number: 8,
+                parents: vec![],
                 snapshot: Some(done.clone()),
                 marks: vec![],
             },

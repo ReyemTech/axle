@@ -788,6 +788,108 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    refresh_delivery_compares_a_followers_landing_commit,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let tasks = TaskService::new(
+            store.clone(),
+            clock.clone(),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        );
+        let delivery = DeliveryService::new(store.clone(), clock.clone());
+        let owner = IdentityService::resolve(
+            &*store,
+            &*clock,
+            IdentityInput {
+                project_key: Some("github.com/acme/web".into()),
+                host: "mac".into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token: common::token(&*store).await,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap();
+        let p = owner.project.clone().unwrap();
+        delivery
+            .set_stages(
+                &p,
+                vec![
+                    DeliveryStage::InPr,
+                    DeliveryStage::Merged,
+                    DeliveryStage::Released,
+                ],
+            )
+            .await
+            .unwrap();
+        let t = tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: p.id,
+                    title: "t".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        tasks.claim(&owner, t.id).await.unwrap();
+        delivery
+            .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/5")
+            .await
+            .unwrap();
+        delivery
+            .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/9")
+            .await
+            .unwrap();
+
+        // #9 merged into #5's branch, then #5 was squash-merged into main as m9: #9's own merge
+        // commit c9 is on no release. The fake forge asserts every compare is with m9.
+        let f = fx(store.clone());
+        let mut parent = snap("acme/web", 5, "z5", CrState::Merged);
+        parent.change.source_branch = "feat/parent".into();
+        parent.change.merge_commit_sha = Some("m9".into());
+        parent.change.merged_at = Some(T0);
+        let mut child = snap("acme/web", 9, "z9", CrState::Merged);
+        child.change.source_branch = "feat/child".into();
+        child.change.target_branch = "feat/parent".into();
+        child.change.merge_commit_sha = Some("c9".into());
+        child.change.merged_at = Some(T0 - Duration::minutes(10));
+        f.forge
+            .ones
+            .lock()
+            .unwrap()
+            .extend([(5, parent), (9, child)]);
+        *f.forge.releases.lock().unwrap() = Some(vec![ReleaseSeen {
+            id: "release:v2".into(),
+            tag: "v2".into(),
+            draft: false,
+            prerelease: false,
+            published_at: Some(T0 + Duration::hours(1)),
+            contains: None,
+        }]);
+        f.forge
+            .contains
+            .lock()
+            .unwrap()
+            .insert("v2".to_string(), true);
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        let s = store
+            .pr_snapshot(&repo("acme/web").key(9))
+            .await
+            .unwrap()
+            .unwrap();
+        let d = PrSnapshot::from_stored(&s).unwrap().delivery.unwrap();
+        assert_eq!(d.commit.as_deref(), Some("m9"));
+        assert_eq!(d.releases.unwrap()[0].contains, Some(true));
+    }
+);
+
 store_matrix!(refresh_delivery_records_contained_release, |store: Arc<
     dyn Store,
 >| async move {

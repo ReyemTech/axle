@@ -4,7 +4,7 @@
 //! it, and no PR of the task's stack is still open. Every merged PR of the stack decides; the
 //! idempotency key is the task's, so the stage is recorded once.
 
-use super::auto_complete::landed_on_default;
+use super::auto_complete::{landing_commit, sibling_not_landed, stack_landing};
 use super::{Action, ActionKind, Decision, RuleContext, RuleId, StackMember, short};
 use crate::delivery::engine::model::{CrState, PrSnapshot};
 use crate::domain::DeliveryStage;
@@ -16,7 +16,7 @@ pub struct StageMerged;
 pub fn open_sibling(s: &PrSnapshot, stack: &[StackMember]) -> Option<i64> {
     stack
         .iter()
-        .filter(|m| m.number != s.change.number)
+        .filter(|m| !m.is(s))
         .find(|m| {
             m.snapshot
                 .as_ref()
@@ -51,7 +51,10 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
         CrState::Closed => return closed(id, ctx, DeliveryStage::Merged),
         CrState::Merged => {}
     }
-    if let Err(why) = landed_on_default(s, ctx.parents) {
+    if let Err(why) = landing_commit(s, ctx.parents) {
+        return skip(why);
+    }
+    if let Some(why) = sibling_not_landed(s, ctx.stack) {
         return skip(why);
     }
     if let Some(o) = open_sibling(s, ctx.stack) {
@@ -61,7 +64,9 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
         return skip("no in-flight task is linked to this PR".into());
     };
     let n = s.change.number;
-    let sha = s.change.merge_commit_sha.clone();
+    // The commit on the default branch the stack's work landed with (a follower's own merge
+    // commit went into its parent's branch), which Released and Deployed follow.
+    let sha = stack_landing(s, ctx.parents, ctx.stack).and_then(|l| l.sha);
     let at = sha.as_deref().map(short).unwrap_or("an unknown commit");
     if let Some(stage) = task.stage.filter(|st| *st >= DeliveryStage::Merged) {
         return Decision::satisfied(
@@ -171,12 +176,16 @@ mod tests {
         open.change.number = 8;
         let stack = [
             StackMember {
+                repo: "acme/web".into(),
                 number: 7,
+                parents: vec![],
                 snapshot: None,
                 marks: vec![],
             },
             StackMember {
+                repo: "acme/web".into(),
                 number: 8,
+                parents: vec![],
                 snapshot: Some(open),
                 marks: vec![],
             },
@@ -216,6 +225,118 @@ mod tests {
                 RuleId::STAGE_MERGED,
                 "task is already at released; PR #7 merged into the default branch at m000000"
             )
+        );
+    }
+
+    #[test]
+    fn follower_records_the_commit_its_parent_landed() {
+        // #8 merged into #5's branch before #5 was squash-merged into main as m00000005:
+        // the stage records m00000005, not #8's own merge commit.
+        let mut parent = merged(5, "feat/parent", "main");
+        parent.change.merged_at = Some(time::macros::datetime!(2026-12-09 12:00 UTC));
+        let mut child = merged(8, "feat/child", "feat/parent");
+        child.change.merged_at = Some(time::macros::datetime!(2026-12-09 11:00 UTC));
+        let parents = [parent];
+        let c = RuleContext {
+            parents: &parents,
+            ..ctx(TaskStatus::Delivering)
+        };
+        let Decision::Act(a) = rule(&child, &c) else {
+            panic!("expected an action")
+        };
+        assert_eq!(
+            a.kind,
+            ActionKind::AdvanceMerged {
+                sha: Some("m00000005".into())
+            }
+        );
+        // Merged into the parent's branch after the parent merged: stayed on that branch.
+        let mut late = merged(8, "feat/child", "feat/parent");
+        late.change.merged_at = Some(time::macros::datetime!(2026-12-09 13:00 UTC));
+        assert!(
+            rule(&late, &c).reason().contains("after that PR merged"),
+            "{}",
+            rule(&late, &c).reason()
+        );
+    }
+
+    #[test]
+    fn sibling_following_an_open_branch_holds_the_stage() {
+        // The task's #9 merged into another task's still-open #4: the task's work has not
+        // all landed, so neither Merged nor auto-complete fires from #7.
+        let mut open_parent = snapshot("cccccccc3");
+        open_parent.change.number = 4;
+        open_parent.change.source_branch = "feat/other".into();
+        let stack = [
+            StackMember {
+                repo: "acme/web".into(),
+                number: 7,
+                snapshot: Some(merged(7, "feat", "main")),
+                marks: vec![],
+                parents: vec![],
+            },
+            StackMember {
+                repo: "acme/web".into(),
+                number: 9,
+                snapshot: Some(merged(9, "feat/nine", "feat/other")),
+                marks: vec![],
+                parents: vec![open_parent],
+            },
+        ];
+        let c = RuleContext {
+            stack: &stack,
+            ..ctx(TaskStatus::Claimed)
+        };
+        let d = rule(&merged(7, "feat", "main"), &c);
+        assert!(!matches!(d, Decision::Act(_)), "{d:?}");
+        assert!(
+            d.reason()
+                .starts_with("PR #9 of the task's stack merged into PR #4's branch")
+        );
+        let on = RuleContext {
+            stack: &stack,
+            auto_complete: true,
+            ..ctx(TaskStatus::Claimed)
+        };
+        let d = crate::delivery::engine::decide::auto_complete::rule(
+            &merged(7, "feat", "main"),
+            &[],
+            &on,
+            time::macros::datetime!(2026-12-09 12:00 UTC),
+        );
+        assert!(d.reason().starts_with("PR #9 of the task's stack"), "{d:?}");
+    }
+
+    #[test]
+    fn same_number_in_another_repo_is_another_member() {
+        // acme/api#7 is open; acme/web#7 merged. The open api#7 holds the stage, and web#7
+        // is not mistaken for it.
+        let mut api = snapshot("dddddddd4");
+        api.repo.path = "acme/api".into();
+        api.change.number = 7;
+        let stack = [
+            StackMember {
+                repo: "acme/web".into(),
+                number: 7,
+                snapshot: None,
+                marks: vec![],
+                parents: vec![],
+            },
+            StackMember {
+                repo: "acme/api".into(),
+                number: 7,
+                snapshot: Some(api),
+                marks: vec![],
+                parents: vec![],
+            },
+        ];
+        let c = RuleContext {
+            stack: &stack,
+            ..ctx(TaskStatus::Claimed)
+        };
+        assert_eq!(
+            rule(&merged(7, "feat", "main"), &c).reason(),
+            "PR #7 of the task's stack is still open"
         );
     }
 }

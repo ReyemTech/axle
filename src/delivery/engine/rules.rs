@@ -156,7 +156,10 @@ impl RulePass {
 
     /// The task's PRs in stack order with their stored snapshots and their own marks (the
     /// stored engine marks plus the old poller's as `virtual_marks`), so a sibling's review
-    /// carried across a rebase-only push counts as the old poller counts it.
+    /// carried across a rebase-only push counts as the old poller counts it. Each member is
+    /// read under its own repository (a task can span repositories, and two of its PRs can
+    /// share a number), and a merged member carries its stack parents, so a task-level rule
+    /// can tell whether its work reached the default branch.
     async fn stack(
         &self,
         f: &InFlight,
@@ -166,23 +169,27 @@ impl RulePass {
         let mut out = Vec::new();
         for pr in self.store.task_prs(&[f.task.id]).await? {
             let Some(number) = pr.number else { continue };
-            let same_repo =
-                RepoRef::parse(&pr.repo).is_some_and(|r| r.to_string() == key.repo_path);
-            let (snapshot, marks) = if same_repo {
-                let k = PrKey {
-                    number,
-                    ..key.clone()
-                };
-                let mut marks = self.store.engine_marks(&k).await?;
-                marks.extend(virtual_marks(&k, &pr, now));
-                (self.snapshot_of(key, number).await?, marks)
-            } else {
-                (None, Vec::new())
+            let Some(repo) = RepoRef::parse(&pr.repo) else {
+                continue;
+            };
+            let k = PrKey {
+                repo_path: repo.to_string(),
+                number,
+                ..key.clone()
+            };
+            let mut marks = self.store.engine_marks(&k).await?;
+            marks.extend(virtual_marks(&k, &pr, now));
+            let snapshot = self.snapshot_of(&k, number).await?;
+            let parents = match &snapshot {
+                Some(s) if s.change.state == CrState::Merged => self.parents(&repo, s).await?,
+                _ => Vec::new(),
             };
             out.push(StackMember {
+                repo: k.repo_path.clone(),
                 number,
                 snapshot,
                 marks,
+                parents,
             });
         }
         Ok(out)

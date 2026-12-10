@@ -319,6 +319,12 @@ pub struct DeliveryView {
     /// read; `deployments` then holds what was read before the failure, if anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployments_error: Option<String>,
+    /// The commit the releases and deployments were compared with: where the PR's work
+    /// landed on the default branch (for a stacked follower, its parent's merge commit).
+    /// The compares are reused only for the same commit. `None` on views read before it was
+    /// kept: those compared the PR's own merge commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 impl PrSnapshot {

@@ -262,9 +262,24 @@ pub struct TaskLink {
 /// sibling's carried review counts as it does for the PR being decided.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StackMember {
+    /// The PR's repository, `owner/name`: a task can hold PRs with the same number in
+    /// different repositories, so a member is its repository and number together.
+    pub repo: String,
     pub number: i64,
     pub snapshot: Option<PrSnapshot>,
     pub marks: Vec<EngineMark>,
+    /// The stored snapshots of the stack parents this member (when merged) merged through,
+    /// nearest first, as `RuleContext::parents` holds them for the PR being decided: what
+    /// `landing_commit` needs to tell where the member's work went.
+    pub parents: Vec<PrSnapshot>,
+}
+
+impl StackMember {
+    /// Whether this member is the PR of `s` (same repository, ignoring ASCII case, and
+    /// number).
+    pub fn is(&self, s: &PrSnapshot) -> bool {
+        self.number == s.change.number && self.repo.eq_ignore_ascii_case(&s.repo.path)
+    }
 }
 
 /// The project's delivery settings a rule reads.

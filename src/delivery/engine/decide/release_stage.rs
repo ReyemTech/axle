@@ -30,7 +30,14 @@ fn merged_commit(
         CrState::Closed => return Err("PR was closed without merging".into()),
         CrState::Merged => {}
     }
-    let Some(sha) = s.change.merge_commit_sha.clone() else {
+    // The commit the observer compared (where the work landed on the default branch), else
+    // the PR's own merge commit.
+    let Some(sha) = s
+        .delivery
+        .as_ref()
+        .and_then(|d| d.commit.clone())
+        .or_else(|| s.change.merge_commit_sha.clone())
+    else {
         return Err("the forge gave no merge commit for this PR".into());
     };
     if ctx
@@ -296,6 +303,7 @@ mod tests {
             deployments: Some(deployments),
             releases_error: None,
             deployments_error: None,
+            commit: None,
         });
         s
     }

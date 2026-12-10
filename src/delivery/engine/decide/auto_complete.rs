@@ -132,54 +132,145 @@ fn members_with_marks<'a>(
     let mut out: Vec<(i64, Option<&PrSnapshot>, &[EngineMark])> = stack
         .iter()
         .map(|m| {
-            if m.number == n {
+            if m.is(s) {
                 (n, Some(s), marks)
             } else {
                 (m.number, m.snapshot.as_ref(), m.marks.as_slice())
             }
         })
         .collect();
-    if !out.iter().any(|(m, _, _)| *m == n) {
+    if !stack.iter().any(|m| m.is(s)) {
         out.push((n, Some(s), marks));
     }
     out
 }
 
-/// Whether `s` (merged) landed on the default branch, directly or through merged parents.
-pub fn landed_on_default(s: &PrSnapshot, parents: &[PrSnapshot]) -> Result<(), String> {
+/// Where a merged PR's work reached the default branch: the PR whose merge took it there
+/// (the PR itself, or the last merged parent of its stack) with that merge's commit and time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Landed {
+    pub by: i64,
+    /// The commit on the default branch that carries the work: the landing PR's merge
+    /// commit (a squash or rebase merge of a parent rewrites a follower's commits, so the
+    /// follower's own merge commit is not on the default branch).
+    pub sha: Option<String>,
+    pub at: Option<OffsetDateTime>,
+}
+
+/// Where `s` (merged) landed, directly or through its merged `parents` (nearest first): the
+/// legacy `landing`'s rule on snapshots. Merging into a parent's branch after that parent
+/// merged leaves the commits on that branch; an open parent's branch is still waiting; a
+/// closed parent's never lands.
+pub fn landing_commit(s: &PrSnapshot, parents: &[PrSnapshot]) -> Result<Landed, String> {
     let default = s.change.default_branch.as_deref();
-    let mut branch = s.change.target_branch.as_str();
-    if Some(branch) == default {
-        return Ok(());
-    }
-    for p in parents {
-        if p.change.source_branch != branch {
-            break;
-        }
-        match p.change.state {
-            CrState::Open => {
+    let mut cur = s;
+    for p in std::iter::once(None).chain(parents.iter().map(Some)) {
+        if let Some(p) = p {
+            let branch = cur.change.target_branch.as_str();
+            if p.change.source_branch != branch {
+                break;
+            }
+            match p.change.state {
+                CrState::Open => {
+                    return Err(format!(
+                        "merged into PR #{}'s branch `{branch}`; it follows that PR until it merges",
+                        p.change.number
+                    ));
+                }
+                CrState::Closed => {
+                    return Err(format!(
+                        "merged into PR #{}'s branch `{branch}`, which was closed without merging",
+                        p.change.number
+                    ));
+                }
+                CrState::Merged => {}
+            }
+            if let (Some(mine), Some(theirs)) = (cur.change.merged_at, p.change.merged_at)
+                && mine > theirs
+            {
                 return Err(format!(
-                    "merged into PR #{}'s branch `{branch}`; it follows that PR until it merges",
+                    "merged into PR #{}'s branch `{branch}` after that PR merged; the commits \
+                     stayed on that branch",
                     p.change.number
                 ));
             }
-            CrState::Closed => {
-                return Err(format!(
-                    "merged into PR #{}'s branch `{branch}`, which was closed without merging",
-                    p.change.number
-                ));
-            }
-            CrState::Merged => {}
+            cur = p;
         }
-        branch = p.change.target_branch.as_str();
-        if Some(branch) == default {
-            return Ok(());
+        if default.is_some() && Some(cur.change.target_branch.as_str()) == default {
+            return Ok(Landed {
+                by: cur.change.number,
+                sha: cur.change.merge_commit_sha.clone(),
+                at: cur.change.merged_at,
+            });
         }
     }
     Err(format!(
         "merged into `{}`, not the default branch",
         s.change.target_branch
     ))
+}
+
+/// `s`'s stack parents among `candidates` (snapshots of the same repository), nearest
+/// first and at most `MAX_PARENTS`: the PR whose source branch is the branch `s` targets,
+/// then its parent, as `RulePass` reads them from the store (an open PR wins over a merged
+/// one from the same branch, then the higher number).
+pub fn parent_chain(s: &PrSnapshot, candidates: &[PrSnapshot]) -> Vec<PrSnapshot> {
+    let mut out: Vec<PrSnapshot> = Vec::new();
+    let mut branch = s.change.target_branch.as_str();
+    while out.len() < super::MAX_PARENTS {
+        let found = candidates
+            .iter()
+            .filter(|p| p.change.source_branch == branch)
+            .filter(|p| p.change.number != s.change.number)
+            .filter(|p| !out.iter().any(|o| o.change.number == p.change.number))
+            .max_by_key(|p| (p.change.state == CrState::Open, p.change.number));
+        let Some(parent) = found else { break };
+        out.push(parent.clone());
+        branch = out.last().map_or("", |p| p.change.target_branch.as_str());
+    }
+    out
+}
+
+/// Whether `s` (merged) landed on the default branch, directly or through merged parents.
+pub fn landed_on_default(s: &PrSnapshot, parents: &[PrSnapshot]) -> Result<(), String> {
+    landing_commit(s, parents).map(|_| ())
+}
+
+/// The first merged member of the stack other than `s` whose work did not reach the
+/// default branch (it follows another task's still-open PR, or a chain a closed PR cut
+/// off), with why: a task-level action waits for every merged member, as the legacy
+/// `stack_merge` did.
+pub fn sibling_not_landed(s: &PrSnapshot, stack: &[StackMember]) -> Option<String> {
+    stack
+        .iter()
+        .filter(|m| !m.is(s))
+        .filter_map(|m| m.snapshot.as_ref().map(|p| (m, p)))
+        .filter(|(_, p)| p.change.state == CrState::Merged)
+        .find_map(|(m, p)| {
+            landing_commit(p, &m.parents)
+                .err()
+                .map(|why| format!("PR #{} of the task's stack {why}", m.number))
+        })
+}
+
+/// Where the task's merged stack landed: of `s` and its merged members, the landing merged
+/// last (the legacy `stack_merge` recorded the last merge into the default branch). `None`
+/// when `s` itself did not land.
+pub fn stack_landing(
+    s: &PrSnapshot,
+    parents: &[PrSnapshot],
+    stack: &[StackMember],
+) -> Option<Landed> {
+    let own = landing_commit(s, parents).ok()?;
+    let others = stack
+        .iter()
+        .filter(|m| !m.is(s))
+        .filter_map(|m| m.snapshot.as_ref().map(|p| (m, p)))
+        .filter(|(_, p)| p.change.state == CrState::Merged)
+        .filter_map(|(m, p)| landing_commit(p, &m.parents).ok());
+    std::iter::once(own)
+        .chain(others)
+        .max_by_key(|l| (l.at, l.by))
 }
 
 /// The open members of the stack other than `s` (no snapshot counts as open: unknown).
@@ -233,6 +324,9 @@ pub fn rule(
         CrState::Closed => skip("PR was closed without merging".into()),
         CrState::Merged => {
             if let Err(why) = landed_on_default(s, ctx.parents) {
+                return skip(why);
+            }
+            if let Some(why) = sibling_not_landed(s, ctx.stack) {
                 return skip(why);
             }
             if let Some(o) = others_open(s, ctx.stack) {
@@ -439,12 +533,16 @@ mod tests {
         top.change.number = 8;
         let stack = [
             StackMember {
+                repo: "acme/web".into(),
                 number: 7,
+                parents: vec![],
                 snapshot: Some(clean()),
                 marks: vec![],
             },
             StackMember {
+                repo: "acme/web".into(),
                 number: 8,
+                parents: vec![],
                 snapshot: Some(top.clone()),
                 marks: vec![],
             },
@@ -480,12 +578,16 @@ mod tests {
         let stack = |marks: Vec<EngineMark>| {
             [
                 StackMember {
+                    repo: "acme/web".into(),
                     number: 7,
+                    parents: vec![],
                     snapshot: Some(lower.clone()),
                     marks,
                 },
                 StackMember {
+                    repo: "acme/web".into(),
                     number: 8,
+                    parents: vec![],
                     snapshot: Some(top.clone()),
                     marks: vec![],
                 },

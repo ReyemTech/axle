@@ -10,6 +10,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::compare::SETTLED_FOLLOW;
+use super::decide::auto_complete::{Landed, landing_commit, parent_chain};
 use super::extend::{EXTENSION_TIMEOUT, ObserverExtensions, apply};
 use super::forge::{Forge, KnownHead, KnownHeads, ObserveError, ReleaseList};
 use super::model::{CrState, DeliveryView, DeployState, PrSnapshot};
@@ -330,6 +331,18 @@ impl Observer {
         let mut compares = 0usize;
         let mut seen: HashSet<i64> = HashSet::new();
         let now = self.clock.now();
+        // Every PR of the repository known now (observed in this item, else stored): where
+        // a follower's parent chain is read from.
+        let candidates: Vec<PrSnapshot> = snaps
+            .iter()
+            .cloned()
+            .chain(
+                stored
+                    .iter()
+                    .filter(|s| !snaps.iter().any(|o| o.change.number == s.key.number))
+                    .filter_map(|s| PrSnapshot::from_stored(s).ok()),
+            )
+            .collect();
         let log_failure = |what: &str, e: &ObserveError| {
             (self.log)(format!(
                 "engine: {what} {}/{}: {}: {e}",
@@ -371,19 +384,37 @@ impl Observer {
                     None => continue,
                 },
             };
-            let (CrState::Merged, Some(merge_sha)) =
-                (snap.change.state, snap.change.merge_commit_sha.clone())
-            else {
+            if snap.change.state != CrState::Merged {
                 continue;
+            }
+            // The commit the work landed with on the default branch: a follower merged into
+            // its parent's branch, and a squash or rebase merge of the parent rewrote it, so
+            // its own merge commit is in no release. Waiting on an open parent (or cut off
+            // by a closed one), the Merged stage's recorded commit, if any, stands.
+            let landed = landing_commit(&snap, &parent_chain(&snap, &candidates));
+            let (merge_sha, merged_at) = match landed {
+                Ok(Landed {
+                    sha: Some(sha), at, ..
+                }) => (sha, at.or(snap.change.merged_at)),
+                _ => match f.merged_sha.clone() {
+                    Some(sha) => (sha, snap.change.merged_at),
+                    None => continue,
+                },
             };
-            let merged_at = snap.change.merged_at;
             let previous = stored
                 .iter()
                 .find(|s| s.key.number == n)
                 .and_then(|s| PrSnapshot::from_stored(s).ok())
-                // A compare answered for another merge commit says nothing about this one.
-                .filter(|p| p.change.merge_commit_sha.as_deref() == Some(merge_sha.as_str()))
-                .and_then(|s| s.delivery);
+                .and_then(|p| {
+                    let compared = p
+                        .delivery
+                        .as_ref()
+                        .and_then(|d| d.commit.clone())
+                        .or(p.change.merge_commit_sha.clone());
+                    // A compare answered for another commit says nothing about this one.
+                    p.delivery
+                        .filter(|_| compared.is_some_and(|c| c.eq_ignore_ascii_case(&merge_sha)))
+                });
             let known = |id: &str| -> Option<bool> {
                 let p = previous.as_ref()?;
                 p.releases
@@ -400,6 +431,7 @@ impl Observer {
                 deployments: None,
                 releases_error: None,
                 deployments_error: None,
+                commit: Some(merge_sha.clone()),
             };
             if let Some(list) = releases_from {
                 let word = match list {
