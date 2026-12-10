@@ -215,13 +215,21 @@ async fn status_table_names_sources() {
         "Last observed: never",
         "Secret key:  ✓ set",
     ] {
-        assert!(text.contains(want), "{want:?} missing from:\n{text}");
+        assert!(
+            text.contains(want),
+            "{want:?} missing from the status output"
+        );
     }
     // The table form renders too.
     let table = axle::cli::github::render_status(&st, false, true);
+    // The messages name what is missing, not the rendered status (it names credentials).
     assert!(
-        table.contains("Read lacks") && table.contains("env:AXL_GITHUB_TOKEN"),
-        "{table}"
+        table.contains("Read lacks"),
+        "the table lacks the Read lacks row"
+    );
+    assert!(
+        table.contains("env:AXL_GITHUB_TOKEN"),
+        "the table lacks the env credential source"
     );
 }
 

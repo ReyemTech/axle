@@ -472,17 +472,24 @@ async fn admin_answers_never_hold_secrets() {
     answers.push(s.owner("GET", "/v1/admin/github/status", None).await.1);
     answers.push(s.owner("GET", "/v1/admin/github", None).await.1);
     let key_line = pem.lines().nth(1).unwrap().to_string();
-    for a in answers {
+    for (n, a) in answers.iter().enumerate() {
         let text = a.to_string();
-        for secret in [
+        for (i, secret) in [
             "ghp_SUPERSECRETtoken",
             "SUPERSECRET",
             "whsec_HIDDEN",
             "cs_HIDDEN",
             &key_line,
             "sealed",
-        ] {
-            assert!(!text.contains(secret), "{secret} in {text}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Name the leak by position: the message never carries the secret itself.
+            assert!(
+                !text.contains(secret),
+                "secret #{i} leaked into answer #{n}"
+            );
         }
     }
 }
