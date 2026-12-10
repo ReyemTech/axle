@@ -229,6 +229,25 @@ fn done_with(a: &Action, b: &BackfillPr<'_>, ev: &OldEvidence<'_>) -> Option<Str
     }
 }
 
+/// For a release or deployment action, whether the old poller handled that very one: the
+/// release's version lists the task, or the deployment's delivery id
+/// (`github:deployment:<id>`) is in the delivery log. Other actions: `true`.
+async fn done_for_this_one(store: &dyn Store, a: &Action, b: &BackfillPr<'_>) -> StoreResult<bool> {
+    let project = b.pr.project_id;
+    Ok(match &a.kind {
+        ActionKind::AdvanceReleased { version, .. } => store
+            .get_version(project, version)
+            .await?
+            .is_some_and(|v| v.task_ids.iter().any(|t| t.as_uuid() == b.task_id)),
+        ActionKind::AdvanceDeployed { deployment, .. } => {
+            store
+                .signal_seen(project, &format!("github:{deployment}"))
+                .await?
+        }
+        _ => true,
+    })
+}
+
 /// Backfills one PR (see the module comment).
 pub async fn backfill(store: &dyn Store, b: &BackfillPr<'_>) -> StoreResult<Backfilled> {
     let mut out = Backfilled::default();
@@ -256,6 +275,12 @@ pub async fn backfill(store: &dyn Store, b: &BackfillPr<'_>) -> StoreResult<Back
         let Some(reason) = done_by_poller(a, b) else {
             continue;
         };
+        // A stage proves the task reached it by some release or deployment, not by this
+        // one (the key names it, `@<id>`): a later containing release must still record the
+        // task in its version. Only the poller's record of this very one counts.
+        if !done_for_this_one(store, a, b).await? {
+            continue;
+        }
         let key = send_key(&a.idempotency_key);
         if store
             .seed_engine_send(&EngineSendSeed {

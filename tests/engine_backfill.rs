@@ -206,6 +206,19 @@ async fn backfill_then_run(
     notes: &[NoteSeen],
     events: &[TaskEvent],
 ) -> (usize, String, usize) {
+    backfill_then_run_staged(f, pr, snap, decision, notes, events, &[]).await
+}
+
+/// `backfill_then_run` with the task's stage rows as evidence.
+async fn backfill_then_run_staged(
+    f: &Fx,
+    pr: &TaskPr,
+    snap: &PrSnapshot,
+    decision: Decision,
+    notes: &[NoteSeen],
+    events: &[TaskEvent],
+    stages: &[axle::domain::TaskStageRow],
+) -> (usize, String, usize) {
     let k = key();
     let ds = vec![decision];
     let evidence = OldEvidence {
@@ -215,7 +228,7 @@ async fn backfill_then_run(
         marks: &pr.review_marks,
         notes,
         events,
-        stages: &[],
+        stages,
         merge_sha: None,
         since: OffsetDateTime::UNIX_EPOCH,
     };
@@ -729,5 +742,41 @@ store_matrix!(
         )
         .await;
         assert_eq!((calls, seeded), (0, 1));
+    }
+);
+
+store_matrix!(
+    backfill_does_not_take_a_released_stage_for_a_later_release,
+    |store: Arc<dyn Store>| async move {
+        // The task reached Released in v1; a later release v2 contains it too. The stage does not
+        // prove the task joined v2, so the v2 send is not seeded as done.
+        let f = fx(store).await;
+        let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
+        let snap = snapshot(serde_json::json!([]));
+        let released = axle::domain::TaskStageRow {
+            task_id: f.task.id,
+            stage: axle::domain::DeliveryStage::Released,
+            reached_at: T0,
+            implied: false,
+            signal_id: None,
+            detail: Some(serde_json::json!({ "version": "v1" })),
+        };
+        let (_, reason, seeded) = backfill_then_run_staged(
+            &f,
+            &pr,
+            &snap,
+            act(
+                RuleId::RELEASE_STAGE,
+                ActionKind::AdvanceReleased {
+                    version: "v2".into(),
+                    release: "release:2".into(),
+                },
+            ),
+            &[],
+            &[],
+            &[released],
+        )
+        .await;
+        assert_eq!(seeded, 0, "{reason}");
     }
 );
