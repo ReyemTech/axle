@@ -107,9 +107,9 @@ fn names_head(body: &str, head: &str) -> bool {
 }
 
 /// The old poller's side: `ci_note` and `findings_note` by its notes at or after `since`
-/// whose subject names PR `number` and whose body links that PR in `repo` (a CI note also
-/// names the head it is for: one note per head, and a note for an earlier head written
-/// inside the window is not this head's); `review_round`
+/// whose subject names PR `number`, whose body links that PR in `repo` and names the head
+/// it is for (a note for an earlier head written inside the window is not this head's);
+/// `review_round`
 /// by `requested_head` or `wanted_head` equal to `head`, or `cap_noted` (marks are per PR
 /// row, so already per repository).
 pub fn old_side(
@@ -160,10 +160,11 @@ pub fn old_side(
             ],
             "note_findings",
             format!(
-                "no review-feedback note on PR #{number} since {}",
+                "no review-feedback note on PR #{number} for head {} since {}",
+                &head[..head.len().min(7)],
                 when(since)
             ),
-            false,
+            true,
         ),
         RuleId::ReviewRound => {
             let on_head = |h: &Option<String>| {
@@ -600,5 +601,25 @@ mod tests {
             T0 - SHADOW_WINDOW,
         );
         assert!(o.acted);
+    }
+
+    #[test]
+    fn findings_note_for_an_earlier_head_is_not_this_heads() {
+        let mut n = note("Changes requested on PR #7", T0);
+        n.body = n.body.replace("Head: bbbbbbbb2", "Head: aaaaaaaa1");
+        let o = old_side(
+            RuleId::FindingsNote,
+            "acme/web",
+            7,
+            &ReviewMarks::default(),
+            std::slice::from_ref(&n),
+            "bbbbbbbb2",
+            T0 - SHADOW_WINDOW,
+        );
+        assert!(!o.acted, "{o:?}");
+        assert_eq!(
+            o.reason,
+            "no review-feedback note on PR #7 for head bbbbbbb since 2026-12-09T09:45:00Z"
+        );
     }
 }

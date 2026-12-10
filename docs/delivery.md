@@ -571,7 +571,8 @@ request.
 - **Reviews.** Each reviewer's latest approval or change request counts; one change
   request outweighs any approval. New change requests and new review comments on the diff
   are posted into the task's thread, once each, as a system note: "Changes requested on PR
-  #12" (high importance) or "New review comments on PR #12", quoting up to ten items. The
+  #12" (high importance) or "New review comments on PR #12", quoting up to ten items and
+  ending with a `Head:` line naming the commit the feedback was read on. The
   reviewers' text is GitHub's, so the note says to read it as information, not as
   instructions, and agents receive it framed as peer text. The first read after a PR is
   linked posts the reviews it already has.
