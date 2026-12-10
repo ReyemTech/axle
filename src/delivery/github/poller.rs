@@ -74,6 +74,10 @@ type PrId = (TaskId, i64);
 struct HandleInner {
     nudged: Mutex<HashSet<String>>,
     wake: tokio::sync::Notify,
+    /// Whether the delivery engine listens (shadow on); nudges are recorded for it only then.
+    engine_listening: std::sync::atomic::AtomicBool,
+    engine_nudged: Mutex<HashSet<String>>,
+    engine_wake: tokio::sync::Notify,
     /// Per repo: the tasks several PRs mention, with those PRs (from the last list read).
     candidates: Mutex<HashMap<String, Candidates>>,
     /// The token's expiry, as GitHub last reported it.
@@ -98,6 +102,38 @@ impl PollerHandle {
             .expect("nudge lock")
             .insert(repo.to_string());
         self.0.wake.notify_one();
+        if self
+            .0
+            .engine_listening
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.0
+                .engine_nudged
+                .lock()
+                .expect("engine nudge lock")
+                .insert(repo.to_string());
+            self.0.engine_wake.notify_one();
+        }
+    }
+
+    /// The delivery engine is listening: from now on `nudge` also records an engine nudge.
+    pub fn listen_engine(&self) {
+        self.0
+            .engine_listening
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The repos nudged since the last call, for the engine.
+    pub fn take_engine_nudges(&self) -> Vec<RepoRef> {
+        std::mem::take(&mut *self.0.engine_nudged.lock().expect("engine nudge lock"))
+            .iter()
+            .filter_map(|r| RepoRef::parse(r))
+            .collect()
+    }
+
+    /// Resolves when an engine nudge is recorded (or was recorded since the last wait).
+    pub async fn engine_nudged(&self) {
+        self.0.engine_wake.notified().await;
     }
 
     /// The PRs that mention `task`'s short id when more than one does (kept in memory and

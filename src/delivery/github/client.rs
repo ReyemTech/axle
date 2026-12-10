@@ -25,7 +25,7 @@ pub use crate::domain::MergeMethod;
 use crate::store::Store;
 
 /// How long one request may take.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// A rate limit without a usable reset time pauses this long.
 const DEFAULT_PAUSE: time::Duration = time::Duration::minutes(1);
 /// Task pages refresh more often than this; cache successful queue-state reads briefly so
@@ -1061,7 +1061,7 @@ pub fn graphql_url(api_url: &str) -> String {
 /// The `page` of the `rel="next"` link in a `Link` header. Only the number is kept: GitHub's
 /// links may name the repository by id, so the caller builds the next request from its own
 /// path.
-fn next_page(link: &str) -> Option<u32> {
+pub(crate) fn next_page(link: &str) -> Option<u32> {
     link.split(',').find_map(|part| {
         let (url, params) = part.split_once(';')?;
         if !params.split(';').any(|p| p.trim() == "rel=\"next\"") {

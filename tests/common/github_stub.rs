@@ -5,6 +5,7 @@
 //! repeating; an unscripted request gets a `404`. Every request is recorded.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -17,6 +18,8 @@ pub struct StubResponse {
     headers: Vec<(String, String)>,
     /// Answers `304` when the request's `If-None-Match` is this response's ETag.
     conditional: bool,
+    /// Milliseconds the stub waits before answering.
+    delay_ms: u64,
 }
 
 impl StubResponse {
@@ -26,6 +29,7 @@ impl StubResponse {
             body: Some(value),
             headers: Vec::new(),
             conditional: false,
+            delay_ms: 0,
         }
     }
 
@@ -45,6 +49,12 @@ impl StubResponse {
 
     pub fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// Waits `ms` milliseconds before answering.
+    pub fn delay(mut self, ms: u64) -> Self {
+        self.delay_ms = ms;
         self
     }
 
@@ -73,6 +83,7 @@ impl StubResponse {
             body: None,
             headers: Vec::new(),
             conditional: false,
+            delay_ms: 0,
         }
     }
 }
@@ -93,6 +104,16 @@ pub struct GithubStub {
     pub url: String,
     routes: Routes,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    max_in_flight: Arc<AtomicUsize>,
+}
+
+/// Counts a request as in flight until dropped.
+struct InFlight(Arc<AtomicUsize>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl GithubStub {
@@ -102,9 +123,16 @@ impl GithubStub {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (r, q) = (routes.clone(), requests.clone());
+        let max_in_flight: Arc<AtomicUsize> = Arc::default();
+        let in_flight: Arc<AtomicUsize> = Arc::default();
+        let (peak, now_in) = (max_in_flight.clone(), in_flight);
         let app = axum::Router::new().fallback(move |req: Request<Body>| {
             let (routes, requests) = (r.clone(), q.clone());
+            let (peak, now_in) = (peak.clone(), now_in.clone());
             async move {
+                let current = now_in.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(current, Ordering::SeqCst);
+                let _in_flight = InFlight(now_in);
                 let (parts, body) = req.into_parts();
                 let header = |n: &str| {
                     parts
@@ -165,6 +193,9 @@ impl GithubStub {
                 {
                     r = StubResponse::not_modified();
                 }
+                if r.delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(r.delay_ms)).await;
+                }
                 let mut res = Response::builder().status(StatusCode::from_u16(r.status).unwrap());
                 for (n, v) in &r.headers {
                     res = res.header(n, v);
@@ -182,6 +213,7 @@ impl GithubStub {
             url,
             routes,
             requests,
+            max_in_flight,
         }
     }
 
@@ -234,6 +266,11 @@ impl GithubStub {
             .into_iter()
             .map(|r| r.path_and_query)
             .collect()
+    }
+
+    /// The most requests the stub held at once.
+    pub fn max_in_flight(&self) -> usize {
+        self.max_in_flight.load(Ordering::SeqCst)
     }
 
     pub fn clear(&self) {

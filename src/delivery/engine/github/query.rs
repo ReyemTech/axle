@@ -1,0 +1,355 @@
+//! The batched GraphQL reads and the serde mirror of their one shared fragment.
+
+use serde::Deserialize;
+
+/// Pull requests per GraphQL page.
+pub(crate) const PR_PAGE: u32 = 20;
+/// Pages read per repository and reconcile: 100 open PRs. A larger repository is read in
+/// turns, each reconcile going on from where the last one stopped.
+pub(crate) const MAX_PAGES: u32 = 5;
+
+/// The `Cr` fragment, shared by both queries. Required checks come from the base branch's
+/// protection rule (`baseRef`), not from `isRequired`, whose argument cannot name a node's
+/// own id in a batched query.
+macro_rules! fragment {
+    () => {
+        concat!(
+    "fragment Cr on PullRequest { id number title state isDraft url createdAt updatedAt ",
+    "author { __typename login } headRefName headRefOid baseRefName baseRefOid ",
+    "baseRef { branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } } } ",
+    "mergeable mergeStateStatus mergedAt mergeCommit { oid parents { totalCount } } ",
+    "commits(last: 30) { totalCount nodes { commit { oid authors(first: 3) { nodes { user { login } email } } } } } ",
+    "latestHeadCheck: commits(last: 1) { nodes { commit { statusCheckRollup { state ",
+    "contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ",
+    "... on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } } ",
+    "... on StatusContext { context state targetUrl } } } } } } } ",
+    "latestReviews(first: 50) { nodes { author { __typename login } authorAssociation state submittedAt commit { oid } } } ",
+    "reviewThreads(first: 50) { totalCount nodes { isResolved isOutdated path line ",
+    "comments(first: 1) { nodes { id author { __typename login } body createdAt url } } } } ",
+    "comments(last: 50) { totalCount nodes { id author { __typename login } body createdAt url } } ",
+    "files(first: 100) { totalCount nodes { path additions deletions changeType } } }"
+        )
+    };
+}
+
+/// Open pull requests of one repository, newest first. The order is by creation, which a
+/// PR's activity does not change, so a cursor kept between reconciles (see
+/// `GithubForge::observe_repo`) still marks the same place in the list.
+pub const OPEN_PRS_QUERY: &str = concat!(
+    "query($owner: String!, $name: String!, $first: Int!, $after: String) { ",
+    "rateLimit { cost remaining resetAt } ",
+    "repository(owner: $owner, name: $name) { defaultBranchRef { name } ",
+    "pullRequests(states: OPEN, first: $first, after: $after, ",
+    "orderBy: {field: CREATED_AT, direction: DESC}) { ",
+    "pageInfo { hasNextPage endCursor } nodes { ...Cr } } } } ",
+    fragment!()
+);
+
+/// One pull request in any state.
+pub const ONE_PR_QUERY: &str = concat!(
+    "query($owner: String!, $name: String!, $n: Int!) { ",
+    "rateLimit { cost remaining resetAt } ",
+    "repository(owner: $owner, name: $name) { defaultBranchRef { name } ",
+    "pullRequest(number: $n) { ...Cr } } } ",
+    fragment!()
+);
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct OpenData {
+    pub repository: Option<OpenRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OpenRepo {
+    pub default_branch_ref: Option<Named>,
+    pub pull_requests: PrPage,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrPage {
+    pub page_info: PageInfo,
+    pub nodes: Vec<Option<GqlPr>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PageInfo {
+    #[serde(default)]
+    pub has_next_page: bool,
+    #[serde(default)]
+    pub end_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct OneData {
+    pub repository: Option<OneRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OneRepo {
+    pub default_branch_ref: Option<Named>,
+    pub pull_request: Option<GqlPr>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Named {
+    pub name: String,
+}
+
+/// A GraphQL connection: GitHub's own count and the nodes it returned (a node can be null).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Conn<T> {
+    #[serde(default)]
+    pub total_count: i64,
+    #[serde(default = "Vec::new")]
+    pub nodes: Vec<Option<T>>,
+}
+
+impl<T> Default for Conn<T> {
+    fn default() -> Self {
+        Self {
+            total_count: 0,
+            nodes: Vec::new(),
+        }
+    }
+}
+
+impl<T> Conn<T> {
+    pub fn items(&self) -> impl Iterator<Item = &T> {
+        self.nodes.iter().flatten()
+    }
+
+    /// GitHub holds more than the nodes returned.
+    pub fn is_complete(&self) -> bool {
+        self.total_count <= self.items().count() as i64
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct GqlActor {
+    #[serde(rename = "__typename", default)]
+    pub typename: String,
+    #[serde(default)]
+    pub login: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlPr {
+    pub number: i64,
+    #[serde(default)]
+    pub title: String,
+    pub state: String,
+    #[serde(default)]
+    pub is_draft: bool,
+    pub author: Option<GqlActor>,
+    #[serde(default)]
+    pub head_ref_name: String,
+    #[serde(default)]
+    pub head_ref_oid: String,
+    #[serde(default)]
+    pub base_ref_name: String,
+    #[serde(default)]
+    pub base_ref_oid: String,
+    pub base_ref: Option<GqlBaseRef>,
+    pub mergeable: Option<String>,
+    pub merge_state_status: Option<String>,
+    pub merged_at: Option<String>,
+    pub merge_commit: Option<GqlMergeCommit>,
+    #[serde(default)]
+    pub commits: Conn<GqlCommitNode>,
+    #[serde(default)]
+    pub latest_head_check: Conn<GqlHeadCheck>,
+    #[serde(default)]
+    pub latest_reviews: Conn<GqlReview>,
+    #[serde(default)]
+    pub review_threads: Conn<GqlThread>,
+    #[serde(default)]
+    pub comments: Conn<GqlComment>,
+    #[serde(default)]
+    pub files: Conn<GqlFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlBaseRef {
+    pub branch_protection_rule: Option<GqlProtection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlProtection {
+    #[serde(default)]
+    pub required_status_check_contexts: Vec<String>,
+    #[serde(default)]
+    pub required_status_checks: Vec<GqlRequiredCheck>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlRequiredCheck {
+    #[serde(default)]
+    pub context: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlMergeCommit {
+    #[serde(default)]
+    pub oid: String,
+    pub parents: Option<Count>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Count {
+    #[serde(default)]
+    pub total_count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlCommitNode {
+    pub commit: GqlCommit,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlCommit {
+    #[serde(default)]
+    pub oid: String,
+    #[serde(default)]
+    pub authors: Conn<GqlCommitAuthor>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlCommitAuthor {
+    pub user: Option<GqlLogin>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlLogin {
+    #[serde(default)]
+    pub login: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlHeadCheck {
+    pub commit: GqlHeadCommit,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlHeadCommit {
+    pub status_check_rollup: Option<GqlRollup>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlRollup {
+    pub state: Option<String>,
+    #[serde(default)]
+    pub contexts: GqlContexts,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlContexts {
+    #[serde(default)]
+    pub page_info: PageInfo,
+    #[serde(default)]
+    pub nodes: Vec<Option<GqlContext>>,
+}
+
+/// A check run or a status context: one flat shape, the unused half absent.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlContext {
+    #[serde(rename = "__typename", default)]
+    pub typename: String,
+    pub name: Option<String>,
+    pub status: Option<String>,
+    pub conclusion: Option<String>,
+    pub details_url: Option<String>,
+    pub check_suite: Option<GqlSuite>,
+    pub context: Option<String>,
+    pub state: Option<String>,
+    pub target_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlSuite {
+    pub app: Option<GqlApp>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlApp {
+    pub slug: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlReview {
+    pub author: Option<GqlActor>,
+    pub author_association: Option<String>,
+    pub state: String,
+    pub submitted_at: Option<String>,
+    pub commit: Option<GqlOid>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlOid {
+    #[serde(default)]
+    pub oid: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlThread {
+    #[serde(default)]
+    pub is_resolved: bool,
+    #[serde(default)]
+    pub is_outdated: bool,
+    pub path: Option<String>,
+    pub line: Option<i64>,
+    #[serde(default)]
+    pub comments: Conn<GqlComment>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlComment {
+    #[serde(default)]
+    pub id: String,
+    pub author: Option<GqlActor>,
+    #[serde(default)]
+    pub body: String,
+    pub created_at: Option<String>,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlFile {
+    pub path: String,
+    #[serde(default)]
+    pub additions: i64,
+    #[serde(default)]
+    pub deletions: i64,
+    pub change_type: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queries_have_no_is_required_and_no_bare_field_arguments() {
+        for q in [OPEN_PRS_QUERY, ONE_PR_QUERY] {
+            assert!(!q.contains("isRequired"));
+            assert!(!q.contains(": id)") && !q.contains(": id,"));
+            assert!(q.contains("rateLimit { cost remaining resetAt }"));
+            assert!(q.contains("branchProtectionRule"));
+            assert!(q.contains("authors(first: 3) { nodes { user { login } email } }"));
+        }
+    }
+}

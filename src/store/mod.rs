@@ -20,6 +20,7 @@ mod auth;
 mod autonomy;
 mod delegations;
 mod delivery;
+mod engine;
 mod github;
 mod handoffs;
 mod hosts;
@@ -45,6 +46,7 @@ pub use auth::*;
 pub use autonomy::*;
 pub use delegations::*;
 pub use delivery::*;
+pub use engine::*;
 pub use github::*;
 pub use handoffs::*;
 pub use hosts::*;
@@ -1652,6 +1654,58 @@ pub trait Store: Send + Sync {
         plan: &archive::ImportPlan,
         source: &mut dyn archive::ArchiveSource,
     ) -> StoreResult<archive::ImportOutcome>;
+
+    // ---------------------------------------------------------------- delivery engine
+
+    /// Queues `w.key`, deduped on the key. A new key inserts a queued row. An existing queued
+    /// row: a `Nudge` sets `not_before = min(old, new)` and `reason = nudge`; a `Reconcile`
+    /// changes nothing. An existing leased row: sets `requeue = true` (a nudge also lowers
+    /// `not_before`). Returns the row.
+    async fn enqueue_engine_work(&self, w: &NewEngineWork<'_>) -> StoreResult<EngineWork>;
+    /// One guarded statement: leases the row with the smallest `not_before` that is queued
+    /// with `not_before <= now`, or leased with `lease_until < now`. Sets a new lease token and
+    /// `lease_until = now + lease_for`. `None` when nothing is due.
+    async fn claim_engine_work(
+        &self,
+        now: OffsetDateTime,
+        lease_for: Duration,
+    ) -> StoreResult<Option<EngineWork>>;
+    /// Ends a row leased under `lease_token`. `Done` without `requeue` deletes the row; `Done`
+    /// with `requeue` queues it again (`requeue = false`, `attempts = 0`, errors cleared);
+    /// `Retry` queues it with `attempts + 1`, the new `not_before` and the error columns,
+    /// `requeue = false`. `false` when the row is not leased under that token.
+    async fn finish_engine_work(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        end: WorkEnd<'_>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// The queue row of `key`, if any.
+    async fn engine_work(&self, key: &PrKey) -> StoreResult<Option<EngineWork>>;
+    /// The earliest time `claim_engine_work` can return a row: the smallest `not_before` of a
+    /// queued row or `lease_until` of a leased one. `None` when the queue is empty.
+    async fn next_engine_work_due(&self) -> StoreResult<Option<OffsetDateTime>>;
+    /// Upserts the one snapshot row per PR, only when `s.taken_at` is at least the stored
+    /// `taken_at` (`ON CONFLICT … DO UPDATE … WHERE`). Whether it wrote.
+    async fn upsert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool>;
+    /// The stored snapshot of `key`, if any.
+    async fn pr_snapshot(&self, key: &PrKey) -> StoreResult<Option<StoredSnapshot>>;
+    /// Every stored snapshot of one repo, by number.
+    async fn repo_pr_snapshots(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<StoredSnapshot>>;
+    /// Deletes up to `batch` `engine_actions` rows with `last_seen_at < before`, and up to
+    /// `batch` `pr_snapshots` rows with `taken_at < before` (a PR still in flight is re-read
+    /// every reconcile, so only gone or closed PRs age out).
+    async fn prune_engine_log(
+        &self,
+        before: OffsetDateTime,
+        batch: u32,
+    ) -> StoreResult<EnginePruned>;
 }
 
 /// Connects to the configured backend and runs its migrations.

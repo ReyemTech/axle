@@ -2078,4 +2078,78 @@ impl Store for MeteredStore {
         self.timed("consume_handoff", self.inner.consume_handoff(id, to, now))
             .await
     }
+
+    async fn enqueue_engine_work(&self, w: &NewEngineWork<'_>) -> StoreResult<EngineWork> {
+        self.timed("enqueue_engine_work", self.inner.enqueue_engine_work(w))
+            .await
+    }
+
+    async fn claim_engine_work(
+        &self,
+        now: OffsetDateTime,
+        lease_for: Duration,
+    ) -> StoreResult<Option<EngineWork>> {
+        self.timed(
+            "claim_engine_work",
+            self.inner.claim_engine_work(now, lease_for),
+        )
+        .await
+    }
+
+    async fn finish_engine_work(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        end: WorkEnd<'_>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "finish_engine_work",
+            self.inner.finish_engine_work(id, lease_token, end, now),
+        )
+        .await
+    }
+
+    async fn engine_work(&self, key: &PrKey) -> StoreResult<Option<EngineWork>> {
+        self.timed("engine_work", self.inner.engine_work(key)).await
+    }
+
+    async fn next_engine_work_due(&self) -> StoreResult<Option<OffsetDateTime>> {
+        self.timed("next_engine_work_due", self.inner.next_engine_work_due())
+            .await
+    }
+
+    async fn upsert_pr_snapshot(&self, s: &SnapshotWrite<'_>) -> StoreResult<bool> {
+        self.timed("upsert_pr_snapshot", self.inner.upsert_pr_snapshot(s))
+            .await
+    }
+
+    async fn pr_snapshot(&self, key: &PrKey) -> StoreResult<Option<StoredSnapshot>> {
+        self.timed("pr_snapshot", self.inner.pr_snapshot(key)).await
+    }
+
+    async fn repo_pr_snapshots(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<StoredSnapshot>> {
+        self.timed(
+            "repo_pr_snapshots",
+            self.inner.repo_pr_snapshots(forge, host, repo_path),
+        )
+        .await
+    }
+
+    async fn prune_engine_log(
+        &self,
+        before: OffsetDateTime,
+        batch: u32,
+    ) -> StoreResult<EnginePruned> {
+        self.timed(
+            "prune_engine_log",
+            self.inner.prune_engine_log(before, batch),
+        )
+        .await
+    }
 }

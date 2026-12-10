@@ -1,0 +1,529 @@
+//! GitHub's words onto the neutral model.
+
+use std::collections::HashSet;
+
+use time::OffsetDateTime;
+
+use super::query::{GqlActor, GqlComment, GqlPr};
+use crate::delivery::engine::model::{
+    Access, COMMENT_BODY_MAX, ChangeRequest, ChangedFile, Check, CheckRollup, CheckState, Checks,
+    Comment, Commit, Conversation, CrState, ForgeRepo, MergeMethod, MergeState, Person, PrSnapshot,
+    Review, Reviews, Thread, Threads, Verdict,
+};
+
+fn parse_time(s: Option<&str>) -> Option<OffsetDateTime> {
+    s.and_then(|s| OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok())
+}
+
+fn person(a: &GqlActor) -> Person {
+    Person {
+        login: a.login.clone(),
+        bot: a.typename == "Bot",
+    }
+}
+
+fn comment(c: &GqlComment) -> Option<Comment> {
+    Some(Comment {
+        id: c.id.clone(),
+        author: c.author.as_ref().map(person),
+        body: c.body.chars().take(COMMENT_BODY_MAX).collect(),
+        created_at: parse_time(c.created_at.as_deref())?,
+        url: c.url.clone(),
+    })
+}
+
+fn access(word: Option<&str>) -> Access {
+    match word {
+        Some("OWNER") => Access::Owner,
+        Some("MEMBER") => Access::Member,
+        Some("COLLABORATOR") => Access::Collaborator,
+        Some("CONTRIBUTOR") => Access::Contributor,
+        Some("NONE" | "FIRST_TIMER" | "FIRST_TIME_CONTRIBUTOR") => Access::None,
+        _ => Access::Unknown,
+    }
+}
+
+/// Check names the base branch's protection rule requires; none without a rule.
+fn required_names(pr: &GqlPr) -> HashSet<&str> {
+    let Some(rule) = pr
+        .base_ref
+        .as_ref()
+        .and_then(|b| b.branch_protection_rule.as_ref())
+    else {
+        return HashSet::new();
+    };
+    rule.required_status_check_contexts
+        .iter()
+        .map(String::as_str)
+        .chain(
+            rule.required_status_checks
+                .iter()
+                .map(|c| c.context.as_str()),
+        )
+        .collect()
+}
+
+fn checks(pr: &GqlPr) -> Checks {
+    let required = required_names(pr);
+    let rollup_node = pr
+        .latest_head_check
+        .items()
+        .next()
+        .and_then(|n| n.commit.status_check_rollup.as_ref());
+    let Some(r) = rollup_node else {
+        return Checks {
+            rollup: CheckRollup::None,
+            items: Vec::new(),
+            complete: true,
+        };
+    };
+    let items = r
+        .contexts
+        .nodes
+        .iter()
+        .flatten()
+        .map(|c| {
+            if c.typename == "StatusContext" {
+                Check {
+                    name: c.context.clone().unwrap_or_default(),
+                    source: None,
+                    state: check_state(None, c.state.as_deref()),
+                    required: required.contains(c.context.as_deref().unwrap_or_default()),
+                    url: c.target_url.clone(),
+                }
+            } else {
+                Check {
+                    name: c.name.clone().unwrap_or_default(),
+                    source: c
+                        .check_suite
+                        .as_ref()
+                        .and_then(|s| s.app.as_ref())
+                        .and_then(|a| a.slug.clone()),
+                    state: check_state(c.status.as_deref(), c.conclusion.as_deref()),
+                    required: required.contains(c.name.as_deref().unwrap_or_default()),
+                    url: c.details_url.clone(),
+                }
+            }
+        })
+        .collect();
+    Checks {
+        rollup: rollup(r.state.as_deref()),
+        items,
+        complete: !r.contexts.page_info.has_next_page,
+    }
+}
+
+pub(crate) fn to_snapshot(
+    repo: &ForgeRepo,
+    pr: &GqlPr,
+    default_branch: Option<&str>,
+    patch_hash: Option<String>,
+    taken_at: OffsetDateTime,
+    label: &str,
+) -> PrSnapshot {
+    let state = match pr.state.as_str() {
+        "MERGED" => CrState::Merged,
+        "CLOSED" => CrState::Closed,
+        _ => CrState::Open,
+    };
+    let merge_method = match (state, &pr.merge_commit) {
+        (CrState::Merged, Some(mc)) => match mc.parents.as_ref().map(|p| p.total_count) {
+            Some(n) if n >= 2 => Some(MergeMethod::MergeCommit),
+            Some(1) => Some(MergeMethod::Linear),
+            _ => None,
+        },
+        _ => None,
+    };
+    let change = ChangeRequest {
+        number: pr.number,
+        state,
+        draft: pr.is_draft,
+        title: pr.title.clone(),
+        author: pr.author.as_ref().map(person),
+        source_branch: pr.head_ref_name.clone(),
+        target_branch: pr.base_ref_name.clone(),
+        default_branch: default_branch.map(str::to_string),
+        head_sha: pr.head_ref_oid.clone(),
+        base_sha: pr.base_ref_oid.clone(),
+        mergeable: match pr.mergeable.as_deref() {
+            Some("MERGEABLE") => Some(true),
+            Some("CONFLICTING") => Some(false),
+            _ => None,
+        },
+        merge_state: merge_state(pr.merge_state_status.as_deref().unwrap_or("UNKNOWN")),
+        commits: pr
+            .commits
+            .items()
+            .map(|n| Commit {
+                sha: n.commit.oid.clone(),
+                authors: n
+                    .commit
+                    .authors
+                    .items()
+                    .filter_map(|a| a.user.as_ref().map(|u| u.login.clone()))
+                    .collect(),
+            })
+            .collect(),
+        commits_complete: pr.commits.is_complete(),
+        files: pr
+            .files
+            .items()
+            .map(|f| ChangedFile {
+                path: f.path.clone(),
+                additions: f.additions,
+                deletions: f.deletions,
+                change: f.change_type.as_deref().unwrap_or_default().to_lowercase(),
+            })
+            .collect(),
+        files_complete: pr.files.is_complete(),
+        patch_hash,
+        merge_commit_sha: pr.merge_commit.as_ref().map(|m| m.oid.clone()),
+        merged_at: parse_time(pr.merged_at.as_deref()),
+        merge_method,
+    };
+    let reviews = Reviews {
+        items: pr
+            .latest_reviews
+            .items()
+            .filter_map(|r| {
+                let verdict = match r.state.as_str() {
+                    "APPROVED" => Verdict::Approved,
+                    "CHANGES_REQUESTED" => Verdict::ChangesRequested,
+                    "COMMENTED" => Verdict::Commented,
+                    _ => return None,
+                };
+                Some(Review {
+                    reviewer: r.author.as_ref().map_or_else(
+                        || Person {
+                            login: "ghost".into(),
+                            bot: false,
+                        },
+                        person,
+                    ),
+                    access: if r.author.is_some() {
+                        access(r.author_association.as_deref())
+                    } else {
+                        Access::Unknown
+                    },
+                    verdict,
+                    head_sha: r.commit.as_ref().map(|c| c.oid.clone()),
+                    submitted_at: parse_time(r.submitted_at.as_deref()),
+                })
+            })
+            .collect(),
+    };
+    let threads = Threads {
+        items: pr
+            .review_threads
+            .items()
+            .map(|t| Thread {
+                resolved: t.is_resolved,
+                outdated: t.is_outdated,
+                path: t.path.clone(),
+                line: t.line,
+                first: t.comments.items().next().and_then(comment),
+            })
+            .collect(),
+        complete: pr.review_threads.is_complete(),
+    };
+    let comments: Vec<Comment> = pr.comments.items().filter_map(comment).collect();
+    let dropped = comments.len() < pr.comments.items().count();
+    let conversation = Conversation {
+        comments,
+        complete: pr.comments.is_complete() && !dropped,
+    };
+    PrSnapshot {
+        repo: repo.clone(),
+        change,
+        checks: checks(pr),
+        reviews,
+        threads,
+        conversation,
+        taken_at,
+        observed_with: label.to_string(),
+    }
+}
+
+pub(crate) fn merge_state(word: &str) -> MergeState {
+    match word {
+        "CLEAN" | "HAS_HOOKS" => MergeState::Clean,
+        "BEHIND" => MergeState::Behind,
+        "DIRTY" => MergeState::Conflict,
+        "BLOCKED" | "DRAFT" => MergeState::Blocked,
+        "UNSTABLE" => MergeState::Unstable,
+        _ => MergeState::Unknown,
+    }
+}
+
+/// A check run's `status` and `conclusion`, or a status context (no status) and its `state`.
+pub(crate) fn check_state(status: Option<&str>, conclusion_or_state: Option<&str>) -> CheckState {
+    if status.is_some_and(|s| s != "COMPLETED") {
+        return CheckState::Pending;
+    }
+    match conclusion_or_state {
+        Some("SUCCESS") => CheckState::Passing,
+        Some("NEUTRAL") => CheckState::Neutral,
+        Some("SKIPPED") => CheckState::Skipped,
+        Some(
+            "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+            | "STALE",
+        ) => CheckState::Failing,
+        _ => CheckState::Pending,
+    }
+}
+
+pub(crate) fn rollup(word: Option<&str>) -> CheckRollup {
+    match word {
+        Some("SUCCESS") => CheckRollup::Passing,
+        Some("PENDING" | "EXPECTED") => CheckRollup::Pending,
+        Some("FAILURE" | "ERROR") => CheckRollup::Failing,
+        _ => CheckRollup::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::delivery::engine::model::ForgeKind;
+
+    fn repo() -> ForgeRepo {
+        ForgeRepo {
+            forge: ForgeKind::Github,
+            host: "github.com".into(),
+            path: "acme/web".into(),
+        }
+    }
+
+    fn pr(extra: serde_json::Value) -> GqlPr {
+        let mut v = json!({
+            "number": 7, "title": "t", "state": "OPEN", "isDraft": false,
+            "author": {"__typename": "User", "login": "octo"},
+            "headRefName": "feat", "headRefOid": "aaa", "baseRefName": "main", "baseRefOid": "bbb",
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"
+        });
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn snap(p: &GqlPr) -> PrSnapshot {
+        to_snapshot(
+            &repo(),
+            p,
+            Some("main"),
+            None,
+            datetime!(2026-12-09 12:00 UTC),
+            "lbl",
+        )
+    }
+
+    #[test]
+    fn merge_state_words() {
+        for (w, s) in [
+            ("CLEAN", MergeState::Clean),
+            ("HAS_HOOKS", MergeState::Clean),
+            ("BEHIND", MergeState::Behind),
+            ("DIRTY", MergeState::Conflict),
+            ("BLOCKED", MergeState::Blocked),
+            ("DRAFT", MergeState::Blocked),
+            ("UNSTABLE", MergeState::Unstable),
+            ("UNKNOWN", MergeState::Unknown),
+            ("WHATEVER", MergeState::Unknown),
+        ] {
+            assert_eq!(merge_state(w), s, "{w}");
+        }
+        assert_eq!(snap(&pr(json!({}))).change.mergeable, Some(true));
+        let c = snap(&pr(json!({"mergeable": "CONFLICTING"})));
+        assert_eq!(c.change.mergeable, Some(false));
+        assert_eq!(
+            snap(&pr(json!({"mergeable": "UNKNOWN"}))).change.mergeable,
+            None
+        );
+    }
+
+    #[test]
+    fn check_states_and_rollup() {
+        let run = |s: &str, c: Option<&str>| check_state(Some(s), c);
+        assert_eq!(run("COMPLETED", Some("TIMED_OUT")), CheckState::Failing);
+        assert_eq!(run("IN_PROGRESS", None), CheckState::Pending);
+        assert_eq!(run("COMPLETED", Some("SUCCESS")), CheckState::Passing);
+        assert_eq!(run("COMPLETED", Some("NEUTRAL")), CheckState::Neutral);
+        assert_eq!(run("COMPLETED", Some("SKIPPED")), CheckState::Skipped);
+        for c in [
+            "FAILURE",
+            "CANCELLED",
+            "ACTION_REQUIRED",
+            "STARTUP_FAILURE",
+            "STALE",
+        ] {
+            assert_eq!(run("COMPLETED", Some(c)), CheckState::Failing, "{c}");
+        }
+        assert_eq!(check_state(None, Some("EXPECTED")), CheckState::Pending);
+        assert_eq!(check_state(None, Some("PENDING")), CheckState::Pending);
+        assert_eq!(check_state(None, Some("SUCCESS")), CheckState::Passing);
+        assert_eq!(check_state(None, Some("ERROR")), CheckState::Failing);
+        assert_eq!(check_state(None, Some("FAILURE")), CheckState::Failing);
+        assert_eq!(rollup(Some("SUCCESS")), CheckRollup::Passing);
+        assert_eq!(rollup(Some("EXPECTED")), CheckRollup::Pending);
+        assert_eq!(rollup(Some("PENDING")), CheckRollup::Pending);
+        assert_eq!(rollup(Some("ERROR")), CheckRollup::Failing);
+        assert_eq!(rollup(Some("FAILURE")), CheckRollup::Failing);
+        assert_eq!(rollup(None), CheckRollup::None);
+
+        let p = pr(
+            json!({"baseRef": {"branchProtectionRule": {"requiredStatusCheckContexts": ["build"],
+                "requiredStatusChecks": []}},
+            "latestHeadCheck": {"nodes": [{"commit": {"statusCheckRollup": {
+            "state": "FAILURE",
+            "contexts": {"pageInfo": {"hasNextPage": false}, "nodes": [
+                {"__typename": "CheckRun", "name": "build", "status": "COMPLETED",
+                 "conclusion": "TIMED_OUT", "detailsUrl": "https://x/1",
+                 "checkSuite": {"app": {"slug": "actions"}}},
+                {"__typename": "StatusContext", "context": "ci/legacy", "state": "EXPECTED",
+                 "targetUrl": null}
+            ]}}}}]}}),
+        );
+        let s = snap(&p);
+        assert_eq!(s.checks.rollup, CheckRollup::Failing);
+        assert!(s.checks.complete);
+        assert_eq!(s.checks.items.len(), 2);
+        let a = &s.checks.items[0];
+        assert_eq!(
+            (a.name.as_str(), a.state, a.required, a.source.as_deref()),
+            ("build", CheckState::Failing, true, Some("actions"))
+        );
+        let b = &s.checks.items[1];
+        assert_eq!(
+            (b.name.as_str(), b.state, b.required),
+            ("ci/legacy", CheckState::Pending, false)
+        );
+    }
+
+    #[test]
+    fn merge_method_from_parent_count() {
+        let merged = |n: i64| {
+            snap(&pr(
+                json!({"state": "MERGED", "mergedAt": "2026-12-09T11:00:00Z",
+                "mergeCommit": {"oid": "ccc", "parents": {"totalCount": n}}}),
+            ))
+        };
+        let two = merged(2);
+        assert_eq!(two.change.state, CrState::Merged);
+        assert_eq!(two.change.merge_method, Some(MergeMethod::MergeCommit));
+        assert_eq!(two.change.merge_commit_sha.as_deref(), Some("ccc"));
+        assert!(two.change.merged_at.is_some());
+        assert_eq!(merged(1).change.merge_method, Some(MergeMethod::Linear));
+        assert_eq!(snap(&pr(json!({}))).change.merge_method, None);
+    }
+
+    #[test]
+    fn truncated_lists_are_marked() {
+        let node = json!({"isResolved": false, "isOutdated": false, "path": "a", "line": 1,
+                          "comments": {"nodes": []}});
+        let p = pr(json!({"reviewThreads": {"totalCount": 51, "nodes": vec![node; 50]}}));
+        let s = snap(&p);
+        assert!(!s.threads.complete);
+        assert_eq!(s.threads.items.len(), 50);
+        assert!(snap(&pr(json!({}))).threads.complete);
+    }
+
+    #[test]
+    fn long_comment_is_cut() {
+        let body = "x".repeat(5_000);
+        let p = pr(json!({"comments": {"totalCount": 1, "nodes": [{
+            "id": "c1", "author": {"__typename": "Bot", "login": "ci"}, "body": body,
+            "createdAt": "2026-12-09T10:00:00Z", "url": null}]}}));
+        let s = snap(&p);
+        assert_eq!(
+            s.conversation.comments[0].body.chars().count(),
+            COMMENT_BODY_MAX
+        );
+        assert!(s.conversation.comments[0].author.as_ref().unwrap().bot);
+    }
+
+    #[test]
+    fn reviews_map_access_and_drop_pending() {
+        let rv = |a: &str, st: &str| {
+            json!({"author": {"__typename": "User", "login": "r"},
+            "authorAssociation": a, "state": st, "submittedAt": "2026-12-09T10:00:00Z",
+            "commit": {"oid": "aaa"}})
+        };
+        let p = pr(json!({"latestReviews": {"nodes": [
+            rv("MEMBER", "APPROVED"), rv("FIRST_TIMER", "CHANGES_REQUESTED"),
+            rv("MANNEQUIN", "COMMENTED"), rv("OWNER", "PENDING"), rv("OWNER", "DISMISSED")]}}));
+        let items = snap(&p).reviews.items;
+        assert_eq!(items.len(), 3);
+        assert_eq!(
+            (items[0].access, items[0].verdict),
+            (Access::Member, Verdict::Approved)
+        );
+        assert_eq!(
+            (items[1].access, items[1].verdict),
+            (Access::None, Verdict::ChangesRequested)
+        );
+        assert_eq!(
+            (items[2].access, items[2].verdict),
+            (Access::Unknown, Verdict::Commented)
+        );
+        assert_eq!(items[0].head_sha.as_deref(), Some("aaa"));
+    }
+
+    #[test]
+    fn required_comes_from_the_protection_rule() {
+        let checks = json!({"latestHeadCheck": {"nodes": [{"commit": {"statusCheckRollup": {
+            "state": "SUCCESS",
+            "contexts": {"pageInfo": {"hasNextPage": false}, "nodes": [
+                {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "StatusContext", "context": "ci/legacy", "state": "SUCCESS"}]}}}}]}});
+        let mut protected = checks.clone();
+        protected["baseRef"] = json!({"branchProtectionRule": {
+            "requiredStatusCheckContexts": ["ci/legacy"], "requiredStatusChecks": [{"context": "build"}]}});
+        let req: Vec<bool> = snap(&pr(protected))
+            .checks
+            .items
+            .iter()
+            .map(|c| c.required)
+            .collect();
+        assert_eq!(req, [true, true]);
+        let mut unprotected = checks;
+        unprotected["baseRef"] = json!({"branchProtectionRule": null});
+        let req: Vec<bool> = snap(&pr(unprotected))
+            .checks
+            .items
+            .iter()
+            .map(|c| c.required)
+            .collect();
+        assert_eq!(req, [false, false]);
+    }
+
+    #[test]
+    fn dropped_comment_marks_conversation_incomplete() {
+        let p = pr(json!({"comments": {"totalCount": 1, "nodes": [{
+            "id": "c1", "body": "x", "createdAt": null}]}}));
+        let s = snap(&p);
+        assert!(s.conversation.comments.is_empty());
+        assert!(!s.conversation.complete);
+    }
+
+    #[test]
+    fn review_without_author_is_kept_as_ghost() {
+        let p = pr(json!({"latestReviews": {"nodes": [{
+            "author": null, "authorAssociation": "OWNER", "state": "CHANGES_REQUESTED",
+            "submittedAt": "2026-12-09T10:00:00Z", "commit": {"oid": "aaa"}}]}}));
+        let items = snap(&p).reviews.items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].reviewer,
+            Person {
+                login: "ghost".into(),
+                bot: false
+            }
+        );
+        assert_eq!(items[0].access, Access::Unknown);
+        assert_eq!(items[0].verdict, Verdict::ChangesRequested);
+    }
+}

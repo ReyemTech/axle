@@ -15,6 +15,7 @@ mod autonomy;
 mod delegations;
 mod delivery;
 mod done_ack;
+mod engine;
 mod events;
 mod github;
 mod handoffs;

@@ -1,0 +1,546 @@
+//! The engine observer against a scripted `FakeForge`: what it reads, what it writes, and
+//! how one repo failing leaves the others alone.
+
+#[macro_use]
+mod common;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use axle::clock::TestClock;
+use axle::delivery::engine::forge::{Capabilities, KnownHead, KnownHeads, RepoObservation};
+use axle::delivery::engine::model::*;
+use axle::delivery::engine::observe::Observer;
+use axle::delivery::engine::queue::{enqueue_nudge, enqueue_reconcile};
+use axle::delivery::engine::{Forge, ObserveError};
+use axle::delivery::github::poller::LogSink;
+use axle::domain::{DeliveryStage, ProjectDelivery, SessionId};
+use axle::service::delivery::DeliveryService;
+use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::tasks::{Caller, NewTask, TaskService};
+use axle::store::{REPO_WORK, Store, WorkReason, WorkState};
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+
+const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
+
+fn repo(path: &str) -> ForgeRepo {
+    forge_repo(path)
+}
+
+fn forge_repo(path: &str) -> ForgeRepo {
+    ForgeRepo {
+        forge: ForgeKind::Github,
+        host: "github.com".into(),
+        path: path.into(),
+    }
+}
+
+fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
+    PrSnapshot {
+        repo: repo(path),
+        change: ChangeRequest {
+            number: n,
+            state,
+            draft: false,
+            title: format!("t{n}"),
+            author: None,
+            source_branch: "feat/x".into(),
+            target_branch: "main".into(),
+            default_branch: Some("main".into()),
+            head_sha: sha.into(),
+            base_sha: "base".into(),
+            mergeable: Some(true),
+            merge_state: MergeState::Clean,
+            commits: vec![],
+            commits_complete: true,
+            files: vec![],
+            files_complete: true,
+            patch_hash: Some("h".into()),
+            merge_commit_sha: None,
+            merged_at: None,
+            merge_method: None,
+        },
+        checks: Checks {
+            rollup: CheckRollup::None,
+            items: vec![],
+            complete: true,
+        },
+        reviews: Reviews { items: vec![] },
+        threads: Threads {
+            items: vec![],
+            complete: true,
+        },
+        conversation: Conversation {
+            comments: vec![],
+            complete: true,
+        },
+        taken_at: T0,
+        observed_with: "env:AXL_GITHUB_TOKEN".into(),
+    }
+}
+
+type Probe = (Arc<dyn Store>, Vec<String>);
+
+#[derive(Default)]
+struct FakeForge {
+    repos: Mutex<HashMap<String, Result<Vec<PrSnapshot>, ObserveError>>>,
+    truncated: Mutex<bool>,
+    /// `observe_repo` returns its snapshots stopped part-way on this error.
+    stopped: Mutex<Option<ObserveError>>,
+    ones: Mutex<HashMap<i64, PrSnapshot>>,
+    known_seen: Mutex<Vec<(String, KnownHeads)>>,
+    one_calls: Mutex<Vec<i64>>,
+    /// On every `observe_repo`: the states of these queue rows at that moment.
+    probe: Mutex<Option<Probe>>,
+    probed: Mutex<Vec<Vec<WorkState>>>,
+}
+
+#[async_trait]
+impl Forge for FakeForge {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Github
+    }
+    fn host(&self) -> &str {
+        "github.com"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            batch_observe: true,
+            required_checks: true,
+            review_threads: true,
+            exact_merge_method: false,
+        }
+    }
+    async fn observe_repo(
+        &self,
+        repo: &ForgeRepo,
+        known: &KnownHeads,
+    ) -> Result<RepoObservation, ObserveError> {
+        let probe = self.probe.lock().unwrap().clone();
+        if let Some((store, paths)) = probe {
+            let mut states = vec![];
+            for p in &paths {
+                if let Some(w) = store.engine_work(&forge_repo(p).key(0)).await.unwrap() {
+                    states.push(w.state);
+                }
+            }
+            self.probed.lock().unwrap().push(states);
+        }
+        self.known_seen
+            .lock()
+            .unwrap()
+            .push((repo.path.clone(), known.clone()));
+        let r = self.repos.lock().unwrap().get(&repo.path).cloned();
+        match r {
+            Some(Ok(snapshots)) => Ok(RepoObservation {
+                snapshots,
+                truncated: *self.truncated.lock().unwrap(),
+                stopped: self.stopped.lock().unwrap().clone(),
+            }),
+            Some(Err(e)) => Err(e),
+            None => Ok(RepoObservation {
+                snapshots: vec![],
+                truncated: false,
+                stopped: None,
+            }),
+        }
+    }
+    async fn observe_one(
+        &self,
+        _repo: &ForgeRepo,
+        number: i64,
+        _known: Option<&KnownHead>,
+    ) -> Result<Option<PrSnapshot>, ObserveError> {
+        self.one_calls.lock().unwrap().push(number);
+        Ok(self.ones.lock().unwrap().get(&number).cloned())
+    }
+}
+
+struct Fx {
+    clock: Arc<TestClock>,
+    forge: Arc<FakeForge>,
+    obs: Observer,
+    logs: Arc<Mutex<Vec<String>>>,
+}
+
+fn fx(store: Arc<dyn Store>) -> Fx {
+    let clock = Arc::new(TestClock::new(T0));
+    let forge = Arc::new(FakeForge::default());
+    let logs: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = logs.clone();
+    let log: LogSink = Arc::new(move |l| sink.lock().unwrap().push(l));
+    let obs = Observer::new(store.clone(), clock.clone(), forge.clone(), log);
+    Fx {
+        clock,
+        forge,
+        obs,
+        logs,
+    }
+}
+
+async fn project(store: &Arc<dyn Store>, repo: &str, stages: bool, github: bool) {
+    let p = store
+        .upsert_project(&format!("github.com/{repo}"), repo, T0)
+        .await
+        .unwrap();
+    let mut d = ProjectDelivery::defaults(&p, T0);
+    if stages {
+        d.stages = vec![DeliveryStage::InPr, DeliveryStage::Merged];
+    }
+    d.github_enabled = github;
+    store.set_project_delivery(&d, None, None).await.unwrap();
+}
+
+async fn queued(store: &Arc<dyn Store>, path: &str) -> axle::store::EngineWork {
+    store
+        .engine_work(&repo(path).key(REPO_WORK))
+        .await
+        .unwrap()
+        .expect("work row")
+}
+
+store_matrix!(reconcile_enqueues_qualifying_repos, |store: Arc<
+    dyn Store,
+>| async move {
+    project(&store, "acme/web", true, true).await;
+    project(&store, "acme/web", true, true).await;
+    project(&store, "acme/api", false, true).await;
+    project(&store, "acme/cli", true, false).await;
+    assert_eq!(
+        enqueue_reconcile(&*store, "github.com", T0).await.unwrap(),
+        1
+    );
+    let w = queued(&store, "acme/web").await;
+    assert_eq!(w.reason, WorkReason::Reconcile);
+    assert_eq!(w.key.number, 0);
+    assert_eq!(
+        enqueue_reconcile(&*store, "github.com", T0).await.unwrap(),
+        1
+    );
+    assert!(
+        store
+            .engine_work(&repo("acme/api").key(0))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .engine_work(&repo("acme/cli").key(0))
+            .await
+            .unwrap()
+            .is_none()
+    );
+});
+
+store_matrix!(
+    observer_writes_open_snapshots,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store.clone());
+        f.forge.repos.lock().unwrap().insert(
+            "acme/web".into(),
+            Ok(vec![
+                snap("acme/web", 1, "a1", CrState::Open),
+                snap("acme/web", 2, "b2", CrState::Open),
+            ]),
+        );
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        assert_eq!(f.obs.drain(4, Duration::minutes(10)).await, (1, 0));
+        assert!(
+            store
+                .engine_work(&repo("acme/web").key(0))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for n in [1, 2] {
+            let s = store
+                .pr_snapshot(&repo("acme/web").key(n))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(s.state, "open");
+        }
+    }
+);
+
+store_matrix!(
+    observer_passes_known_heads,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store.clone());
+        f.forge.repos.lock().unwrap().insert(
+            "acme/web".into(),
+            Ok(vec![snap("acme/web", 1, "aaa", CrState::Open)]),
+        );
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        f.obs.drain(1, Duration::minutes(10)).await;
+        f.clock.advance(Duration::minutes(1));
+        enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+            .await
+            .unwrap();
+        f.obs.drain(1, Duration::minutes(10)).await;
+        let seen = f.forge.known_seen.lock().unwrap();
+        let (_, known) = &seen[1];
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[&1].head_sha, "aaa");
+        assert_eq!(known[&1].target_branch.as_deref(), Some("main"));
+        assert_eq!(known[&1].patch_hash.as_deref(), Some("h"));
+    }
+);
+
+impl Fx {
+    fn clock_now(&self) -> OffsetDateTime {
+        use axle::clock::Clock;
+        self.clock.now()
+    }
+}
+
+store_matrix_raw!(
+    observer_reads_linked_closed_pr,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let tasks = TaskService::new(
+            store.clone(),
+            clock.clone(),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        );
+        let delivery = DeliveryService::new(store.clone(), clock.clone());
+        let owner = IdentityService::resolve(
+            &*store,
+            &*clock,
+            IdentityInput {
+                project_key: Some("github.com/Acme/Web".into()),
+                host: "mac".into(),
+                harness: "claude-code".into(),
+                session: SessionId::new(),
+                token: common::token(&*store).await,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap();
+        let p = owner.project.clone().unwrap();
+        delivery
+            .set_stages(&p, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+            .await
+            .unwrap();
+        let t = tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: p.id,
+                    title: "t".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        tasks.claim(&owner, t.id).await.unwrap();
+        delivery
+            .link_pr(Caller::Human, t.id, "https://github.com/Acme/Web/pull/9")
+            .await
+            .unwrap();
+        // The stored repo differs from the project's only in case.
+        raw.execute("UPDATE task_prs SET repo = 'Acme/Web'").await;
+
+        let f = fx(store.clone());
+        f.forge
+            .ones
+            .lock()
+            .unwrap()
+            .insert(9, snap("acme/web", 9, "z9", CrState::Merged));
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        f.obs.drain(1, Duration::minutes(10)).await;
+        assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9]);
+        let s = store
+            .pr_snapshot(&repo("acme/web").key(9))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.state, "merged");
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        f.obs.drain(1, Duration::minutes(10)).await;
+        assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9]);
+    }
+);
+
+store_matrix!(permission_error_stops_only_that_repo, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store.clone());
+    {
+        let mut r = f.forge.repos.lock().unwrap();
+        r.insert(
+            "acme/a".into(),
+            Err(ObserveError::MissingPermission { permission: None }),
+        );
+        r.insert(
+            "acme/b".into(),
+            Ok(vec![snap("acme/b", 1, "b1", CrState::Open)]),
+        );
+    }
+    enqueue_nudge(&*store, &repo("acme/a"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/b"), T0).await.unwrap();
+    assert_eq!(f.obs.drain(4, Duration::minutes(10)).await, (1, 1));
+    assert!(
+        store
+            .pr_snapshot(&repo("acme/b").key(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let w = queued(&store, "acme/a").await;
+    assert_eq!(w.state, WorkState::Queued);
+    assert_eq!(w.last_error_class.as_deref(), Some("missing_permission"));
+    assert_eq!(w.not_before, T0 + Duration::minutes(15));
+    assert!(
+        f.logs.lock().unwrap()[0]
+            .starts_with("engine: observe github.com/acme/a: missing_permission")
+    );
+});
+
+store_matrix!(
+    observer_writes_nothing_on_error,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store.clone());
+        f.forge.repos.lock().unwrap().insert(
+            "acme/web".into(),
+            Err(ObserveError::Query {
+                messages: vec!["boom".into()],
+            }),
+        );
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        f.obs.drain(1, Duration::minutes(10)).await;
+        assert!(
+            store
+                .repo_pr_snapshots("github", "github.com", "acme/web")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let w = queued(&store, "acme/web").await;
+        assert!(w.last_error.unwrap().contains("boom"));
+    }
+);
+
+store_matrix!(observer_stores_a_stopped_pass_then_retries, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store.clone());
+    f.forge.repos.lock().unwrap().insert(
+        "acme/web".into(),
+        Ok(vec![
+            snap("acme/web", 1, "a1", CrState::Open),
+            snap("acme/web", 2, "a2", CrState::Open),
+        ]),
+    );
+    let until = T0 + Duration::minutes(30);
+    *f.forge.stopped.lock().unwrap() = Some(ObserveError::BudgetCapped { until });
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
+    let stored = store
+        .repo_pr_snapshots("github", "github.com", "acme/web")
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.iter().map(|s| s.key.number).collect::<Vec<_>>(),
+        vec![1, 2],
+        "the finished PRs are stored"
+    );
+    let w = queued(&store, "acme/web").await;
+    assert_eq!(w.last_error_class.as_deref(), Some("budget_capped"));
+    assert_eq!(w.not_before, until);
+});
+
+store_matrix_raw!(
+    observer_never_writes_task_state,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let f = fx(store.clone());
+        f.forge.repos.lock().unwrap().insert(
+            "acme/web".into(),
+            Ok(vec![snap("acme/web", 1, "a1", CrState::Open)]),
+        );
+        let tables = ["task_events", "messages", "engine_actions", "engine_marks"];
+        let mut before = vec![];
+        for t in tables {
+            before.push(raw.count(&format!("SELECT count(*) FROM {t}")).await);
+        }
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        f.obs.drain(1, Duration::minutes(10)).await;
+        for (i, t) in tables.iter().enumerate() {
+            assert_eq!(
+                raw.count(&format!("SELECT count(*) FROM {t}")).await,
+                before[i],
+                "{t}"
+            );
+        }
+    }
+);
+
+store_matrix!(drain_claims_lazily, |store: Arc<dyn Store>| async move {
+    let f = fx(store.clone());
+    *f.forge.probe.lock().unwrap() = Some((store.clone(), vec!["acme/a".into(), "acme/b".into()]));
+    enqueue_nudge(&*store, &repo("acme/a"), T0).await.unwrap();
+    enqueue_nudge(&*store, &repo("acme/b"), T0 + Duration::seconds(1))
+        .await
+        .unwrap();
+    f.clock.advance(Duration::seconds(2));
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (2, 0));
+    let probed = f.forge.probed.lock().unwrap();
+    // First run: only its own row exists leased; the second is still queued.
+    assert_eq!(probed[0], vec![WorkState::Leased, WorkState::Queued]);
+    // Second run: the first is gone (done), so only one row is left, leased.
+    assert_eq!(probed[1], vec![WorkState::Leased]);
+});
+
+store_matrix!(unknown_forge_is_retried_not_dropped, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store.clone());
+    let key = axle::store::PrKey {
+        forge: "gitlab".into(),
+        host: "gitlab.com".into(),
+        repo_path: "acme/web".into(),
+        number: 0,
+    };
+    store
+        .enqueue_engine_work(&axle::store::NewEngineWork {
+            key: &key,
+            reason: WorkReason::Nudge,
+            not_before: T0,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (0, 1));
+    let w = store.engine_work(&key).await.unwrap().expect("kept");
+    assert_eq!(w.last_error_class.as_deref(), Some("unknown_forge"));
+    assert_eq!(w.not_before, T0 + Duration::minutes(15));
+    assert!(
+        f.logs.lock().unwrap()[0].starts_with("engine: observe gitlab.com/acme/web: unknown_forge")
+    );
+});
+
+store_matrix!(
+    truncated_observe_is_logged,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store.clone());
+        *f.forge.truncated.lock().unwrap() = true;
+        f.forge.repos.lock().unwrap().insert(
+            "acme/web".into(),
+            Ok(vec![snap("acme/web", 1, "a1", CrState::Open)]),
+        );
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        assert!(
+            f.logs
+                .lock()
+                .unwrap()
+                .contains(&"engine: observe github.com/acme/web: truncated at 1 PRs".to_string())
+        );
+    }
+);

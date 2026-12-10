@@ -1,0 +1,990 @@
+//! The GitHub engine transport against the scripted stub: GraphQL errors fail the observe,
+//! a secondary limit backs the credential off, concurrency is bounded, and no token text
+//! reaches an error.
+
+#[allow(unused_macros)]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::TestClock;
+use axle::delivery::engine::forge::{KnownHead, KnownHeads};
+use axle::delivery::engine::github::{GithubForge, GithubForgeOptions};
+use axle::delivery::engine::model::{CrState, ForgeKind, ForgeRepo, MergeMethod};
+use axle::delivery::engine::{Forge, ObserveError};
+use axle::delivery::github::credentials::{SecretToken, StaticToken};
+use axle::delivery::links::RepoRef;
+use axle::delivery::patch::{FilePatch, file_digest, patch_hash};
+use common::github_stub::{GithubStub, StubResponse};
+use serde_json::{Value, json};
+use time::macros::datetime;
+use time::{Duration, OffsetDateTime};
+
+const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
+
+fn repo(name: &str) -> RepoRef {
+    RepoRef {
+        owner: "acme".into(),
+        name: name.into(),
+    }
+}
+
+fn forge(stub: &GithubStub, token: Option<&str>, concurrency: usize) -> GithubForge {
+    GithubForge::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(token.map(|t| SecretToken::new(t.into())))),
+        Arc::new(TestClock::new(T0)),
+        GithubForgeOptions {
+            concurrency,
+            budget_percent: None,
+            credential_label: "env:AXL_GITHUB_TOKEN".into(),
+        },
+    )
+}
+
+async fn query(f: &GithubForge, name: &str) -> Result<Value, ObserveError> {
+    f.transport()
+        .graphql::<Value>(&repo(name), "query { viewer { login } }", json!({}))
+        .await
+}
+
+#[tokio::test]
+async fn graphql_errors_fail_the_observe() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(
+            json!({ "data": { "x": 1 }, "errors": [{ "message": "boom" }] }),
+        )],
+    );
+    let err = query(&forge(&stub, Some("ghp_t"), 4), "web")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ObserveError::Query {
+            messages: vec!["boom".into()]
+        }
+    );
+}
+
+#[tokio::test]
+async fn graphql_forbidden_is_missing_permission() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({
+            "data": null,
+            "errors": [{ "type": "FORBIDDEN", "message": "no",
+                         "path": ["repository", "pullRequests"] }]
+        }))],
+    );
+    let err = query(&forge(&stub, Some("ghp_t"), 4), "web")
+        .await
+        .unwrap_err();
+    match err {
+        ObserveError::MissingPermission {
+            permission: Some(p),
+        } => assert!(p.contains("repository.pullRequests"), "{p}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn secondary_limit_backs_off_the_credential() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::json(403, json!({ "message": "slow" })).header("retry-after", "120")],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let until = T0 + Duration::seconds(120);
+    assert_eq!(
+        query(&f, "web").await.unwrap_err(),
+        ObserveError::SecondaryLimit { until }
+    );
+    assert_eq!(
+        query(&f, "api").await.unwrap_err(),
+        ObserveError::SecondaryLimit { until }
+    );
+    assert_eq!(stub.requests().len(), 1, "the backoff sends nothing");
+}
+
+#[tokio::test]
+async fn concurrency_is_bounded() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({ "data": { "x": 1 } })).delay(150)],
+    );
+    let f = Arc::new(forge(&stub, Some("ghp_t"), 2));
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..5 {
+        let f = f.clone();
+        set.spawn(async move { query(&f, &format!("r{i}")).await });
+    }
+    while let Some(r) = set.join_next().await {
+        r.unwrap().unwrap();
+    }
+    assert_eq!(stub.requests().len(), 5);
+    assert_eq!(stub.max_in_flight(), 2);
+}
+
+#[tokio::test]
+async fn no_token_sends_nothing() {
+    let stub = GithubStub::start().await;
+    let f = forge(&stub, None, 4);
+    assert_eq!(
+        query(&f, "web").await.unwrap_err(),
+        ObserveError::NoCredential
+    );
+    assert_eq!(stub.requests().len(), 0);
+}
+
+#[tokio::test]
+async fn rest_get_reads_the_next_page() {
+    let stub = GithubStub::start().await;
+    stub.get(
+        "/repos/acme/web/pulls?page=1",
+        vec![StubResponse::ok(json!([1, 2])).header(
+            "link",
+            "<http://x/repos/acme/web/pulls?page=2>; rel=\"next\"",
+        )],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let (body, next) = f
+        .transport()
+        .rest_get::<Vec<i32>>(&repo("web"), "/repos/acme/web/pulls?page=1")
+        .await
+        .unwrap();
+    assert_eq!((body, next), (vec![1, 2], Some(2)));
+    let sent = &stub.requests()[0];
+    assert_eq!(sent.authorization.as_deref(), Some("Bearer ghp_t"));
+}
+
+#[tokio::test]
+async fn budget_caps_the_share() {
+    let stub = GithubStub::start().await;
+    let reset = (T0 + Duration::hours(1)).unix_timestamp().to_string();
+    stub.get(
+        "/x",
+        vec![
+            StubResponse::ok(json!([]))
+                .header("x-ratelimit-remaining", "10")
+                .header("x-ratelimit-reset", &reset),
+        ],
+    );
+    let f = GithubForge::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("ghp_t".into())))),
+        Arc::new(TestClock::new(T0)),
+        GithubForgeOptions {
+            concurrency: 4,
+            budget_percent: Some(20),
+            credential_label: "l".into(),
+        },
+    );
+    // The first answer opens the window at remaining 10 (share 2); two more requests spend
+    // the share, the next is capped.
+    for _ in 0..3 {
+        f.transport()
+            .rest_get::<Value>(&repo("web"), "/x")
+            .await
+            .unwrap();
+    }
+    let err = f
+        .transport()
+        .rest_get::<Value>(&repo("web"), "/x")
+        .await
+        .unwrap_err();
+    assert_eq!(err.class(), "budget_capped");
+    assert_eq!(stub.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn concurrent_requests_reserve_the_budget() {
+    let stub = GithubStub::start().await;
+    let reset = (T0 + Duration::hours(1)).unix_timestamp().to_string();
+    stub.get(
+        "/x",
+        vec![
+            StubResponse::ok(json!([]))
+                .header("x-ratelimit-remaining", "5")
+                .header("x-ratelimit-reset", &reset)
+                .delay(150),
+        ],
+    );
+    let f = Arc::new(GithubForge::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("ghp_t".into())))),
+        Arc::new(TestClock::new(T0)),
+        GithubForgeOptions {
+            concurrency: 4,
+            budget_percent: Some(20),
+            credential_label: "l".into(),
+        },
+    ));
+    // The first answer opens the window at remaining 5 (share 1, nothing spent in it yet):
+    // of four concurrent requests only one may be sent, not every one the permits admit.
+    f.transport()
+        .rest_get::<Value>(&repo("web"), "/x")
+        .await
+        .unwrap();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let f = f.clone();
+        set.spawn(async move {
+            f.transport()
+                .rest_get::<Value>(&repo("web"), "/x")
+                .await
+                .map(|_| ())
+        });
+    }
+    let (mut sent, mut capped) = (0, 0);
+    while let Some(r) = set.join_next().await {
+        match r.unwrap() {
+            Ok(()) => sent += 1,
+            Err(e) => {
+                assert_eq!(e.class(), "budget_capped");
+                capped += 1;
+            }
+        }
+    }
+    assert_eq!((sent, capped), (1, 3));
+    assert_eq!(stub.requests().len(), 2);
+    // The share is spent once the answer is charged: the reservation became the cost.
+    let err = f.transport().rest_get::<Value>(&repo("web"), "/x").await;
+    assert_eq!(err.unwrap_err().class(), "budget_capped");
+}
+
+#[tokio::test]
+async fn failed_answers_are_charged_to_the_budget() {
+    let stub = GithubStub::start().await;
+    let reset = (T0 + Duration::hours(1)).unix_timestamp().to_string();
+    stub.get(
+        "/gone",
+        vec![
+            StubResponse::json(404, json!({ "message": "Not Found" }))
+                .header("x-ratelimit-remaining", "10")
+                .header("x-ratelimit-reset", &reset),
+        ],
+    );
+    let f = GithubForge::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("ghp_t".into())))),
+        Arc::new(TestClock::new(T0)),
+        GithubForgeOptions {
+            concurrency: 4,
+            budget_percent: Some(20),
+            credential_label: "l".into(),
+        },
+    );
+    // The first 404 opens the window (share 2); two more spend it; then it is capped.
+    for _ in 0..3 {
+        let err = f.transport().rest_get::<Value>(&repo("web"), "/gone").await;
+        assert_eq!(err.unwrap_err(), ObserveError::NotFound);
+    }
+    let err = f.transport().rest_get::<Value>(&repo("web"), "/gone").await;
+    assert_eq!(err.unwrap_err().class(), "budget_capped");
+    assert_eq!(stub.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn token_never_in_error_text() {
+    let stub = GithubStub::start().await;
+    let mut errors = Vec::new();
+    for (status, retry) in [
+        (401, None),
+        (403, None),
+        (404, None),
+        (500, None),
+        (403, Some("5")),
+    ] {
+        let mut r = StubResponse::json(status, json!({ "message": "ghp_SECRETX" }));
+        if let Some(secs) = retry {
+            r = r.header("retry-after", secs);
+        }
+        stub.on("POST", "/graphql", vec![r]);
+        // A fresh forge each time: a limit would back the first one off.
+        let f = forge(&stub, Some("ghp_SECRETX"), 4);
+        errors.push(query(&f, "web").await.unwrap_err());
+    }
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(
+            json!({ "data": null, "errors": [{ "message": "m" }] }),
+        )],
+    );
+    let f = forge(&stub, Some("ghp_SECRETX"), 4);
+    errors.push(query(&f, "web").await.unwrap_err());
+    assert_eq!(errors.len(), 6);
+    for e in errors {
+        assert!(!format!("{e}").contains("SECRETX"));
+        assert!(!format!("{e:?}").contains("SECRETX"));
+    }
+}
+
+// ---- observe ----
+
+fn forge_repo(stub: &GithubStub) -> ForgeRepo {
+    ForgeRepo {
+        forge: ForgeKind::Github,
+        host: format!("127.0.0.1:{}", stub.url.rsplit(':').next().unwrap()),
+        path: "acme/web".into(),
+    }
+}
+
+fn gql_pr(number: i64, head: &str) -> Value {
+    json!({
+        "id": format!("PR_{number}"), "number": number, "title": "t", "state": "OPEN",
+        "isDraft": false, "author": {"__typename": "User", "login": "octo"},
+        "headRefName": "feat", "headRefOid": head, "baseRefName": "main", "baseRefOid": "bbb",
+        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"
+    })
+}
+
+fn page(prs: Vec<Value>, next: bool) -> StubResponse {
+    StubResponse::ok(json!({"data": {
+        "rateLimit": {"cost": 1, "remaining": 4999, "resetAt": "2026-12-09T10:00:00Z"},
+        "repository": {"defaultBranchRef": {"name": "main"},
+            "pullRequests": {"pageInfo": {"hasNextPage": next, "endCursor": "c"}, "nodes": prs}}}}))
+}
+
+fn files_path(n: i64, page: u32) -> String {
+    format!("/repos/acme/web/pulls/{n}/files?per_page=100&page={page}")
+}
+
+/// Scripts `GET /pulls/{n}` (the head check after a files read) to report `sha` on `main`.
+fn pr_head(stub: &GithubStub, n: i64, sha: &str) {
+    pr_head_on(stub, n, sha, "main");
+}
+
+/// `pr_head` with the target branch `base`.
+fn pr_head_on(stub: &GithubStub, n: i64, sha: &str, base: &str) {
+    stub.get(
+        &format!("/repos/acme/web/pulls/{n}"),
+        vec![StubResponse::ok(
+            json!({"number": n, "head": {"sha": sha}, "base": {"ref": base}}),
+        )],
+    );
+}
+
+fn file(name: &str, patch: Option<&str>) -> Value {
+    let mut v = json!({"filename": name, "status": "modified"});
+    if let Some(p) = patch {
+        v["patch"] = json!(p);
+    }
+    v
+}
+
+fn posts(stub: &GithubStub) -> usize {
+    stub.requests()
+        .iter()
+        .filter(|r| r.method == "POST")
+        .count()
+}
+
+fn file_gets(stub: &GithubStub) -> usize {
+    stub.paths()
+        .iter()
+        .filter(|p| p.contains("/files?"))
+        .count()
+}
+
+#[tokio::test]
+async fn observe_repo_pages_and_maps() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![
+            page(vec![gql_pr(1, "a1")], true),
+            page(vec![gql_pr(2, "a2")], false),
+        ],
+    );
+    stub.get(
+        &files_path(1, 1),
+        vec![StubResponse::ok(json!([file("a", Some("+x"))]))],
+    );
+    stub.get(
+        &files_path(2, 1),
+        vec![StubResponse::ok(json!([file("b", Some("+y"))]))],
+    );
+    pr_head(&stub, 1, "a1");
+    pr_head(&stub, 2, "a2");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+    let obs = f.observe_repo(&repo, &KnownHeads::new()).await.unwrap();
+    assert_eq!(obs.snapshots.len(), 2);
+    assert!(!obs.truncated);
+    assert_eq!(obs.snapshots[0].repo.host, repo.host);
+    assert_eq!(obs.snapshots[1].change.number, 2);
+    assert_eq!(obs.snapshots[0].observed_with, "env:AXL_GITHUB_TOKEN");
+    assert_eq!(
+        obs.snapshots[0].change.default_branch.as_deref(),
+        Some("main")
+    );
+    assert!(obs.snapshots[0].change.patch_hash.is_some());
+    assert_eq!(posts(&stub), 2);
+    assert_eq!(file_gets(&stub), 2);
+    assert!(
+        stub.requests()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .all(|r| r.body.contains("rateLimit { cost remaining resetAt }"))
+    );
+}
+
+#[tokio::test]
+async fn observe_repo_stops_at_page_cap() {
+    let stub = GithubStub::start().await;
+    stub.on("POST", "/graphql", vec![page(vec![], true)]);
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f
+        .observe_repo(&forge_repo(&stub), &KnownHeads::new())
+        .await
+        .unwrap();
+    assert_eq!(posts(&stub), 5);
+    assert!(obs.truncated);
+}
+
+/// A page of open PRs `first..first + count` whose end cursor is `end`.
+fn rotation_page(first: i64, count: i64, next: bool, end: &str) -> StubResponse {
+    let prs: Vec<Value> = (first..first + count).map(|n| gql_pr(n, "h")).collect();
+    StubResponse::ok(json!({"data": {
+        "rateLimit": {"cost": 1, "remaining": 4999, "resetAt": "2026-12-09T10:00:00Z"},
+        "repository": {"defaultBranchRef": {"name": "main"},
+            "pullRequests": {"pageInfo": {"hasNextPage": next, "endCursor": end}, "nodes": prs}}}}))
+}
+
+/// 120 open PRs in six pages of 20, keyed by the request's `after`: page `k` follows
+/// cursor `c{k}`, the first follows `null`. Known heads match, so no files are read.
+fn script_rotation(stub: &GithubStub) -> KnownHeads {
+    for k in 0..6i64 {
+        let after = if k == 0 {
+            "\"after\":null".to_string()
+        } else {
+            format!("\"after\":\"c{k}\"")
+        };
+        stub.on_body(
+            "POST",
+            "/graphql",
+            &after,
+            vec![rotation_page(k * 20 + 1, 20, k < 5, &format!("c{}", k + 1))],
+        );
+    }
+    (1..=120)
+        .map(|n| {
+            (
+                n,
+                KnownHead {
+                    head_sha: "h".into(),
+                    target_branch: Some("main".into()),
+                    patch_hash: Some("p".into()),
+                },
+            )
+        })
+        .collect()
+}
+
+fn numbers(obs: &axle::delivery::engine::forge::RepoObservation) -> Vec<i64> {
+    obs.snapshots.iter().map(|s| s.change.number).collect()
+}
+
+fn post_bodies(stub: &GithubStub) -> Vec<String> {
+    stub.requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| r.body)
+        .collect()
+}
+
+#[tokio::test]
+async fn observe_repo_rotates_past_the_page_cap() {
+    let stub = GithubStub::start().await;
+    let known = script_rotation(&stub);
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+
+    let first = f.observe_repo(&repo, &known).await.unwrap();
+    assert!(first.truncated);
+    assert_eq!(numbers(&first), (1..=100).collect::<Vec<_>>());
+
+    stub.clear();
+    let second = f.observe_repo(&repo, &known).await.unwrap();
+    assert!(!second.truncated, "the pass reached the last page");
+    assert_eq!(numbers(&second), (101..=120).collect::<Vec<_>>());
+    let bodies = post_bodies(&stub);
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains("\"after\":\"c5\""), "{}", bodies[0]);
+
+    // The last page cleared the cursor: the next pass starts at the top again.
+    stub.clear();
+    let third = f.observe_repo(&repo, &known).await.unwrap();
+    assert!(third.truncated);
+    assert_eq!(numbers(&third), (1..=100).collect::<Vec<_>>());
+    assert!(post_bodies(&stub)[0].contains("\"after\":null"));
+}
+
+#[tokio::test]
+async fn observe_repo_drops_a_rejected_cursor() {
+    let stub = GithubStub::start().await;
+    let known = script_rotation(&stub);
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+    assert!(f.observe_repo(&repo, &known).await.unwrap().truncated);
+
+    // GitHub no longer accepts the kept cursor.
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "\"after\":\"c5\"",
+        vec![StubResponse::ok(json!({"data": null,
+            "errors": [{"message": "`c5` does not appear to be a valid cursor."}]}))],
+    );
+    stub.clear();
+    let obs = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(numbers(&obs), (1..=100).collect::<Vec<_>>());
+    let bodies = post_bodies(&stub);
+    assert_eq!(
+        bodies.len(),
+        6,
+        "the rejected read, then five pages from the top"
+    );
+    assert!(bodies[1].contains("\"after\":null"));
+}
+
+#[tokio::test]
+async fn observe_repo_keeps_finished_pages_when_a_page_fails() {
+    let stub = GithubStub::start().await;
+    let known = script_rotation(&stub);
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "\"after\":\"c2\"",
+        vec![StubResponse::json(502, json!({}))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+    let first = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(numbers(&first), (1..=40).collect::<Vec<_>>());
+    assert_eq!(first.stopped.map(|e| e.class()), Some("transient"));
+    assert!(!first.truncated);
+
+    // The next pass goes on from the first unfinished page and reaches the end.
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "\"after\":\"c2\"",
+        vec![rotation_page(41, 20, true, "c3")],
+    );
+    stub.clear();
+    let second = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(numbers(&second), (41..=120).collect::<Vec<_>>());
+    assert_eq!(second.stopped, None);
+    assert!(post_bodies(&stub)[0].contains("\"after\":\"c2\""));
+}
+
+/// One page of `count` open PRs (heads `h{n}`), each with one file, every REST answer
+/// carrying a rate window of `remaining` that resets at `reset`.
+fn script_cold(stub: &GithubStub, count: i64, remaining: u32, reset: OffsetDateTime) {
+    let prs: Vec<Value> = (1..=count).map(|n| gql_pr(n, &format!("h{n}"))).collect();
+    stub.on("POST", "/graphql", vec![page(prs, false)]);
+    let rate = |r: StubResponse| {
+        r.header("x-ratelimit-remaining", &remaining.to_string())
+            .header("x-ratelimit-reset", &reset.unix_timestamp().to_string())
+    };
+    for n in 1..=count {
+        stub.get(
+            &files_path(n, 1),
+            vec![rate(StubResponse::ok(json!([file(
+                &format!("f{n}"),
+                Some("+x")
+            )])))],
+        );
+        stub.get(
+            &format!("/repos/acme/web/pulls/{n}"),
+            vec![rate(StubResponse::ok(json!({
+                "number": n, "head": {"sha": format!("h{n}")}, "base": {"ref": "main"}
+            })))],
+        );
+    }
+}
+
+fn files_read_for(stub: &GithubStub) -> Vec<i64> {
+    stub.paths()
+        .iter()
+        .filter(|p| p.contains("/files?"))
+        .map(|p| {
+            p.trim_start_matches("/repos/acme/web/pulls/")
+                .split('/')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect()
+}
+
+/// A cold repository that needs about 2.5 windows of the budget share is read across
+/// passes: each pass keeps what it finished, and no stored PR's files are read again.
+#[tokio::test]
+async fn cold_repo_completes_across_budget_windows() {
+    let stub = GithubStub::start().await;
+    let clock = Arc::new(TestClock::new(T0));
+    let f = GithubForge::new(
+        stub.url.clone(),
+        Arc::new(StaticToken(Some(SecretToken::new("ghp_t".into())))),
+        clock.clone(),
+        GithubForgeOptions {
+            concurrency: 1,
+            budget_percent: Some(20),
+            credential_label: "l".into(),
+        },
+    );
+    let repo = forge_repo(&stub);
+    // 13 cold PRs cost 26 REST requests; a window of 50 gives a share of 10 (plus the
+    // request that opens it).
+    let mut known = KnownHeads::new();
+    let mut passes = 0;
+    loop {
+        passes += 1;
+        assert!(passes <= 5, "the repo never completed");
+        script_cold(&stub, 13, 50, T0 + Duration::hours(passes));
+        stub.clear();
+        let obs = f.observe_repo(&repo, &known).await.unwrap();
+        for n in files_read_for(&stub) {
+            assert!(!known.contains_key(&n), "PR {n}'s files read again");
+        }
+        for s in &obs.snapshots {
+            known.insert(
+                s.change.number,
+                KnownHead {
+                    head_sha: s.change.head_sha.clone(),
+                    target_branch: Some(s.change.target_branch.clone()),
+                    patch_hash: s.change.patch_hash.clone(),
+                },
+            );
+        }
+        match obs.stopped {
+            None => break,
+            Some(e) => assert_eq!(e.class(), "budget_capped"),
+        }
+        clock.advance(Duration::hours(1));
+    }
+    assert_eq!(passes, 3);
+    assert_eq!(known.len(), 13);
+    assert!(known.values().all(|k| k.patch_hash.is_some()));
+}
+
+#[tokio::test]
+async fn a_failing_files_read_leaves_only_that_hash_unknown() {
+    let stub = GithubStub::start().await;
+    script_cold(&stub, 3, 5000, T0 + Duration::hours(1));
+    stub.get(
+        &files_path(2, 1),
+        vec![StubResponse::json(500, json!({"message": "boom"}))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f
+        .observe_repo(&forge_repo(&stub), &KnownHeads::new())
+        .await
+        .unwrap();
+    assert_eq!(obs.stopped, None);
+    let hashes: Vec<bool> = obs
+        .snapshots
+        .iter()
+        .map(|s| s.change.patch_hash.is_some())
+        .collect();
+    assert_eq!(hashes, vec![true, false, true]);
+}
+
+#[tokio::test]
+async fn patch_hash_only_when_head_moved() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+    let mut known = KnownHeads::new();
+    known.insert(
+        7,
+        KnownHead {
+            head_sha: "aaa".into(),
+            target_branch: Some("main".into()),
+            patch_hash: Some("h".into()),
+        },
+    );
+    let obs = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(file_gets(&stub), 0);
+    assert_eq!(obs.snapshots[0].change.patch_hash.as_deref(), Some("h"));
+
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "bbb")], false)],
+    );
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([file("a", Some("+x"))])).header(
+            "link",
+            "<http://x/repos/acme/web/pulls/7/files?per_page=100&page=2>; rel=\"next\"",
+        )],
+    );
+    stub.get(
+        &files_path(7, 2),
+        vec![StubResponse::ok(json!([file("b", Some("+y"))]))],
+    );
+    pr_head(&stub, 7, "bbb");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+    let obs = f.observe_repo(&repo, &known).await.unwrap();
+    assert_eq!(file_gets(&stub), 2);
+    let digest = |n: &str, p: &str| {
+        file_digest(&FilePatch {
+            filename: n,
+            previous_filename: None,
+            status: Some("modified"),
+            patch: Some(p),
+        })
+    };
+    assert_eq!(
+        obs.snapshots[0].change.patch_hash,
+        patch_hash(&[digest("a", "+x"), digest("b", "+y")])
+    );
+}
+
+#[tokio::test]
+async fn patch_hash_none_when_head_moves_during_the_files_read() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([file("a", Some("+x"))]))],
+    );
+    // A push landed after the GraphQL read: the files listed are the new head's.
+    pr_head(&stub, 7, "ccc");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f
+        .observe_repo(&forge_repo(&stub), &KnownHeads::new())
+        .await
+        .unwrap();
+    let s = &obs.snapshots[0];
+    assert_eq!(s.change.head_sha, "aaa");
+    assert_eq!(
+        s.change.patch_hash, None,
+        "no hash for a head we did not read"
+    );
+    assert_eq!(file_gets(&stub), 1, "no retry loop");
+    assert!(
+        stub.paths()
+            .contains(&"/repos/acme/web/pulls/7".to_string())
+    );
+}
+
+#[tokio::test]
+async fn patch_hash_none_when_a_patch_is_missing() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([file("bin", None)]))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f
+        .observe_repo(&forge_repo(&stub), &KnownHeads::new())
+        .await
+        .unwrap();
+    assert_eq!(obs.snapshots[0].change.patch_hash, None);
+}
+
+#[tokio::test]
+async fn observe_one_absent_pr_is_none() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(
+            json!({"data": {"repository": {"pullRequest": null}}}),
+        )],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    assert_eq!(
+        f.observe_one(&forge_repo(&stub), 9, None).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn observe_merged_pr() {
+    let stub = GithubStub::start().await;
+    let mut pr = gql_pr(7, "aaa");
+    pr["state"] = json!("MERGED");
+    pr["mergedAt"] = json!("2026-12-09T11:00:00Z");
+    pr["mergeCommit"] = json!({"oid": "ccc", "parents": {"totalCount": 2}});
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({"data": {"repository": {
+            "defaultBranchRef": {"name": "main"}, "pullRequest": pr}}}))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let known = KnownHead {
+        head_sha: "aaa".into(),
+        target_branch: Some("main".into()),
+        patch_hash: Some("h".into()),
+    };
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, Some(&known))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.change.state, CrState::Merged);
+    assert_eq!(s.change.merge_method, Some(MergeMethod::MergeCommit));
+    assert_eq!(s.change.patch_hash.as_deref(), Some("h"));
+    assert_eq!(file_gets(&stub), 0);
+    assert!(!f.capabilities().exact_merge_method);
+}
+
+/// A closed PR carries the recorded patch hash only when its head is the recorded head:
+/// a push before the close makes the recorded hash another head's.
+#[tokio::test]
+async fn closed_pr_carries_hash_only_for_the_recorded_head() {
+    let stub = GithubStub::start().await;
+    let mut pr = gql_pr(7, "bbb");
+    pr["state"] = json!("CLOSED");
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({"data": {"repository": {
+            "defaultBranchRef": {"name": "main"}, "pullRequest": pr}}}))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let known = |head: &str| KnownHead {
+        head_sha: head.into(),
+        target_branch: Some("main".into()),
+        patch_hash: Some("h".into()),
+    };
+    let moved = f
+        .observe_one(&forge_repo(&stub), 7, Some(&known("aaa")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.change.state, CrState::Closed);
+    assert_eq!(moved.change.patch_hash, None, "aaa's hash is not bbb's");
+    let same = f
+        .observe_one(&forge_repo(&stub), 7, Some(&known("bbb")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(same.change.patch_hash.as_deref(), Some("h"));
+    assert_eq!(file_gets(&stub), 0, "a closed PR reads no files");
+}
+
+/// A retarget without a push changes the patch: the recorded hash is not carried, the files
+/// are read again, and a retarget during that read leaves the hash unknown.
+#[tokio::test]
+async fn retargeted_pr_rereads_its_files() {
+    let retargeted = || {
+        let mut pr = gql_pr(7, "aaa");
+        pr["baseRefName"] = json!("release");
+        pr
+    };
+    let known = || {
+        let mut k = KnownHeads::new();
+        k.insert(
+            7,
+            KnownHead {
+                head_sha: "aaa".into(),
+                target_branch: Some("main".into()),
+                patch_hash: Some("h".into()),
+            },
+        );
+        k
+    };
+    let stub = GithubStub::start().await;
+    stub.on("POST", "/graphql", vec![page(vec![retargeted()], false)]);
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([file("a", Some("+x"))]))],
+    );
+    pr_head_on(&stub, 7, "aaa", "release");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f.observe_repo(&forge_repo(&stub), &known()).await.unwrap();
+    assert_eq!(
+        file_gets(&stub),
+        1,
+        "same head, new base: the files are read"
+    );
+    let hash = obs.snapshots[0].change.patch_hash.clone();
+    assert!(hash.is_some());
+    assert_ne!(
+        hash.as_deref(),
+        Some("h"),
+        "the old base's hash is not carried"
+    );
+
+    // Retargeted back while the files were read: the hash is unknown.
+    let stub = GithubStub::start().await;
+    stub.on("POST", "/graphql", vec![page(vec![retargeted()], false)]);
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([file("a", Some("+x"))]))],
+    );
+    pr_head_on(&stub, 7, "aaa", "main");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f.observe_repo(&forge_repo(&stub), &known()).await.unwrap();
+    assert_eq!(obs.snapshots[0].change.patch_hash, None);
+}
+
+/// Guard: the stub does not validate GraphQL, so this posts both query texts to real GitHub.
+/// Runs with `cargo test --test engine_github -- --ignored` and `AXL_LIVE_GITHUB_TOKEN` set.
+#[tokio::test]
+#[ignore]
+async fn live_queries_validate_against_github() {
+    let Ok(token) = std::env::var("AXL_LIVE_GITHUB_TOKEN") else {
+        return;
+    };
+    let client = reqwest::Client::new();
+    let cases = [
+        (
+            axle::delivery::engine::github::OPEN_PRS_QUERY,
+            json!({"owner": "ReyemTech", "name": "axle", "first": 20, "after": null}),
+        ),
+        (
+            axle::delivery::engine::github::ONE_PR_QUERY,
+            json!({"owner": "ReyemTech", "name": "axle", "n": 257}),
+        ),
+    ];
+    for (query, variables) in cases {
+        let resp: Value = client
+            .post("https://api.github.com/graphql")
+            .header("authorization", format!("Bearer {token}"))
+            .header("user-agent", "axle-live-query-check")
+            .json(&json!({"query": query, "variables": variables}))
+            .send()
+            .await
+            .expect("GitHub answers")
+            .json()
+            .await
+            .expect("GitHub answers JSON");
+        assert!(resp.get("errors").is_none(), "errors: {}", resp["errors"]);
+    }
+}

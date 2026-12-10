@@ -1,0 +1,386 @@
+//! The GitHub adapter. This is the only place GitHub's HTTP details live; the engine's
+//! neutral types never name them.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::forge::{Capabilities, Forge, KnownHead, KnownHeads, ObserveError, RepoObservation};
+use super::model::{ForgeKind, ForgeRepo, PrSnapshot};
+use crate::clock::Clock;
+use crate::delivery::github::api::PrFile;
+use crate::delivery::github::credentials::GithubCredentials;
+use crate::delivery::links::RepoRef;
+use crate::delivery::patch::{self, FilePatch};
+
+mod map;
+mod query;
+pub mod transport;
+
+#[doc(hidden)]
+pub use query::{ONE_PR_QUERY, OPEN_PRS_QUERY};
+
+use transport::Transport;
+
+/// How one `GithubForge` talks to GitHub.
+#[derive(Debug, Clone)]
+pub struct GithubForgeOptions {
+    /// Requests in flight at once on this credential.
+    pub concurrency: usize,
+    /// The share of the remaining rate budget the engine may spend per window; `None` is
+    /// no cap.
+    pub budget_percent: Option<u8>,
+    /// A label for the credential (`env:AXL_GITHUB_TOKEN`), never token text.
+    pub credential_label: String,
+}
+
+/// The GitHub adapter. DE 1/8 has one read credential per scope, so one forge is one
+/// transport.
+pub struct GithubForge {
+    transport: Transport,
+    host: String,
+    label: String,
+    clock: Arc<dyn Clock>,
+    /// Where the next `observe_repo` of a repository (keyed by its lowercased path) goes on
+    /// from, after a pass stopped at the page cap. In memory: a restart only restarts the
+    /// rotation.
+    cursors: Mutex<HashMap<String, String>>,
+}
+
+impl GithubForge {
+    pub fn new(
+        api_url: String,
+        read: Arc<dyn GithubCredentials>,
+        clock: Arc<dyn Clock>,
+        opts: GithubForgeOptions,
+    ) -> Self {
+        let host = github_host(&api_url);
+        let transport = Transport::new(
+            api_url,
+            read,
+            clock.clone(),
+            opts.concurrency,
+            opts.budget_percent,
+        );
+        Self {
+            transport,
+            host,
+            label: opts.credential_label,
+            clock,
+            cursors: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn transport(&self) -> &Transport {
+        &self.transport
+    }
+
+    /// The host this forge's repositories carry.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The label of the credential this forge reads with.
+    pub fn credential_label(&self) -> &str {
+        &self.label
+    }
+}
+
+/// Pages of a pull request's files read before the patch is called unknown (3 000 files).
+const MAX_FILE_PAGES: u32 = 30;
+
+/// The part of `GET /repos/{o}/{r}/pulls/{n}` the head check reads.
+#[derive(Deserialize)]
+struct PrHead {
+    head: PrHeadRef,
+    base: PrBaseRef,
+}
+
+#[derive(Deserialize)]
+struct PrHeadRef {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct PrBaseRef {
+    #[serde(rename = "ref")]
+    name: String,
+}
+
+impl GithubForge {
+    fn repo_ref(repo: &ForgeRepo) -> Result<RepoRef, ObserveError> {
+        RepoRef::parse(&repo.path).ok_or(ObserveError::NotFound)
+    }
+
+    /// The patch hash of `number` at `head_sha` against `target_branch`, read from its
+    /// files; `None` when any file's patch is unknown, the list is longer than we read, or
+    /// the head or target branch is no longer the snapshot's once the files are read (a push
+    /// or retarget before or during the read would hash another patch).
+    async fn fetch_patch_hash(
+        &self,
+        r: &RepoRef,
+        number: i64,
+        head_sha: &str,
+        target_branch: &str,
+    ) -> Result<Option<String>, ObserveError> {
+        let Some(hash) = self.read_files_hash(r, number).await? else {
+            return Ok(None);
+        };
+        let path = format!("/repos/{}/{}/pulls/{number}", r.owner, r.name);
+        let (pr, _): (PrHead, _) = self.transport.rest_get(r, &path).await?;
+        Ok((pr.head.sha == head_sha && pr.base.name == target_branch).then_some(hash))
+    }
+
+    /// The patch hash of `number`'s files as GitHub lists them now.
+    async fn read_files_hash(
+        &self,
+        r: &RepoRef,
+        number: i64,
+    ) -> Result<Option<String>, ObserveError> {
+        let mut digests = Vec::new();
+        let mut page = 1;
+        for _ in 0..MAX_FILE_PAGES {
+            let path = format!(
+                "/repos/{}/{}/pulls/{number}/files?per_page=100&page={page}",
+                r.owner, r.name
+            );
+            let (files, next): (Vec<PrFile>, _) = self.transport.rest_get(r, &path).await?;
+            digests.extend(files.iter().map(|f| {
+                patch::file_digest(&FilePatch {
+                    filename: &f.filename,
+                    previous_filename: f.previous_filename.as_deref(),
+                    status: f.status.as_deref(),
+                    patch: f.patch.as_deref(),
+                })
+            }));
+            match next {
+                Some(n) => page = n,
+                None => return Ok(patch::patch_hash(&digests)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// A PR whose head and target branch are the recorded ones carries the recorded patch
+    /// hash. An open PR whose head moved or that was retargeted (or was never recorded)
+    /// reads its files; a closed or merged one leaves the hash unknown, since the recorded
+    /// hash describes another patch. A files read that fails for this PR alone (`NotFound`,
+    /// `Transient`, `Query`, `Decode`) leaves the hash unknown, so one bad PR does not stall
+    /// its repository; a limit, the budget or a credential error fails the snapshot. The base SHA is not compared: it is the target
+    /// branch's tip, which moves on every merge into it without changing the PR's
+    /// merge-base diff, so comparing it would re-read every open PR's files after each merge.
+    async fn snapshot(
+        &self,
+        r: &RepoRef,
+        repo: &ForgeRepo,
+        pr: &query::GqlPr,
+        default_branch: Option<&str>,
+        known: Option<&KnownHead>,
+    ) -> Result<PrSnapshot, ObserveError> {
+        let recorded = known.filter(|k| {
+            k.head_sha == pr.head_ref_oid
+                && k.target_branch.as_deref() == Some(pr.base_ref_name.as_str())
+        });
+        let hash = match recorded {
+            Some(k) => k.patch_hash.clone(),
+            None if pr.state == "OPEN" => match self
+                .fetch_patch_hash(r, pr.number, &pr.head_ref_oid, &pr.base_ref_name)
+                .await
+            {
+                Ok(hash) => hash,
+                Err(
+                    ObserveError::NotFound
+                    | ObserveError::Transient(_)
+                    | ObserveError::Query { .. }
+                    | ObserveError::Decode,
+                ) => None,
+                Err(e) => return Err(e),
+            },
+            None => None,
+        };
+        Ok(map::to_snapshot(
+            repo,
+            pr,
+            default_branch,
+            hash,
+            self.clock.now(),
+            &self.label,
+        ))
+    }
+}
+
+#[async_trait]
+impl Forge for GithubForge {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Github
+    }
+
+    fn host(&self) -> &str {
+        &self.host
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            batch_observe: true,
+            required_checks: true,
+            review_threads: true,
+            exact_merge_method: false,
+        }
+    }
+
+    /// Reads up to `MAX_PAGES` pages of open PRs, newest first. A pass that stops at the cap
+    /// is `truncated` and keeps its end cursor, so the next pass of the repository goes on
+    /// from there; a pass that reaches the last page clears it, so the next one starts at
+    /// the top. Over a few passes every open PR is read. A kept cursor GitHub rejects is
+    /// dropped and the pass starts at the top.
+    ///
+    /// A pass that fails part-way (a limit, the budget, a failed page) returns the PRs it
+    /// finished with the error in `stopped`, and keeps the cursor past the last page it
+    /// finished, so the next pass re-reads only the unfinished page and on. It returns the
+    /// error itself when it finished no PR.
+    async fn observe_repo(
+        &self,
+        repo: &ForgeRepo,
+        known: &KnownHeads,
+    ) -> Result<RepoObservation, ObserveError> {
+        let r = Self::repo_ref(repo)?;
+        let key = repo.path.to_ascii_lowercase();
+        let mut cursor = self.cursors.lock().unwrap().get(&key).cloned();
+        // The cursor past the last page whose PRs are all in `snapshots`.
+        let mut done = cursor.clone();
+        let mut snapshots = Vec::new();
+        let mut truncated = false;
+        let pass: Result<(), ObserveError> = async {
+            let mut from_kept = cursor.is_some();
+            let mut page = 1;
+            while page <= query::MAX_PAGES {
+                let read = self
+                    .transport
+                    .graphql(
+                        &r,
+                        query::OPEN_PRS_QUERY,
+                        json!({"owner": r.owner, "name": r.name,
+                               "first": query::PR_PAGE, "after": cursor}),
+                    )
+                    .await;
+                let data: query::OpenData = match read {
+                    // A stale kept cursor: start this pass at the top instead.
+                    Err(ObserveError::Query { .. }) if from_kept => {
+                        from_kept = false;
+                        cursor = None;
+                        done = None;
+                        continue;
+                    }
+                    other => other?,
+                };
+                from_kept = false;
+                let repo_data = data.repository.ok_or(ObserveError::NotFound)?;
+                let default_branch = repo_data.default_branch_ref.map(|b| b.name);
+                let prs = repo_data.pull_requests;
+                for pr in prs.nodes.iter().flatten() {
+                    snapshots.push(
+                        self.snapshot(
+                            &r,
+                            repo,
+                            pr,
+                            default_branch.as_deref(),
+                            known.get(&pr.number),
+                        )
+                        .await?,
+                    );
+                }
+                if !prs.page_info.has_next_page {
+                    done = None;
+                    return Ok(());
+                }
+                if page == query::MAX_PAGES {
+                    truncated = true;
+                }
+                cursor = prs.page_info.end_cursor;
+                done = cursor.clone();
+                page += 1;
+            }
+            Ok(())
+        }
+        .await;
+        {
+            let mut kept = self.cursors.lock().unwrap();
+            match done {
+                Some(c) => kept.insert(key, c),
+                None => kept.remove(&key),
+            };
+        }
+        match pass {
+            Ok(()) => Ok(RepoObservation {
+                snapshots,
+                truncated,
+                stopped: None,
+            }),
+            Err(e) if snapshots.is_empty() => Err(e),
+            Err(e) => Ok(RepoObservation {
+                snapshots,
+                truncated: false,
+                stopped: Some(e),
+            }),
+        }
+    }
+
+    async fn observe_one(
+        &self,
+        repo: &ForgeRepo,
+        number: i64,
+        known: Option<&KnownHead>,
+    ) -> Result<Option<PrSnapshot>, ObserveError> {
+        let r = Self::repo_ref(repo)?;
+        let data: query::OneData = self
+            .transport
+            .graphql(
+                &r,
+                query::ONE_PR_QUERY,
+                json!({"owner": r.owner, "name": r.name, "n": number}),
+            )
+            .await?;
+        let repo_data = data.repository.ok_or(ObserveError::NotFound)?;
+        let default_branch = repo_data.default_branch_ref.map(|b| b.name);
+        match repo_data.pull_request {
+            None => Ok(None),
+            Some(pr) => Ok(Some(
+                self.snapshot(&r, repo, &pr, default_branch.as_deref(), known)
+                    .await?,
+            )),
+        }
+    }
+}
+
+/// `github.com` for `https://api.github.com`; the host for a GHES base ending in `/api/v3`;
+/// the URL's host (with its port) otherwise, so a loopback stub keeps its port.
+pub fn github_host(api_url: &str) -> String {
+    let base = api_url.trim_end_matches('/');
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return base.to_string();
+    };
+    let host = url.host_str().unwrap_or_default();
+    if host == "api.github.com" {
+        return "github.com".to_string();
+    }
+    match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_host_from_api_url() {
+        assert_eq!(github_host("https://api.github.com"), "github.com");
+        assert_eq!(github_host("https://api.github.com/"), "github.com");
+        assert_eq!(github_host("https://ghe.acme.io/api/v3"), "ghe.acme.io");
+        assert_eq!(github_host("http://127.0.0.1:9000"), "127.0.0.1:9000");
+    }
+}

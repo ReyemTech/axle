@@ -43,6 +43,7 @@ mod autonomy;
 mod delegations;
 mod delivery;
 mod done_ack;
+mod engine;
 mod events;
 mod github;
 mod handoffs;
@@ -1649,6 +1650,64 @@ impl Store for PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<Option<super::Handoff>> {
         PostgresStore::consume_handoff(self, id, to, now).await
+    }
+
+    async fn enqueue_engine_work(
+        &self,
+        w: &super::NewEngineWork<'_>,
+    ) -> StoreResult<super::EngineWork> {
+        PostgresStore::enqueue_engine_work(self, w).await
+    }
+
+    async fn claim_engine_work(
+        &self,
+        now: OffsetDateTime,
+        lease_for: Duration,
+    ) -> StoreResult<Option<super::EngineWork>> {
+        PostgresStore::claim_engine_work(self, now, lease_for).await
+    }
+
+    async fn finish_engine_work(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        end: super::WorkEnd<'_>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::finish_engine_work(self, id, lease_token, end, now).await
+    }
+
+    async fn engine_work(&self, key: &super::PrKey) -> StoreResult<Option<super::EngineWork>> {
+        PostgresStore::engine_work(self, key).await
+    }
+
+    async fn next_engine_work_due(&self) -> StoreResult<Option<time::OffsetDateTime>> {
+        PostgresStore::next_engine_work_due(self).await
+    }
+
+    async fn upsert_pr_snapshot(&self, s: &super::SnapshotWrite<'_>) -> StoreResult<bool> {
+        PostgresStore::upsert_pr_snapshot(self, s).await
+    }
+
+    async fn pr_snapshot(&self, key: &super::PrKey) -> StoreResult<Option<super::StoredSnapshot>> {
+        PostgresStore::pr_snapshot(self, key).await
+    }
+
+    async fn repo_pr_snapshots(
+        &self,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<super::StoredSnapshot>> {
+        PostgresStore::repo_pr_snapshots(self, forge, host, repo_path).await
+    }
+
+    async fn prune_engine_log(
+        &self,
+        before: OffsetDateTime,
+        batch: u32,
+    ) -> StoreResult<super::EnginePruned> {
+        PostgresStore::prune_engine_log(self, before, batch).await
     }
 }
 

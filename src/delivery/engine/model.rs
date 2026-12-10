@@ -1,0 +1,521 @@
+//! The forge-neutral model of a change request (a GitHub PR, a GitLab MR) and everything the
+//! engine reads about it. Names are neutral ("change request", "merge state", "checks"); an
+//! adapter maps its forge's words onto these.
+
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+use crate::store;
+
+/// Defines a snake_case enum whose `as_str()` is the same word serde writes.
+macro_rules! word_enum {
+    ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident => $word:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name { $($(#[$vmeta])* $variant),+ }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $word),+ }
+            }
+        }
+    };
+}
+
+word_enum!(
+    /// Which kind of forge hosts a repository.
+    ForgeKind { Github => "github" }
+);
+
+impl FromStr for ForgeKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "github" => Ok(Self::Github),
+            other => Err(format!("unknown forge `{other}`")),
+        }
+    }
+}
+
+/// A repository on a forge: kind, host (`github.com` or a self-hosted host) and path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeRepo {
+    pub forge: ForgeKind,
+    pub host: String,
+    pub path: String,
+}
+
+impl ForgeRepo {
+    /// The store key of change request `number` in this repository.
+    pub fn key(&self, number: i64) -> store::PrKey {
+        store::PrKey {
+            forge: self.forge.as_str().to_string(),
+            host: self.host.clone(),
+            repo_path: self.path.clone(),
+            number,
+        }
+    }
+}
+
+word_enum!(CrState { Open => "open", Merged => "merged", Closed => "closed" });
+
+word_enum!(MergeState {
+    Clean => "clean",
+    Behind => "behind",
+    Conflict => "conflict",
+    Blocked => "blocked",
+    Unstable => "unstable",
+    Unknown => "unknown",
+});
+
+word_enum!(
+    /// How a merged change landed. `Linear` is a squash or a rebase where the forge cannot
+    /// tell which (GitHub reads only the merge commit's parent count).
+    MergeMethod {
+        MergeCommit => "merge_commit",
+        Squash => "squash",
+        Rebase => "rebase",
+        Linear => "linear",
+    }
+);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Person {
+    pub login: String,
+    pub bot: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commit {
+    pub sha: String,
+    pub authors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedFile {
+    pub path: String,
+    pub additions: i64,
+    pub deletions: i64,
+    pub change: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChangeRequest {
+    pub number: i64,
+    pub state: CrState,
+    pub draft: bool,
+    pub title: String,
+    pub author: Option<Person>,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub default_branch: Option<String>,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub mergeable: Option<bool>,
+    pub merge_state: MergeState,
+    pub commits: Vec<Commit>,
+    pub commits_complete: bool,
+    pub files: Vec<ChangedFile>,
+    pub files_complete: bool,
+    pub patch_hash: Option<String>,
+    pub merge_commit_sha: Option<String>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub merged_at: Option<OffsetDateTime>,
+    pub merge_method: Option<MergeMethod>,
+}
+
+word_enum!(CheckRollup {
+    Passing => "passing",
+    Pending => "pending",
+    Failing => "failing",
+    None => "none",
+});
+
+word_enum!(CheckState {
+    Pending => "pending",
+    Passing => "passing",
+    Failing => "failing",
+    Neutral => "neutral",
+    Skipped => "skipped",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub name: String,
+    pub source: Option<String>,
+    pub state: CheckState,
+    pub required: bool,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checks {
+    pub rollup: CheckRollup,
+    pub items: Vec<Check>,
+    pub complete: bool,
+}
+
+word_enum!(Verdict {
+    Approved => "approved",
+    ChangesRequested => "changes_requested",
+    Commented => "commented",
+});
+
+word_enum!(
+    /// The reviewer's standing in the repository.
+    Access {
+        Owner => "owner",
+        Member => "member",
+        Collaborator => "collaborator",
+        Contributor => "contributor",
+        None => "none",
+        Unknown => "unknown",
+    }
+);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Review {
+    pub reviewer: Person,
+    pub access: Access,
+    pub verdict: Verdict,
+    pub head_sha: Option<String>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub submitted_at: Option<OffsetDateTime>,
+}
+
+/// The latest verdict per reviewer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reviews {
+    pub items: Vec<Review>,
+}
+
+/// Characters kept per comment body.
+pub const COMMENT_BODY_MAX: usize = 4_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: String,
+    pub author: Option<Person>,
+    pub body: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thread {
+    pub resolved: bool,
+    pub outdated: bool,
+    pub path: Option<String>,
+    pub line: Option<i64>,
+    pub first: Option<Comment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Threads {
+    pub items: Vec<Thread>,
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversation {
+    pub comments: Vec<Comment>,
+    pub complete: bool,
+}
+
+/// Everything the engine read about one change request at one moment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrSnapshot {
+    pub repo: ForgeRepo,
+    pub change: ChangeRequest,
+    pub checks: Checks,
+    pub reviews: Reviews,
+    pub threads: Threads,
+    pub conversation: Conversation,
+    #[serde(with = "time::serde::rfc3339")]
+    pub taken_at: OffsetDateTime,
+    pub observed_with: String,
+}
+
+impl PrSnapshot {
+    pub fn key(&self) -> store::PrKey {
+        self.repo.key(self.change.number)
+    }
+
+    /// The JSON for `pr_snapshots.snapshot`.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).expect("a snapshot is plain data and always serializes")
+    }
+
+    pub fn from_stored(s: &store::StoredSnapshot) -> Result<Self, serde_json::Error> {
+        serde_json::from_value(s.snapshot.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::macros::datetime;
+
+    use super::*;
+
+    fn person(login: &str, bot: bool) -> Person {
+        Person {
+            login: login.into(),
+            bot,
+        }
+    }
+
+    fn comment(id: &str) -> Comment {
+        Comment {
+            id: id.into(),
+            author: Some(person("octo", false)),
+            body: "looks off".into(),
+            created_at: datetime!(2026-12-09 10:00 UTC),
+            url: Some("https://example.test/c/1".into()),
+        }
+    }
+
+    fn snapshot() -> PrSnapshot {
+        PrSnapshot {
+            repo: ForgeRepo {
+                forge: ForgeKind::Github,
+                host: "github.com".into(),
+                path: "acme/web".into(),
+            },
+            change: ChangeRequest {
+                number: 7,
+                state: CrState::Merged,
+                draft: false,
+                title: "Add thing".into(),
+                author: Some(person("octo", false)),
+                source_branch: "feat/thing".into(),
+                target_branch: "main".into(),
+                default_branch: Some("main".into()),
+                head_sha: "aaa".into(),
+                base_sha: "bbb".into(),
+                mergeable: Some(true),
+                merge_state: MergeState::Clean,
+                commits: vec![Commit {
+                    sha: "aaa".into(),
+                    authors: vec!["octo".into()],
+                }],
+                commits_complete: true,
+                files: vec![ChangedFile {
+                    path: "src/a.rs".into(),
+                    additions: 3,
+                    deletions: 1,
+                    change: "modified".into(),
+                }],
+                files_complete: true,
+                patch_hash: Some("deadbeef".into()),
+                merge_commit_sha: Some("ccc".into()),
+                merged_at: Some(datetime!(2026-12-09 11:00 UTC)),
+                merge_method: Some(MergeMethod::Linear),
+            },
+            checks: Checks {
+                rollup: CheckRollup::Passing,
+                items: vec![Check {
+                    name: "ci".into(),
+                    source: Some("actions".into()),
+                    state: CheckState::Passing,
+                    required: true,
+                    url: None,
+                }],
+                complete: true,
+            },
+            reviews: Reviews {
+                items: vec![Review {
+                    reviewer: person("rev", false),
+                    access: Access::Collaborator,
+                    verdict: Verdict::Approved,
+                    head_sha: Some("aaa".into()),
+                    submitted_at: Some(datetime!(2026-12-09 10:30 UTC)),
+                }],
+            },
+            threads: Threads {
+                items: vec![Thread {
+                    resolved: false,
+                    outdated: true,
+                    path: Some("src/a.rs".into()),
+                    line: Some(12),
+                    first: Some(comment("t1")),
+                }],
+                complete: true,
+            },
+            conversation: Conversation {
+                comments: vec![comment("c1")],
+                complete: false,
+            },
+            taken_at: datetime!(2026-12-09 12:00 UTC),
+            observed_with: "env:AXL_GITHUB_TOKEN".into(),
+        }
+    }
+
+    #[test]
+    fn snapshot_json_round_trip() {
+        let original = snapshot();
+        let json = original.to_json();
+        let back: PrSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(back, original);
+    }
+
+    #[test]
+    fn from_stored_reads_the_snapshot_column() {
+        let s = snapshot();
+        let stored = store::StoredSnapshot {
+            key: s.key(),
+            head_sha: "aaa".into(),
+            base_sha: "bbb".into(),
+            state: "merged".into(),
+            draft: false,
+            ci: "passing".into(),
+            merge_state: "clean".into(),
+            patch_hash: None,
+            snapshot: s.to_json(),
+            credential: "env:AXL_GITHUB_TOKEN".into(),
+            taken_at: s.taken_at,
+        };
+        assert_eq!(PrSnapshot::from_stored(&stored).unwrap(), s);
+    }
+
+    /// Every variant: serde's word is `as_str()`.
+    fn assert_words<T: Serialize + Copy>(all: &[(T, &str, &'static str)]) {
+        for (v, expected, as_str) in all {
+            assert_eq!(as_str, expected);
+            assert_eq!(
+                serde_json::to_value(v).unwrap(),
+                serde_json::json!(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn enum_words_are_neutral() {
+        assert_eq!(MergeState::Unstable.as_str(), "unstable");
+        assert_eq!(CheckRollup::None.as_str(), "none");
+        assert_eq!(CrState::Merged.as_str(), "merged");
+        assert_words(&[(ForgeKind::Github, "github", ForgeKind::Github.as_str())]);
+        assert_words(&[
+            (CrState::Open, "open", CrState::Open.as_str()),
+            (CrState::Merged, "merged", CrState::Merged.as_str()),
+            (CrState::Closed, "closed", CrState::Closed.as_str()),
+        ]);
+        assert_words(&[
+            (MergeState::Clean, "clean", MergeState::Clean.as_str()),
+            (MergeState::Behind, "behind", MergeState::Behind.as_str()),
+            (
+                MergeState::Conflict,
+                "conflict",
+                MergeState::Conflict.as_str(),
+            ),
+            (MergeState::Blocked, "blocked", MergeState::Blocked.as_str()),
+            (
+                MergeState::Unstable,
+                "unstable",
+                MergeState::Unstable.as_str(),
+            ),
+            (MergeState::Unknown, "unknown", MergeState::Unknown.as_str()),
+        ]);
+        assert_words(&[
+            (
+                MergeMethod::MergeCommit,
+                "merge_commit",
+                MergeMethod::MergeCommit.as_str(),
+            ),
+            (MergeMethod::Squash, "squash", MergeMethod::Squash.as_str()),
+            (MergeMethod::Rebase, "rebase", MergeMethod::Rebase.as_str()),
+            (MergeMethod::Linear, "linear", MergeMethod::Linear.as_str()),
+        ]);
+        assert_words(&[
+            (
+                CheckRollup::Passing,
+                "passing",
+                CheckRollup::Passing.as_str(),
+            ),
+            (
+                CheckRollup::Pending,
+                "pending",
+                CheckRollup::Pending.as_str(),
+            ),
+            (
+                CheckRollup::Failing,
+                "failing",
+                CheckRollup::Failing.as_str(),
+            ),
+            (CheckRollup::None, "none", CheckRollup::None.as_str()),
+        ]);
+        assert_words(&[
+            (CheckState::Pending, "pending", CheckState::Pending.as_str()),
+            (CheckState::Passing, "passing", CheckState::Passing.as_str()),
+            (CheckState::Failing, "failing", CheckState::Failing.as_str()),
+            (CheckState::Neutral, "neutral", CheckState::Neutral.as_str()),
+            (CheckState::Skipped, "skipped", CheckState::Skipped.as_str()),
+        ]);
+        assert_words(&[
+            (Verdict::Approved, "approved", Verdict::Approved.as_str()),
+            (
+                Verdict::ChangesRequested,
+                "changes_requested",
+                Verdict::ChangesRequested.as_str(),
+            ),
+            (Verdict::Commented, "commented", Verdict::Commented.as_str()),
+        ]);
+        assert_words(&[
+            (Access::Owner, "owner", Access::Owner.as_str()),
+            (Access::Member, "member", Access::Member.as_str()),
+            (
+                Access::Collaborator,
+                "collaborator",
+                Access::Collaborator.as_str(),
+            ),
+            (
+                Access::Contributor,
+                "contributor",
+                Access::Contributor.as_str(),
+            ),
+            (Access::None, "none", Access::None.as_str()),
+            (Access::Unknown, "unknown", Access::Unknown.as_str()),
+        ]);
+    }
+
+    #[test]
+    fn absent_optional_timestamps_decode_as_none() {
+        let mut json = snapshot().to_json();
+        json["change"].as_object_mut().unwrap().remove("merged_at");
+        json["reviews"]["items"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("submitted_at");
+        let back: PrSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(back.change.merged_at, None);
+        assert_eq!(back.reviews.items[0].submitted_at, None);
+    }
+
+    #[test]
+    fn forge_kind_parses_from_its_word() {
+        assert_eq!("github".parse::<ForgeKind>(), Ok(ForgeKind::Github));
+        assert!("gitlab".parse::<ForgeKind>().is_err());
+    }
+
+    #[test]
+    fn repo_key_uses_neutral_names() {
+        let repo = ForgeRepo {
+            forge: ForgeKind::Github,
+            host: "github.com".into(),
+            path: "acme/web".into(),
+        };
+        assert_eq!(
+            repo.key(7),
+            store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 7,
+            }
+        );
+    }
+}
