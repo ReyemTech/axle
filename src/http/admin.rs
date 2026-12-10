@@ -12,10 +12,11 @@
 //!   `axl db backup`;
 //! - `POST /v1/admin/host/rename`: renames one machine's agents to a new host name
 //!   (`docs/superpowers/specs/2026-11-29-machine-names-design.md`), for `axl host rename`.
+//! - `/v1/admin/github*`: GitHub credentials for `axl github` (`super::forge_admin`).
 //!
 //! A grant carries its purpose: a `move` grant opens every owner route, a `host-rename`
-//! grant only the rename and a `backup` grant only the backup (neither can export or
-//! import).
+//! grant only the rename, a `backup` grant only the backup and a `github` grant only the
+//! GitHub credential routes (none of them can export or import).
 //!
 //! Owner auth is never an agent token. A request is the owner's when it carries a live
 //! owner grant (`Authorization: Bearer axlo_…`) or the server's admin secret
@@ -126,6 +127,9 @@ pub enum GrantPurpose {
     /// `axl db backup`: download a copy of the database (`GET /v1/admin/backup`), nothing
     /// else.
     Backup,
+    /// `axl github …`: store, check, revoke and inspect GitHub credentials
+    /// (`/v1/admin/github*`, `super::forge_admin`), nothing else.
+    Github,
 }
 
 impl GrantPurpose {
@@ -133,6 +137,7 @@ impl GrantPurpose {
         match raw.trim() {
             "host-rename" => Self::HostRename,
             "backup" => Self::Backup,
+            "github" => Self::Github,
             _ => Self::Move,
         }
     }
@@ -337,13 +342,19 @@ pub fn routes(state: AppState) -> Router<AppState> {
         ));
     let backup = Router::new()
         .route("/admin/backup", get(super::backup::backup))
-        .route_layer(middleware::from_fn_with_state(state, require_backup_owner));
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_backup_owner,
+        ));
+    let github = super::forge_admin::routes()
+        .route_layer(middleware::from_fn_with_state(state, require_github_owner));
     Router::new()
         .route("/admin/grant/start", post(grant_start))
         .route("/admin/grant/poll", post(grant_poll))
         .merge(owner)
         .merge(rename)
         .merge(backup)
+        .merge(github)
         .layer(middleware::map_response(no_store))
 }
 
@@ -387,6 +398,21 @@ pub async fn require_backup_owner(
         req,
         next,
         &[GrantPurpose::Move, GrantPurpose::Backup],
+    )
+    .await
+}
+
+/// As `require_owner`, also accepting a `github` grant.
+pub async fn require_github_owner(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    owner_gate(
+        &state,
+        req,
+        next,
+        &[GrantPurpose::Move, GrantPurpose::Github],
     )
     .await
 }
@@ -624,7 +650,7 @@ pub fn not_empty_text(blocking: &std::collections::BTreeMap<String, u64>) -> Str
 struct StartRequest {
     #[serde(default)]
     host: String,
-    /// `move` (the default) or `host-rename`.
+    /// `move` (the default), `host-rename`, `backup` or `github`.
     #[serde(default)]
     purpose: String,
 }
