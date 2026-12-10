@@ -243,6 +243,9 @@ pub(crate) fn to_snapshot(
         conversation,
         taken_at,
         observed_with: label.to_string(),
+        delivery: None,
+        extra: Default::default(),
+        extra_errors: Default::default(),
     }
 }
 

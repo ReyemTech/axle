@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axle::clock::TestClock;
-use axle::delivery::engine::forge::{Capabilities, KnownHead, KnownHeads, RepoObservation};
+use axle::delivery::engine::forge::{
+    Capabilities, KnownHead, KnownHeads, ReleaseList, RepoObservation,
+};
 use axle::delivery::engine::model::*;
 use axle::delivery::engine::observe::Observer;
 use axle::delivery::engine::queue::{enqueue_nudge, enqueue_reconcile};
@@ -79,6 +81,9 @@ fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
         },
         taken_at: T0,
         observed_with: "env:AXL_GITHUB_TOKEN".into(),
+        delivery: None,
+        extra: Default::default(),
+        extra_errors: Default::default(),
     }
 }
 
@@ -98,6 +103,11 @@ struct FakeForge {
     /// On every `observe_repo`: the states of these queue rows at that moment.
     probe: Mutex<Option<Probe>>,
     probed: Mutex<Vec<Vec<WorkState>>>,
+    /// What `releases` lists (`None`: unsupported).
+    releases: Mutex<Option<Vec<ReleaseSeen>>>,
+    /// `contains` answers by target; the targets it was asked about.
+    contains: Mutex<HashMap<String, bool>>,
+    compared: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -161,6 +171,23 @@ impl Forge for FakeForge {
             return Err(e.clone());
         }
         Ok(self.ones.lock().unwrap().get(&number).cloned())
+    }
+    async fn releases(
+        &self,
+        _repo: &ForgeRepo,
+        _list: ReleaseList,
+    ) -> Result<Option<Vec<ReleaseSeen>>, ObserveError> {
+        Ok(self.releases.lock().unwrap().clone())
+    }
+    async fn contains(
+        &self,
+        _repo: &ForgeRepo,
+        commit: &str,
+        target: &str,
+    ) -> Result<Option<bool>, ObserveError> {
+        assert_eq!(commit, "m9");
+        self.compared.lock().unwrap().push(target.to_string());
+        Ok(self.contains.lock().unwrap().get(target).copied())
     }
 }
 
@@ -741,3 +768,118 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(refresh_delivery_records_contained_release, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(T0));
+    let tasks = TaskService::new(
+        store.clone(),
+        clock.clone(),
+        Duration::minutes(15),
+        Duration::hours(2),
+        Duration::seconds(90),
+    );
+    let delivery = DeliveryService::new(store.clone(), clock.clone());
+    let owner = IdentityService::resolve(
+        &*store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&*store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let p = owner.project.clone().unwrap();
+    delivery
+        .set_stages(
+            &p,
+            vec![
+                DeliveryStage::InPr,
+                DeliveryStage::Merged,
+                DeliveryStage::Released,
+            ],
+        )
+        .await
+        .unwrap();
+    let t = tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: p.id,
+                title: "t".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    tasks.claim(&owner, t.id).await.unwrap();
+    delivery
+        .link_pr(Caller::Human, t.id, "https://github.com/acme/web/pull/9")
+        .await
+        .unwrap();
+
+    let f = fx(store.clone());
+    let mut merged = snap("acme/web", 9, "z9", CrState::Merged);
+    merged.change.merge_commit_sha = Some("m9".into());
+    merged.change.merged_at = Some(T0);
+    f.forge.ones.lock().unwrap().insert(9, merged);
+    let rel = |tag: &str, at: OffsetDateTime| ReleaseSeen {
+        id: format!("release:{tag}"),
+        tag: tag.into(),
+        draft: false,
+        prerelease: false,
+        published_at: Some(at),
+        contains: None,
+    };
+    *f.forge.releases.lock().unwrap() = Some(vec![
+        rel("v1", T0 - Duration::days(1)),
+        rel("v2", T0 + Duration::hours(1)),
+        rel("v3", T0 + Duration::hours(2)),
+        rel("v4", T0 + Duration::hours(3)),
+    ]);
+    f.forge
+        .contains
+        .lock()
+        .unwrap()
+        .extend([("v2".to_string(), false), ("v3".to_string(), true)]);
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+    // Published before the merge: not a candidate; after the first that contains it: not
+    // needed.
+    assert_eq!(*f.forge.compared.lock().unwrap(), vec!["v2", "v3"]);
+    let read = |store: Arc<dyn Store>| async move {
+        let s = store
+            .pr_snapshot(&repo("acme/web").key(9))
+            .await
+            .unwrap()
+            .unwrap();
+        PrSnapshot::from_stored(&s).unwrap()
+    };
+    let s = read(store.clone()).await;
+    let got: Vec<Option<bool>> = s
+        .delivery
+        .unwrap()
+        .releases
+        .unwrap()
+        .iter()
+        .map(|r| r.contains)
+        .collect();
+    assert_eq!(got, vec![None, Some(false), Some(true), None]);
+
+    // The next item reuses the stored compares and does not read the PR again.
+    f.clock.advance(Duration::minutes(5));
+    enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+        .await
+        .unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+    assert_eq!(f.forge.compared.lock().unwrap().len(), 2);
+    assert_eq!(*f.forge.one_calls.lock().unwrap(), vec![9]);
+    let s = read(store.clone()).await;
+    assert_eq!(s.delivery.unwrap().read_at, f.clock_now());
+});

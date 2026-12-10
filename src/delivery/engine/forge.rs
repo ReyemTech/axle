@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use time::OffsetDateTime;
 
-use super::model::{ForgeKind, ForgeRepo, PrSnapshot};
+use super::model::{DeploymentSeen, ForgeKind, ForgeRepo, PrSnapshot, ReleaseSeen};
 
 /// What the engine already holds for a change request, so the adapter can skip the patch
 /// fetch when neither the head nor the target branch has changed.
@@ -144,8 +144,8 @@ impl ObserveError {
     }
 }
 
-/// A forge adapter. This step declares only observation; `perform` and `contains` are
-/// declared in DE 3/8, `releases` and `deployments` in DE 4/8, `parse_webhook` in DE 5/8.
+/// A forge adapter: observation, and (DE 4/8) the release, deployment and containment
+/// reads the release rules need. `perform` comes with the cutover.
 #[async_trait]
 pub trait Forge: Send + Sync {
     fn kind(&self) -> ForgeKind;
@@ -170,6 +170,43 @@ pub trait Forge: Send + Sync {
         number: i64,
         known: Option<&KnownHead>,
     ) -> Result<Option<PrSnapshot>, ObserveError>;
+
+    /// The repository's recent releases (`ReleaseList::Releases`) or tags, oldest first,
+    /// with `contains` unset. `Ok(None)`: this forge cannot list them.
+    async fn releases(
+        &self,
+        _repo: &ForgeRepo,
+        _list: ReleaseList,
+    ) -> Result<Option<Vec<ReleaseSeen>>, ObserveError> {
+        Ok(None)
+    }
+
+    /// The repository's recent deployments to `environment` (any when `None`), oldest
+    /// first, each with its latest status and `contains` unset. `Ok(None)`: not supported.
+    async fn deployments(
+        &self,
+        _repo: &ForgeRepo,
+        _environment: Option<&str>,
+    ) -> Result<Option<Vec<DeploymentSeen>>, ObserveError> {
+        Ok(None)
+    }
+
+    /// Whether `target` (a commit or ref) contains `commit`. `Ok(None)`: not supported.
+    async fn contains(
+        &self,
+        _repo: &ForgeRepo,
+        _commit: &str,
+        _target: &str,
+    ) -> Result<Option<bool>, ObserveError> {
+        Ok(None)
+    }
+}
+
+/// Which release list `Forge::releases` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseList {
+    Releases,
+    Tags,
 }
 
 #[cfg(test)]

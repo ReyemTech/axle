@@ -9,13 +9,18 @@ use futures_util::stream::FuturesUnordered;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::forge::{Forge, KnownHead, KnownHeads, ObserveError};
-use super::model::{CrState, PrSnapshot};
+use super::compare::SETTLED_FOLLOW;
+use super::extend::{EXTENSION_TIMEOUT, ObserverExtensions, apply};
+use super::forge::{Forge, KnownHead, KnownHeads, ObserveError, ReleaseList};
+use super::model::{CrState, DeliveryView, DeployState, PrSnapshot};
 use super::queue::{WORK_LEASE, retry_at, work_target};
 use crate::clock::Clock;
 use crate::delivery::github::poller::LogSink;
 use crate::delivery::links::RepoRef;
-use crate::store::{EngineWork, SnapshotWrite, Store, StoreError, WorkEnd};
+use crate::domain::{DeliveryStage, DeploySource, ReleaseSource};
+use crate::store::{
+    EngineWork, InFlight, SnapshotWrite, Store, StoreError, StoredSnapshot, WorkEnd,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ItemError {
@@ -37,6 +42,9 @@ impl ItemError {
     }
 }
 
+/// Compares one item may send for release and deploy containment.
+pub const MAX_COMPARES: usize = 10;
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ItemReport {
     /// Snapshots written (a stale one the store refused does not count).
@@ -53,6 +61,8 @@ pub struct Observer {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     forge: Arc<dyn Forge>,
+    extensions: ObserverExtensions,
+    extension_timeout: std::time::Duration,
     log: LogSink,
 }
 
@@ -89,7 +99,28 @@ impl Observer {
             store,
             clock,
             forge,
+            extensions: Vec::new(),
+            extension_timeout: EXTENSION_TIMEOUT,
             log,
+        }
+    }
+
+    /// Runs `extensions` on every observed PR before it is stored.
+    pub fn with_extensions(mut self, extensions: ObserverExtensions) -> Self {
+        self.extensions = extensions;
+        self
+    }
+
+    /// Bounds each extension call by `timeout` instead of `EXTENSION_TIMEOUT`.
+    pub fn with_extension_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.extension_timeout = timeout;
+        self
+    }
+
+    /// Runs the extensions on `snaps`, logging failures (they never fail the item).
+    async fn extend(&self, snaps: &mut [PrSnapshot]) {
+        for (key, class) in apply(&self.extensions, snaps, self.extension_timeout).await {
+            (self.log)(format!("engine: observer extension `{key}`: {class}"));
         }
     }
 
@@ -115,16 +146,19 @@ impl Observer {
             .map_err(ItemError::Store)
     }
 
-    /// Repo item: known heads, `observe_repo`, then one-by-one reads of in-flight linked PRs
-    /// of this repo that are not open and not already stored merged or closed. PR item:
-    /// `observe_one`, written only when it succeeds.
+    /// Repo item: known heads, `observe_repo`, then one-by-one reads of in-flight (or
+    /// recently settled, `SETTLED_FOLLOW`) linked PRs of this repo that are not open and not
+    /// already stored merged or closed, then where linked merged PRs went (releases and
+    /// deployments). PR item: `observe_one`, written only when it succeeds. Observer
+    /// extensions run on every PR before it is stored.
     ///
     /// A repo item stores what it finished before a later read can fail it: a pass stopped
     /// part-way (`RepoObservation::stopped`) stores the PRs it finished, then fails; a full
     /// pass stores its open PRs before the linked reads start, and each linked PR is stored
     /// as soon as it is read. A linked PR the forge no longer shows (`NotFound`) is logged
     /// and skipped; any other linked read error fails the item after all that is stored, so
-    /// the retry does not lose it.
+    /// the retry does not lose it. The delivery read comes last and stores what it found
+    /// on top of the PRs already stored.
     pub async fn run(&self, work: &EngineWork) -> Result<ItemReport, ItemError> {
         let Some((repo, pr)) = work_target(work) else {
             return Err(ItemError::UnknownForge(work.key.forge.clone()));
@@ -158,7 +192,9 @@ impl Observer {
                     .await
                     .map_err(ItemError::Observe)?;
                 if let Some(e) = obs.stopped {
-                    for s in &obs.snapshots {
+                    let mut finished = obs.snapshots;
+                    self.extend(&mut finished).await;
+                    for s in &finished {
                         self.upsert(s).await?;
                     }
                     return Err(ItemError::Observe(e));
@@ -173,19 +209,28 @@ impl Observer {
                     ));
                 }
                 let open: HashSet<i64> = obs.snapshots.iter().map(|s| s.change.number).collect();
-                for s in &obs.snapshots {
+                snaps = obs.snapshots;
+                self.extend(&mut snaps).await;
+                for s in &snaps {
                     if self.upsert(s).await? {
                         report.written += 1;
                     }
                 }
                 let repo_norm = norm(&repo.path);
                 let mut wanted: Vec<i64> = Vec::new();
-                for f in self
+                let mut linked: Vec<InFlight> = self
                     .store
                     .delivery_in_flight()
                     .await
-                    .map_err(ItemError::Store)?
-                {
+                    .map_err(ItemError::Store)?;
+                // Tasks that just left the in-flight set: their merge is still compared.
+                linked.extend(
+                    self.store
+                        .delivery_settled(self.clock.now() - SETTLED_FOLLOW)
+                        .await
+                        .map_err(ItemError::Store)?,
+                );
+                for f in &linked {
                     let Some(n) = f.pr.number else { continue };
                     if norm(&f.pr.repo) != repo_norm || open.contains(&n) || wanted.contains(&n) {
                         continue;
@@ -201,10 +246,12 @@ impl Observer {
                     let known = stored.iter().find(|s| s.key.number == n).map(known_of);
                     report.observed_one += 1;
                     match self.forge.observe_one(&repo, n, known.as_ref()).await {
-                        Ok(Some(s)) => {
+                        Ok(Some(mut s)) => {
+                            self.extend(std::slice::from_mut(&mut s)).await;
                             if self.upsert(&s).await? {
                                 report.written += 1;
                             }
+                            snaps.push(s);
                         }
                         Ok(None) => {}
                         Err(ObserveError::NotFound) => {
@@ -217,14 +264,210 @@ impl Observer {
                         Err(e) => return Err(ItemError::Observe(e)),
                     }
                 }
+                let linked: Vec<&InFlight> = linked
+                    .iter()
+                    .filter(|f| norm(&f.pr.repo) == repo_norm)
+                    .collect();
+                // PRs observed in this item are already stored; only a changed delivery
+                // view is written again.
+                let before: Vec<Option<DeliveryView>> =
+                    snaps.iter().map(|s| s.delivery.clone()).collect();
+                let mut refreshed = self
+                    .refresh_delivery(&repo, &linked, &mut snaps, &stored)
+                    .await?;
+                self.extend(&mut refreshed).await;
+                let changed = snaps
+                    .iter()
+                    .zip(&before)
+                    .filter(|(s, b)| s.delivery != **b)
+                    .map(|(s, _)| s);
+                for s in changed {
+                    self.upsert(s).await?;
+                }
+                for s in &refreshed {
+                    if self.upsert(s).await? {
+                        report.written += 1;
+                    }
+                }
+                return Ok(report);
             }
         }
+        self.extend(&mut snaps).await;
         for s in &snaps {
             if self.upsert(s).await? {
                 report.written += 1;
             }
         }
         Ok(report)
+    }
+
+    /// Reads where each linked merged PR of `repo` went, for projects with a GitHub
+    /// Released or Deployed stage: one release (or tag) list and one deployment list per
+    /// item, then compares, at most `MAX_COMPARES` per item, oldest candidate first, until
+    /// one contains the merge commit. A compare stored on the PR's last snapshot for the same
+    /// release or deployment is reused. A PR observed in this item (`snaps`) is updated in
+    /// place; any other's stored snapshot is returned with its new `delivery`.
+    async fn refresh_delivery(
+        &self,
+        repo: &super::model::ForgeRepo,
+        linked: &[&InFlight],
+        snaps: &mut [PrSnapshot],
+        stored: &[StoredSnapshot],
+    ) -> Result<Vec<PrSnapshot>, ItemError> {
+        let mut out: Vec<PrSnapshot> = Vec::new();
+        let mut lists: std::collections::HashMap<
+            &'static str,
+            Option<Vec<super::model::ReleaseSeen>>,
+        > = std::collections::HashMap::new();
+        let mut deploys: std::collections::HashMap<
+            String,
+            Option<Vec<super::model::DeploymentSeen>>,
+        > = std::collections::HashMap::new();
+        let mut compares = 0usize;
+        let mut seen: HashSet<i64> = HashSet::new();
+        let now = self.clock.now();
+        for f in linked {
+            let Some(n) = f.pr.number else { continue };
+            if !seen.insert(n) {
+                continue;
+            }
+            let d = &f.delivery;
+            let releases_from = match d.release_source {
+                ReleaseSource::GithubReleases if d.stages.contains(&DeliveryStage::Released) => {
+                    Some(ReleaseList::Releases)
+                }
+                ReleaseSource::GithubTags if d.stages.contains(&DeliveryStage::Released) => {
+                    Some(ReleaseList::Tags)
+                }
+                _ => None,
+            };
+            let deploys_on = d.deploy_source == DeploySource::GithubDeployments
+                && d.stages.contains(&DeliveryStage::Deployed);
+            if releases_from.is_none() && !deploys_on {
+                continue;
+            }
+            // The PR as observed now, else as stored.
+            let in_item = snaps.iter().position(|s| s.change.number == n);
+            let mut snap = match in_item {
+                Some(i) => snaps[i].clone(),
+                None => match stored
+                    .iter()
+                    .find(|s| s.key.number == n)
+                    .and_then(|s| PrSnapshot::from_stored(s).ok())
+                {
+                    Some(s) => s,
+                    None => continue,
+                },
+            };
+            let (CrState::Merged, Some(merge_sha)) =
+                (snap.change.state, snap.change.merge_commit_sha.clone())
+            else {
+                continue;
+            };
+            let merged_at = snap.change.merged_at;
+            let previous = stored
+                .iter()
+                .find(|s| s.key.number == n)
+                .and_then(|s| PrSnapshot::from_stored(s).ok())
+                .and_then(|s| s.delivery);
+            let known = |id: &str| -> Option<bool> {
+                let p = previous.as_ref()?;
+                p.releases
+                    .iter()
+                    .flatten()
+                    .map(|r| (&r.id, r.contains))
+                    .chain(p.deployments.iter().flatten().map(|d| (&d.id, d.contains)))
+                    .find(|(i, _)| i.as_str() == id)
+                    .and_then(|(_, c)| c)
+            };
+            let mut view = DeliveryView {
+                read_at: now,
+                releases: None,
+                deployments: None,
+            };
+            if let Some(list) = releases_from {
+                let word = match list {
+                    ReleaseList::Releases => "releases",
+                    ReleaseList::Tags => "tags",
+                };
+                if !lists.contains_key(word) {
+                    let got = self
+                        .forge
+                        .releases(repo, list)
+                        .await
+                        .map_err(ItemError::Observe)?;
+                    lists.insert(word, got);
+                }
+                if let Some(all) = lists[word].clone() {
+                    let mut rows = all;
+                    let mut found = false;
+                    for r in rows.iter_mut() {
+                        let eligible = !r.draft
+                            && !r.prerelease
+                            && crate::delivery::github::poller::releases::tag_matches(
+                                d.tag_pattern.as_deref(),
+                                &r.tag,
+                            )
+                            && match (r.published_at, merged_at) {
+                                (Some(p), Some(m)) => p >= m,
+                                _ => true,
+                            };
+                        if !eligible || found {
+                            continue;
+                        }
+                        r.contains = known(&r.id);
+                        if r.contains.is_none() && compares < MAX_COMPARES {
+                            compares += 1;
+                            r.contains = self
+                                .forge
+                                .contains(repo, &merge_sha, &r.tag)
+                                .await
+                                .map_err(ItemError::Observe)?;
+                        }
+                        found = r.contains == Some(true);
+                    }
+                    view.releases = Some(rows);
+                }
+            }
+            if deploys_on {
+                let env = d.required_environment.trim().to_string();
+                if !deploys.contains_key(&env) {
+                    let got = self
+                        .forge
+                        .deployments(repo, Some(env.as_str()).filter(|e| !e.is_empty()))
+                        .await
+                        .map_err(ItemError::Observe)?;
+                    deploys.insert(env.clone(), got);
+                }
+                if let Some(all) = deploys[&env].clone() {
+                    let mut rows = all;
+                    let mut found = false;
+                    for dep in rows.iter_mut() {
+                        let after = merged_at.is_none_or(|m| dep.created_at >= m);
+                        if dep.state != DeployState::Success || !after || found {
+                            continue;
+                        }
+                        dep.contains = known(&dep.id);
+                        if dep.contains.is_none() && compares < MAX_COMPARES {
+                            compares += 1;
+                            dep.contains = self
+                                .forge
+                                .contains(repo, &merge_sha, &dep.sha)
+                                .await
+                                .map_err(ItemError::Observe)?;
+                        }
+                        found = dep.contains == Some(true);
+                    }
+                    view.deployments = Some(rows);
+                }
+            }
+            snap.delivery = Some(view);
+            match in_item {
+                Some(i) => snaps[i] = snap,
+                None => out.push(snap),
+            }
+        }
+        Ok(out)
     }
 
     async fn run_and_finish(&self, work: EngineWork, reconcile: time::Duration) -> bool {

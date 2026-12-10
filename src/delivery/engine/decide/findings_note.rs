@@ -61,7 +61,7 @@ pub fn rule(s: &PrSnapshot) -> Decision {
     };
     if threads.is_empty() && requests.is_empty() && !s.threads.complete {
         return Decision::skip(
-            RuleId::FindingsNote,
+            RuleId::FINDINGS_NOTE,
             format!(
                 "no open review feedback among the {} threads read; the thread list was not read in full",
                 s.threads.items.len()
@@ -71,7 +71,7 @@ pub fn rule(s: &PrSnapshot) -> Decision {
     if threads.is_empty() && requests.is_empty() {
         let settled = s.threads.items.len();
         return Decision::skip(
-            RuleId::FindingsNote,
+            RuleId::FINDINGS_NOTE,
             if settled == 0 {
                 "no open review feedback".to_string()
             } else {
@@ -89,7 +89,7 @@ pub fn rule(s: &PrSnapshot) -> Decision {
     ids.sort_unstable();
     let items = ids.len();
     Decision::Act(Action {
-        rule: RuleId::FindingsNote,
+        rule: RuleId::FINDINGS_NOTE,
         idempotency_key: format!("findings_note:{}:{}", pr_label(s), fingerprint(ids)),
         reason: format!(
             "open review feedback on PR #{}: {} open thread(s), {} change request(s){}",
@@ -103,6 +103,32 @@ pub fn rule(s: &PrSnapshot) -> Decision {
             changes_requested: !requests.is_empty(),
         },
     })
+}
+
+/// The `findings_note` rule.
+pub struct FindingsNote;
+
+impl crate::delivery::engine::registry::Rule for FindingsNote {
+    fn id(&self) -> &'static str {
+        "findings_note"
+    }
+
+    fn label(&self) -> &'static str {
+        "Findings note"
+    }
+
+    fn decide(
+        &self,
+        s: &PrSnapshot,
+        _marks: &[crate::store::EngineMark],
+        _ctx: &super::RuleContext,
+        _now: time::OffsetDateTime,
+    ) -> Decision {
+        if let Some(reason) = super::open_skip(s) {
+            return Decision::skip(RuleId("findings_note"), reason);
+        }
+        rule(s)
+    }
 }
 
 #[cfg(test)]
@@ -139,7 +165,7 @@ mod tests {
         assert_eq!(
             rule(&s),
             Decision::skip(
-                RuleId::FindingsNote,
+                RuleId::FINDINGS_NOTE,
                 "no open review feedback (3 threads resolved, outdated or the author's)"
             )
         );
@@ -168,7 +194,7 @@ mod tests {
         assert_eq!(
             rule(&s),
             Decision::skip(
-                RuleId::FindingsNote,
+                RuleId::FINDINGS_NOTE,
                 "no open review feedback among the 1 threads read; the thread list was not read in full"
             )
         );

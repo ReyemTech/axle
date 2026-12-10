@@ -1,0 +1,566 @@
+//! `auto_complete`: `delivery.auto_complete` finishes a task its agent left `claimed`, and
+//! sends a completed one back on new findings (the old poller's `apply_stack_verdict` and
+//! `complete_on_merge`). Task-level, so it acts from one PR of the stack (call 9):
+//!
+//! - **Clean stack:** a `claimed` task whose every open PR is clean (open, not a draft, not
+//!   conflicting, CI passing, reviewed on its head, no change request, every thread read and
+//!   resolved, no unanswered review request, no cap note) → complete, from the top open PR.
+//! - **Merged stack:** a `claimed` or `blocked` task with no open PR whose PR merged into the
+//!   default branch (directly or through merged stacked parents) → complete, from the PR
+//!   that merged last.
+//! - **Reopen:** a `delivering` task before Merged whose open PR has unresolved threads,
+//!   still on the diff, opened after its completion → back to `claimed`.
+//!
+//! A task already `done` or `delivering` whose condition holds is `Satisfied`; one whose
+//! condition fails skips with that reason, so an old completion the engine would not have
+//! made shows as old-only.
+
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use super::marks::REVIEWED_HEAD;
+use super::{Action, ActionKind, Decision, RuleContext, RuleId, StackMember, short};
+use crate::delivery::engine::model::{CheckRollup, CrState, MergeState, PrSnapshot, Verdict};
+use crate::domain::{DeliveryStage, TaskStatus};
+use crate::store::EngineMark;
+
+pub struct AutoComplete;
+
+fn when(t: OffsetDateTime) -> String {
+    t.format(&Rfc3339).unwrap_or_else(|_| t.to_string())
+}
+
+/// Why open PR `s` is not clean, or `None` when it is. `marks` are `s`'s own (a review
+/// carried forward to its head counts).
+pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Option<String> {
+    let n = s.change.number;
+    let head = s.change.head_sha.as_str();
+    if s.change.draft {
+        return Some(format!("PR #{n} is a draft"));
+    }
+    if s.change.merge_state == MergeState::Conflict {
+        return Some(format!("PR #{n} conflicts with its base"));
+    }
+    if s.checks.rollup != CheckRollup::Passing {
+        return Some(format!(
+            "CI is {} on PR #{n} at {}",
+            s.checks.rollup.as_str(),
+            short(head)
+        ));
+    }
+    if s.reviews
+        .items
+        .iter()
+        .any(|r| r.verdict == Verdict::ChangesRequested)
+    {
+        return Some(format!("a reviewer asked for changes on PR #{n}"));
+    }
+    if !s.threads.complete {
+        return Some(format!("not every review thread on PR #{n} was read"));
+    }
+    let open = s.threads.items.iter().filter(|t| !t.resolved).count();
+    if open > 0 {
+        return Some(format!("PR #{n} has {open} unresolved review thread(s)"));
+    }
+    if s.conversation
+        .comments
+        .iter()
+        .any(|c| ctx.reviewer.is_cap_note(&c.body))
+    {
+        return Some(format!("the review cap was reached on PR #{n}"));
+    }
+    let rounds = ctx.reviewer.rounds(s);
+    let last = rounds.iter().filter_map(|r| r.at).max();
+    let pending = s
+        .conversation
+        .comments
+        .iter()
+        .filter(|c| {
+            !c.author
+                .as_ref()
+                .is_some_and(|a| a.bot || ctx.reviewer.is_reviewer(a))
+        })
+        .filter(|c| ctx.reviewer.is_request(&c.body))
+        .any(|c| match last {
+            None => rounds.is_empty(),
+            Some(l) => c.created_at > l,
+        });
+    if pending {
+        return Some(format!("a review request on PR #{n} is not answered yet"));
+    }
+    let author = s.change.author.as_ref().map(|a| a.login.as_str());
+    let by_review = s.reviews.items.iter().any(|r| {
+        matches!(r.verdict, Verdict::Approved | Verdict::Commented)
+            && Some(r.reviewer.login.as_str()) != author
+            && r.head_sha
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(head))
+    });
+    let by_round = rounds.iter().any(|r| {
+        r.clean && {
+            let sha = r.sha.to_ascii_lowercase();
+            head.to_ascii_lowercase().starts_with(&sha)
+        }
+    });
+    let carried = marks.iter().any(|m| {
+        m.detail
+            .get(REVIEWED_HEAD)
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| h.eq_ignore_ascii_case(head))
+    });
+    if !(by_review || by_round || carried) {
+        return Some(format!("PR #{n} has no review on head {}", short(head)));
+    }
+    None
+}
+
+/// The stack's members, with `s` standing for its own row (fresher than a stored copy).
+fn members<'a>(s: &'a PrSnapshot, stack: &'a [StackMember]) -> Vec<(i64, Option<&'a PrSnapshot>)> {
+    let n = s.change.number;
+    let mut out: Vec<(i64, Option<&PrSnapshot>)> = stack
+        .iter()
+        .map(|m| {
+            if m.number == n {
+                (n, Some(s))
+            } else {
+                (m.number, m.snapshot.as_ref())
+            }
+        })
+        .collect();
+    if !out.iter().any(|(m, _)| *m == n) {
+        out.push((n, Some(s)));
+    }
+    out
+}
+
+/// Whether `s` (merged) landed on the default branch, directly or through merged parents.
+pub fn landed_on_default(s: &PrSnapshot, parents: &[PrSnapshot]) -> Result<(), String> {
+    let default = s.change.default_branch.as_deref();
+    let mut branch = s.change.target_branch.as_str();
+    if Some(branch) == default {
+        return Ok(());
+    }
+    for p in parents {
+        if p.change.source_branch != branch {
+            break;
+        }
+        match p.change.state {
+            CrState::Open => {
+                return Err(format!(
+                    "merged into PR #{}'s branch `{branch}`; it follows that PR until it merges",
+                    p.change.number
+                ));
+            }
+            CrState::Closed => {
+                return Err(format!(
+                    "merged into PR #{}'s branch `{branch}`, which was closed without merging",
+                    p.change.number
+                ));
+            }
+            CrState::Merged => {}
+        }
+        branch = p.change.target_branch.as_str();
+        if Some(branch) == default {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "merged into `{}`, not the default branch",
+        s.change.target_branch
+    ))
+}
+
+/// The open members of the stack other than `s` (no snapshot counts as open: unknown).
+fn others_open(s: &PrSnapshot, stack: &[StackMember]) -> Option<i64> {
+    members(s, stack)
+        .into_iter()
+        .filter(|(n, _)| *n != s.change.number)
+        .find(|(_, snap)| snap.is_none_or(|p| p.change.state == CrState::Open))
+        .map(|(n, _)| n)
+}
+
+fn clean_stack(
+    s: &PrSnapshot,
+    marks: &[EngineMark],
+    ctx: &RuleContext,
+) -> Result<Vec<i64>, String> {
+    let mut prs = Vec::new();
+    for (n, snap) in members(s, ctx.stack) {
+        match snap {
+            None => return Err(format!("PR #{n} has no snapshot yet")),
+            Some(p) if p.change.state != CrState::Open => {}
+            Some(p) => {
+                let own: &[EngineMark] = if n == s.change.number { marks } else { &[] };
+                if let Some(why) = unclean(p, own, ctx) {
+                    return Err(why);
+                }
+                prs.push(n);
+            }
+        }
+    }
+    Ok(prs)
+}
+
+pub fn rule(
+    s: &PrSnapshot,
+    marks: &[EngineMark],
+    ctx: &RuleContext,
+    _now: OffsetDateTime,
+) -> Decision {
+    let id = RuleId::AUTO_COMPLETE;
+    let skip = |reason: String| Decision::skip(id, reason);
+    if !ctx.auto_complete {
+        return skip("delivery.auto_complete is off".into());
+    }
+    let Some(task) = ctx.task else {
+        return skip("no in-flight task is linked to this PR".into());
+    };
+    let n = s.change.number;
+    let head = s.change.head_sha.as_str();
+    let task_key = task.task_id;
+    match s.change.state {
+        CrState::Closed => skip("PR was closed without merging".into()),
+        CrState::Merged => {
+            if let Err(why) = landed_on_default(s, ctx.parents) {
+                return skip(why);
+            }
+            if let Some(o) = others_open(s, ctx.stack) {
+                return skip(format!("PR #{o} of the task's stack is still open"));
+            }
+            let last = members(s, ctx.stack)
+                .into_iter()
+                .filter_map(|(_, p)| p.filter(|p| p.change.state == CrState::Merged))
+                .max_by_key(|p| (p.change.merged_at, p.change.number))
+                .map(|p| p.change.number);
+            if last.is_some_and(|l| l != n) {
+                return skip(format!(
+                    "the task completes from PR #{}, merged last",
+                    last.unwrap_or_default()
+                ));
+            }
+            let sha = s.change.merge_commit_sha.clone();
+            match task.status {
+                TaskStatus::Claimed | TaskStatus::Blocked => Decision::Act(Action {
+                    rule: id,
+                    idempotency_key: format!(
+                        "auto_complete:{task_key}:merged@{}",
+                        sha.as_deref().unwrap_or(head)
+                    ),
+                    reason: format!(
+                        "PR #{n} merged into the default branch while the task is {}: complete it",
+                        task.status.as_str()
+                    ),
+                    kind: ActionKind::CompleteMerged {
+                        number: n,
+                        merge_sha: sha,
+                    },
+                }),
+                TaskStatus::Done | TaskStatus::Delivering => Decision::satisfied(
+                    id,
+                    format!(
+                        "task is already {}; PR #{n} merged into the default branch",
+                        task.status.as_str()
+                    ),
+                ),
+                other => skip(format!(
+                    "task is {}; a merge completes only a claimed or blocked task",
+                    other.as_str()
+                )),
+            }
+        }
+        CrState::Open => {
+            let top = members(s, ctx.stack)
+                .into_iter()
+                .rev()
+                .find(|(_, p)| p.is_none_or(|p| p.change.state == CrState::Open))
+                .map(|(m, _)| m);
+            match task.status {
+                TaskStatus::Claimed => {
+                    if let Some(t) = top.filter(|t| *t != n) {
+                        return skip(format!("the task completes from its top open PR #{t}"));
+                    }
+                    match clean_stack(s, marks, ctx) {
+                        Err(why) => skip(format!("not clean: {why}")),
+                        Ok(prs) => {
+                            let names = prs
+                                .iter()
+                                .map(|p| format!("#{p}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            Decision::Act(Action {
+                                rule: id,
+                                idempotency_key: format!("auto_complete:{task_key}:clean@{head}"),
+                                reason: format!(
+                                    "every open PR is clean (CI green, reviewed, no unresolved \
+                                     threads): {names}; complete the task"
+                                ),
+                                kind: ActionKind::CompleteClean { prs },
+                            })
+                        }
+                    }
+                }
+                TaskStatus::Delivering | TaskStatus::Done => {
+                    if task.status == TaskStatus::Delivering {
+                        if task.stage.is_some_and(|st| st >= DeliveryStage::Merged) {
+                            return skip(
+                                "task is past Merged; review findings no longer reopen it".into(),
+                            );
+                        }
+                        if let Some(done_at) = task.completed_at {
+                            let found = s
+                                .threads
+                                .items
+                                .iter()
+                                .filter(|t| !t.resolved && !t.outdated)
+                                .filter(|t| {
+                                    t.first.as_ref().is_some_and(|c| c.created_at > done_at)
+                                })
+                                .count();
+                            if found > 0 {
+                                return Decision::Act(Action {
+                                    rule: id,
+                                    idempotency_key: format!(
+                                        "auto_complete:{task_key}:reopen@{head}:{}",
+                                        done_at.unix_timestamp()
+                                    ),
+                                    reason: format!(
+                                        "{found} unresolved review thread(s) on PR #{n} opened \
+                                         after the completion at {}: back to claimed",
+                                        when(done_at)
+                                    ),
+                                    kind: ActionKind::ReopenTask { threads: found },
+                                });
+                            }
+                        }
+                    }
+                    if top.is_some_and(|t| t != n) {
+                        return skip(format!(
+                            "task is {}; it completes from its top open PR #{}",
+                            task.status.as_str(),
+                            top.unwrap_or_default()
+                        ));
+                    }
+                    match clean_stack(s, marks, ctx) {
+                        Ok(_) => Decision::satisfied(
+                            id,
+                            format!(
+                                "task is already {}; the stack is clean at head {}",
+                                task.status.as_str(),
+                                short(head)
+                            ),
+                        ),
+                        Err(why) => skip(format!(
+                            "task is {} with no new findings; the stack is not clean: {why}",
+                            task.status.as_str()
+                        )),
+                    }
+                }
+                other => skip(format!(
+                    "task is {}; auto-complete acts on a claimed task",
+                    other.as_str()
+                )),
+            }
+        }
+    }
+}
+
+impl crate::delivery::engine::registry::Rule for AutoComplete {
+    fn id(&self) -> &'static str {
+        RuleId::AUTO_COMPLETE.as_str()
+    }
+
+    fn label(&self) -> &'static str {
+        "Auto-complete"
+    }
+
+    fn decide(
+        &self,
+        s: &PrSnapshot,
+        marks: &[EngineMark],
+        ctx: &RuleContext,
+        now: OffsetDateTime,
+    ) -> Decision {
+        rule(s, marks, ctx, now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::delivery::engine::decide::tests::{NOW, ctx};
+    use crate::delivery::engine::decide::{StackMember, TaskLink};
+    use crate::delivery::engine::model::{Access, Review, Thread};
+    use crate::delivery::engine::review::tests::{comment, person, snapshot};
+
+    /// Open PR #7, CI passing, approved on its head by someone else.
+    fn clean() -> PrSnapshot {
+        let mut s = snapshot("aaaaaaaa1");
+        s.reviews.items.push(Review {
+            reviewer: person("rev", false),
+            access: Access::Collaborator,
+            verdict: Verdict::Approved,
+            head_sha: Some("aaaaaaaa1".into()),
+            submitted_at: Some(datetime!(2026-12-09 10:00 UTC)),
+            comments: Some(0),
+        });
+        s
+    }
+
+    fn act(d: Decision) -> Action {
+        match d {
+            Decision::Act(a) => a,
+            other => panic!("expected an action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auto_complete_clean_from_top_pr() {
+        let a = act(rule(&clean(), &[], &ctx(TaskStatus::Claimed), NOW));
+        assert_eq!(a.kind, ActionKind::CompleteClean { prs: vec![7] });
+        assert!(a.idempotency_key.ends_with(":clean@aaaaaaaa1"));
+    }
+
+    #[test]
+    fn auto_complete_other_pr_skips() {
+        let mut top = clean();
+        top.change.number = 8;
+        let stack = [
+            StackMember {
+                number: 7,
+                snapshot: Some(clean()),
+            },
+            StackMember {
+                number: 8,
+                snapshot: Some(top.clone()),
+            },
+        ];
+        let c = RuleContext {
+            stack: &stack,
+            ..ctx(TaskStatus::Claimed)
+        };
+        assert_eq!(
+            rule(&clean(), &[], &c, NOW).reason(),
+            "the task completes from its top open PR #8"
+        );
+        let a = act(rule(&top, &[], &c, NOW));
+        assert_eq!(a.kind, ActionKind::CompleteClean { prs: vec![7, 8] });
+    }
+
+    #[test]
+    fn auto_complete_not_clean_names_why() {
+        let mut s = clean();
+        s.checks.rollup = CheckRollup::Pending;
+        assert_eq!(
+            rule(&s, &[], &ctx(TaskStatus::Claimed), NOW).reason(),
+            "not clean: CI is pending on PR #7 at aaaaaaa"
+        );
+        let unreviewed = snapshot("aaaaaaaa1");
+        assert_eq!(
+            rule(&unreviewed, &[], &ctx(TaskStatus::Claimed), NOW).reason(),
+            "not clean: PR #7 has no review on head aaaaaaa"
+        );
+        let mut threads = clean();
+        threads.threads.items.push(Thread {
+            resolved: false,
+            outdated: true,
+            path: None,
+            line: None,
+            first: None,
+        });
+        assert_eq!(
+            rule(&threads, &[], &ctx(TaskStatus::Claimed), NOW).reason(),
+            "not clean: PR #7 has 1 unresolved review thread(s)"
+        );
+    }
+
+    #[test]
+    fn auto_complete_merged_stack() {
+        let mut s = snapshot("aaaaaaaa1");
+        s.change.state = CrState::Merged;
+        s.change.merge_commit_sha = Some("mmmmmmmm1".into());
+        let a = act(rule(&s, &[], &ctx(TaskStatus::Blocked), NOW));
+        assert_eq!(
+            a.kind,
+            ActionKind::CompleteMerged {
+                number: 7,
+                merge_sha: Some("mmmmmmmm1".into())
+            }
+        );
+        assert!(a.idempotency_key.ends_with(":merged@mmmmmmmm1"));
+        assert!(matches!(
+            rule(&s, &[], &ctx(TaskStatus::Done), NOW),
+            Decision::Satisfied { .. }
+        ));
+        s.change.target_branch = "release".into();
+        assert_eq!(
+            rule(&s, &[], &ctx(TaskStatus::Claimed), NOW).reason(),
+            "merged into `release`, not the default branch"
+        );
+    }
+
+    #[test]
+    fn reopen_on_new_threads() {
+        let mut s = clean();
+        let mut c = comment(
+            "t1",
+            person("rev", false),
+            "fix this",
+            datetime!(2026-12-09 11:00 UTC),
+        );
+        c.created_at = datetime!(2026-12-09 11:00 UTC);
+        s.threads.items.push(Thread {
+            resolved: false,
+            outdated: false,
+            path: None,
+            line: None,
+            first: Some(c),
+        });
+        let mut ctx = ctx(TaskStatus::Delivering);
+        ctx.task = Some(TaskLink {
+            completed_at: Some(datetime!(2026-12-09 10:30 UTC)),
+            stage: Some(DeliveryStage::InPr),
+            ..ctx.task.unwrap()
+        });
+        let a = act(rule(&s, &[], &ctx, NOW));
+        assert_eq!(a.kind, ActionKind::ReopenTask { threads: 1 });
+        // Past Merged nothing reopens.
+        ctx.task = Some(TaskLink {
+            stage: Some(DeliveryStage::Merged),
+            ..ctx.task.unwrap()
+        });
+        assert_eq!(
+            rule(&s, &[], &ctx, NOW).reason(),
+            "task is past Merged; review findings no longer reopen it"
+        );
+    }
+
+    #[test]
+    fn auto_complete_done_task_not_clean_is_plain_skip() {
+        let mut s = clean();
+        s.checks.rollup = CheckRollup::Failing;
+        let d = rule(&s, &[], &ctx(TaskStatus::Done), NOW);
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        assert_eq!(
+            d.reason(),
+            "task is done with no new findings; the stack is not clean: CI is failing on PR #7 at aaaaaaa"
+        );
+        assert!(matches!(
+            rule(&clean(), &[], &ctx(TaskStatus::Done), NOW),
+            Decision::Satisfied { .. }
+        ));
+    }
+
+    #[test]
+    fn auto_complete_off_skips() {
+        let c = RuleContext {
+            auto_complete: false,
+            ..ctx(TaskStatus::Claimed)
+        };
+        assert_eq!(
+            rule(&clean(), &[], &c, NOW).reason(),
+            "delivery.auto_complete is off"
+        );
+    }
+}

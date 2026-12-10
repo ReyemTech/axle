@@ -38,7 +38,7 @@ pub fn rule(
     ctx: &RuleContext,
     now: OffsetDateTime,
 ) -> Decision {
-    let skip = |reason: String| Decision::skip(RuleId::ReviewRound, reason);
+    let skip = |reason: String| Decision::skip(RuleId::REVIEW_ROUND, reason);
     let name = ctx.reviewer.name();
     let head = s.change.head_sha.as_str();
     if s.change.draft {
@@ -172,7 +172,7 @@ pub fn rule(
             ));
         }
         return Decision::Act(Action {
-            rule: RuleId::ReviewRound,
+            rule: RuleId::REVIEW_ROUND,
             idempotency_key: format!("review_round:{pr}@{head}:note_review_cap"),
             reason: format!(
                 "a round is due on head {} but the PR has {count} of {max} rounds: post the cap note",
@@ -202,11 +202,37 @@ pub fn rule(
         format!("no write credential; tell the owner to request {why}")
     };
     Decision::Act(Action {
-        rule: RuleId::ReviewRound,
+        rule: RuleId::REVIEW_ROUND,
         idempotency_key: format!("review_round:{pr}@{head}:{}{key_tail}", kind.word()),
         reason,
         kind,
     })
+}
+
+/// The `review_round` rule.
+pub struct ReviewRound;
+
+impl crate::delivery::engine::registry::Rule for ReviewRound {
+    fn id(&self) -> &'static str {
+        "review_round"
+    }
+
+    fn label(&self) -> &'static str {
+        "Review round"
+    }
+
+    fn decide(
+        &self,
+        s: &PrSnapshot,
+        marks: &[crate::store::EngineMark],
+        ctx: &super::RuleContext,
+        now: time::OffsetDateTime,
+    ) -> Decision {
+        if let Some(reason) = super::open_skip(s) {
+            return Decision::skip(RuleId("review_round"), reason);
+        }
+        rule(s, marks, ctx, now)
+    }
 }
 
 #[cfg(test)]
@@ -250,7 +276,9 @@ mod tests {
     fn act(d: Decision) -> Action {
         match d {
             Decision::Act(a) => a,
-            Decision::Skip { reason, .. } => panic!("expected an action, got skip: {reason}"),
+            Decision::Skip { reason, .. } | Decision::Satisfied { reason, .. } => {
+                panic!("expected an action, got skip: {reason}")
+            }
         }
     }
 

@@ -1394,3 +1394,95 @@ async fn observed_with_is_resolved_label() {
 fn repo_ref(path: &str) -> RepoRef {
     RepoRef::parse(path).unwrap()
 }
+
+#[tokio::test]
+async fn releases_tags_deployments_and_compare() {
+    use axle::delivery::engine::forge::ReleaseList;
+    use axle::delivery::engine::model::DeployState;
+    let stub = GithubStub::start().await;
+    stub.on(
+        "GET",
+        "/repos/acme/web/releases?per_page=20",
+        vec![StubResponse::ok(json!([
+            { "id": 2, "tag_name": "v1.1.0", "draft": false, "prerelease": false,
+              "published_at": "2026-12-09T12:00:00Z" },
+            { "id": 1, "tag_name": "v1.0.0", "draft": true, "prerelease": false,
+              "published_at": null }
+        ]))],
+    );
+    stub.on(
+        "GET",
+        "/repos/acme/web/tags?per_page=50",
+        vec![StubResponse::ok(
+            json!([{ "name": "v2" }, { "name": "v1" }]),
+        )],
+    );
+    stub.on(
+        "GET",
+        "/repos/acme/web/deployments?per_page=30",
+        vec![StubResponse::ok(json!([
+            { "id": 11, "sha": "d2", "environment": "production",
+              "created_at": "2026-12-09T13:00:00Z" },
+            { "id": 10, "sha": "d1", "environment": "staging",
+              "created_at": "2026-12-09T12:30:00Z" }
+        ]))],
+    );
+    stub.on(
+        "GET",
+        "/repos/acme/web/deployments/11/statuses?per_page=1",
+        vec![StubResponse::ok(json!([
+            { "state": "success", "environment_url": "https://web.example", "target_url": null }
+        ]))],
+    );
+    stub.on(
+        "GET",
+        "/repos/acme/web/compare/m1...v1.1.0?per_page=1",
+        vec![StubResponse::ok(json!({ "status": "ahead" }))],
+    );
+    stub.on(
+        "GET",
+        "/repos/acme/web/compare/m1...v0?per_page=1",
+        vec![StubResponse::ok(json!({ "status": "behind" }))],
+    );
+    stub.on(
+        "GET",
+        "/repos/acme/web/compare/m1...gone?per_page=1",
+        vec![StubResponse::status(404)],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let r = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: "github.com".into(),
+        path: "acme/web".into(),
+    };
+    let rel = f
+        .releases(&r, ReleaseList::Releases)
+        .await
+        .unwrap()
+        .unwrap();
+    // Oldest first, words as the engine keeps them.
+    assert_eq!(
+        rel.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+        ["release:1", "release:2"]
+    );
+    assert!(rel[0].draft && rel[0].published_at.is_none());
+    assert_eq!(rel[1].tag, "v1.1.0");
+    let tags = f.releases(&r, ReleaseList::Tags).await.unwrap().unwrap();
+    assert_eq!(
+        tags.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+        ["tag:v1", "tag:v2"]
+    );
+    let deps = f
+        .deployments(&r, Some("Production"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(deps.len(), 1, "only the required environment: {deps:?}");
+    assert_eq!(deps[0].id, "deployment:11");
+    assert_eq!(deps[0].state, DeployState::Success);
+    assert_eq!(deps[0].url.as_deref(), Some("https://web.example"));
+    assert_eq!(f.contains(&r, "m1", "v1.1.0").await.unwrap(), Some(true));
+    assert_eq!(f.contains(&r, "m1", "v0").await.unwrap(), Some(false));
+    assert_eq!(f.contains(&r, "m1", "gone").await.unwrap(), Some(false));
+    assert_eq!(f.contains(&r, "m1", "../x").await.unwrap(), None);
+}

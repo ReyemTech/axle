@@ -11,7 +11,6 @@ use time::OffsetDateTime;
 
 use super::SessionCtx;
 use super::views::{Pulse, UiError, UiResult, ago, html};
-use crate::delivery::engine::decide::{RULES, RuleId};
 use crate::http::AppState;
 use crate::service::settings;
 use crate::store::{
@@ -88,6 +87,22 @@ pub(super) struct ShadowView {
     capped: bool,
 }
 
+/// One entry of the rule filter.
+pub(super) struct RuleOption {
+    id: &'static str,
+    label: &'static str,
+}
+
+impl RuleOption {
+    fn as_str(&self) -> &'static str {
+        self.id
+    }
+
+    fn label(&self) -> &'static str {
+        self.label
+    }
+}
+
 #[derive(Template)]
 #[template(path = "engine.html")]
 struct EnginePage {
@@ -100,7 +115,9 @@ struct EnginePage {
     now: OffsetDateTime,
     tab: &'static str,
     tabs: &'static [(&'static str, &'static str, &'static str)],
-    rules: [RuleId; 3],
+    rules: Vec<RuleOption>,
+    /// Rule labels by id, for the rows (an id the registry no longer has shows as is).
+    labels: std::sync::Arc<crate::delivery::engine::registry::RuleRegistry>,
     outcomes: [ActionOutcome; 4],
     verdicts: [ShadowVerdict; 4],
     activity: Option<ActivityView>,
@@ -121,7 +138,7 @@ impl EnginePage {
     }
 
     fn rule_label(&self, rule: &str) -> String {
-        RuleId::parse(rule).map_or_else(|| rule.to_string(), |r| r.label().to_string())
+        self.labels.label_or_id(rule)
     }
 
     fn decision(&self, a: &EngineAction) -> String {
@@ -183,7 +200,16 @@ async fn page(
         now: state.clock.now(),
         tab,
         tabs: ENGINE_TABS,
-        rules: RULES,
+        rules: state
+            .engine_rules
+            .rules()
+            .iter()
+            .map(|r| RuleOption {
+                id: r.id(),
+                label: r.label(),
+            })
+            .collect(),
+        labels: state.engine_rules.clone(),
         outcomes: OUTCOMES,
         verdicts: VERDICTS,
         activity,
@@ -207,7 +233,10 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
         None => None,
     };
     let rule = given(&q.rule);
-    if rule.as_deref().is_some_and(|r| RuleId::parse(r).is_none()) {
+    if rule
+        .as_deref()
+        .is_some_and(|r| state.engine_rules.get(r).is_none())
+    {
         return Err(UiError::BadRequest("Unknown rule."));
     }
     let filter = EngineActionFilter {
@@ -241,7 +270,10 @@ async fn shadow_view(state: &AppState, q: &ShadowQuery) -> UiResult<ShadowView> 
         None => None,
     };
     let rule = given(&q.rule);
-    if rule.as_deref().is_some_and(|r| RuleId::parse(r).is_none()) {
+    if rule
+        .as_deref()
+        .is_some_and(|r| state.engine_rules.get(r).is_none())
+    {
         return Err(UiError::BadRequest("Unknown rule."));
     }
     let rows = state

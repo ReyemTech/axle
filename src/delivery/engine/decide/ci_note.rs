@@ -8,7 +8,7 @@ pub fn rule(s: &PrSnapshot) -> Decision {
     let head = &s.change.head_sha;
     if s.checks.rollup != CheckRollup::Failing {
         return Decision::skip(
-            RuleId::CiNote,
+            RuleId::CI_NOTE,
             format!("CI is {} on head {}", s.checks.rollup.as_str(), short(head)),
         );
     }
@@ -26,11 +26,37 @@ pub fn rule(s: &PrSnapshot) -> Decision {
         failing.join(", ")
     };
     Decision::Act(Action {
-        rule: RuleId::CiNote,
+        rule: RuleId::CI_NOTE,
         idempotency_key: format!("ci_note:{}@{head}", pr_label(s)),
         reason: format!("CI failing on head {}: {names}", short(head)),
         kind: ActionKind::NoteCiFailing { failing },
     })
+}
+
+/// The `ci_note` rule.
+pub struct CiNote;
+
+impl crate::delivery::engine::registry::Rule for CiNote {
+    fn id(&self) -> &'static str {
+        "ci_note"
+    }
+
+    fn label(&self) -> &'static str {
+        "CI note"
+    }
+
+    fn decide(
+        &self,
+        s: &PrSnapshot,
+        _marks: &[crate::store::EngineMark],
+        _ctx: &super::RuleContext,
+        _now: time::OffsetDateTime,
+    ) -> Decision {
+        if let Some(reason) = super::open_skip(s) {
+            return Decision::skip(RuleId("ci_note"), reason);
+        }
+        rule(s)
+    }
 }
 
 #[cfg(test)]
@@ -77,7 +103,7 @@ mod tests {
         let s = snapshot("aaaaaaaa1");
         assert_eq!(
             rule(&s),
-            Decision::skip(RuleId::CiNote, "CI is passing on head aaaaaaa")
+            Decision::skip(RuleId::CI_NOTE, "CI is passing on head aaaaaaa")
         );
     }
 

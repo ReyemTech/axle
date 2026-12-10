@@ -1,4 +1,5 @@
-//! The rule pass: after each shadow drain, every in-flight PR with a stored snapshot goes
+//! The rule pass: after each shadow drain, every in-flight PR (and, for `SETTLED_FOLLOW`,
+//! every PR of a task that just left the in-flight set) with a stored snapshot goes
 //! through `decide`, the executor records the decisions, and the comparator writes how they
 //! compare with what the old poller did. It reads tasks, notes and `task_prs` and writes
 //! only `engine_actions` and `engine_shadow_diffs`.
@@ -8,20 +9,27 @@ use std::sync::Arc;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::compare::{CAP_COMMENT, NoteSeen, SHADOW_WINDOW, engine_side, old_side, verdict};
+use super::compare::{
+    NO_LEGACY, NoteSeen, OldEvidence, SETTLED_FOLLOW, SHADOW_WINDOW, engine_side, old_side, verdict,
+};
 use super::decide::marks::{PATCH_HASH, REVIEWED_COMMITS, REVIEWED_HEAD};
-use super::decide::{REVIEW_REQUEST_TIMEOUT, RULES, RuleContext, TaskLink, decide};
+use super::decide::{
+    DeliveryContext, Extensions, MAX_PARENTS, REVIEW_REQUEST_TIMEOUT, RuleContext, RuleId,
+    StackMember, TaskLink, decide, no_extensions,
+};
 use super::execute::{Executor, PrDecisions};
-use super::model::{ForgeKind, ForgeRepo, PrSnapshot};
+use super::model::{CrState, ForgeKind, ForgeRepo, PrSnapshot};
+use super::registry::{ActionHandlers, RuleRegistry};
 use super::review::ReviewService;
 use crate::clock::Clock;
 use crate::delivery::github::credentials::{GithubCredentials, TokenPurpose};
 use crate::delivery::github::poller::LogSink;
 use crate::delivery::links::RepoRef;
 use crate::domain::{MessageKind, TaskPr};
+use crate::store::completes_into_delivering;
 use crate::store::{
-    ENGINE_LIST_MAX, EngineActionFilter, EngineMark, InFlight, PrKey, ShadowDiffFilter,
-    ShadowDiffWrite, Store, StoreResult,
+    BranchSide, DecisionKind, EngineActionFilter, EngineMark, InFlight, PrKey, ShadowDiffWrite,
+    ShadowVerdict, Store, StoreResult,
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -45,6 +53,8 @@ pub struct RulePass {
     write: Option<Arc<dyn GithubCredentials>>,
     reviewer: Arc<dyn ReviewService>,
     executor: Executor,
+    registry: Arc<RuleRegistry>,
+    extensions: Arc<Extensions>,
     log: LogSink,
 }
 
@@ -76,21 +86,6 @@ pub fn virtual_marks(key: &PrKey, pr: &TaskPr, now: time::OffsetDateTime) -> Vec
     out
 }
 
-/// The review-cap comment on `s`'s PR, as the comparator's `CAP_COMMENT` evidence entry.
-fn cap_comment(s: &PrSnapshot, reviewer: &dyn ReviewService) -> Option<NoteSeen> {
-    s.conversation
-        .comments
-        .iter()
-        .filter(|c| reviewer.is_cap_note(&c.body))
-        .map(|c| c.created_at)
-        .min()
-        .map(|at| NoteSeen {
-            subject: CAP_COMMENT.to_string(),
-            body: String::new(),
-            at,
-        })
-}
-
 impl RulePass {
     pub fn new(
         store: Arc<dyn Store>,
@@ -102,6 +97,8 @@ impl RulePass {
     ) -> Self {
         Self {
             executor: Executor::shadow(store.clone()),
+            registry: Arc::new(RuleRegistry::builtin()),
+            extensions: Arc::new(no_extensions().clone()),
             store,
             clock,
             host,
@@ -109,6 +106,24 @@ impl RulePass {
             reviewer,
             log,
         }
+    }
+
+    /// Runs the rules in `registry` instead of the built-in ones.
+    pub fn with_rules(mut self, registry: Arc<RuleRegistry>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    /// Records custom action kinds with `handlers`.
+    pub fn with_handlers(mut self, handlers: Arc<ActionHandlers>) -> Self {
+        self.executor = Executor::shadow(self.store.clone()).with_handlers(handlers);
+        self
+    }
+
+    /// Hands `extensions` to every rule (`RuleContext::extensions`).
+    pub fn with_extensions(mut self, extensions: Arc<Extensions>) -> Self {
+        self.extensions = extensions;
+        self
     }
 
     /// The write credential's key (`CredentialSource::key`) for `repo`, or `None` (no provider,
@@ -124,17 +139,107 @@ impl RulePass {
         }
     }
 
+    /// The stored snapshot of `number` in `key`'s repository.
+    async fn snapshot_of(&self, key: &PrKey, number: i64) -> StoreResult<Option<PrSnapshot>> {
+        let k = PrKey {
+            number,
+            ..key.clone()
+        };
+        Ok(self
+            .store
+            .pr_snapshot(&k)
+            .await?
+            .and_then(|s| PrSnapshot::from_stored(&s).ok()))
+    }
+
+    /// The task's PRs in stack order with their stored snapshots.
+    async fn stack(&self, f: &InFlight, key: &PrKey) -> StoreResult<Vec<StackMember>> {
+        let mut out = Vec::new();
+        for pr in self.store.task_prs(&[f.task.id]).await? {
+            let Some(number) = pr.number else { continue };
+            let same_repo =
+                RepoRef::parse(&pr.repo).is_some_and(|r| r.to_string() == key.repo_path);
+            let snapshot = if same_repo {
+                self.snapshot_of(key, number).await?
+            } else {
+                None
+            };
+            out.push(StackMember { number, snapshot });
+        }
+        Ok(out)
+    }
+
+    /// Stored snapshots of the PRs whose source branch `snap` targets, then theirs, nearest
+    /// first: linked PRs of any task, at most `MAX_PARENTS`.
+    async fn parents(&self, repo: &RepoRef, snap: &PrSnapshot) -> StoreResult<Vec<PrSnapshot>> {
+        let key = snap.key();
+        let mut out: Vec<PrSnapshot> = Vec::new();
+        let mut branch = snap.change.target_branch.clone();
+        while out.len() < MAX_PARENTS {
+            let rows = self
+                .store
+                .prs_by_branch(&repo.to_string(), &branch, BranchSide::Head)
+                .await?;
+            let mut found = None;
+            for pr in rows {
+                let Some(n) = pr.number else { continue };
+                if n == snap.change.number || out.iter().any(|p| p.change.number == n) {
+                    continue;
+                }
+                if let Some(s) = self.snapshot_of(&key, n).await?
+                    && s.change.source_branch == branch
+                {
+                    // An open parent wins over an older merged PR from the same branch.
+                    let better = match &found {
+                        None => true,
+                        Some(f) => {
+                            let f: &PrSnapshot = f;
+                            f.change.state != CrState::Open && s.change.state == CrState::Open
+                                || (f.change.state == s.change.state
+                                    && s.change.number > f.change.number)
+                        }
+                    };
+                    if better {
+                        found = Some(s);
+                    }
+                }
+            }
+            let Some(parent) = found else { break };
+            branch = parent.change.target_branch.clone();
+            out.push(parent);
+        }
+        Ok(out)
+    }
+
     /// Decides, records and compares every in-flight PR with a snapshot. A failure on one PR
     /// is logged and the pass goes on.
     pub async fn run(&self) -> PassReport {
         let mut report = PassReport::default();
-        let in_flight = match self.store.delivery_in_flight().await {
+        let mut in_flight = match self.store.delivery_in_flight().await {
             Ok(rows) => rows,
             Err(e) => {
                 (self.log)(format!("engine: rule pass: {e}"));
                 return report;
             }
         };
+        // Tasks that just left the in-flight set are decided and compared a while longer.
+        match self
+            .store
+            .delivery_settled(self.clock.now() - SETTLED_FOLLOW)
+            .await
+        {
+            Ok(rows) => {
+                for f in rows {
+                    if !in_flight
+                        .iter()
+                        .any(|g| g.task.id == f.task.id && g.pr.url == f.pr.url)
+                    {
+                        in_flight.push(f);
+                    }
+                }
+            }
+            Err(e) => (self.log)(format!("engine: rule pass: settled tasks: {e}")),
+        }
         for f in &in_flight {
             match self.one(f, &mut report).await {
                 Ok(()) => {}
@@ -145,136 +250,7 @@ impl RulePass {
                 )),
             }
         }
-        match self.sweep(&mut report).await {
-            Ok(()) => {}
-            Err(e) => (self.log)(format!("engine: rule pass: sweep: {e}")),
-        }
         report
-    }
-
-    /// Closes the comparisons the per-PR pass no longer reaches: a (PR, head, rule) whose
-    /// head was replaced, or whose task left the in-flight set, inside the window. Each
-    /// recent decision group (the newest `ENGINE_LIST_MAX` rows) without a shadow diff is
-    /// compared once its window ran out, against the task's notes and its PR row as they are
-    /// now (a note or mark the old poller wrote for that head is still there).
-    async fn sweep(&self, report: &mut PassReport) -> StoreResult<()> {
-        use std::collections::{HashMap, HashSet};
-        let now = self.clock.now();
-        let rows = self
-            .store
-            .list_engine_actions(&EngineActionFilter {
-                limit: ENGINE_LIST_MAX,
-                ..EngineActionFilter::default()
-            })
-            .await?;
-        let diffs: HashSet<(PrKey, String, String, Option<Uuid>)> = self
-            .store
-            .list_shadow_diffs(&ShadowDiffFilter {
-                limit: ENGINE_LIST_MAX,
-                ..ShadowDiffFilter::default()
-            })
-            .await?
-            .into_iter()
-            .map(|d| (d.key, d.head_sha, d.rule, d.task_id))
-            .collect();
-        type Group = (PrKey, String, String, Uuid);
-        let mut groups: HashMap<Group, Vec<_>> = HashMap::new();
-        for r in rows {
-            let Some(task) = r.task_id else { continue };
-            if r.key.host != self.host {
-                continue;
-            }
-            groups
-                .entry((r.key.clone(), r.head_sha.clone(), r.rule.clone(), task))
-                .or_default()
-                .push(r);
-        }
-        let mut notes_of: HashMap<Uuid, Vec<NoteSeen>> = HashMap::new();
-        for ((key, head, rule, task), rows) in groups {
-            if diffs.contains(&(key.clone(), head.clone(), rule.clone(), Some(task))) {
-                continue;
-            }
-            let Some(rule) = RULES.iter().copied().find(|r| r.as_str() == rule) else {
-                continue;
-            };
-            let Some(e) = engine_side(&rows) else {
-                continue;
-            };
-            // Only a window that ran out: a live one is the per-PR pass's.
-            if now < e.acted_at.unwrap_or(e.first_seen) + SHADOW_WINDOW {
-                continue;
-            }
-            let task_id = crate::domain::TaskId::from(task);
-            let Some(pr) = self
-                .store
-                .task_prs(&[task_id])
-                .await?
-                .into_iter()
-                .find(|p| {
-                    p.number == Some(key.number)
-                        && RepoRef::parse(&p.repo).is_some_and(|r| r.to_string() == key.repo_path)
-                })
-            else {
-                continue;
-            };
-            if let std::collections::hash_map::Entry::Vacant(slot) = notes_of.entry(task) {
-                let notes = self
-                    .store
-                    .task_thread(task_id)
-                    .await?
-                    .into_iter()
-                    .filter(|m| m.kind == MessageKind::System)
-                    .filter_map(|m| {
-                        m.subject.map(|subject| NoteSeen {
-                            subject,
-                            body: m.body,
-                            at: m.created_at,
-                        })
-                    })
-                    .collect();
-                slot.insert(notes);
-            }
-            let mut notes = notes_of[&task].clone();
-            if let Some(snap) = self
-                .store
-                .pr_snapshot(&key)
-                .await?
-                .and_then(|s| PrSnapshot::from_stored(&s).ok())
-            {
-                notes.extend(cap_comment(&snap, &*self.reviewer));
-            }
-            let notes = &notes;
-            let o = old_side(
-                rule,
-                &pr.repo,
-                key.number,
-                &pr.review_marks,
-                notes,
-                &head,
-                e.first_seen - SHADOW_WINDOW,
-            );
-            let Some(v) = verdict(&e, &o, now) else {
-                continue;
-            };
-            self.store
-                .upsert_shadow_diff(&ShadowDiffWrite {
-                    key: &key,
-                    head_sha: &head,
-                    rule: rule.as_str(),
-                    task_id: Some(task),
-                    verdict: v,
-                    engine_decision: e.decision,
-                    engine_reason: &e.reason,
-                    old_reason: &o.reason,
-                    engine_kind: e.kind.as_deref(),
-                    old_kind: o.kind,
-                    engine_action_id: e.action_id,
-                    now,
-                })
-                .await?;
-            report.diffs += 1;
-        }
-        Ok(())
     }
 
     async fn one(&self, f: &InFlight, report: &mut PassReport) -> StoreResult<()> {
@@ -298,9 +274,24 @@ impl RulePass {
             }
         };
         let now = self.clock.now();
-        let max = crate::service::settings::effective(&*self.store, Some(f.task.project_id))
-            .await?
-            .review_max_rounds();
+        let settings =
+            crate::service::settings::effective(&*self.store, Some(f.task.project_id)).await?;
+        let max = settings.review_max_rounds();
+        let events = self.store.task_events(f.task.id).await?;
+        let stages = self.store.task_stages(f.task.id).await?;
+        let stage = stages
+            .iter()
+            .map(|r| r.stage)
+            .max()
+            .max(f.task.delivery_stage);
+        let completed_at = events
+            .iter()
+            .rev()
+            .find(|e| completes_into_delivering(e))
+            .map(|e| e.at);
+        let stack = self.stack(f, &key).await?;
+        let parents = self.parents(&repo, &snap).await?;
+        let delivery = DeliveryContext::of(&f.delivery);
         let credential = self.write_key(&repo).await;
         let mut marks = self.store.engine_marks(&key).await?;
         marks.extend(virtual_marks(&key, &f.pr, now));
@@ -309,13 +300,21 @@ impl RulePass {
             task: Some(TaskLink {
                 task_id,
                 status: f.task.status,
+                stage,
+                completed_at,
             }),
             review_max_rounds: max,
             review_timeout: REVIEW_REQUEST_TIMEOUT,
             can_write: credential.is_some(),
             reviewer: &*self.reviewer,
+            auto_complete: settings.auto_complete(),
+            retarget_stacked: settings.retarget_stacked(),
+            stack: &stack,
+            parents: &parents,
+            delivery: &delivery,
+            extensions: &self.extensions,
         };
-        let decisions = decide(&snap, &marks, &ctx, now);
+        let decisions = decide(&self.registry, &snap, &marks, &ctx, now);
         let head = snap.change.head_sha.as_str();
         self.executor
             .record(
@@ -346,9 +345,7 @@ impl RulePass {
                 })
             })
             .collect();
-        let mut notes = notes;
-        notes.extend(cap_comment(&snap, &*self.reviewer));
-        for rule in RULES {
+        for rule in self.registry.rules().iter().map(|r| RuleId(r.id())) {
             let rows = self
                 .store
                 .list_engine_actions(&EngineActionFilter {
@@ -367,17 +364,27 @@ impl RulePass {
             let Some(e) = engine_side(&rows) else {
                 continue;
             };
-            let o = old_side(
-                rule,
-                &f.pr.repo,
+            let evidence = OldEvidence {
                 number,
-                &f.pr.review_marks,
-                &notes,
                 head,
-                e.first_seen - SHADOW_WINDOW,
-            );
-            let Some(v) = verdict(&e, &o, now) else {
-                continue;
+                marks: &f.pr.review_marks,
+                notes: &notes,
+                events: &events,
+                stages: &stages,
+                merge_sha: snap.change.merge_commit_sha.as_deref(),
+                since: e.first_seen - SHADOW_WINDOW,
+            };
+            let (v, old_reason, old_kind) = match old_side(rule, &evidence) {
+                Some(o) => match verdict(&e, &o, now) {
+                    Some(v) => (v, o.reason, o.kind),
+                    None => continue,
+                },
+                // A rule the old poller does not have: its actions are engine-only, its
+                // skips are not compared.
+                None if e.decision == DecisionKind::Action || e.acted => {
+                    (ShadowVerdict::EngineOnly, NO_LEGACY.to_string(), None)
+                }
+                None => continue,
             };
             self.store
                 .upsert_shadow_diff(&ShadowDiffWrite {
@@ -388,9 +395,9 @@ impl RulePass {
                     verdict: v,
                     engine_decision: e.decision,
                     engine_reason: &e.reason,
-                    old_reason: &o.reason,
+                    old_reason: &old_reason,
                     engine_kind: e.kind.as_deref(),
-                    old_kind: o.kind,
+                    old_kind,
                     engine_action_id: e.action_id,
                     now,
                 })

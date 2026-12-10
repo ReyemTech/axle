@@ -744,12 +744,15 @@ pub struct EngineDecisionRow {
 }
 
 impl EngineDecisionRow {
-    fn of(now: OffsetDateTime, a: crate::store::EngineAction) -> Self {
-        use crate::delivery::engine::decide::RuleId;
+    fn of(
+        now: OffsetDateTime,
+        rules: &crate::delivery::engine::registry::RuleRegistry,
+        a: crate::store::EngineAction,
+    ) -> Self {
         use crate::store::{ActionOutcome, DecisionKind};
         Self {
             pr: format!("{}#{}", a.key.repo_path, a.key.number),
-            rule: RuleId::parse(&a.rule).map_or_else(|| a.rule.clone(), |r| r.label().to_string()),
+            rule: rules.label_or_id(&a.rule),
             decision: match (a.decision, a.action_kind.as_deref()) {
                 (DecisionKind::Action, Some(kind)) => format!("Action: {kind}"),
                 (DecisionKind::Action, None) => "Action".into(),
@@ -1336,7 +1339,7 @@ pub(super) async fn render_task_page_with(
         .latest_engine_actions_for_task(task.id.as_uuid())
         .await?
         .into_iter()
-        .map(|a| EngineDecisionRow::of(now, a))
+        .map(|a| EngineDecisionRow::of(now, &state.engine_rules, a))
         .collect();
     html(&TaskPage {
         engine,

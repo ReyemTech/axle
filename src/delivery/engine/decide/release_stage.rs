@@ -1,0 +1,401 @@
+//! `release_stage` and `deploy_stage`: a merged task reaches Released once a GitHub release
+//! (or tag, per the project's release source) contains its merge commit, and Deployed once a
+//! successful GitHub deployment to the required environment does (the old poller's phase 3).
+//! The observer reads the releases, deployments and compares into the merged PR's snapshot
+//! (`PrSnapshot::delivery`), so these rules stay pure. A release is eligible when it is not a
+//! draft or prerelease and its tag matches the project's tag pattern; the oldest eligible one
+//! that contains the merge commit wins (call 8).
+
+use super::{Action, ActionKind, Decision, RuleContext, RuleId, short};
+use crate::delivery::engine::model::{CrState, DeployState, PrSnapshot};
+use crate::delivery::github::poller::releases::tag_matches;
+use crate::domain::{DeliveryStage, DeploySource, ReleaseSource};
+use crate::store::EngineMark;
+
+pub struct ReleaseStage;
+pub struct DeployStage;
+
+/// The shared preconditions: the project has `stage`, the PR merged with a known merge
+/// commit, and the task reached Merged. The merge commit, or the skip.
+fn merged_commit(
+    s: &PrSnapshot,
+    ctx: &RuleContext,
+    stage: DeliveryStage,
+) -> Result<String, String> {
+    if !ctx.delivery.has(stage) {
+        return Err(format!("the project has no {} stage", stage.as_str()));
+    }
+    match s.change.state {
+        CrState::Open => return Err("PR is open".into()),
+        CrState::Closed => return Err("PR was closed without merging".into()),
+        CrState::Merged => {}
+    }
+    let Some(sha) = s.change.merge_commit_sha.clone() else {
+        return Err("the forge gave no merge commit for this PR".into());
+    };
+    if ctx
+        .task
+        .and_then(|t| t.stage)
+        .is_none_or(|st| st < DeliveryStage::Merged)
+    {
+        return Err("the task has not reached Merged".into());
+    }
+    Ok(sha)
+}
+
+fn reached(ctx: &RuleContext, stage: DeliveryStage) -> bool {
+    ctx.task.and_then(|t| t.stage).is_some_and(|st| st >= stage)
+}
+
+pub fn release_rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
+    let id = RuleId::RELEASE_STAGE;
+    let skip = |reason: String| Decision::skip(id, reason);
+    if s.change.state == CrState::Closed && ctx.delivery.has(DeliveryStage::Released) {
+        return super::stage_merged::closed(id, ctx, DeliveryStage::Released);
+    }
+    let sha = match merged_commit(s, ctx, DeliveryStage::Released) {
+        Ok(sha) => sha,
+        Err(why) => return skip(why),
+    };
+    if !matches!(
+        ctx.delivery.release_source,
+        ReleaseSource::GithubReleases | ReleaseSource::GithubTags
+    ) {
+        return skip(format!(
+            "releases come from `{}`, not from GitHub",
+            ctx.delivery.release_source.as_str()
+        ));
+    }
+    let Some(releases) = s.delivery.as_ref().and_then(|d| d.releases.as_ref()) else {
+        return skip("the releases have not been read for this PR yet".into());
+    };
+    let eligible: Vec<_> = releases
+        .iter()
+        .filter(|r| !r.draft && !r.prerelease)
+        .filter(|r| tag_matches(ctx.delivery.tag_pattern.as_deref(), &r.tag))
+        .collect();
+    let found = eligible.iter().find(|r| r.contains == Some(true));
+    let task = ctx.task.map(|t| t.task_id).unwrap_or_default();
+    match found {
+        Some(r) if reached(ctx, DeliveryStage::Released) => Decision::satisfied(
+            id,
+            format!(
+                "task is already released; {} contains merge commit {}",
+                r.tag,
+                short(&sha)
+            ),
+        ),
+        Some(r) => Decision::Act(Action {
+            rule: id,
+            idempotency_key: format!("release_stage:{task}@{}", r.id),
+            reason: format!(
+                "{} is the oldest release that contains merge commit {}: Released",
+                r.tag,
+                short(&sha)
+            ),
+            kind: ActionKind::AdvanceReleased {
+                version: r.tag.clone(),
+                release: r.id.clone(),
+            },
+        }),
+        None => {
+            let open = eligible.iter().filter(|r| r.contains.is_none()).count();
+            if open > 0 {
+                skip(format!(
+                    "{open} eligible release(s) not compared with merge commit {} yet",
+                    short(&sha)
+                ))
+            } else {
+                skip(format!(
+                    "no eligible release contains merge commit {} ({} checked)",
+                    short(&sha),
+                    eligible.len()
+                ))
+            }
+        }
+    }
+}
+
+pub fn deploy_rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
+    let id = RuleId::DEPLOY_STAGE;
+    let skip = |reason: String| Decision::skip(id, reason);
+    if s.change.state == CrState::Closed && ctx.delivery.has(DeliveryStage::Deployed) {
+        return super::stage_merged::closed(id, ctx, DeliveryStage::Deployed);
+    }
+    let sha = match merged_commit(s, ctx, DeliveryStage::Deployed) {
+        Ok(sha) => sha,
+        Err(why) => return skip(why),
+    };
+    if ctx.delivery.deploy_source != DeploySource::GithubDeployments {
+        return skip(format!(
+            "deployments come from `{}`, not from GitHub",
+            ctx.delivery.deploy_source.as_str()
+        ));
+    }
+    let Some(deployments) = s.delivery.as_ref().and_then(|d| d.deployments.as_ref()) else {
+        return skip("the deployments have not been read for this PR yet".into());
+    };
+    let want = ctx.delivery.required_environment.trim();
+    let env_ok = |e: &str| want.is_empty() || e.eq_ignore_ascii_case(want);
+    let candidates: Vec<_> = deployments
+        .iter()
+        .filter(|d| env_ok(&d.environment) && d.state == DeployState::Success)
+        .collect();
+    let found = candidates.iter().find(|d| d.contains == Some(true));
+    let task = ctx.task.map(|t| t.task_id).unwrap_or_default();
+    let env_text = if want.is_empty() {
+        "any environment".to_string()
+    } else {
+        format!("`{want}`")
+    };
+    match found {
+        Some(d) if reached(ctx, DeliveryStage::Deployed) => Decision::satisfied(
+            id,
+            format!(
+                "task is already deployed; deployment {} to `{}` contains merge commit {}",
+                d.id,
+                d.environment,
+                short(&sha)
+            ),
+        ),
+        Some(d) => Decision::Act(Action {
+            rule: id,
+            idempotency_key: format!("deploy_stage:{task}@{}", d.id),
+            reason: format!(
+                "successful deployment {} to `{}` contains merge commit {}: Deployed",
+                d.id,
+                d.environment,
+                short(&sha)
+            ),
+            kind: ActionKind::AdvanceDeployed {
+                environment: d.environment.clone(),
+                deployment: d.id.clone(),
+            },
+        }),
+        None => {
+            let open = candidates.iter().filter(|d| d.contains.is_none()).count();
+            if open > 0 {
+                skip(format!(
+                    "{open} successful deployment(s) to {env_text} not compared with merge \
+                     commit {} yet",
+                    short(&sha)
+                ))
+            } else {
+                skip(format!(
+                    "no successful deployment to {env_text} contains merge commit {} ({} checked)",
+                    short(&sha),
+                    candidates.len()
+                ))
+            }
+        }
+    }
+}
+
+impl crate::delivery::engine::registry::Rule for ReleaseStage {
+    fn id(&self) -> &'static str {
+        RuleId::RELEASE_STAGE.as_str()
+    }
+
+    fn label(&self) -> &'static str {
+        "Released stage"
+    }
+
+    fn decide(
+        &self,
+        s: &PrSnapshot,
+        _marks: &[EngineMark],
+        ctx: &RuleContext,
+        _now: time::OffsetDateTime,
+    ) -> Decision {
+        release_rule(s, ctx)
+    }
+}
+
+impl crate::delivery::engine::registry::Rule for DeployStage {
+    fn id(&self) -> &'static str {
+        RuleId::DEPLOY_STAGE.as_str()
+    }
+
+    fn label(&self) -> &'static str {
+        "Deployed stage"
+    }
+
+    fn decide(
+        &self,
+        s: &PrSnapshot,
+        _marks: &[EngineMark],
+        ctx: &RuleContext,
+        _now: time::OffsetDateTime,
+    ) -> Decision {
+        deploy_rule(s, ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::delivery::engine::decide::tests::ctx;
+    use crate::delivery::engine::decide::{DeliveryContext, TaskLink};
+    use crate::delivery::engine::model::{DeliveryView, DeploymentSeen, ReleaseSeen};
+    use crate::delivery::engine::review::tests::snapshot;
+    use crate::domain::TaskStatus;
+
+    fn rel(tag: &str, contains: Option<bool>) -> ReleaseSeen {
+        ReleaseSeen {
+            id: format!("release:{tag}"),
+            tag: tag.into(),
+            draft: false,
+            prerelease: false,
+            published_at: Some(datetime!(2026-12-09 12:00 UTC)),
+            contains,
+        }
+    }
+
+    fn dep(env: &str, state: DeployState, contains: Option<bool>) -> DeploymentSeen {
+        DeploymentSeen {
+            id: format!("deployment:{env}"),
+            environment: env.into(),
+            sha: "dddddddd1".into(),
+            created_at: datetime!(2026-12-09 12:00 UTC),
+            state,
+            url: None,
+            contains,
+        }
+    }
+
+    fn merged(releases: Vec<ReleaseSeen>, deployments: Vec<DeploymentSeen>) -> PrSnapshot {
+        let mut s = snapshot("aaaaaaaa1");
+        s.change.state = CrState::Merged;
+        s.change.merge_commit_sha = Some("mmmmmmmm1".into());
+        s.delivery = Some(DeliveryView {
+            read_at: datetime!(2026-12-09 12:00 UTC),
+            releases: Some(releases),
+            deployments: Some(deployments),
+        });
+        s
+    }
+
+    fn delivery() -> DeliveryContext {
+        DeliveryContext {
+            stages: vec![
+                DeliveryStage::Merged,
+                DeliveryStage::Released,
+                DeliveryStage::Deployed,
+            ],
+            release_source: ReleaseSource::GithubReleases,
+            tag_pattern: Some("v*".into()),
+            deploy_source: DeploySource::GithubDeployments,
+            required_environment: "Production".into(),
+        }
+    }
+
+    fn at(stage: DeliveryStage, d: &DeliveryContext) -> RuleContext<'_> {
+        let mut c = ctx(TaskStatus::Delivering);
+        c.task = Some(TaskLink {
+            stage: Some(stage),
+            ..c.task.unwrap()
+        });
+        c.delivery = d;
+        c
+    }
+
+    #[test]
+    fn release_acts_on_oldest_contained_eligible() {
+        let d = delivery();
+        let mut draft = rel("v0.9.0", Some(true));
+        draft.draft = true;
+        let s = merged(
+            vec![
+                draft,
+                rel("web-v1", Some(true)),
+                rel("v1.0.0", Some(false)),
+                rel("v1.1.0", Some(true)),
+                rel("v1.2.0", Some(true)),
+            ],
+            vec![],
+        );
+        let Decision::Act(a) = release_rule(&s, &at(DeliveryStage::Merged, &d)) else {
+            panic!("expected an action")
+        };
+        assert_eq!(
+            a.kind,
+            ActionKind::AdvanceReleased {
+                version: "v1.1.0".into(),
+                release: "release:v1.1.0".into()
+            }
+        );
+        assert!(matches!(
+            release_rule(&s, &at(DeliveryStage::Released, &d)),
+            Decision::Satisfied { .. }
+        ));
+    }
+
+    #[test]
+    fn release_skips_name_why() {
+        let d = delivery();
+        let s = merged(
+            vec![rel("v1.0.0", None), rel("v1.1.0", Some(false))],
+            vec![],
+        );
+        assert_eq!(
+            release_rule(&s, &at(DeliveryStage::Merged, &d)).reason(),
+            "1 eligible release(s) not compared with merge commit mmmmmmm yet"
+        );
+        let s = merged(vec![rel("v1.1.0", Some(false))], vec![]);
+        assert_eq!(
+            release_rule(&s, &at(DeliveryStage::Merged, &d)).reason(),
+            "no eligible release contains merge commit mmmmmmm (1 checked)"
+        );
+        assert_eq!(
+            release_rule(&s, &at(DeliveryStage::InPr, &d)).reason(),
+            "the task has not reached Merged"
+        );
+        let generic = DeliveryContext {
+            release_source: ReleaseSource::Generic,
+            ..delivery()
+        };
+        assert_eq!(
+            release_rule(&s, &at(DeliveryStage::Merged, &generic)).reason(),
+            "releases come from `generic`, not from GitHub"
+        );
+        let mut unread = merged(vec![], vec![]);
+        unread.delivery = None;
+        assert_eq!(
+            release_rule(&unread, &at(DeliveryStage::Merged, &d)).reason(),
+            "the releases have not been read for this PR yet"
+        );
+    }
+
+    #[test]
+    fn deploy_acts_on_success_to_required_environment() {
+        let d = delivery();
+        let s = merged(
+            vec![],
+            vec![
+                dep("staging", DeployState::Success, Some(true)),
+                dep("production", DeployState::Failed, Some(true)),
+                dep("production", DeployState::Success, Some(true)),
+            ],
+        );
+        let Decision::Act(a) = deploy_rule(&s, &at(DeliveryStage::Released, &d)) else {
+            panic!("expected an action")
+        };
+        assert_eq!(
+            a.kind,
+            ActionKind::AdvanceDeployed {
+                environment: "production".into(),
+                deployment: "deployment:production".into()
+            }
+        );
+        let s = merged(
+            vec![],
+            vec![dep("staging", DeployState::Success, Some(true))],
+        );
+        assert_eq!(
+            deploy_rule(&s, &at(DeliveryStage::Released, &d)).reason(),
+            "no successful deployment to `Production` contains merge commit mmmmmmm (0 checked)"
+        );
+    }
+}

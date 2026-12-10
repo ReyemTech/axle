@@ -8,8 +8,10 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::forge::{Capabilities, Forge, KnownHead, KnownHeads, ObserveError, RepoObservation};
-use super::model::{ForgeKind, ForgeRepo, PrSnapshot};
+use super::forge::{
+    Capabilities, Forge, KnownHead, KnownHeads, ObserveError, ReleaseList, RepoObservation,
+};
+use super::model::{DeploymentSeen, ForgeKind, ForgeRepo, PrSnapshot, ReleaseSeen};
 use crate::clock::Clock;
 use crate::delivery::github::api::PrFile;
 use crate::delivery::github::credentials::GithubCredentials;
@@ -18,6 +20,7 @@ use crate::delivery::patch::{self, FilePatch};
 
 mod map;
 mod query;
+pub mod releases;
 pub mod transport;
 pub mod webhook;
 
@@ -366,6 +369,30 @@ impl Forge for GithubForge {
                     .await?,
             )),
         }
+    }
+    async fn releases(
+        &self,
+        repo: &ForgeRepo,
+        list: ReleaseList,
+    ) -> Result<Option<Vec<ReleaseSeen>>, ObserveError> {
+        self.read_releases(repo, list).await
+    }
+
+    async fn deployments(
+        &self,
+        repo: &ForgeRepo,
+        environment: Option<&str>,
+    ) -> Result<Option<Vec<DeploymentSeen>>, ObserveError> {
+        self.read_deployments(repo, environment).await
+    }
+
+    async fn contains(
+        &self,
+        repo: &ForgeRepo,
+        commit: &str,
+        target: &str,
+    ) -> Result<Option<bool>, ObserveError> {
+        self.read_contains(repo, commit, target).await
     }
 }
 

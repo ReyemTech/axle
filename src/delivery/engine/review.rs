@@ -262,6 +262,9 @@ pub(crate) mod tests {
             },
             taken_at: datetime!(2026-12-09 12:00 UTC),
             observed_with: "env:AXL_GITHUB_TOKEN".into(),
+            delivery: None,
+            extra: Default::default(),
+            extra_errors: Default::default(),
         }
     }
 
