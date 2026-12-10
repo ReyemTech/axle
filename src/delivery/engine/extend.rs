@@ -69,12 +69,17 @@ pub async fn apply(
     if extensions.is_empty() || snaps.is_empty() {
         return Vec::new();
     }
+    // One extension per key: a later one with a key already taken is left out, so two
+    // extensions never overwrite each other's facts.
+    let mut keys = std::collections::HashSet::new();
+    let extensions: Vec<&Arc<dyn ObserverExtension>> =
+        extensions.iter().filter(|e| keys.insert(e.key())).collect();
     // Each call owns what it reads, so the calls can run concurrently and be `Send`.
     let shared: Vec<Arc<PrSnapshot>> = snaps.iter().cloned().map(Arc::new).collect();
     let jobs: Vec<(usize, Arc<dyn ObserverExtension>, Arc<PrSnapshot>)> = shared
         .iter()
         .enumerate()
-        .flat_map(|(i, s)| extensions.iter().map(move |e| (i, e.clone(), s.clone())))
+        .flat_map(|(i, s)| extensions.iter().map(move |e| (i, (*e).clone(), s.clone())))
         .collect();
     let calls: Vec<BoxFuture<'static, Outcome>> = jobs
         .into_iter()
@@ -116,4 +121,37 @@ pub async fn apply(
         }
     }
     failed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::delivery::engine::review::tests::snapshot;
+
+    struct Fixed(&'static str, i64);
+
+    #[async_trait]
+    impl ObserverExtension for Fixed {
+        fn key(&self) -> &'static str {
+            self.0
+        }
+        async fn extend(
+            &self,
+            _: &RepoRef,
+            _: &PrSnapshot,
+        ) -> Result<serde_json::Value, ExtensionError> {
+            Ok(serde_json::json!(self.1))
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_key_keeps_the_first() {
+        let exts: ObserverExtensions = vec![Arc::new(Fixed("a", 1)), Arc::new(Fixed("a", 2))];
+        let mut snaps = vec![snapshot("aaaaaaaa1"), snapshot("bbbbbbbb2")];
+        let failed = apply(&exts, &mut snaps, EXTENSION_TIMEOUT).await;
+        assert!(failed.is_empty());
+        for s in &snaps {
+            assert_eq!(s.extra["a"], serde_json::json!(1));
+        }
+    }
 }

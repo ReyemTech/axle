@@ -102,7 +102,10 @@ mod tests {
             panic!("expected an action")
         };
         assert_eq!(a.kind.word(), "note_conflict");
-        assert_eq!(a.idempotency_key, "conflict_note:github.com/acme/web#7@aaaaaaaa1");
+        assert_eq!(
+            a.idempotency_key,
+            "conflict_note:github.com/acme/web#7@aaaaaaaa1"
+        );
         assert_eq!(a.reason, "head aaaaaaa conflicts with `main`");
         assert_eq!(
             a.kind,

@@ -352,8 +352,8 @@ pub fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
 }
 
-/// `github.com/owner/name#7`: the host too, so two forges' same-named repositories never share
-/// an idempotency key.
+/// `github.com/owner/name#7`: the host is part of every key built from it, so the same path
+/// on two hosts (github.com and an Enterprise mirror) never shares an idempotency key.
 pub fn pr_label(s: &PrSnapshot) -> String {
     format!("{}/{}#{}", s.repo.host, s.repo.path, s.change.number)
 }
@@ -532,6 +532,52 @@ pub(crate) mod tests {
             !forge.kind.forge_write(),
             "the owner note is keyed per task"
         );
+    }
+
+    #[test]
+    fn a_key_already_on_the_task_is_not_suffixed_again() {
+        struct Stage;
+        impl crate::delivery::engine::registry::Rule for Stage {
+            fn id(&self) -> &'static str {
+                "acme.stage"
+            }
+            fn label(&self) -> &'static str {
+                "Stage"
+            }
+            fn decide(
+                &self,
+                _: &PrSnapshot,
+                _: &[EngineMark],
+                ctx: &RuleContext,
+                _: OffsetDateTime,
+            ) -> Decision {
+                let task = ctx.task.as_ref().unwrap().task_id;
+                Decision::Act(Action {
+                    rule: RuleId("acme.stage"),
+                    idempotency_key: format!("acme.stage:{task}"),
+                    reason: "r".into(),
+                    kind: ActionKind::AdvanceMerged { sha: None },
+                })
+            }
+        }
+        let registry = RuleRegistry::new()
+            .with(std::sync::Arc::new(Stage))
+            .unwrap();
+        let c = ctx(TaskStatus::Claimed);
+        let task = c.task.as_ref().unwrap().task_id;
+        match decide(&registry, &snapshot("aaaaaaaa1"), &[], &c, NOW).remove(0) {
+            Decision::Act(a) => assert_eq!(a.idempotency_key, format!("acme.stage:{task}")),
+            d => panic!("{d:?}"),
+        }
+    }
+
+    #[test]
+    fn keys_carry_the_host() {
+        let a = snapshot("aaaaaaaa1");
+        let mut b = snapshot("aaaaaaaa1");
+        b.repo.host = "ghe.example.com".into();
+        assert_eq!(pr_label(&a), "github.com/acme/web#7");
+        assert_ne!(pr_label(&a), pr_label(&b));
     }
 
     #[test]

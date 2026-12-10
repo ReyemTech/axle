@@ -383,6 +383,8 @@ impl Observer {
                 .iter()
                 .find(|s| s.key.number == n)
                 .and_then(|s| PrSnapshot::from_stored(s).ok())
+                // A compare answered for another merge commit says nothing about this one.
+                .filter(|p| p.change.merge_commit_sha.as_deref() == Some(merge_sha.as_str()))
                 .and_then(|s| s.delivery);
             let known = |id: &str| -> Option<bool> {
                 let p = previous.as_ref()?;

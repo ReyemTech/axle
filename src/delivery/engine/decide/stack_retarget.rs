@@ -162,7 +162,10 @@ mod tests {
                 base: "main".into()
             }
         );
-        assert_eq!(a.idempotency_key, "stack_retarget:github.com/acme/web#8:5->main");
+        assert_eq!(
+            a.idempotency_key,
+            "stack_retarget:github.com/acme/web#8:5->main"
+        );
         assert_eq!(
             a.reason,
             "parent PR #5 merged: retarget PR #8 from `feat/parent` to `main`"
