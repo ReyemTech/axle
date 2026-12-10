@@ -11,7 +11,8 @@
 //!   a backoff), then recorded with `mode = live`. A claim that another attempt holds, that
 //!   waits for its retry, that gave up or that is finished is recorded and not performed. A
 //!   lost attempt (its lease ran out: a crash between the action and its record) is taken
-//!   over and the performer is told when it started, so it checks for the effect first.
+//!   over, and a failed one retried, with the performer told when the send was first
+//!   claimed, so it checks for an earlier attempt's effect first.
 //! - **Replay:** a `Satisfied` decision of a rule the engine owns that names its action
 //!   (`replay`: a stage move, whose signal is a second write) is performed again while that
 //!   action's send is unfinished in the ledger, so an attempt that moved the stage and then
@@ -450,6 +451,18 @@ impl Executor {
                 )
                 .await;
             }
+        };
+        // A retry, of a lost attempt or a failed one: any earlier attempt may have made the
+        // effect (a forge comment GitHub accepted though its answer was lost), so the
+        // performer checks for it since the send's first claim, not only since the last.
+        let resumed_from = if attempt > 1 || resumed_from.is_some() {
+            self.store
+                .engine_send(&key)
+                .await?
+                .map(|row| row.created_at)
+                .or(resumed_from)
+        } else {
+            None
         };
         let target = PerformTarget {
             key: d.key,

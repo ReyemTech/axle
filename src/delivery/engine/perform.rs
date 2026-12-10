@@ -28,8 +28,9 @@ pub struct PerformTarget<'a> {
     pub snapshot: &'a PrSnapshot,
     /// `review.max_rounds` for the task's project.
     pub review_max_rounds: i64,
-    /// The claim time of an earlier attempt whose lease ran out unfinished: its effect may be
-    /// there already.
+    /// On a retry (an earlier attempt's lease ran out, or it failed), the send's first claim
+    /// time: an earlier attempt's effect may be there already (a comment GitHub accepted
+    /// though its answer was lost).
     pub resumed_from: Option<OffsetDateTime>,
 }
 

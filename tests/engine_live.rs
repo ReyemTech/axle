@@ -441,6 +441,12 @@ store_matrix!(
         f.clock.advance(Duration::minutes(1));
         f.pass(&ex, &cutover).await;
         assert_eq!(fake.count("review_round"), 2);
+        // The retry is told when the send was first claimed: the failed attempt's comment
+        // may be on the PR though GitHub's answer was lost.
+        let calls = fake.calls.lock().unwrap().clone();
+        let tries: Vec<_> = calls.iter().filter(|(r, _)| r == "review_round").collect();
+        assert_eq!(tries[0].1, None, "{calls:?}");
+        assert_eq!(tries[1].1, Some(T0), "{calls:?}");
         // A failure not worth retrying is never tried again.
         f.clock.advance(Duration::hours(2));
         f.pass(&ex, &cutover).await;
