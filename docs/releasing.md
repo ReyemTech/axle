@@ -234,8 +234,13 @@ ECR Public only works in `us-east-1`.
 
 ### Trust policy
 
-Replace `ACCOUNT_ID`. `docker.yml` starts from `workflow_run`, which runs on the default
-branch, so the OIDC subject is `main`, not the tag.
+Replace `ACCOUNT_ID`. Tag-triggered `docker.yml` release runs assume the role with an OIDC
+subject based on the pushed version tag, so allow `v*` tags rather than `main`.
+
+For an existing role, update its trust policy before the next release: replace the old
+`repo:ReyemTech/axle:ref:refs/heads/main` subject with the tag subject shown below. Keep the
+role ARN and its ECR permissions; otherwise the optional ECR push will fail when it tries to
+assume the role. Manual Docker test runs do not assume the ECR role.
 
 ```json
 {
@@ -252,7 +257,7 @@ branch, so the OIDC subject is `main`, not the tag.
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
         },
         "StringLike": {
-          "token.actions.githubusercontent.com:sub": "repo:ReyemTech/axle:ref:refs/heads/main"
+          "token.actions.githubusercontent.com:sub": "repo:ReyemTech/axle:ref:refs/tags/v*"
         }
       }
     }

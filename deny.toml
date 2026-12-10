@@ -17,7 +17,9 @@ all-features = true
 # Unmaintained crates are reported, but only for direct dependencies we can replace.
 unmaintained = "workspace"
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml is an unmaintained transitive dependency of askama_derive 0.16.1; it is used during template compilation and is not shipped in Axle's runtime. Revisit when Askama replaces it." },
+]
 
 [licenses]
 confidence-threshold = 0.9
