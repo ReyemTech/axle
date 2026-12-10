@@ -406,7 +406,15 @@ impl Projector {
         }
         let guidance = restack::restack_guidance(&chain, target);
         self.delivery
-            .notify_retarget(&child.task, number, parent_number, target, false, &guidance)
+            .notify_retarget(
+                &child.task,
+                number,
+                parent_number,
+                target,
+                false,
+                &guidance,
+                &child.pr.url,
+            )
             .await?;
         store.clear_pr_stack_parent(&child.pr.url).await?;
         Ok(())
