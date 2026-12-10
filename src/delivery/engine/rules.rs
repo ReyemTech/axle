@@ -476,7 +476,8 @@ impl RulePass {
         };
         let on_engine = self.executor.is_live() && owners.values().any(|o| *o == Owner::Engine);
         if on_engine {
-            let notes = self.system_notes(f.task.id).await?;
+            let mut notes = self.system_notes(f.task.id).await?;
+            notes.extend(cap_comment(&snap, &*self.reviewer));
             let evidence = OldEvidence {
                 repo: &f.pr.repo,
                 number,
