@@ -387,19 +387,17 @@ impl Observer {
             if snap.change.state != CrState::Merged {
                 continue;
             }
-            // The commit the work landed with on the default branch: a follower merged into
-            // its parent's branch, and a squash or rebase merge of the parent rewrote it, so
-            // its own merge commit is in no release. Waiting on an open parent (or cut off
-            // by a closed one), the Merged stage's recorded commit, if any, stands.
+            // The commit containment is judged by: the task's Merged stage's recorded commit
+            // (the stack's last landing on the default branch, as the legacy `waiting_for`
+            // pinned it), so a release made between two of a task's merges does not count;
+            // else where this PR's work landed (a follower merged into its parent's branch,
+            // and a squash or rebase merge of the parent rewrote it, so its own merge commit
+            // is in no release).
             let landed = landing_commit(&snap, &parent_chain(&snap, &candidates));
-            let (merge_sha, merged_at) = match landed {
-                Ok(Landed {
-                    sha: Some(sha), at, ..
-                }) => (sha, at.or(snap.change.merged_at)),
-                _ => match f.merged_sha.clone() {
-                    Some(sha) => (sha, snap.change.merged_at),
-                    None => continue,
-                },
+            let Some((merge_sha, merged_at)) =
+                containment_commit(f.merged_sha.as_deref(), landed, snap.change.merged_at)
+            else {
+                continue;
             };
             let previous = stored
                 .iter()
@@ -623,5 +621,66 @@ impl Observer {
         }
         let failed = results.iter().filter(|ok| !**ok).count();
         (results.len() - failed, failed)
+    }
+}
+
+/// The commit a merged PR's releases and deployments are compared with, and since when a
+/// release counts: the task's Merged stage's recorded commit when it is a plain SHA (the
+/// stack's last landing on the default branch, as the legacy `waiting_for` pinned it, so a
+/// release made between two of a task's merges does not count), else where this PR's work
+/// landed (`landed`). `None` with neither.
+pub(crate) fn containment_commit(
+    stage_sha: Option<&str>,
+    landed: Result<Landed, String>,
+    merged_at: Option<OffsetDateTime>,
+) -> Option<(String, Option<OffsetDateTime>)> {
+    let stage = stage_sha.filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_hexdigit()));
+    match (stage, landed) {
+        (Some(sha), Ok(l)) => Some((sha.to_string(), l.at.or(merged_at))),
+        (Some(sha), Err(_)) => Some((sha.to_string(), merged_at)),
+        (
+            None,
+            Ok(Landed {
+                sha: Some(sha), at, ..
+            }),
+        ) => Some((sha, at.or(merged_at))),
+        (None, _) => None,
+    }
+}
+
+#[cfg(test)]
+mod containment_tests {
+    use time::macros::datetime;
+
+    use super::*;
+
+    #[test]
+    fn the_task_level_commit_wins_over_a_prs_own_landing() {
+        // A task's first PR landed as aaaa1111 at 10:00; its Merged stage recorded the
+        // stack's last landing, bbbb2222. A release between the two merges contains only
+        // aaaa1111, so containment is judged by bbbb2222.
+        let at = Some(datetime!(2026-12-09 10:00 UTC));
+        let own = || {
+            Ok(Landed {
+                by: 7,
+                sha: Some("aaaa1111".into()),
+                at,
+            })
+        };
+        assert_eq!(
+            containment_commit(Some("bbbb2222"), own(), at),
+            Some(("bbbb2222".to_string(), at))
+        );
+        // No stage commit (or not a plain SHA): the PR's own landing.
+        assert_eq!(
+            containment_commit(None, own(), at),
+            Some(("aaaa1111".to_string(), at))
+        );
+        assert_eq!(
+            containment_commit(Some("not a sha"), own(), at),
+            Some(("aaaa1111".to_string(), at))
+        );
+        // Waiting on an open parent with no stage commit: nothing to compare yet.
+        assert_eq!(containment_commit(None, Err("follows".into()), at), None);
     }
 }
