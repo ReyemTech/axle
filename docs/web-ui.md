@@ -460,8 +460,8 @@ line stays with just that link.
 
 The list shows no plan text and no reply boxes until you open a row's **Reply**. For the rest
 (Request changes, Decline, Release, Archive, the plan itself), use **Open the Needs you page**
-under the list. Your browser remembers whether the strip is open; a live refresh keeps it open
-and does not wipe a reply you are typing.
+under the list. Your browser remembers whether the strip is open; a live refresh keeps it open,
+reloads its rows, and does not wipe a reply you are typing.
 
 Closed, the strip carries only its counts: its rows load the first time you open it (they come
 from `/ui/needs-you/rows`), so a board with hundreds of waiting cards stays light.

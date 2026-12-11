@@ -1745,6 +1745,48 @@ async fn keyboard_selection_skips_the_closed_strips_rows() {
 }
 
 #[tokio::test]
+async fn a_pushed_strip_reopens_once_htmx_has_processed_it() {
+    // A push or re-fetch replaces the strip with a closed one; app.js re-opens it. Its rows
+    // load on its `toggle once` trigger, which htmx attaches while processing the new
+    // strip, so re-opening it on htmx:afterSwap (before that) left an open strip with no
+    // rows. It is re-opened on htmx:load, and the region settles at once (`settle:0ms`), so
+    // the new strip is processed and re-opened in the swap itself, never painted closed.
+    let app = app().await;
+    let cookie = app.login().await;
+    five_needs(&app).await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        attrs(&board, "section#needs-you[sse-swap=needs-strip]", "hx-swap"),
+        ["outerHTML settle:0ms"]
+    );
+    assert_eq!(
+        attrs(
+            &board,
+            "details[data-needs-strip] > ul.need-rows",
+            "hx-trigger"
+        ),
+        ["toggle once from:closest details"]
+    );
+    let lazy = include_str!("../../templates/_needs_lazy.html");
+    assert!(
+        lazy.contains("sse-swap=\"needs-strip\" hx-swap=\"outerHTML settle:0ms\""),
+        "{lazy}"
+    );
+    let js = include_str!("../../static/app.js");
+    let load = js
+        .find("document.addEventListener(\"htmx:load\", function")
+        .expect("htmx:load handler");
+    let load = &js[load..load + js[load..].find("});").unwrap()];
+    assert!(
+        load.contains("if (holdsStrip(e.target)) restoreStrip();"),
+        "{load}"
+    );
+    let swap = js.find("function afterSwap()").expect("afterSwap");
+    let swap = &js[swap..swap + js[swap..].find("\n  }").unwrap()];
+    assert!(!swap.contains("restoreStrip"), "{swap}");
+}
+
+#[tokio::test]
 async fn nothing_waiting_hides_the_strip_and_says_so_on_the_page() {
     let app = app().await;
     let cookie = app.login().await;

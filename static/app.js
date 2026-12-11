@@ -442,7 +442,7 @@
   });
 
   // The Needs you strip (`details[data-needs-strip]`) stays open or closed per browser. A live
-  // refresh renders it closed, so the saved state is put back after every swap. Storage may
+  // refresh renders it closed, so the saved state is put back on every new strip. Storage may
   // be unavailable (private windows, blocked site data): this page's own memory still holds.
   var STRIP_KEY = "axl.needs-strip";
   var stripOpen = null;
@@ -468,9 +468,17 @@
       // Not stored: it stays as it is on this page until it reloads.
     }
   }, true);
-  // After htmx has processed the page, so opening the strip loads its rows (toggle once).
+  // Only once htmx has processed the new strip (htmx:load: the page at start, a pushed or
+  // re-fetched region after its swap): its rows load on its `toggle once` trigger, which htmx
+  // attaches while processing. Opening it earlier (on htmx:afterSwap) queues the toggle
+  // event before that listener exists, so the strip stayed open with no rows, only the
+  // fallback link, after every push.
+  function holdsStrip(el) {
+    return el === document.body || (el instanceof Element &&
+      (el.matches("details[data-needs-strip]") || !!el.querySelector("details[data-needs-strip]")));
+  }
   document.addEventListener("htmx:load", function (e) {
-    if (e.target === document.body) restoreStrip();
+    if (holdsStrip(e.target)) restoreStrip();
   });
 
   // The strip's "(N snoozed)" links to /ui/needs#snoozed: open its collapsed lists there.
@@ -481,12 +489,11 @@
   openSnoozed();
   window.addEventListener("hashchange", openSnoozed);
 
-  // Live swaps replace elements: keep the filter, the selection, open subtask lists and the
-  // Needs you strip's open state.
+  // Live swaps replace elements: keep the filter, the selection and open subtask lists. The
+  // Needs you strip's open state is put back on htmx:load (above), not here.
   function afterSwap() {
     applySearch();
     restoreOpen();
-    restoreStrip();
     tickLeases();
     if (selectedId) {
       var el = document.getElementById(selectedId);
