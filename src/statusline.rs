@@ -138,10 +138,17 @@ pub fn ctx_reading(stdin: &[u8], now: OffsetDateTime) -> Option<CtxFile> {
         .or_else(|| num("used_percentage"))
         .or_else(|| {
             let usage = cw.get("current_usage").filter(|u| u.is_object())?;
-            let n = |k: &str| usage.get(k).and_then(Value::as_i64).unwrap_or(0);
+            // As floats: no count, however large, can overflow and fail the line.
+            let n = |k: &str| {
+                usage
+                    .get(k)
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .unwrap_or(0.0)
+            };
             let tokens =
                 n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens");
-            Some(tokens as f64 * 100.0 / window? as f64)
+            Some(tokens * 100.0 / window? as f64)
         })?;
     Some(CtxFile {
         session_id: session_id.to_string(),
@@ -368,6 +375,14 @@ mod tests {
         assert_eq!(c.total_tokens, None);
         // Usage without a window, or nothing usable: no reading.
         assert!(ctx_reading(&payload(json!({"current_usage": usage})), NOW).is_none());
+        // Counts too large for an integer sum are clamped, not a panic.
+        let huge = json!({"input_tokens": i64::MAX, "cache_read_input_tokens": i64::MAX});
+        let c = ctx_reading(
+            &payload(json!({"total_tokens": 200_000, "current_usage": huge})),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(c.used_pct, 100.0);
         assert!(ctx_reading(&payload(json!({})), NOW).is_none());
         assert!(ctx_reading(&payload(json!(null)), NOW).is_none());
         assert!(ctx_reading(b"not json", NOW).is_none());
