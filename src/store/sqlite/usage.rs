@@ -13,8 +13,8 @@ use crate::store::{
 use super::SqliteStore;
 use super::common::{live_agent, live_project, opt_uuid, parse_text, ts, uuid_of};
 
-/// The aggregate statement for `group` (binds: scope, from, to, project, agent, harness, host,
-/// model, billing, task mode 0 none / 1 no task / 2 task / 3 task and subtasks, task id).
+/// The aggregate statement for `group` (binds: scope, from, to, project, agents, harnesses,
+/// hosts (each a JSON array, or NULL for any), model, billing, task mode 0 none / 1 no task / 2 task / 3 task and subtasks, task id).
 macro_rules! usage_sql {
     ($key:literal, $group_by:literal) => {
         concat!(
@@ -43,9 +43,9 @@ macro_rules! usage_sql {
                AND (?4 IS NULL OR COALESCE((SELECT merged_into FROM projects WHERE scope_id = ?1
                  AND id = r.project_id), r.project_id) = ?4)
                AND (?5 IS NULL OR COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1
-                 AND id = r.agent_id), r.agent_id) = ?5)
-               AND (?6 IS NULL OR r.harness = ?6)
-               AND (?7 IS NULL OR g.host = ?7)
+                 AND id = r.agent_id), r.agent_id) IN (SELECT value FROM json_each(?5)))
+               AND (?6 IS NULL OR r.harness IN (SELECT value FROM json_each(?6)))
+               AND (?7 IS NULL OR g.host IN (SELECT value FROM json_each(?7)))
                AND (?8 IS NULL OR r.model = ?8)
                AND (?9 IS NULL OR r.billing = ?9)
                AND (?10 = 0
@@ -77,6 +77,12 @@ fn usage_summary_sql(group: UsageGroup) -> &'static str {
         UsageGroup::Day => usage_sql!("substr(r.occurred_at, 1, 10)", " GROUP BY 1"),
         UsageGroup::Hour => usage_sql!("substr(r.occurred_at, 1, 13)", " GROUP BY 1"),
     }
+}
+
+/// An "any of" filter as a JSON array for `json_each`; `None` (any) when empty.
+fn any_of(values: impl Iterator<Item = String>) -> Option<String> {
+    let values: Vec<String> = values.collect();
+    (!values.is_empty()).then(|| serde_json::Value::from(values).to_string())
 }
 
 fn counts_from(row: &SqliteRow) -> StoreResult<UsageCounts> {
@@ -299,9 +305,9 @@ impl SqliteStore {
             .bind(filter.from.map(ts::enc))
             .bind(filter.to.map(ts::enc))
             .bind(filter.project.map(|p| p.to_string()))
-            .bind(filter.agent.map(|a| a.to_string()))
-            .bind(filter.harness.as_deref())
-            .bind(filter.host.as_deref())
+            .bind(any_of(filter.agents.iter().map(|a| a.to_string())))
+            .bind(any_of(filter.harnesses.iter().cloned()))
+            .bind(any_of(filter.hosts.iter().cloned()))
             .bind(filter.model.as_deref())
             .bind(filter.billing.map(|b| b.as_str()))
             .bind(mode)

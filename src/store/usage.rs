@@ -96,9 +96,12 @@ pub struct UsageFilter {
     /// `occurred_at < to`
     pub to: Option<OffsetDateTime>,
     pub project: Option<ProjectId>,
-    pub agent: Option<AgentId>,
-    pub harness: Option<String>,
-    pub host: Option<String>,
+    /// Any of these agents (a merged agent counts as the one it merged into); empty is any.
+    pub agents: Vec<AgentId>,
+    /// Any of these harnesses; empty is any.
+    pub harnesses: Vec<String>,
+    /// Any of these hosts; empty is any.
+    pub hosts: Vec<String>,
     pub task: Option<TaskScope>,
     pub model: Option<String>,
     pub billing: Option<Billing>,

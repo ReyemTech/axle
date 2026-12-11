@@ -14,8 +14,8 @@ use crate::store::{
 use super::PostgresStore;
 use super::common::{begin, live_agent, live_project, opt_id, parse_text};
 
-/// The aggregate statement for `group` (binds: from, to, project, agent, harness, host,
-/// model, billing, task mode 0 none / 1 no task / 2 task / 3 task and subtasks, task id).
+/// The aggregate statement for `group` (binds: from, to, project, agents, harnesses, hosts
+/// (each an array, empty for any), model, billing, task mode 0 none / 1 no task / 2 task / 3 task and subtasks, task id).
 macro_rules! usage_sql {
     ($key:literal, $group_by:literal) => {
         concat!(
@@ -45,9 +45,9 @@ macro_rules! usage_sql {
              WHERE ($1::timestamptz IS NULL OR r.occurred_at >= $1)
                AND ($2::timestamptz IS NULL OR r.occurred_at < $2)
                AND ($3::uuid IS NULL OR COALESCE((SELECT merged_into FROM projects WHERE id = r.project_id), r.project_id) = $3)
-               AND ($4::uuid IS NULL OR COALESCE((SELECT merged_into FROM agents WHERE id = r.agent_id), r.agent_id) = $4)
-               AND ($5::text IS NULL OR r.harness = $5)
-               AND ($6::text IS NULL OR g.host = $6)
+               AND (cardinality($4::uuid[]) = 0 OR COALESCE((SELECT merged_into FROM agents WHERE id = r.agent_id), r.agent_id) = ANY($4))
+               AND (cardinality($5::text[]) = 0 OR r.harness = ANY($5))
+               AND (cardinality($6::text[]) = 0 OR g.host = ANY($6))
                AND ($7::text IS NULL OR r.model = $7)
                AND ($8::text IS NULL OR r.billing = $8)
                AND ($9::int = 0
@@ -295,9 +295,15 @@ impl PostgresStore {
             .bind(filter.from)
             .bind(filter.to)
             .bind(filter.project.map(|p| p.as_uuid()))
-            .bind(filter.agent.map(|a| a.as_uuid()))
-            .bind(filter.harness.as_deref())
-            .bind(filter.host.as_deref())
+            .bind(
+                filter
+                    .agents
+                    .iter()
+                    .map(|a| a.as_uuid())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(&filter.harnesses)
+            .bind(&filter.hosts)
             .bind(filter.model.as_deref())
             .bind(filter.billing.map(|b| b.as_str()))
             .bind(mode)

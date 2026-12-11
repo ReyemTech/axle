@@ -1,6 +1,7 @@
 //! The Usage page: token use and its API-equivalent cost over a range, with filters, a
 //! breakdown by one dimension, a per-day (per-hour for Today) list and a heatmap of the last 12
-//! months. All state is in the query string, so a view can be bookmarked. A filter value that
+//! months. All state is in the query string, so a view can be bookmarked. Agent, Harness and
+//! Host take several values (`?agent=a&agent=b`, "any of"); none is all. A filter value that
 //! names nothing gives an empty table, never an error; only a malformed custom date is a 422.
 
 use super::components::{Nav, PickerOptions, ProjectPicker, Shell};
@@ -8,9 +9,8 @@ use std::collections::BTreeSet;
 
 use askama::Template;
 use axum::Extension;
-use axum::extract::{Query, State};
+use axum::extract::{RawQuery, State};
 use axum::response::Response;
-use serde::Deserialize;
 use time::macros::format_description;
 use time::{Date, Duration, OffsetDateTime, Time};
 
@@ -28,19 +28,59 @@ const AGENT_OPTIONS: u32 = 500;
 /// The longest gap-filled over-time list; a longer span lists only the days with usage.
 const MAX_FILLED: i64 = 400;
 
-#[derive(Deserialize, Default)]
+#[derive(Default)]
 pub struct UsageQuery {
     range: Option<String>,
     from: Option<String>,
     to: Option<String>,
     project: Option<String>,
-    agent: Option<String>,
-    harness: Option<String>,
-    host: Option<String>,
+    /// Every `agent=` value, trimmed, blanks and repeats dropped; empty is all agents.
+    agent: Vec<String>,
+    harness: Vec<String>,
+    host: Vec<String>,
     task: Option<String>,
     model: Option<String>,
     billing: Option<String>,
     group: Option<String>,
+}
+
+impl UsageQuery {
+    /// Parses a raw query string. `agent`, `harness` and `host` may repeat; any other key
+    /// keeps its first value. A malformed query reads as no filters.
+    fn parse(raw: Option<&str>) -> Self {
+        let pairs: Vec<(String, String)> =
+            serde_urlencoded::from_str(raw.unwrap_or_default()).unwrap_or_default();
+        let mut q = UsageQuery::default();
+        for (k, v) in pairs {
+            let single = match k.as_str() {
+                "range" => &mut q.range,
+                "from" => &mut q.from,
+                "to" => &mut q.to,
+                "project" => &mut q.project,
+                "task" => &mut q.task,
+                "model" => &mut q.model,
+                "billing" => &mut q.billing,
+                "group" => &mut q.group,
+                "agent" | "harness" | "host" => {
+                    let list = match k.as_str() {
+                        "agent" => &mut q.agent,
+                        "harness" => &mut q.harness,
+                        _ => &mut q.host,
+                    };
+                    let v = v.trim();
+                    if !v.is_empty() && !list.iter().any(|x| x == v) {
+                        list.push(v.to_string());
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if single.is_none() {
+                *single = Some(v);
+            }
+        }
+        q
+    }
 }
 
 /// A trimmed, non-empty query value.
@@ -283,19 +323,13 @@ fn opts<'a>(values: impl IntoIterator<Item = (&'a str, &'a str)>, current: &str)
         .collect()
 }
 
-/// Distinct values as options, keeping a current value no agent has.
-fn value_opts(mut values: BTreeSet<String>, current: Option<&str>) -> Vec<Opt> {
-    if let Some(c) = current {
-        values.insert(c.to_string());
-    }
-    values
-        .into_iter()
-        .map(|v| Opt {
-            selected: current == Some(v.as_str()),
-            label: v.clone(),
-            value: v,
-        })
-        .collect()
+/// Distinct values as picker options, keeping a chosen value no agent has.
+fn value_opts(mut values: BTreeSet<String>, chosen: &[String]) -> PickerOptions {
+    values.extend(chosen.iter().cloned());
+    values.into_iter().fold(PickerOptions::new(), |o, v| {
+        let selected = chosen.contains(&v);
+        o.option(&v, &v, selected)
+    })
 }
 
 // ---------------------------------------------------------------- views
@@ -535,10 +569,11 @@ struct UsagePage {
     from_day: String,
     to_day: String,
     project_picker: ProjectPicker,
-    /// The Agent filter's choices, grouped by project ("All agents" first).
+    /// The Agent filter's choices, grouped by project (none selected is all).
     agents: PickerOptions,
-    harnesses: Vec<Opt>,
-    /// The Host filter's choices ("All hosts" first).
+    /// The Harness filter's choices (none selected is all).
+    harnesses: PickerOptions,
+    /// The Host filter's choices (none selected is all).
     hosts: PickerOptions,
     billings: Vec<Opt>,
     model: String,
@@ -681,8 +716,9 @@ fn time_rows(
 pub async fn usage_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
-    Query(mut q): Query<UsageQuery>,
+    RawQuery(raw): RawQuery,
 ) -> UiResult<Response> {
+    let mut q = UsageQuery::parse(raw.as_deref());
     q.project = super::nav::scoped_project(&state, &session, q.project.take()).await?;
     let now = state.clock.now();
     let range = Range::parse(&q);
@@ -713,11 +749,10 @@ pub async fn usage_page(
         }
         Err(e) => return Err(e),
     };
-    let agent = given(&q.agent).and_then(|raw| {
-        let id = raw.parse::<AgentId>().ok();
-        matches &= id.is_some();
-        id
-    });
+    // Any of the agents; an id that does not parse names nothing, so only when every one
+    // fails does the filter match nothing.
+    let agents: Vec<AgentId> = q.agent.iter().filter_map(|raw| raw.parse().ok()).collect();
+    matches &= q.agent.is_empty() || !agents.is_empty();
     let task = given(&q.task).and_then(|raw| {
         let scope = if raw.eq_ignore_ascii_case("none") {
             Some(TaskScope::NoTask)
@@ -734,16 +769,14 @@ pub async fn usage_page(
         matches &= b.is_some();
         b
     });
-    let harness = given(&q.harness).map(str::to_string);
-    let host = given(&q.host).map(str::to_string);
     let model = given(&q.model).map(str::to_string);
     let filter = UsageFilter {
         from: span.from,
         to: span.to,
         project: project.as_ref().map(|p| p.id),
-        agent,
-        harness: harness.clone(),
-        host: host.clone(),
+        agents: agents.clone(),
+        harnesses: q.harness.clone(),
+        hosts: q.host.clone(),
         task,
         model: model.clone(),
         billing,
@@ -782,20 +815,28 @@ pub async fn usage_page(
     } else {
         Vec::new()
     };
-    let heat_link: Vec<(&str, String)> = [
-        ("project", &q.project),
-        ("agent", &q.agent),
-        ("harness", &q.harness),
-        ("host", &q.host),
-        ("billing", &q.billing),
-        ("model", &q.model),
-        ("task", &q.task),
-        ("group", &q.group),
-    ]
-    .into_iter()
-    .filter_map(|(k, v)| given(v).map(|v| (k, v.to_string())))
-    .chain(super::nav::explicit_all(q.project.as_deref()).then(|| ("project", String::new())))
-    .collect();
+    // The filters in the form's order; a repeated filter repeats its key.
+    let lists =
+        |k: &'static str, vs: &[String]| vs.iter().map(|v| (k, v.clone())).collect::<Vec<_>>();
+    let singles = |pairs: &[(&'static str, &Option<String>)]| {
+        pairs
+            .iter()
+            .filter_map(|(k, v)| given(v).map(|v| (*k, v.to_string())))
+            .collect::<Vec<_>>()
+    };
+    let heat_link: Vec<(&str, String)> = singles(&[("project", &q.project)])
+        .into_iter()
+        .chain(lists("agent", &q.agent))
+        .chain(lists("harness", &q.harness))
+        .chain(lists("host", &q.host))
+        .chain(singles(&[
+            ("billing", &q.billing),
+            ("model", &q.model),
+            ("task", &q.task),
+            ("group", &q.group),
+        ]))
+        .chain(super::nav::explicit_all(q.project.as_deref()).then(|| ("project", String::new())))
+        .collect();
     rows.retain(|r| r.requests > 0);
     sort_rows(&mut rows);
 
@@ -825,9 +866,9 @@ pub async fn usage_page(
         });
     }
 
-    let agents = state.store.list_agents(AGENT_OPTIONS).await?;
-    let mut agent_opts: Vec<(String, String, String, bool)> = Vec::with_capacity(agents.len());
-    for a in &agents {
+    let listed = state.store.list_agents(AGENT_OPTIONS).await?;
+    let mut agent_opts: Vec<(String, String, String, bool)> = Vec::with_capacity(listed.len());
+    for a in &listed {
         let project = a
             .project_id
             .map(|p| labels.project(p).name)
@@ -836,27 +877,31 @@ pub async fn usage_page(
             project,
             format!("{}@{}", a.harness, a.host),
             a.id.to_string(),
-            agent == Some(a.id),
+            agents.contains(&a.id),
+        ));
+    }
+    // A chosen agent past the listed ones stays chosen, so the URL round-trips.
+    for id in agents
+        .iter()
+        .filter(|id| !listed.iter().any(|a| a.id == **id))
+    {
+        agent_opts.push((
+            "not listed".into(),
+            labels.agent_label(*id).await?,
+            id.to_string(),
+            true,
         ));
     }
     agent_opts.sort();
-    let agent_any = !agent_opts.iter().any(|o| o.3);
     let agent_picker = agent_opts.into_iter().fold(
-        PickerOptions::new().option("", "All agents", agent_any),
+        PickerOptions::new(),
         |o, (project, label, value, selected)| o.grouped(project, value, label, selected),
     );
     let harnesses = value_opts(
-        agents.iter().map(|a| a.harness.clone()).collect(),
-        harness.as_deref(),
+        listed.iter().map(|a| a.harness.clone()).collect(),
+        &q.harness,
     );
-    let hosts = value_opts(
-        agents.iter().map(|a| a.host.clone()).collect(),
-        host.as_deref(),
-    );
-    let hosts = hosts.into_iter().fold(
-        PickerOptions::new().option("", "All hosts", host.is_none()),
-        |o, h| o.option(h.value, h.label, h.selected),
-    );
+    let hosts = value_opts(listed.iter().map(|a| a.host.clone()).collect(), &q.host);
     let range_value = Range::ALL
         .iter()
         .find(|(r, _, _)| *r == range)

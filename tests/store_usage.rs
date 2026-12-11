@@ -690,7 +690,7 @@ store_matrix!(usage_filters, |store: Arc<dyn Store>| async move {
     let r = one(
         &s,
         UsageFilter {
-            harness: Some("codex".into()),
+            harnesses: vec!["codex".into()],
             ..f()
         },
     )
@@ -703,7 +703,7 @@ store_matrix!(usage_filters, |store: Arc<dyn Store>| async move {
     };
     assert_eq!(
         requests(UsageFilter {
-            host: Some("mac".into()),
+            hosts: vec!["mac".into()],
             ..f()
         })
         .await,
@@ -711,7 +711,7 @@ store_matrix!(usage_filters, |store: Arc<dyn Store>| async move {
     );
     assert_eq!(
         requests(UsageFilter {
-            agent: Some(s.b.agent.id),
+            agents: vec![s.b.agent.id],
             ..f()
         })
         .await,
@@ -804,8 +804,88 @@ store_matrix!(usage_filters, |store: Arc<dyn Store>| async move {
     // Filters combine.
     assert_eq!(
         requests(UsageFilter {
-            harness: Some("claude-code".into()),
+            harnesses: vec!["claude-code".into()],
             from: Some(mid),
+            ..f()
+        })
+        .await,
+        1
+    );
+});
+
+// Agents, harnesses and hosts are "any of" lists: several values add up, a value that names
+// nothing adds nothing, and the other filters still narrow the result.
+store_matrix!(usage_filters_any_of, |store: Arc<dyn Store>| async move {
+    let s = seeded(store).await;
+    let f = UsageFilter::default;
+    let requests = |filter: UsageFilter| {
+        let s = &s;
+        async move { one(s, filter).await.requests }
+    };
+    // a (mac, claude-code) reported r1, r2 and r5; b (linux, codex) reported r4.
+    assert_eq!(requests(f()).await, 4);
+    assert_eq!(
+        requests(UsageFilter {
+            agents: vec![s.a.agent.id, s.b.agent.id],
+            ..f()
+        })
+        .await,
+        4
+    );
+    assert_eq!(
+        requests(UsageFilter {
+            agents: vec![s.a.agent.id],
+            ..f()
+        })
+        .await,
+        3
+    );
+    assert_eq!(
+        requests(UsageFilter {
+            hosts: vec!["mac".into(), "linux".into()],
+            ..f()
+        })
+        .await,
+        4
+    );
+    assert_eq!(
+        requests(UsageFilter {
+            hosts: vec!["linux".into(), "nowhere".into()],
+            ..f()
+        })
+        .await,
+        1
+    );
+    assert_eq!(
+        requests(UsageFilter {
+            harnesses: vec!["codex".into(), "claude-code".into()],
+            ..f()
+        })
+        .await,
+        4
+    );
+    assert_eq!(
+        requests(UsageFilter {
+            harnesses: vec!["nothing".into()],
+            ..f()
+        })
+        .await,
+        0
+    );
+    // Lists combine with each other and with the other filters (all of them).
+    assert_eq!(
+        requests(UsageFilter {
+            agents: vec![s.a.agent.id, s.b.agent.id],
+            hosts: vec!["linux".into()],
+            ..f()
+        })
+        .await,
+        1
+    );
+    assert_eq!(
+        requests(UsageFilter {
+            harnesses: vec!["codex".into(), "claude-code".into()],
+            model: Some("claude-other".into()),
             ..f()
         })
         .await,
@@ -957,7 +1037,7 @@ store_matrix!(
         assert_eq!(rows[0].key.as_deref(), Some(&*twin.agent.id.to_string()));
         for filter in [
             UsageFilter {
-                agent: Some(twin.agent.id),
+                agents: vec![twin.agent.id],
                 ..UsageFilter::default()
             },
             UsageFilter {

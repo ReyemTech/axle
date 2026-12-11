@@ -570,6 +570,93 @@ async fn bad_filters_never_500() {
     assert!(page.text().contains("Dates are YYYY-MM-DD."));
 }
 
+/// Agent, Harness and Host take repeated values ("any of"); the single form still works, the
+/// values round-trip into the form, a value that names nothing adds nothing, and the heatmap
+/// links keep every value.
+#[tokio::test]
+async fn agent_harness_and_host_filters_take_several_values() {
+    let app = app().await;
+    let claude = app
+        .agent("github.com/acme/infra", "mac", "claude-code")
+        .await;
+    let codex = app.agent("github.com/acme/infra", "linux", "codex").await;
+    let open = app.agent("github.com/acme/infra", "ci", "opencode").await;
+    for (who, key) in [(&claude, "c1"), (&codex, "x1"), (&open, "o1")] {
+        app.report(
+            who,
+            key,
+            "claude-opus-5-5",
+            "api",
+            (100, 0),
+            "2026-11-27T08:00:00Z",
+        )
+        .await;
+    }
+    let names = |page: &Page| {
+        let mut n: Vec<String> = page.table().into_iter().map(|r| r[0].clone()).collect();
+        n.sort();
+        n
+    };
+
+    let page = app
+        .get(&format!(
+            "/ui/usage?group=agent&agent={}&agent={}",
+            claude.agent.id, codex.agent.id
+        ))
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(names(&page), ["claude-code@mac", "codex@linux"]);
+    assert_eq!(
+        page.texts("select[name=agent] option[selected]").len(),
+        2,
+        "both agents stay selected"
+    );
+    // The single form, and a garbage id beside a real one, still narrow to the real one.
+    let page = app
+        .get(&format!("/ui/usage?group=agent&agent={}", open.agent.id))
+        .await;
+    assert_eq!(names(&page), ["opencode@ci"]);
+    let page = app
+        .get(&format!(
+            "/ui/usage?group=agent&agent=garbage&agent={}",
+            open.agent.id
+        ))
+        .await;
+    assert_eq!(names(&page), ["opencode@ci"]);
+
+    let page = app
+        .get("/ui/usage?group=agent&harness=codex&harness=opencode")
+        .await;
+    assert_eq!(names(&page), ["codex@linux", "opencode@ci"]);
+    let mut chosen = page.texts("select[name=harness] option[selected]");
+    chosen.sort();
+    assert_eq!(chosen, ["codex", "opencode"]);
+    let page = app.get("/ui/usage?group=agent&harness=codex").await;
+    assert_eq!(names(&page), ["codex@linux"]);
+
+    let page = app.get("/ui/usage?group=agent&host=mac&host=ci").await;
+    assert_eq!(names(&page), ["claude-code@mac", "opencode@ci"]);
+    let mut chosen = page.texts("select[name=host] option[selected]");
+    chosen.sort();
+    assert_eq!(chosen, ["ci", "mac"]);
+    let page = app.get("/ui/usage?group=agent&host=nowhere&host=ci").await;
+    assert_eq!(names(&page), ["opencode@ci"]);
+    // Lists narrow each other: all of the filters, any of each filter's values.
+    let page = app
+        .get("/ui/usage?group=agent&host=mac&host=ci&harness=codex&harness=opencode")
+        .await;
+    assert_eq!(names(&page), ["opencode@ci"]);
+
+    // A heatmap day keeps every value of each filter.
+    let html = page.html();
+    let link = Selector::parse(
+        "a.heat-cell[href=\"/ui/usage?range=custom&from=2026-11-27&to=2026-11-27\
+         &harness=codex&harness=opencode&host=mac&host=ci&group=agent\"]",
+    )
+    .unwrap();
+    assert_eq!(html.select(&link).count(), 1, "{}", page.body);
+}
+
 #[test]
 fn compact_and_usd() {
     assert_eq!(compact(845.0), "845");
