@@ -1110,8 +1110,20 @@ async fn dismiss_one(state: &AppState, id: &str, form: &DismissForm) -> UiResult
     }))
 }
 
-/// Acks a message in the human inbox ("archive" hides it; nothing is deleted).
-pub async fn archive(State(state): State<AppState>, Path(id): Path<String>) -> UiResult<Response> {
+#[derive(Deserialize)]
+pub struct ArchiveForm {
+    /// Activity's scope when it was archived: a project, or blank for All projects.
+    #[serde(default)]
+    project: Option<String>,
+}
+
+/// Acks a message in the human inbox ("archive" hides it; nothing is deleted), then back
+/// to Activity in the scope it was archived from.
+pub async fn archive(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<ArchiveForm>,
+) -> UiResult<Response> {
     let id: MessageId = id
         .parse()
         .map_err(|_| UiError::NotFound("No such message."))?;
@@ -1120,7 +1132,19 @@ pub async fn archive(State(state): State<AppState>, Path(id): Path<String>) -> U
         .ack(Caller::Human, &[id])
         .await
         .map_err(message_error)?;
-    Ok(see_other("/ui/activity"))
+    Ok(see_other(&activity_return(form.project.as_deref())))
+}
+
+/// Activity in `project`'s scope (a checked project label, or blank for All projects), else
+/// plain Activity.
+fn activity_return(project: Option<&str>) -> String {
+    project
+        .and_then(|p| serde_urlencoded::to_string([("project", p)]).ok())
+        .and_then(|q| scope_query(&q))
+        .map_or_else(
+            || "/ui/activity".to_string(),
+            |q| format!("/ui/activity?{q}"),
+        )
 }
 
 // ---------------------------------------------------------------- projects and tokens

@@ -131,6 +131,7 @@
     {% if msgs.archivable %}
     <form method="post" action="/ui/inbox/{{ m.id }}/archive">
       {% call ui::csrf(token) %}{% endcall %}
+      {% if let Some(p) = msgs.scope %}<input type="hidden" name="project" value="{{ p }}">{% endif %}
       <button type="submit" class="secondary">Archive</button>
     </form>
     {% endif %}

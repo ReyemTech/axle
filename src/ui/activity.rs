@@ -109,6 +109,8 @@ pub struct Messages {
     pub selected: Option<MessageView>,
     /// The open message is in the human's mail (so it can be archived).
     pub archivable: bool,
+    /// The scope Archive returns to: the project, or blank for an explicit All projects.
+    pub scope: Option<String>,
     pub reply: Option<ReplyTarget>,
     pub projects: Vec<ProjectOption>,
     pub agents: Vec<AgentOption>,
@@ -493,6 +495,7 @@ async fn messages(
         older,
         selected,
         archivable,
+        scope: project_param.clone(),
         reply,
         projects: project_options(labels, project),
         agents,
@@ -610,8 +613,11 @@ pub(super) async fn finished_rows(
             Some(a) => Some(labels.agent_label(a).await?),
             None => None,
         };
-        // A stack's PRs come in stack order: the last is the task's own newest.
-        let pr = prs.iter().rfind(|p| p.task_id == t.id).map(|p| {
+        // The task's current PR (`current_pr`), as Board cards show it: a closed PR that a
+        // replacement superseded sorts last, so the newest link alone is not the answer.
+        let stack: Vec<crate::domain::TaskPr> =
+            prs.iter().filter(|p| p.task_id == t.id).cloned().collect();
+        let pr = crate::store::current_pr(&stack).map(|p| {
             let state = match p.state {
                 crate::domain::PrState::Merged => " merged",
                 crate::domain::PrState::Closed => " closed",

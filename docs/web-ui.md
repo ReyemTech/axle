@@ -840,6 +840,7 @@ The old addresses redirect here with their query kept: `/ui/inbox?…` opens the
   latest busy Codex/OpenCode session or queues an inbox wake until its session is free. In a
   project scope it lists that project's mail (mail to you is about its sender's project). What still waits on
   you is also on [Needs you](#needs-you); For you keeps read and archived mail findable.
+  **Archive** on an open message keeps the project scope you opened Activity in.
 - **All messages** is the feed of every message, 50 to a page (**Older messages**).
 - **Search** (the search box on a message tab) covers all history, newest first.
 - Every message shows a receipt: sent, delivered, read or acknowledged.
@@ -853,7 +854,7 @@ task changes state.
 
 **Finished tasks** lists every finished task, subtasks included, newest first, 50 to a page;
 **Older finished tasks** loads the next page. Each row shows **done**, the title, project, the parent for a subtask, who finished it, its
-PR, when it finished, and its state in words:
+current PR (an open one, else the merged one, so not a closed PR a newer one replaced), when it finished, and its state in words:
 
 - **unseen**: finished recently and not acked yet; it is on the board.
 - **acked**: you acked it.

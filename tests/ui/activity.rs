@@ -689,3 +689,127 @@ async fn all_messages_page_by_cursor_and_lists_refresh_live() {
         done.body
     );
 }
+
+#[tokio::test]
+async fn finished_rows_show_the_replacement_pr_not_the_superseded_one() {
+    use super::needs::{claimed_with, pr_read};
+    let app = app().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    // #40 was closed unmerged and replaced by #41, which merged. The stack order puts the
+    // closed #40 last although it was linked first.
+    let task = claimed_with(&app, &a, "Replaced PR", 40).await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&a),
+            task.id,
+            "https://github.com/acme/web-app/pull/41",
+        )
+        .await
+        .unwrap();
+    app.complete(&a, task.id).await;
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web-app".into(),
+                number: 40,
+                state: axle::domain::PrState::Closed,
+                title: "PR 40".into(),
+                head_ref: "feat/old".into(),
+                head_sha: "40aa".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+            },
+            axle::clock::Clock::now(&*app.clock),
+        )
+        .await
+        .unwrap();
+    pr_read(&app, 41, "feat/new", "main", Some(1)).await;
+    let cookie = app.login().await;
+    let want = ["PR #41 merged"];
+    let finished = app.get("/ui/activity?view=finished", Some(&cookie)).await;
+    assert_eq!(select_texts(&finished, ".history-row [data-chip=pr]"), want);
+    // Home's Recent reads the same rows.
+    let home = app.get("/ui/", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&home, ".recent-row [data-chip=pr]"),
+        want,
+        "{}",
+        home.body
+    );
+}
+
+#[tokio::test]
+async fn archiving_a_message_keeps_the_activity_scope() {
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent(WEB_APP, "mini", "codex").await;
+    let one = to_human(&app, &infra, "infra note").await;
+    let two = to_human(&app, &web, "web note").await;
+    let three = to_human(&app, &infra, "another").await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let pid = infra.agent.project_id.unwrap();
+    // A remembered scope (infra), and Activity opened with an explicit All projects.
+    let (_, cookies) = super::nav::post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &pid.to_string())]),
+        "http://localhost/ui/activity",
+    )
+    .await;
+    let scoped = format!("{cookie}; {}", super::nav::scope_pair(&cookies));
+    let archive_scope =
+        |page: &Page| hidden_values(page, "form[action$='/archive'] input[name=project]");
+    let all = app
+        .get(
+            &format!("/ui/activity?project=&m={}", two.id),
+            Some(&scoped),
+        )
+        .await;
+    assert_eq!(archive_scope(&all), [""]);
+    let done = app
+        .post_form(
+            &format!("/ui/inbox/{}/archive", two.id),
+            Some(&scoped),
+            &form(&csrf, &[("project", "")]),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER);
+    assert_eq!(done.location.as_deref(), Some("/ui/activity?project="));
+    // A project scope comes back as that project.
+    let mine = app
+        .get(
+            &format!("/ui/activity?project={pid}&m={}", one.id),
+            Some(&scoped),
+        )
+        .await;
+    assert_eq!(archive_scope(&mine), [pid.to_string()]);
+    let done = app
+        .post_form(
+            &format!("/ui/inbox/{}/archive", one.id),
+            Some(&scoped),
+            &form(&csrf, &[("project", &pid.to_string())]),
+        )
+        .await;
+    assert_eq!(
+        done.location.as_deref(),
+        Some(format!("/ui/activity?project={pid}").as_str())
+    );
+    // Without a scope field, or with one that is not a project label, it is plain Activity.
+    for fields in [vec![], vec![("project", "//evil.example/x?y")]] {
+        let done = app
+            .post_form(
+                &format!("/ui/inbox/{}/archive", three.id),
+                Some(&scoped),
+                &form(&csrf, &fields),
+            )
+            .await;
+        assert_eq!(done.location.as_deref(), Some("/ui/activity"));
+    }
+}
