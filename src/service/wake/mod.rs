@@ -236,7 +236,10 @@ struct SettledTurns {
 }
 
 impl SettledTurns {
-    fn record(&mut self, session: SessionId, now: OffsetDateTime) {
+    fn record(&mut self, session: SessionId, now: OffsetDateTime) -> bool {
+        if self.ended_at.get(&session) == Some(&now) {
+            return false;
+        }
         self.ended_at.remove(&session);
         // A replica without the ticker can forget individual overdue turns as
         // requests arrive, while preserving their earliest deadline for next_due.
@@ -249,6 +252,7 @@ impl SettledTurns {
             false
         });
         self.ended_at.insert(session, now);
+        true
     }
 
     fn flushed(&mut self, now: OffsetDateTime) {
@@ -295,6 +299,15 @@ impl RoutingLocks {
             guards.push(lock.lock_owned().await);
         }
         guards
+    }
+}
+
+async fn receive_event(
+    events: &mut Option<tokio::sync::broadcast::Receiver<Event>>,
+) -> Option<Result<Event, tokio::sync::broadcast::error::RecvError>> {
+    match events.as_mut() {
+        Some(events) => Some(events.recv().await),
+        None => std::future::pending().await,
     }
 }
 
@@ -2013,6 +2026,26 @@ impl WakeService {
                         .expect("settled lock")
                         .record(session, now);
                     self.settled.notify_one();
+                    let broadcast = if let Some(events) = &self.events {
+                        match events
+                            .publish(Event::WakeSettled {
+                                session,
+                                ended_at: now,
+                            })
+                            .await
+                        {
+                            Ok(()) => true,
+                            Err(e) => {
+                                eprintln!("axl: failed to publish settled wake event: {e}");
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if !broadcast {
+                        self.settled.notify_one();
+                    }
                 }
                 self.place_queued().await?;
             }
@@ -2195,6 +2228,10 @@ impl WakeService {
     }
 
     pub(crate) async fn run_ticker(self: Arc<Self>, shutdown: Shutdown) {
+        let mut events = self.events.as_ref().map(EventBus::subscribe);
+        if self.settled_delay().is_some() {
+            self.settled.notify_one();
+        }
         let mut every = tokio::time::interval(TICK);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -2205,19 +2242,62 @@ impl WakeService {
                     }
                 }
                 () = self.settled.notified() => {
-                    tokio::select! {
-                        () = tokio::time::sleep(SETTLED_FLUSH) => {
-                            self.settled_flushed(self.clock.now());
-                            if let Err(e) = self.fire_all_pending().await {
-                                eprintln!("axl: sending settled deferred wakes failed: {e}");
+                    loop {
+                        let wait = self.settled_delay().unwrap_or(SETTLED_FLUSH);
+                        tokio::select! {
+                            () = tokio::time::sleep(wait) => {
+                                self.settled_flushed(self.clock.now());
+                                if let Err(e) = self.fire_all_pending().await {
+                                    eprintln!("axl: sending settled deferred wakes failed: {e}");
+                                }
+                                break;
                             }
+                            event = receive_event(&mut events) => match event {
+                                Some(Ok(Event::WakeSettled { session, ended_at })) => {
+                                    self.note_settled(session, ended_at);
+                                }
+                                Some(Ok(_)) => {}
+                                Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped))) => {
+                                    eprintln!("axl: wake ticker missed {dropped} bus event(s)");
+                                }
+                                Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) | None => break,
+                            },
+                            () = shutdown.wait() => return,
                         }
-                        () = shutdown.wait() => break,
                     }
                 }
+                event = receive_event(&mut events) => match event {
+                    Some(Ok(Event::WakeSettled { session, ended_at })) => {
+                        self.note_settled(session, ended_at);
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped))) => {
+                        eprintln!("axl: wake ticker missed {dropped} bus event(s)");
+                    }
+                    Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) | None => return,
+                },
                 () = shutdown.wait() => break,
             }
         }
+    }
+
+    fn note_settled(&self, session: SessionId, ended_at: OffsetDateTime) {
+        let recorded = self
+            .settled_turns
+            .lock()
+            .expect("settled lock")
+            .record(session, ended_at);
+        if recorded {
+            self.settled.notify_one();
+        }
+    }
+
+    fn settled_delay(&self) -> Option<std::time::Duration> {
+        self.settled_turns
+            .lock()
+            .expect("settled lock")
+            .next_due()
+            .map(|at| std::time::Duration::try_from(at - self.clock.now()).unwrap_or_default())
     }
 
     /// What a session's bridge reports about a wake. `Failed`, `Held` and `Refused` clear the

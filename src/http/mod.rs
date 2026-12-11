@@ -420,24 +420,31 @@ impl AppState {
 
     /// Runs the scheduled background work for as long as this replica holds the lease.
     pub fn spawn_leader_tasks(&self) -> tokio::task::JoinHandle<()> {
-        use crate::delivery::github::poller::{Poller, stderr_log};
+        use crate::delivery::engine::runner::Engine;
 
         let state = self.clone();
-        let poller = if state.config.role == ServerRole::Api {
+        for name in &state.config.retired_env {
+            eprintln!(
+                "axl: warning: {name} is set but no longer read: the delivery engine runs whenever \
+                 a GitHub credential is configured (see docs/delivery.md)"
+            );
+        }
+        let engine = if state.config.role == ServerRole::Api {
             None
         } else {
-            let config = &state.config.github;
-            let poller = Poller::from_state(&state, stderr_log()).map(Arc::new);
-            if poller.is_some() {
+            let engine = Engine::from_state(&state).map(Arc::new);
+            if engine.is_some() {
+                let fallback = state.config.engine_reconcile.min(state.config.github.poll);
                 eprintln!(
-                    "axl: GitHub source: on, polling {} every {}s",
-                    config.api_url,
-                    config.poll.as_secs()
+                    "axl: delivery engine: on, {} (reconcile every {}s while webhooks are healthy, else every {}s)",
+                    state.config.github.api_url,
+                    state.config.engine_reconcile.as_secs(),
+                    fallback.as_secs()
                 );
             } else {
-                eprintln!("axl: GitHub source: off (no AXL_GITHUB_TOKEN)");
+                eprintln!("axl: delivery engine: off (no GitHub credential)");
             }
-            poller
+            engine
         };
         tokio::spawn(async move {
             state
@@ -450,8 +457,8 @@ impl AppState {
                         state.handoff.clone().run_ticker(shutdown.clone()),
                         state.autonomy.clone().run_ticker(shutdown.clone()),
                         async {
-                            if let Some(poller) = &poller {
-                                poller.clone().run(shutdown.clone()).await;
+                            if let Some(engine) = &engine {
+                                engine.clone().run(shutdown.clone()).await;
                             }
                         },
                     );

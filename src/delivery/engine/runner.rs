@@ -305,6 +305,7 @@ impl Engine {
     /// or when queued work becomes due (`next_wake_in`). The prune runs at start and hourly
     /// in its own task.
     pub async fn run(self: Arc<Self>, shutdown: Shutdown) {
+        let mut events = self.bus.subscribe();
         let pruner = self.clone();
         let prune_stop = shutdown.clone();
         tokio::spawn(async move {
@@ -348,6 +349,18 @@ impl Engine {
             tokio::select! {
                 () = tokio::time::sleep_until(wake) => {}
                 () = self.handle.nudged() => {}
+                event = events.recv() => match event {
+                    Ok(crate::events::Event::EngineNudge { repo }) => {
+                        if let Some(repo) = crate::delivery::links::RepoRef::parse(&repo) {
+                            self.handle.nudge(repo);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped)) => {
+                        (self.log)(format!("engine: missed {dropped} bus event(s)"));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                },
                 () = shutdown.wait() => return,
             }
         }
