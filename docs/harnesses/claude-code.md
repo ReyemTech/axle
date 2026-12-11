@@ -393,8 +393,9 @@ first, blocks once with the request to write it.
 
 **How full the context is.** At each turn end the `stop` hook reads the last main-chain
 assistant turn's usage from the transcript's tail (input, cache read, cache creation and output
-tokens; a subagent's turns are skipped), divides by the model's window (1M for a `[1m]`
-model, else 200k) and sends the percent with `POST /v1/handoff/check`, even when urgent mail
+tokens; a subagent's turns are skipped), divides by the model's window (1M for Claude 5
+and later, such as `claude-opus-5-5`, and for any `[1m]` model; 200k for older models such as
+`claude-sonnet-4-5`) and sends the percent with `POST /v1/handoff/check`, even when urgent mail
 blocks the turn. A model Axle does not know sends no reading.
 
 **Clearing in place.** Inside herdr (`HERDR_PANE_ID`) or, opt-in, tmux (`TMUX_PANE`), the

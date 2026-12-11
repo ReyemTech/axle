@@ -3490,7 +3490,7 @@ fn context_transcript(home: &Path, model: &str, tokens: i64) -> PathBuf {
 store_matrix!(stop_sends_context, |store: Arc<dyn Store>| async move {
     let home = TempDir::new();
     let l = live(store, &home.0).await;
-    let t = context_transcript(&home.0, "claude-opus-5-5", 145_000);
+    let t = context_transcript(&home.0, "claude-opus-5-5", 725_000);
     let input = json!({"hook_event_name": "Stop", "stop_hook_active": false,
                        "transcript_path": t})
     .to_string();
@@ -3506,8 +3506,8 @@ store_matrix!(stop_sends_context, |store: Arc<dyn Store>| async move {
         .and_then(|r| r.context.clone())
         .expect("a reading");
     assert!((ctx.percent - 72.5).abs() < 1e-9, "{}", ctx.percent);
-    assert_eq!(ctx.tokens, Some(145_000));
-    assert_eq!(ctx.window, Some(200_000));
+    assert_eq!(ctx.tokens, Some(725_000));
+    assert_eq!(ctx.window, Some(1_000_000));
     assert_eq!(ctx.source, "claude_transcript");
 });
 
@@ -3519,7 +3519,7 @@ store_matrix!(stop_records_context_behind_urgent_mail, |store: Arc<
     let l = live(store, &home.0).await;
     l.send("prod down", "check the db", Importance::Urgent)
         .await;
-    let t = context_transcript(&home.0, "claude-opus-5-5", 50_000);
+    let t = context_transcript(&home.0, "claude-opus-5-5", 250_000);
     let input = json!({"hook_event_name": "Stop", "stop_hook_active": false,
                            "transcript_path": t})
     .to_string();

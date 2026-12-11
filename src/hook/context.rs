@@ -24,14 +24,23 @@ impl LastContext {
     }
 }
 
-/// The context window of a Claude model: 1M for a `[1m]` model, else 200k; `None` for a
+/// The context window of a Claude model, from the major version in its id; `None` for a
 /// model Axle does not know.
+///
+/// The major version is the first short number in the id, so `claude-opus-5-5`,
+/// `claude-sonnet-4-5-20250929` and the older `claude-3-5-sonnet-20241022` read as 5, 4 and
+/// 3 (a date is never a version). Claude 5 and later (Opus, Sonnet, Haiku, Fable 5.x, …)
+/// have a 1M window; older models and a Claude id without a version have 200k. A `[1m]`
+/// suffix always means 1M.
 pub fn claude_window(model: &str) -> Option<i64> {
     let m = model.to_ascii_lowercase();
     if !m.starts_with("claude") {
         return None;
     }
-    Some(if m.ends_with("[1m]") {
+    let major = m
+        .split(['-', '.', '['])
+        .find_map(|part| part.parse::<u32>().ok().filter(|n| *n < 100));
+    Some(if m.ends_with("[1m]") || major.is_some_and(|n| n >= 5) {
         1_000_000
     } else {
         200_000
@@ -140,18 +149,45 @@ mod tests {
         .join("\n");
         let c = claude_last_context(&t).unwrap();
         assert_eq!(c.tokens, 145_005);
-        assert_eq!(c.window, Some(200_000));
+        // Claude Code records Opus 5.5 without `[1m]`; its window is still 1M.
+        assert_eq!(c.window, Some(1_000_000));
         assert_eq!(c.model.as_deref(), Some("claude-opus-5-5"));
         let p = c.percent().unwrap();
-        assert!((p - 72.5025).abs() < 1e-9, "{p}");
+        assert!((p - 14.5005).abs() < 1e-9, "{p}");
         assert!(claude_last_context("").is_none());
     }
 
     #[test]
     fn windows_by_model() {
-        assert_eq!(claude_window("claude-sonnet-5[1m]"), Some(1_000_000));
-        assert_eq!(claude_window("claude-opus-5-5"), Some(200_000));
-        assert_eq!(claude_window("gpt-5"), None);
+        const M: Option<i64> = Some(1_000_000);
+        const K200: Option<i64> = Some(200_000);
+        for (model, window) in [
+            // Claude 5 and later: 1M, whatever the family.
+            ("claude-opus-5-5", M),
+            ("claude-sonnet-5-5", M),
+            ("claude-haiku-5-5", M),
+            ("claude-fable-5-2", M),
+            ("claude-haiku-5", M),
+            ("Claude-Opus-5-5", M),
+            ("claude-opus-6-20270101", M),
+            // Older: 200k, dated or not.
+            ("claude-sonnet-4-5-20250929", K200),
+            ("claude-opus-4-1", K200),
+            ("claude-haiku-4-5", K200),
+            ("claude-3-5-sonnet-20241022", K200),
+            ("claude-3-7-sonnet-latest", K200),
+            ("claude-2.1", K200),
+            ("claude", K200),
+            // `[1m]` forces 1M.
+            ("claude-sonnet-4-5[1m]", M),
+            ("claude-sonnet-5[1m]", M),
+            ("claude-opus-5-5[1m]", M),
+            // Not Claude.
+            ("gpt-5", None),
+            ("some-other-model", None),
+        ] {
+            assert_eq!(claude_window(model), window, "{model}");
+        }
         let unknown = LastContext {
             tokens: 10,
             window: None,
