@@ -1,10 +1,11 @@
 {% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% import "components/ui.html" as ui %}
 {% block title %}Approve an owner request{% endblock %}
 {% block content %}
-<div class="page-head">
-  <h1 class="page-title">Approve an owner request</h1>
+{% call layout::page_head("Approve an owner request") %}
   <p class="muted"><code>axl move</code> copies every record on one Axle server to another, <code>axl db backup</code> downloads a copy of its database, and <code>axl host rename</code> renames a machine's agents, and <code>axl github</code> stores the credentials Axle uses with GitHub. Each shows a short code. Type it here to let that run act as the owner for the next hour.</p>
-</div>
+{% endcall %}
 {% if let Some(approved) = outcome %}
 <section class="panel" role="status">
   {% if approved %}
@@ -34,11 +35,11 @@
   {% endif %}
   <div class="button-row">
     <form method="post" action="/ui/move-grant/{{ r.id }}/approve">
-      {% if let Some(token) = shell.csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
+      {% if let Some(token) = shell.csrf %}{% call ui::csrf(token) %}{% endcall %}{% endif %}
       <button type="submit">Approve</button>
     </form>
     <form method="post" action="/ui/move-grant/{{ r.id }}/deny">
-      {% if let Some(token) = shell.csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
+      {% if let Some(token) = shell.csrf %}{% call ui::csrf(token) %}{% endcall %}{% endif %}
       <button type="submit" class="danger">Deny</button>
     </form>
   </div>
@@ -47,7 +48,7 @@
 <section class="panel">
   {% if stale %}<p class="error" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>That request is no longer pending. It expired, or was already approved or denied.</p>{% endif %}
   <form class="stack" method="post" action="/ui/move-grant/lookup">
-    {% if let Some(token) = shell.csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
+    {% if let Some(token) = shell.csrf %}{% call ui::csrf(token) %}{% endcall %}{% endif %}
     <label for="user-code">Code shown by axl move, axl db backup, axl host rename or axl github</label>
     <input id="user-code" name="user_code" type="text" placeholder="WXYZ-2345" autocomplete="off" autocapitalize="characters" spellcheck="false" required autofocus>
     {% if let Some(message) = error %}<p class="error" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>{{ message }}</p>{% endif %}

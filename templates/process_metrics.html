@@ -1,19 +1,13 @@
 {% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
 {% block title %}Process metrics{% endblock %}
 {% block content %}
-<div class="page-head">
-  <h1 class="page-title">Process metrics</h1>
+{% call layout::page_head("Process metrics") %}
   <p class="muted">Snapshot <time datetime="{{ report.snapshot_at }}">{{ report.snapshot_at }}</time></p>
-</div>
+{% endcall %}
 <form class="usage-filters" method="get" action="/ui/metrics">
   <div class="field">
-    <label for="metrics-project">Project</label>
-    <select id="metrics-project" name="project">
-      <option value="all"{% if report.project_id.is_none() %} selected{% endif %}>All projects</option>
-      {% for project in projects %}
-      <option value="{{ project.id }}"{% if self.selected(project.id) %} selected{% endif %}>{{ project.display_name }}</option>
-      {% endfor %}
-    </select>
+    {{ project_picker }}
   </div>
   <div class="field">
     <label for="metrics-days">Period</label>

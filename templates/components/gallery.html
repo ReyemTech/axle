@@ -2,6 +2,7 @@
 {% import "components/ui.html" as ui %}
 {% import "components/forms.html" as forms %}
 {% import "components/layout.html" as layout %}
+{% import "components/project.html" as project %}
 {% block title %}Components{% endblock %}
 {% block content %}
 {% call layout::page_head("Components") %}<p class="muted">Every UI component in every state. Switch the theme in Settings (ui.theme) or the system to review dark. Forms here post nowhere useful.</p>{% endcall %}
@@ -9,6 +10,11 @@
 <section class="gallery-group" id="gallery-pill" data-gallery="pill">
   {% call layout::section_head("g-pill", "Project pill", "ui::pill") %}{% endcall %}
   <p>{% for p in projects %}{% call ui::pill(p) %}{% endcall %} {% endfor %}</p>
+</section>
+
+<section class="gallery-group" id="gallery-adopt" data-gallery="adopt">
+  {% call layout::section_head("g-adopt", "Adopt notice", "project::adopt_notice: a local project found its git remote") %}{% endcall %}
+  <ul class="rows"><li class="row">{% call project::adopt_notice(adopt, "github.com/acme/spike", token) %}{% endcall %}</li></ul>
 </section>
 
 <section class="gallery-group" id="gallery-state" data-gallery="state">

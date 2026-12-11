@@ -366,6 +366,38 @@ as an event log and shows the body as framed peer text.
 
 Overview counters are one ruled line of label/value pairs inside a card; an alert counter turns danger. Agent rows, project rows, message lists and event logs are card-filled lists with 1px row dividers; unread messages are bold with a dot, urgent messages carry the soft red wash.
 
+## Component library
+
+**The rule:** a page composes components and never writes their markup itself. Each
+component is the one place a named rule above is implemented, so a rule is enforced once.
+`tests/ui/lint.rs` fails a page that hand-writes covered markup; pages not migrated yet are
+listed with their counts in `templates/components/lint-baseline.txt`, and a count may only
+fall. It also fails a POST form without the CSRF field and any selector defined twice in
+`static/app.css`. `/ui/components` (with `AXL_UI_GALLERY=1`) shows every component in every
+state.
+
+| Component | Where | Use for |
+|---|---|---|
+| `ui::csrf(token)` | `templates/components/ui.html` | The CSRF field, in every POST form |
+| `ui::pill(p)` | ui.html | A project's name with its line swatch and key tooltip (Line Is Identity) |
+| `ui::state(aspect, word)` | ui.html | A state glyph and its word, always together (Never Glyph Alone) |
+| `ui::chip`, `ui::chip_link`, `ui::chip_quiet` | ui.html | Text chips; the word carries the meaning, the tone echoes it |
+| `chips::delivery(card)` | `components/chips.html` | The task card's delivery chips (CI, merged, stalled, release, deploy), once for both densities |
+| `ui::short_id`, `ui::empty`, `ui::loading`, `ui::error_line` | ui.html | Short ids; empty states that name the next action; loading and error lines |
+| `ui::flash(text, tone)`, `ui::toasts()` | ui.html | The one notice style (`warn` default, `ok`), and the toast region (`aria-live`) |
+| `forms::action_form`, `forms::field_row`, `forms::check` | `components/forms.html` | A POST with one labelled button; a label above its control with a muted hint |
+| `layout::page_head`, `section_head`, `card`, `list`, `settings_section` | `components/layout.html` | The one h1 and lede; section labels; a card; a card-filled row list; a settings group |
+| `pulse::counts`, `pulse::tab_count` | `components/pulse.html` | The top bar's counts, each glyph beside its words |
+| `project::adopt_notice` | `components/project.html` | A local project's "Git remote found" notice and its Move tasks and history POST |
+| `Shell`, `TopBar` | `src/ui/components/shell.rs` | The one page layout and top bar: every page holds a `Shell` and extends `components/shell.html` |
+| `ProjectPicker` | `src/ui/components/project_picker.rs` | Every project choice: a labelled native select, "All projects" is `""`, the key is each option's tooltip |
+| `DataTable` | `src/ui/components/table.rs` | A table with caption, numeric and mono columns and an empty line |
+| `ConfirmDialog` | `src/ui/components/dialog.rs` | A native `<dialog>` naming the act and its consequence before a destructive POST |
+| `Composer` | `src/ui/components/composer.rs` | A reply or post box with quick replies and importance |
+
+Hints (`.hint`) are muted 12px text, never a box. A warning that needs a box is a
+`.callout` (Warn Soft fill) and carries its glyph and words.
+
 ## Do's and Don'ts
 
 ### Do:

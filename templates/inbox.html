@@ -1,4 +1,5 @@
 {% extends "components/shell.html" %}
+{% import "components/ui.html" as ui %}
 {% block title %}Inbox{% endblock %}
 {% block content %}
 <div class="inbox-bar">
@@ -47,7 +48,7 @@
     <header class="reader-head">
       <h1 class="reader-subject">{% if let Some(s) = m.subject %}{{ s }}{% else %}<span class="muted">(no subject)</span>{% endif %}</h1>
       <p class="msg-head">
-        <span class="msg-from">{{ m.from }}</span>{% if let Some(p) = m.project %}<span class="project" data-line="{{ p.line }}" title="{{ p.key }}">{{ p.name }}</span>{% endif %}
+        <span class="msg-from">{{ m.from }}</span>{% if let Some(p) = m.project %}{% call ui::pill(p) %}{% endcall %}{% endif %}
         <span class="msg-to">to {{ m.to }}</span>
         {% if m.importance != "normal" %}<span class="importance"><span class="aspect" data-aspect="{{ m.importance }}" aria-hidden="true"></span>{{ m.importance }}</span>{% endif %}
         {% if let Some(r) = m.receipt %}<span class="receipt" data-receipt="{{ r }}">{{ r }}</span>{% endif %}
@@ -60,7 +61,7 @@
     {% if let Some(token) = shell.csrf %}
     {% if let Some(r) = reply %}
     <form class="stack reply" method="post" action="/ui/messages">
-      <input type="hidden" name="csrf" value="{{ token }}">
+      {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="to_kind" value="{{ r.to_kind }}">
       <input type="hidden" name="to" value="{{ r.to }}">
       <input type="hidden" name="reply_to" value="{{ m.id }}">
@@ -86,7 +87,7 @@
     {% endif %}
     {% if archivable %}
     <form method="post" action="/ui/inbox/{{ m.id }}/archive">
-      <input type="hidden" name="csrf" value="{{ token }}">
+      {% call ui::csrf(token) %}{% endcall %}
       <button type="submit" class="secondary">Archive</button>
     </form>
     {% endif %}
@@ -98,7 +99,7 @@
     <details class="compose"{% if selected.is_none() %} open{% endif %}>
       <summary>New message</summary>
       <form class="stack" method="post" action="/ui/messages">
-        <input type="hidden" name="csrf" value="{{ token }}">
+        {% call ui::csrf(token) %}{% endcall %}
         <label for="compose-to">To</label>
         <select id="compose-to" name="to" required>
           <optgroup label="Everyone in a project">

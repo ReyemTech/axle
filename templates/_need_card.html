@@ -1,9 +1,10 @@
+{% import "components/ui.html" as ui %}
 {# One full Needs-you card (plan text, reply boxes, every action), for the Needs you page. Needs `n`, `idx`, `csrf` and `back`. #}
 <article class="need-card" id="need-{{ idx }}" data-need="{{ n.need.key() }}" data-importance="{{ n.importance }}" data-nav tabindex="-1">
   <p class="need-what"><span class="aspect" data-aspect="{{ n.aspect }}" aria-hidden="true"></span>{% if let Some(h) = n.request_head %}{{ h }}{% else %}{{ n.need.label() }}{% endif %}{% if n.need.key() == "reply" %} <span class="need-importance">{{ n.importance }}</span>{% endif %}</p>
   <h3 class="card-title"><a class="card-link" href="{{ n.href }}">{{ n.title }}</a></h3>
   <div class="card-meta">
-    {% if let Some(p) = n.project %}<span class="project" data-line="{{ p.line }}" title="{{ p.key }}">{{ p.name }}</span>{% endif %}
+    {% if let Some(p) = n.project %}{% call ui::pill(p) %}{% endcall %}{% endif %}
     {% if let Some((pk, pl)) = n.priority_chip() %}<span class="chip" data-chip="priority-{{ pk }}" title="Task priority: agents pick higher priority work first">{{ pl }}</span>{% endif %}
     {% if let Some(a) = n.agent %}<span class="need-agent"><span class="visually-hidden">from </span><span class="owner">{{ a }}</span></span>{% endif %}
     <span class="need-wait">waiting <time datetime="{{ n.since }}" title="{{ n.since }}">{{ n.waited }}</time></span>
@@ -18,7 +19,7 @@
   <div class="need-actions">
   {% if n.need.key() == "request" %}{% if let Some(tid) = n.task_id %}{% if let Some(v) = n.request_version %}
     <form method="post" action="/ui/tasks/{{ tid }}/request/approve">
-      <input type="hidden" name="csrf" value="{{ token }}">
+      {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <input type="hidden" name="version" value="{{ v }}">
       <button type="submit">Approve request</button>
@@ -26,7 +27,7 @@
     <details class="need-changes">
       <summary class="button-like">Decline</summary>
       <form class="stack" method="post" action="/ui/tasks/{{ tid }}/request/decline">
-        <input type="hidden" name="csrf" value="{{ token }}">
+        {% call ui::csrf(token) %}{% endcall %}
         <input type="hidden" name="back" value="{{ back }}">
         <input type="hidden" name="version" value="{{ v }}">
         <label for="decline-{{ tid }}">Why <span class="muted">(optional, sent to the requester)</span></label>
@@ -37,7 +38,7 @@
     <details class="need-changes">
       <summary class="button-like">Reply</summary>
       <form class="stack" method="post" action="/ui/tasks/{{ tid }}/request/reply">
-        <input type="hidden" name="csrf" value="{{ token }}">
+        {% call ui::csrf(token) %}{% endcall %}
         <input type="hidden" name="back" value="{{ back }}">
         <input type="hidden" name="version" value="{{ v }}">
         <label for="reply-{{ tid }}">Your answer <span class="muted">(the card stays until you decide)</span></label>
@@ -52,7 +53,7 @@
     {% if !n.options.is_empty() %}
     <form class="stack quick-form plan-quick" method="post" action="/ui/tasks/{{ tid }}/plan/approve">
       <input type="hidden" name="choose" value="1">
-      <input type="hidden" name="csrf" value="{{ token }}">
+      {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <input type="hidden" name="plan" value="{{ pid }}">
       <div class="quick-replies" role="group" aria-labelledby="plan-quick-{{ tid }}">
@@ -64,7 +65,7 @@
     </form>
     {% endif %}
     <form method="post" action="/ui/tasks/{{ tid }}/plan/approve">
-      <input type="hidden" name="csrf" value="{{ token }}">
+      {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <input type="hidden" name="plan" value="{{ pid }}">
       {% if n.options.is_empty() %}<button type="submit">Approve plan</button>{% else %}<button type="submit" class="secondary">Approve as written</button>{% endif %}
@@ -72,7 +73,7 @@
     <details class="need-changes">
       <summary class="button-like">Request changes</summary>
       <form class="stack" method="post" action="/ui/tasks/{{ tid }}/plan/changes">
-        <input type="hidden" name="csrf" value="{{ token }}">
+        {% call ui::csrf(token) %}{% endcall %}
         <input type="hidden" name="back" value="{{ back }}">
         <input type="hidden" name="plan" value="{{ pid }}">
         <label for="changes-{{ tid }}">What should change</label>
@@ -85,7 +86,7 @@
   {% endif %}
   {% else if n.need.key() == "blocked" %}{% if let Some(rt) = n.reply_task %}
     <form class="stack need-reply" method="post" action="/ui/tasks/{{ rt }}/post">
-      <input type="hidden" name="csrf" value="{{ token }}">
+      {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <input type="hidden" name="importance" value="high">
       <label for="unblock-{{ rt }}">Answer in the task thread</label>
@@ -97,7 +98,7 @@
   {% endif %}
   {% else if n.need.key() == "no-progress" %}{% if let Some(rt) = n.reply_task %}
     <form class="stack need-reply" method="post" action="/ui/tasks/{{ rt }}/post">
-      <input type="hidden" name="csrf" value="{{ token }}">
+      {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <input type="hidden" name="importance" value="high">
       <label for="unblock-{{ rt }}">Reply in the task thread</label>
@@ -106,12 +107,12 @@
       <span class="hint" data-send-hint>Ctrl+Enter to send</span>
     </form>
     <form method="post" action="/ui/tasks/{{ rt }}/force-release" data-confirm="Release this task so another agent can claim it?">
-      <input type="hidden" name="csrf" value="{{ token }}">
+      {% call ui::csrf(token) %}{% endcall %}
       <button type="submit" class="secondary">Release task</button>
     </form>
     {% if let Some(pid) = n.autonomy_project %}
     <form method="post" action="/ui/projects/{{ pid }}/autonomy/off" data-confirm="Turn autonomy off for this project? Turns already started finish; no new ones start.">
-      <input type="hidden" name="csrf" value="{{ token }}">
+      {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <button type="submit" class="secondary">Turn autonomy off</button>
     </form>
@@ -140,13 +141,13 @@
   {% else if n.need.key() == "stalled" %}{% if let Some(st) = n.stall %}
     {% if st.can_redispatch %}
     <form method="post" action="/ui/stalls/{{ st.kind }}/{{ st.id }}/redispatch">
-      <input type="hidden" name="csrf" value="{{ token }}">
+      {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <button type="submit" title="Ask the agent to dispatch it again from its saved brief (a high-importance note in the task thread)">Re-dispatch from the saved brief</button>
     </form>
     {% endif %}
     <form method="post" action="/ui/stalls/{{ st.kind }}/{{ st.id }}/release" data-confirm="{% if st.kind == "task" %}Release this task so another agent can claim it?{% else %}Mark this delegation lost? Its brief stays saved.{% endif %}">
-      <input type="hidden" name="csrf" value="{{ token }}">
+      {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <button type="submit" class="secondary">{% if st.kind == "task" %}Release the task{% else %}Release: mark lost{% endif %}</button>
     </form>
@@ -154,7 +155,7 @@
   {% endif %}
   {% else if n.need.key() == "handoff-ready" %}{% if let Some(hid) = n.handoff_id %}
     <form method="post" action="/ui/handoffs/{{ hid }}/cancel" data-confirm="Cancel this handoff? The session keeps its context.">
-      <input type="hidden" name="csrf" value="{{ token }}">
+      {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <button type="submit" class="secondary">Cancel handoff</button>
     </form>
@@ -168,7 +169,7 @@
   {% else %}
     {% if let Some(r) = n.reply %}{% if let Some(mid) = n.message_id %}
     <form class="stack quick-form" method="post" action="/ui/messages">
-      <input type="hidden" name="csrf" value="{{ token }}">
+      {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <input type="hidden" name="to_kind" value="{{ r.to_kind }}">
       <input type="hidden" name="to" value="{{ r.to }}">
@@ -185,7 +186,7 @@
     <a class="button-like" href="{{ n.href }}">Open and reply</a>
     {% if let Some(mid) = n.message_id %}
     <form method="post" action="/ui/inbox/{{ mid }}/dismiss">
-      <input type="hidden" name="csrf" value="{{ token }}">
+      {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <button type="submit" class="link" title="Mark handled: archive it for you without replying">Archive</button>
     </form>

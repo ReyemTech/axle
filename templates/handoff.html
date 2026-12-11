@@ -1,4 +1,5 @@
 {% extends "components/shell.html" %}
+{% import "components/ui.html" as ui %}
 {% block title %}Handoff · {{ agent }}{% endblock %}
 {% block content %}
 <div class="task-page handoff-page">
@@ -8,7 +9,7 @@
     <p class="crumb"><a href="/ui/"><span class="crumb-label">Overview</span></a></p>
     <h1 class="task-title">Session handoff from <span class="owner">{{ agent }}</span></h1>
     <div class="task-meta">
-      <span class="project" data-line="{{ project.line }}" title="{{ project.key }}">{{ project.name }}</span>
+      {% call ui::pill(project) %}{% endcall %}
       <span class="agent-handoff">{{ chip }}</span>
       <span class="agent-handoff-why muted">{{ why }}</span>
       <span class="muted">asked <time datetime="{{ created.iso }}" title="{{ created.text }}">{{ created.ago }}</time></span>
@@ -17,7 +18,7 @@
     {% if live %}{% if let Some(token) = shell.csrf %}
     <div class="handoff-actions">
       <form method="post" action="/ui/handoffs/{{ id }}/cancel" data-confirm="Cancel this handoff? The session keeps its context.">
-        <input type="hidden" name="csrf" value="{{ token }}">
+        {% call ui::csrf(token) %}{% endcall %}
         <input type="hidden" name="back" value="/ui/handoffs/{{ id }}">
         <button type="submit" class="secondary">Cancel handoff</button>
       </form>

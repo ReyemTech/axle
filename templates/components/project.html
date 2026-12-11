@@ -1,0 +1,17 @@
+{#- Project pieces. Import with {% import "components/project.html" as project %}. -#}
+{% import "components/ui.html" as ui %}
+
+{#- The adopt notice: a local project's folder now has a git remote, so its tasks and
+    history can move to that project (or merge into it when it already exists, as for a
+    clone). `p` has `id`, `name` and `adopt_exists`; `remote` is the new key. The POST
+    carries the CSRF field. The Projects page shows it today; its detail page reuses it. -#}
+{% macro adopt_notice(p, remote, token) -%}
+<div class="adopt" role="status" data-component="adopt-notice">
+      <span class="adopt-label">Git remote found</span>
+      <span><strong>{{ p.name }}</strong> now has a git remote: <code>{{ remote }}</code>{% if p.adopt_exists %} (that project already exists; this one merges into it){% endif %}</span>
+      <form class="inline-form" method="post" action="/ui/projects/{{ p.id }}/adopt">
+        {% call ui::csrf(token) %}{% endcall %}
+        <button type="submit">Move tasks and history to it</button>
+      </form>
+    </div>
+{%- endmacro %}

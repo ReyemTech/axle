@@ -1,3 +1,4 @@
+{% import "components/ui.html" as ui %}
       <summary>{{ p.autonomy.summary }}{% if let Some(h) = p.autonomy.held %}<span class="chip" data-chip="autonomy-held">{{ h }}</span>{% endif %}</summary>
       <p class="autonomy-mode">Mode: <strong>{{ p.autonomy.mode_label }}</strong>. <a href="/ui/settings?scope={{ p.id }}#setting-work.autonomy">Change it in Settings</a></p>
       <p class="hint">Autonomy keeps agents working without you: resume nudges an idle agent holding a task, pick up also routes open tasks, chain hands the next task on as one finishes. Wake-up gates, quiet hours and the limits below still apply.</p>
@@ -25,7 +26,7 @@
       {% endif %}
       {% if p.autonomy.on %}
       <form class="inline-form" method="post" action="/ui/projects/{{ p.id }}/autonomy/off" data-confirm="Turn autonomy off for {{ p.name }}? Turns already started finish; no new ones start.">
-        <input type="hidden" name="csrf" value="{{ token }}">
+        {% call ui::csrf(token) %}{% endcall %}
         <button type="submit" class="secondary">Turn autonomy off</button>
       </form>
       {% endif %}

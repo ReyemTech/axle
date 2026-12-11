@@ -19,11 +19,19 @@ struct SampleProject {
     name: &'static str,
 }
 
+/// A local project whose folder found a git remote, as the adopt notice reads it.
+struct SampleAdopt {
+    id: &'static str,
+    name: &'static str,
+    adopt_exists: bool,
+}
+
 #[derive(Template)]
 #[template(path = "components/gallery.html")]
 struct Gallery {
     shell: Shell,
     projects: Vec<SampleProject>,
+    adopt: SampleAdopt,
     /// `(aspect, word)` for every state mark.
     states: Vec<(&'static str, &'static str)>,
     /// `(data-chip, word)` for the chip tones.
@@ -107,6 +115,11 @@ pub async fn gallery(
             ("ship-merge", "needs your merge"),
         ],
         projects,
+        adopt: SampleAdopt {
+            id: "p1",
+            name: "spike",
+            adopt_exists: true,
+        },
         picker,
         picker_required,
         table: DataTable::new(

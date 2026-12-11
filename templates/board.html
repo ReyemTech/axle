@@ -1,4 +1,5 @@
 {% extends "components/shell.html" %}
+{% import "components/ui.html" as ui %}
 {% block title %}Board{% endblock %}
 {% block content %}
 {#- The included partials read the token as `csrf`, as their fragment structs do. -#}
@@ -47,16 +48,13 @@
   <details class="new-task">
     <summary class="button-like">New task</summary>
     <form class="stack" method="post" action="/ui/tasks">
-      <input type="hidden" name="csrf" value="{{ token }}">
-      <label for="new-project">Lead project</label>
-      <select id="new-project" name="project" required>
-        {% for p in projects %}<option value="{{ p.id }}" title="{{ p.key }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>{% endfor %}
-      </select>
+      {% call ui::csrf(token) %}{% endcall %}
+      {{ new_task_picker }}
       <p class="hint">The lead project's agents claim and coordinate the task.</p>
       {% if projects.len() > 1 %}
       <fieldset class="checks">
         <legend>Also involves</legend>
-        {% for p in projects %}<label class="check"><input type="checkbox" name="also" value="{{ p.id }}"> <span class="project" data-line="{{ p.line }}" title="{{ p.key }}">{{ p.name }}</span></label>{% endfor %}
+        {% for p in projects %}<label class="check"><input type="checkbox" name="also" value="{{ p.id }}"> {% call ui::pill(p) %}{% endcall %}</label>{% endfor %}
         <p class="hint">Subtasks can go to these projects too. You can add more later.</p>
       </fieldset>
       {% endif %}

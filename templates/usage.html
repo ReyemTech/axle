@@ -1,11 +1,12 @@
 {% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% import "components/ui.html" as ui %}
 {% block title %}Usage{% endblock %}
 {% block content %}
-<div class="page-head">
-  <h1 class="page-title">Usage</h1>
+{% call layout::page_head("Usage") %}
   <p class="muted">Tokens your agents' harnesses reported, and what they would cost at API prices. Days are UTC.</p>
   <p class="muted">Estimated at API prices; subscription use is not billed per token.</p>
-</div>
+{% endcall %}
 <form class="usage-filters" method="get" action="/ui/usage" role="search">
   <div class="field">
     <label for="usage-range">Range</label>
@@ -22,11 +23,7 @@
     <input id="usage-to" type="date" name="to" value="{% if custom %}{{ to_day }}{% endif %}">
   </div>
   <div class="field">
-    <label for="usage-project">Project</label>
-    <select id="usage-project" name="project">
-      <option value=""{% if project_any %} selected{% endif %}>All projects</option>
-      {% for p in projects %}<option value="{{ p.id }}" title="{{ p.key }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>{% endfor %}
-    </select>
+    {{ project_picker }}
   </div>
   <div class="field">
     <label for="usage-agent">Agent</label>
@@ -126,7 +123,7 @@
   <tbody>
   {% for r in rows %}
     <tr>
-      <th scope="row" class="usage-name">{% if let Some(p) = r.name.project %}<span class="project" data-line="{{ p.line }}" title="{{ p.key }}">{{ p.name }}</span>{% else if let Some(href) = r.name.href %}<a href="{{ href }}">{{ r.name.text }}</a>{% else if r.name.none %}<span class="muted">{{ r.name.text }}</span>{% else %}{{ r.name.text }}{% endif %}</th>
+      <th scope="row" class="usage-name">{% if let Some(p) = r.name.project %}{% call ui::pill(p) %}{% endcall %}{% else if let Some(href) = r.name.href %}<a href="{{ href }}">{{ r.name.text }}</a>{% else if r.name.none %}<span class="muted">{{ r.name.text }}</span>{% else %}{{ r.name.text }}{% endif %}</th>
       <td class="num">{{ r.requests }}</td>
       <td class="num" title="{{ r.input.exact }}">{{ r.input.short }}</td>
       <td class="num" title="{{ r.output.exact }}">{{ r.output.short }}</td>

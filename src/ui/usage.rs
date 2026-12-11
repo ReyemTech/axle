@@ -3,7 +3,7 @@
 //! months. All state is in the query string, so a view can be bookmarked. A filter value that
 //! names nothing gives an empty table, never an error; only a malformed custom date is a 422.
 
-use super::components::{Nav, Shell};
+use super::components::{Nav, ProjectPicker, Shell};
 use std::collections::BTreeSet;
 
 use askama::Template;
@@ -16,7 +16,7 @@ use time::{Date, Duration, OffsetDateTime, Time};
 
 use super::SessionCtx;
 use super::views::{
-    BoardQuery, Labels, ProjectLabel, ProjectOption, UiError, UiResult, board_filter, html,
+    BoardQuery, Labels, ProjectLabel, UiError, UiResult, board_filter, html, picker_over,
     project_options,
 };
 use crate::domain::{AgentId, Billing, ProjectId, TaskId};
@@ -534,8 +534,7 @@ struct UsagePage {
     custom: bool,
     from_day: String,
     to_day: String,
-    projects: Vec<ProjectOption>,
-    project_any: bool,
+    project_picker: ProjectPicker,
     agents: Vec<Opt>,
     agent_any: bool,
     harnesses: Vec<Opt>,
@@ -856,8 +855,10 @@ pub async fn usage_page(
         custom: range == Range::Custom,
         from_day: span.from_day,
         to_day: span.to_day,
-        projects: project_options(&labels, project.as_ref().map(|p| p.id)),
-        project_any: project.is_none(),
+        project_picker: picker_over(
+            ProjectPicker::new("usage-project", "project", "Project").with_all("All projects"),
+            &project_options(&labels, project.as_ref().map(|p| p.id)),
+        ),
         agent_any: !agent_opts.iter().any(|o| o.selected),
         agents: agent_opts,
         harnesses,

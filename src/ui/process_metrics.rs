@@ -1,4 +1,4 @@
-use super::components::{Nav, Shell};
+use super::components::{Nav, ProjectPicker, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Query, State};
@@ -18,15 +18,12 @@ struct MetricsPage {
     shell: Shell,
     report: ProcessMetricsReport,
     projects: Vec<Project>,
+    project_picker: ProjectPicker,
     periods: [u8; 3],
     flake_share: Option<String>,
 }
 
 impl MetricsPage {
-    fn selected(&self, id: &ProjectId) -> bool {
-        self.report.project_id == Some(*id)
-    }
-
     fn project_name(&self, id: &ProjectId) -> &str {
         self.projects
             .iter()
@@ -61,10 +58,22 @@ pub(super) async fn metrics_page(
         .flake_rate
         .map(|rate| format!("{:.1}%", rate * 100.0));
 
+    let project_picker = projects.iter().fold(
+        ProjectPicker::new("metrics-project", "project", "Project").with_all("All projects"),
+        |picker, p| {
+            picker.option(
+                p.id,
+                Some(&p.key),
+                &p.display_name,
+                report.project_id == Some(p.id),
+            )
+        },
+    );
     html(&MetricsPage {
         shell: Shell::load(&state, &session, Nav::Metrics).await?,
         report,
         projects,
+        project_picker,
         periods: PERIODS,
         flake_share,
     })

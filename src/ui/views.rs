@@ -2,7 +2,7 @@
 //! strings are never marked safe). Projects are labelled by display name; the key is only
 //! ever a `title` (hover) attribute.
 
-use super::components::{Nav, Shell};
+use super::components::{Nav, ProjectPicker, Shell};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
@@ -1251,12 +1251,15 @@ pub struct ProjectOption {
 #[template(path = "board.html")]
 struct BoardPage {
     shell: Shell,
-    /// Projects represented by unacknowledged board work, plus the selected empty project.
-    board_projects: Vec<ProjectOption>,
+    /// The board's project picker: projects represented by unacknowledged board work, plus
+    /// the selected empty project.
+    project_picker: ProjectPicker,
     /// Whether htmx should replace the existing switcher out of band.
     project_switcher_oob: bool,
     /// Every project remains available when creating a task.
     projects: Vec<ProjectOption>,
+    /// New task's lead project.
+    new_task_picker: ProjectPicker,
     /// The filtered project's id (for the autonomy chip's re-fetch URL).
     filter: Option<String>,
     /// The priority filter (`high`), kept by the project links.
@@ -1330,8 +1333,7 @@ struct ColumnsFragment {
     csrf: Option<String>,
     columns: Vec<ColumnView>,
     ack_back: String,
-    board_projects: Vec<ProjectOption>,
-    filter: Option<String>,
+    project_picker: ProjectPicker,
     priority: Option<&'static str>,
     project_switcher_oob: bool,
 }
@@ -1422,6 +1424,24 @@ pub(super) fn project_options(
         .collect();
     projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
     projects
+}
+
+/// The shared [`ProjectPicker`] with one option per project in `options`.
+pub(super) fn picker_over(picker: ProjectPicker, options: &[ProjectOption]) -> ProjectPicker {
+    options.iter().fold(picker, |p, o| {
+        p.option(&o.id, Some(&o.key), &o.name, o.selected)
+    })
+}
+
+/// The board bar's project picker: All projects first, submitted on change.
+fn board_picker(options: &[ProjectOption]) -> ProjectPicker {
+    picker_over(
+        ProjectPicker::new("board-project", "project", "Project")
+            .with_all("All projects")
+            .hidden_label()
+            .autosubmit(),
+        options,
+    )
 }
 
 /// Board filter options come from the same work sets as the columns, before priority and
@@ -2128,15 +2148,20 @@ pub async fn board(
         let sep = if base.contains('?') { '&' } else { '?' };
         format!("{base}{sep}set={set}")
     };
-    let board_projects = board_project_options(&state, &labels, filter_id).await?;
+    let project_picker = board_picker(&board_project_options(&state, &labels, filter_id).await?);
     let projects = project_options(&labels, filter_id);
+    let new_task_picker = picker_over(
+        ProjectPicker::new("new-project", "project", "Lead project").required(),
+        &projects,
+    );
     let needs = Needs::load(&state, &mut labels).await?;
     let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
     html(&BoardPage {
         shell: Shell::with_pulse(&session, Nav::Board, pulse),
-        board_projects,
+        project_picker,
         project_switcher_oob: false,
         projects,
+        new_task_picker,
         filter: filter.map(|p| p.id.to_string()),
         priority: scope.priority.map(|p| p.as_str()),
         priority_links: priority_links(scope),
@@ -2166,13 +2191,13 @@ pub async fn board_columns(
     let expand = Expand::parse(q.expand.as_deref());
     let compact = compact(&state, &headers).await;
     let columns = columns(&state, &mut labels, scope, &expand, compact).await?;
-    let board_projects = board_project_options(&state, &labels, scope.project).await?;
+    let project_picker =
+        board_picker(&board_project_options(&state, &labels, scope.project).await?);
     html(&ColumnsFragment {
         csrf: Some(session.csrf),
         columns,
         ack_back: board_href(scope, &[]),
-        board_projects,
-        filter: scope.project.map(|p| p.to_string()),
+        project_picker,
         priority: scope.priority.map(|p| p.as_str()),
         project_switcher_oob: true,
     })
