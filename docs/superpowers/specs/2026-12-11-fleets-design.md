@@ -692,9 +692,13 @@ every 5 min while a harness is `needs_login`, and they spend no tokens).
   write, pull_requests: write, metadata: read}` (GitHub narrows an installation token this
   way), plus `workflows: write` only when the installation was granted it (opt-in,
   `src/delivery/github/permissions.rs`). Without it a run cannot push workflow changes; the
-  push fails and the harness blocks the task, which the run's prompt tells it to. The token
-  cache for these keys on (installation, repo, permission set) and is per replica, like
-  today's `TokenCache` keyed on the installation.
+  push fails and the harness blocks the task, which the run's prompt tells it to. Run tokens
+  are **never shared between runs**. The cache for them keys on (run id, installation, repo,
+  permission set), not only on (installation, repo, permission set). So two runs on the same
+  repository with the same permissions get distinct tokens. Revoking one run's token at settle
+  (lifecycle step 6) or on failure can then never break another run's clone or push. These
+  tokens bypass today's installation-keyed `TokenCache::get_or_mint`; they are kept per
+  replica and dropped with the run.
 - Runs ask the resolver for the repo's **write** credential, as the task page's Merge PR
   does: an App installation, or a stored PAT when `delivery.write_credential = pat`. Only
   when the resolver has none does a tenant node fall back to its own git credentials.
