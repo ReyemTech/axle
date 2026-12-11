@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 
 use crate::clock::Clock;
+use crate::delivery::engine::model::{ForgeKind, ForgeRepo};
+use crate::delivery::engine::queue::enqueue_nudge;
+use crate::delivery::links::RepoRef;
 use crate::domain::{
     Address, AgentId, EnrollmentId, EnrollmentStatus, HandoffId, HandoffState, MessageId,
     PaneDriver, ProjectId, RequestState, SessionId, TaskEventKind, TaskId, TaskStatus, WakeOutcome,
@@ -384,11 +387,20 @@ impl EventBus {
     }
 
     /// Persist a request for the elected delivery engine to re-read one repository.
-    pub async fn nudge_engine(&self, repo: &str) -> StoreResult<()> {
-        self.publish(Event::EngineNudge {
+    pub async fn nudge_engine(&self, host: &str, repo: &RepoRef) -> StoreResult<()> {
+        // Queue the actual work before broadcasting a hint. That keeps Recheck durable even
+        // when the elected engine is starting or temporarily disconnected from this bus.
+        let target = ForgeRepo {
+            forge: ForgeKind::Github,
+            host: host.to_string(),
+            path: repo.to_string(),
+        };
+        enqueue_nudge(&*self.store, &target, self.clock.now()).await?;
+        self.emit(Event::EngineNudge {
             repo: repo.to_string(),
         })
-        .await
+        .await;
+        Ok(())
     }
 
     /// `publish` for callers whose write has already committed: a failure is logged, not

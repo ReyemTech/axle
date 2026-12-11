@@ -403,7 +403,11 @@ async fn bus_nudge_reaches_the_delivery_engine() {
     let shutdown = axle::http::Shutdown::new();
     let runner = tokio::spawn(engine.clone().run(shutdown.clone()));
 
-    f.state.bus.nudge_engine("other/repo").await.unwrap();
+    f.state
+        .bus
+        .nudge_engine(&host_of(&f), &RepoRef::parse("other/repo").unwrap())
+        .await
+        .unwrap();
 
     let key = ForgeRepo {
         forge: ForgeKind::Github,

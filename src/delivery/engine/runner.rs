@@ -350,11 +350,7 @@ impl Engine {
                 () = tokio::time::sleep_until(wake) => {}
                 () = self.handle.nudged() => {}
                 event = events.recv() => match event {
-                    Ok(crate::events::Event::EngineNudge { repo }) => {
-                        if let Some(repo) = crate::delivery::links::RepoRef::parse(&repo) {
-                            self.handle.nudge(repo);
-                        }
-                    }
+                    Ok(crate::events::Event::EngineNudge { .. }) => self.handle.wake(),
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped)) => {
                         (self.log)(format!("engine: missed {dropped} bus event(s)"));

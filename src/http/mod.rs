@@ -423,45 +423,49 @@ impl AppState {
         use crate::delivery::engine::runner::Engine;
 
         let state = self.clone();
+        let run_engine = state.config.role != ServerRole::Api && state.github.is_some();
         for name in &state.config.retired_env {
             eprintln!(
                 "axl: warning: {name} is set but no longer read: the delivery engine runs whenever \
                  a GitHub credential is configured (see docs/delivery.md)"
             );
         }
-        let engine = if state.config.role == ServerRole::Api {
-            None
+        if state.config.role == ServerRole::Api {
+            eprintln!("axl: delivery engine: off (AXL_ROLE=api)");
+        } else if run_engine {
+            let fallback = state.config.engine_reconcile.min(state.config.github.poll);
+            eprintln!(
+                "axl: delivery engine: on, {} (reconcile every {}s while webhooks are healthy, else every {}s)",
+                state.config.github.api_url,
+                state.config.engine_reconcile.as_secs(),
+                fallback.as_secs()
+            );
         } else {
-            let engine = Engine::from_state(&state).map(Arc::new);
-            if engine.is_some() {
-                let fallback = state.config.engine_reconcile.min(state.config.github.poll);
-                eprintln!(
-                    "axl: delivery engine: on, {} (reconcile every {}s while webhooks are healthy, else every {}s)",
-                    state.config.github.api_url,
-                    state.config.engine_reconcile.as_secs(),
-                    fallback.as_secs()
-                );
-            } else {
-                eprintln!("axl: delivery engine: off (no GitHub credential)");
-            }
-            engine
-        };
+            eprintln!("axl: delivery engine: off (no GitHub credential)");
+        }
         tokio::spawn(async move {
+            let work_state = state.clone();
+            let shutdown = state.shutdown.clone();
             state
                 .leader
-                .run(state.shutdown.clone(), || async {
-                    let shutdown = &state.shutdown;
-                    tokio::join!(
-                        state.wake.clone().run_ticker(shutdown.clone()),
-                        state.wake.clone().run_pruner(shutdown.clone()),
-                        state.handoff.clone().run_ticker(shutdown.clone()),
-                        state.autonomy.clone().run_ticker(shutdown.clone()),
-                        async {
-                            if let Some(engine) = &engine {
-                                engine.clone().run(shutdown.clone()).await;
-                            }
-                        },
-                    );
+                .run(shutdown, move || {
+                    let state = work_state.clone();
+                    async move {
+                        // The term signal stops both tickers and the engine's detached prune loop
+                        // when PostgreSQL drops this replica's advisory-lock session.
+                        let term = state.leader.current().unwrap_or_default();
+                        tokio::join!(
+                            state.wake.clone().run_ticker(term.clone()),
+                            state.wake.clone().run_pruner(term.clone()),
+                            state.handoff.clone().run_ticker(term.clone()),
+                            state.autonomy.clone().run_ticker(term.clone()),
+                            async move {
+                                if run_engine && let Some(engine) = Engine::from_state(&state) {
+                                    Arc::new(engine).run(term).await;
+                                }
+                            },
+                        );
+                    }
                 })
                 .await;
         })

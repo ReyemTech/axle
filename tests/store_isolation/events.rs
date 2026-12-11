@@ -4,7 +4,6 @@ use super::*;
 async fn outbox_insert_notifies_only_its_scope_with_the_committed_sequence() {
     use std::time::Duration;
 
-    use axle::store::Storage;
     use sqlx::postgres::PgListener;
 
     let (storage, scope_a, scope_b, schema) = crate::common::pg_two_scopes_storage().await;
