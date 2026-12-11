@@ -2203,3 +2203,193 @@ async fn a_read_never_prunes_a_hide_set_while_it_built_the_cards() {
         vec![newer]
     );
 }
+
+/// A blocked task waiting on the human, titled `title`, in `by`'s project.
+async fn blocked_on_human(app: &App, by: &Resolved, title: &str) {
+    let t = app.task(by, title, None).await;
+    app.claim(by, t.id).await;
+    block(
+        app,
+        by,
+        t.id,
+        "which key?",
+        WaitingOn::Human,
+        "say which key",
+    )
+    .await;
+}
+
+/// `cookie` with the remembered project scope set to `by`'s project.
+async fn remembering(app: &App, cookie: &str, by: &Resolved) -> String {
+    let csrf = csrf_for(app, cookie).await;
+    let (_, cookies) = super::nav::post_cookies(
+        app,
+        "/ui/scope",
+        cookie,
+        &form(
+            &csrf,
+            &[("project", &by.agent.project_id.unwrap().to_string())],
+        ),
+        "http://localhost/ui/needs",
+    )
+    .await;
+    format!("{cookie}; {}", super::nav::scope_pair(&cookies))
+}
+
+/// The `hx-get` of the full page's live region.
+fn refetch_of(page: &Page) -> String {
+    page.html()
+        .select(&Selector::parse("#needs-you").unwrap())
+        .next()
+        .unwrap()
+        .value()
+        .attr("hx-get")
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn acting_on_a_card_keeps_the_pages_project_override() {
+    // The URL scopes the page to web-app while the remembered scope is platform-infra:
+    // approving a plan returns to web-app's cards, not the remembered project's.
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let b = app.agent(WEB_APP, "mac", "claude-code").await;
+    blocked_on_human(&app, &a, "Infra needs a key").await;
+    blocked_on_human(&app, &b, "Web needs a key").await;
+    let plan = submitted_plan(&app, &b, "Web gated work").await;
+    let cookie = remembering(&app, &app.login().await, &a).await;
+
+    let path = "/ui/needs?project=github.com%2Facme%2Fweb-app";
+    let page = app.get(path, Some(&cookie)).await;
+    assert!(page.body.contains("Web needs a key"));
+    assert!(!page.body.contains("Infra needs a key"));
+    let back = input_value(&page, ".need-card input[name=back]");
+    assert_eq!(back, path);
+    let res = app
+        .post_form(
+            &format!("/ui/tasks/{}/plan/approve", plan.id),
+            Some(&cookie),
+            &form(
+                &csrf_of(&page),
+                &[
+                    ("back", &back),
+                    ("plan", &input_value(&page, ".need-card input[name=plan]")),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(res.location.as_deref(), Some(path));
+    let after = app.get(path, Some(&cookie)).await;
+    assert!(after.body.contains("Web needs a key"));
+    assert!(!after.body.contains("Infra needs a key"));
+    assert!(!after.body.contains("Web gated work"));
+
+    // The live re-fetch keeps the override, and its forms the same `back`.
+    let href = refetch_of(&after);
+    let refetch = app.get(&href, Some(&cookie)).await;
+    assert!(refetch.body.contains("Web needs a key"), "{href}");
+    assert!(!refetch.body.contains("Infra needs a key"), "{href}");
+    assert_eq!(input_value(&refetch, ".need-card input[name=back]"), path);
+}
+
+#[tokio::test]
+async fn acting_on_a_card_keeps_an_explicit_all_projects() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let b = app.agent(WEB_APP, "mac", "claude-code").await;
+    blocked_on_human(&app, &a, "Infra needs a key").await;
+    blocked_on_human(&app, &b, "Web needs a key").await;
+    let plan = submitted_plan(&app, &a, "Infra gated work").await;
+    let cookie = remembering(&app, &app.login().await, &a).await;
+
+    let page = app.get("/ui/needs?project=", Some(&cookie)).await;
+    assert!(page.body.contains("Web needs a key") && page.body.contains("Infra needs a key"));
+    let back = input_value(&page, ".need-card input[name=back]");
+    assert_eq!(back, "/ui/needs?project=");
+    let res = app
+        .post_form(
+            &format!("/ui/tasks/{}/plan/approve", plan.id),
+            Some(&cookie),
+            &form(
+                &csrf_of(&page),
+                &[
+                    ("back", &back),
+                    ("plan", &input_value(&page, ".need-card input[name=plan]")),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(res.location.as_deref(), Some("/ui/needs?project="));
+    let after = app.get("/ui/needs?project=", Some(&cookie)).await;
+    assert!(after.body.contains("Web needs a key") && after.body.contains("Infra needs a key"));
+
+    // The live re-fetch stays on All projects, and its forms say so.
+    let href = refetch_of(&after);
+    assert!(href.ends_with("&project="), "{href}");
+    let refetch = app.get(&href, Some(&cookie)).await;
+    assert!(refetch.body.contains("Web needs a key") && refetch.body.contains("Infra needs a key"));
+    assert_eq!(
+        input_value(&refetch, ".need-card input[name=back]"),
+        "/ui/needs?project="
+    );
+
+    // The board's strip, on a board scoped by its URL, returns to that board.
+    let rows = app
+        .send(
+            Request::get("/ui/needs-you/rows")
+                .header(header::COOKIE, &cookie)
+                .header("HX-Request", "true")
+                .header("HX-Current-URL", "http://localhost/ui/board?project=")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(input_value(&rows, "input[name=back]"), "/ui/board?project=");
+}
+
+#[tokio::test]
+async fn a_card_actions_return_stays_on_the_needs_pages() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    // Unhiding nothing only returns, so each `back` can be tried in turn.
+    let returns = |back: &'static str| {
+        let (app, cookie, csrf) = (&app, &cookie, &csrf);
+        async move {
+            app.post_form(
+                "/ui/needs/unhide",
+                Some(cookie),
+                &form(csrf, &[("back", back), ("key", "nothing")]),
+            )
+            .await
+            .location
+            .unwrap()
+        }
+    };
+    for (back, to) in [
+        ("/ui/needs", "/ui/needs"),
+        ("/ui/needs?project=", "/ui/needs?project="),
+        (
+            "/ui/needs?project=github.com/acme/web-app",
+            "/ui/needs?project=github.com%2Facme%2Fweb-app",
+        ),
+        ("/ui/board?project=web", "/ui/board?project=web#needs-you"),
+        ("/ui/", "/ui/#needs-you"),
+    ] {
+        assert_eq!(returns(back).await, to, "{back}");
+    }
+    for foreign in [
+        "https://evil.example/ui/needs",
+        "//evil.example/ui/needs",
+        "/ui/needs/../../evil",
+        "/ui/needs?next=//evil.example",
+        "/ui/needs?project=web&next=//evil.example",
+        "/ui/needs?project=web%0d%0aSet-Cookie:x",
+        "/ui/needs?project=%2F%2Fevil.example%3F",
+        "/ui/?project=web",
+        "/ui/tasks?project=web",
+    ] {
+        assert_eq!(returns(foreign).await, "/ui/board#needs-you", "{foreign}");
+    }
+}

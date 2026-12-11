@@ -6,7 +6,7 @@ use super::*;
 use axle::domain::short_id;
 
 /// `name=value` pairs from every `Set-Cookie` of a response, joined for a `Cookie` header.
-async fn post_cookies(
+pub(super) async fn post_cookies(
     app: &App,
     path: &str,
     cookie: &str,
@@ -45,7 +45,7 @@ async fn post_cookies(
 }
 
 /// The scope cookie's `name=value` from a set of `Set-Cookie` values.
-fn scope_pair(cookies: &[String]) -> String {
+pub(super) fn scope_pair(cookies: &[String]) -> String {
     let c = cookies
         .iter()
         .find(|c| c.split('=').next().unwrap().ends_with("_scope"))
