@@ -187,6 +187,9 @@ async fn attention_of(
 ) -> UiResult<Attention> {
     let now = state.clock.now();
     let snap = super::transport::snapshot(state).await?;
+    // A project scope keeps that project's cards and those about no project (mail to you
+    // from an agent with none), as the Needs you page's scope does, so Home's count matches
+    // the page its link opens.
     let in_scope = |c: &NeedCard| match (&scope.key, &c.project) {
         (None, _) | (_, None) => true,
         (Some(key), Some(p)) => &p.key == key,

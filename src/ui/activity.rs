@@ -371,8 +371,6 @@ async fn messages(
         pairs.extend_from_slice(extra);
         href(&pairs)
     };
-        |m: &Message| project.is_none() || m.project_id.is_none_or(|p| Some(p) == project);
-
     // The messages first, then their views: every thread title in one read.
     let mut listed: Vec<(Message, bool)> = Vec::new();
     let mut truncated = false;

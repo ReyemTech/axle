@@ -764,7 +764,8 @@ All projects) overrides it for one view. The scope is named under the heading.
 - **Needs you** shows the decisions waiting on you (plans, work requests, replies, blocked on
   you, handoffs, review caps), the first five as rows with their one primary action, Snooze
   and Dismiss, then "… N more" and **Open Needs you (N in all)**. An action returns to Home in
-  the same scope. With nothing to decide it says **Nothing waits on you.**
+  the same scope. In a project scope, cards about no project show too, as on the Needs you
+  page. With nothing to decide it says **Nothing waits on you.**
 - **Stuck** lists what is stuck or broken and not your decision, longest first, each with its
   kind in words, how long, and one action: Needs you's problems (CI failing, PR conflict or
   overlap, PR closed unmerged, stalled, a review to check), tasks **Blocked** on another task
