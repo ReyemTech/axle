@@ -1057,6 +1057,10 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn task_titles(&self, ids: &[TaskId]) -> StoreResult<Vec<(TaskId, String)>> {
+        self.timed("task_titles", self.inner.task_titles(ids)).await
+    }
+
     async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
         self.timed("append_task_event", self.inner.append_task_event(event))
             .await

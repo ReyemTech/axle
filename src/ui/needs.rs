@@ -252,6 +252,32 @@ fn hides(hide: &crate::store::NeedsYouHide, card: &NeedCard) -> bool {
     card.need == Need::Stalled && matches!((before, since), (Some(b), Some(s)) if s <= b)
 }
 
+/// Needs you without the cards' content: each shown and hidden card's key and fingerprint.
+/// Kept with the top bar's shared counts (`transport::Snapshot`), so an action can answer
+/// with the count it leaves without building the cards again, and the pushed counts can tell
+/// whether anything changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NeedsCount {
+    pub shown: Vec<(String, String)>,
+    pub hidden: Vec<(String, String)>,
+}
+
+impl NeedsCount {
+    /// The top bar's "N need you".
+    pub fn len(&self) -> usize {
+        self.shown.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shown.is_empty()
+    }
+
+    /// The count once the card under `key` is hidden.
+    pub fn without(&self, key: &str) -> usize {
+        self.shown.iter().filter(|(k, _)| k != key).count()
+    }
+}
+
 /// One kind's run of cards in `Needs::cards`.
 pub struct NeedGroup {
     pub need: Need,
@@ -311,6 +337,21 @@ impl Needs {
         needs.snoozed = snoozed;
         needs.dismissed = dismissed;
         Ok(needs)
+    }
+
+    /// Each card's key and fingerprint, shown and hidden: all the counts need, and what
+    /// tells whether the cards changed (`NeedsCount`).
+    pub fn count(&self) -> NeedsCount {
+        let mark = |c: &NeedCard| (c.key.clone(), c.fingerprint.clone());
+        NeedsCount {
+            shown: self.cards.iter().map(mark).collect(),
+            hidden: self
+                .snoozed
+                .iter()
+                .chain(&self.dismissed)
+                .map(|h| mark(&h.card))
+                .collect(),
+        }
     }
 
     /// Snoozed and dismissed cards: the strip's "(N snoozed)".
@@ -536,275 +577,429 @@ pub async fn latest_plan(state: &AppState, task: TaskId) -> StoreResult<Option<M
         .find(|m| m.kind == MessageKind::Plan))
 }
 
+/// Where cards come from: one builder each. Checking one card (`card_by_key`) runs only
+/// the builder its kind comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Requests,
+    Plans,
+    Blocked,
+    PlanningStops,
+    Reviews,
+    Delivery,
+    Conflict,
+    Overlap,
+    ReviewCap,
+    Stalled,
+    Handoffs,
+    Replies,
+}
+
+const EVERY_SOURCE: [Source; 12] = [
+    Source::Requests,
+    Source::Plans,
+    Source::Blocked,
+    Source::PlanningStops,
+    Source::Reviews,
+    Source::Delivery,
+    Source::Conflict,
+    Source::Overlap,
+    Source::ReviewCap,
+    Source::Stalled,
+    Source::Handoffs,
+    Source::Replies,
+];
+
 /// Every card, plans first, then tasks blocked on the human, then reviews, then messages;
 /// each group highest priority first, then oldest.
 pub(super) async fn needs_you(
     state: &AppState,
     labels: &mut Labels<'_>,
 ) -> StoreResult<Vec<NeedCard>> {
+    cards_from(state, labels, &EVERY_SOURCE).await
+}
+
+/// The card stored under `key` (`kind:subject`) as it is now, built from its own builder
+/// and only the tasks it names: what Snooze and Dismiss check a card's fingerprint against,
+/// without building every other card. `None`: no such card (any more).
+///
+/// A reply card is the message itself (its fingerprint is the message id): it is checked
+/// with one read of the message, not the human's whole attention list. A hide for a reply
+/// that has meanwhile been archived hides nothing and is pruned on the next full read.
+pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Option<NeedCard>> {
+    let (kind, subject) = key.split_once(':').unwrap_or((key, ""));
+    let ids = |s: &str| -> Vec<TaskId> { s.split(':').filter_map(|p| p.parse().ok()).collect() };
+    let (from, tasks): (&[Source], Vec<TaskId>) = match kind {
+        "request" => (&[Source::Requests], ids(subject)),
+        "plan" => (&[Source::Plans], ids(subject)),
+        "blocked" => (&[Source::Blocked], ids(subject)),
+        "no-progress" => (&[Source::Blocked, Source::PlanningStops], ids(subject)),
+        "review" => (&[Source::Reviews], ids(subject)),
+        "ci-failing" | "pr-closed" | "merged-elsewhere" => (&[Source::Delivery], ids(subject)),
+        "pr-conflict" => (&[Source::Conflict], ids(subject)),
+        "pr-overlap" => (&[Source::Overlap], ids(subject)),
+        "review-cap" | "review-round" => (&[Source::ReviewCap], ids(subject)),
+        "stalled" => (
+            &[Source::Stalled],
+            match subject.split_once(':') {
+                Some(("task", id)) => ids(id),
+                _ => Vec::new(),
+            },
+        ),
+        "handoff-ready" | "handoff-loaded" => (&[Source::Handoffs], Vec::new()),
+        "reply" => return reply_card(state, subject).await,
+        _ => return Ok(None),
+    };
+    let mut labels = Labels::load(&*state.store).await?.only(tasks);
+    Ok(cards_from(state, &mut labels, from)
+        .await?
+        .into_iter()
+        .find(|c| c.key == key))
+}
+
+/// A reply card's identity, from its message: what `card_by_key` checks for `reply:<id>`.
+async fn reply_card(state: &AppState, id: &str) -> StoreResult<Option<NeedCard>> {
+    let Ok(id) = id.parse::<crate::domain::MessageId>() else {
+        return Ok(None);
+    };
+    let Some(m) = state.store.get_message(id).await? else {
+        return Ok(None);
+    };
+    if m.kind == MessageKind::Plan {
+        return Ok(None);
+    }
+    Ok(Some(NeedCard {
+        need: Need::Reply,
+        class: Need::Reply.class(),
+        aspect: m.importance.as_str(),
+        title: m.subject.clone().unwrap_or_default(),
+        href: format!("/ui/inbox?m={}", m.id),
+        project: None,
+        agent: None,
+        task_title: None,
+        preview: None,
+        plan_html: None,
+        waited: String::new(),
+        since: m.created_at.format(&Rfc3339).unwrap_or_default(),
+        task_id: None,
+        plan_id: None,
+        message_id: Some(m.id.to_string()),
+        importance: m.importance.as_str(),
+        options: Vec::new(),
+        reply: None,
+        reply_task: None,
+        request_head: None,
+        request_version: None,
+        pr_url: None,
+        autonomy_project: None,
+        stall: None,
+        handoff_id: None,
+        key: format!("reply:{}", m.id),
+        fingerprint: fingerprint(&[&m.id.to_string()]),
+        about: None,
+        also_unblocks: Vec::new(),
+        subject: None,
+        priority: None,
+    }))
+}
+
+/// The cards of the builders in `from`, in `needs_you`'s order.
+async fn cards_from(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    from: &[Source],
+) -> StoreResult<Vec<NeedCard>> {
+    let want = |s: Source| from.contains(&s);
     let now = state.clock.now();
     let since = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
     let mut cards = Vec::new();
 
-    let mut requests: Vec<Task> = labels.tasks_in(TaskStatus::Requested).await?;
-    requests.sort_by_key(|t| (t.created_at, t.id));
-    for t in requests {
-        let project = labels.project(t.project_id);
-        let agent = match t.created_by.ids().0 {
-            Some(a) => Some(labels.agent_label(a).await?),
-            None => None,
-        };
-        let waited = waited(now, t.created_at);
-        let head = format!(
-            "Work request · {} ← {} · {waited}",
-            project.name,
-            agent.as_deref().unwrap_or("an agent")
-        );
-        cards.push(NeedCard {
-            need: Need::WorkRequest,
-            class: Need::WorkRequest.class(),
-            aspect: "plan-submitted",
-            title: peer_line(&t.title, TITLE_CUT),
-            href: format!("/ui/tasks/{}", t.id),
-            project: Some(project),
-            agent,
-            task_title: None,
-            preview: Some(peer_line(&t.body, PREVIEW)),
-            plan_html: None,
-            waited,
-            since: since(t.created_at),
-            task_id: Some(t.id.to_string()),
-            plan_id: None,
-            message_id: None,
-            importance: "high",
-            options: Vec::new(),
-            reply: None,
-            reply_task: None,
-            request_head: Some(head),
-            request_version: Some(t.version),
-            pr_url: None,
-            autonomy_project: None,
-            stall: None,
-            handoff_id: None,
-            key: format!("request:{}", t.id),
-            fingerprint: fingerprint(&[&t.version.to_string()]),
-            about: Some(t.id),
-            also_unblocks: Vec::new(),
-            subject: Some(t.id),
-            priority: Some(t.priority),
-        });
-    }
-
-    let planning: Vec<Task> = labels
-        .tasks_in(TaskStatus::Planning)
-        .await?
-        .into_iter()
-        .filter(|t| t.plan_state == PlanState::Submitted)
-        .collect();
-    // Every planning task's latest plan in one read.
-    let planning_ids: Vec<TaskId> = planning.iter().map(|t| t.id).collect();
-    let mut latest: std::collections::HashMap<TaskId, Message> = if planning_ids.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        state
-            .store
-            .latest_thread_messages(&planning_ids, MessageKind::Plan)
-            .await?
-            .into_iter()
-            .filter_map(|m| Some((m.task_id?, m)))
-            .collect()
-    };
-    let mut plans = Vec::with_capacity(planning.len());
-    for t in planning {
-        let Some(plan) = latest.remove(&t.id) else {
-            continue;
-        };
-        let at = plan.created_at;
-        plans.push((t, Some(plan), at));
-    }
-    plans.sort_by_key(|(_, _, at)| *at);
-    for (t, plan, at) in plans {
-        let agent = match t.owner_agent_id {
-            Some(a) => Some(labels.agent_label(a).await?),
-            None => None,
-        };
-        let plan_fp = fingerprint(&[&plan.as_ref().map(|p| p.id.to_string()).unwrap_or_default()]);
-        cards.push(NeedCard {
-            need: Need::ApprovePlan,
-            class: Need::ApprovePlan.class(),
-            aspect: "plan-submitted",
-            title: t.title.clone(),
-            href: format!("/ui/tasks/{}#plan", t.id),
-            project: Some(labels.project(t.project_id)),
-            agent,
-            task_title: None,
-            preview: None,
-            plan_html: plan
-                .as_ref()
-                .map(|p| super::markdown::render(&p.body, None)),
-            waited: waited(now, at),
-            since: since(at),
-            task_id: Some(t.id.to_string()),
-            plan_id: plan.as_ref().map(|p| p.id.to_string()),
-            message_id: None,
-            importance: "high",
-            options: plan.map(|p| p.options).unwrap_or_default(),
-            reply: None,
-            reply_task: None,
-            request_head: None,
-            request_version: None,
-            pr_url: None,
-            autonomy_project: None,
-            stall: None,
-            handoff_id: None,
-            key: format!("plan:{}", t.id),
-            fingerprint: plan_fp,
-            about: Some(t.id),
-            also_unblocks: Vec::new(),
-            subject: Some(t.id),
-            priority: Some(t.priority),
-        });
-    }
-
-    cards.extend(blocked_on_you(state, labels, now).await?);
-    cards.extend(planning_stops(state, labels, now).await?);
-
-    let all = settings::all_effective(&*state.store).await?;
-    // A review is a Problem (its agent finishes its own reviewed work first), shown once it
-    // has lasted the grace period from when the task entered `review`; one the human asked
-    // for (a task the human created) is a Decision, shown at once.
-    let mut reviews = Vec::new();
-    let in_review = labels.tasks_in(TaskStatus::Review).await?;
-    let starts = review_starts(state, &in_review).await?;
-    for t in in_review {
-        let at = starts.get(&t.id).copied().unwrap_or(t.created_at);
-        let human = t.created_by == Actor::Human;
-        if human || escalated(&all, t.project_id, Need::Review, at, now) {
-            reviews.push((t, at, human));
+    if want(Source::Requests) {
+        let mut requests: Vec<Task> = labels.tasks_in(TaskStatus::Requested).await?;
+        requests.sort_by_key(|t| (t.created_at, t.id));
+        for t in requests {
+            let project = labels.project(t.project_id);
+            let agent = match t.created_by.ids().0 {
+                Some(a) => Some(labels.agent_label(a).await?),
+                None => None,
+            };
+            let waited = waited(now, t.created_at);
+            let head = format!(
+                "Work request · {} ← {} · {waited}",
+                project.name,
+                agent.as_deref().unwrap_or("an agent")
+            );
+            cards.push(NeedCard {
+                need: Need::WorkRequest,
+                class: Need::WorkRequest.class(),
+                aspect: "plan-submitted",
+                title: peer_line(&t.title, TITLE_CUT),
+                href: format!("/ui/tasks/{}", t.id),
+                project: Some(project),
+                agent,
+                task_title: None,
+                preview: Some(peer_line(&t.body, PREVIEW)),
+                plan_html: None,
+                waited,
+                since: since(t.created_at),
+                task_id: Some(t.id.to_string()),
+                plan_id: None,
+                message_id: None,
+                importance: "high",
+                options: Vec::new(),
+                reply: None,
+                reply_task: None,
+                request_head: Some(head),
+                request_version: Some(t.version),
+                pr_url: None,
+                autonomy_project: None,
+                stall: None,
+                handoff_id: None,
+                key: format!("request:{}", t.id),
+                fingerprint: fingerprint(&[&t.version.to_string()]),
+                about: Some(t.id),
+                also_unblocks: Vec::new(),
+                subject: Some(t.id),
+                priority: Some(t.priority),
+            });
         }
     }
-    reviews.sort_by_key(|(_, at, _)| *at);
-    for (t, at, human) in reviews {
-        let agent = match t.owner_agent_id {
-            Some(a) => Some(labels.agent_label(a).await?),
-            None => None,
+    if want(Source::Plans) {
+        let planning: Vec<Task> = labels
+            .tasks_in(TaskStatus::Planning)
+            .await?
+            .into_iter()
+            .filter(|t| t.plan_state == PlanState::Submitted)
+            .collect();
+        // Every planning task's latest plan in one read.
+        let planning_ids: Vec<TaskId> = planning.iter().map(|t| t.id).collect();
+        let mut latest: std::collections::HashMap<TaskId, Message> = if planning_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            state
+                .store
+                .latest_thread_messages(&planning_ids, MessageKind::Plan)
+                .await?
+                .into_iter()
+                .filter_map(|m| Some((m.task_id?, m)))
+                .collect()
         };
-        cards.push(NeedCard {
-            need: Need::Review,
-            // A review the human asked for is a Decision; an agent's is a Problem.
-            class: if human {
-                Class::Decision
-            } else {
-                Class::Problem
-            },
-            aspect: "review",
-            title: t.title.clone(),
-            href: format!("/ui/tasks/{}", t.id),
-            project: Some(labels.project(t.project_id)),
-            agent,
-            task_title: None,
-            preview: None,
-            plan_html: None,
-            waited: waited(now, at),
-            since: since(at),
-            task_id: None,
-            plan_id: None,
-            message_id: None,
-            importance: "high",
-            options: Vec::new(),
-            reply: None,
-            reply_task: None,
-            request_head: None,
-            request_version: None,
-            pr_url: None,
-            autonomy_project: None,
-            stall: None,
-            handoff_id: None,
-            key: format!("review:{}", t.id),
-            fingerprint: fingerprint(&[&since(at)]),
-            about: Some(t.id),
-            also_unblocks: Vec::new(),
-            subject: human.then_some(t.id),
-            priority: Some(t.priority),
-        });
+        let mut plans = Vec::with_capacity(planning.len());
+        for t in planning {
+            let Some(plan) = latest.remove(&t.id) else {
+                continue;
+            };
+            let at = plan.created_at;
+            plans.push((t, Some(plan), at));
+        }
+        plans.sort_by_key(|(_, _, at)| *at);
+        for (t, plan, at) in plans {
+            let agent = match t.owner_agent_id {
+                Some(a) => Some(labels.agent_label(a).await?),
+                None => None,
+            };
+            let plan_fp =
+                fingerprint(&[&plan.as_ref().map(|p| p.id.to_string()).unwrap_or_default()]);
+            cards.push(NeedCard {
+                need: Need::ApprovePlan,
+                class: Need::ApprovePlan.class(),
+                aspect: "plan-submitted",
+                title: t.title.clone(),
+                href: format!("/ui/tasks/{}#plan", t.id),
+                project: Some(labels.project(t.project_id)),
+                agent,
+                task_title: None,
+                preview: None,
+                plan_html: plan
+                    .as_ref()
+                    .map(|p| super::markdown::render(&p.body, None)),
+                waited: waited(now, at),
+                since: since(at),
+                task_id: Some(t.id.to_string()),
+                plan_id: plan.as_ref().map(|p| p.id.to_string()),
+                message_id: None,
+                importance: "high",
+                options: plan.map(|p| p.options).unwrap_or_default(),
+                reply: None,
+                reply_task: None,
+                request_head: None,
+                request_version: None,
+                pr_url: None,
+                autonomy_project: None,
+                stall: None,
+                handoff_id: None,
+                key: format!("plan:{}", t.id),
+                fingerprint: plan_fp,
+                about: Some(t.id),
+                also_unblocks: Vec::new(),
+                subject: Some(t.id),
+                priority: Some(t.priority),
+            });
+        }
+    }
+    if want(Source::Blocked) {
+        cards.extend(blocked_on_you(state, labels, now).await?);
+    }
+    if want(Source::PlanningStops) {
+        cards.extend(planning_stops(state, labels, now).await?);
     }
 
-    // The delivery and conflict cards read the PRs of claimed and delivering tasks: one read.
-    let mut active: Vec<TaskId> = Vec::new();
-    for status in [TaskStatus::Claimed, TaskStatus::Delivering] {
-        active.extend(labels.tasks_in(status).await?.iter().map(|t| t.id));
+    let all = settings::all_effective(&*state.store).await?;
+    if want(Source::Reviews) {
+        // A review is a Problem (its agent finishes its own reviewed work first), shown once it
+        // has lasted the grace period from when the task entered `review`; one the human asked
+        // for (a task the human created) is a Decision, shown at once.
+        let mut reviews = Vec::new();
+        let in_review = labels.tasks_in(TaskStatus::Review).await?;
+        let starts = review_starts(state, &in_review).await?;
+        for t in in_review {
+            let at = starts.get(&t.id).copied().unwrap_or(t.created_at);
+            let human = t.created_by == Actor::Human;
+            if human || escalated(&all, t.project_id, Need::Review, at, now) {
+                reviews.push((t, at, human));
+            }
+        }
+        reviews.sort_by_key(|(_, at, _)| *at);
+        for (t, at, human) in reviews {
+            let agent = match t.owner_agent_id {
+                Some(a) => Some(labels.agent_label(a).await?),
+                None => None,
+            };
+            cards.push(NeedCard {
+                need: Need::Review,
+                // A review the human asked for is a Decision; an agent's is a Problem.
+                class: if human {
+                    Class::Decision
+                } else {
+                    Class::Problem
+                },
+                aspect: "review",
+                title: t.title.clone(),
+                href: format!("/ui/tasks/{}", t.id),
+                project: Some(labels.project(t.project_id)),
+                agent,
+                task_title: None,
+                preview: None,
+                plan_html: None,
+                waited: waited(now, at),
+                since: since(at),
+                task_id: None,
+                plan_id: None,
+                message_id: None,
+                importance: "high",
+                options: Vec::new(),
+                reply: None,
+                reply_task: None,
+                request_head: None,
+                request_version: None,
+                pr_url: None,
+                autonomy_project: None,
+                stall: None,
+                handoff_id: None,
+                key: format!("review:{}", t.id),
+                fingerprint: fingerprint(&[&since(at)]),
+                about: Some(t.id),
+                also_unblocks: Vec::new(),
+                subject: human.then_some(t.id),
+                priority: Some(t.priority),
+            });
+        }
     }
-    if !active.is_empty() {
-        labels.task_prs(&active).await?;
+    if want(Source::Delivery) || want(Source::Conflict) {
+        // The delivery and conflict cards read the PRs of claimed and delivering tasks: one read.
+        let mut active: Vec<TaskId> = Vec::new();
+        for status in [TaskStatus::Claimed, TaskStatus::Delivering] {
+            active.extend(labels.tasks_in(status).await?.iter().map(|t| t.id));
+        }
+        if !active.is_empty() {
+            labels.task_prs(&active).await?;
+        }
     }
-    cards.extend(delivery_needs(state, labels, &all, now).await?);
-    cards.extend(conflict_needs(state, labels, &all, now).await?);
-    cards.extend(overlap_needs(state, labels, &all, now).await?);
-    cards.extend(review_cap_needs(state, labels, &all, now).await?);
-    cards.extend(stalled_needs(state, labels, &all, now).await?);
-    cards.extend(handoff_needs(state, labels, now).await?);
+    if want(Source::Delivery) {
+        cards.extend(delivery_needs(state, labels, &all, now).await?);
+    }
+    if want(Source::Conflict) {
+        cards.extend(conflict_needs(state, labels, &all, now).await?);
+    }
+    if want(Source::Overlap) {
+        cards.extend(overlap_needs(state, labels, &all, now).await?);
+    }
+    if want(Source::ReviewCap) {
+        cards.extend(review_cap_needs(state, labels, &all, now).await?);
+    }
+    if want(Source::Stalled) {
+        cards.extend(stalled_needs(state, labels, &all, now).await?);
+    }
+    if want(Source::Handoffs) {
+        cards.extend(handoff_needs(state, labels, now).await?);
+    }
 
-    // A read-only peek: showing the strip must not mark anything delivered. Each message
-    // meets its own project's `needs_you.min_importance`, in the store, before the limit.
-    let thresholds = all.attention_thresholds();
-    // Snoozed replies are read apart, so they never crowd the rest out of the limit.
-    let (mut messages, snoozed) = state
-        .store
-        .human_attention_split(MESSAGE_LIMIT, &thresholds, now)
-        .await?;
-    messages.extend(snoozed);
-    messages.sort_by_key(|m| m.created_at);
-    for m in messages {
-        let agent = match m.from {
-            Actor::Agent(a, _) => Some(labels.agent_label(a).await?),
-            Actor::Human => None,
-        };
-        let task_title = match m.task_id {
-            Some(t) => labels.task_title(t).await?,
-            None => None,
-        };
-        let title = m
-            .subject
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| clip(&m.body).chars().take(80).collect());
-        cards.push(NeedCard {
-            need: Need::Reply,
-            class: Need::Reply.class(),
-            aspect: m.importance.as_str(),
-            title,
-            href: format!("/ui/inbox?m={}", m.id),
-            project: m.project_id.map(|p| labels.project(p)),
-            agent,
-            task_title,
-            preview: Some(clip(&m.body)),
-            plan_html: None,
-            waited: waited(now, m.created_at),
-            since: since(m.created_at),
-            task_id: None,
-            plan_id: None,
-            message_id: Some(m.id.to_string()),
-            importance: m.importance.as_str(),
-            reply: if m.options.is_empty() {
-                None
-            } else {
-                reply_target(&m)
-            },
-            options: m.options,
-            reply_task: None,
-            request_head: None,
-            request_version: None,
-            pr_url: None,
-            autonomy_project: None,
-            stall: None,
-            handoff_id: None,
-            key: format!("reply:{}", m.id),
-            fingerprint: fingerprint(&[&m.id.to_string()]),
-            about: None,
-            also_unblocks: Vec::new(),
-            subject: None,
-            priority: None,
-        });
+    if want(Source::Replies) {
+        // A read-only peek: showing the strip must not mark anything delivered. Each message
+        // meets its own project's `needs_you.min_importance`, in the store, before the limit.
+        let thresholds = all.attention_thresholds();
+        // Snoozed replies are read apart, so they never crowd the rest out of the limit.
+        let (mut messages, snoozed) = state
+            .store
+            .human_attention_split(MESSAGE_LIMIT, &thresholds, now)
+            .await?;
+        messages.extend(snoozed);
+        messages.sort_by_key(|m| m.created_at);
+        // The threads' titles in one read, not one per card.
+        let threads: Vec<TaskId> = messages.iter().filter_map(|m| m.task_id).collect();
+        labels.prefetch_titles(&threads).await?;
+        for m in messages {
+            let agent = match m.from {
+                Actor::Agent(a, _) => Some(labels.agent_label(a).await?),
+                Actor::Human => None,
+            };
+            let task_title = match m.task_id {
+                Some(t) => labels.task_title(t).await?,
+                None => None,
+            };
+            let title = m
+                .subject
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| clip(&m.body).chars().take(80).collect());
+            cards.push(NeedCard {
+                need: Need::Reply,
+                class: Need::Reply.class(),
+                aspect: m.importance.as_str(),
+                title,
+                href: format!("/ui/inbox?m={}", m.id),
+                project: m.project_id.map(|p| labels.project(p)),
+                agent,
+                task_title,
+                preview: Some(clip(&m.body)),
+                plan_html: None,
+                waited: waited(now, m.created_at),
+                since: since(m.created_at),
+                task_id: None,
+                plan_id: None,
+                message_id: Some(m.id.to_string()),
+                importance: m.importance.as_str(),
+                reply: if m.options.is_empty() {
+                    None
+                } else {
+                    reply_target(&m)
+                },
+                options: m.options,
+                reply_task: None,
+                request_head: None,
+                request_version: None,
+                pr_url: None,
+                autonomy_project: None,
+                stall: None,
+                handoff_id: None,
+                key: format!("reply:{}", m.id),
+                fingerprint: fingerprint(&[&m.id.to_string()]),
+                about: None,
+                also_unblocks: Vec::new(),
+                subject: None,
+                priority: None,
+            });
+        }
     }
     fold_waiting(labels, &mut cards).await?;
     // Within each run of one kind, higher priority first; ties keep the kind's own order.
@@ -1248,7 +1443,7 @@ async fn overlap_needs(
                 &r.paths,
                 std::slice::from_ref(theirs),
             ) {
-                if r.task.id < o.task.id {
+                if r.task.id < o.task.id && labels.wants(r.task.id) && labels.wants(o.task.id) {
                     pairs.push((r.task.clone(), r.pr, o));
                 }
             }
@@ -1411,13 +1606,39 @@ async fn review_cap_needs(
 ) -> StoreResult<Vec<NeedCard>> {
     let mut capped = Vec::new();
     let mut wanted = Vec::new();
-    for pr in state.store.reviewed_open_prs().await? {
-        let Some(task) = state.store.get_task(pr.task_id).await? else {
+    let prs: Vec<_> = state
+        .store
+        .reviewed_open_prs()
+        .await?
+        .into_iter()
+        .filter(|pr| labels.wants(pr.task_id))
+        .collect();
+    // The PRs' tasks from the unfinished-status lists Needs you reads anyway (only Open is
+    // extra), not one read per PR: a done or cancelled task's PR is no card.
+    let mut live: std::collections::HashMap<TaskId, Task> = std::collections::HashMap::new();
+    if !prs.is_empty() {
+        for status in [
+            TaskStatus::Requested,
+            TaskStatus::Open,
+            TaskStatus::Planning,
+            TaskStatus::Claimed,
+            TaskStatus::Blocked,
+            TaskStatus::Review,
+            TaskStatus::Delivering,
+        ] {
+            live.extend(
+                labels
+                    .tasks_in(status)
+                    .await?
+                    .into_iter()
+                    .map(|t| (t.id, t)),
+            );
+        }
+    }
+    for pr in prs {
+        let Some(task) = live.get(&pr.task_id).cloned() else {
             continue;
         };
-        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
-            continue;
-        }
         let cap = all.get(Some(task.project_id)).review_max_rounds();
         let at = pr.checked_at.unwrap_or(task.updated_at);
         if pr.review_rounds >= cap {
@@ -2059,11 +2280,11 @@ pub async fn needs_fragment(
     Extension(session): Extension<SessionCtx>,
     axum::extract::Query(q): axum::extract::Query<NeedsQuery>,
 ) -> UiResult<Response> {
-    let mut labels = Labels::load(&*state.store).await?;
-    let needs = Needs::load(&state, &mut labels).await?;
     let csrf = Some(session.csrf);
     match q.back.as_deref() {
         Some(NEEDS_PAGE) => {
+            let mut labels = Labels::load(&*state.store).await?;
+            let needs = Needs::load(&state, &mut labels).await?;
             let scope = q.project.map(|p| p.trim().to_string());
             let needs = match scope.as_deref() {
                 Some(key) if !key.is_empty() => needs.in_project(key),
@@ -2076,8 +2297,11 @@ pub async fn needs_fragment(
                 scope,
             })
         }
-        // The strip: its summary only; the rows load when it opens.
-        _ => html(&NeedsFragment { needs }),
+        // The strip: its summary only, from the shared counts; the rows load when it opens.
+        _ => Ok(axum::response::IntoResponse::into_response((
+            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            super::transport::snapshot(&state).await?.strip.clone(),
+        ))),
     }
 }
 

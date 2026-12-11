@@ -945,7 +945,7 @@ fn ack_back(back: &str) -> &str {
 /// a no-op.
 ///
 /// With htmx (the board's Ack button) the card goes in place: the button's form is
-/// removed and the card with it, out of band.
+/// removed and the card with it, out of band, and the Done column's "N unseen" follows.
 pub async fn ack_task(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -959,10 +959,14 @@ pub async fn ack_task(
         Ok::<_, UiError>(id)
     }
     .await;
-    let body = done
-        .as_ref()
-        .map(|id| format!(r#"<div id="task-{id}" hx-swap-oob="delete"></div>"#))
-        .unwrap_or_default();
+    // The card goes, out of band, with the Done column's new count.
+    let body = match &done {
+        Ok(id) if item => format!(
+            r#"<div id="task-{id}" hx-swap-oob="delete"></div>{}"#,
+            super::views::done_unseen_oob(&state, ack_back(&form.back)).await?
+        ),
+        _ => String::new(),
+    };
     super::transport::answer_item(item, done.map(|_| see_other(ack_back(&form.back))), body)
 }
 
@@ -1603,7 +1607,9 @@ pub struct HideForm {
 /// the inbox's). A card that changed since the page showed it is refused, so the human never
 /// hides a situation they did not see.
 ///
-/// With htmx the card goes in place (its button's `hx-swap="delete"`).
+/// With htmx the card goes in place (its button's `hx-swap="delete"`), and the top bar's
+/// counts come back out of band (from the shared counts, no store read); every open tab
+/// gets them pushed too.
 pub async fn needs_hide(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -1611,11 +1617,15 @@ pub async fn needs_hide(
 ) -> UiResult<Response> {
     let item = super::transport::is_item_request(&headers);
     let done = hide_one(&state, &form).await;
-    super::transport::answer_item(item, done, String::new())
+    let body = match &done {
+        Ok(_) if item => super::transport::counts_without(&state, &form.key)?,
+        _ => String::new(),
+    };
+    super::transport::answer_item(item, done, body)
 }
 
 async fn hide_one(state: &AppState, form: &HideForm) -> UiResult<Response> {
-    use super::needs::{Need, local_minute, needs_you, snooze_until};
+    use super::needs::{Need, card_by_key, local_minute, snooze_until};
     let until = match form.hide_for.as_str() {
         "dismiss" => None,
         preset => Some(
@@ -1623,11 +1633,9 @@ async fn hide_one(state: &AppState, form: &HideForm) -> UiResult<Response> {
                 .ok_or_else(|| UiError::Invalid("Snooze for 1h, 4h, tomorrow or 1w.".into()))?,
         ),
     };
-    let mut labels = super::views::Labels::load(&*state.store).await?;
-    let cards = needs_you(state, &mut labels).await?;
-    let card = cards
-        .iter()
-        .find(|c| c.key == form.key)
+    // Only this card is built (its own builder, its own tasks), not every card.
+    let card = card_by_key(state, &form.key)
+        .await?
         .ok_or_else(|| UiError::Conflict("That card no longer needs you.".into()))?;
     if card.fingerprint != form.fingerprint {
         return Err(UiError::Conflict(
@@ -1676,6 +1684,8 @@ async fn hide_one(state: &AppState, form: &HideForm) -> UiResult<Response> {
             event.as_ref(),
         )
         .await?;
+    // A hide publishes no event: the shared counts are stale and the open tabs get new ones.
+    state.ui.pulse.invalidate();
     Ok(back_to_needs(&form.back))
 }
 
@@ -1702,11 +1712,7 @@ pub async fn needs_unhide(
     else {
         return Ok(back_to_needs(&form.back));
     };
-    let mut labels = super::views::Labels::load(&*state.store).await?;
-    let card = super::needs::needs_you(&state, &mut labels)
-        .await?
-        .into_iter()
-        .find(|c| c.key == hide.card_key);
+    let card = super::needs::card_by_key(&state, &hide.card_key).await?;
     let event = card.as_ref().and_then(|c| {
         let task = c.about?;
         Some(crate::domain::TaskEvent {
@@ -1731,6 +1737,7 @@ pub async fn needs_unhide(
         .store
         .clear_needs_you_hide(&hide.card_key, event.as_ref())
         .await?;
+    state.ui.pulse.invalidate();
     Ok(back_to_needs(&form.back))
 }
 

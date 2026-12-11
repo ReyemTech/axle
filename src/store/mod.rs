@@ -1401,6 +1401,10 @@ pub trait Store: Send + Sync {
     /// `created_at`), so a hide set meanwhile survives. How many went.
     async fn prune_needs_you_hides(&self, stale: &[NeedsYouHide]) -> StoreResult<u64>;
 
+    /// The titles of those of `ids` that exist (any status), in no set order: the tasks
+    /// Needs you's reply cards belong to, in one read instead of one per card.
+    async fn task_titles(&self, ids: &[TaskId]) -> StoreResult<Vec<(TaskId, String)>>;
+
     // ---- messages ----
 
     /// Inserts the message and, for agent-, session- and human-addressed messages, its

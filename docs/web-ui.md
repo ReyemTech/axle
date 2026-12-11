@@ -72,11 +72,15 @@ bookmark and a browser without JavaScript get the whole page as before. The proj
 Ack on a done card, and Snooze, Dismiss and Archive on a Needs you card, act in place: the card
 goes and the rest of the page, its scroll position and anything you opened stay. If the action
 is refused (the card changed since the page showed it), a short note says why and the card
-stays. Without JavaScript the same buttons post and come back to the page.
+stays. The top bar's counts update with the action: Snooze and Dismiss lower "need you" at
+once, and Ack lowers the Done column's "N unseen". Without JavaScript the same buttons post and
+come back to the page.
 
 The bar's counts are pushed by the server: after a change it works them out once for every open
 tab (at most once a second, and every 30 seconds while a tab is open) and each tab swaps them in.
-A tab that reconnects gets the latest counts at once.
+A tab that reconnects gets the latest counts at once. While a tab is open, pages and the Needs you
+strip reuse that same computation until something changes, so moving between pages does not
+recount Needs you. A change Axle is not told about as an event (rare) shows within 30 seconds.
 
 ## Board
 
@@ -447,7 +451,9 @@ The counts arrive with the top bar's live push (see [The top bar](#the-top-bar))
 
 `/ui/needs` (**Needs you** in the top bar, with its count kept live like the top bar's) shows every card in full, grouped by kind, each
 group headed by its kind and count: plan text, reply boxes and every action. Actions taken
-here bring you back here. With nothing waiting it says **Nothing needs you right now.**
+here bring you back here. The page re-reads its cards when one comes, goes or changes (and once
+a minute, so each card's waiting time stays current), not on every live update. With nothing
+waiting it says **Nothing needs you right now.**
 Below the cards, collapsed, **Snoozed** and **Dismissed** list the cards you hid, each with
 **Unsnooze** or **Restore**.
 

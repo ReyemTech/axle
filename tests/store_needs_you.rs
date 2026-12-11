@@ -170,3 +170,24 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(task_titles_reads_many_in_one_call, |store: Arc<
+    dyn Store,
+>| async move {
+    assert!(store.task_titles(&[]).await.unwrap().is_empty());
+    let a = task(&store).await;
+    let b = task(&store).await;
+    let missing = TaskId::from(uuid::Uuid::now_v7());
+    let mut got = store.task_titles(&[a, missing, b, a]).await.unwrap();
+    got.sort();
+    let mut want = vec![(a, "ship it".to_string()), (b, "ship it".to_string())];
+    want.sort();
+    assert_eq!(
+        got, want,
+        "each existing task once; an unknown id is skipped"
+    );
+    assert_eq!(
+        store.task_titles(&[missing]).await.unwrap(),
+        Vec::<(TaskId, String)>::new()
+    );
+});

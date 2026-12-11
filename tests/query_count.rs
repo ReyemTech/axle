@@ -297,6 +297,81 @@ impl Board {
     }
 }
 
+/// The value of the first `attr="` … `"` after `marker` in `html`.
+fn value_after(html: &str, marker: &str) -> String {
+    let at = html
+        .find(marker)
+        .unwrap_or_else(|| panic!("{marker} in page"))
+        + marker.len();
+    html[at..].split('"').next().unwrap().to_string()
+}
+
+impl Board {
+    /// A signed-in (no sign-in) session: its cookie and CSRF token.
+    async fn session(&self) -> (String, String) {
+        let req = Request::get("/ui/board")
+            .header(header::HOST, "localhost")
+            .body(Body::empty())
+            .unwrap();
+        let res = router(self.state.clone()).oneshot(req).await.unwrap();
+        let cookie = res.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8_lossy(&body);
+        (cookie, value_after(&html, r#"name="csrf-token" content=""#))
+    }
+
+    /// A request in `cookie`'s session (htmx headers in `hx`): its cost and body.
+    async fn in_session(
+        &self,
+        method: &str,
+        path: &str,
+        cookie: &str,
+        hx: &[(&str, &str)],
+        form: Option<String>,
+    ) -> (Cost, String) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "localhost")
+            .header(header::COOKIE, cookie);
+        for (k, v) in hx {
+            req = req.header(*k, *v);
+        }
+        if form.is_some() {
+            req = req.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        }
+        let req = req.body(form.map_or_else(Body::empty, Body::from)).unwrap();
+        let mut out = (StatusCode::OK, String::new(), None);
+        let mut cost = measure(&self.state, async {
+            let res = router(self.state.clone()).oneshot(req).await.unwrap();
+            let status = res.status();
+            // The request's own count (`Server-Timing`): store calls made by this request's
+            // task only, not by the hub working in the background meanwhile.
+            let own = res
+                .headers()
+                .get("server-timing")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split("desc=\"").nth(1))
+                .and_then(|v| v.split(' ').next())
+                .and_then(|n| n.parse::<u64>().ok());
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            out = (status, String::from_utf8_lossy(&body).into_owned(), own);
+        })
+        .await;
+        assert!(out.0.is_success(), "{path}: {} {}", out.0, out.1);
+        if let Some(own) = out.2 {
+            cost.calls = own;
+        }
+        (cost, out.1)
+    }
+}
+
 fn report(rows: &[(&str, &Cost)]) {
     println!("\n{:<28} {:>6} {:>9}", "route", "calls", "ms");
     for (route, c) in rows {
@@ -326,6 +401,90 @@ async fn store_calls_per_route() {
     let needs = board.ui("/ui/needs").await;
     let task = board.ui(&task_path).await;
     let engine = board.ui("/ui/engine").await;
+
+    // UI rework 2/6b: the boosted board, the shared top bar counts and the item actions.
+    let (cookie, csrf) = board.session().await;
+    let item = [("HX-Request", "true")];
+    let boosted = [("HX-Request", "true"), ("HX-Boosted", "true")];
+    let (board_boosted, _) = board
+        .in_session("GET", "/ui/board", &cookie, &boosted, None)
+        .await;
+    // Cold: with no tab open, a request computes the counts itself (this is also what the
+    // hub computes once per burst for every open tab) ...
+    let pulse_cold = board.ui("/ui/pulse").await;
+    // ... and with a tab open, the hub's computation is shared while nothing changes: the
+    // top bar, the strip and a full page's bar.
+    let (mut tab, _) = board.state.ui.pulse.subscribe(&board.state);
+    tab.changed().await.unwrap();
+    let pulse_shared = board.ui("/ui/pulse").await;
+    let (strip_shared, _) = board
+        .in_session("GET", "/ui/needs-you", &cookie, &item, None)
+        .await;
+    let (_, needs_html) = board
+        .in_session("GET", "/ui/needs", &cookie, &[], None)
+        .await;
+    let key = value_after(&needs_html, r#"name="key" value=""#);
+    let fingerprint = value_after(&needs_html, r#"name="fingerprint" value=""#);
+    let hide_form = serde_urlencoded::to_string([
+        ("csrf", csrf.as_str()),
+        ("key", &key),
+        ("fingerprint", &fingerprint),
+        ("for", "1h"),
+        ("back", "/ui/needs"),
+    ])
+    .unwrap();
+    // With the tab still open, the action's out-of-band counts come from the hub's snapshot
+    // (the hub's recomputation after the hide is not this request's cost).
+    let (snooze, snooze_body) = board
+        .in_session("POST", "/ui/needs/hide", &cookie, &item, Some(hide_form))
+        .await;
+    assert!(
+        snooze_body.contains(r#"id="tab-need-count""#),
+        "out-of-band counts: {snooze_body}"
+    );
+    drop(tab);
+    // A finished, unseen task to Ack.
+    let me = &board.agents[0];
+    let done = board
+        .state
+        .tasks
+        .create(
+            Caller::Agent(me),
+            NewTask {
+                project_id: me.agent.project_id.unwrap(),
+                title: "finished".into(),
+                body: "b".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    board.state.tasks.claim(me, done.id).await.unwrap();
+    board
+        .state
+        .tasks
+        .complete(
+            me,
+            done.id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ack_form =
+        serde_urlencoded::to_string([("csrf", csrf.as_str()), ("back", "/ui/board")]).unwrap();
+    let (ack, ack_body) = board
+        .in_session(
+            "POST",
+            &format!("/ui/tasks/{}/ack", done.id),
+            &cookie,
+            &item,
+            Some(ack_form),
+        )
+        .await;
+    assert!(ack_body.contains(r#"id="done-unseen""#), "{ack_body}");
 
     // A hook's calls, for the first agent (its token is `tokens[0]`, host mac).
     let me = &board.agents[0];
@@ -391,6 +550,12 @@ async fn store_calls_per_route() {
         ("GET /ui/needs", &needs),
         ("GET /ui/tasks/{id}", &task),
         ("GET /ui/engine", &engine),
+        ("GET /ui/board (boosted)", &board_boosted),
+        ("GET /ui/pulse (cold)", &pulse_cold),
+        ("GET /ui/pulse (shared)", &pulse_shared),
+        ("GET /ui/needs-you (shared)", &strip_shared),
+        ("POST /ui/needs/hide (htmx)", &snooze),
+        ("POST /ui/tasks/{id}/ack", &ack),
         ("POST /v1/heartbeat", &heartbeat),
         ("GET /v1/inbox/summary", &inbox),
         ("GET /v1/whoami", &whoami_v1),
@@ -410,6 +575,13 @@ async fn store_calls_per_route() {
         );
     };
     budget("top bar", &pulse, 19);
+    budget("top bar, computed", &pulse_cold, 19);
+    budget("top bar, shared", &pulse_shared, 0);
+    budget("strip summary, shared", &strip_shared, 0);
+    budget("board, boosted", &board_boosted, 40);
+    budget("snooze in place", &snooze, 4);
+    budget("ack in place", &ack, 6);
+
     budget("overview", &overview, 32);
     budget("board", &board_page, 56);
     budget("needs", &needs, 20);

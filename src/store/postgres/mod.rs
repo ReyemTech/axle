@@ -1162,6 +1162,10 @@ impl Store for PostgresStore {
         PostgresStore::prune_needs_you_hides(self, stale).await
     }
 
+    async fn task_titles(&self, ids: &[TaskId]) -> StoreResult<Vec<(TaskId, String)>> {
+        PostgresStore::task_titles(self, ids).await
+    }
+
     async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
         PostgresStore::append_task_event(self, event).await
     }

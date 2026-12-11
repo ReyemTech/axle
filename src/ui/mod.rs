@@ -83,7 +83,7 @@ pub struct UiState {
     /// The remembered project scope's cookie (`nav`).
     pub(crate) scope_cookie: String,
     /// The top bar's counts, computed once per burst of events for every open tab.
-    pub(crate) pulse: transport::PulseHub,
+    pub pulse: transport::PulseHub,
 }
 
 #[derive(Debug, Clone)]

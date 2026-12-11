@@ -2,11 +2,11 @@
 
 use sqlx::Row;
 
-use crate::domain::TaskEvent;
+use crate::domain::{TaskEvent, TaskId};
 use crate::store::{NeedsYouHide, StoreResult};
 
 use super::SqliteStore;
-use super::common::{insert_event, opt_ts, ts};
+use super::common::{insert_event, opt_ts, ts, uuid_of};
 
 impl SqliteStore {
     pub(super) async fn set_needs_you_hide(
@@ -101,5 +101,29 @@ impl SqliteStore {
         }
         tx.commit().await?;
         Ok(n)
+    }
+
+    pub(super) async fn task_titles(&self, ids: &[TaskId]) -> StoreResult<Vec<(TaskId, String)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let listed = serde_json::to_string(&ids.iter().map(|i| i.to_string()).collect::<Vec<_>>())
+            .expect("strings serialize");
+        sqlx::query(
+            "SELECT id, title FROM tasks
+              WHERE scope_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(self.db.scope())
+        .bind(listed)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(|r| {
+            Ok((
+                uuid_of(&r.try_get::<String, _>("id")?)?,
+                r.try_get("title")?,
+            ))
+        })
+        .collect()
     }
 }
