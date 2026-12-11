@@ -149,6 +149,28 @@ fn local_repository(dir: &Path, url: &str) -> Option<PathBuf> {
     (work_tree || bare).then_some(path)
 }
 
+/// `%XX` escapes decoded; every other character kept as is. `None` when the decoded bytes
+/// are not UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// A remote URL that names a local path, as that path (`~` expanded from `HOME`); `None`
 /// for a network URL. Git reads `host:path` as scp-like unless a `/` comes before the `:`.
 fn local_path(url: &str) -> Option<PathBuf> {
@@ -161,8 +183,9 @@ fn local_path(url: &str) -> Option<PathBuf> {
             return None;
         }
         // Only an empty or an exact `localhost` authority is this machine
-        // (`file://localhostfoo/…` is not). The URL's path is percent-decoded
-        // (`file:///tmp/source%20repo` is `/tmp/source repo`), which `to_file_path` does.
+        // (`file://localhostfoo/…` is not). The path is percent-decoded
+        // (`file:///tmp/source%20repo` is `/tmp/source repo`), but not parsed as a URL: git
+        // keeps a literal `#` or `?` as part of the file name, not a fragment or query.
         let rest = match rest.strip_prefix("localhost") {
             Some(path) if path.starts_with('/') => path,
             _ => rest,
@@ -170,10 +193,7 @@ fn local_path(url: &str) -> Option<PathBuf> {
         if !rest.starts_with('/') {
             return None;
         }
-        return url::Url::parse(&format!("file://{rest}"))
-            .ok()?
-            .to_file_path()
-            .ok();
+        return Some(PathBuf::from(percent_decode(rest)?));
     }
     if url
         .split_once(':')

@@ -323,6 +323,18 @@ fn a_clone_of_a_local_checkout_resolves_to_its_origin() {
         resolve_project(&second, &none, "mac").as_deref(),
         Some("github.com/reyemtech/iac")
     );
+    // A literal `#` or `?` is part of the file name, not a URL fragment or query.
+    for name in ["source#repo", "source?repo"] {
+        let odd = root.0.join(name);
+        clone(&checkout, &odd);
+        set_origin(&odd, "git@github.com:ReyemTech/iac.git");
+        set_origin(&second, &format!("file://{}", odd.display()));
+        assert_eq!(
+            resolve_project(&second, &none, "mac").as_deref(),
+            Some("github.com/reyemtech/iac"),
+            "{name}"
+        );
+    }
     // `localhostfoo` is another host, not this machine.
     set_origin(
         &second,
