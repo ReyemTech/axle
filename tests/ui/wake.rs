@@ -47,9 +47,11 @@ async fn projects_page_shows_auto_start_from_settings() {
     let csrf = csrf_for(&app, &cookie).await;
 
     let words = |page: &Page| page.text().split_whitespace().collect::<Vec<_>>().join(" ");
-    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let list = words(&app.get("/ui/projects", Some(&cookie)).await);
+    assert!(list.contains("Auto-start peer requests: off"), "{list}");
+    let detail = format!("/ui/projects/{project}");
+    let page = app.get(&detail, Some(&cookie)).await;
     let text = words(&page);
-    assert!(text.contains("Wake-ups · auto-start off"), "{text}");
     assert!(
         text.contains("Auto-start work requests from other agents: Off"),
         "{text}"
@@ -75,8 +77,9 @@ async fn projects_page_shows_auto_start_from_settings() {
     )
     .await
     .unwrap();
-    let text = words(&app.get("/ui/projects", Some(&cookie)).await);
-    assert!(text.contains("Wake-ups · auto-start on"), "{text}");
+    let list = words(&app.get("/ui/projects", Some(&cookie)).await);
+    assert!(list.contains("Auto-start peer requests: on"), "{list}");
+    let text = words(&app.get(&detail, Some(&cookie)).await);
     assert!(text.contains("Auto-start work requests from other agents: On"));
 
     // The old toggle is gone; posting to it changes nothing.

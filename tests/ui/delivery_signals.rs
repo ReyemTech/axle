@@ -63,8 +63,14 @@ impl Fx {
             .unwrap()
     }
 
+    /// The project's page, where its Delivery and Webhook sections are.
     async fn projects(&self) -> Page {
-        self.app.get("/ui/projects", Some(&self.cookie)).await
+        self.app
+            .get(
+                &format!("/ui/projects/{}", self.project.id),
+                Some(&self.cookie),
+            )
+            .await
     }
 
     /// A delivering task with a link-only PR.
@@ -217,7 +223,9 @@ async fn github_fx() -> (App, String, String, Project) {
 #[tokio::test]
 async fn github_sources_shown_for_github_keys() {
     let (app, cookie, csrf, project) = github_fx().await;
-    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let page = app
+        .get(&format!("/ui/projects/{}", project.id), Some(&cookie))
+        .await;
     assert_eq!(
         select_texts(&page, ".delivery-stages select[name=release_source] option"),
         ["GitHub releases", "GitHub tags", "Generic only", "None"]
@@ -256,7 +264,9 @@ async fn github_sources_shown_for_github_keys() {
     assert_eq!(d.release_source, ReleaseSource::GithubTags);
     assert_eq!(d.tag_pattern.as_deref(), Some("web-v*"));
     assert_eq!(d.deploy_source, DeploySource::GithubDeployments);
-    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let page = app
+        .get(&format!("/ui/projects/{}", project.id), Some(&cookie))
+        .await;
     assert_eq!(
         input_value(&page, ".delivery-stages input[name=tag_pattern]"),
         "web-v*"
@@ -404,10 +414,27 @@ async fn secret_shown_once() {
     assert!(!page.body.contains(&secret));
     assert!(page.text().contains(&fp), "{}", page.body);
     assert!(page.text().contains(&url));
+    // Rotate and Delete are dialogs that say what happens before the POST.
     assert_eq!(
-        select_texts(&page, ".delivery-webhook button"),
-        ["Rotate", "Delete"]
+        select_texts(&page, ".delivery-webhook button[data-dialog-open]"),
+        ["Rotate secret…", "Delete webhook…"]
     );
+    let rotate = format!("rotate-{}", f.project.id);
+    assert_eq!(
+        select_texts(&page, &format!("dialog#{rotate} form button[type=submit]")),
+        ["Rotate secret"]
+    );
+    assert!(
+        select_texts(&page, &format!("dialog#{rotate} .dialog-consequence"))[0]
+            .contains("refused until AXL_DELIVERY_SECRET is updated")
+    );
+    let delete = format!("delete-hook-{}", f.project.id);
+    let actions: Vec<String> = page
+        .html()
+        .select(&Selector::parse(&format!("dialog#{delete} form")).unwrap())
+        .map(|f| f.value().attr("action").unwrap().to_string())
+        .collect();
+    assert_eq!(actions, [f.path("hook/delete")]);
 }
 
 #[tokio::test]

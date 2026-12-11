@@ -1,8 +1,13 @@
-//! The Settings page: the owner's defaults on one tab, one tab per project with its
-//! overrides. Every value says whether it is the built-in default, the owner's default, or
-//! overridden for the project, and can be reset to inherit. Writes go through the registry
-//! (`crate::settings`), take effect on the next request, and are recorded in the settings
-//! change log. Also `GET /ui`, which lands where `ui.default_view` says.
+//! The Settings page (UI rework phase 5, spec §D.4): one scope at a time, your defaults or
+//! one project's overrides (the shared ProjectPicker; it follows the bar's project scope
+//! unless `?scope=` names one), in 8 sections with an index and a search. Every value says
+//! whether it is the built-in default, your default, or overridden for the project, and can
+//! be reset to inherit; on your defaults each row names the projects that override it.
+//!
+//! A row saves on change (htmx) and the toast offers Undo; without script each section has
+//! one Save button. Writes go through the registry (`crate::settings`), take effect on the
+//! next request, publish `SettingsChanged`, and are recorded in the append-only settings
+//! log. Also `GET /ui`, which lands where `ui.default_view` says.
 
 use super::components::{Nav, ProjectPicker, Shell};
 use std::collections::HashMap;
@@ -10,7 +15,8 @@ use std::collections::HashMap;
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Form, Query, State};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::http::{HeaderMap, HeaderValue};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -21,8 +27,8 @@ use crate::events::Event;
 use crate::http::AppState;
 use crate::service::settings::{self, SettingsError};
 use crate::settings::{
-    CURRENCIES, EffectiveSetting, Kind, LAYOUTS, PAGES, SettingScope, Source, USAGE_SHOW,
-    parse_clock,
+    CURRENCIES, Effective, EffectiveSetting, KeySpec, Kind, LAYOUTS, PAGES, SettingScope, Source,
+    StoredSetting, USAGE_SHOW, parse_clock,
 };
 use crate::store::StoreError;
 
@@ -56,9 +62,14 @@ pub async fn landing(State(state): State<AppState>) -> UiResult<Response> {
 
 #[derive(Deserialize, Default)]
 pub struct SettingsQuery {
-    /// `user` (default) or a project id.
+    /// `user` or blank (your defaults) or a project id; absent: the remembered project
+    /// scope, else your defaults.
     #[serde(default)]
     pub scope: Option<String>,
+    /// Narrows the rows to those whose label, key or help contains it (the no-script
+    /// search; with script the box filters as you type).
+    #[serde(default)]
+    pub q: Option<String>,
 }
 
 pub struct Choice {
@@ -82,11 +93,41 @@ pub struct Field {
     pub placeholder: &'static str,
 }
 
+/// The page's sections: `(anchor id, title)`, in order. A key's section comes from its
+/// prefix ([`section_of`]), with the autonomy keys split out of `work.*`.
+pub const SECTIONS: [(&str, &str); 8] = [
+    ("interface", "Interface"),
+    ("work", "Work and wake-ups"),
+    ("autonomy", "Autonomy"),
+    ("review", "Review"),
+    ("delivery", "Delivery"),
+    ("needs-you", "Needs you"),
+    ("handoff", "Handoff"),
+    ("done", "Done"),
+];
+
+/// The section `key` is listed in.
+pub fn section_of(key: &str) -> &'static str {
+    match key.split_once('.').map_or(key, |(prefix, _)| prefix) {
+        "ui" => "interface",
+        "work" if key.starts_with("work.autonomy") => "autonomy",
+        "work" => "work",
+        "review" => "review",
+        "delivery" => "delivery",
+        "needs_you" => "needs-you",
+        "handoff" => "handoff",
+        _ => "done",
+    }
+}
+
 /// One setting on the page.
 pub struct SettingRow {
     pub key: &'static str,
     pub label: &'static str,
+    /// The help's first sentence, always shown.
     pub help: &'static str,
+    /// The rest of the help, behind "More…".
+    pub more: &'static str,
     /// Stored and shown, not acted on yet.
     pub later: bool,
     /// The effective value in words.
@@ -95,12 +136,48 @@ pub struct SettingRow {
     pub source: String,
     /// `default`, `user` or `project` (a hook for styling; the words above carry it).
     pub source_kind: &'static str,
-    /// This tab sets the key itself, so it can be reset.
+    /// This scope sets the key itself, so it can be reset.
     pub overridden: bool,
+    /// A project scope sets it (the "Overridden" label).
+    pub project_override: bool,
     pub reset_label: &'static str,
-    /// `false` on a project tab for a key set in the owner's defaults only.
+    /// `false` on a project scope for a key set in the owner's defaults only.
     pub editable: bool,
     pub fields: Vec<Field>,
+    /// On your defaults: the projects that override the key, `(name, link)`.
+    pub overridden_in: Vec<(String, String)>,
+    /// What the search box matches: label, key and help, lowercased.
+    pub search: String,
+}
+
+/// One setting row as a component: on the page, and alone (out of band) after an in-place
+/// save, with the toast that offers Undo.
+#[derive(Template)]
+#[template(path = "_setting_row.html")]
+pub struct SettingRowView {
+    r: SettingRow,
+    /// The session's CSRF token; blank renders the row read-only.
+    token: String,
+    /// Swap it in place of the row on the page (`hx-swap-oob`).
+    oob: bool,
+}
+
+impl askama::filters::HtmlSafe for SettingRowView {}
+
+impl SettingsPage {
+    /// Whether any row is left after the search.
+    fn any_rows(&self) -> bool {
+        self.sections.iter().any(|s| !s.rows.is_empty())
+    }
+}
+
+/// A section of rows.
+pub struct Section {
+    pub id: &'static str,
+    /// `section-<id>`, its anchor.
+    pub anchor: String,
+    pub title: &'static str,
+    pub rows: Vec<SettingRowView>,
 }
 
 #[derive(Template)]
@@ -111,9 +188,14 @@ struct SettingsPage {
     scope_picker: ProjectPicker,
     /// The scope the forms write: `user` or the project id.
     scope: String,
-    /// The project of a project tab.
-    project: Option<String>,
-    rows: Vec<SettingRow>,
+    /// The project of a project scope, `(id, name)`.
+    project: Option<(String, String)>,
+    /// "Your defaults: …" or "Overrides for axle: …".
+    scope_line: String,
+    sections: Vec<Section>,
+    /// Rows before the search.
+    total: usize,
+    q: String,
 }
 
 /// The scope named by `?scope=` / the form's `scope`: `user` or an existing project's id.
@@ -137,37 +219,157 @@ async fn scope_of(
     }
 }
 
+/// Every scope's stored rows from one read: the owner's, and each project's by id.
+async fn stored(
+    state: &AppState,
+) -> UiResult<(Vec<StoredSetting>, HashMap<ProjectId, Vec<StoredSetting>>)> {
+    let mut user = Vec::new();
+    let mut projects: HashMap<ProjectId, Vec<StoredSetting>> = HashMap::new();
+    for (scope, row) in state.store.all_settings().await? {
+        match scope {
+            SettingScope::User => user.push(row),
+            SettingScope::Project(p) => projects.entry(p).or_default().push(row),
+        }
+    }
+    Ok((user, projects))
+}
+
+/// What a row needs besides its setting: the projects, and on your defaults which projects
+/// override each key.
+struct RowContext {
+    scope: SettingScope,
+    all: Vec<Project>,
+    /// Key → the projects that set it, `(name, link)`.
+    overridden_in: HashMap<String, Vec<(String, String)>>,
+    effective: crate::settings::Effective,
+}
+
+impl RowContext {
+    async fn load(state: &AppState, scope: SettingScope) -> UiResult<Self> {
+        let mut all = state.store.list_projects().await?;
+        all.sort_by(|a, b| {
+            a.display_name
+                .cmp(&b.display_name)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        let (user, projects) = stored(state).await?;
+        let effective = match scope {
+            SettingScope::User => Effective::resolve(&user, None),
+            SettingScope::Project(p) => {
+                Effective::resolve(&user, Some(projects.get(&p).map_or(&[][..], Vec::as_slice)))
+            }
+        };
+        let mut overridden_in: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        if matches!(scope, SettingScope::User) {
+            for p in &all {
+                let Some(rows) = projects.get(&p.id) else {
+                    continue;
+                };
+                for r in rows {
+                    if crate::settings::spec(&r.key).is_some_and(|s| s.per_project) {
+                        overridden_in.entry(r.key.clone()).or_default().push((
+                            p.display_name.clone(),
+                            format!("/ui/settings?scope={}#setting-{}", p.id, r.key),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            scope,
+            all,
+            overridden_in,
+            effective,
+        })
+    }
+
+    fn view(&self, key: &str, token: &str, oob: bool) -> Option<SettingRowView> {
+        let e = self.effective.entries.iter().find(|e| e.spec.key == key)?;
+        Some(SettingRowView {
+            r: row(e, self.scope, &self.all, &self.overridden_in),
+            token: token.to_string(),
+            oob,
+        })
+    }
+}
+
 pub async fn settings_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
     Query(q): Query<SettingsQuery>,
 ) -> UiResult<Response> {
-    let (scope, project) = scope_of(&state, q.scope.as_deref()).await?;
-    let mut all = state.store.list_projects().await?;
-    all.sort_by(|a, b| {
-        a.display_name
-            .cmp(&b.display_name)
-            .then_with(|| a.key.cmp(&b.key))
-    });
+    // An explicit `?scope=` wins (blank or `user`: your defaults); else the bar's project.
+    let raw = match q.scope {
+        Some(s) => Some(s),
+        None => super::nav::scoped_project(&state, &session, None).await?,
+    };
+    let (scope, project) = scope_of(&state, raw.as_deref()).await?;
+    let ctx = RowContext::load(&state, scope).await?;
     let current = project.as_ref().map(|p| p.id);
-    let scope_picker = all.iter().fold(
+    let scope_picker = ctx.all.iter().fold(
         ProjectPicker::new("settings-scope", "scope", "Editing")
             .with_all("Your defaults")
             .autosubmit(),
         |picker, p| picker.option(p.id, Some(&p.key), &p.display_name, current == Some(p.id)),
     );
-    let effective = settings::effective(&*state.store, current).await?;
-    let rows = effective
-        .entries
+    let needle = q.q.as_deref().unwrap_or_default().trim().to_lowercase();
+    let mut sections: Vec<Section> = SECTIONS
         .iter()
-        .map(|e| row(e, scope, &all))
+        .map(|(id, title)| Section {
+            id,
+            anchor: format!("section-{id}"),
+            title,
+            rows: Vec::new(),
+        })
         .collect();
+    let mut total = 0;
+    for e in &ctx.effective.entries {
+        total += 1;
+        let view = ctx
+            .view(e.spec.key, &session.csrf, false)
+            .ok_or_else(|| UiError::Internal("setting vanished".into()))?;
+        if !needle.is_empty() && !view.r.search.contains(&needle) {
+            continue;
+        }
+        let at = section_of(e.spec.key);
+        if let Some(s) = sections.iter_mut().find(|s| s.id == at) {
+            s.rows.push(view);
+        }
+    }
+    let scope_line = match &project {
+        None => {
+            let n = ctx.overridden_in.len();
+            format!(
+                "Your defaults: projects inherit these unless they override them. {}",
+                match n {
+                    0 => "No project overrides any of them.".to_string(),
+                    1 => "1 setting is overridden in a project; its row names where.".to_string(),
+                    n => format!("{n} settings are overridden in a project; each row names where."),
+                }
+            )
+        }
+        Some(p) => {
+            let n = ctx
+                .effective
+                .entries
+                .iter()
+                .filter(|e| e.project.is_some())
+                .count();
+            format!(
+                "Overrides for {}: {n} set here, the rest inherited from your defaults.",
+                p.display_name
+            )
+        }
+    };
     html(&SettingsPage {
         shell: Shell::load(&state, &session, Nav::Settings).await?,
         scope_picker,
         scope: scope.db_key(),
-        project: project.map(|p| p.display_name),
-        rows,
+        project: project.map(|p| (p.id.to_string(), p.display_name)),
+        scope_line,
+        sections,
+        total,
+        q: q.q.unwrap_or_default().trim().to_string(),
     })
 }
 
@@ -252,7 +454,7 @@ fn project_name(all: &[Project], key: &str) -> String {
 }
 
 /// The value in words.
-fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
+pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
     let v = &e.value;
     match e.spec.kind {
         Kind::Bool => if v.as_bool() == Some(true) {
@@ -445,7 +647,20 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
     }
 }
 
-fn row(e: &EffectiveSetting, scope: SettingScope, all: &[Project]) -> SettingRow {
+/// `help` split after its first sentence: what shows, and what "More…" opens.
+fn split_help(help: &'static str) -> (&'static str, &'static str) {
+    match help.find(". ") {
+        Some(at) => (&help[..=at], help[at + 2..].trim()),
+        None => (help, ""),
+    }
+}
+
+fn row(
+    e: &EffectiveSetting,
+    scope: SettingScope,
+    all: &[Project],
+    overridden_in: &HashMap<String, Vec<(String, String)>>,
+) -> SettingRow {
     let on_project = matches!(scope, SettingScope::Project(_));
     let editable = !on_project || e.spec.per_project;
     let source = match (e.source, on_project) {
@@ -461,15 +676,18 @@ fn row(e: &EffectiveSetting, scope: SettingScope, all: &[Project]) -> SettingRow
             SettingScope::User => e.user.is_some(),
             SettingScope::Project(_) => e.project.is_some(),
         };
+    let (help, more) = split_help(e.spec.help);
     SettingRow {
         key: e.spec.key,
         label: e.spec.label,
-        help: e.spec.help,
+        help,
+        more,
         later: !e.spec.enforced,
         value: value_text(e, all),
         source,
         source_kind: e.source.as_str(),
         overridden,
+        project_override: on_project && overridden,
         reset_label: if on_project {
             "Reset to inherit"
         } else {
@@ -477,16 +695,26 @@ fn row(e: &EffectiveSetting, scope: SettingScope, all: &[Project]) -> SettingRow
         },
         editable,
         fields: if editable { fields(e, all) } else { vec![] },
+        overridden_in: overridden_in.get(e.spec.key).cloned().unwrap_or_default(),
+        search: format!("{} {} {}", e.spec.label, e.spec.key, e.spec.help).to_lowercase(),
     }
 }
 
 // ---------------------------------------------------------------- writes
+//
+// Three ways to write, one rule each: `set` and `reset` write one key (a row's control
+// saving on change, or its Reset); `undo` writes back the value a toast's Undo carries (the
+// settings log is append-only, so Undo is a new write); `section` is the no-script Save
+// for a whole section and writes only the keys whose value changed. With htmx
+// (`HX-Request`), the one-key writes answer with the row, out of band, and a toast; else they
+// redirect back to the row.
 
-fn back(scope: SettingScope, key: &str) -> String {
-    let anchor = format!("#setting-{key}");
+/// The page for `scope`, at `anchor`. Your defaults say so (`?scope=user`), so a remembered
+/// project scope does not take over.
+fn back(scope: SettingScope, anchor: &str) -> String {
     match scope {
-        SettingScope::User => format!("/ui/settings{anchor}"),
-        SettingScope::Project(p) => format!("/ui/settings?scope={p}{anchor}"),
+        SettingScope::User => format!("/ui/settings?scope=user#{anchor}"),
+        SettingScope::Project(p) => format!("/ui/settings?scope={p}#{anchor}"),
     }
 }
 
@@ -498,9 +726,28 @@ fn write_error(e: SettingsError) -> UiError {
     }
 }
 
-/// The form's value for `kind` as the JSON the registry validates.
-fn form_value(kind: Kind, form: &HashMap<String, String>) -> UiResult<Value> {
-    let get = |name: &str| form.get(name).map(|s| s.trim()).unwrap_or_default();
+/// The form field holding `key`'s `name`: the section form's `<key>:<name>`, else a bare
+/// `<name>` (a form for one key).
+fn form_field<'a>(form: &'a HashMap<String, String>, key: &str, name: &str) -> Option<&'a str> {
+    form.get(&format!("{key}:{name}"))
+        .or_else(|| form.get(name))
+        .map(|s| s.trim())
+}
+
+/// The first field `kind`'s controls send: whether a form carries a value for the key.
+fn first_field(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Bool | Kind::Int { .. } | Kind::Choice(_) => "value",
+        Kind::DefaultView => "page",
+        Kind::UsageDisplay => "show",
+        Kind::QuietHours => "ranges",
+        Kind::EngineRules => "rules",
+    }
+}
+
+/// The form's value for `key` (of `kind`) as the JSON the registry validates.
+fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult<Value> {
+    let get = |name: &str| form_field(form, key, name).unwrap_or_default();
     Ok(match kind {
         Kind::Bool => match get("value") {
             "true" => json!(true),
@@ -560,40 +807,209 @@ fn form_value(kind: Kind, form: &HashMap<String, String>) -> UiResult<Value> {
     })
 }
 
-/// `POST /ui/settings/set`: `scope`, `key` and the key's fields.
-pub async fn set_setting(
-    State(state): State<AppState>,
-    Form(form): Form<HashMap<String, String>>,
-) -> UiResult<Response> {
-    let (scope, _) = scope_of(&state, form.get("scope").map(String::as_str)).await?;
-    let key = form.get("key").map(String::as_str).unwrap_or_default();
+/// What a one-key write does.
+enum Write {
+    Set(Value),
+    Reset,
+}
+
+/// The toast after an in-place write: what happened, and Undo (the scope's value before).
+#[derive(Template)]
+#[template(path = "_setting_toast.html")]
+struct SettingToast {
+    text: String,
+    scope: String,
+    key: &'static str,
+    /// The scope's own value before the write, as JSON; blank when it set none.
+    previous: String,
+    undo: bool,
+    token: String,
+}
+
+/// Writes `w` for `key` in `scope`; returns the spec, the scope's own value before, and
+/// whether anything changed (a change is published).
+async fn write(
+    state: &AppState,
+    scope: SettingScope,
+    key: &str,
+    w: Write,
+) -> UiResult<(&'static KeySpec, Option<Value>, bool)> {
     let spec = crate::settings::check_key(scope, key)
         .map_err(|e| write_error(SettingsError::Invalid(e)))?;
-    let value = form_value(spec.kind, &form)?;
-    let changed = settings::set(&*state.store, state.clock.now(), scope, spec.key, &value)
-        .await
-        .map_err(write_error)?;
+    let previous = state
+        .store
+        .list_settings(scope)
+        .await?
+        .into_iter()
+        .find(|r| r.key == spec.key)
+        .map(|r| r.value);
+    let now = state.clock.now();
+    let changed = match w {
+        Write::Set(v) => settings::set(&*state.store, now, scope, spec.key, &v).await,
+        Write::Reset => settings::reset(&*state.store, now, scope, spec.key).await,
+    }
+    .map_err(write_error)?;
     if changed {
         state
             .bus
             .emit(Event::settings_changed(scope, spec.key))
             .await;
     }
-    Ok(Redirect::to(&back(scope, spec.key)).into_response())
+    Ok((spec, previous, changed))
+}
+
+/// The answer to a one-key write: with htmx, the row out of band and a toast with Undo
+/// (a refused write is a warning toast, the row as typed); else back to the row.
+async fn answer(
+    state: &AppState,
+    session: &SessionCtx,
+    headers: &HeaderMap,
+    scope: SettingScope,
+    key: &str,
+    verb: &str,
+    done: UiResult<(&'static KeySpec, Option<Value>, bool)>,
+) -> UiResult<Response> {
+    if !super::transport::is_item_request(headers) {
+        let (spec, _, _) = done?;
+        return Ok(Redirect::to(&back(scope, &format!("setting-{}", spec.key))).into_response());
+    }
+    let (spec, previous, changed) = match done {
+        Ok(d) => d,
+        Err(UiError::Invalid(why)) => return Ok(super::transport::item_refused(&why)),
+        Err(UiError::BadRequest(why)) => return Ok(super::transport::item_refused(why)),
+        Err(e) => return Err(e),
+    };
+    let ctx = RowContext::load(state, scope).await?;
+    let view = ctx
+        .view(key, &session.csrf, true)
+        .ok_or(UiError::BadRequest("Unknown setting."))?;
+    let text = if changed {
+        format!("{verb} {}: {}.", spec.label, view.r.value)
+    } else {
+        format!("No change: {} is {}.", spec.label, view.r.value)
+    };
+    let toast = SettingToast {
+        text,
+        scope: scope.db_key(),
+        key: spec.key,
+        previous: previous.map(|v| v.to_string()).unwrap_or_default(),
+        undo: changed,
+        token: session.csrf.clone(),
+    };
+    let mut res = Html(format!("{}{}", view.render()?, toast.render()?)).into_response();
+    // The theme is on the page's <html>: a changed theme reloads the page.
+    if changed && spec.key == "ui.theme" {
+        res.headers_mut()
+            .insert("hx-refresh", HeaderValue::from_static("true"));
+    }
+    Ok(res)
+}
+
+/// `POST /ui/settings/set`: `scope`, `key` and the key's fields (bare, or as the section
+/// form names them, `<key>:<field>`).
+pub async fn set_setting(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> UiResult<Response> {
+    let (scope, _) = scope_of(&state, form.get("scope").map(String::as_str)).await?;
+    let key = form.get("key").map(String::as_str).unwrap_or_default();
+    let done = async {
+        let spec = crate::settings::check_key(scope, key)
+            .map_err(|e| write_error(SettingsError::Invalid(e)))?;
+        let value = form_value(spec.key, spec.kind, &form)?;
+        write(&state, scope, spec.key, Write::Set(value)).await
+    }
+    .await;
+    answer(&state, &session, &headers, scope, key, "Saved", done).await
 }
 
 /// `POST /ui/settings/reset`: clears `key` in `scope`, so it inherits again.
 pub async fn reset_setting(
     State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> UiResult<Response> {
     let (scope, _) = scope_of(&state, form.get("scope").map(String::as_str)).await?;
     let key = form.get("key").map(String::as_str).unwrap_or_default();
-    let changed = settings::reset(&*state.store, state.clock.now(), scope, key)
-        .await
-        .map_err(write_error)?;
-    if changed {
-        state.bus.emit(Event::settings_changed(scope, key)).await;
+    let done = write(&state, scope, key, Write::Reset).await;
+    answer(&state, &session, &headers, scope, key, "Reset", done).await
+}
+
+/// `POST /ui/settings/undo`: `scope`, `key` and `previous`, the scope's own value before
+/// the write being undone (JSON; blank: it set none, so this resets). Validated like any
+/// write, and recorded in the log as one.
+pub async fn undo_setting(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> UiResult<Response> {
+    let (scope, _) = scope_of(&state, form.get("scope").map(String::as_str)).await?;
+    let key = form.get("key").map(String::as_str).unwrap_or_default();
+    let previous = form.get("previous").map(|s| s.trim()).unwrap_or_default();
+    let done = async {
+        let w = if previous.is_empty() {
+            Write::Reset
+        } else {
+            Write::Set(
+                serde_json::from_str(previous)
+                    .map_err(|_| UiError::BadRequest("Bad value to restore."))?,
+            )
+        };
+        write(&state, scope, key, w).await
     }
-    Ok(Redirect::to(&back(scope, key)).into_response())
+    .await;
+    answer(
+        &state,
+        &session,
+        &headers,
+        scope,
+        key,
+        "Undone, back to",
+        done,
+    )
+    .await
+}
+
+/// `POST /ui/settings/section`: the no-script Save for one section (`scope`, `section`, and
+/// each row's fields as `<key>:<field>`). Every value is checked first; then only the keys
+/// whose value differs from what applies now are written, so saving a project's section
+/// never turns inherited values into overrides.
+pub async fn save_section(
+    State(state): State<AppState>,
+    Form(form): Form<HashMap<String, String>>,
+) -> UiResult<Response> {
+    let (scope, project) = scope_of(&state, form.get("scope").map(String::as_str)).await?;
+    let section = form.get("section").map(String::as_str).unwrap_or_default();
+    let Some((section, _)) = SECTIONS.iter().find(|(id, _)| *id == section) else {
+        return Err(UiError::BadRequest("Unknown settings section."));
+    };
+    let effective = settings::effective(&*state.store, project.map(|p| p.id)).await?;
+    let mut writes = Vec::new();
+    for e in &effective.entries {
+        let spec = e.spec;
+        if section_of(spec.key) != *section
+            || crate::settings::check_key(scope, spec.key).is_err()
+            || form_field(&form, spec.key, first_field(spec.kind)).is_none()
+        {
+            continue;
+        }
+        let labelled = |e: UiError| match e {
+            UiError::Invalid(why) => UiError::Invalid(format!("{}: {why}", spec.label)),
+            e => e,
+        };
+        let value = form_value(spec.key, spec.kind, &form).map_err(labelled)?;
+        let (_, value) = crate::settings::check(scope, spec.key, &value)
+            .map_err(|e| labelled(write_error(SettingsError::Invalid(e))))?;
+        if value != e.value {
+            writes.push((spec.key, value));
+        }
+    }
+    for (key, value) in writes {
+        write(&state, scope, key, Write::Set(value)).await?;
+    }
+    Ok(Redirect::to(&back(scope, &format!("section-{section}"))).into_response())
 }

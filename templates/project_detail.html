@@ -1,0 +1,139 @@
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% import "components/ui.html" as ui %}
+{% import "components/project.html" as project %}
+{% block title %}{{ p.name }} · Projects{% endblock %}
+{% block content %}
+<p class="breadcrumb"><a href="/ui/projects">← All projects</a></p>
+{% call layout::page_head(p.name) %}
+  <p class="muted project-ident"><span class="line-swatch" data-line="{{ p.line }}" aria-hidden="true"></span><code class="row-key">{% if let Some(url) = p.repo_url %}<a href="{{ url }}" rel="noopener noreferrer" target="_blank">{{ p.key }}<span class="visually-hidden"> (open repository in a new tab)</span></a>{% else %}{{ p.key }}{% endif %}</code>{% if let Some(host) = p.local_host %} · local to {{ host }}{% endif %} · since <time datetime="{{ p.created.iso }}" title="{{ p.created.text }}">{{ p.created.text }}</time></p>
+{% endcall %}
+<div class="button-row project-actions">
+  {% if shell.csrf.is_some() %}{{ rename }}{% endif %}
+  <a class="button-like" href="/ui/board?project={{ p.id }}">Open board</a>
+  <a class="button-like" href="/ui/settings?scope={{ p.id }}">Settings for {{ p.name }}</a>
+</div>
+{% if let Some(remote) = p.adopt_key %}{% if let Some(token) = shell.csrf %}
+<div class="project-adopt">{% call project::adopt_notice(p, remote, token) %}{% endcall %}</div>
+{% endif %}{% endif %}
+<div class="project-layout">
+<nav class="page-index" aria-label="On this page">
+  <p class="page-index-title">On this page</p>
+  <ul>
+    <li><a href="#summary">Summary</a></li>
+    <li><a href="#delivery">Delivery</a></li>
+    <li><a href="#webhook">Webhook</a></li>
+    <li><a href="#autonomy">Autonomy</a></li>
+    <li><a href="#wake-ups">Wake-ups</a></li>
+    <li><a href="#overrides">Overrides <span class="count">{{ overrides.len() }}</span></a></li>
+  </ul>
+</nav>
+<div class="project-sections">
+<section class="project-section" aria-labelledby="summary">
+  {% call layout::section_head("summary", "Summary") %}{% endcall %}
+  {% if let Some(w) = p.no_writes %}<p class="source-health" data-source="github-writes">{% call ui::chip("stalled", "Review rounds not requested") %}{% endcall %} {{ w }}</p>{% endif %}
+  {% if let Some(h) = p.health %}<p class="source-health" data-source="github">{{ h }}{% if let Some((e, warn)) = token_expiry %}; {% if warn %}{% call ui::chip("stalled", e) %}{% endcall %}{% else %}{{ e }}{% endif %}{% endif %}</p>
+  {% else %}<p class="muted">No GitHub source: delivery moves on generic signals (<code>axl report</code> or the signed webhook below).</p>{% endif %}
+  <p>Tasks are on <a href="/ui/board?project={{ p.id }}">its board</a>; what finished is in <a href="/ui/activity?view=finished&amp;project={{ p.id }}">Activity</a>.</p>
+</section>
+{% if let Some(token) = shell.csrf %}
+<section class="project-section" aria-labelledby="delivery">
+  {% call layout::section_head("delivery", "Delivery", "what a task with a PR moves through after the agent completes it") %}{% endcall %}
+  <form class="stack delivery-stages" method="post" action="/ui/projects/{{ p.id }}/delivery">
+    {% call ui::csrf(token) %}{% endcall %}
+    <input type="hidden" name="back" value="/ui/projects/{{ p.id }}#delivery">
+    <fieldset class="checks">
+      <legend>Stages after a PR</legend>
+      {% for s in p.stages %}
+      <label class="check" for="stage-{{ p.id }}-{{ s.value }}"><input id="stage-{{ p.id }}-{{ s.value }}" type="checkbox" name="stage" value="{{ s.value }}"{% if s.on %} checked{% endif %}>{{ s.label }}</label>
+      {% endfor %}
+      <p class="hint muted">Tasks with a PR move through these after the agent completes them. Done means the last one ticked. None ticked: a task is done when its agent completes it.</p>
+    </fieldset>
+    <div class="delivery-sources">
+      <label for="release-{{ p.id }}">Release source</label>
+      <select id="release-{{ p.id }}" name="release_source">
+        {% for o in p.signals.release %}<option value="{{ o.value }}"{% if o.on %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+      </select>
+      {% if p.signals.github %}
+      <label for="tags-{{ p.id }}">Tag prefix</label>
+      <input id="tags-{{ p.id }}" name="tag_pattern" value="{{ p.signals.tag_pattern }}" maxlength="64" placeholder="v*" pattern="[A-Za-z0-9._\/\-]*\*?">
+      {% endif %}
+      <label for="deploy-{{ p.id }}">Deploy source</label>
+      <select id="deploy-{{ p.id }}" name="deploy_source">
+        {% for o in p.signals.deploy %}<option value="{{ o.value }}"{% if o.on %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+      </select>
+      <label for="env-{{ p.id }}">Required environment</label>
+      <input id="env-{{ p.id }}" name="required_environment" value="{{ p.signals.environment }}" maxlength="64" required pattern="[A-Za-z0-9._\-]+">
+      <p class="hint muted">{% if p.signals.github %}GitHub releases and tags move a merged task to Released once the release's commit contains its merge; drafts and prereleases never count. A tag prefix such as <code>web-v*</code> keeps a monorepo project to its own tags. GitHub deployments count at status success. {% endif %}Generic signals come from <code>axl report</code> or the signed webhook. Only a deploy to the required environment (any letter case) moves a task to Deployed; other environments are noted on the task.</p>
+    </div>
+    <div class="button-row"><button type="submit">Save delivery</button></div>
+  </form>
+</section>
+<section class="project-section" aria-labelledby="webhook">
+  {% call layout::section_head("webhook", "Webhook", "for released and deployed reports from axl report") %}{% endcall %}
+  <div class="delivery-webhook">
+    {% if !p.signals.webhook.enabled %}
+    <p class="muted">Webhooks need AXL_SECRET_KEY on the server.</p>
+    {% else %}
+    {% if let Some((url, secret)) = p.signals.webhook.fresh %}
+    <div class="webhook-fresh" role="status">
+      <p class="webhook-url">URL <code>{{ url }}</code></p>
+      <p class="webhook-secret">Secret <code>{{ secret }}</code></p>
+      <p><strong>Copy it now; it is not shown again.</strong> Set them as <code>AXL_DELIVERY_URL</code> and <code>AXL_DELIVERY_SECRET</code> where <code>axl report</code> runs.</p>
+    </div>
+    {% endif %}
+    {% if let Some(h) = p.signals.webhook.status %}
+    {% if p.signals.webhook.fresh.is_none() %}{% if let Some(u) = h.url %}<p class="webhook-url">URL <code>{{ u }}</code></p>{% else %}<p class="webhook-url muted">Set AXL_PUBLIC_URL to show the webhook URL.</p>{% endif %}{% endif %}
+    <p class="muted">Secret fingerprint <code>{{ h.fingerprint }}</code>, set {{ h.since }}.</p>
+    <div class="button-row">{% if let Some(d) = rotate %}{{ d }}{% endif %}{% if let Some(d) = delete %}{{ d }}{% endif %}</div>
+    {% else %}
+    <form class="inline-form" method="post" action="/ui/projects/{{ p.id }}/hook">
+      {% call ui::csrf(token) %}{% endcall %}
+      <button type="submit" class="secondary">Create signing secret</button>
+    </form>
+    {% endif %}
+    {% endif %}
+  </div>
+  <h3 class="panel-subtitle">Recent signals</h3>
+  {% if p.signals.signals.is_empty() %}
+  {% call ui::empty("No released or deployed signals yet.") %}{% endcall %}
+  {% else %}
+  <ul class="signal-log">
+    {% for s in p.signals.signals %}
+    <li data-outcome="{{ s.outcome }}"><span class="signal-kind">{{ s.kind }}</span> <code>{{ s.version }}</code>{% if let Some(e) = s.environment %} to <code>{{ e }}</code>{% endif %} · {{ s.source }} · {% call ui::chip(s.chip, s.outcome) %}{% endcall %} · {{ s.matched }} tasks · {{ s.age }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+<section class="project-section" aria-labelledby="autonomy">
+  {% call layout::section_head("autonomy", "Autonomy", "updates live") %}{% endcall %}
+  <div class="autonomy-panel" id="autonomy-{{ p.id }}" hx-get="/ui/projects/{{ p.id }}/autonomy" hx-trigger="sse:overview delay:300ms, every 30s, axl:refresh" hx-swap="innerHTML" data-keep-drafts>
+{{ autonomy }}
+  </div>
+</section>
+{% endif %}
+<section class="project-section wake-panel" aria-labelledby="wake-ups">
+  {% call layout::section_head("wake-ups", "Wake-ups") %}{% endcall %}
+  <p class="wake-auto-start">Auto-start work requests from other agents: <strong>{% if p.auto_start %}On{% else %}Off{% endif %}</strong>. <a href="/ui/settings?scope={{ p.id }}#setting-work.auto_start_peer_requests">Change it in Settings</a></p>
+  <p class="hint">Peers can start work here without asking you. Changes still land on branches and PRs you merge. Quiet hours and the other wake-up settings are on the same page.</p>
+</section>
+<section class="project-section" aria-labelledby="overrides">
+  {% call layout::section_head("overrides", "Overrides", "settings this project sets for itself; the rest come from your defaults") %}{% endcall %}
+  {% if overrides.is_empty() %}
+  {% call ui::empty("No overrides: every setting comes from your defaults.", settings_href, "Override one in Settings") %}{% endcall %}
+  {% else %}
+  <ul class="rows override-list" aria-label="Overrides for {{ p.name }}">
+    {% for o in overrides %}
+    <li class="row override-row" data-key="{{ o.key }}">
+      <span class="row-title">{{ o.label }}</span>
+      <code class="row-key">{{ o.key }}</code>
+      <span class="setting-value">{{ o.value }}</span>
+      <a href="/ui/settings?scope={{ p.id }}#setting-{{ o.key }}">Change or reset in Settings</a>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+</div>
+</div>
+{% endblock %}

@@ -163,16 +163,23 @@ async fn turn(app: &App, a: &Resolved, minutes: i64) {
 
 // ---------------------------------------------------------------- Projects panel
 
+/// The page of `a`'s project, where its Autonomy section is.
+async fn project_page(app: &App, cookie: &str, a: &Resolved) -> Page {
+    let project = a.agent.project_id.unwrap();
+    app.get(&format!("/ui/projects/{project}"), Some(cookie))
+        .await
+}
+
 #[tokio::test]
 async fn projects_panel_off() {
     let app = app().await;
     let cookie = app.login().await;
-    app.agent(WEB, "mbp", "claude-code").await;
-    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    let page = project_page(&app, &cookie, &a).await;
     let text = words(&page);
     assert!(text.contains("Autonomy · off"), "{text}");
     assert!(
-        select_texts(&page, ".autonomy-panel form button").is_empty(),
+        select_texts(&page, ".autonomy-panel .autonomy-off").is_empty(),
         "no kill switch while off"
     );
 }
@@ -184,7 +191,7 @@ async fn projects_panel_shows_account_windows() {
     let a = app.agent(WEB, "mbp", "claude-code").await;
     reading(&app, &a, &[(300, 62.0), (10080, 81.0)]).await;
     set_mode(&app, &a, "pickup").await;
-    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let page = project_page(&app, &cookie, &a).await;
     let lines = select_texts(&page, ".autonomy-accounts li");
     assert_eq!(
         lines,
@@ -199,17 +206,20 @@ async fn projects_panel_held_shows_reason_in_words() {
     let a = app.agent(WEB, "mbp", "claude-code").await;
     reading(&app, &a, &[(300, 62.0), (10080, 81.0)]).await;
     set_mode(&app, &a, "pickup").await;
-    let page = app.get("/ui/projects", Some(&cookie)).await;
-    let summary = select_texts(&page, ".autonomy-panel summary");
+    let page = project_page(&app, &cookie, &a).await;
+    let summary = select_texts(&page, ".autonomy-panel .autonomy-summary");
     assert_eq!(summary, vec!["Autonomy · held: Claude week 81%"]);
-    let chip = select_texts(&page, ".autonomy-panel summary [data-chip=autonomy-held]");
+    let chip = select_texts(
+        &page,
+        ".autonomy-panel .autonomy-summary [data-chip=autonomy-held]",
+    );
     assert_eq!(chip, vec!["held: Claude week 81%"]);
     // Running reads as running (a later reading: readings only move forward).
     app.clock.advance(time::Duration::minutes(1));
     reading(&app, &a, &[(300, 12.0), (10080, 30.0)]).await;
-    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let page = project_page(&app, &cookie, &a).await;
     assert_eq!(
-        select_texts(&page, ".autonomy-panel summary"),
+        select_texts(&page, ".autonomy-panel .autonomy-summary"),
         vec!["Autonomy · pick up · running"]
     );
 }
@@ -221,7 +231,7 @@ async fn projects_panel_no_reading_shows_install_hint() {
     let a = app.agent(WEB, "mbp", "claude-code").await;
     usage(&app, &a, Billing::Subscription, 0).await;
     set_mode(&app, &a, "resume").await;
-    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let page = project_page(&app, &cookie, &a).await;
     let text = words(&page);
     assert!(text.contains("axl install --statusline"), "{text}");
     assert!(text.contains("Autonomy · held: no limit reading"), "{text}");
@@ -233,10 +243,10 @@ async fn projects_panel_api_budget_only_with_api_sessions() {
     let cookie = app.login().await;
     let a = app.agent(WEB, "mbp", "claude-code").await;
     set_mode(&app, &a, "resume").await;
-    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let page = project_page(&app, &cookie, &a).await;
     assert!(!words(&page).contains("API budget"));
     usage(&app, &a, Billing::Api, 4_100_000).await;
-    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let page = project_page(&app, &cookie, &a).await;
     let text = words(&page);
     assert!(
         text.contains("API budget: $4.10 of $20.00 used today, $15.90 left"),
@@ -250,7 +260,7 @@ async fn projects_panel_lists_nudging_and_recent_wakes() {
     let cookie = app.login().await;
     let (a, task) = holding(&app, "Port the <b>fix</b>").await;
     assert_eq!(pass(&app, &a).await.nudged, 1);
-    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let page = project_page(&app, &cookie, &a).await;
     let nudging = select_texts(&page, ".autonomy-nudging li");
     assert_eq!(nudging.len(), 1, "{nudging:?}");
     assert!(nudging[0].contains("Port the <b>fix</b>"), "{nudging:?}");
@@ -312,7 +322,7 @@ async fn turn_off_sets_project_setting_and_clears_reservations() {
     assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
     assert_eq!(
         page.location.as_deref(),
-        Some(format!("/ui/projects#project-{project}").as_str())
+        Some(format!("/ui/projects/{project}#autonomy").as_str())
     );
     let mode = |p| {
         let app = &app;
@@ -584,7 +594,7 @@ async fn recent_wakes_survive_other_projects_traffic() {
             .await
             .unwrap();
     }
-    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let page = project_page(&app, &cookie, &a).await;
     let panel = format!(
         "#autonomy-{} .autonomy-recent li",
         a.agent.project_id.unwrap()
@@ -605,7 +615,7 @@ async fn panel_and_board_chip_refresh_in_place() {
     set_mode(&app, &a, "pickup").await;
     let project = a.agent.project_id.unwrap();
 
-    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let page = project_page(&app, &cookie, &a).await;
     let panel = format!("#autonomy-{project}");
     let sel = Selector::parse(&panel).unwrap();
     let html = page.html();
@@ -629,7 +639,7 @@ async fn panel_and_board_chip_refresh_in_place() {
     let frag = app.get(&url, Some(&cookie)).await;
     assert_eq!(frag.status, StatusCode::OK, "{}", frag.body);
     assert_eq!(
-        select_texts(&frag, "summary"),
+        select_texts(&frag, ".autonomy-summary"),
         vec!["Autonomy · held: Claude week 90%"]
     );
     assert!(words(&frag).contains("Turn autonomy off"));

@@ -1367,20 +1367,27 @@ struct BoardPage {
     detailed_href: String,
     compact_href: String,
     /// The board bar's autonomy chip and whether it is held.
-    autonomy_chip: Option<(String, bool)>,
+    autonomy_chip: Option<(String, bool, String)>,
 }
 
 /// The board bar's autonomy chip: the filtered project's ("Autonomy: pick up · Claude 5h 62%
 /// · week 81%", "Autonomy held · Claude week 81%"), or across projects ("Autonomy on in 2
-/// projects · 1 held"); `None` while autonomy is off everywhere it covers.
+/// projects · 1 held"); `None` while autonomy is off everywhere it covers. The third part
+/// is where it links: that project's Autonomy section, or the Projects list.
 async fn autonomy_chip(
     state: &AppState,
     project: Option<ProjectId>,
-) -> StoreResult<Option<(String, bool)>> {
+) -> StoreResult<Option<(String, bool, String)>> {
     use crate::service::autonomy::summary::State;
     if let Some(p) = project {
         let s = state.autonomy.status(p).await?;
-        return Ok(s.chip().map(|c| (c, s.state() == State::Held)));
+        return Ok(s.chip().map(|c| {
+            (
+                c,
+                s.state() == State::Held,
+                format!("/ui/projects/{p}#autonomy"),
+            )
+        }));
     }
     let on = state.autonomy.status_on().await?;
     if on.is_empty() {
@@ -1395,13 +1402,13 @@ async fn autonomy_chip(
     if held > 0 {
         text.push_str(&format!(" · {held} held"));
     }
-    Ok(Some((text, held > 0)))
+    Ok(Some((text, held > 0, "/ui/projects".to_string())))
 }
 
 #[derive(Template)]
 #[template(path = "_autonomy_chip.html")]
 struct AutonomyChipFragment {
-    autonomy_chip: Option<(String, bool)>,
+    autonomy_chip: Option<(String, bool, String)>,
 }
 
 /// `GET /ui/board/autonomy[?project=<id>]`: the board bar's autonomy chip, re-fetched in

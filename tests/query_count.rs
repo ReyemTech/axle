@@ -404,6 +404,14 @@ async fn store_calls_per_route() {
     let activity = board.ui("/ui/activity").await;
     let activity_all = board.ui("/ui/activity?view=all").await;
     let finished = board.ui("/ui/activity?view=finished").await;
+    // UI rework 5/6: Projects, a project's page and Settings.
+    let some_project = board.agents[0].agent.project_id.unwrap();
+    let projects = board.ui("/ui/projects").await;
+    let project_page = board.ui(&format!("/ui/projects/{some_project}")).await;
+    let settings = board.ui("/ui/settings").await;
+    let settings_project = board
+        .ui(&format!("/ui/settings?scope={some_project}"))
+        .await;
 
     // UI rework 2/6b: the boosted board, the shared top bar counts and the item actions.
     let (cookie, csrf) = board.session().await;
@@ -442,6 +450,33 @@ async fn store_calls_per_route() {
     let (finished_boosted, _) = board
         .in_session("GET", "/ui/activity?view=finished", &cookie, &boosted, None)
         .await;
+    // UI rework 5/6, boosted, and a setting saved in place (the row and its Undo toast).
+    let (projects_boosted, _) = board
+        .in_session("GET", "/ui/projects", &cookie, &boosted, None)
+        .await;
+    let (project_boosted, _) = board
+        .in_session(
+            "GET",
+            &format!("/ui/projects/{some_project}"),
+            &cookie,
+            &boosted,
+            None,
+        )
+        .await;
+    let (settings_boosted, _) = board
+        .in_session("GET", "/ui/settings", &cookie, &boosted, None)
+        .await;
+    let save_form = serde_urlencoded::to_string([
+        ("csrf", csrf.as_str()),
+        ("scope", "user"),
+        ("key", "ui.board_column_cap"),
+        ("ui.board_column_cap:value", "20"),
+    ])
+    .unwrap();
+    let (setting_saved, saved_body) = board
+        .in_session("POST", "/ui/settings/set", &cookie, &item, Some(save_form))
+        .await;
+    assert!(saved_body.contains("toast-undo"), "{saved_body}");
     let (_, needs_html) = board
         .in_session("GET", "/ui/needs", &cookie, &[], None)
         .await;
@@ -570,6 +605,14 @@ async fn store_calls_per_route() {
         ("GET /ui/activity", &activity),
         ("GET /ui/activity?view=all", &activity_all),
         ("GET /ui/activity finished", &finished),
+        ("GET /ui/projects", &projects),
+        ("GET /ui/projects/{id}", &project_page),
+        ("GET /ui/settings", &settings),
+        ("GET /ui/settings?scope=", &settings_project),
+        ("GET /ui/projects (boosted)", &projects_boosted),
+        ("GET /ui/projects/{id} (b.)", &project_boosted),
+        ("GET /ui/settings (boosted)", &settings_boosted),
+        ("POST /ui/settings/set (htmx)", &setting_saved),
         ("GET /ui/ (home, boosted)", &home_boosted),
         ("GET /ui/home/attention", &home_attention),
         ("GET /ui/home/panel", &home_panel),
@@ -625,6 +668,21 @@ async fn store_calls_per_route() {
     budget("activity, boosted", &activity_boosted, 5);
     budget("activity finished, boosted", &finished_boosted, 2);
     budget("board", &board_page, 56);
+    // Projects: one read each for the projects, deliveries, settings and webhook health,
+    // the task lists by state Home reads too, and the top bar; nothing per project.
+    budget("projects", &projects, 30);
+    budget("projects, boosted", &projects_boosted, 10);
+    // A project's page: its delivery, webhook, signals, autonomy status and recent wakes.
+    budget("project page", &project_page, 36);
+    budget("project page, boosted", &project_boosted, 14);
+    // Settings: every scope's rows in one read and the projects (both cached for 30 s),
+    // and the top bar.
+    budget("settings", &settings, 19);
+    budget("settings, a project", &settings_project, 19);
+    budget("settings, boosted", &settings_boosted, 2);
+    // A save in place: the scope's rows before, the write, its outbox row; the row it
+    // answers with reads the (just cleared, then cached) settings once.
+    budget("setting saved in place", &setting_saved, 4);
     budget("needs", &needs, 20);
     budget("task page", &task, 46);
     budget("heartbeat", &heartbeat, 4);

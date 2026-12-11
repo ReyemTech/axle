@@ -1,0 +1,434 @@
+//! Projects (UI rework 5/6): the list with each project's state, the detail page with its
+//! sections, the dialogs for short acts (with and without script), deep links, and the
+//! adopt notice ("Move tasks and history to it") on both pages.
+
+use super::*;
+
+const WEB: &str = "github.com/acme/web-app";
+
+fn detail(id: impl std::fmt::Display) -> String {
+    format!("/ui/projects/{id}")
+}
+
+#[tokio::test]
+async fn the_list_gives_each_project_its_state_and_opens_its_page() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent(WEB, "mac", "codex").await;
+    app.task(&infra, "Rotate the certs", None).await;
+    let claimed = app.task(&infra, "Patch the kernel", None).await;
+    app.claim(&infra, claimed.id).await;
+    let id = infra.agent.project_id.unwrap();
+    let project = app.state.store.get_project(id).await.unwrap().unwrap();
+    app.state
+        .delivery
+        .set_stages(
+            &project,
+            vec![
+                axle::domain::DeliveryStage::InPr,
+                axle::domain::DeliveryStage::Merged,
+            ],
+        )
+        .await
+        .unwrap();
+
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let row = format!("#project-{id}");
+    // The name opens the page; so does the labelled Open link at the end of the row.
+    assert_eq!(
+        page.attrs(&format!("{row} a.row-title"), "href"),
+        [detail(id)]
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{row} a.row-open")),
+        ["Open acme/platform-infra →"]
+    );
+    // Tasks by state, each a word with its glyph and a link to the board.
+    let counts = select_texts(&page, &format!("{row} .project-count"));
+    assert!(counts.contains(&"open 1".to_string()), "{counts:?}");
+    assert!(counts.contains(&"claimed 1".to_string()), "{counts:?}");
+    assert!(counts.contains(&"blocked 0".to_string()), "{counts:?}");
+    assert_eq!(
+        page.attrs(&format!("{row} .project-count[data-count=open]"), "href"),
+        [format!("/ui/board?project={id}&expand=open")]
+    );
+    let facts = select_texts(&page, &format!("{row} .project-fact"));
+    assert_eq!(facts.len(), 4, "{facts:?}");
+    assert_eq!(facts[0], "Stages: In PR · Merged");
+    assert_eq!(facts[1], "Autonomy: off");
+    assert!(facts[2].starts_with("Delivery: "), "{facts:?}");
+    assert_eq!(facts[3], "Auto-start peer requests: off");
+    let web_row = format!("#project-{}", web.agent.project_id.unwrap());
+    assert_eq!(
+        select_texts(&page, &format!("{web_row} [data-fact=stages]")),
+        ["Stages: off"]
+    );
+    // No disclosures on the list: the forms live on each project's page.
+    assert!(select_texts(&page, "details:not(.more):not(.key)").is_empty());
+    assert!(select_texts(&page, ".delivery-stages, .autonomy-panel").is_empty());
+}
+
+#[tokio::test]
+async fn search_narrows_the_list_with_and_without_script() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    app.agent(WEB, "mac", "codex").await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    // With script the box filters the list in place by each row's data-search ...
+    assert_eq!(
+        page.attrs("input#projects-q", "data-filter-list"),
+        ["project-list"]
+    );
+    let searchable = page.attrs("#project-list > li", "data-search");
+    assert_eq!(searchable.len(), 2);
+    assert!(
+        searchable.iter().any(|s| s.contains(INFRA)),
+        "{searchable:?}"
+    );
+    // ... and without it the form asks the server (`?q=`).
+    let narrowed = app.get("/ui/projects?q=INFRA", Some(&cookie)).await;
+    assert_eq!(
+        narrowed.attrs("#project-list > li", "id"),
+        [format!("project-{}", infra.agent.project_id.unwrap())]
+    );
+    assert_eq!(select_texts(&narrowed, ".list-search a"), ["Show all 2"]);
+    let none = app
+        .get("/ui/projects?q=nothing-like-it", Some(&cookie))
+        .await;
+    assert!(select_texts(&none, "#project-list > li").is_empty());
+    let empty = Selector::parse("[data-filter-empty=project-list]").unwrap();
+    let html = none.html();
+    let empty = html.select(&empty).next().unwrap();
+    assert_eq!(empty.value().attr("hidden"), None, "says nothing matched");
+    assert!(
+        empty
+            .text()
+            .collect::<String>()
+            .contains("No project matches \"nothing-like-it\"")
+    );
+}
+
+#[tokio::test]
+async fn the_page_has_every_section_and_links_out() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let page = app.get(&detail(id), Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(select_texts(&page, "h1"), ["acme/platform-infra"]);
+    assert_eq!(
+        page.attrs("nav.page-index a", "href"),
+        [
+            "#summary",
+            "#delivery",
+            "#webhook",
+            "#autonomy",
+            "#wake-ups",
+            "#overrides"
+        ]
+    );
+    for section in [
+        "summary",
+        "delivery",
+        "webhook",
+        "autonomy",
+        "wake-ups",
+        "overrides",
+    ] {
+        assert_eq!(
+            select_texts(&page, &format!("h2#{section}")).len(),
+            1,
+            "{section}"
+        );
+    }
+    assert_eq!(
+        page.attrs(".project-actions a", "href"),
+        [
+            format!("/ui/board?project={id}"),
+            format!("/ui/settings?scope={id}")
+        ]
+    );
+    assert_eq!(
+        select_texts(&page, ".project-actions a"),
+        ["Open board", "Settings for acme/platform-infra"]
+    );
+    // The Autonomy section refreshes itself, and waits while a dialog in it is open.
+    let panel = format!("#autonomy-{id}");
+    assert_eq!(
+        page.attrs(&panel, "hx-get"),
+        [format!("/ui/projects/{id}/autonomy")]
+    );
+    assert!(page.attrs(&panel, "hx-trigger")[0].contains("axl:refresh"));
+    assert_eq!(page.attrs(&panel, "data-keep-drafts").len(), 1);
+    // No disclosures: only the no-script fallbacks of the dialogs, inside <noscript>.
+    assert!(select_texts(&page, "details:not(.more):not(.key)").is_empty());
+    for bad in [
+        "/ui/projects/nope",
+        "/ui/projects/0190b5a0-0000-7000-8000-000000000001",
+    ] {
+        assert_eq!(
+            app.get(bad, Some(&cookie)).await.status,
+            StatusCode::NOT_FOUND,
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rename_is_a_dialog_that_works_without_script() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let page = app.get(&detail(id), Some(&cookie)).await;
+    let dialog = format!("rename-{id}");
+    // With script: a labelled opener and a native <dialog> naming the consequence.
+    assert_eq!(
+        select_texts(&page, &format!("button[data-dialog-open={dialog}]")),
+        ["Rename…"]
+    );
+    let form_sel = format!("dialog#{dialog} form");
+    assert_eq!(
+        page.attrs(&form_sel, "action"),
+        [format!("/ui/projects/{id}/rename")]
+    );
+    assert_eq!(
+        input_value(&page, &format!("{form_sel} input[name=display_name]")),
+        "acme/platform-infra"
+    );
+    assert_eq!(
+        select_texts(&page, &format!("dialog#{dialog} label")),
+        ["Display name"]
+    );
+    assert!(
+        select_texts(&page, &format!("dialog#{dialog} .dialog-consequence"))[0]
+            .contains("The key (github.com/acme/platform-infra) stays as it is.")
+    );
+    // Without script: the same form in a disclosure (inside <noscript>).
+    assert!(page.body.contains(&format!(
+        "<label for=\"{dialog}-fallback\">Display name</label>"
+    )));
+    // Either way it posts the name and comes back to the page.
+    let body = form(
+        &csrf,
+        &[("back", &detail(id)), ("display_name", "Infra as Code")],
+    );
+    let r = app
+        .post_form(&format!("/ui/projects/{id}/rename"), Some(&cookie), &body)
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location, Some(detail(id)));
+    let page = app.get(&detail(id), Some(&cookie)).await;
+    assert_eq!(select_texts(&page, "h1"), ["Infra as Code"]);
+    // A back URL off the Projects pages is ignored.
+    let body = form(&csrf, &[("back", "//evil.example/"), ("display_name", "x")]);
+    let r = app
+        .post_form(&format!("/ui/projects/{id}/rename"), Some(&cookie), &body)
+        .await;
+    assert_eq!(r.location.as_deref(), Some("/ui/projects"));
+}
+
+#[tokio::test]
+async fn autonomy_off_is_a_dialog_in_the_live_section() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    axle::service::settings::set(
+        &*app.state.store,
+        app.state.clock.now(),
+        axle::settings::SettingScope::Project(id),
+        "work.autonomy",
+        &serde_json::json!("pickup"),
+    )
+    .await
+    .unwrap();
+    let page = app.get(&detail(id), Some(&cookie)).await;
+    let dialog = format!("autonomy-off-{id}");
+    assert_eq!(
+        select_texts(&page, &format!("button[data-dialog-open={dialog}]")),
+        ["Turn autonomy off…"]
+    );
+    assert_eq!(
+        page.attrs(&format!("dialog#{dialog} form"), "action"),
+        [format!("/ui/projects/{id}/autonomy/off")]
+    );
+    // The live fragment carries the same dialog.
+    let frag = app
+        .get(&format!("/ui/projects/{id}/autonomy"), Some(&cookie))
+        .await;
+    assert_eq!(
+        frag.attrs(&format!("dialog#{dialog} form"), "action"),
+        [format!("/ui/projects/{id}/autonomy/off")]
+    );
+}
+
+#[tokio::test]
+async fn deleting_the_webhook_returns_to_its_section() {
+    let app = app_with(|c| {
+        // Any 32 bytes, base64.
+        c.secret_key = Some(
+            axle::delivery::seal::SecretKey::from_base64(
+                "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            )
+            .unwrap(),
+        );
+        c.public_url = Some("https://axle.example.com".into());
+    })
+    .await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let made = app
+        .post_form(
+            &format!("/ui/projects/{id}/hook"),
+            Some(&cookie),
+            &form(&csrf, &[]),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+    // The secret is shown on the project's page, once.
+    assert_eq!(select_texts(&made, "h1"), ["acme/platform-infra"]);
+    assert_eq!(select_texts(&made, ".webhook-secret code").len(), 1);
+    let gone = app
+        .post_form(
+            &format!("/ui/projects/{id}/hook/delete"),
+            Some(&cookie),
+            &form(&csrf, &[]),
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::SEE_OTHER);
+    assert_eq!(gone.location, Some(format!("{}#webhook", detail(id))));
+}
+
+#[tokio::test]
+async fn overrides_list_what_the_project_sets() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let page = app.get(&detail(id), Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "nav.page-index a[href=\"#overrides\"] .count"),
+        ["0"]
+    );
+    assert!(
+        page.text()
+            .contains("No overrides: every setting comes from your defaults.")
+    );
+    axle::service::settings::set(
+        &*app.state.store,
+        app.state.clock.now(),
+        axle::settings::SettingScope::Project(id),
+        "ui.board_column_cap",
+        &serde_json::json!(6),
+    )
+    .await
+    .unwrap();
+    let page = app.get(&detail(id), Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, ".override-row .setting-value"),
+        ["6 cards"]
+    );
+    assert_eq!(
+        page.attrs(".override-row a", "href"),
+        [format!(
+            "/ui/settings?scope={id}#setting-ui.board_column_cap"
+        )]
+    );
+}
+
+/// The hard requirement: a local project whose folder found its git remote offers "Move
+/// tasks and history to it" on the list and on its page, and the button posts the move.
+#[tokio::test]
+async fn move_tasks_and_history_renders_on_both_pages_and_posts() {
+    const FOLDER: &str = "a1b2c3d4e5f60718";
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let existing = app
+        .agent_in("github.com/reyemtech/iac", None, "macmini", "claude-code")
+        .await;
+    let local = app
+        .agent_in(
+            "local/macmini/iac-axl-0bd1e5b7",
+            Some(FOLDER),
+            "macmini",
+            "codex",
+        )
+        .await;
+    app.task(&local, "drain the old node pool", None).await;
+    let id = local.agent.project_id.unwrap();
+    app.agent_in("github.com/reyemtech/iac", Some(FOLDER), "macmini", "codex")
+        .await;
+
+    let action = format!("/ui/projects/{id}/adopt");
+    for path in ["/ui/projects".to_string(), detail(id)] {
+        let page = app.get(&path, Some(&cookie)).await;
+        let form_sel = format!(".adopt form[action=\"{action}\"]");
+        assert_eq!(
+            select_texts(&page, &format!("{form_sel} button[type=submit]")),
+            ["Move tasks and history to it"],
+            "{path}"
+        );
+        assert_eq!(
+            page.attrs(&format!("{form_sel} input[name=csrf]"), "value"),
+            std::slice::from_ref(&csrf),
+            "{path}"
+        );
+        let notice = select_texts(&page, ".adopt").join(" ");
+        assert!(
+            notice.contains("that project already exists; this one merges into it"),
+            "{notice}"
+        );
+    }
+    let r = app
+        .post_form(&action, Some(&cookie), &form(&csrf, &[]))
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let survivor = existing.agent.project_id.unwrap();
+    assert_eq!(r.location, Some(detail(survivor)));
+    let page = app.get(&detail(survivor), Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(select_texts(&page, ".adopt").is_empty());
+    let board = app.get("/ui/board", Some(&cookie)).await.text();
+    assert!(board.contains("drain the old node pool"), "{board}");
+}
+
+#[tokio::test]
+async fn deep_links_name_the_project_section() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    // The kill switch returns to the Autonomy section.
+    let r = app
+        .post_form(
+            &format!("/ui/projects/{id}/autonomy/off"),
+            Some(&cookie),
+            &form(&csrf, &[]),
+        )
+        .await;
+    assert_eq!(r.location, Some(format!("{}#autonomy", detail(id))));
+    // Settings links to the project's Delivery, and the old row anchors still land on a
+    // row that links to the page (app.js follows them there).
+    let settings = app
+        .get(&format!("/ui/settings?scope={id}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        settings.attrs("a.settings-stages-link", "href"),
+        [format!("{}#delivery", detail(id))]
+    );
+    let list = app.get("/ui/projects", Some(&cookie)).await;
+    assert_eq!(
+        list.attrs(&format!("li#project-{id} a.row-open"), "href"),
+        [detail(id)]
+    );
+}

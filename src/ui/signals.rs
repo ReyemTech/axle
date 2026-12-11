@@ -117,6 +117,8 @@ pub struct SignalRow {
     pub environment: Option<String>,
     pub source: &'static str,
     pub outcome: &'static str,
+    /// `signal-<outcome>`, the chip's kind.
+    pub chip: String,
     pub matched: u32,
     pub age: String,
 }
@@ -185,6 +187,7 @@ fn signal_row(s: &DeliverySignal, now: OffsetDateTime) -> SignalRow {
         environment: s.environment.clone(),
         source: s.source.as_str(),
         outcome: s.outcome.as_str(),
+        chip: format!("signal-{}", s.outcome.as_str()),
         matched: s.matched,
         age: ago(now, s.received_at),
     }
@@ -366,7 +369,7 @@ async fn project_of(state: &AppState, id: &str) -> UiResult<Project> {
         .ok_or(UiError::NotFound("No such project."))
 }
 
-/// The Projects page with a just-made secret on it; never cached.
+/// The project's page with a just-made secret on it; never cached.
 async fn with_secret(
     state: AppState,
     session: SessionCtx,
@@ -386,7 +389,7 @@ async fn with_secret(
         url,
         secret,
     };
-    let mut res = super::admin::render_projects(&state, &session, Some(&fresh)).await?;
+    let mut res = super::projects::render_detail(&state, &session, project, Some(&fresh)).await?;
     res.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
@@ -428,7 +431,10 @@ pub async fn delete_hook(
 ) -> UiResult<Response> {
     let project = project_of(&state, &id).await?;
     match state.delivery.delete_hook(&project).await {
-        Ok(_) => Ok(axum::response::Redirect::to("/ui/projects").into_response()),
+        Ok(_) => Ok(
+            axum::response::Redirect::to(&format!("/ui/projects/{}#webhook", project.id))
+                .into_response(),
+        ),
         Err(e @ DeliveryError::NoSecretKey) => Ok(bad(e.to_string())),
         Err(e) => Err(UiError::Internal(e.to_string())),
     }

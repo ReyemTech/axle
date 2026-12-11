@@ -1,0 +1,5 @@
+{#- The toast after a setting saved in place (src/ui/settings.rs, SettingToast), appended to
+    the shell's toast region out of band. Undo writes the scope's previous value back. -#}
+{% import "components/ui.html" as ui %}
+<div hx-swap-oob="beforeend:#toasts"><div class="toast setting-toast" data-tone="ok" role="status" data-setting-toast>{{ text }}{% if undo %}
+  <form class="toast-undo" method="post" action="/ui/settings/undo" hx-post="/ui/settings/undo" hx-swap="none">{% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="scope" value="{{ scope }}"><input type="hidden" name="key" value="{{ key }}"><input type="hidden" name="previous" value="{{ previous }}"><button type="submit" class="link">Undo</button></form>{% endif %}</div></div>

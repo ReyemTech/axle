@@ -4,68 +4,47 @@
 {% block title %}Settings{% endblock %}
 {% block content %}
 {% call layout::page_head("Settings") %}
-  <p class="muted">Your defaults apply everywhere. A project can override most of them for that project; anything it does not set is inherited. Changes take effect on the next page load. Agents can read these settings but never change them.</p>
+  <p class="muted">Your defaults apply everywhere; a project can override most of them for itself, and inherits the rest. A change saves as soon as you make it, takes effect at once, and can be undone from the note that confirms it. Agents read these settings but never change them.</p>
 {% endcall %}
-<form class="settings-scope-picker" method="get" action="/ui/settings">
-  {{ scope_picker }}
-  <button class="secondary" type="submit">Show</button>
-</form>
-{% if let Some(name) = project %}<p class="settings-scope">Overrides for <strong>{{ name }}</strong>. Reset a value to inherit it from your defaults again.</p>
-<p class="settings-scope">Delivery stages (In PR, Merged, Released, Deployed) are set per project on the Projects page: <a class="settings-stages-link" href="/ui/projects#project-{{ scope }}">Delivery stages for {{ name }}</a>.</p>{% endif %}
-<ul class="rows settings">
-{% for r in rows %}
-  <li class="row setting" id="setting-{{ r.key }}" data-source="{{ r.source_kind }}" data-nav tabindex="-1">
-    <div class="setting-main">
-      <span class="row-title">{{ r.label }}</span>
-      <code class="row-key">{{ r.key }}</code>
-      <p class="setting-help">{{ r.help }}</p>
-      {% if r.later %}<p class="setting-later">Stored now; takes effect in a later release.</p>{% endif %}
-    </div>
-    <div class="setting-state">
-      <span class="setting-value">{{ r.value }}</span>
-      <span class="setting-source">{{ r.source }}</span>
-    </div>
-    {% if let Some(token) = shell.csrf %}
-    <div class="setting-actions">
-      {% if r.editable %}
-      <form class="setting-form" method="post" action="/ui/settings/set"{% if r.key == "ui.theme" %} hx-boost="false"{% endif %}>
-        {% call ui::csrf(token) %}{% endcall %}
-        <input type="hidden" name="scope" value="{{ scope }}">
-        <input type="hidden" name="key" value="{{ r.key }}">
-        {% for f in r.fields %}
-        {% if f.control == "check" %}
-        <label class="check"><input type="checkbox" name="{{ f.name }}" value="{{ f.value }}"{% if f.checked %} checked{% endif %}> {{ f.label }}</label>
-        {% else %}
-        <span class="field">
-          <label for="{{ r.key }}-{{ f.name }}">{{ f.label }}</label>
-          {% if f.control == "select" %}
-          <select id="{{ r.key }}-{{ f.name }}" name="{{ f.name }}">
-            {% for o in f.options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
-          </select>
-          {% else if f.control == "number" %}
-          <input id="{{ r.key }}-{{ f.name }}" type="number" name="{{ f.name }}" value="{{ f.value }}" min="{{ f.min }}" max="{{ f.max }}" step="1" required>
-          {% else %}
-          <input id="{{ r.key }}-{{ f.name }}" type="text" name="{{ f.name }}" value="{{ f.value }}" placeholder="{{ f.placeholder }}">
-          {% endif %}
-        </span>
-        {% endif %}
-        {% endfor %}
-        <button type="submit" class="secondary">Save {{ r.label|lower }}</button>
-      </form>
-      {% if r.overridden %}
-      <form method="post" action="/ui/settings/reset"{% if r.key == "ui.theme" %} hx-boost="false"{% endif %}>
-        {% call ui::csrf(token) %}{% endcall %}
-        <input type="hidden" name="scope" value="{{ scope }}">
-        <input type="hidden" name="key" value="{{ r.key }}">
-        <button type="submit" class="link">{{ r.reset_label }}</button>
-      </form>
-      {% endif %}
-      {% else %}
-      <a class="setting-defaults-link" href="/ui/settings#setting-{{ r.key }}">Change in your defaults</a>
-      {% endif %}
-    </div>
-    {% endif %}
-  </li>
-{% endfor %}
-</ul>
+<div class="settings-bar">
+  <form class="settings-scope-picker" method="get" action="/ui/settings">
+    {{ scope_picker }}
+    <button class="secondary" type="submit" data-nojs-only>Show</button>
+  </form>
+  <form class="list-search" method="get" action="/ui/settings" role="search">
+    <input type="hidden" name="scope" value="{{ scope }}">
+    <label for="settings-q">Search settings</label>
+    <input id="settings-q" type="search" name="q" value="{{ q }}" placeholder="Label, key or help" autocomplete="off" data-filter-list="settings-list">
+    <button type="submit" class="secondary" data-nojs-only>Search</button>
+    {% if !q.is_empty() %}<a href="/ui/settings?scope={{ scope }}">Show all {{ total }}</a>{% endif %}
+  </form>
+</div>
+<p class="settings-scope">{{ scope_line }}</p>
+{% if let Some((id, name)) = project %}<p class="settings-scope">Delivery stages (In PR, Merged, Released, Deployed) are set on the project's page: <a class="settings-stages-link" href="/ui/projects/{{ id }}#delivery">Delivery stages for {{ name }}</a>.</p>{% endif %}
+<div class="settings-layout">
+<nav class="page-index" aria-label="Sections">
+  <p class="page-index-title">Sections</p>
+  <ul>
+    {% for s in sections %}<li data-filter-group-link="{{ s.anchor }}"{% if s.rows.is_empty() %} hidden{% endif %}><a href="#{{ s.anchor }}">{{ s.title }} <span class="count">{{ s.rows.len() }}</span></a></li>{% endfor %}
+  </ul>
+</nav>
+<div id="settings-list" class="settings-sections">
+  <p class="filter-empty" data-filter-empty="settings-list"{% if self.any_rows() %} hidden{% endif %}>No setting matches "<span data-filter-query>{{ q }}</span>". Try a word from its key, such as "review", "quiet" or "autonomy".</p>
+  {% for s in sections %}
+  <div data-filter-group="{{ s.anchor }}"{% if s.rows.is_empty() %} hidden{% endif %}>
+  {% call layout::settings_section(s.anchor, s.title, s.rows.len()) %}
+    <form method="post" action="/ui/settings/section" class="settings-form" data-save-on-change>
+      {% if let Some(token) = shell.csrf %}{% call ui::csrf(token) %}{% endcall %}{% endif %}
+      <input type="hidden" name="scope" value="{{ scope }}">
+      <input type="hidden" name="section" value="{{ s.id }}">
+      <ul class="rows settings">
+      {% for r in s.rows %}{{ r }}{% endfor %}
+      </ul>
+      <div class="button-row" data-nojs-only><button type="submit">Save {{ s.title|lower }}</button></div>
+    </form>
+  {% endcall %}
+  </div>
+  {% endfor %}
+</div>
+</div>
 {% endblock %}

@@ -42,6 +42,7 @@ struct Gallery {
     table_empty: DataTable,
     confirm: ConfirmDialog,
     confirm_danger: ConfirmDialog,
+    confirm_input: ConfirmDialog,
     composer: Composer,
     composer_quick: Composer,
 }
@@ -165,6 +166,16 @@ pub async fn gallery(
             &token,
         )
         .danger(),
+        confirm_input: ConfirmDialog::new(
+            "gallery-rename",
+            "Rename…",
+            "Rename acme/web-app",
+            "People and agents see the new name everywhere. The key stays as it is.",
+            "/ui/components",
+            "Rename",
+            &token,
+        )
+        .input("display_name", "Display name", "acme/web-app", 80),
         composer: Composer::new(
             "gallery-post",
             "/ui/components",

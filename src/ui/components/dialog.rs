@@ -25,6 +25,16 @@ pub struct ConfirmDialog {
     fields: Vec<(&'static str, String)>,
     /// Submit as a full page load, not a boosted one (the act changes the top bar).
     reload: bool,
+    /// A labelled text field the act needs (Rename's new name).
+    input: Option<DialogInput>,
+}
+
+/// A text field inside a dialog's form.
+struct DialogInput {
+    name: &'static str,
+    label: &'static str,
+    value: String,
+    maxlength: usize,
 }
 
 impl ConfirmDialog {
@@ -48,12 +58,30 @@ impl ConfirmDialog {
             token: token.to_string(),
             fields: Vec::new(),
             reload: false,
+            input: None,
         }
     }
 
     /// Sends the hidden field `name=value` with the confirm.
     pub fn field(mut self, name: &'static str, value: impl ToString) -> Self {
         self.fields.push((name, value.to_string()));
+        self
+    }
+
+    /// Asks for a required text value in the form (`name`, shown as `label`, prefilled).
+    pub fn input(
+        mut self,
+        name: &'static str,
+        label: &'static str,
+        value: impl ToString,
+        maxlength: usize,
+    ) -> Self {
+        self.input = Some(DialogInput {
+            name,
+            label,
+            value: value.to_string(),
+            maxlength,
+        });
         self
     }
 
