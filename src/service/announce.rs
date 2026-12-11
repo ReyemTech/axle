@@ -140,6 +140,10 @@ impl Notifier {
             }
             match wake.announce_new_task(&u.task, None).await {
                 Ok(announced) if !announced.reached() && u.task.sanctioned => {
+                    // Not a bypass of `work.wake_on_new_task`: that setting governs the
+                    // fan-out of unsanctioned work. A sanctioned open task is the queue's
+                    // (`Store::list_queued`), which `place_queued` routes on every tick and
+                    // idle report whatever the setting; this only does it now, visibly.
                     if let Err(e) = wake.route_queued(&u.task, WakeTrigger::Queue).await {
                         eprintln!("axl: failed to route unblocked task {}: {e}", u.task.id);
                     }
