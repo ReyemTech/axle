@@ -21,6 +21,10 @@ pub struct ConfirmDialog {
     /// Destructive: the danger button style on the opener and the verb.
     danger: bool,
     token: String,
+    /// Hidden form fields sent with the confirm (`name`, `value`).
+    fields: Vec<(&'static str, String)>,
+    /// Submit as a full page load, not a boosted one (the act changes the top bar).
+    reload: bool,
 }
 
 impl ConfirmDialog {
@@ -42,7 +46,21 @@ impl ConfirmDialog {
             verb,
             danger: false,
             token: token.to_string(),
+            fields: Vec::new(),
+            reload: false,
         }
+    }
+
+    /// Sends the hidden field `name=value` with the confirm.
+    pub fn field(mut self, name: &'static str, value: impl ToString) -> Self {
+        self.fields.push((name, value.to_string()));
+        self
+    }
+
+    /// Submits as a full page load, so a kept top bar shows the change.
+    pub fn reload(mut self) -> Self {
+        self.reload = true;
+        self
     }
 
     /// A destructive act: the danger button style.

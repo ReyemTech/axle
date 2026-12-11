@@ -680,8 +680,9 @@ fn time_rows(
 pub async fn usage_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
-    Query(q): Query<UsageQuery>,
+    Query(mut q): Query<UsageQuery>,
 ) -> UiResult<Response> {
+    q.project = super::nav::scoped_project(&state, &session, q.project.take()).await?;
     let now = state.clock.now();
     let range = Range::parse(&q);
     let span = span(range, &q, now)?;
@@ -792,6 +793,7 @@ pub async fn usage_page(
     ]
     .into_iter()
     .filter_map(|(k, v)| given(v).map(|v| (k, v.to_string())))
+    .chain(super::nav::explicit_all(q.project.as_deref()).then(|| ("project", String::new())))
     .collect();
     rows.retain(|r| r.requests > 0);
     sort_rows(&mut rows);

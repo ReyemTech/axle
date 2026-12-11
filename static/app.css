@@ -291,7 +291,7 @@ kbd {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 20px;
+  gap: 6px 14px;
   padding: 0 16px;
   min-height: 44px;
   background: var(--bar);
@@ -325,6 +325,7 @@ kbd {
 .tabs { display: flex; flex-wrap: wrap; align-self: stretch; }
 .tabs a {
   display: flex;
+  white-space: nowrap;
   align-items: center;
   padding: 0 10px;
   color: var(--bar-muted);
@@ -338,9 +339,9 @@ kbd {
 /* The Needs you tab's count: what waits on the human, in the amber of the pulse item. */
 .tab-count { margin-left: 5px; font-weight: 700; color: var(--sig-amber); font-variant-numeric: tabular-nums; }
 .topbar .search {
-  flex: 1 1 160px;
+  flex: 1 1 120px;
   min-width: 0;
-  max-width: 320px;
+  max-width: 220px;
   height: 28px;
   padding: 0 10px;
   border: 1px solid var(--bar-rule);
@@ -362,7 +363,53 @@ a.pulse-item:hover { color: var(--bar-text); }
 .topbar .aspect[data-aspect="blocked"] { border-color: var(--sig-red); }
 .topbar .aspect[data-aspect="plan-submitted"] { border-color: var(--sig-amber); }
 .pulse-item[href="/ui/needs"].is-alert { color: var(--sig-amber); font-weight: 600; }
-.logout, .wake-pause { margin: 0; }
+.logout { margin: 0; }
+/* The project scope (TopBar): one picker for every page; Set scope is the no-script button. */
+.topbar .scope { display: flex; align-items: center; gap: 6px; margin: 0; }
+.topbar .scope .picker {
+  height: 28px; max-width: 180px; padding: 0 6px;
+  border: 1px solid var(--bar-rule); border-radius: var(--radius);
+  background: var(--bar-field); color: var(--bar-text); font: inherit; font-size: 13px;
+}
+.js .topbar .scope-set { display: none; }
+/* More: a native disclosure holding Insights, Admin and Log out. */
+.tabs .more { position: relative; display: flex; align-items: stretch; }
+.tabs .more > summary {
+  display: flex; align-items: center; gap: 4px; padding: 0 10px; cursor: pointer;
+  list-style: none; color: var(--bar-muted);
+  border-bottom: 2px solid transparent; border-top: 2px solid transparent; white-space: nowrap;
+}
+.tabs .more > summary::-webkit-details-marker { display: none; }
+.tabs .more > summary:hover, .tabs .more[open] > summary { color: var(--bar-text); }
+.tabs .more > summary[data-current] { color: var(--bar-text); border-bottom-color: var(--bar-text); font-weight: 600; }
+.tabs .more > summary:focus-visible { outline-offset: -2px; }
+.tabs .more .caret { width: 0; height: 0; border: 4px solid transparent; border-top-color: currentColor; margin-top: 4px; }
+.more-menu {
+  position: absolute; top: 100%; left: 0; z-index: 8; min-width: 200px; padding: 6px 0;
+  background: var(--card); color: var(--text); border: 1px solid var(--rule-strong); border-radius: 6px;
+}
+.more-menu ul { list-style: none; margin: 0 0 4px; padding: 0; }
+.more-group { margin: 6px 0 2px; padding: 0 12px; font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.tabs .more-menu a { display: block; padding: 5px 12px 5px 20px; border: 0; color: var(--text); }
+.tabs .more-menu a:hover { background: var(--surface-2); }
+.tabs .more-menu a[aria-current="page"] { font-weight: 600; box-shadow: inset 2px 0 0 var(--text); }
+.more-menu .logout { border-top: 1px solid var(--rule); margin-top: 4px; padding: 6px 12px 0 20px; }
+.more-menu .logout button.link { color: var(--text); }
+/* The palette's opener: a labelled link with its shortcut. */
+.palette-open {
+  display: inline-flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px;
+  border: 1px solid var(--bar-rule); border-radius: var(--radius);
+  color: var(--bar-muted); text-decoration: none; font-size: 13px; white-space: nowrap;
+}
+.palette-open:hover { color: var(--bar-text); }
+.palette-open kbd { background: var(--bar-field); color: var(--bar-text); border-color: var(--bar-rule); }
+/* Wake-ups: the toggle names the current state; paused reads in warn. */
+.topbar .wake button { height: 28px; padding: 0 10px; font-size: 13px; background: var(--bar-field); color: var(--bar-text); border-color: var(--bar-rule); white-space: nowrap; }
+.topbar .wake[data-state="paused"] > button { color: var(--sig-amber); border-color: var(--sig-amber); font-weight: 600; }
+.topbar .wake .dialog button { height: auto; }
+.topbar .wake .dialog button[type="submit"] { background: var(--text); color: var(--card); border-color: var(--text); }
+.topbar .wake .dialog button.secondary { background: var(--card); color: var(--text); border-color: var(--rule-strong); }
+
 .topbar button.link { color: var(--bar-muted); }
 .topbar button.link:hover { color: var(--bar-text); }
 
@@ -1313,10 +1360,16 @@ a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
 }
 
 @media (max-width: 520px) {
-  .topbar { padding: 6px 12px 0; gap: 4px 12px; }
-  .tabs { order: 4; flex-basis: 100%; margin: 0 -10px; min-height: 36px; }
-  .topbar .search { order: 5; flex-basis: 100%; max-width: none; margin-bottom: 8px; }
-  .pulse { gap: 10px; }
+  .topbar { position: relative; padding: 6px 12px 0; gap: 4px 12px; }
+  .tabs { order: 4; flex-basis: 100%; margin: 0 -10px; min-height: 36px; overflow-x: auto; flex-wrap: nowrap; }
+  .topbar .search { display: none; }
+  .tabs .more { position: static; }
+  .more-menu { top: auto; left: 12px; right: 12px; }
+  .topbar .scope { flex: 1 1 0; min-width: 0; }
+  .topbar .scope .picker { max-width: none; width: 100%; min-width: 0; }
+  .pulse { order: 5; margin-left: 0; flex-wrap: wrap; gap: 10px; }
+  .topbar .wake { order: 6; margin-bottom: 6px; }
+  .palette-open { padding: 0 6px; }
   .board-project-switcher { flex: 1 1 100%; }
   .board-project-switcher select { flex: 1 1 auto; width: 100%; min-width: 0; }
   .density a { padding: 0 8px; }
@@ -1497,3 +1550,25 @@ a.chip:hover { text-decoration: underline; }
 .gallery-row { display: flex; flex-wrap: wrap; gap: 6px 16px; }
 .gallery-narrow { max-width: 480px; margin-bottom: 12px; }
 .settings-section > .section-title .count { color: var(--muted); }
+/* The ⌘K palette: a Dialog with a search field and grouped results. */
+.palette { width: min(560px, calc(100vw - 32px)); max-width: none; margin-top: 10vh; padding: 12px; }
+.palette-input { width: 100%; height: 34px; font-size: 15px; }
+.palette-help { margin: 6px 0 8px; font-size: 12px; }
+.palette-results { max-height: 55vh; overflow-y: auto; }
+.palette-group { margin-bottom: 8px; }
+.palette-group-title { margin: 6px 0 2px; font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.palette-group ul { list-style: none; margin: 0; padding: 0; }
+.palette-group form { margin: 0; }
+.palette-item {
+  display: block; width: 100%; padding: 6px 8px; text-align: left;
+  color: var(--text); background: none; border: 0; border-radius: 3px;
+  font: inherit; font-weight: 400; height: auto; text-decoration: none;
+}
+button.palette-item:hover, a.palette-item:hover, .palette-item:focus-visible { background: var(--surface-2); color: var(--text); outline-offset: -2px; }
+.palette-note { margin: 6px 0; }
+.palette-page .palette-item { max-width: 560px; }
+/* ConfirmDialog without script: the opener is hidden and a disclosure holds the confirm. */
+html:not(.js) [data-js-only] { display: none; }
+.confirm-fallback { display: inline-block; position: relative; }
+.confirm-fallback > summary { display: inline-flex; align-items: center; height: 28px; padding: 0 10px; cursor: pointer; list-style: none; border: 1px solid var(--rule-strong); border-radius: var(--radius); }
+.confirm-fallback-body { position: absolute; right: 0; z-index: 8; width: min(360px, calc(100vw - 32px)); margin-top: 4px; padding: 12px; color: var(--text); background: var(--card); border: 1px solid var(--rule-strong); border-radius: 6px; }

@@ -23,16 +23,38 @@ your current session is still refused with "Missing or invalid CSRF token."
 
 ## The top bar
 
-Every page, Engine and Metrics included, shares one bar with the sections (**Overview**, **Board**, **Needs you** with its
-count, **History**, **Usage**, **Metrics**, **Engine**, **Inbox**, **Projects**, **Tokens**,
-**Settings**), a **Filter
-this page** box, and live counts: sessions **live**, tasks **blocked**, and items that **need
-you**. The last links to the [Needs you page](#the-needs-you-page).
+Every page, Engine and Metrics included, shares one bar. From left to right:
 
-The bar also has **Pause wake-ups**, a kill switch: while it is on the bar shows **wake-ups
-paused**, no agent is woken, and work that would have been routed waits in the queue (each
-attempt is logged as skipped, "wake-ups paused"). **Resume wake-ups** turns it off and places
-the queued work. Each change leaves a system note in your inbox.
+- **Project scope**: one picker for every page. Choosing a project (or **All projects**)
+  remembers it for this browser (a cookie, changed only by a signed POST), and Needs you
+  (that project's cards and those about no project), the Board,
+  History and Usage show that project from then on. A page whose address names a project
+  (`?project=`) shows that one instead, so a link can still widen a view to All projects.
+  Home, Activity and Settings do not follow the scope yet; they are rebuilt in later
+  releases.
+- **Home** (the overview), **Needs you** with its count, **Board** and **Activity** (the
+  inbox), then **More**, which holds **Insights** (Usage, Metrics, Engine, History) and
+  **Admin** (Projects, Tokens, Settings, Approve a code) and **Log out**. When the page you are
+  on sits under More, it reads **More: Settings** (for example). More works without
+  JavaScript.
+- **Search or jump** (`⌘K` on a Mac, `Ctrl K` elsewhere): see [Search or jump](#search-or-jump).
+- The **Filter this page** box, and the live counts: sessions **live**, tasks **blocked**, and
+  items that **need you**. The last links to the [Needs you page](#the-needs-you-page). The
+  counts are for every project, whatever the scope.
+- **Wake-ups: on** (or **Wake-ups: paused**): the wake-up kill switch. The button names the
+  current state and opens a confirm that says what pausing or resuming does. While paused, no
+  agent is woken and work that would have been routed waits in the queue (each attempt is
+  logged as skipped, "wake-ups paused"); resuming places the queued work. Each change leaves a
+  system note in your inbox.
+
+### Search or jump
+
+`⌘K` / `Ctrl K`, or the bar's **Search or jump**, opens a palette over the page. Type to narrow
+it: **Pages** go to a section, **Project scope** switches the bar's picker, and a task id
+(`axl-1a2b3c4d`, or its 8 digits) jumps to that task. With a project scope set, only that
+project's tasks are found. Arrow keys move through the results, `Enter` opens one (from the
+field it opens the first), and `Esc` closes the palette and puts focus back where it was.
+Without JavaScript the link opens the same search as a page, `/ui/search`.
 
 When [autonomy](concepts.md#autonomy) is on in a project but held there (a limit window at
 `work.autonomy_limit_percent`, no limit reading, the API budget, quiet hours), the bar shows
@@ -44,8 +66,8 @@ Links, the filter forms and most buttons stay on the page: with JavaScript on, a
 the page body below the bar, the address bar and the Back and Forward buttons follow, and the
 bar, its counts and the live connection stay as they are. The section links start loading when
 you press the mouse button, before you release it. A link opened in a new tab, a reload, a
-bookmark and a browser without JavaScript get the whole page as before. **Pause wake-ups** and
-**Log out** reload the page.
+bookmark and a browser without JavaScript get the whole page as before. The project scope,
+**Wake-ups** and **Log out** reload the page.
 
 Ack on a done card, and Snooze, Dismiss and Archive on a Needs you card, act in place: the card
 goes and the rest of the page, its scroll position and anything you opened stay. If the action
@@ -1017,6 +1039,7 @@ agents stop at the cap and fix or file findings). The others are stored and show
 |---|---|
 | `j` / `k` | Move the selection down or up through cards, rows and messages |
 | `Enter` | Expand the selected item |
+| `⌘K` / `Ctrl+K` | Open or close [Search or jump](#search-or-jump) |
 | `/` | Focus the filter box |
 | `Esc` | Leave the filter box, or close the Key |
 | `Cmd+Enter` / `Ctrl+Enter` | In any message box, send the form (plain `Enter` adds a new line) |

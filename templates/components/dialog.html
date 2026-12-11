@@ -1,11 +1,27 @@
+{#- ConfirmDialog (src/ui/components/dialog.rs). With script, the opener shows the native
+    <dialog>. Without it, the opener is hidden and a <details> disclosure carries the same
+    consequence and form, so the act still needs a second, deliberate click. -#}
 {% import "components/ui.html" as ui %}
-<button type="button" class="{% if danger %}danger{% else %}secondary{% endif %}" data-dialog-open="{{ id }}" aria-haspopup="dialog">{{ opener }}</button>
+{% macro confirm_form() -%}
+<form method="post" action="{{ action }}" class="button-row"{% if reload %} hx-boost="false"{% endif %}>
+    {% call ui::csrf(token) %}{% endcall %}
+    {% for (name, value) in fields %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+    <button type="submit"{% if danger %} class="danger"{% endif %}>{{ verb }}</button>
+{%- endmacro %}
+<button type="button" class="{% if danger %}danger{% else %}secondary{% endif %}" data-js-only data-dialog-open="{{ id }}" aria-haspopup="dialog">{{ opener }}</button>
+<noscript><details class="confirm-fallback" data-kind="confirm-fallback">
+  <summary class="{% if danger %}danger{% else %}secondary{% endif %}">{{ opener }}</summary>
+  <div class="confirm-fallback-body">
+    <p class="dialog-title">{{ title }}</p>
+    <p class="dialog-consequence">{{ consequence }}</p>
+    {% call confirm_form() %}{% endcall %}
+  </form>
+  </div>
+</details></noscript>
 <dialog id="{{ id }}" class="dialog" aria-labelledby="{{ id }}-title" data-component="dialog" data-kind="confirm">
   <h2 id="{{ id }}-title" class="dialog-title">{{ title }}</h2>
   <p class="dialog-consequence">{{ consequence }}</p>
-  <form method="post" action="{{ action }}" class="button-row">
-    {% call ui::csrf(token) %}{% endcall %}
-    <button type="submit"{% if danger %} class="danger"{% endif %}>{{ verb }}</button>
+  {% call confirm_form() %}{% endcall %}
     <button type="button" class="secondary" data-dialog-close>Close</button>
   </form>
 </dialog>

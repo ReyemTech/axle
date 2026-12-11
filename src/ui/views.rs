@@ -1033,6 +1033,7 @@ pub async fn set_density(
     let scope = Scope {
         project: filter.map(|p| p.id),
         priority: board_priority(&query)?,
+        all: super::nav::explicit_all(query.project.as_deref()),
     };
     let expand = Expand::parse(q.expand.as_deref());
     let secure = if state.config.cookie_secure {
@@ -1170,6 +1171,9 @@ impl Expand {
 pub(super) struct Scope {
     pub project: Option<ProjectId>,
     pub priority: Option<Priority>,
+    /// The URL chose All projects (`project=` blank): links keep that, so a remembered
+    /// scope does not come back on the next click.
+    pub all: bool,
 }
 
 /// `path` with the board's filters and the expanded columns as its query.
@@ -1177,6 +1181,8 @@ fn with_query(path: &str, scope: Scope, expand: &[&str]) -> String {
     let mut q = Vec::new();
     if let Some(p) = scope.project {
         q.push(format!("project={p}"));
+    } else if scope.all {
+        q.push("project=".to_string());
     }
     if let Some(p) = scope.priority {
         q.push(format!("priority={p}"));
@@ -2131,14 +2137,16 @@ pub async fn board(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
     headers: HeaderMap,
-    Query(q): Query<BoardQuery>,
+    Query(mut q): Query<BoardQuery>,
 ) -> UiResult<Response> {
+    q.project = super::nav::scoped_project(&state, &session, q.project.take()).await?;
     let filter = board_filter(&*state.store, &q).await?;
     let mut labels = Labels::load(&*state.store).await?;
     let filter_id = filter.as_ref().map(|p| p.id);
     let scope = Scope {
         project: filter_id,
         priority: board_priority(&q)?,
+        all: super::nav::explicit_all(q.project.as_deref()),
     };
     let expand = Expand::parse(q.expand.as_deref());
     let compact = compact(&state, &headers).await;
@@ -2192,6 +2200,7 @@ pub async fn board_columns(
     let scope = Scope {
         project: board_filter(&*state.store, &q).await?.map(|p| p.id),
         priority: board_priority(&q)?,
+        all: super::nav::explicit_all(q.project.as_deref()),
     };
     let mut labels = Labels::load(&*state.store).await?;
     let expand = Expand::parse(q.expand.as_deref());
@@ -2547,6 +2556,30 @@ pub struct Pulse {
     /// The owner's `ui.theme` (`light`, `dark` or `system`), set on every signed-in page
     /// with the top bar.
     pub theme: &'static str,
+    /// Every project, by name, for the top bar's scope picker and the palette.
+    pub projects: Vec<ScopeProject>,
+}
+
+/// One project the scope picker offers.
+pub struct ScopeProject {
+    pub id: ProjectId,
+    pub key: String,
+    pub name: String,
+}
+
+/// Every project in `labels`, by name then key.
+pub(super) fn scope_projects(labels: &Labels<'_>) -> Vec<ScopeProject> {
+    let mut all: Vec<ScopeProject> = labels
+        .projects
+        .values()
+        .map(|p| ScopeProject {
+            id: p.id,
+            key: p.key.clone(),
+            name: p.display_name.clone(),
+        })
+        .collect();
+    all.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
+    all
 }
 
 pub async fn pulse_counts(state: &AppState) -> StoreResult<Pulse> {
@@ -2586,6 +2619,7 @@ pub(super) async fn pulse_with(
         theme: settings::effective_or_defaults(&*state.store, None)
             .await
             .theme(),
+        projects: scope_projects(labels),
     })
 }
 

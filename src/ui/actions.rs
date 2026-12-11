@@ -246,22 +246,49 @@ pub struct DecisionForm {
 
 /// Where an action taken on a Needs-you card returns, by the page that showed it (`back`):
 /// the board's or the overview's strip, or the full Needs you page; `None` for any other
-/// page.
-fn needs_return(back: &str) -> Option<&'static str> {
-    match back {
-        "/ui/board" => Some("/ui/board#needs-you"),
-        "/ui/" => Some("/ui/#needs-you"),
-        super::needs::NEEDS_PAGE => Some(super::needs::NEEDS_PAGE),
+/// page. The board and the Needs you page keep the project scope their URL chose
+/// (`?project=<key>`, or blank for an explicit All projects), so the remembered scope does
+/// not replace it; any other query, or any other page, is refused.
+pub(super) fn needs_return(back: &str) -> Option<String> {
+    let (path, query) = match back.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (back, None),
+    };
+    let scope = match query {
+        None => String::new(),
+        Some(q) => format!("?{}", scope_query(q)?),
+    };
+    match path {
+        "/ui/board" => Some(format!("/ui/board{scope}#needs-you")),
+        "/ui/" if scope.is_empty() => Some("/ui/#needs-you".into()),
+        super::needs::NEEDS_PAGE => Some(format!("{}{scope}", super::needs::NEEDS_PAGE)),
         _ => None,
     }
 }
 
+/// A return page's query when it is exactly one `project` (a key or id, or blank), encoded
+/// afresh so nothing else in it survives.
+fn scope_query(query: &str) -> Option<String> {
+    let pairs: Vec<(String, String)> = serde_urlencoded::from_str(query).ok()?;
+    let [(key, value)] = pairs.as_slice() else {
+        return None;
+    };
+    let value = value.trim();
+    let label = crate::service::identity::check_label(
+        "project",
+        value,
+        crate::service::identity::PROJECT_KEY_MAX,
+        true,
+    );
+    if key != "project" || label.is_err() {
+        return None;
+    }
+    serde_urlencoded::to_string([("project", value)]).ok()
+}
+
 /// Where a decision returns to: one of the pages that show "Needs you", else the task.
 fn back_to(back: &str, id: TaskId) -> String {
-    match needs_return(back) {
-        Some(page) => page.into(),
-        None => format!("/ui/tasks/{id}"),
-    }
+    needs_return(back).unwrap_or_else(|| format!("/ui/tasks/{id}"))
 }
 
 fn plan_id(raw: &str) -> UiResult<MessageId> {
@@ -1036,7 +1063,7 @@ pub async fn send_message(
         .await
         .map_err(message_error)?;
     Ok(see_other(&match (needs_return(&form.back), reply_to) {
-        (Some(page), Some(_)) => page.to_string(),
+        (Some(page), Some(_)) => page,
         (None, Some(original)) => format!("/ui/inbox?m={original}"),
         (_, None) => format!("/ui/inbox?view=all&m={}", sent.id),
     }))
@@ -1073,9 +1100,9 @@ async fn dismiss_one(state: &AppState, id: &str, form: &DismissForm) -> UiResult
         .ack(Caller::Human, &[id])
         .await
         .map_err(message_error)?;
-    Ok(see_other(match form.back.as_str() {
-        "/ui/inbox" => "/ui/inbox",
-        back => needs_return(back).unwrap_or("/ui/board#needs-you"),
+    Ok(see_other(&match form.back.as_str() {
+        "/ui/inbox" => "/ui/inbox".to_string(),
+        back => needs_return(back).unwrap_or_else(|| "/ui/board#needs-you".into()),
     }))
 }
 
@@ -1297,6 +1324,7 @@ pub struct WakePauseForm {
 /// The wake-up kill switch. Resuming places the work that queued up meanwhile.
 pub async fn set_wake_paused(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Form(form): Form<WakePauseForm>,
 ) -> UiResult<Response> {
     let pause = form.pause == "on";
@@ -1320,7 +1348,13 @@ pub async fn set_wake_paused(
             }
         }
     }
-    Ok(see_other("/ui/"))
+    // Back to the page the toggle was used on (its bar now shows the new state).
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let back = super::same_origin_back(&headers, host).unwrap_or_else(|| "/ui/".into());
+    Ok(see_other(&back))
 }
 
 /// "Move tasks and history to it": adopts the git remote a local project's folder now has
@@ -1509,7 +1543,7 @@ fn stall_error(e: crate::service::stalls::StallError) -> UiError {
 }
 
 fn back_to_needs(back: &str) -> Response {
-    see_other(needs_return(back).unwrap_or("/ui/board#needs-you"))
+    see_other(&needs_return(back).unwrap_or_else(|| "/ui/board#needs-you".into()))
 }
 
 /// "Re-dispatch from the saved brief" on a stalled delegation: a high-importance note to its

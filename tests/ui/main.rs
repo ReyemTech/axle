@@ -44,6 +44,7 @@ mod lint;
 mod live;
 mod machines;
 mod markdown;
+mod nav;
 mod needs;
 mod plan_gate;
 mod process_metrics;

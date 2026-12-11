@@ -342,6 +342,19 @@ impl Needs {
         }
     }
 
+    /// Only the cards about project `key`, and those about no project (a message to you).
+    pub fn in_project(self, key: &str) -> Self {
+        let keep = |c: &NeedCard| c.project.as_ref().is_none_or(|p| p.key == key);
+        let mut scoped = Needs::new(self.cards.into_iter().filter(|c| keep(c)).collect());
+        scoped.snoozed = self.snoozed.into_iter().filter(|h| keep(&h.card)).collect();
+        scoped.dismissed = self
+            .dismissed
+            .into_iter()
+            .filter(|h| keep(&h.card))
+            .collect();
+        scoped
+    }
+
     pub fn len(&self) -> usize {
         self.cards.len()
     }
@@ -1949,12 +1962,13 @@ impl NeedsFragment {
 struct NeedsRows {
     csrf: Option<String>,
     needs: Needs,
-    back: &'static str,
+    back: String,
 }
 
 /// The page the strip is on, from htmx's `HX-Current-URL`: its forms send the human back
-/// there (the overview or the board, the default).
-fn strip_back(headers: &axum::http::HeaderMap) -> &'static str {
+/// there (the overview or the board, the default). The board keeps the project scope its
+/// URL chose, so the remembered scope does not replace it after an action.
+fn strip_back(headers: &axum::http::HeaderMap) -> String {
     let url = headers
         .get("hx-current-url")
         .and_then(|v| v.to_str().ok())
@@ -1962,11 +1976,27 @@ fn strip_back(headers: &axum::http::HeaderMap) -> &'static str {
     let path = url
         .split_once("://")
         .map_or(url, |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
-    let path = path.split(['?', '#']).next().unwrap_or_default();
-    if path == "/ui/" || path == "/ui" {
-        "/ui/"
-    } else {
-        "/ui/board"
+    let path = path.split('#').next().unwrap_or_default();
+    let (page, query) = path.split_once('?').unwrap_or((path, ""));
+    if page == "/ui/" || page == "/ui" {
+        return "/ui/".into();
+    }
+    let project = serde_urlencoded::from_str::<Vec<(String, String)>>(query)
+        .unwrap_or_default()
+        .into_iter()
+        .find_map(|(k, v)| (k == "project").then_some(v));
+    page_back("/ui/board", project.as_deref())
+}
+
+/// `page` with the project scope its URL chose (`None`: none; blank: All projects), as
+/// the `back` its card forms send.
+fn page_back(page: &str, project: Option<&str>) -> String {
+    match project {
+        None => page.into(),
+        Some(p) => format!(
+            "{page}?{}",
+            serde_urlencoded::to_string([("project", p.trim())]).unwrap_or_default()
+        ),
     }
 }
 
@@ -1991,7 +2021,11 @@ pub async fn needs_rows(
 struct NeedsFullFragment {
     csrf: Option<String>,
     needs: Needs,
-    back: &'static str,
+    /// The page with its scope, which its card forms send as `back`.
+    back: String,
+    /// The project key the page is scoped to (blank: All projects chosen explicitly; `None`:
+    /// no scope at all), kept on its re-fetch.
+    scope: Option<String>,
 }
 
 #[derive(Template)]
@@ -1999,16 +2033,23 @@ struct NeedsFullFragment {
 struct NeedsPage {
     shell: Shell,
     needs: Needs,
-    back: &'static str,
+    /// The page with its scope, which its card forms send as `back`.
+    back: String,
+    /// The project key the page is scoped to (blank: All projects chosen explicitly; `None`:
+    /// no scope at all), kept on its re-fetch.
+    scope: Option<String>,
 }
 
-/// The full page's own path, which its forms send as `back`.
+/// The full page's own path, which its forms send as `back` (with `?project=` when scoped).
 pub(super) const NEEDS_PAGE: &str = "/ui/needs";
 
 #[derive(serde::Deserialize, Default)]
 pub struct NeedsQuery {
     #[serde(default)]
     pub back: Option<String>,
+    /// The full page's project scope, as a key (blank: All projects).
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 /// The region on its own, for a re-fetch: the strip's summary (the default; its rows come
@@ -2022,34 +2063,70 @@ pub async fn needs_fragment(
     let needs = Needs::load(&state, &mut labels).await?;
     let csrf = Some(session.csrf);
     match q.back.as_deref() {
-        Some(NEEDS_PAGE) => html(&NeedsFullFragment {
-            csrf,
-            needs,
-            back: NEEDS_PAGE,
-        }),
+        Some(NEEDS_PAGE) => {
+            let scope = q.project.map(|p| p.trim().to_string());
+            let needs = match scope.as_deref() {
+                Some(key) if !key.is_empty() => needs.in_project(key),
+                _ => needs,
+            };
+            html(&NeedsFullFragment {
+                csrf,
+                needs,
+                back: page_back(NEEDS_PAGE, scope.as_deref()),
+                scope,
+            })
+        }
         // The strip: its summary only; the rows load when it opens.
         _ => html(&NeedsFragment { needs }),
     }
 }
 
+#[derive(serde::Deserialize, Default)]
+pub struct NeedsPageQuery {
+    /// A project id or key; blank is All projects. Absent: the remembered scope.
+    #[serde(default)]
+    project: Option<String>,
+}
+
 /// `GET /ui/needs`: everything waiting on the human as full cards (plan text, reply boxes,
-/// every action), grouped by kind.
+/// every action), grouped by kind; in a project scope, that project's cards and those about
+/// no project. The top bar's count stays every project's.
 pub async fn needs_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
+    axum::extract::Query(q): axum::extract::Query<NeedsPageQuery>,
 ) -> UiResult<Response> {
+    let project = super::nav::scoped_project(&state, &session, q.project).await?;
+    // Scoped by the URL or the remembered project: the page's links and forms name it, so
+    // an explicit `?project=` (blank too) is not replaced by the remembered one.
+    let scoped = project.is_some();
+    let scope = super::views::board_filter(
+        &*state.store,
+        &super::views::BoardQuery {
+            project,
+            expand: None,
+            priority: None,
+        },
+    )
+    .await?;
     let mut labels = Labels::load(&*state.store).await?;
-    let needs = Needs::load(&state, &mut labels).await?;
+    let mut needs = Needs::load(&state, &mut labels).await?;
     let shell = if session.partial {
         Shell::content_only(&session, Nav::Needs)
     } else {
         let pulse = super::views::pulse_with(&state, &mut labels, needs.len()).await?;
         Shell::with_pulse(&session, Nav::Needs, pulse)
     };
+    let scope_key = scope.map(|p| p.key).unwrap_or_default();
+    if !scope_key.is_empty() {
+        needs = needs.in_project(&scope_key);
+    }
+    let scope = scoped.then_some(scope_key);
     html(&NeedsPage {
         shell,
         needs,
-        back: NEEDS_PAGE,
+        back: page_back(NEEDS_PAGE, scope.as_deref()),
+        scope,
     })
 }
 

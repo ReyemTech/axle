@@ -25,5 +25,5 @@ mod table;
 pub use composer::Composer;
 pub use dialog::ConfirmDialog;
 pub use project_picker::{PickerOption, ProjectPicker};
-pub use shell::{NAV_ITEMS, Nav, NavItem, Shell, TopBar};
+pub use shell::{NAV_ITEMS, Nav, NavGroup, NavItem, Shell, TopBar};
 pub use table::{Cell, Column, DataTable};
