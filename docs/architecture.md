@@ -230,6 +230,17 @@ with `format!` (the archive) are reviewed by hand. Two triggers per table abort 
 that leaves `scope_id` empty and any change of it. An archive leaves `scope_id` out: import takes the target
 handle's scope, and the header records the source scope.
 
+**Receipts.** `message_recipients` holds one row per recipient of a message (agent,
+session, or the human: both NULL). Agent-, session- and human-addressed mail gets its row at
+send time. Project broadcasts and task-thread posts get an agent's row lazily, when that
+agent reads or acks its inbox (`materialize`, from the `pending_messages!` rule), since who
+is due them depends on cursors and task ownership at read time. The human's row for an
+agent's post in the thread of a task the human created is written at send time, in the same
+transaction (`insert_message`), so the human never has pending mail: its unread count, Needs
+you and the urgent-task list read the partial index `message_recipients_human_open` (its
+unacked rows) instead of scanning `messages` on every page
+(`human_reads_use_the_human_open_index_sqlite` pins the SQLite plan).
+
 ### Extension points
 
 An embedder that serves several scopes from one process builds one `AppState` per scope

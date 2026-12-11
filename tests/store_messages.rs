@@ -1774,3 +1774,316 @@ store_matrix!(
         assert_eq!(ids_of(snoozed), [ids[1]]);
     }
 );
+
+/// How many recipient rows `id` has (any recipient, acked or not).
+async fn rows_of(store: &dyn Store, id: MessageId) -> u32 {
+    store.message_receipts(&[id]).await.unwrap()[0].recipients
+}
+
+/// The human's three reads: unread count, Needs you (every importance) and the urgent tasks.
+async fn human_reads(store: &dyn Store) -> (u64, Vec<MessageId>, Vec<axle::domain::TaskId>) {
+    use axle::store::Recipient;
+    (
+        store.unread_count(Recipient::Human, None).await.unwrap(),
+        store
+            .human_attention(10, &AttentionThresholds::all(Importance::Normal))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect(),
+        store.urgent_attention_tasks().await.unwrap(),
+    )
+}
+
+// An agent's post in the thread of a task the human created gets the human's row when it is
+// sent, so every read of the human's finds it with no inbox read first; a post in an agent's
+// task, and the human's own post, get none. Acking clears it from all three reads; the row
+// stays. (`insert_human_reply` clearing a reply's original is covered by
+// `questions_need_the_human_whatever_their_importance`.)
+store_matrix!(
+    human_thread_posts_get_their_row_at_send_time,
+    |store: Arc<dyn Store>| async move {
+        use axle::domain::{Message, MessageKind};
+        let env = Env::new(store);
+        let agent = env.session(INFRA, "mac").await;
+        let ours = env
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: project_of(&agent),
+                    title: "human's".into(),
+                    body: "b".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let theirs = env
+            .tasks
+            .create(
+                Caller::Agent(&agent),
+                NewTask {
+                    project_id: project_of(&agent),
+                    title: "agent's".into(),
+                    body: "b".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let urgent = |to: Address, body: &str| NewMessage {
+            importance: Importance::Urgent,
+            ..msg(to, body)
+        };
+        env.clock.advance(Duration::seconds(1));
+        let post = env
+            .msgs
+            .send(&actor(&agent), urgent(Address::Task(ours.id), "stuck"))
+            .await
+            .unwrap()
+            .id;
+        env.clock.advance(Duration::seconds(1));
+        let elsewhere = env
+            .msgs
+            .send(&actor(&agent), urgent(Address::Task(theirs.id), "note"))
+            .await
+            .unwrap()
+            .id;
+        env.clock.advance(Duration::seconds(1));
+        let own = env
+            .store
+            .insert_message(
+                &Message {
+                    id: MessageId::new(),
+                    project_id: Some(ours.project_id),
+                    from: Actor::Human,
+                    to: Address::Task(ours.id),
+                    subject: None,
+                    body: "try again".into(),
+                    importance: Importance::Urgent,
+                    task_id: Some(ours.id),
+                    reply_to: None,
+                    created_at: env.clock.now(),
+                    kind: MessageKind::Message,
+                    options: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+
+        assert_eq!(rows_of(&*env.store, post).await, 1, "written at send time");
+        assert_eq!(rows_of(&*env.store, elsewhere).await, 0);
+        assert_eq!(rows_of(&*env.store, own).await, 0);
+        // Counted before the human's inbox is ever read.
+        assert_eq!(
+            human_reads(&*env.store).await,
+            (1, vec![post], vec![ours.id])
+        );
+        // Reading the inbox adds nothing.
+        let inbox = env.msgs.human_inbox(InboxFilter::default()).await.unwrap();
+        assert_eq!(
+            inbox.iter().map(|i| i.message.id).collect::<Vec<_>>(),
+            vec![post]
+        );
+        assert_eq!(rows_of(&*env.store, post).await, 1);
+
+        // Acked: gone from every read, the row stays.
+        env.msgs.ack(Caller::Human, &[post]).await.unwrap();
+        assert_eq!(human_reads(&*env.store).await, (0, vec![], vec![]));
+        assert_eq!(rows_of(&*env.store, post).await, 1);
+
+        // Answered with a reply: gone too.
+        env.clock.advance(Duration::seconds(1));
+        let again = env
+            .msgs
+            .send(
+                &actor(&agent),
+                urgent(Address::Task(ours.id), "still stuck"),
+            )
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(
+            human_reads(&*env.store).await,
+            (1, vec![again], vec![ours.id])
+        );
+        // A reply archives only mail addressed to the human, as before: the thread post waits
+        // until it is acked.
+        env.clock.advance(Duration::seconds(1));
+        env.msgs
+            .send_as_human(NewMessage {
+                reply_to: Some(again),
+                ..msg(Address::Task(ours.id), "rebase first")
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            human_reads(&*env.store).await,
+            (1, vec![again], vec![ours.id])
+        );
+        env.msgs.ack(Caller::Human, &[again]).await.unwrap();
+        assert_eq!(human_reads(&*env.store).await, (0, vec![], vec![]));
+        assert_eq!(rows_of(&*env.store, again).await, 1);
+    }
+);
+
+// A host rename folds an agent into another: the human's rows for its posts stay the human's,
+// and the agent it was folded into gets them for its own posts.
+store_matrix!(
+    human_rows_survive_a_fold,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let agent = env.session(INFRA, "mac").await;
+        let task = env
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: project_of(&agent),
+                    title: "t".into(),
+                    body: "b".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        let before = env.send(&agent, Address::Task(task.id), "before").await;
+        let renamed = env
+            .store
+            .rename_host(agent.session.token_id, "macbook", env.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(renamed.agents.len(), 1, "the rename folded the agent");
+        // The agent's sessions moved to the agent it was folded into.
+        let survivor = env.session(INFRA, "macbook").await;
+        let after = env.send(&survivor, Address::Task(task.id), "after").await;
+        assert_eq!(rows_of(&*env.store, after).await, 1);
+        let (unread, attention, _) = human_reads(&*env.store).await;
+        assert_eq!(unread, 2);
+        assert_eq!(attention, vec![before, after]);
+    }
+);
+
+/// The human's reads go through the partial index of its open rows and never scan
+/// `messages`.
+#[tokio::test]
+async fn human_reads_use_the_human_open_index_sqlite() {
+    use axle::store::sqlite::{
+        SqliteStore, human_attention_sql, human_unread_sql, urgent_attention_tasks_sql,
+    };
+    use sqlx::Row;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    let path = std::env::temp_dir().join(format!("axle-test-{}.db", uuid::Uuid::now_v7()));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}?mode=rwc", path.display()))
+        .await
+        .unwrap();
+    let store = SqliteStore::from_pool(pool.clone()).await.unwrap();
+    for sql in [
+        human_unread_sql(),
+        human_attention_sql(),
+        urgent_attention_tasks_sql(),
+    ] {
+        let plan = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("USING INDEX message_recipients_human_open"),
+            "{plan}"
+        );
+        assert!(!plan.contains("SCAN m"), "{plan}");
+        assert!(!plan.contains("SCAN messages"), "{plan}");
+    }
+    drop(store);
+    pool.close().await;
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+// The migration gives every agent post in a human task's thread that has no human row yet
+// (one sent before it, when rows were made on the human's first inbox read) an unacked row;
+// an acked row is left alone and nothing else gets one. Simulated by removing the rows and
+// the migration's record, then opening the database again.
+backend_matrix!(
+    human_receipts_migration_backfills_pending_posts,
+    |backend: axle::config::Backend| async move {
+        use axle::config::Backend;
+        let store = axle::store::open_store(&backend).await.unwrap();
+        let env = Env::new(store);
+        let agent = env.session(INFRA, "mac").await;
+        let new_task = |title: &str| NewTask {
+            project_id: project_of(&agent),
+            title: title.into(),
+            body: "b".into(),
+            ..NewTask::default()
+        };
+        let ours = env
+            .tasks
+            .create(Caller::Human, new_task("h"))
+            .await
+            .unwrap();
+        let theirs = env
+            .tasks
+            .create(Caller::Agent(&agent), new_task("a"))
+            .await
+            .unwrap();
+        let pending = env.send(&agent, Address::Task(ours.id), "pending").await;
+        let acked = env.send(&agent, Address::Task(ours.id), "acked").await;
+        let elsewhere = env.send(&agent, Address::Task(theirs.id), "other").await;
+        env.msgs.ack(Caller::Human, &[acked]).await.unwrap();
+        drop(env);
+
+        let version = "202612110520";
+        let undo = [
+            format!(
+                "DELETE FROM message_recipients WHERE message_id = '{pending}'
+                   AND recipient_agent_id IS NULL AND recipient_session_id IS NULL"
+            ),
+            "DROP INDEX message_recipients_human_open".to_string(),
+            format!("DELETE FROM _sqlx_migrations WHERE version = {version}"),
+        ];
+        match &backend {
+            Backend::Sqlite(url) => {
+                let pool = sqlx::SqlitePool::connect(url).await.unwrap();
+                for sql in &undo {
+                    sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+                pool.close().await;
+            }
+            #[cfg(feature = "pg-tests")]
+            Backend::Postgres(urls) => {
+                let pool = sqlx::PgPool::connect(&urls.url).await.unwrap();
+                for sql in &undo {
+                    sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+                pool.close().await;
+            }
+            #[allow(unreachable_patterns)]
+            _ => unreachable!(),
+        }
+
+        let store = axle::store::open_store(&backend).await.unwrap();
+        assert_eq!(rows_of(&*store, pending).await, 1, "backfilled");
+        assert_eq!(rows_of(&*store, acked).await, 1, "the acked row is kept");
+        assert_eq!(rows_of(&*store, elsewhere).await, 0);
+        assert_eq!(human_reads(&*store).await, (1, vec![pending], vec![]));
+    }
+);

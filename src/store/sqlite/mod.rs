@@ -77,6 +77,7 @@ mod wake_queue;
 mod webhooks;
 mod workspace;
 
+pub use messages::{human_attention_sql, human_unread_sql, urgent_attention_tasks_sql};
 pub use tasks::{count_tasks_sql, list_tasks_sql};
 
 /// A `Store` bound to the database's one scope. It reaches the database only through

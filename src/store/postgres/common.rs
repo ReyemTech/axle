@@ -1275,7 +1275,9 @@ pub(super) async fn task_locked(conn: &mut PgConnection, id: TaskId) -> StoreRes
 
 /// Project / task messages (alias `m`) due to `$1` (agent, or NULL for the human) that it has
 /// no row for yet: broadcasts to its home project after its cursor, and posts in threads of
-/// tasks it owns or created. Never its own mail. A row of an agent folded into `$1` counts as
+/// tasks it owns or created. Never its own mail. For the human this is always empty:
+/// `insert_message` writes its row for an agent's post in a thread of a task it created at
+/// send time, so its reads never use this rule. A row of an agent folded into `$1` counts as
 /// its row: a fold moves task ownership and creation to the survivor, and a post the folded
 /// agent already acked must not come back unread. A delivery that was separately due to the
 /// survivor is not hidden: the merge gives it its own row before the fold.
@@ -1350,6 +1352,20 @@ pub(super) async fn insert_message(
         .bind(m.id.as_uuid())
         .bind(agent.map(|a| a.as_uuid()))
         .bind(session.map(|s| s.as_uuid()))
+        .execute(&mut *conn)
+        .await?;
+    }
+    let agent_post = from_agent.is_some() && matches!(m.to, Address::Task(_));
+    if let Some(task) = m.task_id.filter(|_| agent_post) {
+        // An agent's post in a thread of a task the human created is due to the human: its
+        // row is written now, so the human's reads never look for posts without one.
+        sqlx::query(
+            "INSERT INTO message_recipients (message_id)
+             SELECT $1::uuid WHERE EXISTS (SELECT 1 FROM tasks t
+                                      WHERE t.id = $2 AND t.created_by_agent_id IS NULL)",
+        )
+        .bind(m.id.as_uuid())
+        .bind(task.as_uuid())
         .execute(&mut *conn)
         .await?;
     }

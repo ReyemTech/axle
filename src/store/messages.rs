@@ -8,7 +8,8 @@ use super::{StoreError, StoreResult};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageReceipt {
     pub id: MessageId,
-    /// Recipient rows so far (project and task messages get theirs when read).
+    /// Recipient rows so far (project and task messages get an agent's when it reads them;
+    /// the human's row for an agent's post in its task's thread is written at send time).
     pub recipients: u32,
     pub delivered: u32,
     pub read: u32,

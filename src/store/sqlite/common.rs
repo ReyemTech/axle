@@ -889,6 +889,8 @@ pub(super) async fn task_locked(
 /// Project / task messages (alias `m`) due to `?2` (agent, or NULL for the human) that it has
 /// no row for yet, in scope `?1`: broadcasts to its home project after its cursor, and posts
 /// in threads of tasks it owns or created. Never its own mail. The caller filters `m` itself.
+/// For the human this is always empty: `insert_message` writes its row for an agent's post in
+/// a thread of a task it created at send time, so its reads never use this rule.
 /// A row of an agent folded into `?2` counts as
 /// its row: a fold moves task ownership and creation to the survivor, and a post the folded
 /// agent already acked must not come back unread. A delivery that was separately due to the
@@ -960,6 +962,22 @@ pub(super) async fn insert_message(
         .bind(m.id.to_string())
         .bind(agent.map(|a| a.to_string()))
         .bind(session.map(|s| s.to_string()))
+        .execute(&mut *conn)
+        .await?;
+    }
+    let agent_post = from_agent.is_some() && matches!(m.to, Address::Task(_));
+    if let Some(task) = m.task_id.filter(|_| agent_post) {
+        // An agent's post in a thread of a task the human created is due to the human: its
+        // row is written now, so the human's reads never look for posts without one.
+        sqlx::query(
+            "INSERT INTO message_recipients (scope_id, message_id)
+             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM tasks t
+                                          WHERE t.scope_id = ?1 AND t.id = ?3
+                                            AND t.created_by_agent_id IS NULL)",
+        )
+        .bind(in_scope)
+        .bind(m.id.to_string())
+        .bind(task.to_string())
         .execute(&mut *conn)
         .await?;
     }
