@@ -1852,3 +1852,48 @@ async fn rename_heavy_pr_is_cut_by_paths() {
     assert_eq!(names.len(), axle::store::MAX_PR_FILES);
     assert!(truncated);
 }
+
+#[tokio::test]
+async fn landing_reads_compare_with_the_default_branch_and_merged_prs_from_a_branch() {
+    let stub = GithubStub::start().await;
+    // Production case signudoc#16: its merge commit is in main through #17's merge.
+    stub.on(
+        "GET",
+        "/repos/acme/web/compare/m16...main?per_page=1",
+        vec![StubResponse::ok(json!({ "status": "ahead" }))],
+    );
+    stub.on(
+        "GET",
+        "/repos/acme/web/pulls?state=closed&head=acme%3Apr%2Fartifacthub-fork&base=main&per_page=10",
+        vec![StubResponse::ok(json!([
+            { "number": 17, "merged_at": "2026-12-08T13:50:37Z", "merge_commit_sha": "m17" },
+            // Closed without merging: not a landing.
+            { "number": 12, "merged_at": null, "merge_commit_sha": "x12" }
+        ]))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let r = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: "github.com".into(),
+        path: "acme/web".into(),
+    };
+    assert_eq!(f.contains(&r, "m16", "main").await.unwrap(), Some(true));
+    let via = f
+        .merged_from(&r, "pr/artifacthub-fork", "main")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        via,
+        vec![axle::delivery::engine::model::LandedVia {
+            number: 17,
+            merge_commit_sha: Some("m17".into()),
+            merged_at: Some(time::macros::datetime!(2026-12-08 13:50:37 UTC)),
+        }]
+    );
+    // A branch name that is not a plain ref is never put in a request.
+    assert_eq!(
+        f.merged_from(&r, "a/../b", "main").await.unwrap(),
+        Some(vec![])
+    );
+}

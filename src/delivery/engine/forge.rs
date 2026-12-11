@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use time::OffsetDateTime;
 
-use super::model::{ChangedFile, DeploymentSeen, ForgeKind, ForgeRepo, PrSnapshot, ReleaseSeen};
+use super::model::{
+    ChangedFile, DeploymentSeen, ForgeKind, ForgeRepo, LandedVia, PrSnapshot, ReleaseSeen,
+};
 
 /// What the engine already holds for a change request, so the adapter can skip the patch
 /// fetch when neither the head nor the target branch has changed.
@@ -221,7 +223,21 @@ pub trait Forge: Send + Sync {
     ) -> Result<Option<bool>, ObserveError> {
         Ok(None)
     }
+
+    /// Change requests from `branch` (in `repo` itself) merged into `base`, at most
+    /// `MERGED_FROM` of them, in any order. `Ok(None)`: not supported.
+    async fn merged_from(
+        &self,
+        _repo: &ForgeRepo,
+        _branch: &str,
+        _base: &str,
+    ) -> Result<Option<Vec<LandedVia>>, ObserveError> {
+        Ok(None)
+    }
 }
+
+/// How many merged change requests `Forge::merged_from` reads.
+pub const MERGED_FROM: usize = 10;
 
 /// A recently updated change request in any state, for the fallback match by short id.
 #[derive(Debug, Clone, PartialEq, Eq)]

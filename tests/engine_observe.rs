@@ -83,6 +83,7 @@ fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
         taken_at: T0,
         observed_with: "env:AXL_GITHUB_TOKEN".into(),
         delivery: None,
+        landing: None,
         extra: Default::default(),
         extra_errors: Default::default(),
     }
@@ -115,6 +116,12 @@ struct FakeForge {
     /// `contains` answers by target; the targets it was asked about.
     contains: Mutex<HashMap<String, bool>>,
     compared: Mutex<Vec<String>>,
+    /// `contains` with target `main` (a landing check) answers by commit; the commits asked.
+    landing: Mutex<HashMap<String, Result<bool, ObserveError>>>,
+    landing_asked: Mutex<Vec<String>>,
+    /// What `merged_from` lists by branch (absent: none); the branches asked.
+    merged_from: Mutex<HashMap<String, Vec<LandedVia>>>,
+    merged_from_asked: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -205,9 +212,37 @@ impl Forge for FakeForge {
         commit: &str,
         target: &str,
     ) -> Result<Option<bool>, ObserveError> {
+        if target == "main" {
+            self.landing_asked.lock().unwrap().push(commit.to_string());
+            return match self.landing.lock().unwrap().get(commit) {
+                Some(Ok(c)) => Ok(Some(*c)),
+                Some(Err(e)) => Err(e.clone()),
+                None => Ok(Some(false)),
+            };
+        }
         assert_eq!(commit, "m9");
         self.compared.lock().unwrap().push(target.to_string());
         Ok(self.contains.lock().unwrap().get(target).copied())
+    }
+    async fn merged_from(
+        &self,
+        _repo: &ForgeRepo,
+        branch: &str,
+        base: &str,
+    ) -> Result<Option<Vec<LandedVia>>, ObserveError> {
+        assert_eq!(base, "main");
+        self.merged_from_asked
+            .lock()
+            .unwrap()
+            .push(branch.to_string());
+        Ok(Some(
+            self.merged_from
+                .lock()
+                .unwrap()
+                .get(branch)
+                .cloned()
+                .unwrap_or_default(),
+        ))
     }
 }
 
@@ -1293,3 +1328,282 @@ async fn an_ok_observe_whose_finish_failed_is_not_counted_finished() {
     f.clock.advance(Duration::minutes(6));
     assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
 }
+
+/// A claimed task in acme/web with `stages`, linked to `prs`.
+async fn linked_task(store: &Arc<dyn Store>, stages: Vec<DeliveryStage>, prs: &[i64]) {
+    let clock = Arc::new(TestClock::new(T0));
+    let tasks = TaskService::new(
+        store.clone(),
+        clock.clone(),
+        Duration::minutes(15),
+        Duration::hours(2),
+        Duration::seconds(90),
+    );
+    let delivery = DeliveryService::new(store.clone(), clock.clone());
+    let owner = IdentityService::resolve(
+        &**store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&**store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let p = owner.project.clone().unwrap();
+    delivery.set_stages(&p, stages).await.unwrap();
+    let t = tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: p.id,
+                title: "t".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    tasks.claim(&owner, t.id).await.unwrap();
+    for n in prs {
+        delivery
+            .link_pr(
+                Caller::Human,
+                t.id,
+                &format!("https://github.com/acme/web/pull/{n}"),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// PR `n` merged from `source` into `target` as `sha` at `at`.
+fn merged_into(n: i64, source: &str, target: &str, sha: &str, at: OffsetDateTime) -> PrSnapshot {
+    let mut s = snap("acme/web", n, &format!("h{n}"), CrState::Merged);
+    s.change.source_branch = source.into();
+    s.change.target_branch = target.into();
+    s.change.merge_commit_sha = Some(sha.into());
+    s.change.merged_at = Some(at);
+    s
+}
+
+async fn stored_landing(store: &Arc<dyn Store>, n: i64) -> Option<LandingView> {
+    let s = store
+        .pr_snapshot(&repo("acme/web").key(n))
+        .await
+        .unwrap()
+        .unwrap();
+    PrSnapshot::from_stored(&s).unwrap().landing
+}
+
+store_matrix!(
+    landing_check_finds_an_unobserved_parents_merge_and_compares_releases_with_it,
+    |store: Arc<dyn Store>| async move {
+        // signudoc#16: merged into pr/artifacthub-fork, the branch of #17, which no task links
+        // and the engine never observed; #17 merged it into main with a merge commit.
+        linked_task(
+            &store,
+            vec![
+                DeliveryStage::InPr,
+                DeliveryStage::Merged,
+                DeliveryStage::Released,
+            ],
+            &[16],
+        )
+        .await;
+        let f = fx(store.clone());
+        f.forge.ones.lock().unwrap().insert(
+            16,
+            merged_into(
+                16,
+                "pr/field-navigation-fork",
+                "pr/artifacthub-fork",
+                "m9",
+                T0 - Duration::seconds(14),
+            ),
+        );
+        f.forge
+            .landing
+            .lock()
+            .unwrap()
+            .insert("m9".into(), Ok(true));
+        let seventeen = LandedVia {
+            number: 17,
+            merge_commit_sha: Some("m17".into()),
+            merged_at: Some(T0),
+        };
+        f.forge.merged_from.lock().unwrap().insert(
+            "pr/artifacthub-fork".into(),
+            vec![
+                // An older merge of the same branch did not take #16 along.
+                LandedVia {
+                    number: 3,
+                    merge_commit_sha: Some("m3".into()),
+                    merged_at: Some(T0 - Duration::days(2)),
+                },
+                seventeen.clone(),
+            ],
+        );
+        *f.forge.releases.lock().unwrap() = Some(vec![ReleaseSeen {
+            id: "release:v2".into(),
+            tag: "v2".into(),
+            draft: false,
+            prerelease: false,
+            published_at: Some(T0 + Duration::hours(1)),
+            contains: None,
+        }]);
+        f.forge
+            .contains
+            .lock()
+            .unwrap()
+            .insert("v2".to_string(), true);
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        let v = stored_landing(&store, 16).await.expect("a landing view");
+        assert_eq!(v.contained, Some(true));
+        assert_eq!(v.commit, "m9");
+        assert_eq!(v.default_branch, "main");
+        assert_eq!(v.via, Some(seventeen));
+        assert_eq!(v.error, None);
+        // The release read compared the landing commit (the fake asserts m9).
+        let s = store
+            .pr_snapshot(&repo("acme/web").key(16))
+            .await
+            .unwrap()
+            .unwrap();
+        let d = PrSnapshot::from_stored(&s).unwrap().delivery.unwrap();
+        assert_eq!(d.commit.as_deref(), Some("m9"));
+        assert_eq!(d.releases.unwrap()[0].contains, Some(true));
+
+        // Contained is final: later items never check it again, and keep the view.
+        f.clock.advance(Duration::minutes(5));
+        enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+            .await
+            .unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        assert_eq!(*f.forge.landing_asked.lock().unwrap(), vec!["m9"]);
+        assert_eq!(f.forge.merged_from_asked.lock().unwrap().len(), 1);
+        assert_eq!(
+            stored_landing(&store, 16).await.and_then(|v| v.contained),
+            Some(true)
+        );
+
+        // A PR item reading #16 again carries the view onto the new snapshot.
+        store
+            .enqueue_engine_work(&axle::store::NewEngineWork {
+                key: &repo("acme/web").key(16),
+                reason: WorkReason::Nudge,
+                not_before: f.clock_now(),
+                now: f.clock_now(),
+            })
+            .await
+            .unwrap();
+        f.clock.advance(Duration::seconds(1));
+        f.forge.ones.lock().unwrap().get_mut(&16).unwrap().taken_at = f.clock_now();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        let s = store
+            .pr_snapshot(&repo("acme/web").key(16))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            s.taken_at,
+            f.clock_now(),
+            "the PR item wrote a new snapshot"
+        );
+        assert_eq!(
+            stored_landing(&store, 16).await.and_then(|v| v.contained),
+            Some(true)
+        );
+    }
+);
+
+store_matrix!(
+    landing_check_rechecks_while_false_and_a_failure_stays_with_its_pr,
+    |store: Arc<dyn Store>| async move {
+        linked_task(
+            &store,
+            vec![DeliveryStage::InPr, DeliveryStage::Merged],
+            &[3, 4, 5],
+        )
+        .await;
+        let f = fx(store.clone());
+        let at = T0 - Duration::minutes(5);
+        f.forge.ones.lock().unwrap().extend([
+            (3, merged_into(3, "feat/a", "feat/x-base", "c3", at)),
+            (4, merged_into(4, "feat/b", "feat/y-base", "c4", at)),
+            // Straight into main: the walk lands it, nothing is read.
+            (5, merged_into(5, "feat/c", "main", "c5", at)),
+        ]);
+        f.forge.landing.lock().unwrap().extend([
+            (
+                "c3".to_string(),
+                Err(ObserveError::Transient("compare reset".into())),
+            ),
+            ("c4".to_string(), Ok(false)),
+        ]);
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        let three = stored_landing(&store, 3).await.unwrap();
+        assert_eq!(three.contained, None);
+        assert_eq!(three.error.as_deref(), Some("transient"));
+        let four = stored_landing(&store, 4).await.unwrap();
+        assert_eq!((four.contained, four.error), (Some(false), None));
+        assert_eq!(stored_landing(&store, 5).await, None);
+        // A failed compare reads no merged PRs for that PR; the other PR's are read.
+        assert_eq!(
+            *f.forge.merged_from_asked.lock().unwrap(),
+            vec!["feat/y-base"]
+        );
+        assert!(
+            f.logs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l
+                    .starts_with("engine: landing of #3 on main github.com/acme/web: transient")),
+            "{:?}",
+            f.logs.lock().unwrap()
+        );
+
+        // Within LANDING_RECHECK nothing is read again.
+        f.clock.advance(Duration::seconds(30));
+        enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+            .await
+            .unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        assert_eq!(f.forge.landing_asked.lock().unwrap().len(), 2);
+
+        // Later: #4's target branch reached main, and #3's compare works now.
+        f.forge
+            .landing
+            .lock()
+            .unwrap()
+            .extend([("c3".to_string(), Ok(false)), ("c4".to_string(), Ok(true))]);
+        f.clock.advance(Duration::minutes(2));
+        enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+            .await
+            .unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        assert_eq!(
+            stored_landing(&store, 4).await.unwrap().contained,
+            Some(true)
+        );
+        let three = stored_landing(&store, 3).await.unwrap();
+        assert_eq!((three.contained, three.error), (Some(false), None));
+
+        // #4 is final; #3 is read again after the next interval.
+        f.clock.advance(Duration::minutes(2));
+        enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+            .await
+            .unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        assert_eq!(
+            *f.forge.landing_asked.lock().unwrap(),
+            vec!["c3", "c4", "c3", "c4", "c3"]
+        );
+    }
+);

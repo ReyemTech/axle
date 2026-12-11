@@ -11,11 +11,11 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::compare::SETTLED_FOLLOW;
-use super::decide::auto_complete::{Landed, landing_commit, parent_chain};
+use super::decide::auto_complete::{Landed, landing_commit, needs_landing_check, parent_chain};
 use super::extend::{EXTENSION_TIMEOUT, ObserverExtensions, apply};
 use super::forge::{Forge, KnownHead, KnownHeads, ListedFiles, ObserveError, ReleaseList};
 use super::log::LogSink;
-use super::model::{CrState, DeliveryView, DeployState, PrSnapshot};
+use super::model::{CrState, DeliveryView, DeployState, LandedVia, LandingView, PrSnapshot};
 use super::queue::{WORK_LEASE, retry_at, work_target};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
@@ -47,6 +47,15 @@ impl ItemError {
 
 /// Compares one item may send for release and deploy containment.
 pub const MAX_COMPARES: usize = 10;
+
+/// Merged PRs one item may check for landing on the default branch (`refresh_landing`);
+/// each check is up to two reads. The rest wait for a later item.
+pub const MAX_LANDING_CHECKS: usize = 10;
+/// How long a landing check that did not find the PR landed is kept before it is read again.
+pub const LANDING_RECHECK: time::Duration = time::Duration::minutes(1);
+/// A PR merged longer ago than this is not checked for landing any more: whatever it shows
+/// then is final.
+pub const LANDING_MAX_AGE: time::Duration = time::Duration::days(14);
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ItemReport {
@@ -114,6 +123,39 @@ fn listed_files(s: &crate::store::StoredSnapshot) -> Option<ListedFiles> {
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     Some(ListedFiles { files, complete })
+}
+
+/// Keeps the landing view (`LandingView`) a stored snapshot of the same PR holds on each of
+/// `snaps` read now from the forge (which never sets one), while it still describes it (the
+/// same merge commit and default branch). `stored` is one repository's rows, so the number
+/// is the key.
+pub(crate) fn carry_landing(snaps: &mut [PrSnapshot], stored: &[StoredSnapshot]) {
+    for s in snaps.iter_mut().filter(|s| s.landing.is_none()) {
+        let view = stored
+            .iter()
+            .find(|r| r.key.number == s.change.number)
+            .and_then(|r| r.snapshot.get("landing"))
+            .and_then(|v| serde_json::from_value::<LandingView>(v.clone()).ok());
+        if let Some(v) = view.filter(|v| v.describes(s)) {
+            s.landing = Some(v);
+        }
+    }
+}
+
+/// Of the PRs that merged a branch into the default branch, the one that took a PR merged
+/// at `merged_at` there: the first merged at or after it, else the latest (which then shows
+/// only that the branch was merged before).
+fn pick_via(all: Vec<LandedVia>, merged_at: Option<OffsetDateTime>) -> Option<LandedVia> {
+    let after = |p: &LandedVia| match (p.merged_at, merged_at) {
+        (Some(theirs), Some(mine)) => theirs >= mine,
+        _ => true,
+    };
+    let first_after = all
+        .iter()
+        .filter(|p| after(p))
+        .min_by_key(|p| (p.merged_at, p.number))
+        .cloned();
+    first_after.or_else(|| all.into_iter().max_by_key(|p| (p.merged_at, p.number)))
 }
 
 impl Observer {
@@ -318,6 +360,7 @@ impl Observer {
                     report.read += 1;
                     snaps.push(s);
                 }
+                carry_landing(&mut snaps, &stored);
             }
             None => {
                 let known: KnownHeads =
@@ -410,6 +453,7 @@ impl Observer {
                         match self.forge.observe_one(&repo, n, known.as_ref()).await {
                             Ok(Some(mut s)) => {
                                 report.read += 1;
+                                carry_landing(std::slice::from_mut(&mut s), &stored);
                                 self.extend(std::slice::from_mut(&mut s)).await;
                                 if self.upsert(&s).await? {
                                     report.written += 1;
@@ -435,6 +479,41 @@ impl Observer {
                     // view is written again. The release side is extra: a failed read (a missing
                     // Contents or Deployments permission, a limit) is logged and recorded on the
                     // PR's delivery view per source, keeps what was read, and never fails the item.
+                    // Where linked merged PRs whose stack walk misses the default branch went,
+                    // before the delivery read, which compares against where they landed.
+                    let landing_before: Vec<Option<LandingView>> =
+                        snaps.iter().map(|s| s.landing.clone()).collect();
+                    let landed = self
+                        .refresh_landing(&repo, &linked, &mut snaps, &stored)
+                        .await;
+                    let changed = snaps
+                        .iter()
+                        .zip(&landing_before)
+                        .filter(|(s, b)| s.landing != **b)
+                        .map(|(s, _)| s);
+                    for s in changed {
+                        if self.upsert(s).await? {
+                            report.written += 1;
+                        }
+                    }
+                    for s in &landed {
+                        if self.upsert(s).await? {
+                            report.written += 1;
+                        }
+                    }
+                    // The stored rows as they are now, for the delivery read.
+                    let stored: Vec<StoredSnapshot> = stored
+                        .iter()
+                        .map(|row| {
+                            match landed.iter().find(|s| s.change.number == row.key.number) {
+                                Some(s) => StoredSnapshot {
+                                    snapshot: s.to_json(),
+                                    ..row.clone()
+                                },
+                                None => row.clone(),
+                            }
+                        })
+                        .collect();
                     let before: Vec<Option<DeliveryView>> =
                         snaps.iter().map(|s| s.delivery.clone()).collect();
                     let mut refreshed = self
@@ -473,6 +552,136 @@ impl Observer {
             }
         }
         Ok(())
+    }
+
+    /// Reads whether each linked merged PR of `repo` whose stack walk does not reach the
+    /// default branch (`needs_landing_check`) landed there anyway, into its `LandingView`:
+    /// whether the default branch contains its merge commit (`Forge::contains`), and the PR
+    /// that merged the branch it merged into into the default branch (`Forge::merged_from`,
+    /// for a parent the engine never observed, or one squashed or rebased).
+    ///
+    /// At most `MAX_LANDING_CHECKS` PRs per item, each read again only once its last check is
+    /// `LANDING_RECHECK` old, never once it shows the PR landed, and never for a PR merged
+    /// more than `LANDING_MAX_AGE` ago. A failed read is logged and recorded on that PR's
+    /// view as its error class (the rule then skips with "couldn't verify landing"); the
+    /// other PRs carry on. A PR observed in this item (`snaps`) is updated in place; any
+    /// other's stored snapshot is returned with its new view.
+    async fn refresh_landing(
+        &self,
+        repo: &super::model::ForgeRepo,
+        linked: &[&InFlight],
+        snaps: &mut [PrSnapshot],
+        stored: &[StoredSnapshot],
+    ) -> Vec<PrSnapshot> {
+        let mut out: Vec<PrSnapshot> = Vec::new();
+        let mut checks = 0usize;
+        let mut seen: HashSet<i64> = HashSet::new();
+        let now = self.clock.now();
+        let candidates: Vec<PrSnapshot> = snaps
+            .iter()
+            .cloned()
+            .chain(
+                stored
+                    .iter()
+                    .filter(|s| !snaps.iter().any(|o| o.change.number == s.key.number))
+                    .filter_map(|s| PrSnapshot::from_stored(s).ok()),
+            )
+            .collect();
+        let recorded = |n: i64| {
+            linked
+                .iter()
+                .find(|g| g.pr.number == Some(n))
+                .and_then(|g| g.pr.stacked_on.map(|(_, p)| p))
+        };
+        let log_failure = |what: String, e: &ObserveError| {
+            (self.log)(format!(
+                "engine: {what} {}/{}: {}: {e}",
+                repo.host,
+                repo.path,
+                e.class()
+            ));
+        };
+        for f in linked {
+            let Some(n) = f.pr.number else { continue };
+            if !seen.insert(n) {
+                continue;
+            }
+            let in_item = snaps.iter().position(|s| s.change.number == n);
+            let mut snap = match in_item {
+                Some(i) => snaps[i].clone(),
+                None => match stored
+                    .iter()
+                    .find(|s| s.key.number == n)
+                    .and_then(|s| PrSnapshot::from_stored(s).ok())
+                {
+                    Some(s) => s,
+                    None => continue,
+                },
+            };
+            if !needs_landing_check(&snap, &parent_chain(&snap, &candidates, &recorded)) {
+                continue;
+            }
+            let (Some(commit), Some(default)) = (
+                snap.change.merge_commit_sha.clone(),
+                snap.change.default_branch.clone(),
+            ) else {
+                continue;
+            };
+            if snap
+                .change
+                .merged_at
+                .is_none_or(|m| now - m > LANDING_MAX_AGE)
+            {
+                continue;
+            }
+            if snap
+                .current_landing()
+                .is_some_and(|v| now - v.read_at < LANDING_RECHECK)
+            {
+                continue;
+            }
+            if checks >= MAX_LANDING_CHECKS {
+                continue;
+            }
+            checks += 1;
+            let mut view = LandingView {
+                read_at: now,
+                commit: commit.clone(),
+                default_branch: default.clone(),
+                contained: None,
+                via: None,
+                error: None,
+            };
+            match self.forge.contains(repo, &commit, &default).await {
+                Ok(c) => view.contained = c,
+                Err(e) => {
+                    log_failure(format!("landing of #{n} on {default}"), &e);
+                    view.error = Some(e.class().to_string());
+                }
+            }
+            if view.error.is_none() {
+                let target = snap.change.target_branch.clone();
+                match self.forge.merged_from(repo, &target, &default).await {
+                    Ok(all) => {
+                        view.via = all.and_then(|all| pick_via(all, snap.change.merged_at));
+                    }
+                    Err(e) => {
+                        log_failure(format!("PRs merged from {target} for #{n}"), &e);
+                        // Contained already settles it; otherwise a squashed parent may
+                        // be what this read missed.
+                        if view.contained != Some(true) {
+                            view.error = Some(e.class().to_string());
+                        }
+                    }
+                }
+            }
+            snap.landing = Some(view);
+            match in_item {
+                Some(i) => snaps[i] = snap,
+                None => out.push(snap),
+            }
+        }
+        out
     }
 
     /// Reads where each linked merged PR of `repo` went, for projects with a GitHub

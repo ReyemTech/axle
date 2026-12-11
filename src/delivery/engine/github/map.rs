@@ -259,6 +259,7 @@ pub(crate) fn to_snapshot(
         taken_at,
         observed_with: label.to_string(),
         delivery: None,
+        landing: None,
         extra: Default::default(),
         extra_errors: Default::default(),
     }

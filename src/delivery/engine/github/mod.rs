@@ -503,6 +503,15 @@ impl Forge for GithubForge {
     ) -> Result<Option<bool>, ObserveError> {
         self.read_contains(repo, commit, target).await
     }
+
+    async fn merged_from(
+        &self,
+        repo: &ForgeRepo,
+        branch: &str,
+        base: &str,
+    ) -> Result<Option<Vec<super::model::LandedVia>>, ObserveError> {
+        self.read_merged_from(repo, branch, base).await
+    }
 }
 
 /// `github.com` for `https://api.github.com`; the host for a GHES base ending in `/api/v3`;

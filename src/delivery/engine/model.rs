@@ -276,6 +276,10 @@ pub struct PrSnapshot {
     /// Releases and deployments read for a merged PR (`None`: not read).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryView>,
+    /// Whether a merged PR whose stack walk does not reach the default branch landed there
+    /// anyway (`None`: not checked). See `LandingView`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing: Option<LandingView>,
     /// Facts observer extensions attached, by extension key (see `ObserverExtension`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -347,7 +351,61 @@ pub struct DeliveryView {
     pub commit: Option<String>,
 }
 
+/// Where a merged change request that did not merge into the default branch went, as the
+/// observer read it from the forge: whether the default branch contains its merge commit
+/// (a parent PR the engine never observed merged it there, or a merge queue landed it while
+/// its base still named the parent's branch), and the PR that merged its target branch into
+/// the default branch (a squash or rebase merge of that parent rewrites the commits, so the
+/// containment is false yet the work landed with it).
+///
+/// It describes `commit` against `default_branch` only: a snapshot with another merge commit
+/// or default branch ignores it. Containment only moves from false to true, so the observer
+/// reads it again while it is not true and stops once it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingView {
+    #[serde(with = "time::serde::rfc3339")]
+    pub read_at: OffsetDateTime,
+    /// The change request's own merge commit, the one checked.
+    pub commit: String,
+    pub default_branch: String,
+    /// The default branch contains `commit`; `None`: not answered (`error`, or the forge
+    /// cannot compare).
+    pub contained: Option<bool>,
+    /// The change request whose source branch is the one this one merged into and which
+    /// merged into the default branch, the latest such (`None`: none found or not read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<LandedVia>,
+    /// The error class of the read that failed on this check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A change request that merged a branch into the default branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandedVia {
+    pub number: i64,
+    pub merge_commit_sha: Option<String>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub merged_at: Option<OffsetDateTime>,
+}
+
+impl LandingView {
+    /// Whether this view describes `s` as it is now: the same merge commit and default branch.
+    pub fn describes(&self, s: &PrSnapshot) -> bool {
+        s.change
+            .merge_commit_sha
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case(&self.commit))
+            && s.change.default_branch.as_deref() == Some(self.default_branch.as_str())
+    }
+}
+
 impl PrSnapshot {
+    /// The landing view that describes this snapshot (`LandingView::describes`).
+    pub fn current_landing(&self) -> Option<&LandingView> {
+        self.landing.as_ref().filter(|v| v.describes(self))
+    }
+
     pub fn key(&self) -> store::PrKey {
         self.repo.key(self.change.number)
     }
@@ -474,6 +532,7 @@ mod tests {
             taken_at: datetime!(2026-12-09 12:00 UTC),
             observed_with: "env:AXL_GITHUB_TOKEN".into(),
             delivery: None,
+            landing: None,
             extra: Default::default(),
             extra_errors: Default::default(),
         }
