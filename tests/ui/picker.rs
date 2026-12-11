@@ -21,7 +21,7 @@ fn option_pairs(doc: &Html, css: &str) -> Vec<(String, String, bool)> {
 }
 
 #[tokio::test]
-async fn the_usage_agent_filter_is_a_picker_over_a_native_select() {
+async fn the_usage_agent_filter_is_a_multiple_picker_over_a_native_select() {
     let app = app().await;
     let a = app.agent(INFRA, "mbp", "claude-code").await;
     app.agent(INFRA, "studio", "codex").await;
@@ -39,8 +39,11 @@ async fn the_usage_agent_filter_is_a_picker_over_a_native_select() {
     let v = select.value();
     assert_eq!(v.attr("name"), Some("agent"));
     assert!(v.attr("data-picker").is_some(), "enhanced by picker.js");
-    assert_eq!(v.attr("data-picker-placeholder"), Some("Search agents"));
-    assert!(v.attr("multiple").is_none(), "one agent at a time");
+    assert_eq!(
+        v.attr("data-picker-placeholder"),
+        Some("All agents; type to add")
+    );
+    assert!(v.attr("multiple").is_some(), "several agents combine");
     assert!(
         v.attr("data-picker-src").is_none(),
         "filters its own options"
@@ -51,18 +54,16 @@ async fn the_usage_agent_filter_is_a_picker_over_a_native_select() {
         "a real label, for the select"
     );
 
-    // "All agents" first, then each agent under its project's optgroup; the one in the
-    // query is selected.
+    // Each agent under its project's optgroup, no "All" option (none selected is all); the
+    // one in the query is selected.
     let opts = option_pairs(&doc, "select#usage-agent option");
-    assert_eq!(opts[0], (String::new(), "All agents".into(), false));
     assert_eq!(
-        opts[1..]
-            .iter()
+        opts.iter()
             .map(|(_, l, s)| (l.as_str(), *s))
             .collect::<Vec<_>>(),
         [("claude-code@mbp", true), ("codex@studio", false)]
     );
-    assert_eq!(opts[1].0, a.agent.id.to_string());
+    assert_eq!(opts[0].0, a.agent.id.to_string());
     assert_eq!(
         page.attrs("select#usage-agent optgroup", "label").len(),
         1,
@@ -76,14 +77,70 @@ async fn the_usage_agent_filter_is_a_picker_over_a_native_select() {
 }
 
 #[tokio::test]
-async fn no_agent_in_the_query_selects_all_agents() {
+async fn no_agent_in_the_query_selects_none_and_repeated_agents_select_each() {
     let app = app().await;
-    app.agent(INFRA, "mbp", "claude-code").await;
+    let a = app.agent(INFRA, "mbp", "claude-code").await;
+    let b = app.agent(INFRA, "studio", "codex").await;
+    app.agent(INFRA, "ci", "opencode").await;
     let cookie = app.login().await;
     let page = app.get("/ui/usage", Some(&cookie)).await;
     let opts = option_pairs(&page.html(), "select#usage-agent option");
-    assert_eq!(opts[0], (String::new(), "All agents".into(), true));
-    assert!(opts[1..].iter().all(|(_, _, s)| !s));
+    assert_eq!(opts.len(), 3);
+    assert!(opts.iter().all(|(_, _, s)| !s), "none selected is all");
+
+    let page = app
+        .get(
+            &format!("/ui/usage?agent={}&agent={}", a.agent.id, b.agent.id),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let mut chosen = page.attrs("select#usage-agent option[selected]", "value");
+    chosen.sort();
+    let mut want = vec![a.agent.id.to_string(), b.agent.id.to_string()];
+    want.sort();
+    assert_eq!(chosen, want, "both agents round-trip into the form");
+}
+
+#[tokio::test]
+async fn the_usage_harness_filter_is_a_multiple_picker() {
+    let app = app().await;
+    app.agent(INFRA, "mbp", "claude-code").await;
+    app.agent(INFRA, "studio", "codex").await;
+    app.agent(INFRA, "ci", "opencode").await;
+    let cookie = app.login().await;
+
+    let page = app
+        .get("/ui/usage?harness=codex&harness=opencode", Some(&cookie))
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let doc = page.html();
+    let select = doc
+        .select(&sel("select#usage-harness"))
+        .next()
+        .expect("the harness select");
+    let v = select.value();
+    assert_eq!(v.attr("name"), Some("harness"));
+    assert!(v.attr("data-picker").is_some(), "enhanced by picker.js");
+    assert!(v.attr("multiple").is_some(), "several harnesses combine");
+    assert_eq!(
+        page.attrs("label#usage-harness-label", "for"),
+        ["usage-harness"]
+    );
+    assert_eq!(
+        option_pairs(&doc, "select#usage-harness option"),
+        [
+            ("claude-code".into(), "claude-code".into(), false),
+            ("codex".into(), "codex".into(), true),
+            ("opencode".into(), "opencode".into(), true),
+        ]
+    );
+    // The single form still selects one.
+    let page = app.get("/ui/usage?harness=codex", Some(&cookie)).await;
+    assert_eq!(
+        page.attrs("select#usage-harness option[selected]", "value"),
+        ["codex"]
+    );
 }
 
 #[tokio::test]
@@ -205,7 +262,7 @@ fn picker_js_drops_stale_server_hits_and_leaves_ime_keys_alone() {
 }
 
 #[tokio::test]
-async fn the_usage_host_filter_is_a_picker_with_all_hosts_first() {
+async fn the_usage_host_filter_is_a_multiple_picker() {
     let app = app().await;
     app.agent(INFRA, "mbp", "claude-code").await;
     app.agent(INFRA, "studio", "codex").await;
@@ -221,26 +278,34 @@ async fn the_usage_host_filter_is_a_picker_with_all_hosts_first() {
     let v = select.value();
     assert_eq!(v.attr("name"), Some("host"));
     assert!(v.attr("data-picker").is_some(), "enhanced by picker.js");
-    assert_eq!(v.attr("data-picker-placeholder"), Some("Search hosts"));
-    assert!(v.attr("multiple").is_none(), "one host at a time");
+    assert_eq!(
+        v.attr("data-picker-placeholder"),
+        Some("All hosts; type to add")
+    );
+    assert!(v.attr("multiple").is_some(), "several hosts combine");
     assert_eq!(page.attrs("label#usage-host-label", "for"), ["usage-host"]);
     assert_eq!(
         option_pairs(&doc, "select#usage-host option"),
         [
-            (String::new(), "All hosts".into(), false),
             ("mbp".into(), "mbp".into(), false),
             ("studio".into(), "studio".into(), true),
         ]
     );
 
-    // No host in the query selects All hosts; a host no agent has is still offered, selected.
+    // No host in the query selects none (all hosts); repeated hosts select each, and a host
+    // no agent has is still offered, selected.
     let page = app.get("/ui/usage", Some(&cookie)).await;
     let opts = option_pairs(&page.html(), "select#usage-host option");
-    assert_eq!(opts[0], (String::new(), "All hosts".into(), true));
-    assert!(opts[1..].iter().all(|(_, _, s)| !s));
-    let page = app.get("/ui/usage?host=gone", Some(&cookie)).await;
+    assert!(opts.iter().all(|(_, _, s)| !s));
+    let page = app.get("/ui/usage?host=gone&host=mbp", Some(&cookie)).await;
     let opts = option_pairs(&page.html(), "select#usage-host option[selected]");
-    assert_eq!(opts, [("gone".into(), "gone".into(), true)]);
+    assert_eq!(
+        opts,
+        [
+            ("gone".into(), "gone".into(), true),
+            ("mbp".into(), "mbp".into(), true),
+        ]
+    );
 }
 
 #[tokio::test]

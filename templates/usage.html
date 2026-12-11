@@ -27,17 +27,13 @@
     {{ project_picker }}
   </div>
   <div class="field">
-    {% call picker::select("usage-agent", "agent", "Agent", agents, placeholder = "Search agents") %}{% endcall %}
+    {% call picker::select("usage-agent", "agent", "Agents", agents, multiple = true, placeholder = "All agents; type to add") %}{% endcall %}
   </div>
   <div class="field">
-    <label for="usage-harness">Harness</label>
-    <select id="usage-harness" name="harness">
-      <option value="">All harnesses</option>
-      {% for o in harnesses %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
-    </select>
+    {% call picker::select("usage-harness", "harness", "Harnesses", harnesses, multiple = true, placeholder = "All harnesses; type to add") %}{% endcall %}
   </div>
   <div class="field">
-    {% call picker::select("usage-host", "host", "Host", hosts, placeholder = "Search hosts") %}{% endcall %}
+    {% call picker::select("usage-host", "host", "Hosts", hosts, multiple = true, placeholder = "All hosts; type to add") %}{% endcall %}
   </div>
   <div class="field">
     <label for="usage-billing">Billing</label>

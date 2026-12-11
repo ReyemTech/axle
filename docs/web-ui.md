@@ -393,11 +393,16 @@ All state is in the query string, so a view can be bookmarked.
 - **Range**: **Today** (since UTC midnight, listed per hour), **7 days** (the default),
   **30 days**, **All time**, or **From/To dates** (whole UTC days, both inclusive; a From
   after To is swapped). Filling in From or To without choosing a range uses the dates.
-- **Filters**: project, agent, harness, host and billing (subscription, api, unknown) are
-  selects. **Agent** is searchable: type part of a harness, host or project to narrow the
-  list (agents are grouped by project), then pick with the arrow keys and `Enter` or a
-  click; `Esc` closes it. Without JavaScript it is a plain select; **Model** takes a model id and **Task id** a task id (its subtasks are included)
-  or `none` for usage while holding no task. A value that names nothing gives an empty
+- **Filters**: project and billing (subscription, api, unknown) are selects. **Agents**,
+  **Harnesses** and **Hosts** take several values: type part of a name to narrow the list
+  (agents are grouped by project and also match their harness, host or project), pick with
+  the arrow keys and `Enter` or a click, and each choice becomes a chip with a **Remove**
+  button; `Backspace` in the empty field removes the last one and `Esc` closes the list.
+  Usage then counts any of the chosen values (agent A or agent B), while the different
+  filters still all apply. No choice means all. In the URL each value repeats its key
+  (`?agent=…&agent=…`); a single `?agent=…` still works. Without JavaScript they are plain
+  multiple selects. **Model** takes a model id and **Task id** a task id (its subtasks are
+  included) or `none` for usage while holding no task. A value that names nothing gives an empty
   table ("No usage matches."); only a malformed date is an error ("Dates are YYYY-MM-DD.").
 - **Group by**: project (the default), task, agent, harness, host, model or day.
 
