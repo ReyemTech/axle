@@ -636,14 +636,58 @@
     else i -= 1;
     items[i].focus();
   });
-  document.addEventListener("keydown", function (e) {
-    // Enter in the field opens the first result, as a jump.
-    if (e.key !== "Enter" || !(e.target instanceof Element) || e.target.id !== "palette-q") return;
+  // Enter in the field opens the first result, as a jump, but only from results for what is
+  // typed now: the fragment's data-query names the query it answers. While those results
+  // are on their way (the 120 ms debounce, then the request), Enter is held and acted on
+  // when they land; if the request fails, the form opens the search page for the query.
+  var paletteEnterPending = false;
+  function paletteResultsCurrent(input) {
+    var r = document.querySelector("#palette-results [data-component='palette-results']");
+    return !!r && r.getAttribute("data-query") === input.value.trim();
+  }
+  function paletteJump(input) {
     var first = paletteItems()[0];
-    if (first) { e.preventDefault(); first.click(); }
+    if (first) first.click();
+    else if (input.form) input.form.submit();
+  }
+  document.addEventListener("keydown", function (e) {
+    if (e.key !== "Enter" || !(e.target instanceof Element) || e.target.id !== "palette-q") return;
+    var input = e.target;
+    if (paletteResultsCurrent(input)) {
+      paletteEnterPending = false;
+      if (paletteItems()[0]) { e.preventDefault(); paletteItems()[0].click(); }
+      return;
+    }
+    // No script runtime to fetch with: let the form open the search page.
+    if (!window.htmx) return;
+    e.preventDefault();
+    paletteEnterPending = true;
+    // Ask now instead of waiting out the debounce; a request already in flight for an
+    // older value is followed by this one.
+    window.htmx.trigger(input, "search");
+  });
+  document.addEventListener("input", function (e) {
+    if (e.target instanceof Element && e.target.id === "palette-q") paletteEnterPending = false;
+  });
+  document.addEventListener("htmx:afterSettle", function (e) {
+    if (!paletteEnterPending || !(e.target instanceof Element) || e.target.id !== "palette-results") return;
+    var input = document.getElementById("palette-q");
+    var d = palette();
+    if (!input || !d || !d.open || !paletteResultsCurrent(input)) return;
+    paletteEnterPending = false;
+    paletteJump(input);
+  });
+  ["htmx:responseError", "htmx:sendError", "htmx:timeout"].forEach(function (name) {
+    document.addEventListener(name, function (e) {
+      var input = document.getElementById("palette-q");
+      if (!paletteEnterPending || e.target !== input) return;
+      paletteEnterPending = false;
+      if (input.form) input.form.submit();
+    });
   });
   document.addEventListener("close", function (e) {
     if (e.target !== palette()) return;
+    paletteEnterPending = false;
     var back = paletteReturn;
     paletteReturn = null;
     if (back && typeof back.focus === "function" && document.contains(back)) back.focus();

@@ -1,7 +1,9 @@
 {#- The palette's grouped results (src/ui/nav.rs). Links open a page or task; a project is a
-    small POST form that sets the scope. Titles are peer-written: askama escapes them. -#}
+    small POST form that sets the scope. Titles are peer-written: askama escapes them.
+    data-query is the (trimmed) query these results answer, so Enter in the palette acts
+    only on results for what is typed now (static/app.js). -#}
 {% import "components/ui.html" as ui %}
-<div class="palette-groups" data-component="palette-results">
+<div class="palette-groups" data-component="palette-results" data-query="{{ q }}">
 {% if !tasks.is_empty() %}<section class="palette-group" aria-labelledby="palette-tasks">
   <h3 id="palette-tasks" class="palette-group-title">Tasks</h3>
   <ul>{% for t in tasks %}<li><a class="palette-item" href="{{ t.href }}" data-palette-item><span class="short-id">{{ t.short }}</span> {{ t.title }} <span class="muted">in {{ t.project }}</span></a></li>{% endfor %}</ul>

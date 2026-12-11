@@ -329,6 +329,32 @@ async fn the_palette_lists_pages_projects_and_resolves_a_short_id() {
     assert!(page.body.contains("Go to Board"));
 }
 
+/// The palette's Enter acts only on results for the query typed now (static/app.js), so each
+/// results fragment names the (trimmed) query it answers, escaped as an attribute.
+#[tokio::test]
+async fn palette_results_carry_the_query_they_answer() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let query_of = |r: &Page| -> Vec<String> {
+        r.html()
+            .select(&Selector::parse("[data-component='palette-results']").unwrap())
+            .map(|d| d.value().attr("data-query").unwrap().to_string())
+            .collect()
+    };
+
+    let all = app.get("/ui/search/results?q=", Some(&cookie)).await;
+    assert_eq!(query_of(&all), [""]);
+    let sett = app
+        .get("/ui/search/results?q=%20sett%20", Some(&cookie))
+        .await;
+    assert_eq!(query_of(&sett), ["sett"]);
+    let odd = app
+        .get("/ui/search/results?q=a%22%3Cb%3E", Some(&cookie))
+        .await;
+    assert_eq!(query_of(&odd), ["a\"<b>"]);
+    assert!(!odd.body.contains("data-query=\"a\"<b>"), "{}", odd.body);
+}
+
 #[tokio::test]
 async fn wake_ups_toggle_states_its_state_and_requires_a_confirm() {
     let app = app().await;
