@@ -379,7 +379,7 @@ session when it ended).
 1. **Request.** The human presses **Run on fleet** on a task (choosing a harness, or the
    project's default), or autonomy dispatches (below). The service checks: the task is
    `open` (or a lapsed claim), **or**, for a follow-up run, still held by an *ended* fleet
-   session of this task's previous run, in `claimed`, `review` or `delivering`. The guarded
+   session of this task's previous run, in `claimed`, `review`, `delivering` or `blocked` (a human reply to a run that blocked on a question starts the follow-up, which unblocks the task when it claims it). The guarded
    claim statement checks that the holder's session belongs to a settled run of the same
    task, so a follow-up never takes a task from a live or human session. The follow-up
    run's session then becomes the owner when it starts, keeping the task's status. It is
