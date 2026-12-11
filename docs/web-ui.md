@@ -50,7 +50,9 @@ Every page, Engine and Metrics included, shares one bar. From left to right:
 ### Search or jump
 
 `⌘K` / `Ctrl K`, or the bar's **Search or jump**, opens a palette over the page. Type to narrow
-it: **Pages** go to a section, **Project scope** switches the bar's picker, and a task id
+it: **Pages** go to a section, **Settings** match a setting's key (`work.max_parallel_builds`)
+or its label and open its row on the Settings page, **Project scope** switches the bar's
+picker, and a task id
 (`axl-1a2b3c4d`, or its 8 digits) jumps to that task. With a project scope set, only that
 project's tasks are found. Arrow keys move through the results, `Enter` opens one (from the
 field it opens the first), and `Esc` closes the palette and puts focus back where it was.
@@ -60,6 +62,40 @@ When [autonomy](concepts.md#autonomy) is on in a project but held there (a limit
 `work.autonomy_limit_percent`, no limit reading, the API budget, quiet hours), the bar shows
 **autonomy held**, linking to the Projects page that says why (each held project's row, and
 its page's Autonomy section).
+
+### Keyboard shortcuts
+
+Press `?` (or **Keyboard shortcuts** at the foot of any page) for the list. Shortcuts wait
+while you type in a field and while another dialog is open.
+
+| Keys | Does |
+|---|---|
+| `g` `h` | Home |
+| `g` `n` | Needs you |
+| `g` `b` | Board |
+| `g` `a` | Activity |
+| `g` `u` | Usage |
+| `g` `m` | Metrics |
+| `g` `e` | Engine |
+| `g` `p` | Projects |
+| `g` `s` | Settings |
+| `g` `t` | Tokens |
+| `⌘K` / `Ctrl K` | Search or jump |
+| `/` | Filter this page |
+| `j` `k` | Move down and up a list; `Enter` expands the selected card |
+| `⌘ Enter` / `Ctrl Enter` | Send the form you are writing in |
+| `Esc` | Close a dialog or menu |
+
+Press `g`, then the page's key within a second and a half. The go-to keys load the page like
+a click on the bar's link, without a reload.
+
+### Confirm dialogs
+
+An act you cannot take back (cancel or force-release a task, unlink a PR or a dependency,
+revoke a token, scope or code, cancel a handoff, turn autonomy off) opens a small dialog that
+names it and says what happens next, with the act's own verb on the button. `Esc` or
+**Close** leaves everything as it was and puts focus back on the button you pressed. Without
+JavaScript the same button opens the dialog's text and form in place.
 
 ### Moving around without reloads
 
@@ -87,7 +123,7 @@ recount Needs you. A change Axle is not told about as an event (rare) shows with
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/board-dark.webp">
-  <img src="images/board-light.webp" width="1440" alt="The board with a Needs you strip above five columns: open, claimed, blocked, review and done. Cards show title, status, project, holder, presence and lease time left.">
+  <img src="images/board-light.webp" width="1440" alt="The board under the top bar: the Board title, a one-line Needs you summary with an Open button, one filter row (Priority, View, Key, New task), then open, claimed, blocked, review, shipping and done columns. Cards show title, status word, project, short id, holder and presence.">
 </picture>
 
 The board has five columns: **open**, **claimed** (which also holds `planning` tasks),
@@ -111,14 +147,12 @@ session, so its card sits in **Claimed** with both subtasks as its stops, and th
 task's page shows "Subtask of" the new parent and a "moved under new parent" event. Once its
 last subtask closes, that parent moves to **Done** by itself (or **Shipping** while a PR of
 its own delivers), and its thread gets a "subtasks finished" note from Axle listing each
-subtask's outcome. Use the single-line **Project** selector above the columns to switch scope. It lists **All
-projects** and projects represented by visible board work: Open (including Requested),
-Claimed and Planning, Blocked, Review, Shipping or delivery stages, and unacknowledged Done
-work. Auto-acked unseen Done work also keeps its project in the selector. Membership is based
-on the full board work set, so priority ordering and column caps do not hide a project. A
-project with no board work stays available while selected, so you can see its empty board.
-Spanning parent tasks make each participating project available. The **New task** form still
-lists every project for its lead and **Also involves** choices. Every card also shows its short id (`axl-…`) and,
+subtask's outcome. The board shows the top bar's [project scope](#the-top-bar); it has no
+project picker of its own. A link with `?project=` shows that project (or All projects with
+`?project=`) without changing the remembered scope. One row above the columns holds the
+filters: **Priority** (Any, Urgent, High, Normal, Low), **View** (Detailed or Compact), the
+autonomy chip, **Key** and **New task**. The **New task** form lists every project for its
+lead and **Also involves** choices. Every card also shows its short id (`axl-…`) and,
 once a pull request is linked, a `PR #123` link. With the [GitHub source](delivery.md#github)
 on, the card adds, as labelled chips: `CI passing`, `CI failing`, `CI pending` or `no CI`
 (while the task is in PR or earlier, each linking to the PR's checks), `merged 2h ago`
@@ -600,7 +634,7 @@ card says "Also unblocks: &lt;title&gt;", since your decision there unblocks bot
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/task-plan-approval-dark.webp">
-  <img src="images/task-plan-approval.webp" width="1440" alt="A task page with a plan awaiting approval: the plan text, an Approve plan button and a Request changes note field, then lease, subtasks, thread and history sections, with Post to the thread, Take over and Projects panels on the right.">
+  <img src="images/task-plan-approval.webp" width="1440" alt="A task page with a plan awaiting approval: the plan text, one Approve button per path the plan offers, Approve as written and a Request changes note field, then the lease and delivery sections, with Post to the thread, Priority, Take over and Projects panels on the right.">
 </picture>
 
 Under the title, the header names the status, the project, the priority ("priority: high";
@@ -722,14 +756,16 @@ On the side:
   by you, with an optional note, also when its owner's session is gone or no one ever
   claimed it. The owner and lease are cleared; the history shows *done* "marked done by the
   human: <your note>". Tasks waiting on it unblock and its parent rolls up as when an agent
-  completes it. Without open subtasks the browser asks once. With open subtasks (any task
+  completes it. Without open subtasks **Mark done…** opens a confirm dialog that says who
+loses the claim, with the optional note inside it. With open subtasks (any task
   below it not done or cancelled) a confirm page lists them and offers **Mark only this
   task done** (they stay open with their owners) or **Mark this task and its N open
   subtasks done** (each is recorded done by you with the same note, deepest first, all or
   nothing; a delivering subtask keeps its owner), plus **Cancel**. A delivering task has its
   own **Mark done** in the Delivery panel, which skips the remaining stages.
 - **Take over**: **Force release** (back to `open`, also offered while delivering) and
-  **Cancel task**. Both ask for confirmation.
+  **Cancel task**. Each opens a confirm dialog that names the consequence (the holder loses
+the claim and the task reopens; a cancelled task stops for good).
 - **Projects**: the lead and participating projects, and **Add project** for a top-level
   task. Projects are never removed.
 - **Link a task**: pick what this task is (*related to*, *a follow-up of*, *a duplicate of*,
@@ -881,7 +917,7 @@ answers are written by the agent, so they are shown as plain text, never as mark
 
 ## Projects
 
-<img src="images/projects.webp" width="1440" alt="The Projects page listing three projects by display name with their keys and a rename field for each.">
+<img src="images/projects.webp" width="1440" alt="The Projects page: a search field, then one row per project with its key, tasks by state, delivery stages, autonomy and delivery health, and an Open link to the project's page.">
 
 Projects appear here on first contact. **Projects** lists every project, whatever the
 [project scope](#the-top-bar), one row each: the display name (it opens the project's page),
@@ -994,7 +1030,7 @@ next good poll.
 
 ## Tokens
 
-<img src="images/tokens.webp" width="1440" alt="The Tokens page listing four agent tokens by label with active or revoked state, last use and creation time, and a Revoke button on each active token.">
+<img src="images/tokens.webp" width="1440" alt="The Tokens page: Connect a machine with a one-time code form, then the active tokens, each with its state in words, last use, host, a Rename host field and a Revoke button that opens a confirm.">
 
 One row per agent token: label, state, last use and creation time. The last use is
 recorded at most every 5 minutes per token, so it can lag a busy token by that much.
@@ -1163,4 +1199,4 @@ on every use (`no-cache` with an `ETag`, so an unchanged file costs a `304`).
 
 At phone width the Needs you rows wrap onto two lines and the board's columns scroll sideways.
 
-<img src="images/board-mobile.webp" width="390" alt="The board on a 390 pixel wide phone screen: the top bar, the Needs you cards stacked, then the first board column with the next ones scrolling sideways.">
+<img src="images/board-mobile.webp" width="390" alt="The board on a 390 pixel wide phone screen: the two-row top bar, the Board title, the Needs you summary, the filter row, then the first board column with the next ones scrolling sideways.">

@@ -1,12 +1,12 @@
 {% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
 {% import "components/ui.html" as ui %}
 {% block title %}Mark done · {{ title }}{% endblock %}
 {% block content %}
-<div class="page-head">
-  <p class="crumb"><a href="/ui/tasks/{{ id }}"><span class="crumb-label">Back to the task</span></a></p>
-  <h1 class="page-title">Mark done: <span class="peer-text">{{ title }}</span></h1>
+<p class="crumb"><a href="/ui/tasks/{{ id }}"><span class="crumb-label">Back to the task</span></a></p>
+{% call layout::page_head("Mark done: " ~ title) %}
   <p class="muted">{% call ui::pill(project) %}{% endcall %}</p>
-</div>
+{% endcall %}
 <section class="panel confirm" aria-labelledby="confirm-title">
   <h2 class="panel-title" id="confirm-title">This task has {{ open.len() }} open {% if open.len() == 1 %}subtask{% else %}subtasks{% endif %}</h2>
   <ul class="child-list" data-open-subtasks>

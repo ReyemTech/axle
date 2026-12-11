@@ -645,6 +645,52 @@ impl CardView {
         })
     }
 
+    /// The autonomy nudge chip's words ("nudge 2 of 3") and its tooltip.
+    pub fn nudge_text(&self) -> String {
+        self.nudge
+            .map(|(n, of)| format!("nudge {n} of {of}"))
+            .unwrap_or_default()
+    }
+    pub fn nudge_tip(&self) -> String {
+        self.nudge.map_or_else(String::new, |(n, of)| {
+            format!(
+                "Autonomy nudged the idle agent holding this task {n} time{}; after {of} \
+                 without progress it hands the task to you",
+                if n == 1 { "" } else { "s" }
+            )
+        })
+    }
+
+    /// The overlap chip's words and its tooltip.
+    pub fn overlaps_text(&self) -> String {
+        format!("overlaps {}", self.overlaps)
+    }
+    pub fn overlaps_tip(&self) -> String {
+        format!(
+            "Its reserved paths (declared, or changed in its open PR) overlap {} other live \
+             task{} in this project: open the task to see which files",
+            self.overlaps,
+            if self.overlaps == 1 { "" } else { "s" }
+        )
+    }
+
+    /// A compact parent's "2 review" chip.
+    pub fn sub_review_text(&self) -> String {
+        format!("{} review", self.sub_review())
+    }
+
+    /// A compact parent's subtask chip tooltip ("2 subtasks blocked").
+    pub fn sub_tip(&self, status: &str) -> String {
+        let (n, what) = match status {
+            "blocked" => (
+                self.progress.as_ref().map_or(0, |p| p.blocked as usize),
+                "blocked",
+            ),
+            _ => (self.sub_review(), "in review"),
+        };
+        format!("{n} subtask{} {what}", if n == 1 { "" } else { "s" })
+    }
+
     /// A compact card's lease state: `ok`, `low` (under a fifth left) or `expired`.
     pub fn lease_state(&self) -> &'static str {
         match &self.lease {
@@ -1339,19 +1385,12 @@ pub struct ProjectOption {
 #[template(path = "board.html")]
 struct BoardPage {
     shell: Shell,
-    /// The board's project picker: projects represented by unacknowledged board work, plus
-    /// the selected empty project.
-    project_picker: ProjectPicker,
-    /// Whether htmx should replace the existing switcher out of band.
-    project_switcher_oob: bool,
     /// Every project remains available when creating a task.
     projects: Vec<ProjectOption>,
     /// New task's lead project.
     new_task_picker: ProjectPicker,
     /// The filtered project's id (for the autonomy chip's re-fetch URL).
     filter: Option<String>,
-    /// The priority filter (`high`), kept by the project links.
-    priority: Option<&'static str>,
     /// The board bar's priority choices: Any, Urgent, High, Normal, Low.
     priority_links: Vec<PriorityLink>,
     /// The columns re-fetch URL, with the board's filters.
@@ -1429,9 +1468,6 @@ struct ColumnsFragment {
     csrf: Option<String>,
     columns: Vec<ColumnView>,
     ack_back: String,
-    project_picker: ProjectPicker,
-    priority: Option<&'static str>,
-    project_switcher_oob: bool,
 }
 
 #[derive(Deserialize)]
@@ -1559,50 +1595,6 @@ pub(super) fn picker_over(picker: ProjectPicker, options: &[ProjectOption]) -> P
     options.iter().fold(picker, |p, o| {
         p.option(&o.id, Some(&o.key), &o.name, o.selected)
     })
-}
-
-/// The board bar's project picker: All projects first, submitted on change.
-fn board_picker(options: &[ProjectOption]) -> ProjectPicker {
-    picker_over(
-        ProjectPicker::new("board-project", "project", "Project")
-            .with_all("All projects")
-            .hidden_label()
-            .autosubmit(),
-        options,
-    )
-}
-
-/// Board filter options come from the same work sets as the columns, before priority and
-/// card caps. The store returns their lead and participating projects in one aggregate query.
-async fn board_project_options(
-    state: &AppState,
-    labels: &Labels<'_>,
-    selected: Option<ProjectId>,
-) -> StoreResult<Vec<ProjectOption>> {
-    let all_settings = settings::all_effective(&*state.store).await?;
-    let now = state.clock.now();
-    let mut done_visibility = TaskFilter {
-        status: Some(TaskStatus::Done),
-        top_level: true,
-        ..TaskFilter::default()
-    };
-    all_settings.done_filter(&mut done_visibility, false, now);
-    let represented: HashSet<ProjectId> = state
-        .store
-        .board_project_ids(&done_visibility)
-        .await?
-        .into_iter()
-        .collect();
-    Ok(project_options(labels, selected)
-        .into_iter()
-        .filter(|option| {
-            let id = option
-                .id
-                .parse::<ProjectId>()
-                .expect("project options contain valid project ids");
-            represented.contains(&id) || selected == Some(id)
-        })
-        .collect())
 }
 
 /// The project named by `?project=` (its id or its key); `None` when absent or blank.
@@ -2272,7 +2264,6 @@ pub async fn board(
         let sep = if base.contains('?') { '&' } else { '?' };
         format!("{base}{sep}set={set}")
     };
-    let project_picker = board_picker(&board_project_options(&state, &labels, filter_id).await?);
     let projects = project_options(&labels, filter_id);
     let new_task_picker = picker_over(
         ProjectPicker::new("new-project", "project", "Lead project").required(),
@@ -2292,12 +2283,9 @@ pub async fn board(
     };
     html(&BoardPage {
         shell,
-        project_picker,
-        project_switcher_oob: false,
         projects,
         new_task_picker,
         filter: filter.map(|p| p.id.to_string()),
-        priority: scope.priority.map(|p| p.as_str()),
         priority_links: priority_links(scope),
         columns_href: with_query("/ui/board/columns", scope, &[]),
         columns,
@@ -2325,15 +2313,10 @@ pub async fn board_columns(
     let expand = Expand::parse(q.expand.as_deref());
     let compact = compact(&state, &headers).await;
     let columns = columns(&state, &mut labels, scope, &expand, compact).await?;
-    let project_picker =
-        board_picker(&board_project_options(&state, &labels, scope.project).await?);
     html(&ColumnsFragment {
         csrf: Some(session.csrf),
         columns,
         ack_back: board_href(scope, &[]),
-        project_picker,
-        priority: scope.priority.map(|p| p.as_str()),
-        project_switcher_oob: true,
     })
 }
 

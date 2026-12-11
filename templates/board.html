@@ -1,31 +1,39 @@
 {% extends "components/shell.html" %}
 {% import "components/ui.html" as ui %}
+{% import "components/layout.html" as layout %}
 {% block title %}Board{% endblock %}
 {% block content %}
 {#- The included partials read the token as `csrf`, as their fragment structs do. -#}
 {% let csrf = shell.csrf %}
+<h1 class="page-title board-title">Board</h1>
 {% if let Some(strip) = strip %}{{ strip|safe }}{% else %}{% include "_needs_lazy.html" %}{% endif %}
-<div class="board-bar">
-  {% include "_board_project_switcher.html" %}
-  <span id="autonomy-chip" hx-get="/ui/board/autonomy{% if let Some(f) = filter %}?project={{ f }}{% endif %}" hx-trigger="sse:overview delay:300ms, every 30s" hx-swap="innerHTML">{% include "_autonomy_chip.html" %}</span>
-  <nav class="segmented density" aria-label="Card view">
-    <a href="{{ detailed_href }}" data-density-link hx-boost="false"{% if !compact %} aria-current="true"{% endif %}>Detailed</a>
-    <a href="{{ compact_href }}" data-density-link hx-boost="false"{% if compact %} aria-current="true"{% endif %}>Compact</a>
+<div class="board-bar filter-bar" data-component="filter-bar">
+  <nav class="priority-filter" aria-label="Priority filter">
+    <span class="filter-label">Priority</span>
+    <span class="segmented">{% for l in priority_links %}<a href="{{ l.href }}"{% if l.current %} aria-current="true"{% endif %}>{{ l.label }}</a>{% endfor %}</span>
   </nav>
+  <span id="autonomy-chip" hx-get="/ui/board/autonomy{% if let Some(f) = filter %}?project={{ f }}{% endif %}" hx-trigger="sse:overview delay:300ms, every 30s" hx-swap="innerHTML">{% include "_autonomy_chip.html" %}</span>
+  <span class="view-group">
+    <span class="filter-label">View</span>
+    <nav class="segmented density" aria-label="Card view">
+      <a href="{{ detailed_href }}" data-density-link hx-boost="false"{% if !compact %} aria-current="true"{% endif %}>Detailed</a>
+      <a href="{{ compact_href }}" data-density-link hx-boost="false"{% if compact %} aria-current="true"{% endif %}>Compact</a>
+    </nav>
+  </span>
   <details class="key">
     <summary class="button-like">Key</summary>
     <dl class="key-list">
-      <div><dt><span class="aspect" data-aspect="open" aria-hidden="true"></span>open</dt><dd>Waiting for an agent to claim it.</dd></div>
-      <div><dt><span class="aspect" data-aspect="requested" aria-hidden="true"></span>requested</dt><dd>Another agent asked for this work; it waits in the Open column's Requested lane for your approval and cannot be claimed yet.</dd></div>
-      <div><dt><span class="aspect" data-aspect="gated" aria-hidden="true"></span>blocked by other tasks</dt><dd>Open, but its blockers are not done, cancelled or merged yet; it waits in the Open column's lane of that name, and nobody can claim it.</dd></div>
+      <div><dt>{% call ui::state("open", "open") %}{% endcall %}</dt><dd>Waiting for an agent to claim it.</dd></div>
+      <div><dt>{% call ui::state("requested", "requested") %}{% endcall %}</dt><dd>Another agent asked for this work; it waits in the Open column's Requested lane for your approval and cannot be claimed yet.</dd></div>
+      <div><dt>{% call ui::state("gated", "blocked by other tasks") %}{% endcall %}</dt><dd>Open, but its blockers are not done, cancelled or merged yet; it waits in the Open column's lane of that name, and nobody can claim it.</dd></div>
       <div><dt><span class="key-tag" data-chip="blocked-by">Blocked by axl-1a2b3c4d +1</span></dt><dd>The task it waits on (its short id), and how many more; hover for their titles. It clears when each is done, cancelled or merged.</dd></div>
-      <div><dt><span class="aspect" data-aspect="queued" aria-hidden="true"></span>queued</dt><dd>Approved or started, and waiting for a free session to take it.</dd></div>
-      <div><dt><span class="aspect" data-aspect="planning" aria-hidden="true"></span>planning</dt><dd>Held by an agent writing a plan; no work starts until you approve it.</dd></div>
-      <div><dt><span class="aspect" data-aspect="plan-submitted" aria-hidden="true"></span>plan awaiting you</dt><dd>The plan is waiting for your Approve or Request changes; its lease does not run.</dd></div>
-      <div><dt><span class="aspect" data-aspect="claimed" aria-hidden="true"></span>claimed</dt><dd>One agent holds it under a lease.</dd></div>
-      <div><dt><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>blocked</dt><dd>Stuck; waiting on someone.</dd></div>
-      <div><dt><span class="aspect" data-aspect="review" aria-hidden="true"></span>review</dt><dd>Finished work awaiting a check.</dd></div>
-      <div><dt><span class="aspect" data-aspect="delivering" aria-hidden="true"></span>delivering</dt><dd>In delivery: block cleared, train still moving.</dd></div>
+      <div><dt>{% call ui::state("queued", "queued") %}{% endcall %}</dt><dd>Approved or started, and waiting for a free session to take it.</dd></div>
+      <div><dt>{% call ui::state("planning", "planning") %}{% endcall %}</dt><dd>Held by an agent writing a plan; no work starts until you approve it.</dd></div>
+      <div><dt>{% call ui::state("plan-submitted", "plan awaiting you") %}{% endcall %}</dt><dd>The plan is waiting for your Approve or Request changes; its lease does not run.</dd></div>
+      <div><dt>{% call ui::state("claimed", "claimed") %}{% endcall %}</dt><dd>One agent holds it under a lease.</dd></div>
+      <div><dt>{% call ui::state("blocked", "blocked") %}{% endcall %}</dt><dd>Stuck; waiting on someone.</dd></div>
+      <div><dt>{% call ui::state("review", "review") %}{% endcall %}</dt><dd>Finished work awaiting a check.</dd></div>
+      <div><dt>{% call ui::state("delivering", "delivering") %}{% endcall %}</dt><dd>In delivery: block cleared, train still moving.</dd></div>
       <div><dt><span class="key-tag" data-chip="ship-merge">needs your merge</span></dt><dd>In the Shipping column: its pull request waits for you to merge it. These cards come first, with any card that has urgent mail.</dd></div>
       <div><dt><span class="key-tag" data-chip="ship-working">PR open · agent working</span></dt><dd>Its pull request is open and the agent still holds the task (review rounds); it shows here, not in Claimed.</dd></div>
       <div><dt><span class="key-tag" data-chip="ship-release">merged · waiting for release</span></dt><dd>Merged; waiting for a release.</dd></div>
@@ -37,10 +45,10 @@
       <div><dt><span class="key-tag" data-chip="priority-low">low priority</span></dt><dd>Picked after normal work. Normal priority shows no chip.</dd></div>
       <div><dt><span class="key-tag" data-chip="nudge">nudge 2 of 3</span></dt><dd>Autonomy woke the idle agent holding this task twice; after the third without progress it hands the task to you as No progress.</dd></div>
       <div><dt><span class="key-tag" data-chip="autonomy">Autonomy: pick up</span> / <span class="key-tag" data-chip="autonomy-held">Autonomy held</span></dt><dd>Autonomy is on for the project, with its harness limits; held names what stops it (a limit window, no limit reading, the API budget, quiet hours). Projects has the details and the off switch.</dd></div>
-      <div><dt><span class="aspect" data-aspect="done" aria-hidden="true"></span>done</dt><dd>Finished; on the board until you ack it or it auto-acks.</dd></div>
+      <div><dt>{% call ui::state("done", "done") %}{% endcall %}</dt><dd>Finished; on the board until you ack it or it auto-acks.</dd></div>
       <div><dt><span class="key-lease" aria-hidden="true"></span>lease</dt><dd>Bar length is the time left on the claim; amber when under a fifth remains.</dd></div>
       <div><dt><span class="key-stations" aria-hidden="true"><span class="station" data-status="done"></span><span class="station" data-status="claimed"></span><span class="station" data-status="open"></span></span>subtasks</dt><dd>One stop per subtask, in order; hover a stop for its title.</dd></div>
-      <div><dt><span class="aspect" data-aspect="live" aria-hidden="true"></span>live / <span class="aspect" data-aspect="stale" aria-hidden="true"></span>stale</dt><dd>The holder's session sent a heartbeat in the last 90 seconds, or has not.</dd></div>
+      <div><dt>{% call ui::state("live", "live") %}{% endcall %} / {% call ui::state("stale", "stale") %}{% endcall %}</dt><dd>The holder's session sent a heartbeat in the last 90 seconds, or has not.</dd></div>
       <div><dt><span class="line-swatch" data-line="1" aria-hidden="true"></span>line</dt><dd>Each project has its own colour.</dd></div>
     </dl>
   </details>
@@ -75,10 +83,6 @@
   </details>
   {% endif %}{% endif %}
 </div>
-<nav class="priority-filter" aria-label="Priority filter">
-  <span class="filter-label">Priority</span>
-  <span class="segmented">{% for l in priority_links %}<a href="{{ l.href }}"{% if l.current %} aria-current="true"{% endif %}>{{ l.label }}</a>{% endfor %}</span>
-</nav>
 <div id="columns" class="columns"
      hx-get="{{ columns_href }}"
      hx-trigger="sse:board delay:300ms, every 60s, axl:refetch" hx-swap="innerHTML">

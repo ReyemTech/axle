@@ -277,7 +277,7 @@ async fn force_release_offered_while_delivering() {
     assert_eq!(
         select_texts(
             &page,
-            &format!("form[action='{path}/force-release'] button")
+            &format!("dialog form[action='{path}/force-release'] button[type=submit]")
         ),
         ["Force release"]
     );

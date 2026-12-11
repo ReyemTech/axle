@@ -30,7 +30,7 @@
 {% block content %}{% endblock %}
 </main>
 {% if !shell.partial %}{% call ui::toasts() %}{% endcall %}
-<footer class="keys" aria-hidden="true"><kbd>j</kbd> <kbd>k</kbd> move <span class="sep"></span> <kbd>Enter</kbd> expand <span class="sep"></span> <kbd>/</kbd> filter</footer>
+<footer class="keys" data-js-only><button type="button" class="link" data-dialog-open="keys-help" aria-haspopup="dialog" aria-keyshortcuts="Shift+Slash">Keyboard shortcuts <kbd>?</kbd></button></footer>
 </body>{% endif %}
 {% else %}
 <body class="bare">

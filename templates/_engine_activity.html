@@ -1,3 +1,5 @@
+{% import "components/ui.html" as ui %}
+{% import "components/layout.html" as layout %}
 <section aria-labelledby="engine-activity">
   <div class="section-head">
     <h2 id="engine-activity" class="section-title">Activity</h2>
@@ -33,10 +35,9 @@
     <div class="field usage-actions"><button type="submit" class="secondary">Apply filters</button></div>
   </form>
   {% if a.rows.is_empty() %}
-  <p class="empty">No engine decisions{% if !a.filters.repo.is_empty() || !a.filters.pr.is_empty() || !a.filters.rule.is_empty() || !a.filters.outcome.is_empty() || !a.filters.credential.is_empty() %} match these filters{% else %} yet. They appear once the shadow engine (<code>AXL_ENGINE_SHADOW=true</code>) has a snapshot of an in-flight pull request{% endif %}.</p>
+  {% call ui::empty_with() %}No engine decisions{% if !a.filters.repo.is_empty() || !a.filters.pr.is_empty() || !a.filters.rule.is_empty() || !a.filters.outcome.is_empty() || !a.filters.credential.is_empty() %} match these filters{% else %} yet. They appear once the shadow engine (<code>AXL_ENGINE_SHADOW=true</code>) has a snapshot of an in-flight pull request{% endif %}.{% endcall %}
   {% else %}
-  <div class="usage-scroll">
-    <table class="usage-table engine-table">
+  {% call layout::table("Engine decisions", "engine-table") %}
       <thead>
         <tr>
           <th scope="col">Last seen</th>
@@ -59,13 +60,12 @@
           <td>{{ self.rule_label(row.rule) }}</td>
           <td class="mono">{{ self.decision(row) }}</td>
           <td class="engine-reason">{{ row.reason }}</td>
-          <td><span class="chip" data-chip="outcome-{{ row.outcome.as_str() }}">{{ self.outcome(row.outcome) }}</span></td>
+          <td>{% call ui::chip("outcome-" ~ row.outcome.as_str(), self.outcome(row.outcome)) %}{% endcall %}</td>
           <td class="mono">{% if let Some(c) = row.credential %}{{ c }}{% else %}<span class="muted">none</span>{% endif %}</td>
           <td class="num" title="first seen {{ row.first_seen_at }}">{{ row.seen_count }}</td>
         </tr>
         {% endfor %}
       </tbody>
-    </table>
-  </div>
+  {% endcall %}
   {% endif %}
 </section>

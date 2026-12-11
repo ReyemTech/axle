@@ -1,5 +1,5 @@
 {% import "components/ui.html" as ui %}
-{% if children.is_empty() %}<p class="empty">No subtasks.</p>{% else %}
+{% if children.is_empty() %}{% call ui::empty("No subtasks.") %}{% endcall %}{% else %}
 <ul class="child-list">
 {% for c in children %}
   <li class="child" data-status="{{ c.status }}">

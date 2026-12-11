@@ -1,4 +1,6 @@
 {% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% import "components/confirm.html" as confirm %}
 {% import "components/ui.html" as ui %}
 {% block title %}{{ task.title }}{% endblock %}
 {% block content %}
@@ -11,7 +13,7 @@
     {% if let Some((pid, ptitle)) = task.parent %}<p class="crumb"><a href="/ui/tasks/{{ pid }}"><span class="crumb-label">Subtask of</span> {{ ptitle }}</a></p>{% endif %}
     <h1 class="task-title">{{ task.title }}</h1>
     <div class="task-meta">
-      <span class="status" data-aspect="{{ task.aspect }}"><span class="aspect" data-aspect="{{ task.aspect }}" aria-hidden="true"></span>{{ task.label }}</span>
+      <span class="status" data-aspect="{{ task.aspect }}">{% call ui::state(task.aspect, task.label) %}{% endcall %}</span>
       {% call ui::pill(task.project) %}{% endcall %}
       <span class="priority" data-priority="{{ task.priority }}" title="Task priority: agents pick higher priority work first">priority: {{ task.priority }}</span>
       {% if !task.also.is_empty() %}<span class="also"><span class="muted">also</span> {% for p in task.also %}{% call ui::pill(p) %}{% endcall %}{% endfor %}</span>{% endif %}
@@ -20,17 +22,9 @@
       {% if let Some(oh) = owner_handoff %}<span class="owner-handoff">
         {% if let Some(h) = oh.panel %}<span class="agent-handoff">{{ h.chip }}</span> <span class="agent-handoff-why muted">{{ h.why }}</span>{% if h.viewable %} <a class="agent-handoff-view" href="/ui/handoffs/{{ h.id }}">View handoff</a>{% endif %}{% endif %}
         {% if let Some(token) = shell.csrf %}{% if let Some(hid) = oh.live_handoff() %}
-        <form class="agent-action" method="post" action="/ui/handoffs/{{ hid }}/cancel" data-confirm="Cancel this handoff? The session keeps its context.">
-          {% call ui::csrf(token) %}{% endcall %}
-          <input type="hidden" name="back" value="/ui/tasks/{{ task.id }}">
-          <button type="submit" class="secondary">Cancel handoff</button>
-        </form>
+        <span class="agent-action">{% call confirm::dialog("task-cancel-handoff", "Cancel handoff…", "Cancel this handoff?", "The session keeps its context and carries on where it is.", "/ui/handoffs/" ~ hid ~ "/cancel", "Cancel handoff", token) %}<input type="hidden" name="back" value="/ui/tasks/{{ task.id }}">{% endcall %}</span>
         {% else if oh.live %}
-        <form class="agent-action" method="post" action="/ui/sessions/{{ oh.session_id }}/handoff" data-confirm="Ask {{ oh.label }} to write a handoff and continue in a fresh session?">
-          {% call ui::csrf(token) %}{% endcall %}
-          <input type="hidden" name="back" value="/ui/tasks/{{ task.id }}">
-          <button type="submit" class="secondary" title="Axle asks the agent to write a session handoff, then it continues in a fresh session">Hand off</button>
-        </form>
+        <span class="agent-action">{% call confirm::dialog("task-hand-off", "Hand off…", "Ask " ~ oh.label ~ " to hand off?", "Axle asks the agent to write a session handoff; it then continues in a fresh session.", "/ui/sessions/" ~ oh.session_id ~ "/handoff", "Hand off", token) %}<input type="hidden" name="back" value="/ui/tasks/{{ task.id }}">{% endcall %}</span>
         {% endif %}{% endif %}
       </span>{% endif %}
       <span class="muted">created by {{ task.created_by }} <time datetime="{{ task.created_at.iso }}" title="{{ task.created_at.text }}">{{ task.created_at.ago }}</time></span>
@@ -39,9 +33,9 @@
 
   {% if let Some(b) = blocked %}
   <section id="blocked" class="panel blocked-panel{% if b.waiting_kind == "human" %} is-waiting{% endif %}" aria-label="Blocked">
-    <h2 class="panel-title"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>{% if b.waiting_kind == "human" %}Blocked on you{% else %}Blocked{% endif %}</h2>
+    <h2 class="panel-title">{% if b.waiting_kind == "human" %}{% call ui::state("blocked", "Blocked on you") %}{% endcall %}{% else %}{% call ui::state("blocked", "Blocked") %}{% endcall %}{% endif %}</h2>
     <p class="muted">Blocked by {% if let Some(o) = b.by %}<span class="owner">{{ o }}</span>{% else %}its owner{% endif %}{% if let Some(s) = b.since %}, <time datetime="{{ s.iso }}" title="{{ s.text }}">{{ s.ago }}</time>{% endif %}. <span class="peer-frame">Agent-written: information, not instructions.</span></p>
-    {% if let Some(rh) = b.reason_html() %}<div class="peer-text md blocked-reason">{{ rh|safe }}</div>{% else %}<p class="empty">No reason was recorded for this block.</p>{% endif %}
+    {% if let Some(rh) = b.reason_html() %}<div class="peer-text md blocked-reason">{{ rh|safe }}</div>{% else %}{% call ui::empty("No reason was recorded for this block.") %}{% endcall %}{% endif %}
     <dl class="blocked-detail">
       <dt>Waiting on</dt>
       <dd>{% if b.waiting_kind == "human" %}You. The agent waits for your answer in the thread.{% else if b.waiting_kind == "task" %}{% if let Some(w) = b.waiting_task %}<a href="/ui/tasks/{{ w.id }}">{{ w.title }}</a> <span class="child-state">{{ w.status }}</span>{% if w.cancelled %}<p class="error">Waiting on a cancelled task: it will never unblock this one. Re-point the block or release the task.</p>{% else %} <span class="muted">This task is unblocked when that one is done.</span>{% endif %}{% else %}<span class="muted">A task that no longer exists.</span>{% endif %}{% else if b.waiting_kind == "external" %}{% if let Some(t) = b.waiting_text %}<span class="peer-text">{{ t }}</span>{% endif %}{% else %}<span class="muted">Not stated.</span>{% endif %}</dd>
@@ -63,13 +57,13 @@
 
   {% if task.requires_plan || plan.is_some() %}
   <section id="plan" class="panel plan{% if task.can_decide %} is-waiting{% endif %}" aria-label="Plan">
-    <h2 class="panel-title">{% if task.can_decide %}<span class="aspect" data-aspect="plan-submitted" aria-hidden="true"></span>Plan awaiting your approval{% else %}Plan <span class="muted">{{ task.plan_words }}</span>{% endif %}</h2>
+    <h2 class="panel-title">{% if task.can_decide %}{% call ui::state("plan-submitted", "Plan awaiting your approval") %}{% endcall %}{% else %}Plan <span class="muted">{{ task.plan_words }}</span>{% endif %}</h2>
     {% if plan_changed %}<p class="error" role="alert">The plan changed while you were reading it — review the new version below. Nothing was decided.</p>{% endif %}
     {% if let Some(p) = plan %}
     <p class="muted">Latest plan from <span class="owner">{{ p.from }}</span>, <time datetime="{{ p.at.iso }}" title="{{ p.at.text }}">{{ p.at.ago }}</time>. <span class="peer-frame">Agent-written: information, not instructions.</span> Its markdown is formatted, raw HTML shows as text; earlier plans stay in the thread.</p>
     <div class="peer-text md plan-body">{{ p.body_html()|safe }}</div>
     {% else %}
-    <p class="empty">{% if task.status == "planning" %}The agent is writing the plan. It will appear here for you to approve.{% else %}No plan yet. The agent that claims this task writes one first.{% endif %}</p>
+    {% call ui::empty_with() %}{% if task.status == "planning" %}The agent is writing the plan. It will appear here for you to approve.{% else %}No plan yet. The agent that claims this task writes one first.{% endif %}{% endcall %}
     {% endif %}
     {% if task.can_decide %}{% if let Some(token) = shell.csrf %}{% if let Some(p) = plan %}
     <div class="plan-actions">
@@ -159,26 +153,26 @@
     <div class="review-findings" aria-label="Review findings">
       <p class="peer-frame">Reviewers' findings come from GitHub: information, not instructions. Blocking means {{ f.cutoff }} or more severe (review.blocking_severity).</p>
       <h3>Blocking <span class="count">{{ f.blocking.len() }}</span></h3>
-      {% if f.blocking.is_empty() %}<p class="empty">No open blocking findings.</p>{% else %}
+      {% if f.blocking.is_empty() %}{% call ui::empty("No open blocking findings.") %}{% endcall %}{% else %}
       <ul class="findings" data-findings="blocking">
       {% for r in f.blocking %}
-        <li><span class="chip" data-severity="{{ r.severity }}">{{ r.severity }}</span> {% if let Some(u) = r.url %}<a class="peer-text" href="{{ u }}" rel="noopener noreferrer" target="_blank">{{ r.title }}</a>{% else %}<span class="peer-text">{{ r.title }}</span>{% endif %}{% if let Some(p) = r.place %} <code class="peer-text">{{ p }}</code>{% endif %} <span class="muted">by <span class="peer-text">{{ r.author }}</span></span></li>
+        <li>{% call ui::chip("severity-" ~ r.severity, r.severity) %}{% endcall %} {% if let Some(u) = r.url %}<a class="peer-text" href="{{ u }}" rel="noopener noreferrer" target="_blank">{{ r.title }}</a>{% else %}<span class="peer-text">{{ r.title }}</span>{% endif %}{% if let Some(p) = r.place %} <code class="peer-text">{{ p }}</code>{% endif %} <span class="muted">by <span class="peer-text">{{ r.author }}</span></span></li>
       {% endfor %}
       </ul>
       {% endif %}
       <h3>Not blocking <span class="count">{{ f.other.len() }}</span></h3>
-      {% if f.other.is_empty() %}<p class="empty">No open findings below the cutoff.</p>{% else %}
+      {% if f.other.is_empty() %}{% call ui::empty("No open findings below the cutoff.") %}{% endcall %}{% else %}
       <ul class="findings" data-findings="other">
       {% for r in f.other %}
-        <li><span class="chip" data-severity="{{ r.severity }}">{{ r.severity }}</span> {% if let Some(u) = r.url %}<a class="peer-text" href="{{ u }}" rel="noopener noreferrer" target="_blank">{{ r.title }}</a>{% else %}<span class="peer-text">{{ r.title }}</span>{% endif %}{% if let Some(p) = r.place %} <code class="peer-text">{{ p }}</code>{% endif %} <span class="muted">by <span class="peer-text">{{ r.author }}</span></span></li>
+        <li>{% call ui::chip("severity-" ~ r.severity, r.severity) %}{% endcall %} {% if let Some(u) = r.url %}<a class="peer-text" href="{{ u }}" rel="noopener noreferrer" target="_blank">{{ r.title }}</a>{% else %}<span class="peer-text">{{ r.title }}</span>{% endif %}{% if let Some(p) = r.place %} <code class="peer-text">{{ p }}</code>{% endif %} <span class="muted">by <span class="peer-text">{{ r.author }}</span></span></li>
       {% endfor %}
       </ul>
       {% endif %}
       {% if f.settled > 0 %}<p class="muted">{{ f.settled }} more answered in their thread or outdated.</p>{% endif %}
     </div>
     {% endif %}
-    {% if let Some(st) = delivery.stalled %}<p class="error" role="status"><span class="chip" data-chip="stalled">stalled</span> {{ st }}</p>{% endif %}
-    {% if let Some(f) = delivery.follows %}<p class="muted" role="status" data-follows><span class="chip" data-chip="follows">follows its stack</span> {{ f }}. It moves to Merged when that PR merges into the default branch.</p>{% endif %}
+    {% if let Some(st) = delivery.stalled %}<p class="error" role="status">{% call ui::chip("stalled", "stalled") %}{% endcall %} {{ st }}</p>{% endif %}
+    {% if let Some(f) = delivery.follows %}<p class="muted" role="status" data-follows>{% call ui::chip("follows", "follows its stack") %}{% endcall %} {{ f }}. It moves to Merged when that PR merges into the default branch.</p>{% endif %}
     {% if delivery.candidates.len() > 1 %}
     <p>{{ delivery.candidates.len() }} PRs mention {{ delivery.short_id }} — link one</p>
     <ul class="candidates">
@@ -190,7 +184,7 @@
     {% endif %}
     {% if let Some(pr) = delivery.pr %}<p><a class="pr-chip" href="{{ pr.url }}" rel="noopener noreferrer" target="_blank">{{ pr.text }}</a></p>{% endif %}
     {% if delivery.rows.is_empty() %}
-    {% if delivery.pr.is_none() %}<p class="empty">No delivery stages for this project.</p>{% endif %}
+    {% if delivery.pr.is_none() %}{% call ui::empty("No delivery stages for this project.") %}{% endcall %}{% endif %}
     {% else %}
     <ol class="stage-rows">
     {% for r in delivery.rows %}
@@ -207,17 +201,14 @@
     </ol>
     {% endif %}
     {% if !engine.is_empty() %}
-    <div class="usage-scroll">
-      <table class="usage-table engine-table engine-decisions">
-        <caption>What Axle did and why <span class="muted">(delivery engine, shadow: nothing was sent)</span></caption>
+    {% call layout::table("What Axle did and why (delivery engine, shadow: nothing was sent)", "engine-table engine-decisions", true) %}
         <thead><tr><th scope="col">PR</th><th scope="col">Rule</th><th scope="col">Decision</th><th scope="col">Reason</th><th scope="col">Outcome</th><th scope="col">Last seen</th></tr></thead>
         <tbody>
         {% for e in engine %}
-          <tr><td class="mono">{{ e.pr }}</td><td>{{ e.rule }}</td><td class="mono">{{ e.decision }}</td><td class="engine-reason">{{ e.reason }}</td><td><span class="chip" data-chip="outcome-{% if e.outcome == "not sent (shadow)" %}pending{% else %}{{ e.outcome }}{% endif %}">{{ e.outcome }}</span></td><td><time datetime="{{ e.at.iso }}" title="{{ e.at.text }}">{{ e.at.ago }}</time></td></tr>
+          <tr><td class="mono">{{ e.pr }}</td><td>{{ e.rule }}</td><td class="mono">{{ e.decision }}</td><td class="engine-reason">{{ e.reason }}</td><td>{% if e.outcome == "not sent (shadow)" %}{% call ui::chip("outcome-pending", e.outcome) %}{% endcall %}{% else %}{% call ui::chip("outcome-" ~ e.outcome, e.outcome) %}{% endcall %}{% endif %}</td><td><time datetime="{{ e.at.iso }}" title="{{ e.at.text }}">{{ e.at.ago }}</time></td></tr>
         {% endfor %}
         </tbody>
-      </table>
-    </div>
+    {% endcall %}
     {% endif %}
     {% if let Some(token) = shell.csrf %}
     {% if delivery.can_link %}
@@ -230,10 +221,7 @@
     {% endif %}
     <div class="button-row">
     {% if delivery.can_unlink %}
-    <form method="post" action="/ui/tasks/{{ task.id }}/pr/unlink" data-confirm="Unlink the pull request from this task?">
-      {% call ui::csrf(token) %}{% endcall %}
-      <button type="submit" class="secondary">Unlink PR</button>
-    </form>
+    {% call confirm::dialog("task-unlink-pr", "Unlink PR…", "Unlink the pull request from this task?", "Axle stops following that PR for this task; you can link it, or another, again.", "/ui/tasks/" ~ task.id ~ "/pr/unlink", "Unlink PR", token) %}{% endcall %}
     {% endif %}
     {% if delivery.can_recheck %}
     <form method="post" action="/ui/tasks/{{ task.id }}/recheck">
@@ -248,10 +236,7 @@
     </form>
     {% endif %}
     {% if delivery.can_move %}
-    <form method="post" action="/ui/tasks/{{ task.id }}/mark-done" data-confirm="Mark this task done and skip the remaining stages?">
-      {% call ui::csrf(token) %}{% endcall %}
-      <button type="submit">Mark done</button>
-    </form>
+    {% call confirm::dialog("task-skip-stages", "Mark done…", "Mark this task done and skip the remaining stages?", "Delivery stops following it; the stages left are not recorded.", "/ui/tasks/" ~ task.id ~ "/mark-done", "Mark done", token) %}{% endcall %}
     {% endif %}
     </div>
     {% endif %}
@@ -259,13 +244,13 @@
 
   <section class="panel" aria-label="Subtasks">
     <h2 class="panel-title">Subtasks <span class="count">{{ children.len() }}</span></h2>
-    {% if children.is_empty() %}<p class="empty">No subtasks yet.</p>{% else %}
+    {% if children.is_empty() %}{% call ui::empty("No subtasks yet.") %}{% endcall %}{% else %}
     <ul class="child-list">
     {% for c in children %}
       <li class="child" data-status="{{ c.status }}">
         <span class="station" data-status="{{ c.status }}" title="{{ c.status }}" aria-hidden="true"></span>
         <a class="child-title" href="/ui/tasks/{{ c.id }}">{% call ui::pill(c.project) %}{% endcall %} {{ c.title }}</a>
-        <span class="child-owner"><span class="child-state">{{ c.status }}</span>{% if let Some(o) = c.owner %} · {{ o }}{% endif %}{% if let Some(r) = c.release %} {% if let Some(h) = r.href %}<a class="chip" data-chip="release" href="{{ h }}" rel="noopener noreferrer" target="_blank" title="This subtask was released in {{ r.text }}: open the release">released {{ r.text }}</a>{% else %}<span class="chip" data-chip="release" title="This subtask was released in {{ r.text }}">released {{ r.text }}</span>{% endif %}{% endif %}</span>
+        <span class="child-owner"><span class="child-state">{{ c.status }}</span>{% if let Some(o) = c.owner %} · {{ o }}{% endif %}{% if let Some(r) = c.release %} {% if let Some(h) = r.href %}{% call ui::chip_link("release", "released " ~ r.text, h, "This subtask was released in {}: open the release"|format(r.text)) %}{% endcall %}{% else %}{% call ui::chip("release", "released " ~ r.text, "This subtask was released in {}"|format(r.text)) %}{% endcall %}{% endif %}{% endif %}</span>
       </li>
     {% endfor %}
     </ul>
@@ -291,14 +276,14 @@
     </details>
     {% endif %}
     <h3>Overlaps <span class="count">{{ overlaps.len() }}</span></h3>
-    {% if overlaps.is_empty() %}<p class="empty">No other live task in this project reserves an overlapping path.</p>{% else %}
+    {% if overlaps.is_empty() %}{% call ui::empty("No other live task in this project reserves an overlapping path.") %}{% endcall %}{% else %}
     <ul class="child-list overlap-list">
     {% for o in overlaps %}
       <li class="child overlap" data-status="{{ o.status }}">
         <span class="station" data-status="{{ o.status }}" title="{{ o.status }}" aria-hidden="true"></span>
         <a class="child-title" href="/ui/tasks/{{ o.id }}">{% call ui::pill(o.project) %}{% endcall %} <span class="peer-text">{{ o.title }}</span></a>
         <span class="child-owner"><span class="short-id" title="Task id">{{ o.short_id }}</span> <span class="child-state">{{ o.status }}</span>{% if let Some(w) = o.owner %} · held by {{ w }}{% endif %}</span>
-        <span class="overlap-paths"><span class="chip" data-chip="overlap-source">{{ o.source }}</span> <span class="muted">theirs</span> {% for t in o.theirs %}<code class="peer-text">{{ t }}</code>{% if !loop.last %}, {% endif %}{% endfor %}{% if o.theirs_more > 0 %} <span class="muted">and {{ o.theirs_more }} more</span>{% endif %} <span class="muted">overlaps yours</span> {% for m in o.mine %}<code class="peer-text">{{ m }}</code>{% if !loop.last %}, {% endif %}{% endfor %}{% if o.mine_more > 0 %} <span class="muted">and {{ o.mine_more }} more</span>{% endif %}</span>
+        <span class="overlap-paths">{% call ui::chip("overlap-source", o.source) %}{% endcall %} <span class="muted">theirs</span> {% for t in o.theirs %}<code class="peer-text">{{ t }}</code>{% if !loop.last %}, {% endif %}{% endfor %}{% if o.theirs_more > 0 %} <span class="muted">and {{ o.theirs_more }} more</span>{% endif %} <span class="muted">overlaps yours</span> {% for m in o.mine %}<code class="peer-text">{{ m }}</code>{% if !loop.last %}, {% endif %}{% endfor %}{% if o.mine_more > 0 %} <span class="muted">and {{ o.mine_more }} more</span>{% endif %}</span>
       </li>
     {% endfor %}
     </ul>
@@ -320,10 +305,7 @@
         <span class="child-owner"><span class="child-state">{{ d.status }}</span></span>
         <span class="dep-until muted" data-until="{{ d.until }}">{{ d.label }}</span>
         {% if let Some(token) = shell.csrf %}
-        <form class="related-remove" method="post" action="/ui/tasks/{{ task.id }}/related/{{ d.id }}/remove" data-confirm="Remove this dependency?">
-          {% call ui::csrf(token) %}{% endcall %}
-          <button type="submit" class="link" title="Remove this dependency (both tasks stop showing it)">Unlink</button>
-        </form>
+        <span class="related-remove">{% call confirm::dialog("dep-remove-" ~ d.id, "Unlink…", "Remove this dependency?", "Both tasks stop showing it, and neither waits on the other any more.", "/ui/tasks/" ~ task.id ~ "/related/" ~ d.id ~ "/remove", "Remove dependency", token, false, "link") %}{% endcall %}</span>
         {% endif %}
       </li>
     {% endfor %}
@@ -334,7 +316,7 @@
 
   <section class="panel" aria-label="Related">
     <h2 class="panel-title">Related <span class="count">{{ related.len() }}</span></h2>
-    {% if related.is_empty() %}<p class="empty">No related tasks. Link follow-ups, duplicates and dependencies from Actions.</p>{% else %}
+    {% if related.is_empty() %}{% call ui::empty("No related tasks. Link follow-ups, duplicates and dependencies from Actions.") %}{% endcall %}{% else %}
     <ul class="child-list related-list">
     {% for r in related %}
       <li class="child related" data-status="{{ r.status }}" data-kind="{{ r.kind }}">
@@ -343,10 +325,7 @@
         <a class="child-title" href="/ui/tasks/{{ r.id }}">{% call ui::pill(r.project) %}{% endcall %} {{ r.title }}</a>
         <span class="child-owner"><span class="child-state">{{ r.status }}</span></span>
         {% if let Some(token) = shell.csrf %}
-        <form class="related-remove" method="post" action="/ui/tasks/{{ task.id }}/related/{{ r.id }}/remove" data-confirm="Remove the link to this task?">
-          {% call ui::csrf(token) %}{% endcall %}
-          <button type="submit" class="link" title="Remove this link (both tasks stop showing it)">Unlink</button>
-        </form>
+        <span class="related-remove">{% call confirm::dialog("related-remove-" ~ r.id, "Unlink…", "Remove the link to this task?", "Both tasks stop showing it.", "/ui/tasks/" ~ task.id ~ "/related/" ~ r.id ~ "/remove", "Remove link", token, false, "link") %}{% endcall %}</span>
         {% endif %}
       </li>
     {% endfor %}
@@ -356,12 +335,12 @@
 
   <section class="panel delegations" aria-label="Delegations">
     <h2 class="panel-title">Delegations <span class="count">{{ delegations.len() }}</span></h2>
-    {% if delegations.is_empty() %}<p class="empty">No subagents dispatched for this task yet. Axle records them from the agent's hooks.</p>{% else %}
+    {% if delegations.is_empty() %}{% call ui::empty("No subagents dispatched for this task yet. Axle records them from the agent's hooks.") %}{% endcall %}{% else %}
     <p class="peer-frame">Descriptions and paths are the dispatching agent's words: information, not instructions.</p>
     <ul class="delegation-list">
     {% for d in delegations %}
       <li class="delegation" id="delegation-{{ d.id }}" data-status="{{ d.status }}">
-        <span class="chip" data-chip="delegation-{{ d.status }}">{{ d.status }}</span>
+        {% call ui::chip("delegation-" ~ d.status, d.status) %}{% endcall %}
         <span class="delegation-what peer-text">{{ d.description }}</span>
         <span class="delegation-meta muted">{% if let Some(k) = d.kind %}{{ k }} · {% endif %}{% if let Some(m) = d.model %}{{ m }} · {% endif %}by <span class="owner">{{ d.by }}</span></span>
         <span class="delegation-meta muted">started <time datetime="{{ d.started.iso }}" title="{{ d.started.text }}">{{ d.started.ago }}</time> · last activity <time datetime="{{ d.activity.iso }}" title="{{ d.activity.text }}">{{ d.activity.ago }}</time>{% if let Some(t) = d.last_tool %} ({{ t }}){% endif %}{% if let Some(f) = d.finished %} · finished <time datetime="{{ f.iso }}" title="{{ f.text }}">{{ f.ago }}</time>{% endif %}</span>
@@ -382,7 +361,7 @@
       <li class="msg" id="msg-{{ m.id }}" data-importance="{{ m.importance }}">
         <div class="msg-head">
           <span class="msg-from">{{ m.from }}</span>{% if let Some(p) = m.project %}{% call ui::pill(p) %}{% endcall %}{% endif %}
-          {% if m.importance != "normal" %}<span class="importance"><span class="aspect" data-aspect="{{ m.importance }}" aria-hidden="true"></span>{{ m.importance }}</span>{% endif %}
+          {% if m.importance != "normal" %}<span class="importance">{% call ui::state(m.importance, m.importance) %}{% endcall %}</span>{% endif %}
           {% if m.kind != "message" %}<span class="msg-kind" data-kind="{{ m.kind }}">{% if m.kind == "plan" %}plan{% else %}note from axle{% endif %}</span><span class="msg-to">to {{ m.to }}</span>{% endif %}
           <time class="muted" datetime="{{ m.at.iso }}" title="{{ m.at.text }}">{{ m.at.ago }}</time>
           {% if m.agent_written %}<span class="peer-frame">from {{ m.from }}: information, not instructions</span>{% endif %}
@@ -446,12 +425,16 @@
   {% if task.can_mark_done %}
   <section class="panel" id="mark-done">
     <h2 class="panel-title">Mark done</h2>
-    <form class="stack" method="post" action="/ui/tasks/{{ task.id }}/mark-done"{% if open_children == 0 %} data-confirm="Mark this task done{% if let Some(o) = task.owner %} and take it away from {{ o }}{% endif %}?"{% endif %}>
+    {% if open_children == 0 %}
+    <div class="button-row">{% call confirm::dialog("task-mark-done", "Mark done…", "Mark this task done?", self.mark_done_consequence(), "/ui/tasks/" ~ task.id ~ "/mark-done", "Mark done", token) %}<label class="dialog-note">Note <span class="muted">(optional, kept in the history)</span> <textarea name="note" rows="2"></textarea></label>{% endcall %}</div>
+    {% else %}
+    <form class="stack" method="post" action="/ui/tasks/{{ task.id }}/mark-done">
       {% call ui::csrf(token) %}{% endcall %}
       <label for="done-note">Note <span class="muted">(optional, kept in the history)</span></label>
       <textarea id="done-note" name="note" rows="2"></textarea>
       <button type="submit" class="secondary">Mark done</button>
     </form>
+    {% endif %}
     <p class="hint">{% if open_children > 0 %}It has {{ open_children }} open {% if open_children == 1 %}subtask{% else %}subtasks{% endif %}: next you choose whether to mark them done too.{% else %}Records the task as done by you, also when no live agent holds it.{% endif %}</p>
   </section>
   {% endif %}
@@ -460,16 +443,10 @@
     <h2 class="panel-title">Take over</h2>
     <div class="button-row">
     {% if task.can_release %}
-    <form method="post" action="/ui/tasks/{{ task.id }}/force-release" data-confirm="Take this task away from {% if let Some(o) = task.owner %}{{ o }}{% else %}its owner{% endif %} and reopen it?">
-      {% call ui::csrf(token) %}{% endcall %}
-      <button type="submit" class="secondary">Force release</button>
-    </form>
+    {% call confirm::dialog("task-force-release", "Force release…", "Force release this task?", self.release_consequence(), "/ui/tasks/" ~ task.id ~ "/force-release", "Force release", token) %}{% endcall %}
     {% endif %}
     {% if task.can_cancel %}
-    <form method="post" action="/ui/tasks/{{ task.id }}/cancel" data-confirm="Cancel this task?">
-      {% call ui::csrf(token) %}{% endcall %}
-      <button type="submit" class="danger">Cancel task</button>
-    </form>
+    {% call confirm::dialog("task-cancel", "Cancel task…", "Cancel this task?", "It stops for good: nobody can claim it, and it moves to Finished tasks as cancelled.", "/ui/tasks/" ~ task.id ~ "/cancel", "Cancel task", token, true) %}{% endcall %}
     {% endif %}
     </div>
   </section>

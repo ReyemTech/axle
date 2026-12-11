@@ -1,0 +1,38 @@
+{#- The confirm dialog, once. Import with {% import "components/confirm.html" as confirm %}
+    and call {% call confirm::dialog(id, opener, title, consequence, action, verb, token) %}
+    hidden fields {% endcall %}; the typed ConfirmDialog (src/ui/components/dialog.rs)
+    renders through it too. With script, the opener shows the native <dialog>; Esc or Close
+    closes it and focus returns to the opener. Without script, the opener is hidden and a
+    <details> disclosure carries the same consequence and form, so the act still needs a
+    second, deliberate click. The call's body (hidden fields, or a labelled field without
+    an id) is sent with the confirm; it renders in both forms. -#}
+{#- Its parameters carry a `c_` prefix: askama inlines a macro's arguments, so a caller's
+    argument naming its own `id` or `title` would otherwise read the macro's. -#}
+{% import "components/ui.html" as ui %}
+{% macro dialog(c_id, c_opener, c_title, c_consequence, c_action, c_verb, c_token, c_danger = false, c_opener_class = "", c_reload = false, c_input_name = "", c_input_label = "", c_input_value = "", c_input_max = 0) -%}
+<button type="button" class="{% if c_danger %}danger{% else %}secondary{% endif %}{% if !c_opener_class.is_empty() %} {{ c_opener_class }}{% endif %}" data-js-only data-dialog-open="{{ c_id }}" aria-haspopup="dialog">{{ c_opener }}</button>
+<noscript><details class="confirm-fallback" data-kind="confirm-fallback">
+  <summary class="{% if c_danger %}danger{% else %}secondary{% endif %}">{{ c_opener }}</summary>
+  <div class="confirm-fallback-body">
+    <p class="dialog-title">{{ c_title }}</p>
+    <p class="dialog-consequence">{{ c_consequence }}</p>
+    <form method="post" action="{{ c_action }}" class="button-row"{% if c_reload %} hx-boost="false"{% endif %}>
+      {% call ui::csrf(c_token) %}{% endcall %}
+      {{ caller() }}
+      {% if !c_input_name.is_empty() %}<span class="field dialog-field"><label for="{{ c_id }}-fallback">{{ c_input_label }}</label><input id="{{ c_id }}-fallback" name="{{ c_input_name }}" value="{{ c_input_value }}" maxlength="{{ c_input_max }}" required></span>
+      {% endif %}<button type="submit"{% if c_danger %} class="danger"{% endif %}>{{ c_verb }}</button>
+    </form>
+  </div>
+</details></noscript>
+<dialog id="{{ c_id }}" class="dialog" aria-labelledby="{{ c_id }}-title" data-component="dialog" data-kind="confirm">
+  <h2 id="{{ c_id }}-title" class="dialog-title">{{ c_title }}</h2>
+  <p class="dialog-consequence">{{ c_consequence }}</p>
+  <form method="post" action="{{ c_action }}" class="button-row"{% if c_reload %} hx-boost="false"{% endif %}>
+    {% call ui::csrf(c_token) %}{% endcall %}
+    {{ caller() }}
+    {% if !c_input_name.is_empty() %}<span class="field dialog-field"><label for="{{ c_id }}-input">{{ c_input_label }}</label><input id="{{ c_id }}-input" name="{{ c_input_name }}" value="{{ c_input_value }}" maxlength="{{ c_input_max }}" required></span>
+    {% endif %}<button type="submit"{% if c_danger %} class="danger"{% endif %}>{{ c_verb }}</button>
+    <button type="button" class="secondary" data-dialog-close>Close</button>
+  </form>
+</dialog>
+{%- endmacro %}

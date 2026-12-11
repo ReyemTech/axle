@@ -18,14 +18,25 @@
 <span class="aspect" data-aspect="{{ aspect }}" aria-hidden="true"></span>{{ word }}
 {%- endmacro %}
 
+{#- A state mark whose words carry markup (a styled word, a strong lead, a time): the glyph,
+    then the call's body, which must say the state in words. -#}
+{% macro state_with(aspect) -%}
+<span class="aspect" data-aspect="{{ aspect }}" aria-hidden="true"></span>{{ caller() }}
+{%- endmacro %}
+
 {#- A text chip: `kind` styles it (`data-chip`), the word carries the meaning. -#}
-{% macro chip(kind, text, title = "") -%}
-<span class="chip" data-chip="{{ kind }}"{% if !title.is_empty() %} title="{{ title }}"{% endif %}>{{ text }}</span>
+{% macro chip(kind, text, title = "", extra = "") -%}
+<span class="chip{% if !extra.is_empty() %} {{ extra }}{% endif %}" data-chip="{{ kind }}"{% if !title.is_empty() %} title="{{ title }}"{% endif %}>{{ text }}</span>
 {%- endmacro %}
 
 {#- A chip that links out (a PR, its checks, a release): opens in a new tab, no referrer. -#}
-{% macro chip_link(kind, text, href, title = "") -%}
-<a class="chip" data-chip="{{ kind }}" href="{{ href }}" rel="noopener noreferrer" target="_blank"{% if !title.is_empty() %} title="{{ title }}"{% endif %}>{{ text }}</a>
+{% macro chip_link(kind, text, href, title = "", extra = "") -%}
+<a class="chip{% if !extra.is_empty() %} {{ extra }}{% endif %}" data-chip="{{ kind }}" href="{{ href }}" rel="noopener noreferrer" target="_blank"{% if !title.is_empty() %} title="{{ title }}"{% endif %}>{{ text }}</a>
+{%- endmacro %}
+
+{#- A chip that links inside the UI (same tab, boosted like any link). -#}
+{% macro chip_nav(kind, text, href, title = "", extra = "") -%}
+<a class="chip{% if !extra.is_empty() %} {{ extra }}{% endif %}" data-chip="{{ kind }}" href="{{ href }}"{% if !title.is_empty() %} title="{{ title }}"{% endif %}>{{ text }}</a>
 {%- endmacro %}
 
 {#- A quiet chip (Rule Strong outline, muted text) for facts that are not alerts. -#}
@@ -41,6 +52,11 @@
 {#- An empty state: what is (not) here, and the next action when there is one. -#}
 {% macro empty(text, href = "", action = "") -%}
 <p class="empty">{{ text }}{% if !href.is_empty() %} <a href="{{ href }}">{{ action }}</a>{% endif %}</p>
+{%- endmacro %}
+
+{#- An empty state whose words carry markup (code, a link mid-sentence): the call's body. -#}
+{% macro empty_with() -%}
+<p class="empty">{{ caller() }}</p>
 {%- endmacro %}
 
 {#- A loading line, for a region that fills itself. -#}

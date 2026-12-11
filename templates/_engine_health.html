@@ -1,3 +1,5 @@
+{% import "components/ui.html" as ui %}
+{% import "components/layout.html" as layout %}
 <dl class="counters engine-status">
   <div class="counter"><dt class="label">Engine</dt><dd class="value">{{ self.mode_text() }}</dd></div>
   {% if !self.off() %}
@@ -13,9 +15,9 @@
 </dl>
 {% if self.bare() %}
 {% if self.off() %}
-<p class="empty">The delivery engine is off. Set <code>AXL_ENGINE_SHADOW=true</code> (it needs <code>AXL_GITHUB_TOKEN</code>) and restart: it then reads your repos' pull requests and stores snapshots, and acts only for the rules you set to engine in Settings (delivery engine rules).</p>
+{% call ui::empty_with() %}The delivery engine is off. Set <code>AXL_ENGINE_SHADOW=true</code> (it needs <code>AXL_GITHUB_TOKEN</code>) and restart: it then reads your repos' pull requests and stores snapshots, and acts only for the rules you set to engine in Settings (delivery engine rules).{% endcall %}
 {% else %}
-<p class="empty">Nothing is stored yet. The engine starts reading once this server runs it.</p>
+{% call ui::empty("Nothing is stored yet. The engine starts reading once this server runs it.") %}{% endcall %}
 {% endif %}
 {% else %}
 {% if !self.running() %}
@@ -31,13 +33,12 @@
   </div>
   {% match h.queue %}
   {% when Err(why) %}
-  <p class="empty">Work queue unavailable: {{ why }}.</p>
+  {% call ui::empty_with() %}Work queue unavailable: {{ why }}.{% endcall %}
   {% when Ok(q) %}
   {% if q.rows.is_empty() %}
-  <p class="empty">Queue empty.{% if let Some(n) = self.next_reconcile() %} Next reconcile {{ n }}.{% endif %}</p>
+  {% call ui::empty_with() %}Queue empty.{% if let Some(n) = self.next_reconcile() %} Next reconcile {{ n }}.{% endif %}{% endcall %}
   {% else %}
-  <div class="usage-scroll">
-    <table class="usage-table engine-table">
+  {% call layout::table("Work queue", "engine-table") %}
       <thead>
         <tr>
           <th scope="col">Repo or PR</th>
@@ -53,15 +54,14 @@
         <tr>
           <th scope="row">{% if let Some(url) = r.pr_url %}<a href="{{ url }}" rel="noopener noreferrer">{{ r.target }}</a>{% else %}{{ r.target }}{% endif %}</th>
           <td>{{ r.reason }}</td>
-          <td><span class="chip" data-chip="{{ self.state_chip(r.state) }}">{{ r.state.label() }}</span></td>
+          <td>{% call ui::chip(self.state_chip(r.state), r.state.label()) %}{% endcall %}</td>
           <td class="num">{{ r.attempts }}</td>
           <td><time datetime="{{ r.not_before }}" title="{{ r.not_before }}">{{ self.when(r) }}</time></td>
-          <td class="engine-reason">{% if let Some(c) = r.error_class %}<span class="chip mono" data-chip="failed">{{ c }}</span> {% endif %}{% if let Some(e) = r.error %}{{ e }}{% endif %}</td>
+          <td class="engine-reason">{% if let Some(c) = r.error_class %}{% call ui::chip("failed", c, "", "mono") %}{% endcall %} {% endif %}{% if let Some(e) = r.error %}{{ e }}{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>
-    </table>
-  </div>
+  {% endcall %}
   {% endif %}
   {% endmatch %}
 </section>
@@ -73,13 +73,12 @@
   </div>
   {% match h.repos %}
   {% when Err(why) %}
-  <p class="empty">Repos unavailable: {{ why }}.</p>
+  {% call ui::empty_with() %}Repos unavailable: {{ why }}.{% endcall %}
   {% when Ok(repos) %}
   {% if repos.is_empty() %}
-  <p class="empty">No repo is read yet: a project needs delivery stages, GitHub on and a repo.</p>
+  {% call ui::empty("No repo is read yet: a project needs delivery stages, GitHub on and a repo.") %}{% endcall %}
   {% else %}
-  <div class="usage-scroll">
-    <table class="usage-table engine-table">
+  {% call layout::table("Repos", "engine-table") %}
       <thead>
         <tr>
           <th scope="col">Repo</th>
@@ -94,16 +93,15 @@
         {% for r in repos %}
         <tr>
           <th scope="row">{{ r.repo }}</th>
-          <td>{% if let Some(o) = r.last %}<time datetime="{{ o.finished_at }}" title="{{ o.finished_at }}">{{ self.ago(o.finished_at) }}</time> · <span class="chip" data-chip="{% if o.outcome.as_str() == "failed" %}failed{% else %}quiet{% endif %}">{{ o.outcome }}</span>{% else %}never{% endif %}</td>
+          <td>{% if let Some(o) = r.last %}<time datetime="{{ o.finished_at }}" title="{{ o.finished_at }}">{{ self.ago(o.finished_at) }}</time> · {% if o.outcome.as_str() == "failed" %}{% call ui::chip("failed", o.outcome) %}{% endcall %}{% else %}{% call ui::chip("quiet", o.outcome) %}{% endcall %}{% endif %}{% else %}never{% endif %}</td>
           <td class="num">{% if let Some(o) = r.last %}{{ self.took(o.duration_ms) }}{% else %}<span class="muted">none</span>{% endif %}</td>
           <td class="num">{% if let Some(o) = r.last %}{{ o.prs_read }}{% else %}<span class="muted">none</span>{% endif %}</td>
           <td class="num">{{ r.snapshots_open }} open of {{ r.snapshots_total }}</td>
-          <td class="engine-reason">{% if let Some((chip, word)) = self.note_chip(r) %}<span class="chip{% if *chip == "failed" %} mono{% endif %}" data-chip="{{ chip }}">{{ word }}</span> {% endif %}{{ self.note_text(r) }}{% if let Some(o) = r.last %}{% if let Some(e) = o.error %}: {{ e }}{% endif %}{% endif %}</td>
+          <td class="engine-reason">{% if let Some((chip, word)) = self.note_chip(r) %}{% if *chip == "failed" %}{% call ui::chip(chip, word, "", "mono") %}{% endcall %}{% else %}{% call ui::chip(chip, word) %}{% endcall %}{% endif %} {% endif %}{{ self.note_text(r) }}{% if let Some(o) = r.last %}{% if let Some(e) = o.error %}: {{ e }}{% endif %}{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>
-    </table>
-  </div>
+  {% endcall %}
   {% endif %}
   {% endmatch %}
 </section>
@@ -118,21 +116,19 @@
   </nav>
   {% match h.failures %}
   {% when Err(why) %}
-  <p class="empty">Failures unavailable: {{ why }}.</p>
+  {% call ui::empty_with() %}Failures unavailable: {{ why }}.{% endcall %}
   {% when Ok(f) %}
   {% if f.failures.is_empty() %}
-  <p class="empty">No failures in the {{ h.window.label() }} ({{ f.observes }} observes).</p>
+  {% call ui::empty_with() %}No failures in the {{ h.window.label() }} ({{ f.observes }} observes).{% endcall %}
   {% else %}
-  <div class="usage-scroll">
-    <table class="usage-table engine-table">
+  {% call layout::table("Failures by class", "engine-table") %}
       <thead><tr><th scope="col">Class</th><th scope="col" class="num">Count</th></tr></thead>
       <tbody>
         {% for (class, n) in f.failures %}
         <tr><th scope="row" class="mono">{{ class }}</th><td class="num">{{ n }}</td></tr>
         {% endfor %}
       </tbody>
-    </table>
-  </div>
+  {% endcall %}
   {% endif %}
   {% endmatch %}
 </section>
@@ -144,10 +140,9 @@
     <span class="muted">this server, current window, per credential</span>
   </div>
   {% if rt.budgets.is_empty() %}
-  <p class="empty">No request sent yet on this server.</p>
+  {% call ui::empty("No request sent yet on this server.") %}{% endcall %}
   {% else %}
-  <div class="usage-scroll">
-    <table class="usage-table engine-table">
+  {% call layout::table("Budget per credential", "engine-table") %}
       <thead>
         <tr>
           <th scope="col">Credential</th>
@@ -171,19 +166,18 @@
           <td class="num">{{ s.spent }}</td>
           <td class="num">{{ s.reserved }}</td>
           <td class="num">{{ self.left(s) }}</td>
-          <td>{% if let Some((class, until)) = self.backoff(b) %}<span class="chip mono" data-chip="failed">{{ class }}</span> ends {{ until }}{% else %}none{% endif %}</td>
+          <td>{% if let Some((class, until)) = self.backoff(b) %}{% call ui::chip("failed", class, "", "mono") %}{% endcall %} ends {{ until }}{% else %}none{% endif %}</td>
         </tr>
         {% else %}
         <tr>
           <th scope="row" class="mono">{{ b.credential }}</th>
           <td colspan="6"><span class="muted">no budget share (uncapped)</span></td>
-          <td>{% if let Some((class, until)) = self.backoff(b) %}<span class="chip mono" data-chip="failed">{{ class }}</span> ends {{ until }}{% else %}none{% endif %}</td>
+          <td>{% if let Some((class, until)) = self.backoff(b) %}{% call ui::chip("failed", class, "", "mono") %}{% endcall %} ends {{ until }}{% else %}none{% endif %}</td>
         </tr>
         {% endfor %}
         {% endfor %}
       </tbody>
-    </table>
-  </div>
+  {% endcall %}
   {% endif %}
 </section>
 {% endif %}

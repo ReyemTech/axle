@@ -98,4 +98,19 @@ impl ConfirmDialog {
     }
 }
 
+impl ConfirmDialog {
+    fn input_name(&self) -> &str {
+        self.input.as_ref().map_or("", |i| i.name)
+    }
+    fn input_label(&self) -> &str {
+        self.input.as_ref().map_or("", |i| i.label)
+    }
+    fn input_value(&self) -> &str {
+        self.input.as_ref().map_or("", |i| i.value.as_str())
+    }
+    fn input_max(&self) -> usize {
+        self.input.as_ref().map_or(0, |i| i.maxlength)
+    }
+}
+
 impl askama::filters::HtmlSafe for ConfirmDialog {}

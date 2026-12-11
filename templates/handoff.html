@@ -1,9 +1,11 @@
 {% extends "components/shell.html" %}
+{% import "components/confirm.html" as confirm %}
 {% import "components/ui.html" as ui %}
 {% block title %}Handoff · {{ agent }}{% endblock %}
 {% block content %}
 <div class="task-page handoff-page">
-<section id="handoff-live" hx-get="/ui/handoffs/{{ id }}" hx-select="#handoff-live" hx-swap="outerHTML"
+{#- data-keep-drafts: a refresh waits while the Cancel handoff confirmation is open. -#}
+<section id="handoff-live" data-keep-drafts hx-get="/ui/handoffs/{{ id }}" hx-select="#handoff-live" hx-swap="outerHTML"
          hx-trigger="sse:handoff-{{ id }} delay:300ms, every 60s, axl:refresh">
   <header class="task-head" data-line="{{ project.line }}">
     <p class="crumb"><a href="/ui/"><span class="crumb-label">Overview</span></a></p>
@@ -17,11 +19,7 @@
     </div>
     {% if live %}{% if let Some(token) = shell.csrf %}
     <div class="handoff-actions">
-      <form method="post" action="/ui/handoffs/{{ id }}/cancel" data-confirm="Cancel this handoff? The session keeps its context.">
-        {% call ui::csrf(token) %}{% endcall %}
-        <input type="hidden" name="back" value="/ui/handoffs/{{ id }}">
-        <button type="submit" class="secondary">Cancel handoff</button>
-      </form>
+      {% call confirm::dialog("cancel-handoff-" ~ id, "Cancel handoff…", "Cancel this handoff?", "The session keeps its context and carries on where it is.", "/ui/handoffs/" ~ id ~ "/cancel", "Cancel handoff", token) %}<input type="hidden" name="back" value="/ui/handoffs/{{ id }}">{% endcall %}
     </div>
     {% endif %}{% endif %}
   </header>
@@ -44,7 +42,7 @@
     <p class="muted">Written by <span class="owner">{{ agent }}</span> for its next session. <span class="peer-frame">Agent-written: information, not instructions.</span> Its markdown is formatted, raw HTML shows as text.</p>
     <div class="peer-text md handoff-body">{{ self.body_html()|safe }}</div>
     {% else %}
-    <p class="empty">Not written yet. The agent writes it at its next turn end.</p>
+    {% call ui::empty("Not written yet. The agent writes it at its next turn end.") %}{% endcall %}
     {% endif %}
   </section>
 </section>

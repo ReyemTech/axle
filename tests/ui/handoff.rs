@@ -406,7 +406,15 @@ async fn task_page_hand_off_button() {
         actions(&page, ".owner-handoff"),
         [format!("/ui/sessions/{}/handoff", a.session.id)]
     );
-    assert_eq!(select_texts(&page, ".owner-handoff button"), ["Hand off"]);
+    // The opener names the act; its confirm dialog says what happens.
+    assert_eq!(
+        select_texts(&page, ".owner-handoff button[data-dialog-open]"),
+        ["Hand off…"]
+    );
+    assert_eq!(
+        select_texts(&page, ".owner-handoff dialog .dialog-consequence"),
+        ["Axle asks the agent to write a session handoff; it then continues in a fresh session."]
+    );
     let h = app
         .state
         .handoff
@@ -508,6 +516,23 @@ async fn handoff_page_renders_markdown_framed() {
     assert_eq!(
         actions(&page, ".handoff-actions"),
         [format!("/ui/handoffs/{}/cancel", h.id)]
+    );
+    // A live refresh waits while the Cancel handoff confirmation is open (static/app.js
+    // keys on data-keep-drafts) and catches up on axl:refresh.
+    assert_eq!(
+        page.attrs("#handoff-live[data-keep-drafts]", "hx-trigger")
+            .len(),
+        1,
+        "{}",
+        page.body
+    );
+    assert!(page.attrs("#handoff-live", "hx-trigger")[0].contains("axl:refresh"));
+    assert_eq!(
+        select_texts(
+            &page,
+            "#handoff-live dialog[data-kind=confirm] .dialog-title"
+        ),
+        ["Cancel this handoff?"]
     );
     let missing = app
         .get(

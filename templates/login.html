@@ -1,4 +1,5 @@
 {% extends "components/shell.html" %}
+{% import "components/ui.html" as ui %}
 {% block title %}Log in{% endblock %}
 {% block bare %}
 <section class="login">
@@ -7,7 +8,7 @@
     {% if let Some(next) = next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
     <label for="secret">Admin secret</label>
     <input id="secret" name="secret" type="password" autocomplete="current-password" required autofocus>
-    {% if let Some(message) = error %}<p class="error" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>{{ message }}</p>{% endif %}
+    {% if let Some(message) = error %}{% call ui::error_line(message) %}{% endcall %}{% endif %}
     <button type="submit">Log in</button>
   </form>
 </section>

@@ -1,5 +1,0 @@
-<form id="board-project-switcher" class="board-project-switcher" action="/ui/board" method="get"{% if project_switcher_oob %} hx-swap-oob="outerHTML"{% endif %}>
-  {{ project_picker }}
-  {% if let Some(pr) = priority %}<input type="hidden" name="priority" value="{{ pr }}">{% endif %}
-  <button class="secondary" type="submit">Go</button>
-</form>

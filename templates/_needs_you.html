@@ -4,8 +4,7 @@
 {% if !needs.is_empty() %}
 <details class="needs-strip" data-needs-strip>
   <summary class="needs-head">
-    <span class="aspect" data-aspect="plan-submitted" aria-hidden="true"></span>
-    <h2>Needs you</h2>
+    {% call ui::state_with("plan-submitted") %}<h2>Needs you</h2>{% endcall %}
     <span class="count">{{ needs.len() }}</span>
     <span class="needs-kinds">{% for s in needs.summary() %}<span class="needs-sep" aria-hidden="true">·</span> <span class="needs-kind">{{ s }}</span> {% endfor %}</span>
     {% if needs.hidden_len() > 0 %}<a class="needs-snoozed" href="/ui/needs#snoozed">({{ needs.hidden_len() }} snoozed)</a>{% endif %}

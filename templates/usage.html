@@ -104,10 +104,9 @@
   <span class="muted">most expensive first; rows with no price last</span>
 </div>
 {% if rows.is_empty() %}
-<p class="empty">No usage matches.</p>
+{% call ui::empty("No usage matches.") %}{% endcall %}
 {% else %}
-<div class="usage-scroll">
-<table class="usage-table">
+{% call layout::table("Usage by group", "") %}
   <thead>
     <tr>
       <th scope="col">{{ group_label }}</th>
@@ -134,15 +133,14 @@
     </tr>
   {% endfor %}
   </tbody>
-</table>
-</div>
+{% endcall %}
 {% endif %}
 <div class="section-head">
   <h2 class="section-title">Over time</h2>
   <span class="muted">{% if hourly %}per hour today, UTC{% else %}per UTC day{% endif %}; the bar is tokens against the busiest {% if hourly %}hour{% else %}day{% endif %}</span>
 </div>
 {% if days.is_empty() %}
-<p class="empty">No usage matches.</p>
+{% call ui::empty("No usage matches.") %}{% endcall %}
 {% else %}
 <ol class="usage-days">
 {% for d in days %}

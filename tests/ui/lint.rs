@@ -1,15 +1,13 @@
 //! Lints over the templates and the stylesheet (spec §B.5).
 //!
-//! - **Component ratchet.** A page (any `templates/*.html`, not `templates/components/`)
-//!   must not hand-write markup a component covers. `templates/components/lint-baseline.txt`
-//!   lists today's count per file and rule for the pages not migrated yet; a count may only
-//!   fall. When one falls, lower it in the baseline in the same change (or run with
-//!   `AXL_LINT_BASELINE=update` to rewrite the file). The last UI phase deletes the baseline.
+//! - **Components only.** A page (any `templates/*.html`, not `templates/components/`) must
+//!   not hand-write markup a component covers. Every page is migrated, so the rule is
+//!   absolute: no baseline, no exception.
 //! - **CSRF.** Every `<form method="post">` in a template carries the CSRF component.
 //! - **CSS twins.** No selector is defined twice in the same context of `static/app.css`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// `(rule, what to look for, what to use instead)`.
 const RULES: &[(&str, &str, &str)] = &[
@@ -40,10 +38,6 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn baseline_path() -> PathBuf {
-    root().join("templates/components/lint-baseline.txt")
-}
-
 /// The pages: every template directly under `templates/` (components are exempt).
 fn pages() -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = std::fs::read_dir(root().join("templates"))
@@ -72,86 +66,34 @@ fn counts() -> BTreeMap<(String, String), usize> {
     found
 }
 
-fn read_baseline(path: &Path) -> BTreeMap<(String, String), usize> {
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| {
-            let mut parts = l.split_whitespace();
-            let file = parts.next().unwrap().to_string();
-            let rule = parts.next().unwrap().to_string();
-            let n = parts.next().unwrap().parse().unwrap();
-            ((file, rule), n)
-        })
-        .collect()
-}
-
-fn write_baseline(path: &Path, found: &BTreeMap<(String, String), usize>) {
-    let mut out = String::from(
-        "# Hand-written markup that a component covers, per page and rule (tests/ui/lint.rs).\n\
-         # A count may only fall: migrate a page to the component, then lower its line.\n",
-    );
-    for ((file, rule), n) in found {
-        out.push_str(&format!("{file} {rule} {n}\n"));
-    }
-    std::fs::write(path, out).unwrap();
-}
-
 #[test]
 fn pages_use_components_instead_of_their_markup() {
-    let path = baseline_path();
-    let baseline = read_baseline(&path);
     let found = counts();
-    let mut rose = Vec::new();
-    let mut fell = Vec::new();
-    for (key, n) in &found {
-        let allowed = baseline.get(key).copied().unwrap_or(0);
-        if *n > allowed {
-            let fix = RULES.iter().find(|r| r.0 == key.1).unwrap().2;
-            rose.push(format!(
-                "{} {}: {n} (allowed {allowed}); use {fix}",
-                key.0, key.1
-            ));
-        }
-    }
-    for (key, allowed) in &baseline {
-        let n = found.get(key).copied().unwrap_or(0);
-        if n < *allowed {
-            fell.push(format!("{} {}: {allowed} -> {n}", key.0, key.1));
-        }
-    }
+    let hand_written: Vec<String> = found
+        .iter()
+        .map(|((file, rule), n)| {
+            let fix = RULES.iter().find(|r| r.0 == rule).unwrap().2;
+            format!("{file} {rule}: {n}; use {fix}")
+        })
+        .collect();
     assert!(
-        rose.is_empty(),
+        hand_written.is_empty(),
         "pages hand-write markup a component covers:\n{}",
-        rose.join("\n")
+        hand_written.join("\n")
     );
-    if !fell.is_empty() {
-        if std::env::var("AXL_LINT_BASELINE").as_deref() == Ok("update") {
-            write_baseline(&path, &found);
-        } else {
-            panic!(
-                "the ratchet only turns one way; lower these in {} (or run with \
-                 AXL_LINT_BASELINE=update):\n{}",
-                path.display(),
-                fell.join("\n")
-            );
-        }
-    }
 }
 
-/// The CSRF field and the project pill are migrated everywhere: no page may bring them back.
+/// The lint reads real pages: a page that hand-writes a state mark is caught.
 #[test]
-fn csrf_fields_and_pills_are_fully_migrated() {
-    let baseline = read_baseline(&baseline_path());
-    for rule in ["csrf", "pill"] {
-        let left: Vec<_> = baseline.keys().filter(|k| k.1 == rule).collect();
-        assert!(
-            left.is_empty(),
-            "{rule} is migrated; no baseline entries: {left:?}"
-        );
-    }
+fn the_component_lint_catches_hand_written_markup() {
+    let page = r#"<p><span class="aspect" data-aspect="open"></span>open</p>"#;
+    let caught: Vec<&str> = RULES
+        .iter()
+        .filter(|(_, needle, _)| page.contains(needle))
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(caught, ["aspect"]);
+    assert!(pages().len() > 30, "found only {} pages", pages().len());
 }
 
 /// Every POST form in every template (components included) carries the CSRF component.
@@ -188,7 +130,8 @@ fn every_post_form_carries_the_csrf_component() {
             }
         }
     }
-    assert!(seen > 80, "found only {seen} POST forms");
+    // Confirm dialogs hold their forms in components/confirm.html, once for every page.
+    assert!(seen > 60, "found only {seen} POST forms");
     assert!(
         missing.is_empty(),
         "POST forms without ui::csrf:\n{}",
