@@ -397,6 +397,11 @@ impl Store for PausingStore {
         self.inner.list_agents(limit).await
     }
 
+    async fn agent_options(&self, search: &OptionSearch) -> StoreResult<Vec<AgentMatch>> {
+        self.before("agent_options").await;
+        self.inner.agent_options(search).await
+    }
+
     async fn create_session(
         &self,
         id: SessionId,
@@ -769,6 +774,11 @@ impl Store for PausingStore {
     async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
         self.before("list_tasks").await;
         self.inner.list_tasks(filter).await
+    }
+
+    async fn task_options(&self, search: &OptionSearch) -> StoreResult<Vec<TaskMatch>> {
+        self.before("task_options").await;
+        self.inner.task_options(search).await
     }
 
     async fn count_tasks(&self, filter: &TaskFilter) -> StoreResult<u64> {

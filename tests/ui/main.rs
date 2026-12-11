@@ -47,6 +47,7 @@ mod machines;
 mod markdown;
 mod nav;
 mod needs;
+mod options;
 mod picker;
 mod plan_gate;
 mod process_metrics;

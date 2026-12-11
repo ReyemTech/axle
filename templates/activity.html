@@ -147,7 +147,7 @@
       <form class="stack" method="post" action="/ui/messages">
         {% call ui::csrf(token) %}{% endcall %}
         {% if let Some(p) = msgs.scope %}<input type="hidden" name="project" value="{{ p }}">{% endif %}
-        {% call picker::select("compose-to", "to", "To", msgs.recipients(), placeholder = "Search projects and agents", required = true) %}{% endcall %}
+        {% call picker::select("compose-to", "to", "To", msgs.recipients(), placeholder = "Search projects and agents", src = "/ui/options/recipients?project=&q=", required = true) %}{% endcall %}
         <label for="compose-subject">Subject</label>
         <input id="compose-subject" name="subject">
         <label for="compose-body">Message</label>

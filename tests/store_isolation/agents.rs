@@ -7,6 +7,12 @@ pg_scope_matrix!(
         let session = w.a.get_session(w.me.session.id).await.unwrap().unwrap();
         assert!(w.b.get_agent(w.me.agent.id).await.unwrap().is_none());
         assert!(w.b.list_agents(100).await.unwrap().is_empty());
+        let search = axle::store::OptionSearch {
+            limit: 50,
+            ..Default::default()
+        };
+        assert!(w.b.agent_options(&search).await.unwrap().is_empty());
+        assert_eq!(w.a.agent_options(&search).await.unwrap().len(), 2);
         assert!(w.b.get_session(w.me.session.id).await.unwrap().is_none());
         assert!(w.b.list_sessions(None).await.unwrap().is_empty());
         // Touching A's session from B reaches nothing.

@@ -263,6 +263,7 @@ dependencies = [
  "toml_edit",
  "tower",
  "tower-http",
+ "unicode-normalization",
  "url",
  "uuid",
 ]

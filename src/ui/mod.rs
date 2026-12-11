@@ -27,6 +27,7 @@ pub mod markdown;
 pub mod move_grant;
 pub mod nav;
 pub mod needs;
+pub mod options;
 mod process_metrics;
 pub mod projects;
 pub mod settings;
@@ -308,6 +309,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/scope", post(nav::set_scope))
         .route("/ui/search", get(nav::search_page))
         .route("/ui/search/results", get(nav::search_results))
+        .route("/ui/options/{kind}", get(options::options))
         .route("/ui/settings", get(settings::settings_page))
         .route("/ui/settings/set", post(settings::set_setting))
         .route("/ui/settings/reset", post(settings::reset_setting))

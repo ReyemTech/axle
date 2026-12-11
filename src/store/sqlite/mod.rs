@@ -25,6 +25,7 @@ use super::{
     TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow,
     UsageWritten, WorkspaceWrite,
 };
+use super::{AgentMatch, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
 use super::{DependencyNotice, NoticeKey, NoticeWoke};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
@@ -61,6 +62,7 @@ mod messages;
 mod metrics;
 mod needs_you;
 mod notices;
+mod options;
 mod process_metrics;
 mod projects;
 mod reservations;
@@ -777,6 +779,10 @@ impl Store for SqliteStore {
         SqliteStore::list_agents(self, limit).await
     }
 
+    async fn agent_options(&self, search: &OptionSearch) -> StoreResult<Vec<AgentMatch>> {
+        SqliteStore::agent_options(self, search).await
+    }
+
     async fn create_session(
         &self,
         id: SessionId,
@@ -1118,6 +1124,10 @@ impl Store for SqliteStore {
 
     async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
         SqliteStore::list_tasks(self, filter).await
+    }
+
+    async fn task_options(&self, search: &OptionSearch) -> StoreResult<Vec<TaskMatch>> {
+        SqliteStore::task_options(self, search).await
     }
 
     async fn ack_done_tasks(

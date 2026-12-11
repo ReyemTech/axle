@@ -4,7 +4,7 @@
 //! `state.store`, which is bound to the viewer's scope, and `state.engine`, this process's
 //! runtime for that scope.
 
-use super::components::{Nav, Shell};
+use super::components::{Nav, PickerOptions, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Query, State};
@@ -82,6 +82,8 @@ pub(super) struct ActivityFilters {
 
 pub(super) struct ActivityView {
     filters: ActivityFilters,
+    /// The repository picker's first options (it searches `/ui/options/repos`).
+    repos: PickerOptions,
     rows: Vec<EngineAction>,
     capped: bool,
 }
@@ -332,7 +334,9 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
         ..EngineActionFilter::default()
     };
     let rows = state.store.list_engine_actions(&filter).await?;
+    let repos = super::options::repo_choices(state, &given(&q.repo).unwrap_or_default()).await?;
     Ok(ActivityView {
+        repos,
         capped: rows.len() as u32 >= ENGINE_ACTIONS_LIMIT,
         filters: ActivityFilters {
             repo: given(&q.repo).unwrap_or_default(),
