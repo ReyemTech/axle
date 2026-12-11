@@ -2,9 +2,36 @@
 
 use crate::domain::{DeliveryStage, TaskStatus};
 
+/// SQL for the rank of the stage in column `$col` (`DeliveryStage::rank`; `0` for no stage),
+/// as a literal for `concat!`.
+macro_rules! stage_rank_sql {
+    ($col:literal) => {
+        concat!(
+            "CASE ",
+            $col,
+            " WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2 WHEN 'released' THEN 3 \
+             WHEN 'deployed' THEN 4 ELSE 0 END"
+        )
+    };
+}
+pub(crate) use stage_rank_sql;
+
+/// SQL for the rank of a dependency's `until` in column (or bound parameter) `$col`
+/// (`DependUntil::rank`), a `NULL` reading as `merged`; as a literal for `concat!`.
+macro_rules! until_rank_sql {
+    ($col:literal) => {
+        concat!(
+            "CASE COALESCE(",
+            $col,
+            ", 'merged') WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 WHEN 'done' THEN 5 \
+             ELSE 2 END"
+        )
+    };
+}
+pub(crate) use until_rank_sql;
+
 /// SQL for a stage's rank (`0` for no stage), shared by both stores' forward-only guards.
-pub const STAGE_RANK_SQL: &str = "CASE delivery_stage WHEN 'in_pr' THEN 1 WHEN 'merged' THEN 2 \
-     WHEN 'released' THEN 3 WHEN 'deployed' THEN 4 ELSE 0 END";
+pub const STAGE_RANK_SQL: &str = stage_rank_sql!("delivery_stage");
 
 /// The final enabled stage, where a delivering task becomes `done`.
 pub fn last_enabled(enabled: &[DeliveryStage]) -> Option<DeliveryStage> {
@@ -270,6 +297,20 @@ mod tests {
         for stage in DeliveryStage::ALL {
             let arm = format!("WHEN '{stage}' THEN {}", stage.rank());
             assert!(STAGE_RANK_SQL.contains(&arm), "{arm}");
+        }
+    }
+
+    #[test]
+    fn until_rank_sql_matches_rank() {
+        use crate::domain::DependUntil;
+        let sql = until_rank_sql!("x");
+        for until in DependUntil::ALL {
+            if until == DependUntil::Merged {
+                assert!(sql.contains("ELSE 2 END"));
+                continue;
+            }
+            let arm = format!("WHEN '{until}' THEN {}", until.rank());
+            assert!(sql.contains(&arm), "{arm}");
         }
     }
 }

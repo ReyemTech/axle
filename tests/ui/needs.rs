@@ -1237,6 +1237,7 @@ async fn a_task_waiting_on_a_plan_folds_into_the_plan_card() {
                 reason: Some("needs the monitors".into()),
                 waiting_on: Some(axle::domain::WaitingOn::Task(plan.id)),
                 unblock: None,
+                until: None,
             },
         )
         .await
@@ -1273,6 +1274,7 @@ async fn a_task_waiting_on_a_human_review_folds_into_the_review_card() {
                 reason: Some("needs the review".into()),
                 waiting_on: Some(axle::domain::WaitingOn::Task(review.id)),
                 unblock: None,
+                until: None,
             },
         )
         .await

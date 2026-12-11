@@ -10,16 +10,17 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 
 use crate::delivery::stages::{ChildState, STAGE_RANK_SQL};
 use crate::domain::{
-    Actor, Address, Agent, AgentId, BlockDetail, DeliveryStage, Eligibility, Message,
+    Actor, Address, Agent, AgentId, BlockDetail, DeliveryStage, DependUntil, Eligibility, Message,
     ProjectDelivery, ProjectId, Session, Task, TaskEvent, TaskId, TaskPr, TaskStatus, TokenId,
     WaitingOn,
 };
 use crate::store::{
     AutoFinish, Blocker, LeaseUpdate, MAX_LINKS, ParentMove, ParentState, ParentStep, Reached,
-    ScopeKeyKind, StoreError, StoreResult, TransitionRequest, Transitioned, UnblockRule, Unblocked,
-    auto_finish, auto_finish_event, block_previous_payload, child_event, children_complete_event,
-    closes_child, options_to, parent_move_event, push_moved, recompute_parent, released_records,
-    send_time_recipient, stages_from_json, stages_to_json, unblocked_records,
+    ReachedDetail, ScopeKeyKind, StoreError, StoreResult, TransitionRequest, Transitioned,
+    UnblockRule, Unblocked, auto_finish, auto_finish_event, block_previous_payload, child_event,
+    children_complete_event, closes_child, options_to, parent_move_event, push_moved,
+    recompute_parent, released_records, send_time_recipient, stages_from_json, stages_to_json,
+    unblocked_records,
 };
 
 /// Fixed-width timestamp text: `2026-11-27T09:00:00.000000Z`.
@@ -231,6 +232,25 @@ pub(super) fn task_from(row: &SqliteRow) -> StoreResult<Task> {
     })
 }
 
+/// A dependency's `until` column (`col`): `Some` (a `NULL` reading as `merged`) when the
+/// row's kind column (`kind_col`) is a task wait or a `blocked-by` link, else `None`.
+pub(super) fn until_of(
+    row: &SqliteRow,
+    kind_col: &str,
+    col: &str,
+) -> StoreResult<Option<DependUntil>> {
+    let kind: Option<&str> = row.try_get(kind_col)?;
+    if !matches!(kind, Some("task" | "blocked-by")) {
+        return Ok(None);
+    }
+    Ok(Some(
+        row.try_get::<Option<&str>, _>(col)?
+            .map(parse_text)
+            .transpose()?
+            .unwrap_or(DependUntil::Merged),
+    ))
+}
+
 pub(super) fn block_from(row: &SqliteRow) -> StoreResult<Option<BlockDetail>> {
     let Some(reason) = row.try_get::<Option<String>, _>("block_reason")? else {
         return Ok(None);
@@ -245,6 +265,7 @@ pub(super) fn block_from(row: &SqliteRow) -> StoreResult<Option<BlockDetail>> {
             row.try_get("waiting_text")?,
         ),
         unblock: row.try_get("unblock_text")?,
+        until: until_of(row, "waiting_kind", "waiting_until")?,
     }))
 }
 
@@ -320,7 +341,8 @@ macro_rules! task_cols {
          created_by_agent_id, created_by_session_id, created_at, updated_at, version,
          requires_plan, plan_state, done_at, acked_at, block_reason, blocked_at, waiting_kind,
          waiting_task_id, waiting_text, unblock_text, sanctioned, request_depth,
-         origin_task_id, request_chain, request_dedupe_key, delivery_stage, priority"
+         origin_task_id, request_chain, request_dedupe_key, delivery_stage, priority,
+         waiting_until"
     };
 }
 
@@ -332,11 +354,32 @@ macro_rules! priority_rank {
     };
 }
 
+/// Whether the blocker row aliased `bt` satisfies a dependency waiting for the `until` in
+/// `$until` (a column or a bound parameter; `NULL` reads as `merged`), in scope `?1`: it is
+/// `done` or `cancelled`, or its own delivery stage (its `task_stages`) ranks at or above
+/// `until` (`DependUntil::satisfied`; `done` ranks above every stage). The one rule behind
+/// the claim gate (`blockers_clear!`), `UNSATISFIED_SQL`, `unsatisfied_blockers_of`,
+/// `wait_allowed` and `unblock_waiting`'s selection; a wait additionally ignores a
+/// cancelled target.
+macro_rules! link_satisfied {
+    ($until:literal) => {
+        concat!(
+            "(bt.status IN ('done', 'cancelled')
+              OR EXISTS (SELECT 1 FROM task_stages bs
+                          WHERE bs.scope_id = ?1 AND bs.task_id = bt.id
+                            AND ",
+            $crate::delivery::stages::stage_rank_sql!("bs.stage"),
+            " >= ",
+            $crate::delivery::stages::until_rank_sql!($until),
+            "))"
+        )
+    };
+}
+
 /// The claim gate: no unsatisfied `blocked-by` blocker of the `tasks` row (or the row aliased
-/// `$t`) in scope `?1`. A
-/// blocker is satisfied when it is `done` or `cancelled`, or its own delivery stage (its
-/// `task_stages`) is `merged` or later. Every reader of the rule uses this fragment (or
-/// `UNSATISFIED_SQL`, its list form).
+/// `$t`) in scope `?1`: every blocker satisfies its link's `until_stage`
+/// (`link_satisfied!`). Every reader of the rule uses this fragment (or `UNSATISFIED_SQL`,
+/// its list form).
 macro_rules! blockers_clear {
     () => {
         blockers_clear!("tasks")
@@ -347,11 +390,9 @@ macro_rules! blockers_clear {
                            JOIN tasks bt ON bt.scope_id = ?1 AND bt.id = bl.target_id
                           WHERE bl.scope_id = ?1 AND bl.task_id = ",
             $t,
-            ".id AND bl.kind = 'blocked-by'
-                            AND bt.status NOT IN ('done', 'cancelled')
-                            AND NOT EXISTS (SELECT 1 FROM task_stages bs
-                                             WHERE bs.scope_id = ?1 AND bs.task_id = bt.id
-                                               AND bs.stage IN ('merged', 'released', 'deployed')))"
+            ".id AND bl.kind = 'blocked-by' AND NOT ",
+            link_satisfied!("bl.until_stage"),
+            ")"
         )
     };
 }
@@ -360,7 +401,7 @@ macro_rules! blockers_clear {
 macro_rules! clear_block {
     () => {
         "block_reason = NULL, blocked_at = NULL, waiting_kind = NULL, waiting_task_id = NULL,
-         waiting_text = NULL, unblock_text = NULL"
+         waiting_text = NULL, unblock_text = NULL, waiting_until = NULL"
     };
 }
 
@@ -943,8 +984,9 @@ pub(super) async fn materialize_for(
     Ok(())
 }
 
-/// Whether `task` may wait on `target` (see `BlockWrite`): the target exists and is not
-/// closed or merged (its own stage `merged` or later: the wait would never be cleared), is
+/// Whether `task` may wait on `target` until it reaches `until` (see `BlockWrite`): the
+/// target exists, is not closed, and does not already satisfy `until` (`link_satisfied!`:
+/// the wait would never be cleared), is
 /// neither the task nor one of its ancestors, and the chain of tasks the target depends on
 /// (the tasks blocked tasks wait on and `blocked-by` blockers, transitively) never reaches
 /// `task`: either kind of edge closing a cycle would deadlock both.
@@ -953,12 +995,13 @@ pub(super) async fn wait_allowed(
     in_scope: &str,
     task: TaskId,
     target: TaskId,
+    until: DependUntil,
 ) -> StoreResult<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM tasks WHERE scope_id = ?1 AND id = ?2
-                                              AND status NOT IN ('done', 'cancelled'))
-            AND NOT EXISTS (SELECT 1 FROM task_stages WHERE scope_id = ?1 AND task_id = ?2
-                                AND stage IN ('merged', 'released', 'deployed'))
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM tasks bt WHERE bt.scope_id = ?1 AND bt.id = ?2
+                                                 AND NOT ",
+        link_satisfied!("?4"),
+        ")
             AND ?2 <> ?3
             AND ?2 NOT IN (WITH RECURSIVE anc(id) AS (
                                SELECT parent_id FROM tasks WHERE scope_id = ?1 AND id = ?3
@@ -978,23 +1021,25 @@ pub(super) async fn wait_allowed(
                                SELECT ?2
                                UNION
                                SELECT edges.dst FROM chain JOIN edges ON edges.src = chain.id)
-                           SELECT id FROM chain)",
-    )
+                           SELECT id FROM chain)"
+    ))
     .bind(in_scope)
     .bind(target.to_string())
     .bind(task.to_string())
+    .bind(until.as_str())
     .fetch_one(&mut *conn)
     .await?)
 }
 
-/// `done` just became done (or its own stage `merged`, see `reached`): applies `rule` to
-/// every blocked task waiting on it.
+/// `done` just became done or reached a stage (see `reached`): applies `rule` to every
+/// blocked task waiting on it whose `waiting_until` it now satisfies (`link_satisfied!`).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn unblock_waiting(
     conn: &mut SqliteConnection,
     in_scope: &str,
     done: &Task,
     reached: Reached,
+    detail: &ReachedDetail,
     now: OffsetDateTime,
     actor: Actor,
     token: Option<TokenId>,
@@ -1006,6 +1051,11 @@ pub(super) async fn unblock_waiting(
         " FROM tasks
          WHERE scope_id = ?1 AND status = 'blocked' AND waiting_kind = 'task'
            AND waiting_task_id = ?2
+           AND EXISTS (SELECT 1 FROM tasks bt
+                        WHERE bt.scope_id = ?1 AND bt.id = ?2 AND bt.status <> 'cancelled'
+                          AND ",
+        link_satisfied!("tasks.waiting_until"),
+        ")
          ORDER BY created_at, id"
     ))
     .bind(in_scope)
@@ -1063,13 +1113,15 @@ pub(super) async fn unblock_waiting(
         };
         let Some(row) = row else { continue };
         let task = task_from(&row)?;
-        let (event, note) = unblocked_records(&task, done, reached, !live, actor, now);
+        // `task` came back with its block cleared: the wait's `until` is on `dep`.
+        let (event, note) = unblocked_records(&dep, done, reached, detail, !live, actor, now);
         record_event(conn, in_scope, &task, &event, token).await?;
         insert_message(conn, in_scope, &note, token).await?;
         out.push(Unblocked {
             task,
             note,
             dependencies: false,
+            reached: detail.clone(),
         });
     }
     Ok(out)
@@ -1077,14 +1129,13 @@ pub(super) async fn unblock_waiting(
 
 /// The unsatisfied blockers of `task` (`blockers_clear!` as a list), oldest first. Binds:
 /// scope, task.
-const UNSATISFIED_SQL: &str = "SELECT bt.id, bt.title FROM task_links bl
+const UNSATISFIED_SQL: &str = concat!(
+    "SELECT bt.id, bt.title FROM task_links bl
        JOIN tasks bt ON bt.scope_id = ?1 AND bt.id = bl.target_id
-      WHERE bl.scope_id = ?1 AND bl.task_id = ?2 AND bl.kind = 'blocked-by'
-        AND bt.status NOT IN ('done', 'cancelled')
-        AND NOT EXISTS (SELECT 1 FROM task_stages bs
-                         WHERE bs.scope_id = ?1 AND bs.task_id = bt.id
-                           AND bs.stage IN ('merged', 'released', 'deployed'))
-      ORDER BY bt.created_at, bt.id";
+      WHERE bl.scope_id = ?1 AND bl.task_id = ?2 AND bl.kind = 'blocked-by' AND NOT ",
+    link_satisfied!("bl.until_stage"),
+    " ORDER BY bt.created_at, bt.id"
+);
 
 /// The unsatisfied blockers of `task` on `conn`.
 pub(super) async fn unsatisfied_in(
@@ -1115,11 +1166,13 @@ pub(super) async fn unsatisfied_in(
 /// the release, releases nothing more, while a link added after the release (in a later
 /// transaction, whatever time its request was stamped with) is not covered: its blocker's
 /// satisfaction releases the task again.
+#[allow(clippy::too_many_arguments)]
 async fn release_dependents(
     conn: &mut SqliteConnection,
     in_scope: &str,
     blocker: &Task,
     reached: Reached,
+    detail: &ReachedDetail,
     now: OffsetDateTime,
     actor: Actor,
     token: Option<TokenId>,
@@ -1157,7 +1210,7 @@ async fn release_dependents(
     .collect::<StoreResult<_>>()?;
     let mut out = Vec::with_capacity(free.len());
     for task in free {
-        let (mut event, note) = released_records(&task, blocker, reached, actor, now);
+        let (mut event, note) = released_records(&task, blocker, reached, detail, actor, now);
         // The links this release covers, as they stand under the write lock.
         let gating: String = sqlx::query_scalar(
             "SELECT json_group_array(json_object('id', target_id, 'at', created_at))
@@ -1178,15 +1231,18 @@ async fn release_dependents(
             task,
             note,
             dependencies: true,
+            reached: detail.clone(),
         });
     }
     Ok(out)
 }
 
 /// For each task in `tasks` (the tasks one write finished, cancelled or moved to a stage)
-/// that is now satisfied (`Reached::of`): applies `rule` (when given) to the tasks waiting on
-/// it when it is `done` or its own stage is `merged` or later, and releases the open tasks it
-/// was the last unsatisfied blocker of (`release_dependents`). Others are skipped.
+/// that is now done, cancelled or at `merged` or later (`Reached::of`): applies `rule` (when
+/// given, and it is not cancelled) to the tasks waiting on it whose `until` it now meets, and
+/// releases the open tasks it was the last unsatisfied blocker of (`release_dependents`).
+/// Each dependent's `until` is checked in SQL, so a stage move past `merged` frees exactly
+/// the dependencies waiting for that stage. Others are skipped.
 pub(super) async fn unblock_done(
     conn: &mut SqliteConnection,
     in_scope: &str,
@@ -1203,20 +1259,58 @@ pub(super) async fn unblock_done(
             continue;
         }
         seen.push(t.id);
-        let merged = own_stage(&mut *conn, in_scope, t.id).await? >= Some(DeliveryStage::Merged);
-        let Some(reached) = Reached::of(t, merged) else {
+        let own = own_stage(&mut *conn, in_scope, t.id).await?;
+        let Some(reached) = Reached::of(t, own) else {
             continue;
         };
+        let detail = reached_detail(&mut *conn, in_scope, t, own).await?;
         if let Some(rule) = rule
             && reached != Reached::Cancelled
         {
             out.extend(
-                unblock_waiting(&mut *conn, in_scope, t, reached, now, actor, token, rule).await?,
+                unblock_waiting(
+                    &mut *conn, in_scope, t, reached, &detail, now, actor, token, rule,
+                )
+                .await?,
             );
         }
-        out.extend(release_dependents(&mut *conn, in_scope, t, reached, now, actor, token).await?);
+        out.extend(
+            release_dependents(&mut *conn, in_scope, t, reached, &detail, now, actor, token)
+                .await?,
+        );
     }
     Ok(out)
+}
+
+/// What `task` reached (its furthest own stage `own`), with that stage's stored detail
+/// (version, URL) and its project's key, for its dependents' notes.
+async fn reached_detail(
+    conn: &mut SqliteConnection,
+    in_scope: &str,
+    task: &Task,
+    own: Option<DeliveryStage>,
+) -> StoreResult<ReachedDetail> {
+    let detail: Option<String> = match own {
+        Some(stage) => sqlx::query_scalar(
+            "SELECT detail FROM task_stages WHERE scope_id = ?1 AND task_id = ?2 AND stage = ?3",
+        )
+        .bind(in_scope)
+        .bind(task.id.to_string())
+        .bind(stage.as_str())
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten(),
+        None => None,
+    };
+    let detail = detail.and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok());
+    let project: String =
+        sqlx::query_scalar("SELECT key FROM projects WHERE scope_id = ?1 AND id = ?2")
+            .bind(in_scope)
+            .bind(task.project_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?
+            .unwrap_or_default();
+    Ok(ReachedDetail::new(own, detail.as_ref(), project))
 }
 
 /// Session columns (alias `s`) as a literal, so queries stay static SQL.
@@ -1263,8 +1357,9 @@ pub(super) async fn transition_in(
     let block = req.block.clone().unwrap_or_default();
     let set_waiting = block.waiting_on.is_some();
     let waiting = block.waiting_on.as_ref();
+    let until = block.until.unwrap_or(DependUntil::Merged);
     if let Some(target) = waiting.and_then(|w| w.task())
-        && !wait_allowed(conn, in_scope, req.task, target).await?
+        && !wait_allowed(conn, in_scope, req.task, target, until).await?
     {
         return Ok(None);
     }
@@ -1314,6 +1409,8 @@ pub(super) async fn transition_in(
                                        WHEN ?21 THEN ?22 ELSE waiting_task_id END,
                 waiting_text = CASE WHEN COALESCE(?23, status) <> 'blocked' THEN NULL
                                     WHEN ?24 THEN ?25 ELSE waiting_text END,
+                waiting_until = CASE WHEN COALESCE(?40, status) <> 'blocked' THEN NULL
+                                     WHEN ?41 THEN ?42 ELSE waiting_until END,
                 unblock_text = CASE WHEN COALESCE(?26, status) <> 'blocked' THEN NULL
                                     ELSE COALESCE(?27, unblock_text) END,
                 delivery_stage = COALESCE(?28, delivery_stage),
@@ -1369,6 +1466,9 @@ pub(super) async fn transition_in(
     .bind(req.latest_plan.map(|m| m.to_string()))
     .bind(req.version)
     .bind(req.version)
+    .bind(to)
+    .bind(set_waiting)
+    .bind(waiting.and_then(|w| w.task()).map(|_| until.as_str()))
     .fetch_optional(&mut *conn)
     .await?
     .as_ref()
@@ -1515,18 +1615,19 @@ pub(super) async fn insert_blocked_by(
     tx: &mut SqliteConnection,
     in_scope: &str,
     task: TaskId,
-    blockers: &[TaskId],
+    blockers: &[(TaskId, DependUntil)],
     at: OffsetDateTime,
 ) -> StoreResult<()> {
-    for blocker in blockers {
+    for (blocker, until) in blockers {
         sqlx::query(
-            "INSERT INTO task_links (scope_id, task_id, target_id, kind, created_at)
-             VALUES (?1, ?2, ?3, 'blocked-by', ?4)",
+            "INSERT INTO task_links (scope_id, task_id, target_id, kind, created_at, until_stage)
+             VALUES (?1, ?2, ?3, 'blocked-by', ?4, ?5)",
         )
         .bind(in_scope)
         .bind(task.to_string())
         .bind(blocker.to_string())
         .bind(ts::enc(at))
+        .bind(until.as_str())
         .execute(&mut *tx)
         .await?;
         // The link limit, counted under the write lock (as `relate_tasks` counts it): the

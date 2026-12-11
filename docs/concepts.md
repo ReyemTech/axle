@@ -682,13 +682,29 @@ link added from the blocker's side; either way one link is stored, from the bloc
 its blocker. A link that would close a cycle (the blocker is already blocked, directly or
 through other tasks, by the task it would block) is refused, as is a self-link.
 
-A blocker is **satisfied** once it is `done` or `cancelled`, or its own pull request is merged
-(its delivery stage is `merged` or later): code that has landed is enough to build on. Until
-every blocker is satisfied the task cannot be claimed (`task_claim` names the blockers), is
+Each link names the stage it waits for, its **`until`**: `merged`, `released`, `deployed` or
+`done`. A blocker is **satisfied** once it is `done` or `cancelled`, or its own
+[delivery stage](delivery.md#stages) is at or past the link's `until` (`done` waits for the
+status itself). Left out, `until` is resolved when the link is written and stored as chosen:
+
+- `released` when the dependency crosses projects (the blocked task's project is not the
+  blocker's) and the blocker's project publishes releases Axle can see (its **Released**
+  stage is on and its release source is not `none`). Another team's package is usable when it
+  is published, not when its pull request merges.
+- `merged` otherwise: within a project, code that has landed is enough to build on.
+
+A blocker whose project has no Released stage never reaches `released`; a link waiting for it
+is freed when the blocker is `done`. Re-adding a link without `until` keeps the stage it has;
+naming a new one replaces it and gates the task again until the blocker meets the new stage
+(the `related` event records `until` and `previous_until`). Until every blocker is satisfied
+the task cannot be claimed (`task_claim` names the blockers), is
 left out of `task_claim next`, `available_tasks` and autonomy pick up, and is not announced to
 idle sessions. When its last blocker is satisfied, an open task gets an `unblocked` note in
-its thread (its creator reads it) and is announced like a new task. `task_create` takes
-`blocked_by` to start a task gated; `unrelate` removes a blocker, which frees the task at once
+its thread (its creator reads it), such as ``unblocked: blocker axl-0d189b87
+(github.com/acme/nimbus) is released as `v3.32.0` (`<url>`)``, and is announced like a new
+task. The version and URL come from the release signal: they are cut to 64 and 300
+characters and quoted as data. `task_create` takes
+`blocked_by` (and `blocked_until`) to start a task gated; `unrelate` removes a blocker, which frees the task at once
 without a note.
 
 ## The plan gate

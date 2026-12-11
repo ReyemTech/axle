@@ -661,7 +661,8 @@ pub struct Task {
 pub enum WaitingOn {
     /// The human: the task is a "Blocked on you" card in the UI's Needs you.
     Human,
-    /// Another task: when it is `done`, this one is unblocked automatically.
+    /// Another task: when it reaches the stage the block's `until` names (`merged` by
+    /// default; see [`DependUntil`]), or is `done`, this one is unblocked automatically.
     Task(TaskId),
     /// Something outside Axle, in words.
     External(String),
@@ -727,6 +728,70 @@ pub struct BlockDetail {
     pub waiting_on: Option<WaitingOn>,
     /// Agent-written: what would unblock it.
     pub unblock: Option<String>,
+    /// With `WaitingOn::Task`: the stage the awaited task must reach (a stored `NULL` reads
+    /// as `merged`). `None` for any other wait.
+    pub until: Option<DependUntil>,
+}
+
+/// What a dependency waits for: a `blocked-by` link (`TaskLink::until`) or a block waiting on
+/// a task (`BlockDetail::until`). The blocker satisfies it when it is `done`, or when its own
+/// delivery stage (its `task_stages`) ranks at or above this; `Done` waits for the status. A
+/// `cancelled` blocker always frees a `blocked-by` link, never a wait (see [`satisfied`]).
+/// A stored `NULL` means `Merged`, the rule before `until` existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependUntil {
+    Merged,
+    Released,
+    Deployed,
+    Done,
+}
+
+text_enum!(DependUntil {
+    Merged => "merged",
+    Released => "released",
+    Deployed => "deployed",
+    Done => "done",
+});
+
+impl DependUntil {
+    pub const ALL: [DependUntil; 4] = [
+        DependUntil::Merged,
+        DependUntil::Released,
+        DependUntil::Deployed,
+        DependUntil::Done,
+    ];
+
+    /// The rank to compare with `DeliveryStage::rank`: `Merged` 2, `Released` 3, `Deployed`
+    /// 4, `Done` 5 (above every stage, so only the status meets it).
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Merged => 2,
+            Self::Released => 3,
+            Self::Deployed => 4,
+            Self::Done => 5,
+        }
+    }
+
+    /// The words after "waits for <task> to be": `merged`, `released`, `deployed`, `done`.
+    pub fn words(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// Whether a blocker with `status` and own delivery stage `own_stage` satisfies a
+    /// `blocked-by` link waiting for `self`: `done` and `cancelled` always do; otherwise its
+    /// stage must rank at or above `self` (never for `Done`). The store's SQL rule
+    /// (`link_satisfied!`) is the same; a wait on a task (`waiting_on`) is not freed by a
+    /// cancellation, see [`DependUntil::wait_satisfied`].
+    pub fn satisfied(self, status: TaskStatus, own_stage: Option<DeliveryStage>) -> bool {
+        matches!(status, TaskStatus::Done | TaskStatus::Cancelled)
+            || own_stage.is_some_and(|s| s.rank() >= self.rank())
+    }
+
+    /// `satisfied` for a block waiting on a task: a `cancelled` target does not free it.
+    pub fn wait_satisfied(self, status: TaskStatus, own_stage: Option<DeliveryStage>) -> bool {
+        status != TaskStatus::Cancelled && self.satisfied(status, own_stage)
+    }
 }
 
 /// A step on the way from "agent finished" to "live", in order.
@@ -1514,8 +1579,9 @@ pub enum LinkKind {
     FollowUp,
     /// The task duplicates the target (and was cancelled for it).
     Duplicate,
-    /// The task cannot be claimed before the target is satisfied (done, cancelled, or its
-    /// own delivery stage `merged` or later).
+    /// The task cannot be claimed before the target is satisfied: done, cancelled, or its
+    /// own delivery stage at or past the link's `until` (`merged` by default; see
+    /// [`DependUntil`]).
     BlockedBy,
     /// Input only: the task blocks the target. Stored as the target's `BlockedBy` link
     /// (see [`LinkKind::stored`]); never read back from the store.
@@ -1562,6 +1628,9 @@ pub struct TaskLink {
     pub target_id: TaskId,
     pub kind: LinkKind,
     pub created_at: OffsetDateTime,
+    /// A `blocked-by` link's stage to wait for (a stored `NULL` reads as `merged`); `None`
+    /// for every other kind.
+    pub until: Option<DependUntil>,
 }
 
 impl TaskLink {

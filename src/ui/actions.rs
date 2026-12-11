@@ -76,7 +76,8 @@ fn task_error(e: TaskError) -> UiError {
         | TaskError::WaitOnSelf
         | TaskError::WaitTargetNotFound
         | TaskError::WaitOnClosed(_)
-        | TaskError::WaitOnMerged(_)
+        | TaskError::WaitAlreadySatisfied(..)
+        | TaskError::UntilWithoutDependency
         | TaskError::WaitOnAncestor
         | TaskError::WaitCycle(_)
         | TaskError::EmptyPlan
@@ -509,6 +510,10 @@ pub struct RelatedForm {
     /// `relates`, `follow-up`, `duplicate`, `blocked-by` or `blocks`.
     #[serde(default)]
     kind: String,
+    /// With `blocked-by` / `blocks`: the stage the blocker must reach (`merged`, `released`,
+    /// `deployed`, `done`); empty for the default.
+    #[serde(default)]
+    until: String,
 }
 
 /// Links the task to another one as the human. A refusal (an unknown task, a cycle, too
@@ -528,9 +533,23 @@ pub async fn add_related(
                 "A link is relates, follow-up, duplicate, blocked-by or blocks.".into(),
             )
         })?;
+        let until: Vec<(TaskId, crate::domain::DependUntil)> = match form.until.trim() {
+            "" => Vec::new(),
+            raw => {
+                let until = raw.parse().map_err(|_| {
+                    UiError::Invalid("Wait for merged, released, deployed or done.".into())
+                })?;
+                if kind.stored().0 != LinkKind::BlockedBy {
+                    return Err(UiError::Invalid(
+                        "A stage to wait for goes only with blocked by or blocking.".into(),
+                    ));
+                }
+                vec![(target, until)]
+            }
+        };
         state
             .tasks
-            .relate(Caller::Human, id, &[(target, kind)], &[])
+            .relate_with(Caller::Human, id, &[(target, kind)], &[], &until)
             .await
             .map_err(task_error)
     }
@@ -545,6 +564,7 @@ pub async fn add_related(
         error: Some(why),
         task: form.task.trim().to_string(),
         kind: form.kind.trim().to_string(),
+        until: form.until.trim().to_string(),
     };
     let page =
         render_task_page_with(&state, session, id, TaskQuery::default(), None, link_form).await?;

@@ -180,6 +180,11 @@ pub struct DependencyLink {
     /// satisfied (`merged`, `done`, `cancelled`). The blocker is the other task in Blocked by,
     /// this task in Blocks.
     pub state: &'static str,
+    /// The stage the link waits for (`merged`, `released`, `deployed`, `done`).
+    pub until: &'static str,
+    /// "Waits for axl-x to be released (merged now)": the blocker, the stage the link waits
+    /// for and where the blocker is now. Axle's own words (ids and stages only).
+    pub label: String,
 }
 
 /// The Dependencies panel's Blocked by or Blocks list (shown only when it has links).
@@ -191,15 +196,32 @@ pub struct DependencyGroup {
     pub links: Vec<DependencyLink>,
 }
 
-/// How a blocker stands: `waiting`, or `done` / `cancelled` / `merged` (satisfied by its own
-/// delivery stage while still open or delivering).
-fn dependency_state(blocker: &Task, satisfied: bool) -> &'static str {
+/// How a blocker stands: `waiting`, or `done` / `cancelled`, or the own delivery stage that
+/// satisfied it while still open or delivering (`merged`, `released`, `deployed`).
+fn dependency_state(
+    blocker: &Task,
+    satisfied: bool,
+    stage: Option<crate::domain::DeliveryStage>,
+) -> &'static str {
     match blocker.status {
         _ if !satisfied => "waiting",
         TaskStatus::Done => "done",
         TaskStatus::Cancelled => "cancelled",
-        _ => "merged",
+        _ => stage.map_or("merged", |s| s.as_str()),
     }
+}
+
+/// "Waits for axl-x to be released (merged now)" for a dependency on `blocker`.
+fn dependency_label(blocker: &Task, d: &crate::service::tasks::Dependency) -> String {
+    let now = match blocker.status {
+        TaskStatus::Done | TaskStatus::Cancelled => blocker.status.as_str(),
+        _ => d.blocker_stage.map_or("not merged", |s| s.as_str()),
+    };
+    format!(
+        "Waits for {} to be {} ({now} now)",
+        crate::domain::short_id(blocker.id),
+        d.until.words()
+    )
 }
 
 /// The Link a task form after a refusal: the reason and what was typed, kept in the form.
@@ -208,6 +230,8 @@ pub struct LinkForm {
     pub error: Option<String>,
     pub task: String,
     pub kind: String,
+    /// The stage a dependency waits for; empty for the default.
+    pub until: String,
 }
 
 pub struct ChildLink {
@@ -1194,38 +1218,51 @@ pub(super) async fn render_task_page_with(
         crate::service::tasks::TaskError::Store(e) => UiError::from(e),
         e => UiError::Invalid(e.to_string()),
     })?;
-    let dependency = |other: Task, state: &'static str, labels: &Labels<'_>| DependencyLink {
+    let dependency = |other: Task,
+                      state: &'static str,
+                      until: &'static str,
+                      label: String,
+                      labels: &Labels<'_>| DependencyLink {
         id: other.id.to_string(),
         short_id: crate::domain::short_id(other.id),
         status: other.status.as_str(),
         project: labels.project(other.project_id),
         title: other.title,
         state,
+        until,
+        label,
     };
     let blocked_by: Vec<DependencyLink> = deps
         .blocked_by
         .into_iter()
         .map(|d| {
-            let st = dependency_state(&d.other, d.satisfied);
-            dependency(d.other, st, &labels)
+            let st = dependency_state(&d.other, d.satisfied, d.blocker_stage);
+            let label = dependency_label(&d.other, &d);
+            dependency(d.other, st, d.until.as_str(), label, &labels)
         })
         .collect();
     let blocks: Vec<DependencyLink> = deps
         .blocks
         .into_iter()
-        .map(|d| dependency(d.other, dependency_state(&task, d.satisfied), &labels))
+        .map(|d| {
+            let st = dependency_state(&task, d.satisfied, d.blocker_stage);
+            let label = dependency_label(&task, &d);
+            dependency(d.other, st, d.until.as_str(), label, &labels)
+        })
         .collect();
     let dependencies: Vec<DependencyGroup> = [
         DependencyGroup {
             label: "Blocked by",
             key: "blocked-by",
-            tip: "Nobody can claim this task until each one here is done, cancelled or merged",
+            tip: "Nobody can claim this task until each one here is done, cancelled or at the \
+                  stage its link waits for",
             links: blocked_by,
         },
         DependencyGroup {
             label: "Blocks",
             key: "blocks",
-            tip: "Each one here waits until this task is done, cancelled or merged",
+            tip: "Each one here waits until this task is done, cancelled or at the stage its \
+                  link waits for",
             links: blocks,
         },
     ]

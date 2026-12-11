@@ -849,3 +849,62 @@ store_matrix!(taken_over_report_writes_nothing_more, |store: Arc<
     assert_eq!(mine[0].outcome, SignalOutcome::Applied);
     assert_eq!(mine[0].matched, 1);
 });
+
+store_matrix!(
+    a_release_unblocks_a_dependent_waiting_for_it,
+    |store: Arc<dyn Store>| async move {
+        let f = Fx::new(store, "github.com/acme/web", ALL).await;
+        let a = f.merged(1, SHA).await;
+        let iac = f
+            .store
+            .upsert_project("github.com/acme/iac", "iac", T1)
+            .await
+            .unwrap();
+        // Another project, and this one publishes releases: the dependent waits for
+        // `released` by default, so the merge already done does not free it.
+        let dependent = f
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: iac.id,
+                    title: "use the release".into(),
+                    blocked_by: vec![a.id],
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            f.store.unsatisfied_blockers(dependent.id).await.unwrap()[0].id,
+            a.id
+        );
+        let mut r = f.release("v3.32.0");
+        r.tasks = vec![TaskRef::Id(a.id)];
+        f.delivery.apply_release(r).await.unwrap();
+        assert!(
+            f.store
+                .unsatisfied_blockers(dependent.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let unblocked: Vec<_> = f
+            .store
+            .task_events(dependent.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == TaskEventKind::Unblocked)
+            .collect();
+        assert_eq!(unblocked.len(), 1);
+        let note = unblocked[0].note.clone().unwrap();
+        assert!(
+            note.contains("is released as `v3.32.0` (`https://ci.example.com/runs/7`)"),
+            "{note}"
+        );
+        let payload = unblocked[0].payload.clone().unwrap();
+        assert_eq!(payload["version"], "v3.32.0");
+        assert_eq!(payload["stage"], "released");
+    }
+);

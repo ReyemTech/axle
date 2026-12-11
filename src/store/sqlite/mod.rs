@@ -29,11 +29,11 @@ use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
 use super::{ProcessMetrics, ProcessMetricsFilter, SubtreeDone, SubtreeDoneRequest};
 use crate::domain::{
-    Actor, Adoption, Agent, AgentId, DeliverySignal, DeliveryVersion, Enrollment, EnrollmentId,
-    GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project, ProjectDelivery,
-    ProjectId, ProjectWakeSettings, ScopeId, ScopeInfo, ServerSettings, Session, SessionId, Task,
-    TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo,
-    TurnState, UsageId, WakeAttempt, WakeChannel, Workspace,
+    Actor, Adoption, Agent, AgentId, DeliverySignal, DeliveryVersion, DependUntil, Enrollment,
+    EnrollmentId, GithubHealth, HealthState, Importance, InboxItem, Message, MessageId, Project,
+    ProjectDelivery, ProjectId, ProjectWakeSettings, ScopeId, ScopeInfo, ServerSettings, Session,
+    SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow, TokenId,
+    TokenInfo, TurnState, UsageId, WakeAttempt, WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 use scoped_pool::ScopedPool;
@@ -820,7 +820,7 @@ impl Store for SqliteStore {
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,
-        blocked_by: &[TaskId],
+        blocked_by: &[(TaskId, DependUntil)],
     ) -> StoreResult<TaskInsert> {
         SqliteStore::insert_task(
             self,

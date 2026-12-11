@@ -514,6 +514,7 @@ async fn block(app: &App, by: &Resolved, id: TaskId, reason: &str, on: WaitingOn
                 reason: Some(reason.into()),
                 waiting_on: Some(on),
                 unblock: Some(unblock.into()),
+                until: None,
             },
         )
         .await

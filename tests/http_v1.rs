@@ -3408,6 +3408,7 @@ async fn an_auto_unblocked_lease_renews_on_the_next_request() {
                 reason: Some("needs the blocker".into()),
                 waiting_on: Some(WaitingOn::Task(blocker)),
                 unblock: None,
+                until: None,
             },
         )
         .await

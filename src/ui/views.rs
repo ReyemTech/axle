@@ -570,7 +570,8 @@ impl CardView {
             .map(|(id, title)| format!("{id} ({title})"))
             .collect();
         format!(
-            "Blocked by {}. Nobody can claim it until each is done, cancelled or merged.",
+            "Blocked by {}. Nobody can claim it until each is done, cancelled or at the stage \
+             its link waits for.",
             list.join(", ")
         )
     }

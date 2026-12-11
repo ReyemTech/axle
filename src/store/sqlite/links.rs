@@ -2,13 +2,13 @@
 
 use sqlx::{Row, SqliteConnection};
 
-use crate::domain::{LinkKind, TaskId, TaskLink, TaskStatus};
+use crate::domain::{DependUntil, LinkKind, TaskId, TaskLink, TaskStatus};
 use crate::store::{
-    BLOCKER_DEPTH, RelateRequest, Related, StoreError, StoreResult, related_payload,
+    BLOCKER_DEPTH, RelateRequest, Related, StoreError, StoreResult, related_payload, until_for,
 };
 
 use super::SqliteStore;
-use super::common::{insert_event, task_from, transition_in, ts, uuid_of};
+use super::common::{insert_event, parse_text, task_from, transition_in, ts, until_of, uuid_of};
 
 /// Whether `blocker` depends on `task`, directly or through other tasks, at most
 /// `BLOCKER_DEPTH` deep: following `blocked-by` links and the `waiting_on` task of blocked
@@ -98,6 +98,8 @@ impl SqliteStore {
             }
         }
         let mut added = Vec::new();
+        let mut previous_until = Vec::new();
+        let mut until_held = Vec::new();
         for (target, asked) in req.add {
             let target_s = target.to_string();
             let exists: Option<i64> =
@@ -118,9 +120,17 @@ impl SqliteStore {
             } else {
                 (req.task, *target)
             };
-            let same: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM task_links WHERE scope_id = ?1 AND task_id = ?2 AND target_id = ?3
-                 AND kind = ?4",
+            let blocked_by = kind == LinkKind::BlockedBy;
+            // The caller's explicit `until`; `None` keeps an existing link's.
+            let explicit = if blocked_by {
+                until_for(req.until, *target)
+            } else {
+                None
+            };
+            // The pair's link of this kind and direction, and its `until` (`NULL`: merged).
+            let same: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT until_stage FROM task_links WHERE scope_id = ?1 AND task_id = ?2
+                 AND target_id = ?3 AND kind = ?4",
             )
             .bind(in_scope)
             .bind(from.to_string())
@@ -128,9 +138,31 @@ impl SqliteStore {
             .bind(kind.as_str())
             .fetch_optional(&mut *tx)
             .await?;
-            if same.is_some() {
-                continue;
-            }
+            let replaced = match same {
+                Some(stored) => {
+                    let stored = stored
+                        .as_deref()
+                        .map(parse_text::<DependUntil>)
+                        .transpose()?
+                        .unwrap_or(DependUntil::Merged);
+                    match explicit {
+                        Some(u) if u != stored => Some(stored),
+                        _ => {
+                            if blocked_by {
+                                until_held.push((*target, stored));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
+            // Written: the explicit `until`, else (a new link) the caller's default.
+            let until = blocked_by.then(|| {
+                explicit
+                    .or_else(|| until_for(req.default_until, *target))
+                    .unwrap_or(DependUntil::Merged)
+            });
             // Refused before the pair's old link is touched: a refusal writes nothing.
             if kind == LinkKind::BlockedBy && blocks_through(&mut tx, in_scope, to, from).await? {
                 tx.rollback().await?;
@@ -144,20 +176,28 @@ impl SqliteStore {
                 .await?;
             sqlx::query(
                 "INSERT INTO task_links (scope_id, task_id, target_id, kind,
-                                         created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                                         created_at, until_stage) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )
             .bind(in_scope)
             .bind(from.to_string())
             .bind(to.to_string())
             .bind(kind.as_str())
             .bind(ts::enc(req.event.at))
+            .bind(until.map(|u| u.as_str()))
             .execute(&mut *tx)
             .await?;
+            if let Some(p) = replaced {
+                previous_until.push((*target, p));
+            }
+            if let Some(u) = until {
+                until_held.push((*target, u));
+            }
             added.push(TaskLink {
                 task_id: from,
                 target_id: to,
                 kind,
                 created_at: req.event.at,
+                until,
             });
         }
         if added.is_empty() && removed.is_empty() && req.cancel.is_none() {
@@ -165,7 +205,9 @@ impl SqliteStore {
             return Ok(Related::Applied {
                 task,
                 added,
+                previous_until,
                 removed,
+                until: until_held,
                 cancelled: None,
             });
         }
@@ -199,7 +241,7 @@ impl SqliteStore {
             .map_err(StoreError::from)
             .and_then(|row| task_from(&row))?;
             let mut event = req.event.clone();
-            event.payload = Some(related_payload(req.task, &added, &removed));
+            event.payload = Some(related_payload(req.task, &added, &removed, &previous_until));
             insert_event(&mut tx, in_scope, &event, req.token).await?;
         }
         let cancelled = match &req.cancel {
@@ -221,7 +263,9 @@ impl SqliteStore {
         Ok(Related::Applied {
             task,
             added,
+            previous_until,
             removed,
+            until: until_held,
             cancelled,
         })
     }
@@ -229,7 +273,7 @@ impl SqliteStore {
     pub(super) async fn task_links(&self, task: TaskId) -> StoreResult<Vec<TaskLink>> {
         let in_scope = self.db.scope();
         sqlx::query(
-            "SELECT task_id, target_id, kind, created_at FROM task_links
+            "SELECT task_id, target_id, kind, created_at, until_stage FROM task_links
              WHERE scope_id = ?1 AND (task_id = ?2 OR target_id = ?2) ORDER BY
                created_at, task_id, target_id",
         )
@@ -247,6 +291,7 @@ impl SqliteStore {
                     .parse()
                     .map_err(StoreError::Corrupt)?,
                 created_at: ts::dec(&row.try_get::<String, _>("created_at")?)?,
+                until: until_of(row, "kind", "until_stage")?,
             })
         })
         .collect()

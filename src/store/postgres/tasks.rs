@@ -6,8 +6,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::domain::{
-    Actor, Message, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskStatus,
-    TokenId,
+    Actor, DependUntil, Message, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId,
+    TaskStatus, TokenId,
 };
 use crate::store::{
     AddProjectsRequest, Blocker, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover,
@@ -274,7 +274,7 @@ impl PostgresStore {
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,
-        blocked_by: &[TaskId],
+        blocked_by: &[(TaskId, DependUntil)],
     ) -> StoreResult<TaskInsert> {
         let mut tx = begin(&self.db).await?;
         // Project, creator and chain ids resolve through merges here, under `MERGE_LOCK`.
@@ -997,16 +997,13 @@ impl PostgresStore {
         }
         let ids: Vec<Uuid> = tasks.iter().map(|t| t.as_uuid()).collect();
         // The same rule as `UNSATISFIED_SQL` (`blockers_clear!`), for many blocked tasks.
-        sqlx::query(
+        sqlx::query(concat!(
             "SELECT bl.task_id AS blocked, bt.id, bt.title FROM task_links bl
                JOIN tasks bt ON bt.id = bl.target_id
-              WHERE bl.task_id = ANY($1) AND bl.kind = 'blocked-by'
-                AND bt.status NOT IN ('done', 'cancelled')
-                AND NOT EXISTS (SELECT 1 FROM task_stages bs
-                                 WHERE bs.task_id = bt.id
-                                   AND bs.stage IN ('merged', 'released', 'deployed'))
-              ORDER BY bl.task_id, bt.created_at, bt.id",
-        )
+              WHERE bl.task_id = ANY($1) AND bl.kind = 'blocked-by' AND NOT ",
+            link_satisfied!("bl.until_stage"),
+            " ORDER BY bl.task_id, bt.created_at, bt.id"
+        ))
         .bind(&ids)
         .fetch_all(&mut *self.db.read().await?)
         .await?
