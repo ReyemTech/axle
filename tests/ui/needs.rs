@@ -520,7 +520,7 @@ async fn a_closed_then_reopened_pr_starts_a_new_overlap() {
     pr_files(&app, &two, 13, "bb1", &["src/a.rs"]).await;
     // (Sign in again: the UI session would lapse during the waits below.)
     let cookie = app.login().await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     assert_eq!(board.status, StatusCode::OK);
     assert!(
         overlap_cards(&app, &cookie).await.is_empty(),
@@ -576,7 +576,7 @@ async fn a_replacement_pr_starts_a_new_overlap() {
     .await;
     // (Sign in again: the UI session would lapse during the waits below.)
     let cookie = app.login().await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     assert_eq!(board.status, StatusCode::OK);
     assert!(overlap_cards(&app, &cookie).await.is_empty(), "a new pair");
     app.clock
@@ -1168,7 +1168,7 @@ async fn ci_failing_waits_the_grace_period_and_counts_from_its_start() {
         [("ci-failing".to_string(), "Red build".to_string())]
     );
     assert_eq!(top_count(&app, &cookie).await, 1);
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     assert_eq!(
         select_texts(&board, "#needs-you [data-need=ci-failing] .need-wait time"),
         ["7h"]
@@ -1212,7 +1212,7 @@ async fn a_review_the_human_asked_for_shows_at_once() {
         .await
         .unwrap();
     let reviews = || async {
-        let board = app.get("/ui/board", Some(&cookie)).await;
+        let board = with_rows(&app, "/ui/board", &cookie).await;
         select_texts(&board, "#needs-you [data-need=review] .card-title")
     };
     assert_eq!(reviews().await, ["Human's review"]);
@@ -1285,7 +1285,7 @@ async fn a_task_waiting_on_a_human_review_folds_into_the_review_card() {
         ["Also unblocks: Follow-up"]
     );
     // The compact row on the board says so too.
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     assert_eq!(
         select_texts(
             &board,
@@ -1309,7 +1309,7 @@ async fn a_parent_moved_to_review_by_its_last_subtask_keeps_its_review_start() {
     let p = app.state.store.get_task(parent.id).await.unwrap().unwrap();
     assert_eq!(p.status, axle::domain::TaskStatus::Review);
     let reviews = || async {
-        let board = app.get("/ui/board", Some(&cookie)).await;
+        let board = with_rows(&app, "/ui/board", &cookie).await;
         select_texts(&board, "#needs-you [data-need=review] .card-title")
     };
     assert!(reviews().await.is_empty(), "inside the grace period");
@@ -1394,7 +1394,7 @@ async fn the_strip_is_one_line_that_counts_each_kind() {
     let cookie = app.login().await;
     five_needs(&app).await;
     for path in ["/ui/board", "/ui/"] {
-        let page = app.get(path, Some(&cookie)).await;
+        let page = with_rows(&app, path, &cookie).await;
         // One summary line: the total, then each kind counted in words, in card order.
         assert_eq!(
             select_texts(&page, "#needs-you details[data-needs-strip] > summary h2"),
@@ -1440,10 +1440,10 @@ async fn the_strip_is_one_line_that_counts_each_kind() {
             page.html().select(&in_rows).count(),
             "{path}"
         );
-        // It still refreshes itself live and keeps drafts.
+        // It still refreshes itself live (its summary is pushed) and keeps drafts.
         assert_eq!(
-            attrs(&page, "#needs-you[data-keep-drafts]", "hx-get"),
-            [format!("/ui/needs-you?back={path}")]
+            attrs(&page, "#needs-you[data-keep-drafts]", "sse-swap"),
+            ["needs-strip"]
         );
         assert_eq!(
             href_of(&page, "#needs-you .need-rows-foot a"),
@@ -1451,9 +1451,10 @@ async fn the_strip_is_one_line_that_counts_each_kind() {
             "{path}"
         );
     }
-    // The live re-fetch is the same strip.
-    let fragment = app.get("/ui/needs-you?back=/ui/", Some(&cookie)).await;
-    assert_eq!(select_texts(&fragment, ".need-row").len(), 5);
+    // The re-fetch is the same strip, closed: its count, no rows, no cards.
+    let fragment = app.get("/ui/needs-you", Some(&cookie)).await;
+    assert_eq!(select_texts(&fragment, ".needs-head .count"), ["5"]);
+    assert!(select_texts(&fragment, ".need-row[data-need]").is_empty());
     assert!(select_texts(&fragment, ".need-card").is_empty());
 }
 
@@ -1462,7 +1463,7 @@ async fn compact_rows_carry_the_primary_action() {
     let app = app().await;
     let cookie = app.login().await;
     let (plan, blocked) = five_needs(&app).await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     let row = |need: &str, rest: &str| format!("#needs-you .need-row[data-need={need}] {rest}");
 
     // Each row names its kind, links its title and says how long it has waited.
@@ -1674,7 +1675,7 @@ async fn the_nav_and_the_top_bar_lead_to_the_needs_page() {
     let app = app().await;
     let cookie = app.login().await;
     five_needs(&app).await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     assert_eq!(
         folded(select_texts(&board, ".tabs a[href='/ui/needs']")),
         ["Needs you 5"]
@@ -1721,7 +1722,7 @@ async fn keyboard_selection_skips_the_closed_strips_rows() {
     let app = app().await;
     let cookie = app.login().await;
     five_needs(&app).await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     // Every selectable row sits in the strip's details, outside its summary, so a closed
     // strip hides it.
     let rows = select_texts(&board, "#needs-you [data-nav]").len();
@@ -1748,7 +1749,7 @@ async fn nothing_waiting_hides_the_strip_and_says_so_on_the_page() {
     let app = app().await;
     let cookie = app.login().await;
     for path in ["/ui/board", "/ui/"] {
-        let page = app.get(path, Some(&cookie)).await;
+        let page = with_rows(&app, path, &cookie).await;
         assert_eq!(select_texts(&page, "#needs-you[hidden]").len(), 1, "{path}");
         assert!(
             select_texts(&page, "#needs-you details").is_empty(),
@@ -1760,7 +1761,7 @@ async fn nothing_waiting_hides_the_strip_and_says_so_on_the_page() {
             "{path}"
         );
     }
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     assert_eq!(select_texts(&board, "#tab-need-count[hidden]"), [""]);
     let page = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(select_texts(&page, "#needs-you[hidden]").len(), 0);
@@ -1832,7 +1833,7 @@ async fn every_row_and_card_offers_snooze_and_dismiss() {
     let cookie = app.login().await;
     let a = app.agent(WEB_APP, "mac", "claude-code").await;
     submitted_plan(&app, &a, "Split the bucket").await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     assert_eq!(
         select_texts(
             &board,
@@ -1884,7 +1885,7 @@ async fn a_snoozed_card_hides_until_the_snooze_ends() {
     assert_eq!(done.location.as_deref(), Some("/ui/needs"));
     // Not counted, not in the strip; the strip says one is snoozed and links to the list.
     assert_eq!(top_count(&app, &cookie).await, 1);
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     assert_eq!(
         select_texts(&board, "#needs-you .card-title"),
         ["Prod is down"]
@@ -2052,7 +2053,7 @@ async fn a_reply_card_snoozes_but_is_archived_not_dismissed() {
         ),
         ["Archive"]
     );
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     assert!(select_texts(&board, ".need-row[data-need=reply] .need-dismiss").is_empty());
     let card = hide_fields(&app, &cookie, "reply").await;
     assert_eq!(card.0, format!("reply:{}", m.id));

@@ -54,6 +54,7 @@ mod session;
 mod stage_board;
 mod stalls;
 mod tasks;
+mod transport;
 mod wake;
 
 #[path = "../common/pausing_store.rs"]
@@ -461,7 +462,7 @@ async fn urgent_to_human(app: &App, from: &Resolved, subject: &str) -> axle::dom
 }
 
 async fn need_titles(app: &App, cookie: &str) -> (Vec<String>, String) {
-    let board = app.get("/ui/board", Some(cookie)).await;
+    let board = with_rows(app, "/ui/board", cookie).await;
     (
         select_texts(&board, "#needs-you .card-title"),
         select_texts(&board, "#pulse .pulse-item")[2].clone(),
@@ -521,4 +522,27 @@ async fn block(app: &App, by: &Resolved, id: TaskId, reason: &str, on: WaitingOn
         )
         .await
         .unwrap();
+}
+
+/// `path` (the board or the overview) as a browser shows it once the Needs you strip is
+/// opened: its rows, which load on open, spliced into the page.
+async fn with_rows(app: &App, path: &str, cookie: &str) -> Page {
+    let mut page = app.get(path, Some(cookie)).await;
+    let Some(start) = page.body.find("<ul class=\"need-rows\" hx-get") else {
+        return page;
+    };
+    let end = start + page.body[start..].find("</ul>").unwrap() + "</ul>".len();
+    let rows = app
+        .send(
+            Request::get("/ui/needs-you/rows")
+                .header(header::COOKIE, cookie)
+                .header("HX-Request", "true")
+                .header("HX-Current-URL", format!("http://localhost{path}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(rows.status, StatusCode::OK);
+    page.body.replace_range(start..end, &rows.body);
+    page
 }

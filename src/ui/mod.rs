@@ -698,41 +698,41 @@ async fn live(
     let first: Vec<views::Frames> = latest.map(|p| (*p).clone()).into_iter().collect();
     let stream = futures_util::stream::iter(first)
         .chain(futures_util::stream::unfold(
-        init,
-        move |(mut rx, mut pulse_rx, mut recheck, state, id, counted)| {
-            let shutdown = shutdown.clone();
-            async move {
-                loop {
-                    let received = tokio::select! {
-                        received = rx.recv() => received,
-                        changed = pulse_rx.changed() => {
-                            if changed.is_err() {
+            init,
+            move |(mut rx, mut pulse_rx, mut recheck, state, id, counted)| {
+                let shutdown = shutdown.clone();
+                async move {
+                    loop {
+                        let received = tokio::select! {
+                            received = rx.recv() => received,
+                            changed = pulse_rx.changed() => {
+                                if changed.is_err() {
+                                    continue;
+                                }
+                                state.ui.get(&id, state.clock.now())?;
+                                let push = pulse_rx.borrow_and_update().clone();
+                                let frames = push.map(|p| (*p).clone()).unwrap_or_default();
+                                return Some((frames, (rx, pulse_rx, recheck, state, id, counted)));
+                            }
+                            _ = recheck.tick() => {
+                                // Ends the stream once the session is gone.
+                                state.ui.get(&id, state.clock.now())?;
                                 continue;
                             }
-                            state.ui.get(&id, state.clock.now())?;
-                            let push = pulse_rx.borrow_and_update().clone();
-                            let frames = push.map(|p| (*p).clone()).unwrap_or_default();
-                            return Some((frames, (rx, pulse_rx, recheck, state, id, counted)));
-                        }
-                        _ = recheck.tick() => {
-                            // Ends the stream once the session is gone.
-                            state.ui.get(&id, state.clock.now())?;
-                            continue;
-                        }
-                        () = shutdown.wait() => return None,
-                    };
-                    // Logged out or expired since the stream opened: send nothing more.
-                    state.ui.get(&id, state.clock.now())?;
-                    let frames = match received {
-                        Ok(event) => views::live_frames(&state, &event).await,
-                        Err(RecvError::Lagged(_)) => views::refresh_frames(),
-                        Err(RecvError::Closed) => return None,
-                    };
-                    return Some((frames, (rx, pulse_rx, recheck, state, id, counted)));
+                            () = shutdown.wait() => return None,
+                        };
+                        // Logged out or expired since the stream opened: send nothing more.
+                        state.ui.get(&id, state.clock.now())?;
+                        let frames = match received {
+                            Ok(event) => views::live_frames(&state, &event).await,
+                            Err(RecvError::Lagged(_)) => views::refresh_frames(),
+                            Err(RecvError::Closed) => return None,
+                        };
+                        return Some((frames, (rx, pulse_rx, recheck, state, id, counted)));
+                    }
                 }
-            }
-        },
-    ))
+            },
+        ))
         .flat_map(|frames| {
             futures_util::stream::iter(
                 frames

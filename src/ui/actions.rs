@@ -936,11 +936,7 @@ pub async fn ack_task(
         .as_ref()
         .map(|id| format!(r#"<div id="task-{id}" hx-swap-oob="delete"></div>"#))
         .unwrap_or_default();
-    super::transport::answer_item(
-        item,
-        done.map(|_| see_other(ack_back(&form.back))),
-        body,
-    )
+    super::transport::answer_item(item, done.map(|_| see_other(ack_back(&form.back))), body)
 }
 
 /// `POST /ui/done/ack` (`csrf`, `back`, repeated `id`): marks exactly the listed finished

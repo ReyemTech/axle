@@ -38,6 +38,24 @@ When [autonomy](concepts.md#autonomy) is on in a project but held there (a limit
 `work.autonomy_limit_percent`, no limit reading, the API budget, quiet hours), the bar shows
 **autonomy held**, linking to the Projects page that says why.
 
+### Moving around without reloads
+
+Links, the filter forms and most buttons stay on the page: with JavaScript on, a click swaps only
+the page body below the bar, the address bar and the Back and Forward buttons follow, and the
+bar, its counts and the live connection stay as they are. The section links start loading when
+you press the mouse button, before you release it. A link opened in a new tab, a reload, a
+bookmark and a browser without JavaScript get the whole page as before. **Pause wake-ups** and
+**Log out** reload the page.
+
+Ack on a done card, and Snooze, Dismiss and Archive on a Needs you card, act in place: the card
+goes and the rest of the page, its scroll position and anything you opened stay. If the action
+is refused (the card changed since the page showed it), a short note says why and the card
+stays. Without JavaScript the same buttons post and come back to the page.
+
+The bar's counts are pushed by the server: after a change it works them out once for every open
+tab (at most once a second, and every 30 seconds while a tab is open) and each tab swaps them in.
+A tab that reconnects gets the latest counts at once.
+
 ## Board
 
 <picture>
@@ -398,6 +416,10 @@ The list shows no plan text and no reply boxes until you open a row's **Reply**.
 (Request changes, Decline, Release, Archive, the plan itself), use **Open the Needs you page**
 under the list. Your browser remembers whether the strip is open; a live refresh keeps it open
 and does not wipe a reply you are typing.
+
+Closed, the strip carries only its counts: its rows load the first time you open it (they come
+from `/ui/needs-you/rows`), so a board or overview with hundreds of waiting cards stays light.
+The counts arrive with the top bar's live push (see [The top bar](#the-top-bar)).
 
 ### The Needs you page
 

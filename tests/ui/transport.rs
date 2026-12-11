@@ -1,0 +1,415 @@
+//! UI transport (rework phase 2): boosted content-only navigation, item actions answered in
+//! place, the top bar pushed over `/ui/live`, the lazy Needs you strip and the preload
+//! extension.
+
+use super::*;
+
+/// A request as htmx sends it: `boosted` for a link or form under `hx-boost`.
+fn hx(
+    req: axum::http::request::Builder,
+    cookie: &str,
+    boosted: bool,
+) -> axum::http::request::Builder {
+    let req = req
+        .header(header::COOKIE, cookie)
+        .header("HX-Request", "true")
+        .header("HX-Current-URL", "http://localhost/ui/board");
+    if boosted {
+        req.header("HX-Boosted", "true")
+    } else {
+        req
+    }
+}
+
+async fn send_full(app: &App, req: Request<Body>) -> (axum::http::HeaderMap, Page) {
+    let res = app.router.clone().oneshot(req).await.unwrap();
+    let headers = res.headers().clone();
+    let status = res.status();
+    let location = headers
+        .get(header::LOCATION)
+        .map(|v| v.to_str().unwrap().to_string());
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        headers,
+        Page {
+            status,
+            location,
+            set_cookie: None,
+            body: String::from_utf8(bytes.to_vec()).unwrap(),
+        },
+    )
+}
+
+/// A plan waiting on the human, so there is a Needs you card.
+async fn one_need(app: &App) -> Task {
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let t = app.task(&a, "Rotate the key", None).await;
+    app.claim(&a, t.id).await;
+    block(
+        app,
+        &a,
+        t.id,
+        "which key?",
+        WaitingOn::Human,
+        "say which key",
+    )
+    .await;
+    t
+}
+
+#[tokio::test]
+async fn boosted_navigation_renders_only_the_content() {
+    let app = app().await;
+    let cookie = app.login().await;
+    one_need(&app).await;
+    for path in [
+        "/ui/board",
+        "/ui/",
+        "/ui/needs",
+        "/ui/history",
+        "/ui/settings",
+    ] {
+        let full = app.get(path, Some(&cookie)).await;
+        assert_eq!(full.status, StatusCode::OK, "{path}");
+        assert!(full.body.contains("<!doctype html>"), "{path}");
+        assert!(full.body.contains("data-component=\"topbar\""), "{path}");
+        assert!(full.body.contains("hx-boost=\"true\""), "{path}");
+
+        let req = hx(Request::get(path), &cookie, true)
+            .body(Body::empty())
+            .unwrap();
+        let (headers, part) = send_full(&app, req).await;
+        assert_eq!(part.status, StatusCode::OK, "{path}");
+        assert!(!part.body.contains("<html"), "{path}: {}", part.body);
+        assert!(!part.body.contains("data-component=\"topbar\""), "{path}");
+        assert!(!part.body.contains("id=\"pulse\""), "{path}");
+        assert!(!part.body.contains("sse-connect"), "{path}");
+        assert!(part.body.contains("<title>"), "{path}");
+        assert!(part.body.contains("<main id=\"main\""), "{path}");
+        assert_eq!(headers["hx-retarget"], "#main");
+        assert_eq!(headers["hx-reselect"], "#main");
+        assert!(
+            headers["hx-reswap"]
+                .to_str()
+                .unwrap()
+                .starts_with("outerHTML"),
+            "{path}"
+        );
+    }
+
+    // The current tab rides on <main> for the kept bar.
+    let req = hx(Request::get("/ui/board"), &cookie, true)
+        .body(Body::empty())
+        .unwrap();
+    let (_, part) = send_full(&app, req).await;
+    assert!(part.body.contains("data-nav-current=\"/ui/board\""));
+
+    // A history restore (cache miss) and a plain htmx fragment request get the full page.
+    let req = hx(Request::get("/ui/board"), &cookie, true)
+        .header("HX-History-Restore-Request", "true")
+        .body(Body::empty())
+        .unwrap();
+    let (headers, restore) = send_full(&app, req).await;
+    assert!(restore.body.contains("data-component=\"topbar\""));
+    assert!(headers.get("hx-retarget").is_none());
+}
+
+#[tokio::test]
+async fn a_boosted_error_page_is_shown_not_dropped() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let req = hx(Request::get("/ui/tasks/nope"), &cookie, true)
+        .body(Body::empty())
+        .unwrap();
+    let (headers, page) = send_full(&app, req).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(headers["hx-retarget"], "#main");
+    assert!(page.body.contains("id=\"main\""), "{}", page.body);
+}
+
+#[tokio::test]
+async fn a_boosted_post_that_is_not_redirected_is_not_pushed() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    // An unknown message: the handler answers with an error page, not a redirect.
+    let req = hx(Request::post("/ui/inbox/nope/archive"), &cookie, true)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(form(&csrf, &[])))
+        .unwrap();
+    let (headers, _) = send_full(&app, req).await;
+    assert_eq!(headers["hx-push-url"], "false");
+}
+
+#[tokio::test]
+async fn ack_in_place_and_without_js() {
+    let app = app().await;
+    let (tasks, cookie, csrf) = board_with_done(&app, &["One", "Two"]).await;
+
+    // The board's Ack button posts with htmx and swaps itself out.
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    let hx_post = format!("form.ack[hx-post=\"/ui/tasks/{}/ack\"]", tasks[0].id);
+    assert_eq!(select_texts(&board, &hx_post).len(), 1, "{hx_post}");
+
+    let path = format!("/ui/tasks/{}/ack", tasks[0].id);
+    let req = hx(Request::post(&path), &cookie, false)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(form(&csrf, &[("back", "/ui/board")])))
+        .unwrap();
+    let (_, page) = send_full(&app, req).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.location.is_none());
+    assert!(
+        page.body.contains(&format!(
+            "id=\"task-{}\" hx-swap-oob=\"delete\"",
+            tasks[0].id
+        )),
+        "{}",
+        page.body
+    );
+    assert!(page.body.len() < 2048, "{} bytes", page.body.len());
+
+    // Without JS: the same form posts natively and is redirected back.
+    let path = format!("/ui/tasks/{}/ack", tasks[1].id);
+    let page = app
+        .post_form(&path, Some(&cookie), &form(&csrf, &[("back", "/ui/board")]))
+        .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER);
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert!(!board.body.contains(&format!("task-{}\"", tasks[1].id)));
+}
+
+#[tokio::test]
+async fn csrf_is_enforced_on_htmx_posts() {
+    let app = app().await;
+    let (tasks, cookie, _) = board_with_done(&app, &["One"]).await;
+    let path = format!("/ui/tasks/{}/ack", tasks[0].id);
+    for boosted in [false, true] {
+        let req = hx(Request::post(&path), &cookie, boosted)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("back=%2Fui%2Fboard"))
+            .unwrap();
+        let (_, page) = send_full(&app, req).await;
+        // A boosted error is sent as 200 so htmx shows it; the action is still refused.
+        if boosted {
+            assert!(page.body.contains("CSRF"), "{}", page.body);
+        } else {
+            assert_eq!(page.status, StatusCode::FORBIDDEN);
+        }
+        let req = hx(Request::post(&path), &cookie, boosted)
+            .header("X-CSRF-Token", "wrong")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("back=%2Fui%2Fboard"))
+            .unwrap();
+        let (_, page) = send_full(&app, req).await;
+        assert!(page.body.contains("CSRF"), "{}", page.body);
+    }
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert!(
+        board.body.contains(&format!("task-{}\"", tasks[0].id)),
+        "still not acked"
+    );
+}
+
+#[tokio::test]
+async fn snooze_in_place_answers_with_an_empty_item_and_refusals_as_toasts() {
+    let app = app().await;
+    let cookie = app.login().await;
+    one_need(&app).await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let menu = ".need-card[data-need=\"blocked\"] .need-snooze-menu";
+    assert_eq!(
+        select_texts(
+            &page,
+            &format!("{menu}[hx-post=\"/ui/needs/hide\"][hx-swap=\"delete\"]")
+        )
+        .len(),
+        1,
+        "{}",
+        page.body
+    );
+    let key = input_value(&page, &format!("{menu} input[name=key]"));
+    let fp = input_value(&page, &format!("{menu} input[name=fingerprint]"));
+    let csrf = csrf_of(&page);
+    let body = form(
+        &csrf,
+        &[
+            ("key", &key),
+            ("fingerprint", &fp),
+            ("for", "1h"),
+            ("back", "/ui/needs"),
+        ],
+    );
+    let req = hx(Request::post("/ui/needs/hide"), &cookie, false)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(body.clone()))
+        .unwrap();
+    let (_, done) = send_full(&app, req).await;
+    assert_eq!(done.status, StatusCode::OK);
+    assert!(done.body.is_empty(), "{}", done.body);
+
+    // A card that changed since the page showed it: nothing is swapped and a toast says why.
+    let stale = form(
+        &csrf,
+        &[
+            ("key", &key),
+            ("fingerprint", "stale"),
+            ("for", "1h"),
+            ("back", "/ui/needs"),
+        ],
+    );
+    let req = hx(Request::post("/ui/needs/hide"), &cookie, false)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(stale))
+        .unwrap();
+    let (headers, refused) = send_full(&app, req).await;
+    assert_eq!(refused.status, StatusCode::OK);
+    assert_eq!(headers["hx-reswap"], "none");
+    assert!(
+        headers["hx-trigger"].to_str().unwrap().contains("toast"),
+        "{headers:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_strip_ships_counts_and_loads_its_rows_on_open() {
+    let app = app().await;
+    let cookie = app.login().await;
+    one_need(&app).await;
+    for path in ["/ui/board", "/ui/"] {
+        let page = app.get(path, Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&page, "#needs-you .needs-head .count"),
+            ["1"],
+            "{path}"
+        );
+        assert!(
+            select_texts(&page, "#needs-you .need-row[data-need]").is_empty(),
+            "{path}"
+        );
+        assert_eq!(
+            select_texts(
+                &page,
+                "#needs-you ul.need-rows[hx-get=\"/ui/needs-you/rows\"][hx-trigger=\"toggle once from:closest details\"]"
+            )
+            .len(),
+            1,
+            "{path}"
+        );
+    }
+    // Opening it fetches the rows, with forms sending the human back to the page it is on.
+    let req = hx(Request::get("/ui/needs-you/rows"), &cookie, false)
+        .header("HX-Current-URL", "http://localhost/ui/")
+        .body(Body::empty())
+        .unwrap();
+    let (_, rows) = send_full(&app, req).await;
+    assert_eq!(rows.status, StatusCode::OK);
+    assert!(
+        rows.body
+            .trim_start()
+            .starts_with("<ul class=\"need-rows\">"),
+        "{}",
+        rows.body
+    );
+    assert!(rows.body.contains("Rotate the key"));
+    assert!(!rows.body.contains("<html"));
+}
+
+fn need_of(pulse: &str) -> Option<String> {
+    let f = Html::parse_fragment(pulse);
+    let sel = Selector::parse("a.pulse-item[href=\"/ui/needs\"] .num").unwrap();
+    f.select(&sel).next().map(|e| e.text().collect::<String>())
+}
+
+/// The first `pulse` push whose "need you" count is `n`.
+async fn pulse_needing(
+    stream: &mut (impl futures_util::Stream<Item = String> + Unpin),
+    n: &str,
+) -> String {
+    loop {
+        let p = wait_for_event(stream, "pulse", Duration::from_secs(4))
+            .await
+            .unwrap_or_else(|| panic!("no pulse with {n} need you"));
+        if need_of(&p).as_deref() == Some(n) {
+            return p;
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_top_bar_is_pushed_once_for_every_tab() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let other = app.login().await;
+    let mut one = open_live(&app, &cookie).await;
+    let mut two = open_live(&app, &other).await;
+    // The first stream starts the hub; let it settle before the event.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    one_need(&app).await;
+    // The first event's counts go out at once; the rest of the burst follows within the gap.
+    let a = pulse_needing(&mut one, "1").await;
+    let b = pulse_needing(&mut two, "1").await;
+    assert_eq!(need_of(&b).as_deref(), Some("1"), "{b}");
+    assert!(a.contains("id=\"tab-need-count\""), "{a}");
+    assert!(a.contains("hx-swap-oob"), "{a}");
+    assert!(!a.contains('\n'));
+    // The strip's summary rides along, with no token and no rows.
+    let strip = wait_for_event(&mut one, "needs-strip", Duration::from_secs(4))
+        .await
+        .expect("strip summary");
+    assert!(strip.contains("sse-swap=\"needs-strip\""), "{strip}");
+    assert!(!strip.contains("name=\"csrf\""), "{strip}");
+    assert!(!strip.contains("Rotate the key"), "{strip}");
+
+    // The fragment is the owner's counts: a signed-out stream gets nothing.
+    let res = app
+        .router
+        .clone()
+        .oneshot(Request::get("/ui/live").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_ne!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_new_stream_starts_with_the_latest_counts() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let mut one = open_live(&app, &cookie).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    one_need(&app).await;
+    pulse_needing(&mut one, "1").await;
+    // A reconnecting tab receives the latest push at once, without a new event.
+    let mut again = open_live(&app, &cookie).await;
+    let p = wait_for_event(&mut again, "pulse", Duration::from_secs(1))
+        .await
+        .expect("latest pulse");
+    assert_eq!(need_of(&p).as_deref(), Some("1"), "{p}");
+}
+
+#[tokio::test]
+async fn the_preload_extension_is_served_and_used() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    let src = page
+        .html()
+        .select(&Selector::parse("script[src*=\"htmx-ext-preload\"]").unwrap())
+        .next()
+        .and_then(|s| s.value().attr("src").map(str::to_string))
+        .expect("preload script tag");
+    let js = app.get(&src, None).await;
+    assert_eq!(js.status, StatusCode::OK);
+    assert!(js.body.contains("htmx.defineExtension('preload'"), "served");
+    assert!(page.body.contains("hx-ext=\"sse, preload\""));
+    assert_eq!(
+        select_texts(&page, "nav.tabs[preload=\"mousedown\"]").len(),
+        1,
+        "nav links preload on mousedown"
+    );
+    // Pause and Log out change the bar itself, so they reload the page.
+    assert_eq!(
+        select_texts(&page, "form.logout[hx-boost=\"false\"]").len(),
+        1
+    );
+}
