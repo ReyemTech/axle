@@ -782,7 +782,7 @@ impl SqliteStore {
             "SELECT ",
             diff_cols!(),
             ", (SELECT a.first_seen_at FROM engine_actions a
-                 WHERE a.scope_id = engine_shadow_diffs.scope_id
+                 WHERE a.scope_id = ?1
                    AND a.id = engine_shadow_diffs.engine_action_id) AS decided_at
                FROM engine_shadow_diffs
               WHERE scope_id = ?1 AND (?2 IS NULL OR verdict = ?2)
