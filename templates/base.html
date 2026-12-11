@@ -7,10 +7,10 @@
 <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'>
 {% if let Some(token) = csrf %}<meta name="csrf-token" content="{{ token }}">{% endif %}
 <title>{% block title %}axle{% endblock %} · axle</title>
-<link rel="stylesheet" href="/ui/static/app.css">
-<script src="/ui/static/htmx.min.js" defer></script>
-<script src="/ui/static/htmx-ext-sse.js" defer></script>
-<script src="/ui/static/app.js" defer></script>
+<link rel="stylesheet" href="{{ crate::ui::assets::url("app.css") }}">
+<script src="{{ crate::ui::assets::url("htmx.min.js") }}" defer></script>
+<script src="{{ crate::ui::assets::url("htmx-ext-sse.js") }}" defer></script>
+<script src="{{ crate::ui::assets::url("app.js") }}" defer></script>
 </head>
 {% if let Some(token) = csrf %}
 <body hx-ext="sse" sse-connect="/ui/live">

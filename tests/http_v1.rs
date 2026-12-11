@@ -165,6 +165,8 @@ impl App {
             .call(
                 Request::get(format!("/v1/events?session={session}"))
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    // Asked for, yet never applied: SSE is not compressed.
+                    .header(header::ACCEPT_ENCODING, "gzip, br")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -174,6 +176,10 @@ impl App {
             res.headers()[header::CONTENT_TYPE],
             "text/event-stream",
             "SSE content type"
+        );
+        assert!(
+            !res.headers().contains_key(header::CONTENT_ENCODING),
+            "SSE is not compressed"
         );
         res.into_body()
             .into_data_stream()

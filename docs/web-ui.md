@@ -986,6 +986,15 @@ changes, the affected cards, columns, counts and Needs you strip re-render in pl
 you archive elsewhere disappears from open pages. An idle stream re-checks every 30 seconds
 that you are still signed in.
 
+## Caching and compression
+
+Pages and assets are sent gzip or brotli compressed when the browser asks for it; the live
+stream never is, so each update arrives as it happens. Pages link the stylesheet and scripts
+by a content-hashed name (`/ui/static/app.<hash>.css`), cached for a year as `immutable`: a
+page load fetches them once, and a new release links new names. The plain names
+(`/ui/static/app.css`) still work for bookmarks and pages from an older server, revalidated
+on every use (`no-cache` with an `ETag`, so an unchanged file costs a `304`).
+
 ## On a phone
 
 At phone width the Needs you rows wrap onto two lines and the board's columns scroll sideways.
