@@ -11,7 +11,7 @@
     {{ scope_picker }}
     <button class="secondary" type="submit" data-nojs-only>Show</button>
   </form>
-  <form class="list-search" method="get" action="/ui/settings" role="search">
+  <form class="list-search" method="get" action="/ui/settings" role="search" hx-boost="false">
     <input type="hidden" name="scope" value="{{ scope }}">
     <label for="settings-q">Search settings</label>
     <input id="settings-q" type="search" name="q" value="{{ q }}" placeholder="Label, key or help" autocomplete="off" data-filter-list="settings-list">

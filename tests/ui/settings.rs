@@ -105,6 +105,12 @@ async fn search_reaches_every_key_with_and_without_script() {
         page.attrs("input#settings-q", "data-filter-list"),
         ["settings-list"]
     );
+    // Enter filters in place too: the form is not boosted, so htmx does not swap the
+    // page for the server-filtered `?q=` list (which clearing the box could not undo).
+    assert_eq!(
+        page.attrs("form.list-search:has(#settings-q)", "hx-boost"),
+        ["false"]
+    );
     // Every row says what the box matches: its label, key and help.
     for spec in KEYS.iter() {
         let search = page.attrs(&row(spec.key), "data-search");

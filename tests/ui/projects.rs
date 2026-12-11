@@ -82,6 +82,12 @@ async fn search_narrows_the_list_with_and_without_script() {
         page.attrs("input#projects-q", "data-filter-list"),
         ["project-list"]
     );
+    // Enter filters in place too: the form is not boosted, so htmx does not swap the
+    // page for the server-filtered `?q=` list (which clearing the box could not undo).
+    assert_eq!(
+        page.attrs("form.list-search:has(#projects-q)", "hx-boost"),
+        ["false"]
+    );
     let searchable = page.attrs("#project-list > li", "data-search");
     assert_eq!(searchable.len(), 2);
     assert!(
