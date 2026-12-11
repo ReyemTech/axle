@@ -179,6 +179,14 @@ async fn ack_in_place_and_without_js() {
         page.body
     );
     assert!(page.body.len() < 2048, "{} bytes", page.body.len());
+    // The Done column's count follows, out of band: one left unseen.
+    assert!(
+        page.body
+            .contains(r#"<span id="done-unseen" class="count" hx-swap-oob="true">1 unseen</span>"#),
+        "{}",
+        page.body
+    );
+    assert_eq!(select_texts(&board, "#done-unseen"), ["2 unseen"]);
 
     // Without JS: the same form posts natively and is redirected back.
     let path = format!("/ui/tasks/{}/ack", tasks[1].id);
@@ -380,6 +388,99 @@ async fn the_top_bar_is_pushed_once_for_every_tab() {
         .await
         .unwrap();
     assert_ne!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn open_tabs_share_one_computation_of_the_counts() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let store_calls = |h: &axum::http::HeaderMap| -> String {
+        let t = h["server-timing"].to_str().unwrap();
+        t.split("desc=\"")
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    // No tab open: each request computes the counts itself.
+    let get = |path: &'static str| {
+        let req = Request::get(path)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        send_full(&app, req)
+    };
+    let (h, _) = get("/ui/pulse").await;
+    assert_ne!(store_calls(&h), "0");
+    // With a tab open, the hub's computation answers the top bar and the strip while
+    // nothing changes.
+    let mut tab = open_live(&app, &cookie).await;
+    wait_for_event(&mut tab, "pulse", Duration::from_secs(4))
+        .await
+        .expect("first push");
+    let (h, _) = get("/ui/pulse").await;
+    assert_eq!(store_calls(&h), "0");
+    // A change: the next request computes again, and the tab is told the cards changed.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    one_need(&app).await;
+    let (h, p) = get("/ui/pulse").await;
+    assert_ne!(store_calls(&h), "0");
+    assert_eq!(need_of(&p.body).as_deref(), Some("1"), "{}", p.body);
+    wait_for_event(&mut tab, "needs-changed", Duration::from_secs(4))
+        .await
+        .expect("needs-changed");
+    // The Needs you page re-fetches on that, not on every event.
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let trigger = page
+        .html()
+        .select(&Selector::parse("section#needs-you").unwrap())
+        .next()
+        .unwrap()
+        .value()
+        .attr("hx-trigger")
+        .unwrap()
+        .to_string();
+    assert!(trigger.starts_with("sse:needs-changed"), "{trigger}");
+    assert!(!trigger.contains("sse:overview"), "{trigger}");
+
+    // Snoozing in place answers with the counts it leaves, out of band, and every tab gets
+    // the recomputed counts pushed.
+    let menu = ".need-card[data-need=\"blocked\"] .need-snooze-menu";
+    let key = input_value(&page, &format!("{menu} input[name=key]"));
+    let fp = input_value(&page, &format!("{menu} input[name=fingerprint]"));
+    let body = form(
+        &csrf_of(&page),
+        &[
+            ("key", &key),
+            ("fingerprint", &fp),
+            ("for", "1h"),
+            ("back", "/ui/needs"),
+        ],
+    );
+    let req = hx(Request::post("/ui/needs/hide"), &cookie, false)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap();
+    let (h, done) = send_full(&app, req).await;
+    assert_eq!(done.status, StatusCode::OK);
+    assert!(
+        done.body
+            .contains(r#"<div id="pulse" hx-swap-oob="innerHTML">"#),
+        "{}",
+        done.body
+    );
+    assert_eq!(need_of(&done.body).as_deref(), Some("0"), "{}", done.body);
+    assert!(
+        done.body.contains(r#"id="tab-need-count""#),
+        "{}",
+        done.body
+    );
+    assert!(done.body.len() < 2048, "{} bytes", done.body.len());
+    let calls: u32 = store_calls(&h).parse().unwrap();
+    assert!(calls <= 4, "snooze made {calls} store calls");
+    pulse_needing(&mut tab, "0").await;
 }
 
 #[tokio::test]

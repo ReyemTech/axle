@@ -7,7 +7,6 @@ use askama::Template;
 
 use crate::domain::ProjectId;
 use crate::http::AppState;
-use crate::store::StoreResult;
 use crate::ui::SessionCtx;
 use crate::ui::components::{ConfirmDialog, ProjectPicker};
 use crate::ui::views::{Pulse, ScopeProject, pulse_counts};
@@ -100,7 +99,11 @@ pub struct Shell {
 impl Shell {
     /// The signed-in shell, with the pulse counts loaded for the top bar.
     /// A boosted navigation skips the pulse: the bar it feeds is not re-rendered.
-    pub async fn load(state: &AppState, session: &SessionCtx, nav: Nav) -> StoreResult<Self> {
+    pub async fn load(
+        state: &AppState,
+        session: &SessionCtx,
+        nav: Nav,
+    ) -> crate::ui::views::UiResult<Self> {
         if session.partial {
             return Ok(Self::content_only(session, nav));
         }

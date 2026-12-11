@@ -3,7 +3,7 @@
 {% block content %}
 {#- The included partials read the token as `csrf`, as their fragment structs do. -#}
 {% let csrf = shell.csrf %}
-{% if let Some(needs) = needs %}{% include "_needs_you.html" %}{% else %}{% include "_needs_lazy.html" %}{% endif %}
+{% if let Some(strip) = strip %}{{ strip|safe }}{% else %}{% include "_needs_lazy.html" %}{% endif %}
 <section id="overview" hx-get="/ui/overview/panel" hx-trigger="sse:overview delay:300ms, every 30s" hx-swap="innerHTML">
 {% include "_overview_panel.html" %}
 </section>

@@ -12,10 +12,14 @@
 //!   removes the item in place instead of the no-JS `303` back to the page.
 //! - **The pushed top bar.** [`PulseHub`] computes the pulse counts and the Needs you
 //!   strip's summary once per burst of events, for every open tab together, and hands the
-//!   rendered fragments to each `/ui/live` stream as the `pulse` and `needs-strip` events.
+//!   rendered fragments to each `/ui/live` stream as the `pulse` and `needs-strip` events,
+//!   plus `needs-changed` when a card came, went or changed (the Needs you page re-fetches
+//!   on it). The same [`Snapshot`] answers every other request for the counts while no event
+//!   has come in since ([`snapshot`]): the top bar of a full page, the strip, an item
+//!   action's out-of-band counts.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use askama::Template;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -25,8 +29,8 @@ use tokio::sync::{Notify, watch};
 use tokio::time::{Duration, Instant};
 
 use crate::http::AppState;
-use crate::ui::needs::{Needs, NeedsFragment};
-use crate::ui::views::{Frames, Labels, PulseFragment, UiResult, pulse_with};
+use crate::ui::needs::{Needs, NeedsCount, NeedsFragment};
+use crate::ui::views::{Frames, Labels, PING, Pulse, PulseFragment, UiResult, pulse_with};
 
 /// At most one pulse computation per this long, however many events arrive.
 pub const PULSE_MIN_GAP: Duration = Duration::from_secs(1);
@@ -130,6 +134,36 @@ pub fn item_refused(why: &str) -> Response {
 /// The rendered fragments every tab receives after a burst of events.
 pub type Push = Arc<Frames>;
 
+/// One computation of the top bar's counts and the Needs you strip, shared by every tab
+/// and request until an event (or a hide) makes it stale.
+pub struct Snapshot {
+    pub pulse: Pulse,
+    pub needs: NeedsCount,
+    /// The strip's summary (`needs-strip`), the same for every viewer.
+    pub strip: String,
+    /// `EventBus::published` and the hub's own generation when the computation began.
+    published: u64,
+    generation: u64,
+    at: Instant,
+    clock_at: time::OffsetDateTime,
+}
+
+impl Snapshot {
+    /// The frames a tab receives: `pulse` and `needs-strip`.
+    fn frames(&self) -> UiResult<Frames> {
+        let pulse = PulseFragment {
+            p: self.pulse.clone(),
+            oob: true,
+        }
+        .render()?
+        .replace(['\r', '\n'], " ");
+        Ok(vec![
+            ("pulse".into(), pulse),
+            ("needs-strip".into(), self.strip.clone()),
+        ])
+    }
+}
+
 /// One computation of the top bar's counts (and the Needs you strip's summary) per burst
 /// of events, shared by every `/ui/live` stream. Started by the first stream.
 pub struct PulseHub {
@@ -138,6 +172,10 @@ pub struct PulseHub {
     /// The last push is older than the last event (or there was none yet).
     stale: AtomicBool,
     started: AtomicBool,
+    /// The latest computation, by the hub or on demand (`snapshot`).
+    latest: Mutex<Option<Arc<Snapshot>>>,
+    /// Bumped by `invalidate`: a change that publishes no event (a hide).
+    generation: AtomicU64,
 }
 
 impl Default for PulseHub {
@@ -148,6 +186,8 @@ impl Default for PulseHub {
             kick: Notify::new(),
             stale: AtomicBool::new(true),
             started: AtomicBool::new(false),
+            latest: Mutex::new(None),
+            generation: AtomicU64::new(0),
         }
     }
 }
@@ -166,6 +206,56 @@ impl PulseHub {
         }
         (rx, current)
     }
+
+    /// A change Needs you shows that publishes no event (a snooze, a dismissal, undoing
+    /// one): the shared counts are stale, and the open tabs get new ones now.
+    pub fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.stale.store(true, Ordering::SeqCst);
+        self.kick.notify_one();
+    }
+
+    /// The latest snapshot while nothing has changed since it began: no event published,
+    /// no `invalidate`, and younger than `PULSE_SAFETY` by both the wall clock and the
+    /// server's clock (grace periods, snoozes and live sessions follow time, not events).
+    /// Only while a tab is open: the hub is then recomputing it on every event and every
+    /// `PULSE_SAFETY`, so a change that publishes no event shows within that, as the pushed
+    /// bar does. With no tab open every request computes its own.
+    pub fn fresh(&self, state: &AppState) -> Option<Arc<Snapshot>> {
+        if self.tx.receiver_count() == 0 {
+            return None;
+        }
+        let snap = self.latest.lock().ok()?.clone()?;
+        let current = snap.published == state.bus.published()
+            && snap.generation == self.generation.load(Ordering::SeqCst)
+            && snap.at.elapsed() < PULSE_SAFETY
+            && (state.clock.now() - snap.clock_at).unsigned_abs() < PULSE_SAFETY;
+        current.then_some(snap)
+    }
+
+    fn keep(&self, snap: &Arc<Snapshot>) {
+        if let Ok(mut latest) = self.latest.lock() {
+            // Never replace a newer computation with an older one.
+            let newer = latest.as_ref().is_none_or(|l| {
+                (l.published, l.generation, l.at) <= (snap.published, snap.generation, snap.at)
+            });
+            if newer {
+                *latest = Some(snap.clone());
+            }
+        }
+    }
+}
+
+/// The shared counts: the latest snapshot while it is current (`PulseHub::fresh`), else a
+/// new one (kept for the next request).
+pub async fn snapshot(state: &AppState) -> UiResult<Arc<Snapshot>> {
+    let hub = &state.ui.pulse;
+    if let Some(snap) = hub.fresh(state) {
+        return Ok(snap);
+    }
+    let snap = Arc::new(compute(state).await?);
+    hub.keep(&snap);
+    Ok(snap)
 }
 
 async fn run(state: AppState) {
@@ -173,6 +263,9 @@ async fn run(state: AppState) {
     let mut rx = state.bus.subscribe();
     let shutdown = state.shutdown.clone();
     let mut last: Option<Instant> = None;
+    // The cards of the last push: `needs-changed` compares against what the tabs have, not
+    // against a request's own computation in between.
+    let mut pushed: Option<NeedsCount> = None;
     loop {
         let trigger = tokio::select! {
             received = rx.recv() => match received {
@@ -215,8 +308,20 @@ async fn run(state: AppState) {
             continue;
         }
         last = Some(Instant::now());
-        match compute(&state).await {
-            Ok(frames) => {
+        let computed = async {
+            let snap = Arc::new(compute(&state).await?);
+            let mut frames = snap.frames()?;
+            // The Needs you page re-fetches only when a card came, went or changed.
+            if pushed.as_ref().is_some_and(|p| *p != snap.needs) {
+                frames.push(("needs-changed".into(), PING.into()));
+            }
+            hub.keep(&snap);
+            Ok::<_, crate::ui::views::UiError>((frames, snap.needs.clone()))
+        }
+        .await;
+        match computed {
+            Ok((frames, needs)) => {
+                pushed = Some(needs);
                 hub.stale.store(false, Ordering::SeqCst);
                 hub.tx.send_replace(Some(Arc::new(frames)));
             }
@@ -225,16 +330,55 @@ async fn run(state: AppState) {
     }
 }
 
-/// The `pulse` (top bar counts with the Needs you tab's count out of band) and
-/// `needs-strip` (the strip's summary, rows loaded on open) frames.
-pub async fn compute(state: &AppState) -> UiResult<Frames> {
+/// One computation of the top bar's counts (`pulse`, with the Needs you tab's count out
+/// of band) and the strip's summary (`needs-strip`, rows loaded on open).
+async fn compute(state: &AppState) -> UiResult<Snapshot> {
+    let published = state.bus.published();
+    let generation = state.ui.pulse.generation.load(Ordering::SeqCst);
+    let at = Instant::now();
+    let clock_at = state.clock.now();
     let mut labels = Labels::load(&*state.store).await?;
     let needs = Needs::load(state, &mut labels).await?;
-    let p = pulse_with(state, &mut labels, needs.len()).await?;
-    let one_line = |s: String| s.replace(['\r', '\n'], " ");
-    let pulse = one_line(PulseFragment { p, oob: true }.render()?);
-    let strip = one_line(NeedsFragment::summary(needs).render()?);
-    Ok(vec![("pulse".into(), pulse), ("needs-strip".into(), strip)])
+    let pulse = pulse_with(state, &mut labels, needs.len()).await?;
+    let count = needs.count();
+    let strip = NeedsFragment::summary(needs)
+        .render()?
+        .replace(['\r', '\n'], " ");
+    Ok(Snapshot {
+        pulse,
+        needs: count,
+        strip,
+        published,
+        generation,
+        at,
+        clock_at,
+    })
+}
+
+/// An item action's out-of-band counts once the Needs you card `hidden` is gone: the top
+/// bar's "N need you" and the tab's count, from the shared snapshot (no store read). Empty
+/// with no tab open (no snapshot kept current); the push that follows
+/// (`PulseHub::invalidate`) corrects both if anything else changed meanwhile.
+pub fn counts_without(state: &AppState, hidden: &str) -> UiResult<String> {
+    // No tab open, no hub keeping the snapshot current: send nothing rather than old counts.
+    if state.ui.pulse.tx.receiver_count() == 0 {
+        return Ok(String::new());
+    }
+    let Some(snap) = state.ui.pulse.latest.lock().ok().and_then(|l| l.clone()) else {
+        return Ok(String::new());
+    };
+    let mut p = snap.pulse.clone();
+    p.need = snap.needs.without(hidden);
+    let inner = crate::ui::views::PulseCounts { p: p.clone() }.render()?;
+    let tab = PulseFragment { p, oob: true }.render()?;
+    // `_pulse_live.html` is the counts then the tab's count: keep only the latter.
+    let tab = tab
+        .find("<span id=\"tab-need-count\"")
+        .map(|i| tab[i..].to_string())
+        .unwrap_or_default();
+    Ok(format!(
+        r#"<div id="pulse" hx-swap-oob="innerHTML">{inner}</div>{tab}"#
+    ))
 }
 
 /// An item action's answer. Without htmx (`item` false) the handler's own answer (a `303`

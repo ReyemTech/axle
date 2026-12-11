@@ -16,7 +16,6 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 use super::SessionCtx;
-use super::needs::Needs;
 use crate::delivery::stages::column as stage_column;
 use crate::domain::{
     Actor, Address, Agent, AgentId, DeliveryStage, Importance, PlanState, PrState, Priority,
@@ -185,6 +184,11 @@ pub(super) struct Labels<'a> {
     children: HashMap<TaskId, Vec<Task>>,
     /// `task_prs`'s reads: each task's PRs in stack order (empty: none).
     prs: HashMap<TaskId, Vec<crate::domain::TaskPr>>,
+    /// Set by `only`: `tasks_in` reads just these tasks, one at a time (building one Needs
+    /// you card, not the whole list).
+    only: Option<Vec<TaskId>>,
+    /// The `only` tasks, read once.
+    only_read: Option<Vec<Task>>,
 }
 
 impl<'a> Labels<'a> {
@@ -205,7 +209,46 @@ impl<'a> Labels<'a> {
             by_status: HashMap::new(),
             prs: HashMap::new(),
             children: HashMap::new(),
+            only: None,
+            only_read: None,
         })
+    }
+
+    /// Narrows `tasks_in` to `ids` (each read by id): what checking one Needs you card
+    /// needs, instead of every task of a status.
+    pub(super) fn only(mut self, ids: Vec<TaskId>) -> Self {
+        self.only = Some(ids);
+        self
+    }
+
+    /// Whether a task belongs in this render: always, unless narrowed by `only`.
+    pub(super) fn wants(&self, id: TaskId) -> bool {
+        self.only.as_ref().is_none_or(|ids| ids.contains(&id))
+    }
+
+    /// Reads the titles of `ids` not read yet, together (`task_title` then answers from
+    /// the cache).
+    pub(super) async fn prefetch_titles(&mut self, ids: &[TaskId]) -> StoreResult<()> {
+        let mut missing: Vec<TaskId> = ids
+            .iter()
+            .filter(|id| !self.task_titles.contains_key(id))
+            .copied()
+            .collect();
+        missing.sort();
+        missing.dedup();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let found: HashMap<TaskId, String> = self
+            .store
+            .task_titles(&missing)
+            .await?
+            .into_iter()
+            .collect();
+        for id in missing {
+            self.task_titles.insert(id, found.get(&id).cloned());
+        }
+        Ok(())
     }
 
     /// The tasks in `status` (every project), read once per render: Needs you and the top
@@ -214,13 +257,31 @@ impl<'a> Labels<'a> {
         if let Some(tasks) = self.by_status.get(&status) {
             return Ok(tasks.clone());
         }
-        let tasks = self
-            .store
-            .list_tasks(&TaskFilter {
-                status: Some(status),
-                ..TaskFilter::default()
-            })
-            .await?;
+        let tasks = match self.only.clone() {
+            Some(ids) => {
+                if self.only_read.is_none() {
+                    let mut read = Vec::new();
+                    for id in ids {
+                        read.extend(self.store.get_task(id).await?);
+                    }
+                    self.only_read = Some(read);
+                }
+                self.only_read
+                    .iter()
+                    .flatten()
+                    .filter(|t| t.status == status)
+                    .cloned()
+                    .collect()
+            }
+            None => {
+                self.store
+                    .list_tasks(&TaskFilter {
+                        status: Some(status),
+                        ..TaskFilter::default()
+                    })
+                    .await?
+            }
+        };
         self.by_status.insert(status, tasks.clone());
         Ok(tasks)
     }
@@ -1275,8 +1336,9 @@ struct BoardPage {
     /// The columns re-fetch URL, with the board's filters.
     columns_href: String,
     columns: Vec<ColumnView>,
-    /// The Needs you strip; `None` on a boosted navigation, where it loads itself.
-    needs: Option<Needs>,
+    /// The Needs you strip's summary on a full page; `None` on a boosted navigation, where
+    /// it loads itself.
+    strip: Option<String>,
     /// Where the Done column's Ack forms return to: the board, with its project filter.
     ack_back: String,
     /// The viewer's card density, and the links that switch it.
@@ -1358,6 +1420,38 @@ pub struct BoardQuery {
 }
 
 /// The priority named by `?priority=`; `None` when absent or blank, 400 when unknown.
+/// The Done column's "N unseen" for an Ack's out-of-band update: top-level unseen done
+/// tasks in the board's scope (`back`: the board URL the Ack form carries, with the
+/// project id and priority the board resolved), as the column counts them.
+pub(super) async fn done_unseen_oob(state: &AppState, back: &str) -> UiResult<String> {
+    let query = back.split_once('?').map_or("", |(_, q)| q);
+    let mut project = None;
+    let mut priority = None;
+    for (k, v) in serde_urlencoded::from_str::<Vec<(String, String)>>(query).unwrap_or_default() {
+        match k.as_str() {
+            "project" => project = v.parse::<ProjectId>().ok(),
+            "priority" => priority = v.parse::<Priority>().ok(),
+            _ => {}
+        }
+    }
+    let mut unseen = TaskFilter {
+        project,
+        priority,
+        status: Some(TaskStatus::Done),
+        top_level: true,
+        ..TaskFilter::default()
+    };
+    settings::all_effective(&*state.store).await?.done_filter(
+        &mut unseen,
+        false,
+        state.clock.now(),
+    );
+    let n = state.store.count_tasks(&unseen).await?;
+    Ok(format!(
+        r#"<span id="done-unseen" class="count" hx-swap-oob="true">{n} unseen</span>"#
+    ))
+}
+
 pub(super) fn board_priority(q: &BoardQuery) -> UiResult<Option<Priority>> {
     match q
         .priority
@@ -2164,12 +2258,15 @@ pub async fn board(
     );
     // A boosted navigation shows the page without waiting for Needs you: the strip loads
     // itself next (and the top bar it would count for is kept).
-    let (shell, needs) = if session.partial {
+    // A full page takes the top bar and the strip from the shared counts.
+    let (shell, strip) = if session.partial {
         (Shell::content_only(&session, Nav::Board), None)
     } else {
-        let needs = Needs::load(&state, &mut labels).await?;
-        let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
-        (Shell::with_pulse(&session, Nav::Board, pulse), Some(needs))
+        let snap = super::transport::snapshot(&state).await?;
+        (
+            Shell::with_pulse(&session, Nav::Board, snap.pulse.clone()),
+            Some(snap.strip.clone()),
+        )
     };
     html(&BoardPage {
         shell,
@@ -2182,7 +2279,7 @@ pub async fn board(
         priority_links: priority_links(scope),
         columns_href: with_query("/ui/board/columns", scope, &[]),
         columns,
-        needs,
+        strip,
         ack_back: board_href(scope, &[]),
         compact,
         detailed_href: density_href("detailed"),
@@ -2312,8 +2409,9 @@ struct OverviewPage {
     shell: Shell,
     counters: Counters,
     agents: Vec<AgentCard>,
-    /// The Needs you strip; `None` on a boosted navigation, where it loads itself.
-    needs: Option<Needs>,
+    /// The Needs you strip's summary on a full page; `None` on a boosted navigation, where
+    /// it loads itself.
+    strip: Option<String>,
 }
 
 #[derive(Template)]
@@ -2508,24 +2606,22 @@ pub async fn overview(
     Extension(session): Extension<SessionCtx>,
 ) -> UiResult<Response> {
     let (counters, agents) = overview_data(&state).await?;
-    let mut labels = Labels::load(&*state.store).await?;
     // A boosted navigation shows the page without waiting for Needs you: the strip loads
     // itself next (and the top bar it would count for is kept).
-    let (shell, needs) = if session.partial {
+    let (shell, strip) = if session.partial {
         (Shell::content_only(&session, Nav::Overview), None)
     } else {
-        let needs = Needs::load(&state, &mut labels).await?;
-        let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
+        let snap = super::transport::snapshot(&state).await?;
         (
-            Shell::with_pulse(&session, Nav::Overview, pulse),
-            Some(needs),
+            Shell::with_pulse(&session, Nav::Overview, snap.pulse.clone()),
+            Some(snap.strip.clone()),
         )
     };
     html(&OverviewPage {
         shell,
         counters,
         agents,
-        needs,
+        strip,
     })
 }
 
@@ -2545,6 +2641,7 @@ pub async fn overview_panel(
 
 /// The top bar's live state: agents with a live session, blocked tasks (at any depth, the
 /// same tasks the board's Blocked column shows) and how many "Needs you" cards there are.
+#[derive(Clone)]
 pub struct Pulse {
     pub live: usize,
     pub blocked: usize,
@@ -2561,6 +2658,7 @@ pub struct Pulse {
 }
 
 /// One project the scope picker offers.
+#[derive(Clone)]
 pub struct ScopeProject {
     pub id: ProjectId,
     pub key: String,
@@ -2582,10 +2680,10 @@ pub(super) fn scope_projects(labels: &Labels<'_>) -> Vec<ScopeProject> {
     all
 }
 
-pub async fn pulse_counts(state: &AppState) -> StoreResult<Pulse> {
-    let mut labels = Labels::load(&*state.store).await?;
-    let need = Needs::load(state, &mut labels).await?.len();
-    pulse_with(state, &mut labels, need).await
+/// The top bar's counts: the shared snapshot while it is current, else computed (and kept
+/// for the next request, `transport::snapshot`).
+pub async fn pulse_counts(state: &AppState) -> UiResult<Pulse> {
+    Ok(super::transport::snapshot(state).await?.pulse.clone())
 }
 
 /// `pulse_counts` for a page that already loaded Needs you (`need` cards) with `labels`, so
@@ -2632,6 +2730,13 @@ pub(super) struct PulseFragment {
     pub(super) oob: bool,
 }
 
+/// The top bar's counts alone (`#pulse`'s content), for an item action's out-of-band update.
+#[derive(Template)]
+#[template(path = "_pulse_counts.html")]
+pub(super) struct PulseCounts {
+    pub(super) p: Pulse,
+}
+
 pub async fn pulse(State(state): State<AppState>) -> UiResult<Response> {
     html(&PulseFragment {
         p: pulse_counts(&state).await?,
@@ -2643,7 +2748,7 @@ pub async fn pulse(State(state): State<AppState>) -> UiResult<Response> {
 
 /// Data for frames that only trigger a re-fetch. Browsers drop SSE events whose data is
 /// empty, so it must not be.
-const PING: &str = "1";
+pub(crate) const PING: &str = "1";
 
 /// `(event name, data)` pairs for the UI stream; see `super::live`.
 pub type Frames = Vec<(String, String)>;

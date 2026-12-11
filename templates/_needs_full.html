@@ -1,6 +1,6 @@
 {% import "components/ui.html" as ui %}
 <section id="needs-you" class="needs-page" aria-label="Needs you, by kind" data-keep-drafts
-         hx-get="/ui/needs-you?back=/ui/needs{% if let Some(key) = scope %}&amp;project={{ key|urlencode }}{% endif %}" hx-trigger="sse:overview delay:300ms, every 30s, axl:refresh" hx-swap="outerHTML">
+         hx-get="/ui/needs-you?back=/ui/needs{% if let Some(key) = scope %}&amp;project={{ key|urlencode }}{% endif %}" hx-trigger="sse:needs-changed delay:300ms, every 60s, axl:refresh" hx-swap="outerHTML">
 {% if needs.is_empty() %}
   <p class="needs-empty">Nothing needs you right now. Plans to approve, work requests, questions and problems an agent could not fix show here.</p>
 {% else %}

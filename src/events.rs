@@ -268,12 +268,27 @@ pub struct EventBus {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     tx: broadcast::Sender<Event>,
+    /// How many events this process has published: a reader that noted it before reading
+    /// knows its read is current while it is unchanged (`published`).
+    published: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl EventBus {
     pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>) -> Self {
         let (tx, _) = broadcast::channel(CAPACITY);
-        Self { store, clock, tx }
+        Self {
+            store,
+            clock,
+            tx,
+            published: Arc::default(),
+        }
+    }
+
+    /// How many events have been published so far. Counted after the outbox write (the
+    /// change has committed) and before subscribers hear of it, so a value read before a
+    /// read of the store that is still the same afterwards means no event came in between.
+    pub fn published(&self) -> u64 {
+        self.published.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Writes the outbox row, then broadcasts to current subscribers (having none is fine).
@@ -282,6 +297,8 @@ impl EventBus {
         self.store
             .insert_outbox(event.name(), event.project_id(), &payload, self.clock.now())
             .await?;
+        self.published
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = self.tx.send(event);
         Ok(())
     }
