@@ -424,3 +424,53 @@ async fn the_preload_extension_is_served_and_used() {
         1
     );
 }
+
+#[tokio::test]
+async fn the_closed_strip_links_to_its_cards_without_js() {
+    let app = app().await;
+    let cookie = app.login().await;
+    one_need(&app).await;
+    for path in ["/ui/board", "/ui/"] {
+        let page = app.get(path, Some(&cookie)).await;
+        assert_eq!(
+            select_texts(
+                &page,
+                "#needs-you ul.need-rows .need-rows-fallback a[href=\"/ui/needs\"]"
+            ),
+            ["Show every card on the Needs you page"],
+            "{path}"
+        );
+    }
+    // The link is a plain page with every card and its actions.
+    let needs = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(needs.status, StatusCode::OK);
+    assert!(needs.body.contains("<!doctype html>"));
+    assert_eq!(
+        select_texts(&needs, ".need-card[data-need=\"blocked\"] .card-title"),
+        ["Rotate the key"]
+    );
+    assert!(!select_texts(&needs, ".need-card .need-snooze-menu button").is_empty());
+}
+
+#[tokio::test]
+async fn theme_changes_reload_the_whole_page() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/settings", Some(&cookie)).await;
+    let html = page.html();
+    let forms = Selector::parse("form.setting-form").unwrap();
+    let key = Selector::parse("input[name=key]").unwrap();
+    let mut theme = 0;
+    for f in html.select(&forms) {
+        let k = f
+            .select(&key)
+            .next()
+            .and_then(|i| i.value().attr("value"))
+            .unwrap_or_default();
+        let unboosted = f.value().attr("hx-boost") == Some("false");
+        // `<html data-theme>` is outside the boosted `<main>`: only a reload repaints it.
+        assert_eq!(unboosted, k == "ui.theme", "{k}");
+        theme += usize::from(k == "ui.theme");
+    }
+    assert_eq!(theme, 1);
+}

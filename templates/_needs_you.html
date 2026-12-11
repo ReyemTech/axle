@@ -11,8 +11,8 @@
     {% if needs.hidden_len() > 0 %}<a class="needs-snoozed" href="/ui/needs#snoozed">({{ needs.hidden_len() }} snoozed)</a>{% endif %}
     <span class="button-like needs-toggle"><span class="when-closed">Open ▸</span><span class="when-open">Close ▴</span></span>
   </summary>
-  {#- The rows load when the strip first opens (`/ui/needs-you/rows`, `_needs_rows.html`), so a closed strip ships only its counts. -#}
-  <ul class="need-rows" hx-get="/ui/needs-you/rows" hx-trigger="toggle once from:closest details" hx-swap="outerHTML" aria-busy="true"><li class="need-row muted">Loading…</li></ul>
+  {#- The rows load when the strip first opens (`/ui/needs-you/rows`, `_needs_rows.html`), so a closed strip ships only its counts. Without JavaScript the link below is the way to them. -#}
+  <ul class="need-rows" hx-get="/ui/needs-you/rows" hx-trigger="toggle once from:closest details" hx-swap="outerHTML"><li class="need-row need-rows-fallback"><a href="/ui/needs">Show every card on the Needs you page</a></li></ul>
   <p class="need-rows-foot"><a href="/ui/needs">Open the Needs you page</a> <span class="muted">for plan text, replies in full and every action.</span></p>
 </details>
 {% else if needs.hidden_len() > 0 %}
