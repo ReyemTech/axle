@@ -1,6 +1,7 @@
 {% extends "components/shell.html" %}
 {% import "components/layout.html" as layout %}
 {% import "components/ui.html" as ui %}
+{% import "components/picker.html" as picker %}
 {% block title %}Activity{% endblock %}
 {% block content %}
 {% call layout::page_head("Activity") %}
@@ -146,17 +147,7 @@
       <form class="stack" method="post" action="/ui/messages">
         {% call ui::csrf(token) %}{% endcall %}
         {% if let Some(p) = msgs.scope %}<input type="hidden" name="project" value="{{ p }}">{% endif %}
-        <label for="compose-to">To</label>
-        <select id="compose-to" name="to" required>
-          <optgroup label="Everyone in a project">
-          {% for p in msgs.projects %}<option value="project:{{ p.id }}" title="{{ p.key }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>{% endfor %}
-          </optgroup>
-          {% if !msgs.agents.is_empty() %}
-          <optgroup label="An agent">
-          {% for a in msgs.agents %}<option value="agent:{{ a.id }}">{{ a.label }}</option>{% endfor %}
-          </optgroup>
-          {% endif %}
-        </select>
+        {% call picker::select("compose-to", "to", "To", msgs.recipients(), placeholder = "Search projects and agents", required = true) %}{% endcall %}
         <label for="compose-subject">Subject</label>
         <input id="compose-subject" name="subject">
         <label for="compose-body">Message</label>

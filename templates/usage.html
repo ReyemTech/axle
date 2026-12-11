@@ -37,11 +37,7 @@
     </select>
   </div>
   <div class="field">
-    <label for="usage-host">Host</label>
-    <select id="usage-host" name="host">
-      <option value="">All hosts</option>
-      {% for o in hosts %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
-    </select>
+    {% call picker::select("usage-host", "host", "Host", hosts, placeholder = "Search hosts") %}{% endcall %}
   </div>
   <div class="field">
     <label for="usage-billing">Billing</label>
