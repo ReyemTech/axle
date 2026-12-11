@@ -24,7 +24,9 @@
   </form>
 {% endif %}
   <h3 class="panel-subtitle">Waiting to connect</h3>
-  <div id="pending" hx-get="/ui/enrollments/pending" hx-trigger="sse:tokens delay:300ms, every 30s" hx-swap="innerHTML">
+  {#- data-keep-drafts: a refresh waits while a Revoke confirmation is open, then catches up
+      on axl:refresh. -#}
+  <div id="pending" data-keep-drafts hx-get="/ui/enrollments/pending" hx-trigger="sse:tokens delay:300ms, every 30s, axl:refresh" hx-swap="innerHTML">
 {% include "_pending.html" %}
   </div>
 </section>

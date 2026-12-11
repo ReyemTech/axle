@@ -4,7 +4,8 @@
 {% block title %}Handoff · {{ agent }}{% endblock %}
 {% block content %}
 <div class="task-page handoff-page">
-<section id="handoff-live" hx-get="/ui/handoffs/{{ id }}" hx-select="#handoff-live" hx-swap="outerHTML"
+{#- data-keep-drafts: a refresh waits while the Cancel handoff confirmation is open. -#}
+<section id="handoff-live" data-keep-drafts hx-get="/ui/handoffs/{{ id }}" hx-select="#handoff-live" hx-swap="outerHTML"
          hx-trigger="sse:handoff-{{ id }} delay:300ms, every 60s, axl:refresh">
   <header class="task-head" data-line="{{ project.line }}">
     <p class="crumb"><a href="/ui/"><span class="crumb-label">Overview</span></a></p>

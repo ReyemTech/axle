@@ -98,3 +98,17 @@ async fn scope_id_field_says_where_scope_ids_come_from() {
         "{hint}"
     );
 }
+
+/// The pending list refreshes live; its refresh waits while a Revoke confirmation is open
+/// (static/app.js keys on data-keep-drafts) and catches up on axl:refresh.
+#[tokio::test]
+async fn pending_list_holds_refresh_while_a_revoke_is_confirmed() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/tokens", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let trigger = page.attrs("#pending[data-keep-drafts]", "hx-trigger");
+    assert_eq!(trigger.len(), 1, "{}", page.body);
+    assert!(trigger[0].contains("every 30s"), "{}", trigger[0]);
+    assert!(trigger[0].contains("axl:refresh"), "{}", trigger[0]);
+}

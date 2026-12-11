@@ -517,6 +517,23 @@ async fn handoff_page_renders_markdown_framed() {
         actions(&page, ".handoff-actions"),
         [format!("/ui/handoffs/{}/cancel", h.id)]
     );
+    // A live refresh waits while the Cancel handoff confirmation is open (static/app.js
+    // keys on data-keep-drafts) and catches up on axl:refresh.
+    assert_eq!(
+        page.attrs("#handoff-live[data-keep-drafts]", "hx-trigger")
+            .len(),
+        1,
+        "{}",
+        page.body
+    );
+    assert!(page.attrs("#handoff-live", "hx-trigger")[0].contains("axl:refresh"));
+    assert_eq!(
+        select_texts(
+            &page,
+            "#handoff-live dialog[data-kind=confirm] .dialog-title"
+        ),
+        ["Cancel this handoff?"]
+    );
     let missing = app
         .get(
             &format!("/ui/handoffs/{}", axle::domain::HandoffId::new()),
