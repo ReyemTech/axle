@@ -1438,6 +1438,8 @@ fn session_start_does_not_wait_for_stdin() {
         .args(["hook", "session-start"])
         .env_clear()
         .env("HOME", &home.0)
+        // Never the real release check (a version below the latest release would add a notice).
+        .env("AXL_RELEASES_URL", "off")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1474,6 +1476,8 @@ fn other_hooks_with_open_stdin_end_inside_the_harness_timeout() {
         .args(["hook", "stop"])
         .env_clear()
         .env("HOME", &home.0)
+        // Never the real release check (a version below the latest release would add a notice).
+        .env("AXL_RELEASES_URL", "off")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
