@@ -652,6 +652,9 @@ impl Observer {
                 via: None,
                 error: None,
             };
+            // The PR's own merge commit against the default branch (GitHub: compare
+            // `{commit}...{default}`, `ahead` or `identical` when the branch holds it), never
+            // the branch it merged into.
             match self.forge.contains(repo, &commit, &default).await {
                 Ok(c) => view.contained = c,
                 Err(e) => {
