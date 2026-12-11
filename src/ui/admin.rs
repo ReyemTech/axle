@@ -1,6 +1,7 @@
-//! Projects (editable display names) and tokens (last use, revoke), spec §12 / §7.
+//! Pieces of the Projects pages (`super::projects`): the autonomy panel, the GitHub webhooks
+//! block and repository links; and the Tokens page (last use, revoke), spec §12 / §7.
 
-use super::components::{Nav, Shell};
+use super::components::{ConfirmDialog, Nav, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::State;
@@ -10,8 +11,8 @@ use axum::response::Response;
 use super::SessionCtx;
 use super::connect::{self, ConnectPanel, PendingRow};
 use super::task_page::Stamp;
-use super::views::{UiError, UiResult, html, line_colours};
-use crate::domain::{DISPLAY_NAME_MAX, DeliveryStage, ScopeInfo};
+use super::views::{UiError, UiResult, html};
+use crate::domain::{ProjectId, ScopeInfo};
 use crate::http::AppState;
 
 /// `https://host/path` for a project key shaped `host[:port]/seg/seg…`, else `None`.
@@ -52,36 +53,6 @@ pub fn repo_url(key: &str) -> Option<String> {
         return None;
     }
     Some(format!("https://{key}"))
-}
-
-pub struct ProjectRow {
-    pub id: String,
-    pub name: String,
-    pub key: String,
-    /// The repository page for `key`, when the key is a plain `host/path`.
-    pub repo_url: Option<String>,
-    /// The project's line colour (see `views::line_colours`).
-    pub line: u8,
-    pub created: Stamp,
-    /// The four delivery stages with whether each is ticked.
-    pub stages: Vec<StageBox>,
-    /// Peers' work requests start here without asking the human
-    /// (`work.auto_start_peer_requests`, set on the Settings page).
-    pub auto_start: bool,
-    /// The machine of a local project (a folder without a git remote).
-    pub local_host: Option<String>,
-    /// The git key this local project's folder now has, waiting to be adopted.
-    pub adopt_key: Option<String>,
-    /// Whether a project with `adopt_key` exists already (adopting merges into it).
-    pub adopt_exists: bool,
-    /// "GitHub: ok, checked 40s ago" or the failure, for a project using the GitHub source.
-    pub health: Option<String>,
-    /// Why Axle cannot request review rounds on the project's PRs (no merge token).
-    pub no_writes: Option<&'static str>,
-    /// Sources, required environment, webhook and signal log.
-    pub signals: super::signals::SignalPanel,
-    /// The autonomy panel.
-    pub autonomy: AutonomyView,
 }
 
 /// The Projects page's autonomy panel for one project.
@@ -217,19 +188,6 @@ pub struct StageBox {
     pub on: bool,
 }
 
-#[derive(Template)]
-#[template(path = "projects.html")]
-struct ProjectsPage {
-    shell: Shell,
-    projects: Vec<ProjectRow>,
-    max: usize,
-    /// "token expires 2026-12-31" and whether that is within 7 days.
-    token_expiry: Option<(String, bool)>,
-    /// The "GitHub webhooks" block; `None` when the server has no GitHub credential and has
-    /// seen no webhook.
-    webhooks: Option<WebhookBlock>,
-}
-
 /// One source's line in the "GitHub webhooks" block.
 pub struct WebhookSourceRow {
     /// "Installation 77", "Repository webhook: web", "App (no installation)", "Unverified".
@@ -283,7 +241,7 @@ fn count_words(c: &crate::service::forge_webhooks::OutcomeCounts) -> String {
 
 /// The block for `state`'s scope at `now`, over the last day; `None` without a GitHub
 /// credential resolver and without any webhook row.
-async fn webhook_block(
+pub(super) async fn webhook_block(
     state: &AppState,
     projects: &[crate::domain::Project],
     now: time::OffsetDateTime,
@@ -382,101 +340,51 @@ async fn webhook_block(
     }))
 }
 
-pub async fn projects(
-    State(state): State<AppState>,
-    Extension(session): Extension<SessionCtx>,
-) -> UiResult<Response> {
-    render_projects(&state, &session, None).await
-}
-
-/// The Projects page; `fresh` is a webhook secret just created or rotated, shown on this
-/// page only.
-pub async fn render_projects(
-    state: &AppState,
-    session: &SessionCtx,
-    fresh: Option<&super::signals::FreshSecret>,
-) -> UiResult<Response> {
-    let state = state.clone();
-    let session = session.clone();
-    let now = state.clock.now();
-    let all = state.store.list_projects().await?;
-    let lines = line_colours(&all);
-    let keys: std::collections::HashSet<String> = all.iter().map(|p| p.key.clone()).collect();
-    let webhooks = webhook_block(&state, &all, now).await?;
-    let health = crate::ui::delivery::SourceHealth::of(&state).await?;
-    let token_expiry = state
-        .poller
-        .as_ref()
-        .and_then(|p| p.token_expires())
-        .map(|t| {
-            (
-                format!("GitHub token expires {}", t.date()),
-                t - now < time::Duration::days(7),
-            )
-        });
-    let mut projects: Vec<ProjectRow> = Vec::with_capacity(all.len());
-    for p in all {
-        let settings = state
-            .delivery
-            .settings(&p)
-            .await
-            .map_err(|e| UiError::Internal(e.to_string()))?;
-        let signals = super::signals::SignalPanel::of(&state, &p, &settings, fresh, now).await?;
-        let enabled = settings.stages;
-        projects.push(ProjectRow {
-            id: p.id.to_string(),
-            line: lines.get(&p.id).copied().unwrap_or(0),
-            auto_start: crate::service::settings::effective(&*state.store, Some(p.id))
-                .await?
-                .auto_start_peer_requests(),
-            name: p.display_name.clone(),
-            repo_url: repo_url(&p.key),
-            key: p.key.clone(),
-            created: Stamp::new(now, p.created_at),
-            health: health.line(p.id, now),
-            no_writes: health.no_writes(p.id),
-            signals,
-            autonomy: AutonomyView::of(&state, p.id).await?,
-            stages: DeliveryStage::ALL
-                .iter()
-                .map(|s| StageBox {
-                    value: s.to_string(),
-                    label: s.label(),
-                    on: enabled.contains(s),
-                })
-                .collect(),
-            adopt_exists: p.adopt_key.as_ref().is_some_and(|k| keys.contains(k)),
-            local_host: p.local_host,
-            adopt_key: p.adopt_key,
-        });
-    }
-    projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
-    html(&ProjectsPage {
-        shell: Shell::load(&state, &session, Nav::Projects).await?,
-        projects,
-        max: DISPLAY_NAME_MAX,
-        token_expiry,
-        webhooks,
-    })
-}
-
 /// What the autonomy panel's fragment needs of its project row.
 pub struct PanelRow {
     pub id: String,
     pub name: String,
     pub autonomy: AutonomyView,
+    /// "Turn autonomy off…", while autonomy is on.
+    pub off: Option<ConfirmDialog>,
 }
 
+impl PanelRow {
+    pub fn new(id: ProjectId, name: String, autonomy: AutonomyView, token: &str) -> Self {
+        let off = autonomy.on.then(|| {
+            ConfirmDialog::new(
+                format!("autonomy-off-{id}"),
+                "Turn autonomy off…",
+                format!("Turn autonomy off for {name}"),
+                "Turns already started finish; no new ones start. Agents wait for you again \
+                 until you turn it back on in Settings.",
+                format!("/ui/projects/{id}/autonomy/off"),
+                "Turn autonomy off",
+                token,
+            )
+            .danger()
+        });
+        Self {
+            id: id.to_string(),
+            name,
+            autonomy,
+            off,
+        }
+    }
+}
+
+/// The Autonomy section's live contents: embedded in the project page, and the fragment it
+/// re-fetches.
 #[derive(Template)]
 #[template(path = "_autonomy_panel.html")]
-struct AutonomyPanelFragment {
-    p: PanelRow,
-    token: String,
+pub struct AutonomyPanel {
+    pub p: PanelRow,
 }
 
-/// `GET /ui/projects/{id}/autonomy`: the autonomy panel's contents, which the open Projects
-/// page re-fetches on every overview event and every 30 seconds (the `details` element and
-/// whether it is open stay as they are).
+impl askama::filters::HtmlSafe for AutonomyPanel {}
+
+/// `GET /ui/projects/{id}/autonomy`: the Autonomy section's contents, which the open project
+/// page re-fetches on every overview event and every 30 seconds.
 pub async fn autonomy_panel(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
@@ -490,13 +398,13 @@ pub async fn autonomy_panel(
         .get_project(id)
         .await?
         .ok_or(UiError::NotFound("No such project."))?;
-    html(&AutonomyPanelFragment {
-        p: PanelRow {
-            id: id.to_string(),
-            name: project.display_name,
-            autonomy: AutonomyView::of(&state, id).await?,
-        },
-        token: session.csrf,
+    html(&AutonomyPanel {
+        p: PanelRow::new(
+            id,
+            project.display_name,
+            AutonomyView::of(&state, id).await?,
+            &session.csrf,
+        ),
     })
 }
 

@@ -4,17 +4,15 @@
 {% import "components/project.html" as project %}
 {% block title %}Projects{% endblock %}
 {% block content %}
-{#- The included partials read the token as `csrf`, as their fragment structs do. -#}
-{% let csrf = shell.csrf %}
 {% call layout::page_head("Projects") %}
-  <p class="muted">A project's key comes from its git remote. A folder without one gets a local project, shown as "local to" its machine; once the folder has a remote you can move its tasks and history to it here. Keys change only when you do that. The display name is what people and agents see.</p>
+  <p class="muted">Every project, whatever the scope, with its tasks by state, delivery and autonomy on one row. Open a project for its delivery stages, webhook, autonomy, wake-ups and overrides. A project's key comes from its git remote; a folder without one gets a local project, "local to" its machine, and once the folder has a remote you can move its tasks and history to it.</p>
 {% endcall %}
 {% if let Some(w) = webhooks %}
 <section class="panel webhook-health" aria-labelledby="webhook-health-title" data-healthy="{{ w.healthy }}">
   <h2 class="panel-title" id="webhook-health-title">GitHub webhooks</h2>
-  <p class="webhook-state">{% if w.healthy %}<strong>Webhooks healthy.</strong>{% else %}<span class="chip" data-chip="stalled">Webhooks not healthy</span> {{ w.state }}.{% endif %} {{ w.reconcile }}.</p>
+  <p class="webhook-state">{% if w.healthy %}<strong>Webhooks healthy.</strong>{% else %}{% call ui::chip("stalled", "Webhooks not healthy") %}{% endcall %} {{ w.state }}.{% endif %} {{ w.reconcile }}.</p>
   {% if w.rows.is_empty() %}
-  <p class="empty">No webhook deliveries in the last day. Point the GitHub App's webhook (or a repository webhook) at <code>/v1/forge/github/webhook</code>; see the delivery docs.</p>
+  {% call ui::empty("No webhook deliveries in the last day. Point the GitHub App's webhook (or a repository webhook) at /v1/forge/github/webhook; see the delivery docs.") %}{% endcall %}
   {% else %}
   <ul class="webhook-sources">
     {% for r in w.rows %}
@@ -24,109 +22,33 @@
   {% endif %}
 </section>
 {% endif %}
-{% if projects.is_empty() %}
-<p class="empty">No projects yet. One appears when an agent first connects from a folder.</p>
+{% if total == 0 %}
+{% call ui::empty("No projects yet. One appears when an agent first connects from a folder.", "/ui/connect", "Connect a machine") %}{% endcall %}
 {% else %}
-<ul class="rows">
+<form class="list-search" method="get" action="/ui/projects" role="search" hx-boost="false">
+  <label for="projects-q">Search projects</label>
+  <input id="projects-q" type="search" name="q" value="{{ q }}" placeholder="Name, key or machine" autocomplete="off" data-filter-list="project-list">
+  <button type="submit" class="secondary" data-nojs-only>Search</button>
+  {% if !q.is_empty() %}<a href="/ui/projects">Show all {{ total }}</a>{% endif %}
+</form>
+<p class="filter-empty" data-filter-empty="project-list"{% if !projects.is_empty() %} hidden{% endif %}>No project matches "<span data-filter-query>{{ q }}</span>". Search by display name, key (github.com/…) or machine.</p>
+<ul class="rows project-list" id="project-list" aria-label="Projects">
 {% for p in projects %}
-  <li class="row" id="project-{{ p.id }}" data-nav tabindex="-1">
+  <li class="row project-item" id="project-{{ p.id }}" data-nav tabindex="-1" data-search="{{ p.search }}">
     <div class="row-main">
-      <span class="row-title"><span class="line-swatch" data-line="{{ p.line }}" aria-hidden="true"></span>{{ p.name }}{% if let Some(host) = p.local_host %}<span class="row-local"> · local to {{ host }}</span>{% endif %}</span>
+      <a class="row-title" href="/ui/projects/{{ p.id }}"><span class="line-swatch" data-line="{{ p.line }}" aria-hidden="true"></span>{{ p.name }}</a>{% if let Some(host) = p.local_host %}<span class="row-local">local to {{ host }}</span>{% endif %}
       <code class="row-key">{% if let Some(url) = p.repo_url %}<a href="{{ url }}" rel="noopener noreferrer" target="_blank">{{ p.key }}<span class="visually-hidden"> (open repository in a new tab)</span></a>{% else %}{{ p.key }}{% endif %}</code>
       <span class="muted">since <time datetime="{{ p.created.iso }}" title="{{ p.created.text }}">{{ p.created.text }}</time></span>
     </div>
-    {% if let Some(w) = p.no_writes %}<p class="source-health" data-source="github-writes"><span class="chip" data-chip="stalled">Review rounds not requested</span> {{ w }}</p>{% endif %}
-    {% if let Some(token) = shell.csrf %}
-    <form class="inline-form" method="post" action="/ui/projects/{{ p.id }}/rename">
-      {% call ui::csrf(token) %}{% endcall %}
-      <label for="name-{{ p.id }}" class="visually-hidden">Display name for {{ p.key }}</label>
-      <input id="name-{{ p.id }}" name="display_name" value="{{ p.name }}" maxlength="{{ max }}" required>
-      <button type="submit" class="secondary">Rename</button>
-    </form>
-    <details class="delivery-stages">
-      <summary>Delivery</summary>
-      <form class="stack" method="post" action="/ui/projects/{{ p.id }}/delivery">
-        {% call ui::csrf(token) %}{% endcall %}
-        <fieldset class="checks">
-          <legend>Stages after a PR</legend>
-          {% for s in p.stages %}
-          <label class="check" for="stage-{{ p.id }}-{{ s.value }}"><input id="stage-{{ p.id }}-{{ s.value }}" type="checkbox" name="stage" value="{{ s.value }}"{% if s.on %} checked{% endif %}>{{ s.label }}</label>
-          {% endfor %}
-          <p class="hint muted">Tasks with a PR move through these after the agent completes them. Done means the last one ticked.</p>
-        </fieldset>
-        <div class="delivery-sources">
-          <label for="release-{{ p.id }}">Release source</label>
-          <select id="release-{{ p.id }}" name="release_source">
-            {% for o in p.signals.release %}<option value="{{ o.value }}"{% if o.on %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
-          </select>
-          {% if p.signals.github %}
-          <label for="tags-{{ p.id }}">Tag prefix</label>
-          <input id="tags-{{ p.id }}" name="tag_pattern" value="{{ p.signals.tag_pattern }}" maxlength="64" placeholder="v*" pattern="[A-Za-z0-9._\/\-]*\*?">
-          {% endif %}
-          <label for="deploy-{{ p.id }}">Deploy source</label>
-          <select id="deploy-{{ p.id }}" name="deploy_source">
-            {% for o in p.signals.deploy %}<option value="{{ o.value }}"{% if o.on %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
-          </select>
-          <label for="env-{{ p.id }}">Required environment</label>
-          <input id="env-{{ p.id }}" name="required_environment" value="{{ p.signals.environment }}" maxlength="64" required pattern="[A-Za-z0-9._\-]+">
-          <p class="hint muted">{% if p.signals.github %}GitHub releases and tags move a merged task to Released once the release's commit contains its merge; drafts and prereleases never count. A tag prefix such as <code>web-v*</code> keeps a monorepo project to its own tags. GitHub deployments count at status success. {% endif %}Generic signals come from <code>axl report</code> or the signed webhook. Only a deploy to the required environment (any letter case) moves a task to Deployed; other environments are noted on the task.</p>
-        </div>
-        <button type="submit" class="secondary">Save stages</button>
-      </form>
-      <div class="delivery-webhook">
-        <h3 class="panel-subtitle">Webhook</h3>
-        {% if !p.signals.webhook.enabled %}
-        <p class="muted">Webhooks need AXL_SECRET_KEY on the server.</p>
-        {% else %}
-        {% if let Some((url, secret)) = p.signals.webhook.fresh %}
-        <div class="webhook-fresh" role="status">
-          <p class="webhook-url">URL <code>{{ url }}</code></p>
-          <p class="webhook-secret">Secret <code>{{ secret }}</code></p>
-          <p><strong>Copy it now; it is not shown again.</strong> Set them as <code>AXL_DELIVERY_URL</code> and <code>AXL_DELIVERY_SECRET</code> where <code>axl report</code> runs.</p>
-        </div>
-        {% endif %}
-        {% if let Some(h) = p.signals.webhook.status %}
-        {% if p.signals.webhook.fresh.is_none() %}{% if let Some(u) = h.url %}<p class="webhook-url">URL <code>{{ u }}</code></p>{% else %}<p class="webhook-url muted">Set AXL_PUBLIC_URL to show the webhook URL.</p>{% endif %}{% endif %}
-        <p class="muted">Secret fingerprint <code>{{ h.fingerprint }}</code>, set {{ h.since }}.</p>
-        <form class="inline-form" method="post" action="/ui/projects/{{ p.id }}/hook/rotate">
-          {% call ui::csrf(token) %}{% endcall %}
-          <button type="submit" class="secondary">Rotate</button>
-        </form>
-        <form class="inline-form" method="post" action="/ui/projects/{{ p.id }}/hook/delete">
-          {% call ui::csrf(token) %}{% endcall %}
-          <button type="submit" class="secondary">Delete</button>
-        </form>
-        {% else %}
-        <form class="inline-form" method="post" action="/ui/projects/{{ p.id }}/hook">
-          {% call ui::csrf(token) %}{% endcall %}
-          <button type="submit" class="secondary">Create signing secret</button>
-        </form>
-        {% endif %}
-        {% endif %}
-      </div>
-      <div class="signal-log-block">
-        <h3 class="panel-subtitle">Recent signals</h3>
-        {% if p.signals.signals.is_empty() %}
-        <p class="empty">No released or deployed signals yet.</p>
-        {% else %}
-        <ul class="signal-log">
-          {% for s in p.signals.signals %}
-          <li data-outcome="{{ s.outcome }}"><span class="signal-kind">{{ s.kind }}</span> <code>{{ s.version }}</code>{% if let Some(e) = s.environment %} to <code>{{ e }}</code>{% endif %} · {{ s.source }} · <span class="chip" data-chip="signal-{{ s.outcome }}">{{ s.outcome }}</span> · {{ s.matched }} tasks · {{ s.age }}</li>
-          {% endfor %}
-        </ul>
-        {% endif %}
-      </div>
-      {% if let Some(h) = p.health %}<p class="source-health muted" data-source="github">{{ h }}{% if let Some((e, warn)) = token_expiry %}; {% if warn %}<span class="chip" data-chip="stalled">{{ e }}</span>{% else %}{{ e }}{% endif %}{% endif %}</p>{% endif %}
-    </details>
-    <details class="wake-panel">
-      <summary>Wake-ups{% if p.auto_start %} · auto-start on{% else %} · auto-start off{% endif %}</summary>
-      <p class="wake-auto-start">Auto-start work requests from other agents: <strong>{% if p.auto_start %}On{% else %}Off{% endif %}</strong>. <a href="/ui/settings?scope={{ p.id }}#setting-work.auto_start_peer_requests">Change it in Settings</a></p>
-      <p class="hint">Peers can start work here without asking you. Changes still land on branches and PRs you merge. Quiet hours and the other wake-up settings are on the same page.</p>
-    </details>
-    <details class="autonomy-panel" id="autonomy-{{ p.id }}" hx-get="/ui/projects/{{ p.id }}/autonomy" hx-trigger="sse:overview delay:300ms, every 30s" hx-swap="innerHTML">
-{% include "_autonomy_panel.html" %}
-    </details>
-    {% endif %}
+    <div class="project-facts">
+      <span class="project-row-counts" aria-label="Tasks by state">{% for (aspect, word, n, href) in p.counts %}<a class="project-count{% if *n == 0 %} is-zero{% endif %}" href="{{ href }}" data-count="{{ word }}">{% call ui::state(aspect, word) %}{% endcall %} <span class="num">{{ n }}</span></a>{% endfor %}</span>
+      <span class="project-fact" data-fact="stages">{% call ui::chip_quiet("stages", p.stages) %}{% endcall %}</span>
+      <span class="project-fact" data-fact="autonomy">{% if p.autonomy_held %}{% call ui::chip("autonomy-held", p.autonomy) %}{% endcall %}{% else %}{% call ui::chip_quiet("autonomy", p.autonomy) %}{% endcall %}{% endif %}</span>
+      <span class="project-fact" data-fact="delivery">{% if p.delivery_problem %}{% call ui::chip("delivery-problem", p.delivery) %}{% endcall %}{% else %}{% call ui::chip_quiet("delivery", p.delivery) %}{% endcall %}{% endif %}</span>
+      <span class="project-fact muted" data-fact="auto-start">Auto-start peer requests: {% if p.auto_start %}on{% else %}off{% endif %}</span>
+      {% if let Some(w) = p.no_writes %}<span class="project-fact source-health" data-source="github-writes">{% call ui::chip("stalled", "Review rounds not requested") %}{% endcall %} {{ w }}</span>{% endif %}
+    </div>
+    <a class="row-open" href="/ui/projects/{{ p.id }}">Open {{ p.name }}<span aria-hidden="true"> →</span></a>
     {% if let Some(remote) = p.adopt_key %}{% if let Some(token) = shell.csrf %}
     {% call project::adopt_notice(p, remote, token) %}{% endcall %}
     {% endif %}{% endif %}

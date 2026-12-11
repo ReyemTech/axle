@@ -29,7 +29,9 @@ async fn stored(app: &App, web: &Resolved) -> Vec<DeliveryStage> {
 #[tokio::test]
 async fn delivery_settings_save() {
     let (app, cookie, csrf, web, path) = setup().await;
-    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let project = web.agent.project_id.unwrap();
+    let detail = format!("/ui/projects/{project}");
+    let page = app.get(&detail, Some(&cookie)).await;
     assert_eq!(
         select_texts(&page, ".delivery-stages .checks label"),
         ["In PR", "Merged", "Released", "Deployed"]
@@ -39,7 +41,7 @@ async fn delivery_settings_save() {
     ));
     assert_eq!(
         select_texts(&page, ".delivery-stages button"),
-        ["Save stages"]
+        ["Save delivery"]
     );
 
     let body = format!("csrf={csrf}&stage=in_pr&stage=merged");
@@ -47,8 +49,19 @@ async fn delivery_settings_save() {
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     assert_eq!(r.location.as_deref(), Some("/ui/projects"));
     assert_eq!(stored(&app, &web).await, [InPr, Merged]);
+    // From the project's page, the form comes back to its Delivery section.
+    let back = format!("{detail}#delivery");
+    assert_eq!(
+        input_value(&page, ".delivery-stages input[name=back]"),
+        back
+    );
+    let body = format!(
+        "csrf={csrf}&stage=in_pr&stage=merged&back=%2Fui%2Fprojects%2F{project}%23delivery"
+    );
+    let r = app.post_form(&path, Some(&cookie), &body).await;
+    assert_eq!(r.location.as_deref(), Some(back.as_str()));
 
-    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let page = app.get(&detail, Some(&cookie)).await;
     let checked = Html::parse_document(&page.body)
         .select(&Selector::parse(".delivery-stages input[checked]").unwrap())
         .count();

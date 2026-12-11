@@ -184,7 +184,83 @@
       form.hidden = !!card && card.hidden;
     });
     updateBulkAck(q !== "");
+    applyListFilters();
   }
+
+  // A page's own search box (Projects, Settings: input[data-filter-list="<list id>"])
+  // narrows that list as you type, by each row's data-search text. A group in the list
+  // (a Settings section, data-filter-group) hides when none of its rows is left, and so does
+  // its index link (data-filter-group-link); data-filter-empty says nothing matched. The
+  // box's form is the no-script search (?q=), so Enter only filters here.
+  function applyListFilters() {
+    document.querySelectorAll("input[data-filter-list]").forEach(function (input) {
+      var list = document.getElementById(input.getAttribute("data-filter-list"));
+      if (!list) return;
+      var q = input.value.trim().toLowerCase();
+      var shown = 0;
+      list.querySelectorAll("[data-search]").forEach(function (row) {
+        var match = q === "" || row.getAttribute("data-search").indexOf(q) >= 0;
+        if (!match) row.hidden = true;
+        else if (!row.hidden) shown += 1;
+      });
+      list.querySelectorAll("[data-filter-group]").forEach(function (group) {
+        var any = group.querySelector("[data-search]:not([hidden])") !== null;
+        group.hidden = !any;
+        var link = document.querySelector('[data-filter-group-link="' + group.getAttribute("data-filter-group") + '"]');
+        if (link) link.hidden = !any;
+      });
+      var empty = document.querySelector('[data-filter-empty="' + list.id + '"]');
+      if (empty) {
+        empty.hidden = shown > 0;
+        var said = empty.querySelector("[data-filter-query]");
+        if (said) said.textContent = input.value.trim();
+      }
+    });
+  }
+  document.addEventListener("input", function (e) {
+    if (e.target instanceof Element && e.target.hasAttribute("data-filter-list")) applySearch();
+  });
+  document.addEventListener("submit", function (e) {
+    var form = e.target;
+    if (form instanceof HTMLFormElement && form.querySelector("input[data-filter-list]")) {
+      e.preventDefault();
+      applySearch();
+    }
+  }, true);
+
+  // Settings rows save on change (hx-post on the row). Enter in a field of such a form
+  // commits that field instead of submitting the whole section (the no-script Save).
+  document.addEventListener("keydown", function (e) {
+    var t = e.target;
+    if (e.key !== "Enter" || !(t instanceof HTMLInputElement) || !t.form) return;
+    if (!t.form.hasAttribute("data-save-on-change") || t.type === "checkbox") return;
+    e.preventDefault();
+    if (t.value !== t.defaultValue) t.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  // A saved setting's toast (with Undo) stays 10 seconds; only the last 3 are kept.
+  (function () {
+    var region = document.getElementById("toasts");
+    if (!region || typeof MutationObserver !== "function") return;
+    new MutationObserver(function () {
+      var toasts = region.querySelectorAll("[data-setting-toast]:not([data-timed])");
+      toasts.forEach(function (t) {
+        t.setAttribute("data-timed", "");
+        setTimeout(function () { t.remove(); }, 10000);
+      });
+      var all = region.querySelectorAll("[data-setting-toast]");
+      for (var i = 0; i < all.length - 3; i++) all[i].remove();
+    }).observe(region, { childList: true });
+  })();
+
+  // An old link to a project's row on the list (/ui/projects#project-<id>) opens its page.
+  function followProjectAnchor() {
+    var m = /^#project-([0-9a-f-]{36})$/.exec(window.location.hash);
+    if (m && window.location.pathname === "/ui/projects") {
+      window.location.replace("/ui/projects/" + m[1]);
+    }
+  }
+  followProjectAnchor();
+  window.addEventListener("hashchange", followProjectAnchor);
 
   // Bulk-ack forms (Ack all, Ack these) post every rendered id; while the filter hides cards
   // they must only post the visible ones, and the button says how many that is.

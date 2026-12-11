@@ -28,6 +28,7 @@ pub mod move_grant;
 pub mod nav;
 pub mod needs;
 mod process_metrics;
+pub mod projects;
 pub mod settings;
 pub mod signals;
 pub mod task_page;
@@ -284,7 +285,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/inbox/{id}/archive", post(actions::archive))
         .route("/ui/inbox/{id}/dismiss", post(actions::dismiss))
         .route("/ui/messages", post(actions::send_message))
-        .route("/ui/projects", get(admin::projects))
+        .route("/ui/projects", get(projects::projects))
+        .route("/ui/projects/{id}", get(projects::project_page))
         .route("/ui/projects/{id}/rename", post(actions::rename_project))
         .route(
             "/ui/projects/{id}/autonomy/off",
@@ -305,6 +307,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/settings", get(settings::settings_page))
         .route("/ui/settings/set", post(settings::set_setting))
         .route("/ui/settings/reset", post(settings::reset_setting))
+        .route("/ui/settings/undo", post(settings::undo_setting))
+        .route("/ui/settings/section", post(settings::save_section))
         .route("/ui/projects/{id}/adopt", post(actions::adopt_project))
         .route("/ui/tokens", get(admin::tokens))
         .route("/ui/tokens/{id}/revoke", post(actions::revoke_token))

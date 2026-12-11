@@ -622,7 +622,11 @@ async fn adopt_a_git_remote_from_the_projects_page() {
     let text = page.text();
     let title = Selector::parse(&format!("#project-{id} .row-title")).unwrap();
     let title: String = page.html().select(&title).next().unwrap().text().collect();
-    assert_eq!(title.trim(), "axl-saas · local to mac");
+    assert_eq!(title.trim(), "axl-saas");
+    assert_eq!(
+        select_texts(&page, &format!("#project-{id} .row-local")),
+        ["local to mac"]
+    );
     assert!(!text.contains("Move tasks and history"), "{text}");
     assert!(!page.body.contains("https://local/"), "no repo link");
 
@@ -666,6 +670,11 @@ async fn adopt_a_git_remote_from_the_projects_page() {
     );
     let page = app.post_form(&path, Some(&cookie), &form(&csrf, &[])).await;
     assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    // It opens the page of the project it became.
+    assert_eq!(
+        page.location.as_deref(),
+        Some(format!("/ui/projects/{id}").as_str())
+    );
     let moved = app.state.store.get_project(id).await.unwrap().unwrap();
     assert_eq!(moved.key, "github.com/acme/axle-saas");
 

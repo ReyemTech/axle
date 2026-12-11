@@ -1,8 +1,6 @@
 # Hand-written markup that a component covers, per page and rule (tests/ui/lint.rs).
 # A count may only fall: migrate a page to the component, then lower its line.
 _autonomy_chip.html chip 1
-_autonomy_panel.html chip 1
-_autonomy_panel.html confirm 1
 _card.html aspect 5
 _card.html chip 15
 _children.html empty 1
@@ -37,8 +35,6 @@ mark_done.html page-head 1
 move_grant.html aspect 4
 process_metrics.html table 4
 process_metrics.html empty 3
-projects.html chip 4
-projects.html empty 3
 task.html aspect 4
 task.html chip 9
 task.html confirm 9

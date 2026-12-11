@@ -1,0 +1,49 @@
+{#- One setting (src/ui/settings.rs, SettingRowView). Its controls sit in the section's form:
+    with script the row saves itself on change (hx-post, the row and a toast with Undo come
+    back out of band); without script the section's Save button posts every row. Field
+    names are `<key>:<field>` so one form holds a whole section. -#}
+{% import "components/ui.html" as ui %}
+<li class="row setting" id="setting-{{ r.key }}" data-scope="{{ scope }}" data-source="{{ r.source_kind }}" data-nav tabindex="-1" data-search="{{ r.search }}"{% if r.editable && !token.is_empty() %} hx-post="/ui/settings/set" hx-trigger="change delay:400ms" hx-vals='{"key": "{{ r.key }}"}' hx-swap="none"{% endif %}{% if oob %} hx-swap-oob="outerHTML:[id='setting-{{ r.key }}'][data-scope='{{ scope }}']"{% endif %}>
+  <div class="setting-main">
+    <span class="row-title">{{ r.label }}</span>
+    <code class="row-key">{{ r.key }}</code>
+    <p class="setting-help">{{ r.help }}</p>
+    {% if !r.more.is_empty() %}<details class="setting-more"><summary>More…</summary><p class="setting-help">{{ r.more }}</p></details>{% endif %}
+    {% if r.later %}<p class="setting-later">Stored now; takes effect in a later release.</p>{% endif %}
+  </div>
+  <div class="setting-state">
+    <span class="setting-value">{{ r.value }}</span>
+    {% if r.project_override %}<span class="setting-flag">{% call ui::chip("overridden", "Overridden") %}{% endcall %}</span>{% endif %}
+    <span class="setting-source">{{ r.source }}</span>
+    {% if !r.overridden_in.is_empty() %}<span class="setting-overridden-in">Overridden in: {% for (name, href) in r.overridden_in %}<a href="{{ href }}">{{ name }}</a>{% if !loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
+  </div>
+  {% if !token.is_empty() %}
+  <div class="setting-actions">
+    {% if r.editable %}
+    <div class="setting-form">
+      {% for f in r.fields %}
+      {% if f.control == "check" %}
+      <label class="check"><input type="checkbox" name="{{ r.key }}:{{ f.name }}" value="{{ f.value }}"{% if f.checked %} checked{% endif %}> {{ f.label }}</label>
+      {% else %}
+      <span class="field">
+        <label for="{{ r.key }}-{{ f.name }}">{{ f.label }}</label>
+        {% if f.control == "select" %}
+        <select id="{{ r.key }}-{{ f.name }}" name="{{ r.key }}:{{ f.name }}">
+          {% for o in f.options %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+        </select>
+        {% else if f.control == "number" %}
+        <input id="{{ r.key }}-{{ f.name }}" type="number" name="{{ r.key }}:{{ f.name }}" value="{{ f.value }}" min="{{ f.min }}" max="{{ f.max }}" step="1" required>
+        {% else %}
+        <input id="{{ r.key }}-{{ f.name }}" type="text" name="{{ r.key }}:{{ f.name }}" value="{{ f.value }}" placeholder="{{ f.placeholder }}">
+        {% endif %}
+      </span>
+      {% endif %}
+      {% endfor %}
+    </div>
+    {% if r.overridden %}<button type="submit" class="link" formaction="/ui/settings/reset" formnovalidate name="key" value="{{ r.key }}" hx-post="/ui/settings/reset" hx-swap="none">{{ r.reset_label }}</button>{% endif %}
+    {% else %}
+    <a class="setting-defaults-link" href="/ui/settings?scope=user#setting-{{ r.key }}">Change in your defaults</a>
+    {% endif %}
+  </div>
+  {% endif %}
+</li>

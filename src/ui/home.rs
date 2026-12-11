@@ -271,13 +271,17 @@ async fn attention_of(
             what: "Autonomy held",
             aspect: "blocked",
             title: label.name.clone(),
-            href: format!("/ui/projects#project-{project}"),
+            href: format!("/ui/projects/{project}#autonomy"),
             project: Some(label),
             detail: Some(chip.clone()),
             waited: String::new(),
             since: String::new(),
             at: None,
-            action: Some(("/ui/projects".into(), "Open Projects", false)),
+            action: Some((
+                format!("/ui/projects/{project}#autonomy"),
+                "Open its autonomy",
+                false,
+            )),
         });
     }
     // Longest stuck first; rows with no start (autonomy) last.

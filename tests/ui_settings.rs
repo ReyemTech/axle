@@ -307,10 +307,10 @@ async fn the_page_lists_every_key_with_its_source() {
         tab.texts(&format!("{} .setting-defaults-link", row("ui.theme"))),
         vec!["Change in your defaults"]
     );
-    // Delivery stages are not duplicated here: the tab links to the project's row on Projects.
+    // Delivery stages are not duplicated here: the tab links to the project's Delivery.
     assert_eq!(
         tab.attr("a.settings-stages-link", "href").as_deref(),
-        Some(format!("/ui/projects#project-{project}").as_str())
+        Some(format!("/ui/projects/{project}#delivery").as_str())
     );
     assert!(
         app.get("/ui/settings")
@@ -351,7 +351,7 @@ async fn saving_needs_csrf_validates_and_resets_to_inherit() {
     assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.body);
     assert_eq!(
         saved.location.as_deref(),
-        Some("/ui/settings#setting-ui.board_column_cap")
+        Some("/ui/settings?scope=user#setting-ui.board_column_cap")
     );
     for (key, value) in [
         ("ui.board_column_cap", "3"),
@@ -467,7 +467,10 @@ async fn structured_values_save_from_their_fields() {
     );
     assert_eq!(
         page.attr(
-            &format!("{} input[name=ranges]", row("work.quiet_hours")),
+            &format!(
+                "{} input[name=\"work.quiet_hours:ranges\"]",
+                row("work.quiet_hours")
+            ),
             "value"
         )
         .as_deref(),

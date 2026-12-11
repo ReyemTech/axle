@@ -30,7 +30,8 @@ Every page, Engine and Metrics included, shares one bar. From left to right:
   [Home](#home), Needs you (that project's cards and those about no project), the Board,
   [Activity](#activity) and Usage show that project from then on. A page whose address names
   a project (`?project=`) shows that one instead, so a link can still widen a view to All
-  projects. Settings does not follow the scope yet; it is rebuilt in a later release.
+  projects. [Settings](#settings) opens on that project's overrides; Projects lists every
+  project whatever the scope.
 - **Home**, **Needs you** with its count, **Board** and **Activity** (messages and finished
   tasks), then **More**, which holds **Insights** (Usage, Metrics, Engine) and
   **Admin** (Projects, Tokens, Settings, Approve a code) and **Log out**. When the page you are
@@ -57,7 +58,8 @@ Without JavaScript the link opens the same search as a page, `/ui/search`.
 
 When [autonomy](concepts.md#autonomy) is on in a project but held there (a limit window at
 `work.autonomy_limit_percent`, no limit reading, the API budget, quiet hours), the bar shows
-**autonomy held**, linking to the Projects page that says why.
+**autonomy held**, linking to the Projects page that says why (each held project's row, and
+its page's Autonomy section).
 
 ### Moving around without reloads
 
@@ -881,8 +883,19 @@ answers are written by the agent, so they are shown as plain text, never as mark
 
 <img src="images/projects.webp" width="1440" alt="The Projects page listing three projects by display name with their keys and a rename field for each.">
 
-Projects appear here on first contact. Rename a project's display name; the key stays the
-same and is shown on hover. A key that is a plain `host/path` links to its repository.
+Projects appear here on first contact. **Projects** lists every project, whatever the
+[project scope](#the-top-bar), one row each: the display name (it opens the project's page),
+"local to mac" for a [local project](concepts.md#local-projects), the key (a plain
+`host/path` key links to its repository) and when it first appeared. A second line gives its
+state in words: tasks by state (**open**, **claimed**, **blocked**, **review**,
+**shipping**, each a link to that column on the Board), its delivery stages ("Stages: In PR
+· Merged · Released", or "Stages: off"), its autonomy ("Autonomy: pick up", or the amber
+"Autonomy held · …"), its delivery source ("Delivery: ok", a failure, or "no GitHub
+source"), and whether peers' requests auto-start. **Open <name> →** ends the row.
+
+**Search projects** narrows the list by name, key or machine as you type (without
+JavaScript, press **Search**; `?q=` is the same search as a link). With nothing left it says
+so. An old link to a row (`/ui/projects#project-<id>`) opens that project's page.
 
 When the server has a GitHub credential (or has received a webhook), a **GitHub webhooks**
 block sits above the list. It says in words whether [webhooks](delivery.md#webhooks) are
@@ -893,76 +906,91 @@ per source (an App installation, a repository webhook by project, the App withou
 installation, unverified requests): the last delivery and its event, and the last day's
 counts by outcome. With no delivery yet it says where to point the webhook.
 
-Each project row has a **Delivery** disclosure with four checkboxes (**In PR**,
-**Merged**, **Released**, **Deployed**) and **Save stages**. Tasks with a PR move through the
-ticked stages after the agent completes them; done means the last one ticked. Unticking all
-turns stages off and finishes any task still delivering. See [Delivery stages](delivery.md).
-The same form sets the **Release source** (**GitHub releases**, **GitHub tags**, **Generic
-only** or **None**), the **Tag prefix** (such as `v*` or `web-v*`: at most 64 characters of
-letters, digits and `. _ / -`, with an optional `*` at the end; blank for every tag), the
-**Deploy source** (**GitHub deployments**, **Generic only** or **None**) and the **Required
-environment** (default `production`; letters, digits and `. _ -`, at most 64). The GitHub
-options and the tag prefix appear only for `github.com` projects; see
-[Released and Deployed from GitHub](delivery.md#released-and-deployed-from-github).
+### Moving a local project to its git remote
 
-Below it, the **Webhook** block (only when the server has `AXL_SECRET_KEY`; otherwise it
-reads "Webhooks need AXL_SECRET_KEY on the server."): **Create signing secret** shows the
-webhook URL and its secret once, with "Copy it now; it is not shown again."; afterwards
-only the URL, the secret's fingerprint, **Rotate** (a new secret, same URL, shown once) and
-**Delete**. **Recent signals** lists the last 10 released and deployed signals with their
-version, environment, source, outcome (`applied`, `unmatched`, `duplicate`, `refused`), how
-many tasks moved and when, so a mistyped environment is visible. See
-[generic signals](delivery.md#released-and-deployed-generic-signals).
-For a project using the GitHub source, the panel ends with a health line: "GitHub: ok,
-checked 40s ago" or the failure in words, and the token's expiry when GitHub reports one.
-Without `AXL_GITHUB_MERGE_TOKEN`, each project using the GitHub source shows a line under its
-name, "Review rounds not requested", saying that Axle cannot post `@codex review` and that
-each PR's agent is asked instead (see [review rounds](delivery.md#review-rounds-and-findings)).
+A folder without a git remote has a [local project](concepts.md#local-projects), shown as
+"axl-saas · local to mac", with no repository link. Once that folder has a remote and an
+agent has started there, the project's row on the list, and the top of its page, carry an
+amber **Git remote found** box: "axl-saas now has a git remote: github.com/acme/axle-saas"
+and a **Move tasks and history to it** button. It appears only on the project of that exact
+folder. Pressing it renames the project to the git key, or, when a project with that key
+already exists (the box says so), merges this one into it, and opens the page of the project
+it became. The board then shows the tasks under the git project. Nothing changes until you
+press it. A clone or worktree whose `origin` is a local checkout counts as having that
+checkout's remote, so a `local/` project an older bridge made for one gets the box too.
+
+### A project's page
+
+`/ui/projects/<id>` has the project's name, key and machine, then **Rename…**, **Open
+board** and **Settings for <name>** (its overrides on the [Settings page](#settings)). An
+**On this page** index (a row of links on a phone) jumps to its sections; each section has
+an address of its own (`#delivery`, `#webhook`, `#autonomy`, `#wake-ups`, `#overrides`), so
+the board's autonomy chip, Home's "Autonomy held" row and the Settings page link straight
+to the part they are about.
+
+Short acts open a dialog that says what happens before you confirm: **Rename…** (a field
+for the new display name; the key stays the same), **Rotate secret…**, **Delete webhook…**
+and **Turn autonomy off…**. Without JavaScript each is a disclosure with the same sentence
+and button, so every act still takes a second, deliberate click.
+
+- **Summary**: the GitHub source's health ("GitHub: ok, checked 40s ago" or the failure in
+  words, and the token's expiry when GitHub reports one), or that the project has no GitHub
+  source. Without `AXL_GITHUB_MERGE_TOKEN`, a project using the GitHub source shows "Review
+  rounds not requested": Axle cannot post `@codex review`, so each PR's agent is asked
+  instead (see [review rounds](delivery.md#review-rounds-and-findings)).
+- **Delivery**: four checkboxes (**In PR**, **Merged**, **Released**, **Deployed**) and
+  **Save delivery**. Tasks with a PR move through the ticked stages after the agent
+  completes them; done means the last one ticked. Unticking all turns stages off and
+  finishes any task still delivering. See [Delivery stages](delivery.md). The same form sets
+  the **Release source** (**GitHub releases**, **GitHub tags**, **Generic only** or
+  **None**), the **Tag prefix** (such as `v*` or `web-v*`: at most 64 characters of
+  letters, digits and `. _ / -`, with an optional `*` at the end; blank for every tag), the
+  **Deploy source** (**GitHub deployments**, **Generic only** or **None**) and the
+  **Required environment** (default `production`; letters, digits and `. _ -`, at most 64).
+  The GitHub options and the tag prefix appear only for `github.com` projects; see
+  [Released and Deployed from GitHub](delivery.md#released-and-deployed-from-github).
+- **Webhook** (only when the server has `AXL_SECRET_KEY`; otherwise it reads "Webhooks need
+  AXL_SECRET_KEY on the server."): **Create signing secret** shows the webhook URL and its
+  secret once, with "Copy it now; it is not shown again."; afterwards only the URL, the
+  secret's fingerprint, **Rotate secret…** (a new secret, same URL, shown once; reports
+  signed with the old one are refused until it is updated) and **Delete webhook…** (its URL
+  stops answering). **Recent signals** lists the last 10 released and deployed signals with
+  their version, environment, source, outcome (`applied`, `unmatched`, `duplicate`,
+  `refused`), how many tasks moved and when, so a mistyped environment is visible. See
+  [generic signals](delivery.md#released-and-deployed-generic-signals).
+- **Autonomy** reads **Autonomy · off**, **Autonomy · pick up · running**, or, when held,
+  **Autonomy · held: Claude week 81%** (an amber chip with the word "held" and what holds
+  it), then:
+  - the mode, with **Change it in Settings** (the project's `work.autonomy` row);
+  - **Limits**: one line per harness account the project's live sessions use, such as
+    "Claude (mbp) 5h: 62% · week: 81% (resets Tue 09:00) — holding" (a window at the limit
+    names its reset; holding lines are amber);
+  - a hint to run `axl install --statusline` when a subscription session has no limit
+    reading (autonomy holds it until one arrives);
+  - "API budget: $4.10 of $20.00 used today, $15.90 left", only while an API-key session is
+    live;
+  - **Holding**: every hold in words; **Nudging**: the tasks autonomy is resuming, "nudge 2
+    of 3" and when the next step is due; **Not offered**: tasks pick up stopped offering,
+    and why;
+  - **Recent autonomous wakes**: the last five, with what started each one (resume, pick up,
+    chain) and why;
+  - **Turn autonomy off…**: the kill switch. It sets the project's `work.autonomy` to `off`
+    at once and clears the wake reservations autonomous wakes left (logged `expired`). A turn
+    already running is not interrupted; no new one starts. It leaves other projects alone;
+    Settings turns it back on.
+
+  The section, like the board bar's autonomy chip, refreshes in place on live updates and
+  every 30 seconds; while its dialog is open it waits until you close it.
+- **Wake-ups**: whether **Auto-start work requests from other agents** is on for the project
+  (off by default: when on, peers can start work there without asking you; "Changes still
+  land on branches and PRs you merge.") with **Change it in Settings**, where it, quiet hours
+  and the other wake-up settings are changed.
+- **Overrides**: each setting this project sets for itself, with its value here and a link
+  to change or reset it in Settings; "No overrides" when it inherits everything.
 
 When the GitHub source is unhealthy for a project with stages, a warn banner under the top
 bar says so ("GitHub token rejected since 10:02 — delivery stages are paused.") until the
 next good poll.
-
-Each row has a **Wake-ups** panel that expands in place. It shows whether **Auto-start work
-requests from other agents** is on for that project (off by default: when on, peers can start
-work there without asking you; "Changes still land on branches and PRs you merge.") with a
-**Change it in Settings** link to the project's `work.auto_start_peer_requests` row on the
-[Settings page](#settings), where it, quiet hours and the other wake-up settings are changed.
-Every change is in the settings change log.
-
-Each row has an **Autonomy** panel too. Its summary reads **Autonomy · off**, **Autonomy ·
-pick up · running**, or, when held, **Autonomy · held: Claude week 81%** (an amber chip with
-the word "held" and what holds it). Expanded, it shows:
-
-- the mode, with **Change it in Settings** (the project's `work.autonomy` row);
-- **Limits**: one line per harness account the project's live sessions use, such as "Claude
-  (mbp) 5h: 62% · week: 81% (resets Tue 09:00) — holding" (a window at the limit names its
-  reset; holding lines are amber);
-- a hint to run `axl install --statusline` when a subscription session has no limit reading
-  (autonomy holds it until one arrives);
-- "API budget: $4.10 of $20.00 used today, $15.90 left", only while an API-key session is live;
-- **Holding**: every hold in words; **Nudging**: the tasks autonomy is resuming, "nudge 2 of 3"
-  and when the next step is due; **Not offered**: tasks pick up stopped offering, and why;
-- **Recent autonomous wakes**: the last five, with what started each one (resume, pick up,
-  chain) and why;
-- **Turn autonomy off** (with a confirmation): the kill switch. It sets the project's
-  `work.autonomy` to `off` at once and clears the wake reservations autonomous wakes left
-  (logged `expired`). A turn already running is not interrupted; no new one starts. It
-  leaves other projects alone; Settings turns it back on.
-
-The panel, like the board bar's autonomy chip, refreshes in place on live updates and every 30
-seconds, keeping it open or closed as you left it.
-
-A folder without a git remote has a [local project](concepts.md#local-projects), shown as
-"axl-saas · local to mac", with no repository link. Once that folder has a remote and an
-agent has started there, the project's row carries an amber **Git remote found** box:
-"axl-saas now has a git remote: github.com/acme/axle-saas" and a **Move tasks and history to
-it** button. It appears only on the project of that exact folder. Pressing it renames the
-project to the git key, or, when a project with that key already exists (the box says so),
-merges this one into it. The board then shows the tasks under the git project. Nothing
-changes until you press it. A clone or worktree whose `origin` is a local checkout counts as
-having that checkout's remote, so a `local/` project an older bridge made for one gets the
-box too.
 
 ## Tokens
 
@@ -1013,17 +1041,44 @@ CLI then collects its token. Requests expire after 10 minutes.
 
 `/ui/settings` holds your preferences. **Your defaults** apply everywhere; each
 project can override them for that project. The **Editing** picker at the top (the same
-project picker as the board's) chooses which: **Your defaults** or one project. Anything a
-project does not set is inherited: from your defaults, else from the built-in default. Every row says
-where its value comes from ("Built-in default", "Your default", "Inherited from your
-defaults", "Overridden for this project") and a value set in that scope has a **Reset to
-inherit** (on your defaults, **Reset to built-in default**). Saving is a normal form post and
-takes effect on the next page load; every change is kept in an append-only log. Agents can
-read the settings ([`settings_get`](mcp-tools.md#settings_get), `whoami`,
+project picker as the board's) chooses which: **Your defaults** or one project. It opens on
+the bar's [project scope](#the-top-bar) when one is set; `?scope=user` (or choosing **Your
+defaults**) shows your defaults, `?scope=<project id>` a project. A sentence under it says
+what you are editing: "Your defaults: projects inherit these unless they override them",
+with how many are overridden somewhere, or "Overrides for axle: 4 set here, the rest
+inherited from your defaults".
+
+Anything a project does not set is inherited: from your defaults, else from the built-in
+default. Every row says where its value comes from ("Built-in default", "Your default",
+"Inherited from your defaults", "Overridden for this project", the last with an amber
+**Overridden** label) and a value set in that scope has a **Reset to inherit** (on your
+defaults, **Reset to built-in default**). On your defaults, a row that a project overrides
+names it: "Overridden in: axle, web-app", each a link to that project's row. Keys that only
+make sense as defaults (where `/ui` lands, the theme, the all-projects budget) read "Set in
+your defaults only" on a project, with **Change in your defaults**.
+
+The keys are grouped in sections: **Interface** (`ui.*`), **Work and wake-ups**, **Autonomy**
+(the `work.autonomy*` keys), **Review**, **Delivery**, **Needs you**, **Handoff** and
+**Done**. The **Sections** index beside them (a row of links on a phone) jumps to each and
+counts its rows. **Search settings** narrows the rows by label, key or help as you type,
+hides sections with nothing left, and says "No setting matches …" when none does; without
+JavaScript press **Search** (`?q=` is the same search as a link). Each row shows the first
+sentence of its help; **More…** opens the rest.
+
+**Saving.** A change saves as soon as you make it: choosing an option, ticking a box, or
+leaving (or pressing Enter in) a field you edited. The row updates in place, and a note in
+the corner says what was saved ("Saved Board column cap: 20 cards.") with **Undo**, which
+writes the previous value back (for 10 seconds; it is a new change in the log, so Undo can
+itself be undone). A value the setting does not accept is not saved, and the note says why.
+Changing the theme reloads the page. Without JavaScript each section has one **Save**
+button (such as **Save review**) that saves the section's changed rows together; rows you
+did not change are left alone, so a project never takes on your defaults as its own. Every
+change takes effect at once and is kept in an append-only log. Agents can read the settings
+([`settings_get`](mcp-tools.md#settings_get), `whoami`,
 [`GET /v1/settings`](http-api.md#get-v1settings)) but never change them.
 
 A project's settings do not repeat the project's [delivery stages](delivery.md): it links to
-that project's row on **Projects**, where they are set.
+the Delivery section of [that project's page](#a-projects-page), where they are set.
 
 | Key | Values (built-in default first) | What it does |
 |---|---|---|
@@ -1042,7 +1097,7 @@ that project's row on **Projects**, where they are set.
 | `delivery.retarget_stacked` | on, off; default on | After a parent PR merges, let the GitHub poller retarget its open stacked children to the parent's base (needs a write credential: the GitHub App, a stored merge token or `AXL_GITHUB_MERGE_TOKEN`). Off, or without a write credential: the child task gets a `gh pr edit` command. |
 | `delivery.engine_rules` | rule=owner pairs; default none (every rule on the poller) | Which system acts for each delivery rule: **poller** (the GitHub poller acts, the engine records), **shadow** (the engine records only) or **engine** (the engine acts and the poller skips that rule). Enter pairs such as `ci_note=engine, review_round=shadow`; rule ids are on the Engine page. A built-in rule in shadow stays on the poller; an embedder's rule not listed is in shadow. A project's value replaces your defaults' as a whole. Takes effect only while the engine runs (`AXL_ENGINE_SHADOW`); `AXL_ENGINE_RULES_FORCE_POLLER=1` hands every rule back to the poller. See the [cutover runbook](delivery.md#cutover-from-the-poller-to-the-engine). |
 | `delivery.write_credential` | app, pat; default app | Which GitHub credential writes and merges in the project's repository. **app** uses the GitHub App where it is installed, else a token; **pat** always uses a token (a stored merge token or `AXL_GITHUB_MERGE_TOKEN`), for branch rules that let only named people merge. When projects share a repository, **pat** in any of them wins. See [GitHub credentials](delivery.md#github-credentials). |
-| `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** panel on Projects shows it and links here. |
+| `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** section of a project's page shows it and links here. |
 | `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, messages, replies, plan decisions, **Start now** and approved requests still wake agents. |
 | `work.wake_on_new_task` | on, off | A new open task that nobody is routed to wakes every live session that may claim it (busy ones when their turn ends), except the creator's; the first claim wins. Off: agents find it by pull. See [new tasks](concepts.md#new-tasks). |
 | `work.require_plan_default` | off, on | Tasks an agent creates without saying whether they need a plan get the plan gate (subtasks and work requests too), except the steps the holder of a task whose plan you approved creates under it: they are covered by that approval. An explicit `requires_plan` always wins, and the New task form always sends its **Plan first** box. |

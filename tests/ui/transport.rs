@@ -557,23 +557,31 @@ async fn the_closed_strip_links_to_its_cards_without_js() {
 async fn theme_changes_reload_the_whole_page() {
     let app = app().await;
     let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    // The theme row saves on change like every row ...
     let page = app.get("/ui/settings", Some(&cookie)).await;
-    let html = page.html();
-    let forms = Selector::parse("form.setting-form").unwrap();
-    let key = Selector::parse("input[name=key]").unwrap();
-    let mut theme = 0;
-    for f in html.select(&forms) {
-        let k = f
-            .select(&key)
-            .next()
-            .and_then(|i| i.value().attr("value"))
-            .unwrap_or_default();
-        let unboosted = f.value().attr("hx-boost") == Some("false");
-        // `<html data-theme>` is outside the boosted `<main>`: only a reload repaints it.
-        assert_eq!(unboosted, k == "ui.theme", "{k}");
-        theme += usize::from(k == "ui.theme");
-    }
-    assert_eq!(theme, 1);
+    assert_eq!(
+        page.attrs("li[id=\"setting-ui.theme\"]", "hx-post"),
+        ["/ui/settings/set"]
+    );
+    // ... and a changed theme answers HX-Refresh: `<html data-theme>` is outside the
+    // boosted `<main>`, so only a reload repaints it. Another key, or no change, does not.
+    let save = |key: &'static str, value: &'static str| {
+        hx(Request::post("/ui/settings/set"), &cookie, false)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(form(
+                &csrf,
+                &[("scope", "user"), ("key", key), ("value", value)],
+            )))
+            .unwrap()
+    };
+    let (headers, page) = send_full(&app, save("ui.theme", "dark")).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(headers.get("hx-refresh").unwrap(), "true");
+    let (headers, _) = send_full(&app, save("ui.theme", "dark")).await;
+    assert!(headers.get("hx-refresh").is_none());
+    let (headers, _) = send_full(&app, save("ui.board_column_cap", "9")).await;
+    assert!(headers.get("hx-refresh").is_none());
 }
 
 #[tokio::test]

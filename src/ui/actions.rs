@@ -1163,6 +1163,9 @@ fn activity_return(query: &str, project: Option<&str>) -> String {
 pub struct RenameForm {
     #[serde(default)]
     display_name: String,
+    /// The project's page when renamed from there.
+    #[serde(default)]
+    back: String,
 }
 
 pub async fn rename_project(
@@ -1175,7 +1178,10 @@ pub async fn rename_project(
         .map_err(|_| UiError::NotFound("No such project."))?;
     let name = clean_display_name(&form.display_name).map_err(|e| UiError::Invalid(e.into()))?;
     match state.store.rename_project(id, &name).await {
-        Ok(()) => Ok(see_other("/ui/projects")),
+        Ok(()) => Ok(see_other(&super::projects::project_back(
+            &form.back,
+            "/ui/projects".into(),
+        ))),
         Err(StoreError::NotFound(_)) => Err(UiError::NotFound("No such project.")),
         Err(e) => Err(e.into()),
     }
@@ -1208,7 +1214,7 @@ pub async fn autonomy_off(
         .map_err(|e| UiError::Internal(e.to_string()))?;
     Ok(match form.back.as_str() {
         back if needs_return(back).is_some() => back_to_needs(back),
-        _ => see_other(&format!("/ui/projects#project-{id}")),
+        _ => see_other(&format!("/ui/projects/{id}#autonomy")),
     })
 }
 
@@ -1314,8 +1320,10 @@ pub async fn set_project_delivery(
     {
         return Err(UiError::Internal(e.to_string()));
     }
+    let back =
+        super::projects::project_back(field("back").unwrap_or_default(), "/ui/projects".into());
     match state.delivery.set_stages(&project, stages).await {
-        Ok(_) => Ok(see_other("/ui/projects")),
+        Ok(_) => Ok(see_other(&back)),
         Err(DeliveryError::Store(StoreError::NotFound(_))) => {
             Err(UiError::NotFound("No such project."))
         }
@@ -1396,7 +1404,8 @@ pub async fn set_wake_paused(
 }
 
 /// "Move tasks and history to it": adopts the git remote a local project's folder now has
-/// (renames the project, or merges it into the existing one), then shows the Projects page.
+/// (renames the project, or merges it into the existing one), then shows the page of the
+/// project it became.
 pub async fn adopt_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1406,7 +1415,7 @@ pub async fn adopt_project(
         .map_err(|_| UiError::NotFound("No such project."))?;
     match state.adopt_project(id).await {
         Ok(Adoption::Renamed(p) | Adoption::Merged(p)) => {
-            Ok(see_other(&format!("/ui/projects#project-{}", p.id)))
+            Ok(see_other(&format!("/ui/projects/{}", p.id)))
         }
         Err(StoreError::NotFound(_)) => Err(UiError::NotFound(
             "No local project with a git remote to move to.",
