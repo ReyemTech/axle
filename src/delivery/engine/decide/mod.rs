@@ -70,8 +70,13 @@ pub enum ActionKind {
     },
     /// A comment on the PR asking the review service for round `round`.
     RequestReview { service: &'static str, round: i64 },
-    /// No write credential: the owner's agent is told to ask for round `round`.
-    NoteReviewWanted { round: i64 },
+    /// The owner's agent is told to ask for round `round` itself: Axle has no write
+    /// credential, or (`ignored_at`) the reviewer left Axle's own request at that time
+    /// unanswered (Codex answers only requests from people).
+    NoteReviewWanted {
+        round: i64,
+        ignored_at: Option<time::OffsetDateTime>,
+    },
     /// The "review cap reached" comment on the PR.
     NoteReviewCap { rounds: i64, max: i64 },
     /// Retarget the PR onto `base` after its stacked parent `parent` merged.
@@ -194,7 +199,13 @@ impl ActionKind {
                 changes_requested,
             } => json!({ "items": items, "changes_requested": changes_requested }),
             Self::RequestReview { service, round } => json!({ "service": service, "round": round }),
-            Self::NoteReviewWanted { round } => json!({ "round": round }),
+            Self::NoteReviewWanted { round, ignored_at } => match ignored_at {
+                Some(at) => json!({
+                    "round": round,
+                    "ignored_at": at.format(&time::format_description::well_known::Rfc3339).ok(),
+                }),
+                None => json!({ "round": round }),
+            },
             Self::NoteReviewCap { rounds, max } => json!({ "rounds": rounds, "max": max }),
             Self::RetargetPr { parent, base } | Self::NoteRetargetCommand { parent, base } => {
                 json!({ "parent": parent, "base": base })
@@ -830,7 +841,10 @@ pub(crate) mod tests {
             kind: ActionKind::NoteReviewCap { rounds: 3, max: 3 },
         };
         assert!(forge.kind.forge_write(), "the PR comment is keyed per PR");
-        forge.kind = ActionKind::NoteReviewWanted { round: 2 };
+        forge.kind = ActionKind::NoteReviewWanted {
+            round: 2,
+            ignored_at: None,
+        };
         assert!(
             !forge.kind.forge_write(),
             "the owner note is keyed per task"

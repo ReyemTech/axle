@@ -5,7 +5,10 @@
 //! round had findings, every thread is settled, and no request is pending. "Pending" is
 //! worked out from the snapshot (a request newer than the last round) or a mark of a request
 //! Axle sent for this head, and lapses after `review_timeout`; the rule then asks again and
-//! says why. At `review_max_rounds` it posts the cap note once instead.
+//! says why. Codex answers only requests from people: when the lapsed request is a bot's
+//! (Axle's GitHub App) and Axle asked for this head, the rule tells the owner to ask instead
+//! (`NoteReviewWanted`, once per head) and does not post the request again; a new head gets
+//! Axle's own request first. At `review_max_rounds` it posts the cap note once instead.
 
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -14,6 +17,7 @@ use super::marks::{AT, PATCH_HASH, REQUESTED_HEAD, REVIEWED_COMMITS, REVIEWED_HE
 use super::{Action, ActionKind, Decision, RuleContext, RuleId, pr_label, short};
 use crate::delivery::engine::model::{CheckRollup, PrSnapshot};
 use crate::delivery::engine::review::{distinct_rounds, reviewed};
+use crate::service::delivery::review_rounds::REQUEST_MARKER;
 use crate::store::EngineMark;
 
 fn mark_str<'a>(m: &'a EngineMark, field: &str) -> Option<&'a str> {
@@ -112,9 +116,11 @@ pub fn rule(
         return skip(format!("{open} review thread(s) still open"));
     }
     // The newest request after the last round: a comment asking the reviewer (not by the
-    // reviewer itself), or a request Axle marked for this head.
+    // reviewer itself), or a request Axle marked for this head. Each with whether a bot
+    // made it: Codex answers only requests from people, so a bot's request (Axle's GitHub
+    // App) that lapses is not asked again.
     let after_last = |t: OffsetDateTime| last.at.is_none_or(|l| t > l);
-    let asked = s
+    let requests: Vec<&crate::delivery::engine::model::Comment> = s
         .conversation
         .comments
         .iter()
@@ -124,18 +130,27 @@ pub fn rule(
                 .is_some_and(|a| ctx.reviewer.is_reviewer(a))
         })
         .filter(|c| ctx.reviewer.is_request(&c.body) && after_last(c.created_at))
-        .map(|c| c.created_at)
+        .collect();
+    // A timed mark is Axle's own request, made by its credential: a bot's, unless a person
+    // posted one of Axle's request comments (a merge token that is a person's).
+    let marked_by_bot = !requests
+        .iter()
+        .any(|c| c.body.contains(REQUEST_MARKER) && !c.author.as_ref().is_some_and(|a| a.bot));
+    let asked = requests
+        .iter()
+        .map(|c| (c.created_at, c.author.as_ref().is_some_and(|a| a.bot)))
         .chain(
             marks
                 .iter()
                 .filter(|m| mark_str(m, REQUESTED_HEAD).is_some_and(|h| same(h, head)))
                 .filter_map(|m| mark_str(m, AT))
                 .filter_map(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
-                .filter(|t| after_last(*t)),
+                .filter(|t| after_last(*t))
+                .map(|t| (t, marked_by_bot)),
         )
-        .max();
+        .max_by_key(|(t, _)| *t);
     let mut lapsed = None;
-    if let Some(at) = asked {
+    if let Some((at, _)) = asked {
         if now - at < ctx.review_timeout {
             return skip(format!(
                 "a review request at {} is pending; waiting for {name}",
@@ -144,6 +159,15 @@ pub fn rule(
         }
         lapsed = Some(at);
     }
+    // Axle asked for this head (its mark names it) and the newest request, a bot's, lapsed:
+    // the reviewer ignores the bot, so the owner is told to ask instead. A bot request for an
+    // earlier head is not this head's: Axle asks once for the new head first.
+    let asked_here = marks
+        .iter()
+        .any(|m| mark_str(m, REQUESTED_HEAD).is_some_and(|h| same(h, head)));
+    let ignored = asked
+        .filter(|(_, bot)| *bot && asked_here)
+        .map(|(at, _)| at);
     let count = distinct_rounds(&rounds, &extra) as i64;
     let max = ctx.review_max_rounds;
     let pr = pr_label(s);
@@ -184,22 +208,44 @@ pub fn rule(
     let round = count + 1;
     let why = format!(
         "{name}'s last round on {} had findings, every thread is settled and head {} is not \
-         reviewed: round {round} of {max}{suffix}",
+         reviewed: round {round} of {max}",
         short(&last.sha),
         short(head)
     );
+    if let Some(at) = ignored {
+        // Once per head: the key carries no request time, so a later lapse on this head is the
+        // same note.
+        return Decision::Act(Action {
+            rule: RuleId::REVIEW_ROUND,
+            idempotency_key: format!("review_round:{pr}@{head}:note_review_wanted"),
+            reason: format!(
+                "{name} did not answer Axle's request at {} in {}m (it answers only requests \
+                 from people): tell the owner to ask for round {round} on head {}; {why}",
+                when(at),
+                ctx.review_timeout.whole_minutes(),
+                short(head)
+            ),
+            kind: ActionKind::NoteReviewWanted {
+                round,
+                ignored_at: Some(at),
+            },
+        });
+    }
     let kind = if ctx.can_write {
         ActionKind::RequestReview {
             service: ctx.reviewer.id(),
             round,
         }
     } else {
-        ActionKind::NoteReviewWanted { round }
+        ActionKind::NoteReviewWanted {
+            round,
+            ignored_at: None,
+        }
     };
     let reason = if ctx.can_write {
-        format!("request {why}")
+        format!("request {why}{suffix}")
     } else {
-        format!("no write credential; tell the owner to request {why}")
+        format!("no write credential; tell the owner to request {why}{suffix}")
     };
     Decision::Act(Action {
         rule: RuleId::REVIEW_ROUND,
@@ -467,7 +513,13 @@ pub(crate) mod tests {
         let mut c = ctx(TaskStatus::Claimed);
         c.can_write = false;
         let a = act(rule(&due(), &[], &c, NOW));
-        assert_eq!(a.kind, ActionKind::NoteReviewWanted { round: 2 });
+        assert_eq!(
+            a.kind,
+            ActionKind::NoteReviewWanted {
+                round: 2,
+                ignored_at: None
+            }
+        );
         assert!(
             a.reason
                 .starts_with("no write credential; tell the owner to request")
@@ -505,6 +557,142 @@ pub(crate) mod tests {
         assert_eq!(
             rule(&s, &[], &ctx(TaskStatus::Claimed), NOW).reason(),
             "CI is failing on head bbbbbbb; no round while it fails"
+        );
+    }
+
+    fn bot_request(at: OffsetDateTime) -> crate::delivery::engine::model::Comment {
+        comment(
+            "c-bot",
+            person("axle-engine[bot]", true),
+            &format!("@codex review\n\n{REQUEST_MARKER}"),
+            at,
+        )
+    }
+
+    #[test]
+    fn review_round_tells_the_owner_when_the_bot_request_lapses() {
+        let c = ctx(TaskStatus::Claimed);
+        let asked = datetime!(2026-12-09 11:50 UTC);
+        let mut s = due();
+        s.conversation.comments.push(bot_request(asked));
+        let here = mark(json!({ "requested_head": HEAD }));
+        // Pending until the timeout.
+        assert!(
+            rule(&s, std::slice::from_ref(&here), &c, NOW)
+                .reason()
+                .contains("is pending")
+        );
+        let later = asked + time::Duration::minutes(31);
+        let a = act(rule(&s, std::slice::from_ref(&here), &c, later));
+        assert_eq!(
+            a.kind,
+            ActionKind::NoteReviewWanted {
+                round: 2,
+                ignored_at: Some(asked)
+            }
+        );
+        assert_eq!(
+            a.idempotency_key,
+            "review_round:github.com/acme/web#7@bbbbbbbb2:note_review_wanted"
+        );
+        assert!(a.reason.starts_with(
+            "Codex did not answer Axle's request at 2026-12-09T11:50:00Z in 30m (it answers \
+             only requests from people): tell the owner to ask for round 2 on head bbbbbbb"
+        ));
+        // Later passes decide the same note (one key per head), never another request.
+        let much_later = later + time::Duration::hours(3);
+        let again = act(rule(&s, std::slice::from_ref(&here), &c, much_later));
+        assert_eq!(again.idempotency_key, a.idempotency_key);
+        assert!(!matches!(again.kind, ActionKind::RequestReview { .. }));
+        // A timed mark for this head without the comment is Axle's (a bot's) request too.
+        let timed = mark(json!({ "requested_head": HEAD, "at": "2026-12-09T11:50:00Z" }));
+        assert!(matches!(
+            act(rule(&due(), &[timed], &c, later)).kind,
+            ActionKind::NoteReviewWanted {
+                ignored_at: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn review_round_reasks_when_a_persons_request_lapses() {
+        let c = ctx(TaskStatus::Claimed);
+        let asked = datetime!(2026-12-09 11:50 UTC);
+        let later = asked + time::Duration::minutes(31);
+        let here = mark(json!({ "requested_head": HEAD }));
+        // The owner asked after Axle's request (or Axle's credential is a person's token):
+        // a person's request that lapsed is asked again, as before.
+        let mut s = due();
+        s.conversation
+            .comments
+            .push(bot_request(asked - time::Duration::minutes(40)));
+        s.conversation
+            .comments
+            .push(comment("c1", person("octo", false), "@codex review", asked));
+        let a = act(rule(&s, std::slice::from_ref(&here), &c, later));
+        assert!(matches!(a.kind, ActionKind::RequestReview { round: 2, .. }));
+        assert!(
+            a.idempotency_key
+                .ends_with(&format!(":after:{}", asked.unix_timestamp()))
+        );
+        let mut s = due();
+        s.conversation.comments.push(comment(
+            "c2",
+            person("octo", false),
+            &format!("@codex review\n\n{REQUEST_MARKER}"),
+            asked,
+        ));
+        let timed = mark(json!({ "requested_head": HEAD, "at": "2026-12-09T11:50:30Z" }));
+        assert!(matches!(
+            act(rule(&s, &[here, timed], &c, later)).kind,
+            ActionKind::RequestReview { .. }
+        ));
+    }
+
+    #[test]
+    fn review_round_stops_once_a_round_answers_the_note() {
+        let c = ctx(TaskStatus::Claimed);
+        let asked = datetime!(2026-12-09 11:50 UTC);
+        let mut s = due();
+        s.conversation.comments.push(bot_request(asked));
+        // The owner asked after the note and Codex reviewed the head.
+        s.reviews.items.push(review(
+            codex(),
+            HEAD,
+            Some(1),
+            asked + time::Duration::hours(1),
+        ));
+        let here = mark(json!({ "requested_head": HEAD }));
+        assert_eq!(
+            rule(&s, &[here], &c, asked + time::Duration::hours(2)).reason(),
+            "Codex reviewed head bbbbbbb"
+        );
+    }
+
+    #[test]
+    fn review_round_asks_for_a_new_head_before_telling_the_owner() {
+        let c = ctx(TaskStatus::Claimed);
+        let asked = datetime!(2026-12-09 11:50 UTC);
+        // Axle's request was for an earlier head (its mark names that head); the owner was
+        // told there. On the new head Axle asks once first.
+        let mut s = due();
+        s.conversation.comments.push(bot_request(asked));
+        let old = mark(json!({ "requested_head": "ccccccc3" }));
+        let later = asked + time::Duration::hours(1);
+        let a = act(rule(&s, &[old], &c, later));
+        assert!(matches!(a.kind, ActionKind::RequestReview { round: 2, .. }));
+        // That request lapses too: now the owner is told, once for this head.
+        let asked2 = later + time::Duration::minutes(1);
+        s.conversation.comments.push(bot_request(asked2));
+        let here = mark(json!({ "requested_head": HEAD }));
+        let a = act(rule(&s, &[here], &c, asked2 + time::Duration::minutes(31)));
+        assert_eq!(
+            a.kind,
+            ActionKind::NoteReviewWanted {
+                round: 2,
+                ignored_at: Some(asked2)
+            }
         );
     }
 }

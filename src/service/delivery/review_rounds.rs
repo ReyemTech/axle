@@ -236,9 +236,11 @@ impl DeliveryService {
         Ok(CapNote::Marked)
     }
 
-    /// Review round `rounds` is due on `head` of `task`'s PR `pr`, and Axle has no write token
-    /// to ask for it: tells the owner's agent to post `@codex review` itself (a note in the
-    /// thread and a wake), once per head. Whether it was told now.
+    /// Review round `rounds` is due on `head` of `task`'s PR `pr`, and Axle cannot ask for it
+    /// itself: tells the owner's agent to post `@codex review` (a note in the thread and a
+    /// wake), once per head. Axle has no write token, or (`ignored_at`) Codex left Axle's own
+    /// request at that time unanswered: it answers only requests from people, not from a bot
+    /// account such as Axle's GitHub App. Whether it was told now.
     pub async fn review_round_wanted(
         &self,
         task: &Task,
@@ -246,20 +248,33 @@ impl DeliveryService {
         head: &str,
         rounds: i64,
         max: i64,
+        ignored_at: Option<time::OffsetDateTime>,
     ) -> Result<bool, DeliveryError> {
         let Some(number) = pr.number else {
             return Ok(false);
         };
         let short = &head[..head.len().min(7)];
         let at = super::auto_complete::place(pr);
+        let why = match ignored_at {
+            Some(t) => format!(
+                "Axle asked Codex for it at {}, and Codex did not answer: it answers \
+                 `@codex review` only from people, not from a bot account such as Axle's \
+                 GitHub App. Axle will not ask again on this head, so",
+                t.format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_else(|_| t.to_string())
+            ),
+            None => "Axle has no write credential (a GitHub App or AXL_GITHUB_MERGE_TOKEN) to \
+                     ask for it, so"
+                .to_string(),
+        };
         let note = self.system_note(
             task,
             format!("Review round needed on PR #{number}{at}"),
             format!(
                 "Review round needed on PR #{number}{at} ({}): Codex's last round had findings, \
                  they are resolved, and the head `{short}` has not been reviewed (round {rounds} \
-                 of {max}). Axle has no write credential (a GitHub App or AXL_GITHUB_MERGE_TOKEN) to ask for it, so \
-                 comment `@codex review` on the PR yourself, once.",
+                 of {max}). {why} comment `@codex review` on the PR yourself (as the owner, \
+                 not as a bot), once.",
                 pr.url
             ),
             true,

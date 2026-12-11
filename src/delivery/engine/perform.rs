@@ -206,8 +206,8 @@ impl ServicePerformer {
                 d.engine_request_review(client, task, pr, head, *round, again)
                     .await?
             }
-            ActionKind::NoteReviewWanted { round } => {
-                d.engine_review_wanted(task, pr, head, *round, t.review_max_rounds)
+            ActionKind::NoteReviewWanted { round, ignored_at } => {
+                d.engine_review_wanted(task, pr, head, *round, t.review_max_rounds, *ignored_at)
                     .await?
             }
             ActionKind::NoteReviewCap { rounds, max } => {

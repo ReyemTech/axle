@@ -768,18 +768,24 @@ rules; the server counts and shows what they act on.
   after Codex's last round), and the PR has fewer than `review.max_rounds` rounds. The head
   is claimed in the database before the comment goes out, so a lost race posts nothing; a
   post GitHub refuses gives the claim back for a later pass. After a clean round nothing
-  is requested. A request Codex has not answered after 30 minutes lapses, and the engine
-  asks again and says why. The state comes from the engine's snapshot of the PR.
+  is requested. A request Codex has not answered after 30 minutes lapses. A lapsed
+  request from a person is asked again, and the engine says why. Codex answers
+  `@codex review` only from people, not from a bot account such as Axle's GitHub App
+  (`axle-engine[bot]`): when the lapsed request is Axle's own for this head, the engine does
+  not post it again but tells the owner's agent to ask (the "Review round needed" note
+  below, once per head, naming the unanswered request). A new head gets Axle's own request
+  first. The state comes from the engine's snapshot of the PR.
 - **Rebase-only pushes.** Each head's changed files (already read for
   [file reservations](mcp-tools.md#file-reservations)) are hashed with their hunk headers left out. A head
   whose hash equals the last reviewed head's carries that review forward: nothing is
   requested, and the head counts as reviewed for auto-complete. A head with a file GitHub
   sends no patch for (binary, too large, cut at GitHub's limits, or a rename), or with more files than Axle reads, has no hash
   and always gets its round.
-- **No write token.** Without `AXL_GITHUB_MERGE_TOKEN` nothing is posted: the owner's agent
-  gets a high-importance note "Review round needed on PR #12" and a wake asking it to
-  comment `@codex review` itself (once per head), and **Needs you** shows "Review round
-  needed" until Codex reviews the head. The Projects page says so under each project that
+- **No write token, or Codex ignored Axle.** Without `AXL_GITHUB_MERGE_TOKEN` nothing is
+  posted, and after Codex left Axle's request for the head unanswered nothing is posted
+  again: the owner's agent gets a high-importance note "Review round needed on PR #12" and
+  a wake asking it to comment `@codex review` itself, as the owner (once per head), and
+  **Needs you** shows "Review round needed" until Codex reviews the head. The Projects page says so under each project that
   uses GitHub ("Review rounds not requested"). The engine writes only with the merge
   token, never with `AXL_GITHUB_TOKEN`, so a read-only `AXL_GITHUB_TOKEN` is enough.
 - **The cap.** When a round would be due at `review.max_rounds` rounds, Axle stops and
