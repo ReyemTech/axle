@@ -2,7 +2,7 @@
 {# Snooze (a small menu) and Dismiss for one Needs you card. Needs `n`, `token` and `back`. Reply has no Dismiss: its Archive is the inbox's. #}
 <details class="need-snooze">
   <summary class="button-like" title="Hide it until then, or until its situation changes">Snooze</summary>
-  <form class="need-snooze-menu" method="post" action="/ui/needs/hide">
+  <form class="need-snooze-menu" method="post" action="/ui/needs/hide" hx-post="/ui/needs/hide" hx-target="closest [data-need]" hx-swap="delete">
     {% call ui::csrf(token) %}{% endcall %}
     <input type="hidden" name="back" value="{{ back }}">
     <input type="hidden" name="key" value="{{ n.key }}">
@@ -12,7 +12,7 @@
   </form>
 </details>
 {% if n.need.key() != "reply" %}
-<form method="post" action="/ui/needs/hide">
+<form method="post" action="/ui/needs/hide" hx-post="/ui/needs/hide" hx-target="closest [data-need]" hx-swap="delete">
   {% call ui::csrf(token) %}{% endcall %}
   <input type="hidden" name="back" value="{{ back }}">
   <input type="hidden" name="key" value="{{ n.key }}">

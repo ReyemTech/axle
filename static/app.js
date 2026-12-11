@@ -207,18 +207,20 @@
         : btn.getAttribute("data-label");
     });
   }
+  // Capture phase: this runs before htmx reads the form (boosted forms post through htmx).
   document.addEventListener("submit", function (e) {
     var form = e.target;
     if (!(form instanceof HTMLFormElement) || !form.hasAttribute("data-bulk-ack")) return;
     var shown = visibleAckInputs(form);
     if (shown.length === 0) {
       e.preventDefault();
+      e.stopPropagation();
       return;
     }
     form.querySelectorAll("input[data-ack-for]").forEach(function (i) {
       i.disabled = shown.indexOf(i) < 0;
     });
-  });
+  }, true);
   document.addEventListener("input", function (e) {
     if (e.target && e.target.id === "search") {
       applySearch();
@@ -374,7 +376,10 @@
       // Not stored: it stays as it is on this page until it reloads.
     }
   }, true);
-  restoreStrip();
+  // After htmx has processed the page, so opening the strip loads its rows (toggle once).
+  document.addEventListener("htmx:load", function (e) {
+    if (e.target === document.body) restoreStrip();
+  });
 
   // The strip's "(N snoozed)" links to /ui/needs#snoozed: open its collapsed lists there.
   function openSnoozed() {
@@ -462,11 +467,41 @@
   document.addEventListener("htmx:afterSwap", afterSwap);
   document.addEventListener("htmx:oobAfterSwap", afterSwap);
 
-  // Destructive forms ask first (`data-confirm` holds the question).
+  // Destructive forms ask first (`data-confirm` holds the question). Capture phase, so a
+  // refusal also stops htmx's boosted submit.
   document.addEventListener("submit", function (e) {
     var f = e.target;
     var question = f && f.getAttribute && f.getAttribute("data-confirm");
-    if (question && !window.confirm(question)) e.preventDefault();
+    if (question && !window.confirm(question)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
+  // Boosted navigation swaps only <main>; the kept top bar marks the new page's tab.
+  function markCurrentTab() {
+    var main = document.getElementById("main");
+    if (!main) return;
+    var href = main.getAttribute("data-nav-current") || "";
+    document.querySelectorAll("nav.tabs a").forEach(function (a) {
+      if (href && a.getAttribute("href") === href) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    });
+  }
+  document.addEventListener("htmx:afterSettle", function (e) {
+    if (e.target && e.target.id === "main") markCurrentTab();
+    if (e.target === document.body) markCurrentTab();
+  });
+
+  // A pushed region (the Needs you strip) waits while something is being written in it,
+  // like a re-fetch does; it catches up once the draft is gone.
+  document.addEventListener("htmx:sseBeforeMessage", function (e) {
+    var region = e.target;
+    if (!region || !region.matches || !region.matches("[data-keep-drafts]")) return;
+    if (hasDraft(region)) {
+      region.dataset.stale = "1";
+      e.preventDefault();
+    }
   });
 
   // The board's Key closes on a click outside it or on Escape.

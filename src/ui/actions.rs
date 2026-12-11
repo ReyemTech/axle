@@ -916,14 +916,31 @@ fn ack_back(back: &str) -> &str {
 
 /// `POST /ui/tasks/{id}/ack`: marks one finished task as seen. An unknown or not-done id is
 /// a no-op.
+///
+/// With htmx (the board's Ack button) the card goes in place: the button's form is
+/// removed and the card with it, out of band.
 pub async fn ack_task(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
     Form(form): Form<AckForm>,
 ) -> UiResult<Response> {
-    let id = task_id(&id)?;
-    state.tasks.ack_done(&[id]).await.map_err(task_error)?;
-    Ok(see_other(ack_back(&form.back)))
+    let item = super::transport::is_item_request(&headers);
+    let done = async {
+        let id = task_id(&id)?;
+        state.tasks.ack_done(&[id]).await.map_err(task_error)?;
+        Ok::<_, UiError>(id)
+    }
+    .await;
+    let body = done
+        .as_ref()
+        .map(|id| format!(r#"<div id="task-{id}" hx-swap-oob="delete"></div>"#))
+        .unwrap_or_default();
+    super::transport::answer_item(
+        item,
+        done.map(|_| see_other(ack_back(&form.back))),
+        body,
+    )
 }
 
 /// `POST /ui/done/ack` (`csrf`, `back`, repeated `id`): marks exactly the listed finished
@@ -1039,9 +1056,16 @@ pub struct DismissForm {
 /// to the page that showed it.
 pub async fn dismiss(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
     Form(form): Form<DismissForm>,
 ) -> UiResult<Response> {
+    let item = super::transport::is_item_request(&headers);
+    let done = dismiss_one(&state, &id, &form).await;
+    super::transport::answer_item(item, done, String::new())
+}
+
+async fn dismiss_one(state: &AppState, id: &str, form: &DismissForm) -> UiResult<Response> {
     let id: MessageId = id
         .parse()
         .map_err(|_| UiError::NotFound("No such message."))?;
@@ -1548,10 +1572,19 @@ pub struct HideForm {
 /// hidden until then, or until its situation changes. Reply has no Dismiss (its Archive is
 /// the inbox's). A card that changed since the page showed it is refused, so the human never
 /// hides a situation they did not see.
+///
+/// With htmx the card goes in place (its button's `hx-swap="delete"`).
 pub async fn needs_hide(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Form(form): Form<HideForm>,
 ) -> UiResult<Response> {
+    let item = super::transport::is_item_request(&headers);
+    let done = hide_one(&state, &form).await;
+    super::transport::answer_item(item, done, String::new())
+}
+
+async fn hide_one(state: &AppState, form: &HideForm) -> UiResult<Response> {
     use super::needs::{Need, local_minute, needs_you, snooze_until};
     let until = match form.hide_for.as_str() {
         "dismiss" => None,
@@ -1561,7 +1594,7 @@ pub async fn needs_hide(
         ),
     };
     let mut labels = super::views::Labels::load(&*state.store).await?;
-    let cards = needs_you(&state, &mut labels).await?;
+    let cards = needs_you(state, &mut labels).await?;
     let card = cards
         .iter()
         .find(|c| c.key == form.key)

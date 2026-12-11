@@ -1270,7 +1270,6 @@ struct BoardPage {
     columns_href: String,
     columns: Vec<ColumnView>,
     needs: Needs,
-    back: &'static str,
     /// Where the Done column's Ack forms return to: the board, with its project filter.
     ack_back: String,
     /// The viewer's card density, and the links that switch it.
@@ -2155,9 +2154,14 @@ pub async fn board(
         &projects,
     );
     let needs = Needs::load(&state, &mut labels).await?;
-    let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
+    let shell = if session.partial {
+        Shell::content_only(&session, Nav::Board)
+    } else {
+        let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
+        Shell::with_pulse(&session, Nav::Board, pulse)
+    };
     html(&BoardPage {
-        shell: Shell::with_pulse(&session, Nav::Board, pulse),
+        shell,
         project_picker,
         project_switcher_oob: false,
         projects,
@@ -2168,7 +2172,6 @@ pub async fn board(
         columns_href: with_query("/ui/board/columns", scope, &[]),
         columns,
         needs,
-        back: "/ui/board",
         ack_back: board_href(scope, &[]),
         compact,
         detailed_href: density_href("detailed"),
@@ -2298,7 +2301,6 @@ struct OverviewPage {
     counters: Counters,
     agents: Vec<AgentCard>,
     needs: Needs,
-    back: &'static str,
 }
 
 #[derive(Template)]
@@ -2495,13 +2497,17 @@ pub async fn overview(
     let (counters, agents) = overview_data(&state).await?;
     let mut labels = Labels::load(&*state.store).await?;
     let needs = Needs::load(&state, &mut labels).await?;
-    let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
+    let shell = if session.partial {
+        Shell::content_only(&session, Nav::Overview)
+    } else {
+        let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
+        Shell::with_pulse(&session, Nav::Overview, pulse)
+    };
     html(&OverviewPage {
-        shell: Shell::with_pulse(&session, Nav::Overview, pulse),
+        shell,
         counters,
         agents,
         needs,
-        back: "/ui/",
     })
 }
 
@@ -2578,9 +2584,9 @@ pub(super) async fn pulse_with(
 /// of band (`oob`), so the tab follows the same refresh.
 #[derive(Template)]
 #[template(path = "_pulse_live.html")]
-struct PulseFragment {
-    p: Pulse,
-    oob: bool,
+pub(super) struct PulseFragment {
+    pub(super) p: Pulse,
+    pub(super) oob: bool,
 }
 
 pub async fn pulse(State(state): State<AppState>) -> UiResult<Response> {

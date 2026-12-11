@@ -1,22 +1,24 @@
-{#- The top bar (TopBar, src/ui/components/shell.rs): the only place the bar's markup lives. -#}
+{#- The top bar (TopBar, src/ui/components/shell.rs): the only place the bar's markup lives.
+    Boosted navigation keeps it; its counts arrive as the live stream's `pulse` event. Pause
+    and Log out reload the page (they change the bar itself). -#}
 {% import "components/pulse.html" as pulse %}
 {% import "components/ui.html" as ui %}
 <header class="topbar" data-component="topbar">
   <a class="brand" href="/ui"><span class="brand-mark" aria-hidden="true"></span>axle</a>
-  <nav class="tabs" aria-label="Sections">
+  <nav class="tabs" aria-label="Sections" preload="mousedown">
     {% for item in self.items() %}<a href="{{ item.href }}"{% if self.current(item) %} aria-current="page"{% endif %}>{{ item.label }}{% if item.nav == Nav::Needs %}{% if let Some(p) = shell.pulse %} {% call pulse::tab_count(p, false) %}{% endcall %}{% endif %}{% endif %}</a>
     {% endfor %}
   </nav>
   <input id="search" class="search" type="search" placeholder="Filter this page  /" aria-label="Filter this page (press /)" autocomplete="off">
-  <div id="pulse" class="pulse" hx-get="/ui/pulse" hx-trigger="sse:overview delay:300ms, every 30s" hx-swap="innerHTML" aria-live="polite">
+  <div id="pulse" class="pulse" sse-swap="pulse" hx-swap="innerHTML" aria-live="polite">
 {% if let Some(p) = shell.pulse %}{% call pulse::counts(p) %}{% endcall %}{% endif %}
   </div>
   {% if let Some(token) = shell.csrf %}
-  {% if let Some(p) = shell.pulse %}<form class="wake-pause" method="post" action="/ui/settings/wake-pause">
+  {% if let Some(p) = shell.pulse %}<form class="wake-pause" method="post" hx-boost="false" action="/ui/settings/wake-pause">
     {% call ui::csrf(token) %}{% endcall %}
     {% if p.wake_paused %}<button type="submit" class="link">Resume wake-ups</button>{% else %}<input type="hidden" name="pause" value="on"><button type="submit" class="link">Pause wake-ups</button>{% endif %}
   </form>{% endif %}
-  {% if shell.logout %}<form class="logout" method="post" action="/ui/logout">
+  {% if shell.logout %}<form class="logout" method="post" hx-boost="false" action="/ui/logout">
     {% call ui::csrf(token) %}{% endcall %}
     <button type="submit" class="link">Log out</button>
   </form>{% endif %}

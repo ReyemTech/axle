@@ -104,12 +104,31 @@ pub struct Shell {
     pub(crate) notice: Option<&'static str>,
     pub(crate) pulse: Option<Pulse>,
     pub(crate) nav: Nav,
+    /// A boosted navigation: render `<title>` and `<main id="main">` only, no top bar and
+    /// no pulse (`crate::ui::transport`).
+    pub(crate) partial: bool,
 }
 
 impl Shell {
     /// The signed-in shell, with the pulse counts loaded for the top bar.
+    /// A boosted navigation skips the pulse: the bar it feeds is not re-rendered.
     pub async fn load(state: &AppState, session: &SessionCtx, nav: Nav) -> StoreResult<Self> {
+        if session.partial {
+            return Ok(Self::content_only(session, nav));
+        }
         Ok(Self::with_pulse(session, nav, pulse_counts(state).await?))
+    }
+
+    /// The content-only shell of a boosted navigation (`session.partial`).
+    pub fn content_only(session: &SessionCtx, nav: Nav) -> Self {
+        Self {
+            csrf: Some(session.csrf.clone()),
+            logout: session.logout,
+            notice: session.notice,
+            pulse: None,
+            nav,
+            partial: true,
+        }
     }
 
     /// The signed-in shell for a page that computed the pulse itself (it loaded Needs you
@@ -121,6 +140,7 @@ impl Shell {
             notice: session.notice,
             pulse: Some(pulse),
             nav,
+            partial: session.partial,
         }
     }
 
@@ -132,12 +152,21 @@ impl Shell {
             notice: None,
             pulse: None,
             nav: Nav::None,
+            partial: false,
         }
     }
 
     /// The owner's theme for `<html data-theme>`, when the pulse carries it.
     pub fn theme(&self) -> Option<&'static str> {
         self.pulse.as_ref().map(|p| p.theme)
+    }
+
+    /// The current tab's link, which a boosted navigation marks current in the kept bar.
+    pub fn nav_href(&self) -> &'static str {
+        NAV_ITEMS
+            .iter()
+            .find(|i| i.nav == self.nav)
+            .map_or("", |i| i.href)
     }
 
     /// The top bar, rendered by the layout.

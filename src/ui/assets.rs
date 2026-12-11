@@ -34,7 +34,7 @@ struct Asset {
     etag: String,
 }
 
-const FILES: [(&str, &str, &str); 4] = [
+const FILES: [(&str, &str, &str); 5] = [
     (
         "htmx.min.js",
         "text/javascript; charset=utf-8",
@@ -44,6 +44,11 @@ const FILES: [(&str, &str, &str); 4] = [
         "htmx-ext-sse.js",
         "text/javascript; charset=utf-8",
         include_str!("../../static/htmx-ext-sse.js"),
+    ),
+    (
+        "htmx-ext-preload.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../../static/htmx-ext-preload.js"),
     ),
     (
         "app.js",
