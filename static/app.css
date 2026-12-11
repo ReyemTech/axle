@@ -1567,3 +1567,8 @@ a.chip:hover { text-decoration: underline; }
 button.palette-item:hover, a.palette-item:hover, .palette-item:focus-visible { background: var(--surface-2); color: var(--text); outline-offset: -2px; }
 .palette-note { margin: 6px 0; }
 .palette-page .palette-item { max-width: 560px; }
+/* ConfirmDialog without script: the opener is hidden and a disclosure holds the confirm. */
+html:not(.js) [data-js-only] { display: none; }
+.confirm-fallback { display: inline-block; position: relative; }
+.confirm-fallback > summary { display: inline-flex; align-items: center; height: 28px; padding: 0 10px; cursor: pointer; list-style: none; border: 1px solid var(--rule-strong); border-radius: var(--radius); }
+.confirm-fallback-body { position: absolute; right: 0; z-index: 8; width: min(360px, calc(100vw - 32px)); margin-top: 4px; padding: 12px; color: var(--text); background: var(--card); border: 1px solid var(--rule-strong); border-radius: 6px; }

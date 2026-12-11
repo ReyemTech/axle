@@ -325,6 +325,27 @@ async fn wake_ups_toggle_states_its_state_and_requires_a_confirm() {
         page.body
             .contains("No agent is woken for new work until you resume")
     );
+    // Without script the opener is hidden (`data-js-only`) and a disclosure inside
+    // <noscript> carries the same confirm: the consequence, the CSRF token and the field.
+    let start = page
+        .body
+        .find(r#"<noscript><details class="confirm-fallback""#)
+        .expect("no-script confirm");
+    let end = start + page.body[start..].find("</noscript>").unwrap();
+    let fallback = &page.body[start..end];
+    assert!(
+        fallback.contains(r#"<summary class="secondary">Wake-ups: on</summary>"#),
+        "{fallback}"
+    );
+    assert!(fallback.contains("No agent is woken for new work until you resume"));
+    assert!(fallback.contains(r#"action="/ui/settings/wake-pause""#));
+    assert!(fallback.contains(r#"name="csrf""#));
+    assert!(fallback.contains(r#"name="pause" value="on""#));
+    assert!(fallback.contains("Pause wake-ups</button>"));
+    assert_eq!(
+        select_texts(&page, ".wake > button[data-js-only][data-dialog-open]").len(),
+        1
+    );
 
     let csrf = csrf_of(&page);
     let (res, _) = post_cookies(
@@ -397,4 +418,44 @@ async fn the_needs_page_follows_the_scope() {
     assert!(!refetch.body.contains("Web needs a key"), "{href}");
     let all = app.get("/ui/needs?project=", Some(&scoped)).await;
     assert!(all.body.contains("Infra needs a key") && all.body.contains("Web needs a key"));
+}
+
+#[tokio::test]
+async fn nav_flows_reload_when_their_session_was_renewed() {
+    // The palette's fetch and a boosted Search page start a fresh session after a restart:
+    // htmx reloads the page, so its scope and palette forms carry the new CSRF token. A
+    // scope change posted with the old session is not performed but sent back to retry.
+    let app = open_app(&[("AXL_UI_AUTH", "none")]).await;
+    let host = "127.0.0.1:7420";
+    for (path, boosted) in [("/ui/search/results?q=b", false), ("/ui/search", true)] {
+        let mut req = Request::get(path)
+            .header(header::HOST, host)
+            .header(header::COOKIE, "axl_ui_gone=stale")
+            .header("HX-Request", "true");
+        if boosted {
+            req = req.header("HX-Boosted", "true");
+        }
+        let res = app
+            .router
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.headers()["hx-refresh"], "true", "{path}");
+    }
+    let req = Request::post("/ui/scope")
+        .header(header::HOST, host)
+        .header(header::COOKIE, "axl_ui_gone=stale")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("csrf=old&project="))
+        .unwrap();
+    let res = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert!(
+        res.headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .all(|c| !c.to_str().unwrap().contains("_scope=")),
+        "nothing performed"
+    );
 }
