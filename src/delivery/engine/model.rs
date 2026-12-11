@@ -243,8 +243,15 @@ impl Reviews {
                 .iter_mut()
                 .find(|l| l.reviewer.login.eq_ignore_ascii_case(&r.reviewer.login))
             {
-                // Items come oldest first; a later item with the same time wins too.
-                Some(l) if r.submitted_at >= l.submitted_at => *l = r,
+                // Items come oldest first: by time when both have one, else the later item
+                // (the connection's order) wins.
+                Some(l)
+                    if r.submitted_at.is_none()
+                        || l.submitted_at.is_none()
+                        || r.submitted_at >= l.submitted_at =>
+                {
+                    *l = r
+                }
                 Some(_) => {}
                 None => latest.push(r),
             }

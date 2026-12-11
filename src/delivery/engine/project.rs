@@ -680,5 +680,20 @@ mod tests {
             .items
             .push(review("other", Verdict::Dismissed, 11));
         assert_eq!(review_state_of(&s), ReviewState::Approved);
+        // Without times, the forge's order (oldest first) decides.
+        let untimed = |v| Review {
+            submitted_at: None,
+            ..review("rev", v, 0)
+        };
+        s.reviews.items = vec![
+            untimed(Verdict::ChangesRequested),
+            untimed(Verdict::Approved),
+        ];
+        assert_eq!(review_state_of(&s), ReviewState::Approved);
+        s.reviews.items = vec![
+            review("rev", Verdict::Approved, 0),
+            untimed(Verdict::ChangesRequested),
+        ];
+        assert_eq!(review_state_of(&s), ReviewState::ChangesRequested);
     }
 }
