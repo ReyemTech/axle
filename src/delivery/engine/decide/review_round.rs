@@ -131,11 +131,15 @@ pub fn rule(
         })
         .filter(|c| ctx.reviewer.is_request(&c.body) && after_last(c.created_at))
         .collect();
-    // A timed mark is Axle's own request, made by its credential: a bot's, unless a person
-    // posted one of Axle's request comments (a merge token that is a person's).
-    let marked_by_bot = !requests
+    // A timed mark is Axle's own request, made by its credential, and is timed at Axle's
+    // newest request comment: its author is that comment's (a person's when the merge token
+    // is a person's), and a bot's when no such comment is in the snapshot. An older request
+    // made with a person's token does not decide it after Axle switched to its GitHub App.
+    let marked_by_bot = requests
         .iter()
-        .any(|c| c.body.contains(REQUEST_MARKER) && !c.author.as_ref().is_some_and(|a| a.bot));
+        .filter(|c| c.body.contains(REQUEST_MARKER))
+        .max_by_key(|c| c.created_at)
+        .is_none_or(|c| c.author.as_ref().is_some_and(|a| a.bot));
     let asked = requests
         .iter()
         .map(|c| (c.created_at, c.author.as_ref().is_some_and(|a| a.bot)))
@@ -648,6 +652,32 @@ pub(crate) mod tests {
             act(rule(&s, &[here, timed], &c, later)).kind,
             ActionKind::RequestReview { .. }
         ));
+    }
+
+    #[test]
+    fn review_round_takes_the_marks_author_from_its_own_request() {
+        // Axle asked with a person's token, then switched to its GitHub App and asked again
+        // for this head before any round. The backfilled mark is timed at the newest marker
+        // comment, the bot's: its lapse tells the owner, not another ignored bot request.
+        let c = ctx(TaskStatus::Claimed);
+        let asked = datetime!(2026-12-09 11:50 UTC);
+        let mut s = due();
+        s.conversation.comments.push(comment(
+            "c-pat",
+            person("octo", false),
+            &format!("@codex review\n\n{REQUEST_MARKER}"),
+            asked - time::Duration::minutes(40),
+        ));
+        s.conversation.comments.push(bot_request(asked));
+        let timed = mark(json!({ "requested_head": HEAD, "at": "2026-12-09T11:50:00Z" }));
+        let a = act(rule(&s, &[timed], &c, asked + time::Duration::minutes(31)));
+        assert_eq!(
+            a.kind,
+            ActionKind::NoteReviewWanted {
+                round: 2,
+                ignored_at: Some(asked)
+            }
+        );
     }
 
     #[test]
