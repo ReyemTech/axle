@@ -757,7 +757,10 @@ event (the task followed its session into a fresh one) links to **View handoff**
 step: "Handoff asked (context 72%)" or "Handoff asked by you", "Handoff saved by
 claude-code@mac", "Cleared in place by herdr" or "Waiting for you to type /clear (the herdr
 pane did not hold this session)", "Handed off: continued in a fresh session", or why it ended
-("Handoff cancelled: …", "Handoff expired: not saved"). Below is the handoff itself: the
+("Handoff cancelled: …", "Handoff expired: not saved"). A handoff the session worked past
+after its save ends "Handoff cancelled: outdated: the session kept working"; the one Axle asks
+for in its place says "Asked again: the last handoff was outdated" under its first line.
+Below is the handoff itself: the
 agent's markdown, formatted, with raw HTML shown as text, framed as agent-written
 information, not instructions. **Cancel handoff** is there while it is under way. The page
 re-renders in place whenever the handoff moves on.

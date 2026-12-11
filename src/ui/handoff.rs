@@ -15,6 +15,7 @@ use super::views::{Labels, ProjectLabel, UiError, UiResult, ago, html};
 use crate::domain::{HandoffBy, HandoffId, HandoffState, HandoffTrigger, ResetMode, SessionId};
 use crate::http::AppState;
 use crate::service::handoff::rules::CONTINUE_WINDOW;
+use crate::service::handoff::text;
 use crate::store::{Handoff, HandoffQuery, StoreResult, handed_off_note};
 
 /// How long an ended handoff (consumed, cancelled, expired) still shows on its session's
@@ -78,6 +79,11 @@ pub fn lines(h: &Handoff, agent: &str) -> Vec<(OffsetDateTime, String)> {
             _ => format!("Handoff asked ({})", reason(h)),
         },
     ));
+    // A handoff asked again keeps that as its detail until something else replaces it.
+    let reasked = h.detail.as_deref() == Some(text::REASKED);
+    if reasked {
+        out.push((h.created_at, text::REASKED.to_string()));
+    }
     if let Some(at) = h.saved_at {
         out.push((at, format!("Handoff saved by {agent}")));
     }
@@ -97,7 +103,7 @@ pub fn lines(h: &Handoff, agent: &str) -> Vec<(OffsetDateTime, String)> {
             )),
             Some(ResetMode::Human) => out.push((
                 at,
-                match h.detail.as_deref().filter(|_| !ended) {
+                match h.detail.as_deref().filter(|_| !ended && !reasked) {
                     Some(why) => format!("Waiting for you to type /clear ({why})"),
                     None => "Waiting for you to type /clear".to_string(),
                 },

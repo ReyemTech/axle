@@ -15,6 +15,7 @@ pg_scope_matrix!(
                 by: HandoffBy::Human,
                 task: Some(w.task.id),
                 context_percent: None,
+                detail: None,
                 now: T0,
             })
             .await

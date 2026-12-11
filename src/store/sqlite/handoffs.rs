@@ -134,8 +134,9 @@ impl SqliteStore {
         let row = sqlx::query(concat!(
             "INSERT INTO session_handoffs
                  (scope_id, id, project_id, agent_id, session_id, trigger, requested_by,
-                  task_id, state, context_percent, compose_count, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'requested', ?9, 0, ?10, ?11)
+                  task_id, state, context_percent, compose_count, detail, created_at,
+                  updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'requested', ?9, 0, ?10, ?11, ?12)
              ON CONFLICT DO NOTHING
              RETURNING ",
             cols!()
@@ -149,6 +150,7 @@ impl SqliteStore {
         .bind(h.by.as_str())
         .bind(h.task.map(|t| t.to_string()))
         .bind(h.context_percent)
+        .bind(h.detail.as_deref())
         .bind(&now)
         .bind(&now)
         .fetch_optional(&mut *tx)

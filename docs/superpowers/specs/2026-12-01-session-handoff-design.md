@@ -166,6 +166,7 @@ whose heartbeat continued. Consequences for the design:
                                                                   ▼
                                                               consumed ──▶ continue wake (or chain route)
  composing ── 20 min without save ──▶ requested again once, then expired
+ saved / awaiting_clear ── the session kept working ──▶ cancelled ("outdated"), asked again once
 ```
 
 ### 1. Request
@@ -248,6 +249,23 @@ PreCompact on the session cancels any handoff not yet `saved` (`superseded by co
 a `saved` one whose reset has not started is cancelled too (the compacted session continues
 with today's resume block; the body stays readable).
 
+**Outdated.** A `saved` or `awaiting_clear` handoff describes the session as it was at the
+save. If the session keeps working after it (the human types a prompt instead of `/clear`, or
+an autonomy or other wake runs a turn), the body is out of date and must not be injected.
+It is outdated (`rules::outdated`) when the session entered a busy turn after `saved_at` (the
+turn state's time is stamped by the server only when the state flips) or when a wake other
+than the handoff's own compose and continue prompts was sent to the session since. The save
+itself stamps the session busy when the store still has it idle: the tool call proves a turn
+is running, so a late busy report of that same turn is not a new turn. The check runs on
+every busy report, in the ticker before a saved handoff is reset, and at SessionStart before
+consuming; a `resetting` handoff is never judged (its clear is under way). An outdated
+handoff is cancelled ("Outdated: the session kept working", guarded on `saved` /
+`awaiting_clear`, so a racing consume and cancel have one winner) and asked again once, as a
+new handoff with the detail "Asked again: the last handoff was outdated": a human request
+always, a context one while the latest reading is still at or over the threshold, a
+task-done one while the task-done rule still asks. Not again when the handoff before it was
+outdated too, and not at SessionStart (the session was just cleared).
+
 ### 5. Reset
 
 When a `saved` handoff's session reaches a safe point (`WakeService::on_turn_report` →
@@ -288,7 +306,9 @@ re-keying), the hook's `POST /v1/resume` (now called for `startup` too when a lo
 *Controller's call*) carries `harness_session_id` (hashed) and the locator. The server:
 
 1. finds the live handoff in `saved`, `resetting` or `awaiting_clear` for the session the hook
-   named; failing that, the **re-key match**: same agent, same host, same harness pid (or,
+   named (one that is still `requested` or `composing` is cancelled on a `clear` or `startup`,
+   "Cleared before the handoff was saved"; one the session worked past since its save is
+   cancelled as outdated and nothing is injected, see "Safe point"); failing that, the **re-key match**: same agent, same host, same harness pid (or,
    for `startup`, the same pane id), handoff in `resetting` or `awaiting_clear`, saved within
    `REKEY_WINDOW = 30 min`, from a different session;
 2. if the match is another session, **re-keys** it (below);
@@ -540,6 +560,8 @@ Routes: `POST /ui/sessions/{id}/handoff`, `POST /ui/handoffs/{id}/cancel`, `GET
 | Server down at the Stop | Hook fails open; no compose; next Stop tries again. |
 | Handoff requested, session never idles | Waits. Auto-compaction is the fallback. Expiry only for `composing`. |
 | Human closes the pane | Presence lapses; the ticker cancels live handoffs of dead sessions ("session ended"). |
+| Session keeps working after save (the human prompts instead of `/clear`, an autonomy wake) | The handoff is outdated: cancelled ("Outdated: the session kept working") before it can be injected, and asked again once while its trigger still holds. A `/clear` after the session worked loads nothing. |
+| Human clears before the save | The `requested` / `composing` handoff is cancelled ("Cleared before the handoff was saved"). |
 
 ## Security and framing
 

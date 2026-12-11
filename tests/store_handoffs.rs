@@ -110,6 +110,7 @@ impl Env {
                 by: HandoffBy::Axle,
                 task: None,
                 context_percent: Some(72.0),
+                detail: None,
                 now: self.now(),
             })
             .await
@@ -1534,3 +1535,40 @@ store_matrix!(retarget_consumed_only, |store: Arc<dyn Store>| async move {
     let read = env.store.get_handoff(h.id).await.unwrap().unwrap();
     assert_eq!(read.to_session_id, Some(b.session.id));
 });
+
+store_matrix!(
+    create_keeps_its_detail,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session("mac").await;
+        let h = env
+            .store
+            .create_handoff(&NewHandoff {
+                session: a.session.id,
+                agent: a.agent.id,
+                project: project_of(&a),
+                trigger: HandoffTrigger::Human,
+                by: HandoffBy::Human,
+                task: None,
+                context_percent: None,
+                detail: Some("Asked again: the last handoff was outdated".into()),
+                now: env.now(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let want = Some("Asked again: the last handoff was outdated");
+        assert_eq!(h.detail.as_deref(), want);
+        let read = env.store.get_handoff(h.id).await.unwrap().unwrap();
+        assert_eq!(read.detail.as_deref(), want);
+        // A move that sets no detail keeps it.
+        let saved = env.save(&h).await;
+        assert_eq!(saved.detail.as_deref(), want);
+        // Without one, none is stored.
+        let b = env.session("mac").await;
+        assert_eq!(
+            env.request(&b, HandoffTrigger::Human).await.unwrap().detail,
+            None
+        );
+    }
+);

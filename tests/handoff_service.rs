@@ -1128,6 +1128,7 @@ store_matrix!(task_done_nothing_held_no_continue, |store: Arc<
             by: HandoffBy::Axle,
             task: None,
             context_percent: None,
+            detail: None,
             now: env.now(),
         })
         .await
@@ -2154,3 +2155,386 @@ store_matrix!(
         }
     }
 );
+
+// ---------------------------------------------------------------- outdated handoffs
+
+/// Logs a sent wake of `trigger` to `s` now (a wake the session received).
+async fn woken(env: &Env, s: &Resolved, trigger: WakeTrigger) {
+    env.store()
+        .insert_wake_attempt(&axle::domain::WakeAttempt {
+            id: uuid::Uuid::now_v7(),
+            kind: WakeKind::Wake,
+            trigger,
+            task_id: None,
+            session_id: Some(s.session.id),
+            from_agent_id: None,
+            runner_id: None,
+            run_id: None,
+            outcome: WakeOutcome::Sent,
+            detail: None,
+            pr_url: None,
+            at: env.now(),
+        })
+        .await
+        .unwrap();
+}
+
+/// The session's live handoff, if any.
+async fn live(env: &Env, s: &Resolved) -> Option<Handoff> {
+    env.store().live_handoff(s.session.id).await.unwrap()
+}
+
+/// `s`'s saved handoff moved to awaiting the clear: its save turn ended, the ticker ran.
+async fn awaiting(env: &Env, s: &Resolved) -> Handoff {
+    env.busy(s).await;
+    let h = env.saved(s).await;
+    env.idle(s).await;
+    env.state.handoff.tick().await.unwrap();
+    let h = env.get(&h).await;
+    assert_eq!(h.state, HandoffState::AwaitingClear);
+    h
+}
+
+async fn clear(env: &Env, s: &Resolved) -> Option<Handoff> {
+    env.state
+        .handoff
+        .on_session_start(
+            s,
+            &StartReport {
+                source: Some("clear"),
+                ..StartReport::default()
+            },
+        )
+        .await
+        .unwrap()
+}
+
+store_matrix!(new_turn_after_save_cancels_and_asks_again, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session().await;
+    env.busy(&a).await;
+    let h = env.saved(&a).await;
+    // The save turn ends; the session then starts another turn.
+    env.idle(&a).await;
+    env.advance(Duration::seconds(1));
+    env.busy(&a).await;
+    let h = env.get(&h).await;
+    assert_eq!(h.state, HandoffState::Cancelled);
+    assert_eq!(h.detail.as_deref(), Some(text::OUTDATED));
+    let again = live(&env, &a).await.expect("asked again");
+    assert_ne!(again.id, h.id);
+    assert_eq!(again.state, HandoffState::Requested);
+    assert_eq!(again.trigger, HandoffTrigger::Human);
+    assert_eq!(again.requested_by, HandoffBy::Human);
+    assert_eq!(again.detail.as_deref(), Some(text::REASKED));
+});
+
+store_matrix!(the_save_turn_alone_is_not_outdated, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session().await;
+    env.busy(&a).await;
+    let h = env.saved(&a).await;
+    // More busy reports of the same turn (a tool call after the save).
+    env.advance(Duration::seconds(1));
+    env.busy(&a).await;
+    assert_eq!(env.get(&h).await.state, HandoffState::Saved);
+    env.idle(&a).await;
+    env.state.handoff.tick().await.unwrap();
+    assert_eq!(env.get(&h).await.state, HandoffState::AwaitingClear);
+    assert_eq!(clear(&env, &a).await.unwrap().id, h.id);
+});
+
+store_matrix!(
+    a_lost_busy_report_arriving_late_is_not_a_new_turn,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session().await;
+        // Idle as far as the store knows: the busy report of the saving turn is lost.
+        env.idle(&a).await;
+        let h = env.saved(&a).await;
+        let s = env
+            .store()
+            .get_session(a.session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            s.turn_state,
+            TurnState::Busy,
+            "the save stamps the turn busy"
+        );
+        env.advance(Duration::seconds(2));
+        env.busy(&a).await;
+        assert_eq!(env.get(&h).await.state, HandoffState::Saved);
+        env.idle(&a).await;
+        env.state.handoff.tick().await.unwrap();
+        assert_eq!(env.get(&h).await.state, HandoffState::AwaitingClear);
+    }
+);
+
+store_matrix!(
+    woken_after_save_then_cleared_injects_nothing,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session().await;
+        let h = awaiting(&env, &a).await;
+        // Autonomy woke it; the turn ran and ended before the human typed /clear.
+        env.advance(Duration::seconds(1));
+        woken(&env, &a, WakeTrigger::AutonomyResume).await;
+        assert!(
+            clear(&env, &a).await.is_none(),
+            "an outdated body is not injected"
+        );
+        let h = env.get(&h).await;
+        assert_eq!(h.state, HandoffState::Cancelled);
+        assert_eq!(h.detail.as_deref(), Some(text::OUTDATED));
+        assert!(
+            live(&env, &a).await.is_none(),
+            "not asked of a cleared session"
+        );
+    }
+);
+
+store_matrix!(handoff_wakes_do_not_make_it_outdated, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session().await;
+    let h = awaiting(&env, &a).await;
+    env.advance(Duration::seconds(1));
+    woken(&env, &a, WakeTrigger::HandoffCompose).await;
+    woken(&env, &a, WakeTrigger::HandoffContinue).await;
+    assert_eq!(clear(&env, &a).await.unwrap().id, h.id);
+});
+
+store_matrix!(
+    resetting_is_never_judged,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session().await;
+        env.pane(&a, PaneDriver::Herdr, true).await;
+        env.busy(&a).await;
+        let h = env.saved(&a).await;
+        env.idle(&a).await;
+        env.state.handoff.tick().await.unwrap();
+        assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+        env.advance(Duration::seconds(1));
+        woken(&env, &a, WakeTrigger::AutonomyResume).await;
+        env.busy(&a).await;
+        env.state.handoff.tick().await.unwrap();
+        assert_eq!(env.get(&h).await.state, HandoffState::Resetting);
+        assert_eq!(clear(&env, &a).await.unwrap().id, h.id);
+    }
+);
+
+store_matrix!(
+    a_second_outdated_handoff_is_not_asked_again,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let a = env.session().await;
+        env.busy(&a).await;
+        env.saved(&a).await;
+        env.idle(&a).await;
+        env.advance(Duration::seconds(1));
+        env.busy(&a).await;
+        assert!(live(&env, &a).await.is_some(), "asked again");
+        let (again, _) = env
+            .state
+            .handoff
+            .save(a.session.id, "## Goal\nShip it, again")
+            .await
+            .unwrap()
+            .unwrap();
+        env.idle(&a).await;
+        env.advance(Duration::seconds(1));
+        env.busy(&a).await;
+        let again = env.get(&again).await;
+        assert_eq!(again.state, HandoffState::Cancelled);
+        assert_eq!(again.detail.as_deref(), Some(text::OUTDATED));
+        assert!(live(&env, &a).await.is_none(), "only once");
+    }
+);
+
+store_matrix!(
+    context_handoff_asked_again_only_while_still_full,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.setting("handoff.enabled", serde_json::json!(true))
+            .await;
+        // Still full: asked again.
+        let a = env.session().await;
+        env.busy(&a).await;
+        env.stop_at(&a, 80.0).await;
+        let h = live(&env, &a).await.expect("context handoff");
+        assert_eq!(h.trigger, HandoffTrigger::Context);
+        env.state
+            .handoff
+            .save(a.session.id, "## Goal")
+            .await
+            .unwrap()
+            .unwrap();
+        env.idle(&a).await;
+        env.advance(Duration::seconds(1));
+        env.busy(&a).await;
+        assert_eq!(env.get(&h).await.state, HandoffState::Cancelled);
+        let again = live(&env, &a).await.expect("asked again");
+        assert_eq!(again.trigger, HandoffTrigger::Context);
+        // Compacted below the threshold since: not asked again.
+        let b = env.session().await;
+        env.busy(&b).await;
+        env.stop_at(&b, 80.0).await;
+        let h = live(&env, &b).await.expect("context handoff");
+        env.state
+            .handoff
+            .save(b.session.id, "## Goal")
+            .await
+            .unwrap()
+            .unwrap();
+        env.stop_at(&b, 30.0).await;
+        env.idle(&b).await;
+        env.advance(Duration::seconds(1));
+        env.busy(&b).await;
+        assert_eq!(env.get(&h).await.state, HandoffState::Cancelled);
+        assert!(live(&env, &b).await.is_none());
+    }
+);
+
+store_matrix!(
+    task_done_handoff_asked_again_only_while_due,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        env.setting("handoff.enabled", serde_json::json!(true))
+            .await;
+        env.setting("handoff.on_task_done", serde_json::json!(true))
+            .await;
+        for holds_another in [false, true] {
+            let a = env.session().await;
+            env.pane(&a, PaneDriver::Herdr, true).await;
+            env.busy(&a).await;
+            deliver_events(&mut env).await;
+            finished(&env, &a).await;
+            deliver_events(&mut env).await;
+            let h = live(&env, &a).await.expect("task-done handoff");
+            assert_eq!(h.trigger, HandoffTrigger::TaskDone);
+            env.state
+                .handoff
+                .save(a.session.id, "## Goal")
+                .await
+                .unwrap()
+                .unwrap();
+            if holds_another {
+                env.claimed(&a).await;
+            }
+            deliver_events(&mut env).await;
+            env.advance(Duration::seconds(1));
+            woken(&env, &a, WakeTrigger::AutonomyChain).await;
+            env.busy(&a).await;
+            assert_eq!(env.get(&h).await.state, HandoffState::Cancelled);
+            let again = live(&env, &a).await;
+            assert_eq!(
+                again.is_some(),
+                !holds_another,
+                "holds another: {holds_another}"
+            );
+            if let Some(again) = again {
+                assert_eq!(again.trigger, HandoffTrigger::TaskDone);
+                assert_eq!(again.task_id, h.task_id);
+            }
+        }
+    }
+);
+
+store_matrix!(the_ticker_cancels_an_outdated_handoff, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session().await;
+    let h = awaiting(&env, &a).await;
+    env.advance(Duration::seconds(1));
+    woken(&env, &a, WakeTrigger::DirectMessage).await;
+    env.beat(&a).await;
+    env.state.handoff.tick().await.unwrap();
+    let h = env.get(&h).await;
+    assert_eq!(h.state, HandoffState::Cancelled);
+    assert_eq!(h.detail.as_deref(), Some(text::OUTDATED));
+    let again = live(&env, &a).await.expect("asked again");
+    assert_eq!(again.detail.as_deref(), Some(text::REASKED));
+});
+
+store_matrix!(cancel_and_consume_have_one_winner, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    // Consumed first: the outdated check finds nothing to cancel.
+    let a = env.session().await;
+    let h = awaiting(&env, &a).await;
+    assert_eq!(clear(&env, &a).await.unwrap().id, h.id);
+    env.advance(Duration::seconds(1));
+    woken(&env, &a, WakeTrigger::AutonomyResume).await;
+    env.busy(&a).await;
+    env.state.handoff.tick().await.unwrap();
+    assert_eq!(env.get(&h).await.state, HandoffState::Consumed);
+    // Cancelled first: the consume finds nothing to take.
+    let b = env.session().await;
+    let h = awaiting(&env, &b).await;
+    env.advance(Duration::seconds(1));
+    woken(&env, &b, WakeTrigger::AutonomyResume).await;
+    env.beat(&b).await;
+    env.state.handoff.tick().await.unwrap();
+    assert_eq!(env.get(&h).await.state, HandoffState::Cancelled);
+    assert!(
+        env.store()
+            .consume_handoff(h.id, b.session.id, env.now())
+            .await
+            .unwrap()
+            .is_none()
+    );
+});
+
+store_matrix!(clear_before_save_cancels_the_request, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let a = env.session().await;
+    let requested = env.human(&a).await.unwrap();
+    assert_eq!(requested.state, HandoffState::Requested);
+    assert!(clear(&env, &a).await.is_none());
+    let requested = env.get(&requested).await;
+    assert_eq!(requested.state, HandoffState::Cancelled);
+    assert_eq!(requested.detail.as_deref(), Some(text::CLEARED_UNSAVED));
+    // Composing too, and a startup counts as well; a resume does not.
+    let b = env.session().await;
+    env.idle(&b).await;
+    let composing = env.human(&b).await.unwrap();
+    assert_eq!(composing.state, HandoffState::Composing);
+    let resume = env
+        .state
+        .handoff
+        .on_session_start(
+            &b,
+            &StartReport {
+                source: Some("resume"),
+                ..StartReport::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(resume.is_none());
+    assert_eq!(env.get(&composing).await.state, HandoffState::Composing);
+    env.state
+        .handoff
+        .on_session_start(
+            &b,
+            &StartReport {
+                source: Some("startup"),
+                ..StartReport::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(env.get(&composing).await.state, HandoffState::Cancelled);
+});

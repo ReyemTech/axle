@@ -181,6 +181,18 @@ impl HandoffService {
         by: HandoffBy,
         task: Option<TaskId>,
     ) -> StoreResult<Result<Handoff, RequestError>> {
+        self.ask(session, trigger, by, task, None).await
+    }
+
+    /// [`Self::request`], with the new handoff's `detail`.
+    async fn ask(
+        &self,
+        session: SessionId,
+        trigger: HandoffTrigger,
+        by: HandoffBy,
+        task: Option<TaskId>,
+        detail: Option<&str>,
+    ) -> StoreResult<Result<Handoff, RequestError>> {
         let now = self.clock.now();
         let Some(s) = self.store.get_session(session).await? else {
             return Ok(Err(RequestError::NotLive));
@@ -229,6 +241,7 @@ impl HandoffService {
                 by,
                 task,
                 context_percent,
+                detail: detail.map(str::to_string),
                 now,
             })
             .await?;
@@ -283,6 +296,13 @@ impl HandoffService {
         let Some(live) = self.store.live_handoff(session).await? else {
             return Ok(Err(SaveError::NotRequested));
         };
+        // The tool call proves a turn is running: a store that missed its busy report is told
+        // now, so that report arriving late is no new turn after the save (`rules::outdated`).
+        if let Some(s) = self.store.get_session(session).await?
+            && s.turn_state != TurnState::Busy
+        {
+            self.wake.on_turn(session, TurnState::Busy).await?;
+        }
         let from = [HandoffState::Requested, HandoffState::Composing];
         let saved = self
             .transition(
@@ -367,6 +387,9 @@ impl HandoffService {
     /// point (the ticker catches the ones still settling).
     pub async fn on_turn(&self, session: SessionId, state: Option<TurnState>) -> StoreResult<()> {
         if state == Some(TurnState::Busy) {
+            if let Some(h) = self.store.live_handoff(session).await? {
+                self.unless_outdated(h, true).await?;
+            }
             return self.started_work(session).await;
         }
         if state != Some(TurnState::Idle) {
@@ -402,11 +425,15 @@ impl HandoffService {
         if report.source == Some("compact") || !report.consume {
             return Ok(None);
         }
-        let own = self
-            .store
-            .live_handoff(session)
-            .await?
-            .filter(|h| CONSUMABLE.contains(&h.state));
+        let own = self.store.live_handoff(session).await?;
+        // A clear (or a new start) before the save: there is nothing left to write it from.
+        if let Some(h) = &own
+            && matches!(report.source, Some("clear" | "startup"))
+            && matches!(h.state, HandoffState::Requested | HandoffState::Composing)
+        {
+            self.cancel(h.id, text::CLEARED_UNSAVED).await?;
+        }
+        let own = own.filter(|h| CONSUMABLE.contains(&h.state));
         let found = match own {
             Some(h) => Some(h),
             None => {
@@ -436,6 +463,11 @@ impl HandoffService {
             }
         };
         let Some(h) = found else {
+            return Ok(None);
+        };
+        // A handoff its session worked past is not injected (and not asked again: the
+        // session was just cleared).
+        let Some(h) = self.unless_outdated(h, false).await? else {
             return Ok(None);
         };
         // Consume first: of two SessionStarts racing, only the one that consumed re-keys.
@@ -776,6 +808,9 @@ impl HandoffService {
                 .await?
                 .is_some_and(|s| s.last_heartbeat_at >= now - self.presence_stale);
             if alive {
+                let Some(h) = self.unless_outdated(h, true).await? else {
+                    continue;
+                };
                 self.advance(h, now).await?;
             } else {
                 self.cancel(h.id, "Session ended").await?;
@@ -815,6 +850,111 @@ impl HandoffService {
                 }
             }
         })
+    }
+
+    /// `h` when it still stands. A saved (or awaiting the clear) handoff whose session kept
+    /// working since the save (`rules::outdated`) is cancelled as outdated instead, and with
+    /// `reask` asked again once; a resetting one is never judged (its clear is under way).
+    /// `None` when it was cancelled, or moved on before it could be.
+    async fn unless_outdated(&self, h: Handoff, reask: bool) -> StoreResult<Option<Handoff>> {
+        let stale = [HandoffState::Saved, HandoffState::AwaitingClear];
+        let Some(saved_at) = h.saved_at.filter(|_| stale.contains(&h.state)) else {
+            return Ok(Some(h));
+        };
+        let Some(s) = self.store.get_session(h.session_id).await? else {
+            return Ok(Some(h));
+        };
+        let wakes = self.wakes_since(h.session_id, saved_at).await?;
+        if !rules::outdated(saved_at, s.turn_state, s.turn_state_at, wakes) {
+            return Ok(Some(h));
+        }
+        let change = HandoffChange {
+            detail: Some(text::OUTDATED),
+            ..HandoffChange::to(HandoffState::Cancelled, self.clock.now())
+        };
+        // Guarded: of this and a consume racing, one wins.
+        let Some(cancelled) = self.transition(h.id, &stale, &change).await? else {
+            return Ok(None);
+        };
+        self.emit(&cancelled).await;
+        if reask {
+            self.reask(&cancelled, &s).await?;
+        }
+        Ok(None)
+    }
+
+    /// Wakes sent to `session` since `since`, other than a handoff's compose and continue.
+    async fn wakes_since(&self, session: SessionId, since: OffsetDateTime) -> StoreResult<u32> {
+        let mut q = AttemptQuery {
+            kind: WakeKind::Wake,
+            outcome: WakeOutcome::Sent,
+            session: Some(session),
+            task: None,
+            from_agent: None,
+            triggers: None,
+            since,
+            per_prompt: false,
+        };
+        let all = self.store.count_wake_attempts(&q).await?;
+        q.triggers = Some(vec![
+            WakeTrigger::HandoffCompose,
+            WakeTrigger::HandoffContinue,
+        ]);
+        let own = self.store.count_wake_attempts(&q).await?;
+        Ok(all.saturating_sub(own))
+    }
+
+    /// Asks again for the handoff `cancelled` replaced, once (not when the one before it
+    /// was outdated too), and only while its trigger still holds: a human request always,
+    /// the context while the latest reading is at or over the threshold, a finished task
+    /// while the task-done rule still asks.
+    async fn reask(&self, cancelled: &Handoff, s: &Session) -> StoreResult<()> {
+        let mut history = self
+            .store
+            .list_handoffs(&HandoffQuery {
+                session: Some(cancelled.session_id),
+                limit: 20,
+                ..HandoffQuery::default()
+            })
+            .await?
+            .into_iter()
+            .skip_while(|h| h.id != cancelled.id);
+        let previous = history.nth(1);
+        if previous.is_some_and(|p| {
+            p.state == HandoffState::Cancelled && p.detail.as_deref() == Some(text::OUTDATED)
+        }) {
+            return Ok(());
+        }
+        let settings = settings::effective(&*self.store, Some(cancelled.project_id))
+            .await?
+            .handoff();
+        let due = match cancelled.trigger {
+            HandoffTrigger::Human => true,
+            HandoffTrigger::Context => {
+                let reading = self.runtime(s.id).await?.and_then(|r| r.context);
+                settings.enabled
+                    && settings.on_context
+                    && reading.is_some_and(|r| r.percent >= f64::from(settings.context_percent))
+            }
+            HandoffTrigger::TaskDone => {
+                let mode = self.reset_mode(s.id).await?;
+                let holds_other = self.holds_any(s).await?;
+                rules::task_done_due(settings.enabled, settings.on_task_done, &mode, holds_other)
+            }
+        };
+        if due {
+            // A refusal (not live, one already under way) leaves it be.
+            let _ = self
+                .ask(
+                    s.id,
+                    cancelled.trigger,
+                    cancelled.requested_by,
+                    cancelled.task_id,
+                    Some(text::REASKED),
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     /// Moves a live handoff on at a safe point: a requested one gets the compose wake, a
