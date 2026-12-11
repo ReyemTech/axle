@@ -3,6 +3,7 @@
 {% import "components/forms.html" as forms %}
 {% import "components/layout.html" as layout %}
 {% import "components/project.html" as project %}
+{% import "components/picker.html" as picker %}
 {% block title %}Components{% endblock %}
 {% block content %}
 {% call layout::page_head("Components") %}<p class="muted">Every UI component in every state. Switch the theme in Settings (ui.theme) or the system to review dark. Forms here post nowhere useful.</p>{% endcall %}
@@ -31,6 +32,16 @@
   {% call layout::section_head("g-picker", "Project picker", "ProjectPicker") %}{% endcall %}
   <form class="board-project-switcher" method="get" action="/ui/components">{{ picker }} <button class="secondary" type="submit">Go</button></form>
   <form class="stack gallery-narrow" method="get" action="/ui/components">{{ picker_required }}</form>
+</section>
+
+<section class="gallery-group" id="gallery-search-picker" data-gallery="search-picker">
+  {% call layout::section_head("g-search-picker", "Searchable picker", "picker::select: single, multiple with groups, server search") %}{% endcall %}
+  <form class="stack gallery-narrow" method="get" action="/ui/components">
+    {% call picker::select("gallery-pick-one", "agent", "Agent", pick_one, placeholder = "Search agents") %}{% endcall %}
+    {% call picker::select("gallery-pick-many", "agents", "Agents", pick_many, multiple = true, placeholder = "Add agents") %}{% endcall %}
+    {% call picker::select("gallery-pick-search", "repos", "Repositories (server search)", pick_search, multiple = true, placeholder = "Type to search", src = "/ui/components/picker-search?q=") %}{% endcall %}
+    <button class="secondary" type="submit">Go</button>
+  </form>
 </section>
 
 <section class="gallery-group" id="gallery-table" data-gallery="table">

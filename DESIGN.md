@@ -350,6 +350,15 @@ The universal state mark: a 10px glyph followed by its word (`.state`, `.presenc
 - **Error:** soft red bar with danger text, 8px 10px padding.
 - **Notice:** a one-line page notice at the top of the page (e.g. "Your session was refreshed, please try again."): Warn Soft fill, 1px warn border, 3px radius, warn 600 text, 8px 10px padding.
 
+### Picker
+A searchable choice (`picker::select` in `templates/components/picker.html`, enhanced by `static/picker.js`). The macro renders a labelled native `<select data-picker>` that works without JavaScript; the script hides it (still in the form, still submitted) and shows a text field with the Input style (30px, Rule Strong border, Surface fill) that filters a listbox popup on the card surface (Rule Strong border, 4px radius, no shadow, `z-index: 6`). Typing filters by a case- and accent-insensitive substring of the label or its group; optgroups become uppercase muted group heads. Keys: Down/Up, Home/End, PageUp/PageDown move; Enter chooses; Esc closes (and drops what was typed); Tab leaves. Every choice is written back to the select with a bubbling `input` and `change`, so forms and `hx-trigger="change"` behave as before.
+- **When:** a picker for a long or growing list (agents, repositories, tasks, more than about 12 options) where typing beats scrolling. A short fixed list (importance, priority, range, group by) stays a native select; a project choice stays the `ProjectPicker`.
+- **Single:** the field shows the chosen label and selects it on focus, so typing replaces it.
+- **Multiple** (`multiple = true`): chosen values are chips (card fill, Card Border, 3px radius, 12.5px), each with its label and a labelled **Remove** button ("Remove claude@mbp" for assistive tech). Backspace in the empty field removes the last chip. The chips wrap up to two rows and then scroll; when they overflow, "N selected" shows beside them (it is always there for screen readers).
+- **Server search** (`src`): for lists too long to ship, the typed text is appended to `src` (same origin) after 200 ms and the answer is a fragment of `<option>` elements, merged with the selected options so a choice is never lost. "Searching…", "No matches" and "Search failed" are status text in a live region.
+
+**The Picker Says Selected Rule.** A selected option carries a check and the word "selected" beside its label, not only a tint, and its state is `aria-selected`. The keyboard's active option is a 2px Focus outline inside the row (The Selected Is An Outline Rule); hover is the Band wash.
+
 ### Navigation
 Dark top bar, 44px: wordmark with a track-and-red-square mark, text tabs (active has a 2px bottom rule and 600 weight), a filter field, a live pulse of counts with glyphs, and Log out. On phones the tabs wrap to their own row. The board's project selector is a compact native select beside the density control. It lists All projects and projects represented in board work or an auto-acked unseen Done summary, independent of priority ordering and column caps; the selected project remains available when its board is empty. The full project list stays in New task. The Key button opens a popover explaining every glyph in words.
 
@@ -389,6 +398,7 @@ state.
 | `pulse::counts`, `pulse::tab_count` | `components/pulse.html` | The top bar's counts, each glyph beside its words |
 | `project::adopt_notice` | `components/project.html` | A local project's "Git remote found" notice and its Move tasks and history POST |
 | `Shell`, `TopBar` | `src/ui/components/shell.rs` | The one page layout and top bar: every page holds a `Shell` and extends `components/shell.html` |
+| `picker::select(id, name, label, options, …)` | `components/picker.html` | A searchable single or multiple choice over a native select (`PickerOptions`, optional groups, optional server search); see Picker |
 | `ProjectPicker` | `src/ui/components/project_picker.rs` | Every project choice: a labelled native select, "All projects" is `""`, the key is each option's tooltip |
 | `DataTable` | `src/ui/components/table.rs` | A table with caption, numeric and mono columns and an empty line |
 | `ConfirmDialog` | `src/ui/components/dialog.rs` | A native `<dialog>` naming the act and its consequence before a destructive POST |

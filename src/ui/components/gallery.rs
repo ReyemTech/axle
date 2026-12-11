@@ -4,10 +4,14 @@
 
 use askama::Template;
 use axum::Extension;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::response::Response;
 
-use super::{Cell, Column, Composer, ConfirmDialog, DataTable, Nav, ProjectPicker, Shell};
+use serde::Deserialize;
+
+use super::{
+    Cell, Column, Composer, ConfirmDialog, DataTable, Nav, PickerOptions, ProjectPicker, Shell,
+};
 use crate::http::AppState;
 use crate::ui::SessionCtx;
 use crate::ui::views::{UiError, UiResult, html};
@@ -38,6 +42,9 @@ struct Gallery {
     chips: Vec<(&'static str, &'static str)>,
     picker: ProjectPicker,
     picker_required: ProjectPicker,
+    pick_one: PickerOptions,
+    pick_many: PickerOptions,
+    pick_search: PickerOptions,
     table: DataTable,
     table_empty: DataTable,
     confirm: ConfirmDialog,
@@ -123,6 +130,23 @@ pub async fn gallery(
         },
         picker,
         picker_required,
+        pick_one: PickerOptions::new()
+            .option("", "All agents", false)
+            .option("a1", "claude-code@mbp", true)
+            .option("a2", "codex@studio", false)
+            .option("a3", "opencode@büro", false),
+        pick_many: PickerOptions::new()
+            .grouped("web-app", "a1", "claude-code@mbp", true)
+            .grouped("web-app", "a2", "codex@studio", false)
+            .grouped(
+                "billing-api",
+                "a3",
+                "claude-code@ci-runner-with-a-long-name",
+                true,
+            )
+            .grouped("billing-api", "a4", "opencode@büro", false)
+            .grouped("docs-site", "a5", "codex@mbp", false),
+        pick_search: PickerOptions::new().option("acme/web-app", "acme/web-app", true),
         table: DataTable::new(
             "Repositories",
             vec![
@@ -194,5 +218,52 @@ pub async fn gallery(
         .hidden("reply_to", "00000000-0000-0000-0000-000000000000")
         .quick_replies(vec!["#312 first".into(), "#314 first".into()])
         .with_importance(),
+    })
+}
+
+/// The repositories the gallery's server-search picker finds.
+const SEARCH_SAMPLE: [&str; 8] = [
+    "acme/web-app",
+    "acme/billing-api",
+    "acme/docs",
+    "acme/platform-infra",
+    "acme/mobile",
+    "acme/design-system",
+    "reyem/axle",
+    "reyem/señal",
+];
+
+#[derive(Deserialize)]
+pub struct SearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+/// The answer of a picker's `data-picker-src`: `<option>` elements, nothing else.
+#[derive(Template)]
+#[template(
+    source = "{% for v in found %}<option value=\"{{ v }}\">{{ v }}</option>{% endfor %}",
+    ext = "html"
+)]
+struct SearchResults {
+    found: Vec<&'static str>,
+}
+
+/// `GET /ui/components/picker-search?q=`: the gallery's sample server search (gallery only).
+pub async fn picker_search(
+    State(state): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> UiResult<Response> {
+    if !state.config.ui_gallery {
+        return Err(UiError::NotFound(
+            "The component gallery is off (AXL_UI_GALLERY).",
+        ));
+    }
+    let q = query.q.trim().to_lowercase();
+    html(&SearchResults {
+        found: SEARCH_SAMPLE
+            .into_iter()
+            .filter(|r| r.to_lowercase().contains(&q))
+            .collect(),
     })
 }

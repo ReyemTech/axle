@@ -1,0 +1,22 @@
+{#- The searchable picker. Import with {% import "components/picker.html" as picker %} and call
+    {% call picker::select("usage-agent", "agent", "Agent", agents) %}{% endcall %}, where
+    `agents` is a `PickerOptions` (src/ui/components/picker.rs: value, label, optional group
+    and whether each is selected). See DESIGN.md "Picker".
+
+    It renders a labelled native `<select data-picker>` that works without JavaScript;
+    static/picker.js turns it into a combobox with a filterable listbox (chips when
+    `multiple`) and writes every choice back to this select, with a bubbling `change`, so the
+    form submits it and `hx-trigger="change"` fires as before.
+
+    - `label_hidden`: the label is for assistive tech only (a bar that names it).
+    - `placeholder`: the text field's hint once enhanced ("Search agents").
+    - `src`: a same-origin URL that answers `src` + the typed text with `<option>` elements
+      (`data-picker-src`); without it the picker filters its own options.
+    - `attrs`: extra attributes for the select, such as `hx-get="…" hx-trigger="change"`.
+      Written as is, so it must be literal template text, never a value from a request. -#}
+{% macro select(id, name, label, options, multiple = false, placeholder = "", src = "", label_hidden = false, required = false, attrs = "") -%}
+<label id="{{ id }}-label" {% if label_hidden %}class="visually-hidden" {% endif %}for="{{ id }}">{{ label }}</label>
+<select id="{{ id }}" name="{{ name }}" data-picker data-component="picker"{% if multiple %} multiple{% endif %}{% if required %} required{% endif %}{% if !placeholder.is_empty() %} data-picker-placeholder="{{ placeholder }}"{% endif %}{% if !src.is_empty() %} data-picker-src="{{ src }}"{% endif %}{% if !attrs.is_empty() %} {{ attrs|safe }}{% endif %}>
+{%- for g in options.groups() %}{% if let Some(group) = g.name %}<optgroup label="{{ group }}">{% for o in g.items %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</optgroup>{% else %}{% for o in g.items %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}{% endif %}{% endfor -%}
+</select>
+{%- endmacro %}

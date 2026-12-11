@@ -3,7 +3,7 @@
 //! months. All state is in the query string, so a view can be bookmarked. A filter value that
 //! names nothing gives an empty table, never an error; only a malformed custom date is a 422.
 
-use super::components::{Nav, ProjectPicker, Shell};
+use super::components::{Nav, PickerOptions, ProjectPicker, Shell};
 use std::collections::BTreeSet;
 
 use askama::Template;
@@ -535,8 +535,8 @@ struct UsagePage {
     from_day: String,
     to_day: String,
     project_picker: ProjectPicker,
-    agents: Vec<Opt>,
-    agent_any: bool,
+    /// The Agent filter's choices, grouped by project ("All agents" first).
+    agents: PickerOptions,
     harnesses: Vec<Opt>,
     hosts: Vec<Opt>,
     billings: Vec<Opt>,
@@ -825,19 +825,25 @@ pub async fn usage_page(
     }
 
     let agents = state.store.list_agents(AGENT_OPTIONS).await?;
-    let mut agent_opts = Vec::with_capacity(agents.len());
+    let mut agent_opts: Vec<(String, String, String, bool)> = Vec::with_capacity(agents.len());
     for a in &agents {
         let project = a
             .project_id
             .map(|p| labels.project(p).name)
             .unwrap_or_else(|| "no project".into());
-        agent_opts.push(Opt {
-            value: a.id.to_string(),
-            label: format!("{}@{} · {project}", a.harness, a.host),
-            selected: agent == Some(a.id),
-        });
+        agent_opts.push((
+            project,
+            format!("{}@{}", a.harness, a.host),
+            a.id.to_string(),
+            agent == Some(a.id),
+        ));
     }
-    agent_opts.sort_by(|a, b| a.label.cmp(&b.label));
+    agent_opts.sort();
+    let agent_any = !agent_opts.iter().any(|o| o.3);
+    let agent_picker = agent_opts.into_iter().fold(
+        PickerOptions::new().option("", "All agents", agent_any),
+        |o, (project, label, value, selected)| o.grouped(project, value, label, selected),
+    );
     let harnesses = value_opts(
         agents.iter().map(|a| a.harness.clone()).collect(),
         harness.as_deref(),
@@ -861,8 +867,7 @@ pub async fn usage_page(
             ProjectPicker::new("usage-project", "project", "Project").with_all("All projects"),
             &project_options(&labels, project.as_ref().map(|p| p.id)),
         ),
-        agent_any: !agent_opts.iter().any(|o| o.selected),
-        agents: agent_opts,
+        agents: agent_picker,
         harnesses,
         hosts,
         billings: opts(
