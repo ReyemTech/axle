@@ -325,6 +325,7 @@ kbd {
 .tabs { display: flex; flex-wrap: wrap; align-self: stretch; }
 .tabs a {
   display: flex;
+  white-space: nowrap;
   align-items: center;
   padding: 0 10px;
   color: var(--bar-muted);
@@ -1359,11 +1360,11 @@ a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
 }
 
 @media (max-width: 520px) {
-  .topbar { padding: 6px 12px 0; gap: 4px 12px; }
+  .topbar { position: relative; padding: 6px 12px 0; gap: 4px 12px; }
   .tabs { order: 4; flex-basis: 100%; margin: 0 -10px; min-height: 36px; overflow-x: auto; flex-wrap: nowrap; }
   .topbar .search { display: none; }
   .tabs .more { position: static; }
-  .more-menu { left: 12px; right: 12px; }
+  .more-menu { top: auto; left: 12px; right: 12px; }
   .topbar .scope { flex: 1 1 0; min-width: 0; }
   .topbar .scope .picker { max-width: none; width: 100%; min-width: 0; }
   .pulse { order: 5; margin-left: 0; flex-wrap: wrap; gap: 10px; }
