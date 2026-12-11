@@ -378,7 +378,12 @@ session when it ended).
 
 1. **Request.** The human presses **Run on fleet** on a task (choosing a harness, or the
    project's default), or autonomy dispatches (below). The service checks: the task is
-   `open` (or a lapsed claim), not `requires_plan` with an unapproved plan **unless** the
+   `open` (or a lapsed claim), **or**, for a follow-up run, still held by an *ended* fleet
+   session of this task's previous run, in `claimed`, `review` or `delivering`. The guarded
+   claim statement checks that the holder's session belongs to a settled run of the same
+   task, so a follow-up never takes a task from a live or human session. The follow-up
+   run's session then becomes the owner when it starts, keeping the task's status. It is
+   not `requires_plan` with an unapproved plan **unless** the
    run's purpose is to write the plan, the project has a repository the scope's GitHub
    credentials cover, no other run of this task is live, and the lifecycle policy admits it
    (phase 5). It inserts a `queued` run; **the live run is the task's reservation** (author's call; there
@@ -697,8 +702,13 @@ every 5 min while a harness is `needs_login`, and they spend no tokens).
   permission set), not only on (installation, repo, permission set). So two runs on the same
   repository with the same permissions get distinct tokens. Revoking one run's token at settle
   (lifecycle step 6) or on failure can then never break another run's clone or push. These
-  tokens bypass today's installation-keyed `TokenCache::get_or_mint`; they are kept per
-  replica and dropped with the run.
+  tokens bypass today's installation-keyed `TokenCache::get_or_mint`.
+  - **They survive a server restart.** Each issued token is sealed into the run's row:
+    `run_github_tokens`, scoped, holding (run id, token sealed with the vault key, expires_at).
+    So after a restart or failover, settle and lost-run handling can still call
+    `DELETE /installation/token` with the exact token.
+  - A token past `expires_at` needs no revoke and is pruned.
+  - Without `AXL_SECRET_KEY` (no vault) fleets are off, so there's no unsealed fallback.
 - Runs ask the resolver for the repo's **write** credential, as the task page's Merge PR
   does: an App installation, or a stored PAT when `delivery.write_credential = pat`. Only
   when the resolver has none does a tenant node fall back to its own git credentials.
