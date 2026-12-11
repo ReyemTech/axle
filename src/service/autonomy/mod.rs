@@ -507,6 +507,7 @@ impl AutonomyService {
                         &text::AutonomyDetail::Chain { finished },
                     )),
                     autonomy: Some("chain"),
+                    ..RouteOpts::default()
                 };
                 if let RouteOutcome::Routed { .. } = wake
                     .route_with(&task, WakeTrigger::AutonomyChain, None, &opts)
@@ -543,6 +544,7 @@ impl AutonomyService {
                     &text::AutonomyDetail::Pickup,
                 )),
                 autonomy: Some("pickup"),
+                ..RouteOpts::default()
             };
             match wake
                 .route_with(&task, WakeTrigger::AutonomyPickup, None, &opts)

@@ -1511,3 +1511,286 @@ store_matrix!(
         assert!(!text.contains("priority"), "{text}");
     }
 );
+
+// ---------------------------------------------------------------- dependency wake, not routed
+
+/// The `not_routed` events of `task`, oldest first.
+async fn not_routed(env: &Env, task: TaskId) -> Vec<axle::domain::TaskEvent> {
+    env.store
+        .task_events(task)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == axle::domain::TaskEventKind::NotRouted)
+        .collect()
+}
+
+store_matrix!(
+    not_routed_names_local_sessions_on_the_same_host,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        // iac once had a session on MacMini; it has gone stale.
+        let old = env.session_of(PA, "MacMini").await;
+        env.idle(&old).await;
+        env.advance(Duration::days(1));
+        // Today's two sessions there registered under a bogus local project.
+        let local = "local/macmini/iac";
+        for _ in 0..2 {
+            let s = env.session_of(local, "MacMini").await;
+            env.idle(&s).await;
+        }
+        // Elsewhere, another real project: counted, never named.
+        let other = env.session_of(PB, "Laptop").await;
+        env.idle(&other).await;
+
+        let task = env.human_task(PA, "provision the bucket").await;
+        let events = not_routed(&env, task.id).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        let p = events[0].payload.clone().unwrap();
+        assert_eq!(p["reasons"]["other_project"], 3, "{p}");
+        assert_eq!(p["reasons"]["stale"], 1, "{p}");
+        assert_eq!(p["live_in_scope"], 0, "{p}");
+        assert_eq!(p["hints"].as_array().unwrap().len(), 1, "{p}");
+        assert_eq!(p["hints"][0]["host"], "MacMini");
+        assert_eq!(p["hints"][0]["project"], local);
+        assert_eq!(p["hints"][0]["sessions"], 2);
+        assert_eq!(
+            events[0].note.as_deref(),
+            Some(
+                "Not routed: no live session in github.com/acme/a (2 live sessions on MacMini \
+                 are registered under local/macmini/iac)"
+            )
+        );
+        // Once per episode: announcing again, and the queue's routing, add nothing.
+        env.wake.announce_new_task(&task, None).await.unwrap();
+        env.wake.place_queued().await.unwrap();
+        assert_eq!(not_routed(&env, task.id).await.len(), 1);
+        let current = axle::service::wake::current_not_routed(&*env.store, &task, env.now())
+            .await
+            .unwrap();
+        assert_eq!(current.map(|e| e.id), Some(events[0].id));
+    }
+);
+
+store_matrix!(
+    not_routed_is_not_recorded_when_someone_is_woken_or_deferred,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let busy = env.session_of(PA, "b").await;
+        env.busy(&busy).await;
+        let task = env.human_task(PA, "deferred").await;
+        assert!(not_routed(&env, task.id).await.is_empty());
+        let idle = env.session_of(PA, "i").await;
+        env.idle(&idle).await;
+        let task = env.human_task(PA, "woken").await;
+        assert!(not_routed(&env, task.id).await.is_empty());
+    }
+);
+
+/// `owner` holds a task waiting on one `other` holds; returns `(blocker, waiting)`.
+async fn waiting_pair(env: &Env, owner: &Resolved, other: &Resolved) -> (Task, Task) {
+    use axle::domain::WaitingOn;
+    use axle::service::tasks::BlockInput;
+    let blocker = env.human_task(PA, "publish the package").await;
+    let waiting = env.human_task(PA, "use the package").await;
+    for (s, t) in [(other, &blocker), (owner, &waiting)] {
+        assert!(matches!(
+            env.tasks.claim(s, t.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+    }
+    env.tasks
+        .block_with(
+            owner,
+            waiting.id,
+            BlockInput {
+                reason: Some("needs the package".into()),
+                waiting_on: Some(WaitingOn::Task(blocker.id)),
+                unblock: None,
+                until: None,
+            },
+        )
+        .await
+        .unwrap();
+    (blocker, waiting)
+}
+
+async fn finish(env: &Env, by: &Resolved, task: TaskId) {
+    env.tasks
+        .complete(
+            by,
+            task,
+            axle::service::tasks::Completion {
+                summary: "done".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+store_matrix!(
+    dependency_ready_wakes_the_idle_owner_naming_the_blocker,
+    |store: Arc<dyn Store>| async move {
+        let mut env = Env::new(store);
+        let owner = env.session_of(PA, "o").await;
+        let other = env.session_of(PA, "x").await;
+        let (blocker, waiting) = waiting_pair(&env, &owner, &other).await;
+        // Past the new-task wakes' caps.
+        env.advance(Duration::minutes(10));
+        env.idle(&owner).await;
+        env.wakes(owner.session.id);
+        finish(&env, &other, blocker.id).await;
+        assert_eq!(env.woken(&owner, WakeTrigger::DependencyReady).await, 1);
+        let text = env
+            .wakes(owner.session.id)
+            .into_iter()
+            .find(|(t, _)| *t == Some(waiting.id))
+            .expect("a dependency-ready prompt")
+            .1;
+        let short = axle::domain::short_id(blocker.id);
+        assert!(
+            text.contains(&format!("Next: blocker {short} ({PA}) is done")),
+            "{text}"
+        );
+        assert!(text.contains("is unblocked and yours again"), "{text}");
+    }
+);
+
+store_matrix!(dependency_ready_waits_for_a_busy_owner, |store: Arc<
+    dyn Store,
+>| async move {
+    let mut env = Env::new(store);
+    let owner = env.session_of(PA, "o").await;
+    let other = env.session_of(PA, "x").await;
+    let (blocker, waiting) = waiting_pair(&env, &owner, &other).await;
+    env.advance(Duration::minutes(10));
+    env.busy(&owner).await;
+    finish(&env, &other, blocker.id).await;
+    assert_eq!(env.woken(&owner, WakeTrigger::DependencyReady).await, 0);
+    let pending = env.pending(&owner).await;
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].trigger, WakeTrigger::DependencyReady);
+    assert_eq!(pending[0].task, Some(waiting.id));
+    env.wakes(owner.session.id);
+    env.go_idle_and_tick(&owner).await;
+    assert_eq!(env.woken(&owner, WakeTrigger::DependencyReady).await, 1);
+    let text = env
+        .wakes(owner.session.id)
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains(&format!("blocker {}", axle::domain::short_id(blocker.id))),
+        "{text}"
+    );
+});
+
+store_matrix!(reopened_waiting_task_is_announced, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let owner = env.session_of(PA, "o").await;
+    let other = env.session_of(PA, "x").await;
+    let (blocker, waiting) = waiting_pair(&env, &owner, &other).await;
+    // The owner's session ends; another session is idle.
+    env.advance(Duration::days(1));
+    env.beat(&other).await;
+    let fresh = env.session_of(PA, "f").await;
+    env.idle(&fresh).await;
+    finish(&env, &other, blocker.id).await;
+    let task = env.store.get_task(waiting.id).await.unwrap().unwrap();
+    assert_eq!(task.status, axle::domain::TaskStatus::Open);
+    assert_eq!(
+        env.count(Count {
+            session: Some(fresh.session.id),
+            task: Some(waiting.id),
+            trigger: Some(WakeTrigger::NewTask),
+            ..Count::default()
+        })
+        .await,
+        1
+    );
+});
+
+store_matrix!(
+    same_project_self_created_task_goes_to_a_sibling_session,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let creator = env.session_of(PA, "h").await;
+        let sibling = env.session_of(PA, "h").await;
+        assert_eq!(
+            creator.agent.id, sibling.agent.id,
+            "one agent, two sessions"
+        );
+        // A sanctioned parent the creator holds: its children are covered (sanctioned).
+        let parent = env
+            .create(
+                Caller::Human,
+                PA,
+                NewTask {
+                    title: "parent".into(),
+                    start_now: true,
+                    requires_plan: Some(false),
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        assert!(matches!(
+            env.tasks.claim(&creator, parent.id).await.unwrap(),
+            ClaimOutcome::Claimed(_)
+        ));
+        let task = env
+            .create(
+                Caller::Agent(&creator),
+                PA,
+                NewTask {
+                    title: "follow-up".into(),
+                    parent_id: Some(parent.id),
+                    ..NewTask::default()
+                },
+            )
+            .await;
+        assert!(task.sanctioned);
+        let ex = env.wake.exclusion(&task).await.unwrap();
+        assert_eq!(ex.agent, None);
+        assert_eq!(ex.sessions, vec![creator.session.id]);
+        env.idle(&creator).await;
+        env.idle(&sibling).await;
+        assert_eq!(env.wake.place_queued().await.unwrap(), 1);
+        let reserved = env
+            .store
+            .get_session(sibling.session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reserved.wake_task_id, Some(task.id));
+        let mine = env
+            .store
+            .get_session(creator.session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mine.wake_task_id, None);
+    }
+);
+
+store_matrix!(cross_project_creator_agent_stays_excluded, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let asker = env.session_of(PB, "h").await;
+    let task = env
+        .create(
+            Caller::Agent(&asker),
+            PA,
+            NewTask {
+                title: "for a".into(),
+                ..NewTask::default()
+            },
+        )
+        .await;
+    let ex = env.wake.exclusion(&task).await.unwrap();
+    assert_eq!(ex.agent, Some(asker.agent.id));
+});

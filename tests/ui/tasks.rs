@@ -1399,3 +1399,37 @@ async fn mark_done_asks_about_open_subtasks() {
         );
     }
 }
+
+#[tokio::test]
+async fn task_page_says_why_a_task_was_not_routed() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    // The human's task: the only session in the project cannot be woken.
+    let task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: infra.agent.project_id.unwrap(),
+                title: "Nobody can take this yet".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    let line = select_texts(&page, "[data-not-routed]");
+    assert_eq!(line.len(), 1, "{line:?}");
+    assert!(line[0].starts_with("Not routed: "), "{line:?}");
+    assert!(line[0].contains(INFRA), "{line:?}");
+    // Claimed: no longer waiting, so the line goes.
+    app.claim(&infra, task.id).await;
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert!(select_texts(&page, "[data-not-routed]").is_empty());
+}

@@ -366,6 +366,9 @@ pub enum WakeTrigger {
     DirectMessage,
     /// Another agent's direct message (`send_message`) to the agent or one of its sessions.
     PeerMessage,
+    /// The task this one waited on (`waiting_on`) reached the stage the wait needed, so the
+    /// task went back to its live owner: the wake names the blocker, its stage and version.
+    DependencyReady,
 }
 
 text_enum!(WakeTrigger {
@@ -391,6 +394,7 @@ text_enum!(WakeTrigger {
     NewTask => "new_task",
     DirectMessage => "direct_message",
     PeerMessage => "peer_message",
+    DependencyReady => "dependency_ready",
 });
 
 /// How an attempt turned out. Stored as unchecked text so later plans can add outcomes.
@@ -1370,6 +1374,11 @@ pub enum TaskEventKind {
     MovedUnderNewParent,
     /// No session was free when the task became routable, so it waits in the wake queue.
     Queued,
+    /// Axle woke and reserved nobody for a routable task: why each session in the task's
+    /// projects was passed over (payload: `reasons` counts, `held`, `hints` naming live
+    /// sessions registered under a `local/…` project on the same host; the note says it in
+    /// one line). Once per routing episode, like `queued`.
+    NotRouted,
     /// Axle reserved a free session for the task and asked it to wake (payload: the session
     /// and agent).
     Routed,
@@ -1490,6 +1499,7 @@ text_enum!(TaskEventKind {
     MovedUnder => "moved_under",
     MovedUnderNewParent => "moved_under_new_parent",
     Queued => "queued",
+    NotRouted => "not_routed",
     Routed => "routed",
     WakeSent => "wake_sent",
     WakeFailed => "wake_failed",
@@ -1977,6 +1987,7 @@ mod tests {
             WakeTrigger::NewTask,
             WakeTrigger::DirectMessage,
             WakeTrigger::PeerMessage,
+            WakeTrigger::DependencyReady,
         ] {
             assert_eq!(t.as_str().parse::<WakeTrigger>().unwrap(), t);
         }

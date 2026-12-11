@@ -11,9 +11,25 @@ use crate::domain::{
 use crate::store::{Claimant, PendingWake, StoreResult, eligible};
 
 use super::guards::{self, GuardError};
+use super::not_routed::{Exclusion, Judge};
 use super::{
     Attempt, DEFERRED_BUSY, SteerResult, WakeService, held_origin, session_busy, survivor,
 };
+
+/// What [`WakeService::announce_new_task`] did: sessions woken now, and sessions given a
+/// pending wake sent when their turn ends (busy or over their caps).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Announced {
+    pub woken: u32,
+    pub deferred: u32,
+}
+
+impl Announced {
+    /// Whether anyone was woken or will be.
+    pub fn reached(self) -> bool {
+        self.woken + self.deferred > 0
+    }
+}
 
 /// Whether `t` can still be claimed by whoever a new-task wake reached: open and unheld.
 pub(super) fn claimable(t: &Task) -> bool {
@@ -39,18 +55,23 @@ impl WakeService {
     ///
     /// Nothing is announced for a task that is not open and unheld (a work request still
     /// `requested`), one an unsatisfied `blocked-by` blocker gates, a subtask of a task in `planning`, while wake-ups are paused or in the
-    /// project's quiet hours. Returns how many sessions were woken now.
+    /// project's quiet hours. Returns how many sessions were woken now and how many will be.
+    ///
+    /// When nobody was woken nor given a pending wake (paused, quiet hours, or no session in
+    /// the task's projects could take it), a `not_routed` event says why, once per routing
+    /// episode (see `not_routed`).
     pub async fn announce_new_task(
         &self,
         task: &Task,
         creator: Option<SessionId>,
-    ) -> StoreResult<u32> {
+    ) -> StoreResult<Announced> {
+        let none = Announced::default();
         if !claimable(task) {
-            return Ok(0);
+            return Ok(none);
         }
         // Gated by an unsatisfied blocker: announced when the last one is satisfied.
         if !self.store.unsatisfied_blockers(task.id).await?.is_empty() {
-            return Ok(0);
+            return Ok(none);
         }
         if let Some(parent) = task.parent_id
             && self
@@ -59,24 +80,15 @@ impl WakeService {
                 .await?
                 .is_some_and(|p| p.status == TaskStatus::Planning)
         {
-            return Ok(0);
+            return Ok(none);
         }
         if !crate::service::settings::effective(&*self.store, Some(task.project_id))
             .await?
             .wake_on_new_task()
         {
-            return Ok(0);
+            return Ok(none);
         }
         let trigger = WakeTrigger::NewTask;
-        // Paused wake-ups and quiet hours announce nothing, and log nothing either: no wake
-        // was owed to anyone in particular, and the task waits for a pull as before.
-        if self.store.server_settings().await?.wake_paused
-            || self
-                .quiet_hours_hold(Some(task.project_id), trigger)
-                .await?
-        {
-            return Ok(0);
-        }
         let extra = self.store.task_projects(task.id).await?;
         let mut project_ids = extra.clone();
         project_ids.push(task.project_id);
@@ -86,12 +98,41 @@ impl WakeService {
             .lock_projects(project_ids.iter().copied().map(Some))
             .await;
         let now = self.clock.now();
+        let exclude = Exclusion {
+            agent: None,
+            sessions: creator.into_iter().collect(),
+        };
+        let judge = Judge {
+            trigger,
+            exclude: &exclude,
+            subscription: true,
+            router: false,
+        };
+        // Paused wake-ups and quiet hours announce nothing and log no attempt: no wake was
+        // owed to anyone in particular, and the task waits for a pull as before. The task's
+        // history says why (`not_routed`).
+        let held = if self.store.server_settings().await?.wake_paused {
+            Some("paused")
+        } else if self
+            .quiet_hours_hold(Some(task.project_id), trigger)
+            .await?
+        {
+            Some("quiet")
+        } else {
+            None
+        };
+        if held.is_some() {
+            let marks = self.routing_marks(task.id).await?;
+            self.mark_not_routed(task, &extra, &judge, held, marks, now)
+                .await?;
+            return Ok(none);
+        }
         let live_since = now - self.presence_stale;
         let mut sessions = Vec::new();
         for project in project_ids {
             sessions.extend(self.store.list_sessions(Some(project)).await?);
         }
-        let mut woken = 0;
+        let mut out = Announced::default();
         for (agent, session) in sessions {
             if Some(session.id) == creator
                 || session.last_heartbeat_at < live_since
@@ -104,6 +145,7 @@ impl WakeService {
             if session_busy(&session, now, live_since) {
                 self.defer_new_task(task, session.id, DEFERRED_BUSY, now)
                     .await?;
+                out.deferred += 1;
                 continue;
             }
             if session.turn_state != TurnState::Idle {
@@ -111,6 +153,7 @@ impl WakeService {
             }
             if let Some(why) = self.session_cap(session.id, trigger, now).await? {
                 self.defer_new_task(task, session.id, why, now).await?;
+                out.deferred += 1;
                 continue;
             }
             let reservation = self.reservation(session.id, None, now, false);
@@ -118,6 +161,7 @@ impl WakeService {
                 // It went busy (or was reserved) since it was read.
                 self.defer_new_task(task, session.id, DEFERRED_BUSY, now)
                     .await?;
+                out.deferred += 1;
                 continue;
             }
             self.log(Attempt {
@@ -132,9 +176,14 @@ impl WakeService {
             .await?;
             self.request_wake(session.id, Some(task), trigger, false)
                 .await;
-            woken += 1;
+            out.woken += 1;
         }
-        Ok(woken)
+        if !out.reached() {
+            let marks = self.routing_marks(task.id).await?;
+            self.mark_not_routed(task, &extra, &judge, None, marks, now)
+                .await?;
+        }
+        Ok(out)
     }
 
     /// Whether `session` may be offered new work: not when the autonomy subscription gate
@@ -391,7 +440,7 @@ impl WakeService {
     }
 }
 
-fn claimant(agent: &Agent, session: &Session) -> Claimant {
+pub(super) fn claimant(agent: &Agent, session: &Session) -> Claimant {
     Claimant {
         agent: agent.id,
         session: session.id,

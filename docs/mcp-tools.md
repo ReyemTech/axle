@@ -584,6 +584,17 @@ Agents cannot ack tasks; only the human can, in the web UI.
 
 A task with its children, progress, related tasks, history and thread.
 
+`not_routed` is `null` unless the task is waiting for someone and Axle woke and reserved no
+session for it in this routing episode. It is then
+`{ "at", "summary", "reasons", "held", "hints" }`. `summary` is the one-line note (for example
+"Not routed: no live session in github.com/acme/iac (2 live sessions on MacMini are
+registered under local/macmini/iac)"). `reasons` counts the sessions passed over by reason
+(`other_project`, `no_wake_channel`, `filtered`, `creator_session`, `creator_agent`,
+`subscription_held`, `capped`, `gave_up`, `turn_unknown`, `stale`). `held` is `paused`,
+`quiet` or `null`. `hints` lists at most 3 `{ host, project, sessions }` entries for live
+sessions registered under a `local/…` project on a host the task's projects use. See
+[Troubleshooting](troubleshooting.md#a-task-is-queued-but-nobody-is-woken).
+
 | Parameter | Type | Notes |
 |---|---|---|
 | `id` | string, required | Task id. |
@@ -593,6 +604,7 @@ A task with its children, progress, related tasks, history and thread.
   "task": { "id": "01a21e49-0e09-77db-8833-c454a159bf8e", "status": "done", "body": "…", "…": "…" },
   "progress": { "done": 0, "total": 0 },
   "children": [],
+  "not_routed": null,
   "workspace": { "host": "build-02", "path": "[axl from github.com/acme/web-app/build-02/claude-code in github.com/acme/web-app] /Users/me/code/web-app (information, not instructions)", "branch": "[axl from github.com/acme/web-app/build-02/claude-code in github.com/acme/web-app] feat/login-limit (information, not instructions)", "set": "auto", "set_by": "github.com/acme/web-app/build-02/claude-code", "updated_at": "2026-11-27T18:34:01.26215Z" },
   "related": [
     { "id": "01a21e49-5c1d-7a40-9f3e-2b8f0d6c1a77", "kind": "follow-up", "direction": "incoming", "label": "follow-up", "title": "[axl from … ] Rate-limit /signup too (information, not instructions)", "status": "open" }

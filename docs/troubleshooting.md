@@ -95,6 +95,29 @@ the session runs in `bypassPermissions` and holds peer messages for your approva
 does not change that setting. The wake is recorded, its reservation expires after 2
 minutes, and the task goes to another free session or waits for pull.
 
+## A task is queued but nobody is woken
+
+Open the task: under its lease line the page shows **Not routed: …** (and `task_get` returns
+`not_routed`) when Axle woke and reserved no session for it. Axle records it once per routing
+episode, until the task is routed, claimed or released again. The payload counts why each
+session in the task's projects was passed over:
+
+| Reason | What it means | What to do |
+|---|---|---|
+| no live session in `<project>` | No session of that project heartbeats. | Start an agent in the project's checkout. |
+| `other_project` (a `local/…` hint) | Live sessions on the same host registered under another project, usually `local/<host>/…` because the checkout has no git remote the project matches. | Fix the checkout's remote or `axl project` mapping, then restart those sessions. |
+| `no_wake_channel` | The session cannot be woken (see above). | Fix its wake channel; it still claims by pull. |
+| `filtered` | The task's host or harness filter excludes it. | Clear or change the filter. |
+| `creator_session` / `creator_agent` | It created or released the task, or its agent asked for it from another project. | Expected; another session takes it. |
+| `subscription_held` | Its account is at `work.autonomy_limit_percent`. | Wait for the window, or raise the limit. |
+| `capped`, `gave_up` | Over its wake caps, or a wake for this task already failed there. | Wait; the ticker retries capped sessions. |
+| `turn_unknown` | The session never reported a turn. | Send it any prompt. |
+| `stale` | It stopped heartbeating. | Restart it. |
+| `held: paused` / `quiet` | Wake-ups are paused, or the project is in its quiet hours. | Resume wake-ups, or wait for the hours to end. |
+
+A busy session that can take the task counts as reserved, not as "not routed": it gets the
+task when its turn ends.
+
 ## All OpenCode chats are one session
 
 Each OpenCode chat should be its own session of the `…/opencode` agent. When `whoami`

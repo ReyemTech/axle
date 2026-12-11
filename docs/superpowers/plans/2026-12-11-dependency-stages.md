@@ -29,9 +29,9 @@
 
 ## PR 2: DependencyReady wake (DW 2/4)
 
-- [ ] A `DependencyReady` wake trigger for a dependent freed by a stage move.
-- [ ] `NotRouted` reasons for a freed dependent that was not woken.
-- [ ] The creator exclusion only for cross-project dependencies.
+- [x] A `DependencyReady` wake trigger for a dependent freed by a stage move.
+- [x] `NotRouted` reasons for a freed dependent that was not woken.
+- [x] The creator exclusion only for cross-project dependencies.
 
 ## PR 3: Dependency notices (DW 3/4)
 

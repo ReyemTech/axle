@@ -574,7 +574,11 @@ The task page shows, top to bottom:
   path buttons when it offers paths (**Approve &lt;path&gt;**, primary, with an optional note,
   and **Approve as written**, secondary), else **Approve plan**, and **Request changes**
   with a required note. Earlier plans stay in the thread.
-- **Lease**: who holds it and for how long, or why it does not expire. Below it, once
+- **Lease**: who holds it and for how long, or why it does not expire. A task waiting for
+  someone that Axle could wake nobody for adds one **Not routed: …** line saying why (no
+  live session in the project, sessions on the same host registered under a `local/…`
+  project, no wake channel, caps, quiet hours…); see
+  [Troubleshooting](troubleshooting.md#a-task-is-queued-but-nobody-is-woken). Below it, once
   agents have reported token usage on the task, a **Usage** line (tokens, API-equivalent
   cost, sessions) linking to the Usage page for that task, grouped by agent over all time
   (`range=all`, so older usage is not cut off by the default range); a parent adds *incl. subtasks* and
