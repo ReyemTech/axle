@@ -10,8 +10,8 @@ use crate::domain::{
 };
 use crate::events::{Event, EventBus, TaskAudience};
 use crate::service::throttle::SessionThrottle;
-use crate::service::wake::WakeService;
-use crate::store::{Store, TaskFilter, Unblocked};
+use crate::service::wake::{RouteOutcome, WakeService};
+use crate::store::{NoticeKey, NoticeKind, NoticeWoke, Store, TaskFilter, Unblocked};
 
 /// Publishes events and posts the automatic parent-thread messages. Every failure is logged:
 /// the change being announced has already committed.
@@ -119,39 +119,113 @@ impl Notifier {
     ///   `work.wake_on_new_task`). When that woke and deferred nobody and the task is
     ///   sanctioned, it is routed through the queue, so it is `queued` and placed on the next
     ///   idle session, with a `not_routed` event saying why nobody took it now.
+    ///
+    /// Each wake's outcome is recorded on its notice in the ledger (`dependency_notices`:
+    /// `sent`, `deferred` or `none`, with a reason). An FYI (`NoticeKind::Fyi`) only publishes
+    /// its note; a notice issued before (`!noticed`) only publishes the change: neither wakes.
     pub(crate) async fn unblocked(&self, unblocked: &[Unblocked]) {
         for u in unblocked {
+            if u.kind == NoticeKind::Fyi {
+                self.message_created(&u.note).await;
+                continue;
+            }
             self.changed(&u.task, TaskEventKind::Unblocked).await;
+            if !u.noticed {
+                continue;
+            }
             self.message_created(&u.note).await;
-            let Some(wake) = &self.wake else {
-                continue;
+            let (woke, reason) = self.wake_unblocked(u).await;
+            let key = NoticeKey {
+                dependent: u.task.id,
+                blocker: u.blocker,
+                stage: u.stage.as_str(),
+                kind: NoticeKind::Unblock,
             };
-            if !u.dependencies && u.task.status == TaskStatus::Claimed {
-                if let Err(e) = wake
-                    .wake_owner(&u.task, WakeTrigger::DependencyReady, None)
-                    .await
-                {
+            if let Err(e) = self.store.record_notice_wake(&key, woke, reason).await {
+                eprintln!(
+                    "axl: failed to record the wake of unblocked task {}: {e}",
+                    u.task.id
+                );
+            }
+        }
+    }
+
+    /// The owner of `task` was not woken now: `deferred` when a pending wake about it waits
+    /// for the owner's turn to end (or its caps), else `none` (paused, quiet hours, or a
+    /// session that cannot be woken: the wake log says which).
+    async fn owner_wake_deferred(&self, task: &Task) -> (NoticeWoke, &'static str) {
+        let Some(session) = task.owner_session_id else {
+            return (NoticeWoke::None, "no owner session");
+        };
+        match self.store.pending_wakes(Some(session)).await {
+            Ok(pending) if pending.iter().any(|p| p.task == Some(task.id)) => (
+                NoticeWoke::Deferred,
+                "owner busy or over its caps: woken when its turn ends",
+            ),
+            Ok(_) => (NoticeWoke::None, "owner not woken: see the wake log"),
+            Err(e) => {
+                eprintln!(
+                    "axl: failed to read the pending wakes of task {}: {e}",
+                    task.id
+                );
+                (NoticeWoke::None, "owner not woken: see the wake log")
+            }
+        }
+    }
+
+    /// Wakes whoever should act on the unblocked task `u` (see `unblocked`), and says how it
+    /// went, for the notice ledger.
+    async fn wake_unblocked(&self, u: &Unblocked) -> (NoticeWoke, &'static str) {
+        let Some(wake) = &self.wake else {
+            return (NoticeWoke::None, "wake-ups are not configured");
+        };
+        if !u.dependencies && u.task.status == TaskStatus::Claimed {
+            return match wake
+                .wake_owner(&u.task, WakeTrigger::DependencyReady, None)
+                .await
+            {
+                Ok(Some(_)) => (NoticeWoke::Sent, "owner woken"),
+                Ok(None) => self.owner_wake_deferred(&u.task).await,
+                Err(e) => {
                     eprintln!("axl: failed to wake the owner of task {}: {e}", u.task.id);
+                    (NoticeWoke::None, "owner wake failed")
                 }
-                continue;
-            }
-            if u.task.status != TaskStatus::Open {
-                continue;
-            }
-            match wake.announce_new_task(&u.task, None).await {
-                Ok(announced) if !announced.reached() && u.task.sanctioned => {
-                    // Not a bypass of `work.wake_on_new_task`: that setting governs the
-                    // fan-out of unsanctioned work. A sanctioned open task is the queue's
-                    // (`Store::list_queued`), which `place_queued` routes on every tick and
-                    // idle report whatever the setting; this only does it now, visibly.
-                    if let Err(e) = wake.route_queued(&u.task, WakeTrigger::Queue).await {
+            };
+        }
+        if u.task.status != TaskStatus::Open {
+            return (NoticeWoke::None, "task is not open");
+        }
+        match wake.announce_new_task(&u.task, None).await {
+            Ok(announced) if announced.woken > 0 => (NoticeWoke::Sent, "announced as new work"),
+            Ok(announced) if announced.deferred > 0 => (
+                NoticeWoke::Deferred,
+                "announced; the wake waits for a turn to end",
+            ),
+            Ok(_) if u.task.sanctioned => {
+                // Not a bypass of `work.wake_on_new_task`: that setting governs the
+                // fan-out of unsanctioned work. A sanctioned open task is the queue's
+                // (`Store::list_queued`), which `place_queued` routes on every tick and
+                // idle report whatever the setting; this only does it now, visibly.
+                match wake.route_queued(&u.task, WakeTrigger::Queue).await {
+                    Ok(RouteOutcome::Routed { .. }) => (NoticeWoke::Sent, "routed"),
+                    Ok(RouteOutcome::Queued) => (NoticeWoke::Deferred, "queued: nobody free"),
+                    Ok(RouteOutcome::Paused) => {
+                        (NoticeWoke::Deferred, "queued: wake-ups are paused")
+                    }
+                    Ok(RouteOutcome::Quiet) => (NoticeWoke::Deferred, "queued: quiet hours"),
+                    Err(e) => {
                         eprintln!("axl: failed to route unblocked task {}: {e}", u.task.id);
+                        (NoticeWoke::None, "routing failed")
                     }
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("axl: failed to announce unblocked task {}: {e}", u.task.id);
-                }
+            }
+            Ok(_) => (
+                NoticeWoke::None,
+                "not routed: nobody eligible was woken (see the not_routed event)",
+            ),
+            Err(e) => {
+                eprintln!("axl: failed to announce unblocked task {}: {e}", u.task.id);
+                (NoticeWoke::None, "announce failed")
             }
         }
     }

@@ -135,6 +135,19 @@ done. Each dependency is freed once: the stage after the one that freed it moves
 The unblock note and event carry the stage reached and, for a release, its version and URL
 from the signal (cut to 64 and 300 characters).
 
+### Exactly-once notices
+
+Every notice a stage issues is recorded in a ledger, `dependency_notices`, in the same
+transaction as the stage move: one row per task told, task that moved, stage and kind
+(`unblock` for a dependent it freed, `fyi` for a task linked by `relates` or `follow-up`; see
+[Related tasks](concepts.md#related-tasks)). The note is written only when its row is new, so
+a replayed signal, a repeated Advance stage or two moves racing each other never send a
+second note. After the move commits, the wake of each `unblock` notice is recorded on its row:
+`sent` (the owner woken, or the task announced or routed to a session), `deferred` (it waits
+for a turn to end, or in the queue: nobody free, wake-ups paused, quiet hours) or `none`,
+with a short reason. FYI notes never wake anyone. The ledger is not exported by
+`axl archive`; the notes themselves are in the exported threads.
+
 ## Parents
 
 A parent follows its children. A child counts as closed when it is `done` or `cancelled`;

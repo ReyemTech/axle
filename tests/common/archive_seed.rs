@@ -572,6 +572,13 @@ pub async fn seed_later(raw: &RawDb) {
             ts(38),
             ts(38)
         ),
+        // Skipped by the archive; seeded so a purge has a ledger row to delete.
+        format!(
+            "INSERT INTO dependency_notices (dependent_id, blocker_id, stage, kind, version, \
+             url, woke, reason, created_at) VALUES ('{K2}', '{K3}', 'merged', 'unblock', NULL, \
+             NULL, 'sent', NULL, {})",
+            ts(39)
+        ),
     ] {
         raw.execute(&s).await;
     }

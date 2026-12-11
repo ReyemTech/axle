@@ -35,8 +35,8 @@
 
 ## PR 3: Dependency notices (DW 3/4)
 
-- [ ] A `dependency_notices` ledger (scoped table, both backends).
-- [ ] FYI notes to related and follow-up tasks when their linked task reaches a stage.
+- [x] A `dependency_notices` ledger (scoped table, both backends).
+- [x] FYI notes to related and follow-up tasks when their linked task reaches a stage.
 
 ## PR 4: Release detail in the UI (DW 4/4, after #271)
 
