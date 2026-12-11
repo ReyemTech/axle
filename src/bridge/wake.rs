@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::project::Env;
+use super::reexec::BusyGuard;
 use super::sse::SseParser;
 use super::{Bridge, Config, HTTP_TIMEOUT, Rejected};
 use crate::domain::{SessionId, TaskId, TurnState, WakeChannel, WakeTrigger};
@@ -552,8 +553,8 @@ impl Pending {
 /// One lane each means at most one steer in flight per session. The lanes live as long as
 /// the listener, so no held wake delays the stream's reconnect.
 struct Lanes {
-    steer: tokio::sync::mpsc::UnboundedSender<String>,
-    idle: tokio::sync::mpsc::UnboundedSender<String>,
+    steer: tokio::sync::mpsc::UnboundedSender<(String, BusyGuard)>,
+    idle: tokio::sync::mpsc::UnboundedSender<(String, BusyGuard)>,
     pending: Pending,
     http: reqwest::Client,
     session: SessionId,
@@ -598,7 +599,8 @@ impl Lanes {
         } else {
             &self.idle
         };
-        let _ = lane.send(data);
+        // Queued or delivering, the wake holds off an in-place switch (`reexec`).
+        let _ = lane.send((data, self.bridge.inner.busy.start()));
     }
 
     /// Cancels a queued or in-flight wake, if the id belongs to this session's lanes.
@@ -628,8 +630,8 @@ fn lane(
     session: SessionId,
     http: &reqwest::Client,
     pending: &Pending,
-) -> tokio::sync::mpsc::UnboundedSender<String> {
-    let (queue, mut work) = tokio::sync::mpsc::unbounded_channel::<String>();
+) -> tokio::sync::mpsc::UnboundedSender<(String, BusyGuard)> {
+    let (queue, mut work) = tokio::sync::mpsc::unbounded_channel::<(String, BusyGuard)>();
     let (bridge, adapter, http, pending) = (
         bridge.clone(),
         adapter.clone(),
@@ -637,7 +639,7 @@ fn lane(
         pending.clone(),
     );
     tokio::spawn(async move {
-        while let Some(data) = work.recv().await {
+        while let Some((data, _busy)) = work.recv().await {
             let id = serde_json::from_str::<WakeData>(&data)
                 .ok()
                 .and_then(|wake| wake.id);
@@ -824,16 +826,18 @@ struct ResetData {
 /// Pane resets, one at a time, each request once (by its id). Lives for one stream round;
 /// a reset in flight keeps running when the stream reconnects.
 struct Resets {
-    queue: tokio::sync::mpsc::UnboundedSender<String>,
+    queue: tokio::sync::mpsc::UnboundedSender<(String, BusyGuard)>,
+    busy: crate::bridge::reexec::Busy,
 }
 
 impl Resets {
     fn new(bridge: &Bridge, session: SessionId, http: &reqwest::Client) -> Self {
-        let (queue, mut work) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (queue, mut work) = tokio::sync::mpsc::unbounded_channel::<(String, BusyGuard)>();
+        let busy = bridge.inner.busy.clone();
         let (bridge, http) = (bridge.clone(), http.clone());
         tokio::spawn(async move {
             let mut done = std::collections::HashSet::new();
-            while let Some(data) = work.recv().await {
+            while let Some((data, _busy)) = work.recv().await {
                 let Ok(r) = serde_json::from_str::<ResetData>(&data) else {
                     bridge.problem("a reset event could not be read; ignoring it");
                     continue;
@@ -850,11 +854,11 @@ impl Resets {
                 }
             }
         });
-        Self { queue }
+        Self { queue, busy }
     }
 
     fn send(&self, data: String) {
-        let _ = self.queue.send(data);
+        let _ = self.queue.send((data, self.busy.start()));
     }
 }
 

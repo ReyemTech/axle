@@ -575,9 +575,48 @@ new version. It never runs a full `axl install`. Then it ends with what to resta
   the new axl: Claude Code, Codex.`
 - nothing changed: `No harness changes; restart sessions to pick up the new axl.`
 
-Running harness sessions keep the old `axl` until they restart either way. A refresh that
-fails or cannot start is a warning, not a failed upgrade: fix what it reports, then run
-`axl install --refresh`. `--no-install` or `AXL_NO_INSTALL=1` skips the refresh.
+A running session's bridge does not need that restart to run the new `axl`: it
+[switches to it in place](#the-bridge-switches-to-a-new-axl-in-place) within about a minute.
+Restart a session when its harness configs changed (the first message), or when its Axle tools
+still look stale after the switch. A refresh that fails or cannot start is a warning, not a
+failed upgrade: fix what it reports, then run `axl install --refresh`. `--no-install` or
+`AXL_NO_INSTALL=1` skips the refresh.
+
+### The bridge switches to a new axl in place
+
+`axl bridge`, the stdio MCP server each harness session starts, notices a newly installed
+`axl` and replaces itself with it (`execv`), keeping its process id, stdin and stdout, so the
+harness keeps its MCP session and needs no restart. Unix only (macOS and Linux).
+
+- **What it watches.** The file the harness started: `argv[0]`, looked up in `PATH` when it
+  is a bare name (for Homebrew, `/opt/homebrew/bin/axl`, a symlink into the versioned
+  `Cellar`). Once a minute it compares that file's real path, inode and modification time
+  with what it saw at start. A changed file counts only once it is at least 3 seconds old
+  and its `--version` answers within 2 seconds with a version other than the running one;
+  anything else is taken as an install still in progress and looked at again a minute later.
+- **When it switches.** Only at a safe point: no tool call in flight, no reply being written,
+  no wake or session reset being delivered. While it waits (at most 10 seconds) it holds new
+  requests in the pipe; still busy after that, it lets them through and tries again at the
+  next check. Requests are never lost or cut: input read but not yet a whole line moves to the
+  new process.
+- **What carries over.** A private file `~/.axl/sessions/<pid>.resume.json` (mode 0600, read
+  once and removed by the new process) holds the client's `initialize`, the negotiated MCP
+  protocol version, the Axle session id and the identity the bridge sends (host, harness,
+  project, folder, server, scope), and OpenCode's mapped chat sessions. The new process
+  continues as the same Axle session (it heartbeats, it does not register a new one), answers
+  the replayed `initialize` itself, and sends the client `notifications/tools/list_changed`
+  so it lists the tools again. stderr shows `axl: switching the bridge in place from axl A to
+  B` and then `axl: bridge switched in place from A to B`.
+- **When it fails.** If the exec fails, the bridge keeps serving on the old binary, logs it
+  once, and does not try that file again. If the new process cannot read the resume file, it
+  still serves the pipe with a default `initialize` and a new Axle session. A process
+  switches at most once per 10 minutes.
+- **Turning it off.** `AXL_BRIDGE_AUTO_REEXEC=off` in the harness's environment for the MCP
+  server; sessions then keep the old `axl` until they restart. See
+  [configuration](configuration.md#bridge-and-hooks-axl-bridge-axl-hook).
+
+A wake channel the bridge holds open (a Codex app-server connection, say) is opened again by
+the new process.
 
 ### Version notices
 
@@ -599,7 +638,13 @@ of `axl move`. A command that talks to no server (`logout` or `uninstall` withou
 The bridge and the hooks never print these notices. When the server refuses this `axl` as too
 old, every tool call answers with an error starting `axle unavailable: this axl (…) is older
 than the server at … accepts` that asks the agent to have the human run `axl upgrade` and
-restart the session. Hooks write one stderr line naming `axl upgrade` and still exit 0.
+restart the session.
+
+The SessionStart hook's outdated notice asks the agent to ask the user whether to upgrade and,
+only after a yes, to run `axl upgrade --yes`. Where the bridge
+[switches in place](#the-bridge-switches-to-a-new-axl-in-place) (Unix, unless
+`AXL_BRIDGE_AUTO_REEXEC=off`), it adds that no restart is needed unless Axle's tools still look
+stale afterwards; elsewhere it asks for a restart. Hooks write one stderr line naming `axl upgrade` and still exit 0.
 
 ## `axl host`
 
@@ -1182,7 +1227,7 @@ or the prices file; the server does not need to stop.
 | `~/.axl/tokens/<name>` | This machine's token for the named server `<name>` (`axl server add`), mode 0600. |
 | `~/.axl/projects.toml` | Repositories bound to a server and scope (`axl scope bind`). |
 | `~/.axl/install-manifest.json` | What `axl install` changed, for `axl uninstall`. |
-| `~/.axl/sessions/<pid>.json` | The bridge's session, for the hooks to find. `<pid>.seen` lists messages the hooks already surfaced; `<pid>.<session>.nudged` marks the one-time "working without an axle task" reminder as given, and `<pid>.<session>.leases` caches "holds a task" for 5 minutes. In a Claude Agent SDK host, `<pid>.rewake.json` records the asyncRewake gate, `<pid>.rewake.waiter` the newest waiter, `<pid>.rewake.wake` a wake handed to it, `<pid>.rewoken` the messages it woke the session for, and `<pid>.<session>.asked` the last pre-question deny. `<pid>.watch_cursor` is the newest mail an `axl watch` accounted for. The bridge removes them with the session file; each bridge also removes, at start, the `<pid>.*` files of harness processes that are no longer running (a harness killed before its bridge could clean up). Files of a live pid are never touched. |
+| `~/.axl/sessions/<pid>.json` | The bridge's session, for the hooks to find. `<pid>.seen` lists messages the hooks already surfaced; `<pid>.<session>.nudged` marks the one-time "working without an axle task" reminder as given, and `<pid>.<session>.leases` caches "holds a task" for 5 minutes. In a Claude Agent SDK host, `<pid>.rewake.json` records the asyncRewake gate, `<pid>.rewake.waiter` the newest waiter, `<pid>.rewake.wake` a wake handed to it, `<pid>.rewoken` the messages it woke the session for, and `<pid>.<session>.asked` the last pre-question deny. `<pid>.watch_cursor` is the newest mail an `axl watch` accounted for. `<bridge-pid>.resume.json` (named for the bridge's own pid) lives only for the moment a bridge [switches to a new `axl` in place](#the-bridge-switches-to-a-new-axl-in-place). The bridge removes them with the session file; each bridge also removes, at start, the `<pid>.*` files of harness processes that are no longer running (a harness killed before its bridge could clean up). Files of a live pid are never touched. |
 | `<file>.axl-backup-<UTC timestamp>` | A copy of a harness file from before it was edited. |
 | `~/.axl/logs/axl.log` | The local service's log. |
 

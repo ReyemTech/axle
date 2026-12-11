@@ -293,7 +293,7 @@ async fn a_too_old_client_stays_fail_open_and_names_axl_upgrade() {
                 .as_str()
                 .unwrap();
             let rules = axle::install::INSTRUCTIONS.trim_end();
-            let notice = axle::hook::upgrade::outdated_text(axle::version::VERSION, "99.0.0");
+            let notice = axle::hook::upgrade::outdated_text(axle::version::VERSION, "99.0.0", true);
             assert_eq!(ctx, format!("{rules}\n\n{notice}"));
         } else {
             assert_eq!(o.stdout, "", "{event}: no notice in hook output");

@@ -26,13 +26,27 @@ pub fn refreshed_text(version: &str) -> String {
     )
 }
 
-/// The outdated notice: this axl `version` is older than `target`.
-pub fn outdated_text(version: &str, target: &str) -> String {
+/// The outdated notice: this axl `version` is older than `target`. With `in_place` (the
+/// bridge switches to a newly installed axl by itself, `bridge::reexec`), the restart is
+/// only a fallback.
+pub fn outdated_text(version: &str, target: &str, in_place: bool) -> String {
+    let after = if in_place {
+        "Axle's MCP bridge then switches to the new version in place within a minute; ask \
+         them to restart this session only if Axle's tools still look stale after that."
+    } else {
+        "Then ask them to restart this session."
+    };
     format!(
         "axl {version} is older than {target}. Ask the user whether to upgrade; only if they \
-         say yes, run `{}` in your shell, then ask them to restart this session.",
+         say yes, run `{}` in your shell. {after}",
         crate::latest_release::UPGRADE_COMMAND
     )
+}
+
+/// Whether the bridge switches to a newly installed axl in place, given
+/// `AXL_BRIDGE_AUTO_REEXEC` (Unix only).
+pub fn upgrades_in_place(auto_reexec: Option<&str>) -> bool {
+    cfg!(unix) && crate::bridge::reexec::enabled(auto_reexec)
 }
 
 /// Where the notices this session was shown are recorded.
@@ -128,6 +142,8 @@ pub async fn server_version(client: &reqwest::Client, info: &SessionInfo) -> Opt
 pub struct Found {
     pub refreshed: bool,
     pub outdated: Option<String>,
+    /// The session's bridge upgrades in place (`upgrades_in_place`).
+    pub in_place: bool,
 }
 
 /// The notices to inject: `found` minus those already recorded in `record` (then recorded
@@ -138,7 +154,10 @@ pub fn select(found: &Found, record: Option<&Path>, fresh_start: bool) -> Vec<St
         picked.push((format!("refreshed {VERSION}"), refreshed_text(VERSION)));
     }
     if let Some(target) = &found.outdated {
-        picked.push((format!("outdated {target}"), outdated_text(VERSION, target)));
+        picked.push((
+            format!("outdated {target}"),
+            outdated_text(VERSION, target, found.in_place),
+        ));
     }
     let Some(path) = record else {
         return if fresh_start {
@@ -184,13 +203,21 @@ mod tests {
 
     #[test]
     fn texts_name_the_command_and_the_restart() {
-        let t = outdated_text("0.1.0", "0.2.0");
-        assert!(t.contains("axl 0.1.0 is older than 0.2.0"), "{t}");
-        assert!(
-            t.contains("only if they say yes, run `axl upgrade --yes`"),
-            "{t}"
-        );
-        assert!(t.contains("restart this session"), "{t}");
+        for in_place in [false, true] {
+            let t = outdated_text("0.1.0", "0.2.0", in_place);
+            assert!(t.contains("axl 0.1.0 is older than 0.2.0"), "{t}");
+            assert!(
+                t.contains("only if they say yes, run `axl upgrade --yes`"),
+                "{t}"
+            );
+            assert!(t.contains("restart this session"), "{t}");
+        }
+        let t = outdated_text("0.1.0", "0.2.0", true);
+        assert!(t.contains("switches to the new version in place"), "{t}");
+        assert!(t.contains("only if Axle's tools still look stale"), "{t}");
+        assert!(!outdated_text("0.1.0", "0.2.0", false).contains("in place"));
+        assert!(upgrades_in_place(None) == cfg!(unix));
+        assert!(!upgrades_in_place(Some("off")));
         assert!(refreshed_text("0.2.0").contains("upgrade to v0.2.0"));
     }
 
@@ -202,6 +229,7 @@ mod tests {
         let both = Found {
             refreshed: true,
             outdated: Some("9.0.0".into()),
+            in_place: true,
         };
         assert_eq!(select(&both, Some(&record), false).len(), 2);
         assert!(
@@ -212,6 +240,7 @@ mod tests {
         let newer = Found {
             refreshed: true,
             outdated: Some("9.1.0".into()),
+            in_place: true,
         };
         let again = select(&newer, Some(&record), false);
         assert_eq!(again.len(), 1);
