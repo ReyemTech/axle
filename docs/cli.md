@@ -243,11 +243,28 @@ exit status unchanged. On the side it writes the `rate_limits` it was given to
 network call, reads no credential (the account is a hash of `oauthAccount.accountUuid` in
 `~/.claude.json`), and any problem on Axle's side is silent: your line is still printed.
 
+It also writes the context Claude Code measured (`context_window`, which it passes only to
+the statusline) to `~/.axl/sessions/<Claude session id>.ctx.json` (mode 0600, written to a
+temp file and renamed; the sessions folder must already exist, Axle never creates `~/.axl`
+from here): `{"session_id", "used_pct", "total_tokens", "at"}`, where `used_pct` is 100 minus
+`remaining_percentage` (else `used_percentage`, else `current_usage` over the window) and
+`at` is unix seconds. The Stop hook prefers it over its estimate from the transcript (see
+[how full the context is](harnesses/claude-code.md#resuming-after-compaction)). Files older than
+a day are swept by the bridge.
+
+`axl statusline` itself takes an optional command, `axl statusline -- <command…>`: it runs
+`<command…>` (joined by spaces, through `sh -c`) instead of the line the manifest recorded,
+with the same stdin, and passes its stdout and exit status through byte for byte. Without a
+command of either kind it prints a minimal line of its own, the model and the context in use
+(`Opus · ctx 42%`).
+
 The settings file is backed up first as `settings.json.axl-backup-<UTC timestamp>`, and your
 previous `statusLine` is recorded in `~/.axl/install-manifest.json`. Running it again changes
 nothing. `axl uninstall --statusline`, or a full `axl uninstall`, puts your `statusLine` back
 (or removes it when you had none); a statusline you changed by hand since is left alone.
-Without it, a Claude subscription session has no limit reading and autonomy never wakes it.
+Without it, a Claude subscription session has no limit reading and autonomy never wakes it,
+and the context reading for session handoffs is an estimate (or a third-party statusline's
+file, when there is one).
 
 ## `axl login`
 

@@ -59,7 +59,8 @@ pub fn path(home: &Path, harness_pid: u32) -> PathBuf {
 
 /// Removes the files in `<home>/.axl/sessions` named for a harness process (`<pid>.…`)
 /// that is gone: they outlive a harness that was killed before its bridge could clean up.
-/// Files of live processes, hidden temp files, other names and directories are never
+/// `axl statusline`'s context files (`<claude-session>.ctx.json`) go once they are a day
+/// old. Files of live processes, hidden temp files, other names and directories are never
 /// touched. Best effort; how many files were removed.
 pub fn sweep_dead(home: &Path) -> usize {
     sweep_dead_with(home, pid_alive)
@@ -77,6 +78,19 @@ pub fn sweep_dead_with(home: &Path, alive: impl Fn(u32) -> bool) -> usize {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
+        if name.ends_with(CTX_SUFFIX) && !name.starts_with('.') {
+            let old = entry
+                .metadata()
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > CTX_MAX_AGE);
+            if old && std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
         let Some((digits, _)) = name.split_once('.') else {
             continue;
         };
@@ -98,6 +112,11 @@ pub fn sweep_dead_with(home: &Path, alive: impl Fn(u32) -> bool) -> usize {
     }
     removed
 }
+
+/// The name ending of `axl statusline`'s context files.
+const CTX_SUFFIX: &str = ".ctx.json";
+/// How long a context file is kept: long past any Stop hook that could read it fresh.
+const CTX_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// Whether process `pid` exists (one owned by another user counts).
 pub fn pid_alive(pid: u32) -> bool {

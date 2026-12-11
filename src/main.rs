@@ -96,9 +96,15 @@ enum Command {
         args: Vec<String>,
     },
     /// What Claude Code's statusline runs after `axl install --statusline`: prints your own
-    /// statusline unchanged and passes the rate-limit windows to Axle
+    /// statusline unchanged and passes the rate-limit windows and the context in use to Axle.
+    /// `axl statusline -- <command>` runs <command> as your line instead of the one the
+    /// install manifest recorded
     #[command(hide = true)]
-    Statusline,
+    Statusline {
+        /// `--` and the statusline command to run (optional)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Connect this machine to an Axle server: with a one-time code, or by approving in the
     /// browser
     Login {
@@ -643,7 +649,7 @@ async fn main() -> ExitCode {
             return axle::cli::gemini::run(args).await;
         }
         Command::Watch(args) => return axle::cli::watch::run(args).await,
-        Command::Hook { .. } | Command::Guard { .. } | Command::Statusline => {
+        Command::Hook { .. } | Command::Guard { .. } | Command::Statusline { .. } => {
             unreachable!("handled before argument parsing")
         }
         Command::Serve {
@@ -1420,22 +1426,25 @@ fn install_git_guard(dry_run: bool) -> ExitCode {
     }
 }
 
-/// `axl statusline`: reads stdin, writes the limits file (fail-open), runs the user's own
-/// statusline from the install manifest and passes its output through.
+/// `axl statusline [-- <command...>]`: reads stdin, writes the limits and context files
+/// (fail-open), runs the given command, else the user's own statusline from the install
+/// manifest, and passes its output through.
 fn statusline() -> i32 {
     use std::io::{Read, Write};
     let mut stdin = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut stdin);
+    let given = statusline_command(std::env::args().skip(2));
     let home = home_dir().ok();
-    let original = home.as_deref().and_then(|h| {
-        axle::install::Manifest::load(&axle::client::AxlDir::new(h))
-            .ok()
-            .and_then(|m| axle::statusline::original_command(&m))
+    let original = given.or_else(|| {
+        home.as_deref().and_then(|h| {
+            axle::install::Manifest::load(&axle::client::AxlDir::new(h))
+                .ok()
+                .and_then(|m| axle::statusline::original_command(&m))
+        })
     });
-    let Some(home) = home else {
-        return 0;
-    };
-    let pid = axle::statusline::harness_pid(&home);
+    // Without a home there is no Axle side to write: still the user's line.
+    let pid = home.as_deref().and_then(axle::statusline::harness_pid);
+    let home = home.unwrap_or_else(|| std::path::PathBuf::from("/nonexistent"));
     let out = axle::statusline::run(
         &stdin,
         original.as_deref(),
@@ -1447,6 +1456,19 @@ fn statusline() -> i32 {
     let _ = stdout.write_all(&out.stdout);
     let _ = stdout.flush();
     out.code
+}
+
+/// The command after `axl statusline`: the words after `--` (or all of them without one),
+/// joined by spaces for `sh -c`; `None` when there are none.
+fn statusline_command(args: impl Iterator<Item = String>) -> Option<String> {
+    let args: Vec<String> = args.collect();
+    let words = match args.iter().position(|a| a == "--") {
+        Some(i) => &args[i + 1..],
+        None => &args[..],
+    };
+    let cmd = words.join(" ");
+    // Never itself: that would run forever.
+    (!cmd.trim().is_empty() && !axle::install::statusline::is_axl_statusline(&cmd)).then_some(cmd)
 }
 
 /// `axl install --statusline`: the opt-in Claude Code statusline reader.

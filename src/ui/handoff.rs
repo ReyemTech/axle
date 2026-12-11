@@ -162,6 +162,7 @@ fn source_words(source: &str) -> &str {
     match source {
         "claude_transcript" => "Claude Code transcript",
         "claude_statusline" => "Claude Code status line",
+        "claude_statusline_file" => "Claude Code status line (third-party file)",
         "codex_app_server" => "Codex app server",
         "codex_rollout" => "Codex rollout",
         other => other,

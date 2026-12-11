@@ -577,9 +577,9 @@ types "continue". The flow, one record per handoff, visible in the UI:
    - **The owner** presses **Hand off** on a live agent's row on the Overview (always
      available).
    - **The context fills:** with `handoff.enabled` and `handoff.on_context`, the Stop hook
-     reads how full the context is from the transcript (Claude Code: the last main-chain
-     assistant turn's input, cache and output tokens over the model's window; Codex: the last
-     `token_count`) and asks for a handoff at `handoff.context_percent` (70% by default),
+     reads how full the context is (Claude Code: the value measured by its statusline when
+     one is fresh, else the last main-chain assistant turn's input, cache and output tokens
+     from the transcript over the model's window; Codex: the last `token_count`) and asks for a handoff at `handoff.context_percent` (70% by default),
      below the harness's own auto-compaction. Once per episode: a session that cancelled or
      lost its context handoff to a compaction is asked again only after its context shrank
      (below the threshold, or below where it was asked) and filled up again.

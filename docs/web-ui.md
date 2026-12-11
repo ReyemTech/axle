@@ -842,8 +842,9 @@ already under way) is shown in words.
 
 The row also shows how full the session's context is, once its hooks reported it: a chip such
 as "Context 41%", which turns amber and reads "Context 72% · high" at or over the project's
-`handoff.context_percent`. Its tooltip names the source (the Claude Code transcript, the Codex
-rollout) and how old the reading is.
+`handoff.context_percent`. Its tooltip names the source (the Claude Code status line, a
+third-party status line's file, the Claude Code transcript, the Codex rollout) and how old the
+reading is.
 
 A task page shows the same controls beside the owner while the owner's session is live:
 **Hand off**, or the handoff's state with **Cancel handoff**. In its history, a `handed off`

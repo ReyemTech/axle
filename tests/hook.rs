@@ -4724,3 +4724,78 @@ async fn claude_code_hook_stays_silent_inside_openhands_with_the_plugin() {
     let o = oh_hook(&home.0, &["user-prompt-submit"], "{}", inside).await;
     assert!(o.stdout.contains("prod down"), "{o:?}");
 }
+
+/// The Stop hook's context reading prefers the statusline's measured value (Axle's own file,
+/// then a third-party one in `TMPDIR`) over its estimate from the transcript.
+#[tokio::test]
+async fn claude_stop_prefers_measured_context() {
+    let (server, bodies) = compose_server().await;
+    let home = TempDir::new();
+    let tmp = TempDir::new();
+    write_session(&home.0, SessionId::new(), &server, "p");
+    let sid = "00000000-0000-4000-8000-0000000000c7";
+    // The transcript says 100k of Opus 5.5's 1M: 10%.
+    let transcript = home.0.join("t.jsonl");
+    std::fs::write(
+        &transcript,
+        json!({"type": "assistant", "message": {"model": "claude-opus-5-5", "usage": {
+            "input_tokens": 100_000, "output_tokens": 0}}})
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let stdin = json!({"hook_event_name": "Stop", "stop_hook_active": false,
+                       "session_id": sid, "transcript_path": transcript})
+    .to_string();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let axl_file = axle::statusline::ctx_path(&home.0, sid).unwrap();
+    std::fs::write(
+        &axl_file,
+        json!({"session_id": sid, "used_pct": 41.5, "total_tokens": 1_000_000, "at": now})
+            .to_string(),
+    )
+    .unwrap();
+    let third = tmp.0.join(format!("claude-ctx-{sid}.json"));
+    std::fs::write(
+        &third,
+        json!({"session_id": sid, "remaining_percentage": 70, "used_pct": 30, "timestamp": now})
+            .to_string(),
+    )
+    .unwrap();
+    let stop = || {
+        let (h, t, s) = (home.0.clone(), tmp.0.clone(), stdin.clone());
+        tokio::task::spawn_blocking(move || {
+            let t = t.display().to_string();
+            hook_envs(
+                &h,
+                &["stop"],
+                &s,
+                Some("tok"),
+                &[("AXL_HOOK_BUDGET_MS", "20000"), ("TMPDIR", &t)],
+            )
+        })
+    };
+    let context = |i: usize| bodies.lock().unwrap()[i]["context"].clone();
+
+    stop().await.unwrap();
+    let c = context(0);
+    assert_eq!(c["source"], "claude_statusline", "{c}");
+    assert_eq!(c["percent"], 41.5);
+    assert_eq!(
+        (c["tokens"].as_i64(), c["window"].as_i64()),
+        (Some(415_000), Some(1_000_000))
+    );
+
+    std::fs::remove_file(&axl_file).unwrap();
+    stop().await.unwrap();
+    let c = context(1);
+    assert_eq!(c["source"], "claude_statusline_file", "{c}");
+    assert_eq!(c["percent"], 30.0);
+
+    std::fs::remove_file(&third).unwrap();
+    stop().await.unwrap();
+    let c = context(2);
+    assert_eq!(c["source"], "claude_transcript", "{c}");
+    assert_eq!(c["percent"], 10.0);
+    assert_eq!(c["window"], 1_000_000);
+}
