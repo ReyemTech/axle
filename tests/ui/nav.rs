@@ -459,3 +459,57 @@ async fn nav_flows_reload_when_their_session_was_renewed() {
         "nothing performed"
     );
 }
+
+#[tokio::test]
+async fn an_explicit_all_projects_survives_the_pages_own_links() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    app.agent(WEB_APP, "mac", "claude-code").await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let (_, cookies) = post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(
+            &csrf,
+            &[("project", &a.agent.project_id.unwrap().to_string())],
+        ),
+        "http://localhost/ui/board",
+    )
+    .await;
+    let scoped = format!("{cookie}; {}", scope_pair(&cookies));
+    let hrefs = |page: &Page, css: &str| -> Vec<String> {
+        page.html()
+            .select(&Selector::parse(css).unwrap())
+            .filter_map(|a| a.value().attr("href").map(str::to_string))
+            .collect()
+    };
+    // Board: the priority and density links keep `project=` (All), not the remembered one.
+    let board = app.get("/ui/board?project=", Some(&scoped)).await;
+    let links: Vec<String> = hrefs(&board, "main a[href^='/ui/board']")
+        .into_iter()
+        .filter(|h| h.contains("priority=") || h.contains("density"))
+        .collect();
+    assert!(!links.is_empty());
+    for h in &links {
+        assert!(h.contains("project=&") || h.ends_with("project="), "{h}");
+    }
+    // Following one shows every project.
+    let high = app
+        .get("/ui/board?project=&priority=high", Some(&scoped))
+        .await;
+    assert_eq!(high.status, StatusCode::OK);
+    // History: its own links keep the explicit All.
+    let history = app.get("/ui/history?project=&q=x", Some(&scoped)).await;
+    let own: Vec<String> = hrefs(&history, "main a[href^='/ui/history?']");
+    assert!(own.iter().all(|h| h.contains("project=")), "{own:?}");
+    // Without the override, links carry the remembered project as before.
+    let remembered = app.get("/ui/board", Some(&scoped)).await;
+    let id = a.agent.project_id.unwrap().to_string();
+    assert!(
+        hrefs(&remembered, "main a[href*='priority=']")
+            .iter()
+            .all(|h| h.contains(&format!("project={id}")))
+    );
+}

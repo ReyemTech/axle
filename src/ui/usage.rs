@@ -793,6 +793,7 @@ pub async fn usage_page(
     ]
     .into_iter()
     .filter_map(|(k, v)| given(v).map(|v| (k, v.to_string())))
+    .chain(super::nav::explicit_all(q.project.as_deref()).then(|| ("project", String::new())))
     .collect();
     rows.retain(|r| r.requests > 0);
     sort_rows(&mut rows);

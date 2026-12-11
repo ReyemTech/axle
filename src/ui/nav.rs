@@ -45,6 +45,12 @@ pub async fn scoped_project(
     Ok(state.store.get_project(id).await?.map(|p| p.id.to_string()))
 }
 
+/// Whether a page's `?project=` chose All projects explicitly (present and blank), which
+/// its own links must keep so the remembered scope does not return on the next click.
+pub fn explicit_all(url: Option<&str>) -> bool {
+    url.is_some_and(|p| p.trim().is_empty())
+}
+
 #[derive(Deserialize)]
 pub struct ScopeForm {
     /// A project id, or blank for All projects.

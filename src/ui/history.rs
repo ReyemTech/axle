@@ -155,7 +155,9 @@ pub async fn history(
     let more = tasks.len() > HISTORY_PAGE as usize;
     tasks.truncate(HISTORY_PAGE as usize);
 
-    let project_param = project_id.map(|p| p.to_string());
+    let project_param = project_id
+        .map(|p| p.to_string())
+        .or_else(|| super::nav::explicit_all(q.project.as_deref()).then(String::new));
     let next = match (more, tasks.last()) {
         (true, Some(last)) => Some(href(
             auto,
