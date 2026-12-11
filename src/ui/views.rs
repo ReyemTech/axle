@@ -1269,7 +1269,8 @@ struct BoardPage {
     /// The columns re-fetch URL, with the board's filters.
     columns_href: String,
     columns: Vec<ColumnView>,
-    needs: Needs,
+    /// The Needs you strip; `None` on a boosted navigation, where it loads itself.
+    needs: Option<Needs>,
     /// Where the Done column's Ack forms return to: the board, with its project filter.
     ack_back: String,
     /// The viewer's card density, and the links that switch it.
@@ -2153,12 +2154,14 @@ pub async fn board(
         ProjectPicker::new("new-project", "project", "Lead project").required(),
         &projects,
     );
-    let needs = Needs::load(&state, &mut labels).await?;
-    let shell = if session.partial {
-        Shell::content_only(&session, Nav::Board)
+    // A boosted navigation shows the page without waiting for Needs you: the strip loads
+    // itself next (and the top bar it would count for is kept).
+    let (shell, needs) = if session.partial {
+        (Shell::content_only(&session, Nav::Board), None)
     } else {
+        let needs = Needs::load(&state, &mut labels).await?;
         let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
-        Shell::with_pulse(&session, Nav::Board, pulse)
+        (Shell::with_pulse(&session, Nav::Board, pulse), Some(needs))
     };
     html(&BoardPage {
         shell,
@@ -2300,7 +2303,8 @@ struct OverviewPage {
     shell: Shell,
     counters: Counters,
     agents: Vec<AgentCard>,
-    needs: Needs,
+    /// The Needs you strip; `None` on a boosted navigation, where it loads itself.
+    needs: Option<Needs>,
 }
 
 #[derive(Template)]
@@ -2496,12 +2500,17 @@ pub async fn overview(
 ) -> UiResult<Response> {
     let (counters, agents) = overview_data(&state).await?;
     let mut labels = Labels::load(&*state.store).await?;
-    let needs = Needs::load(&state, &mut labels).await?;
-    let shell = if session.partial {
-        Shell::content_only(&session, Nav::Overview)
+    // A boosted navigation shows the page without waiting for Needs you: the strip loads
+    // itself next (and the top bar it would count for is kept).
+    let (shell, needs) = if session.partial {
+        (Shell::content_only(&session, Nav::Overview), None)
     } else {
+        let needs = Needs::load(&state, &mut labels).await?;
         let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
-        Shell::with_pulse(&session, Nav::Overview, pulse)
+        (
+            Shell::with_pulse(&session, Nav::Overview, pulse),
+            Some(needs),
+        )
     };
     html(&OverviewPage {
         shell,

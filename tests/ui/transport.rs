@@ -103,6 +103,17 @@ async fn boosted_navigation_renders_only_the_content() {
         .unwrap();
     let (_, part) = send_full(&app, req).await;
     assert!(part.body.contains("data-nav-current=\"/ui/board\""));
+    // The Needs you strip does not hold the page up: it loads itself after the swap.
+    assert_eq!(
+        select_texts(
+            &part,
+            "#needs-you[hx-get=\"/ui/needs-you\"][hx-trigger=\"load, axl:refresh\"][sse-swap=\"needs-strip\"]"
+        )
+        .len(),
+        1,
+        "{}",
+        part.body
+    );
 
     // A history restore (cache miss) and a plain htmx fragment request get the full page.
     let req = hx(Request::get("/ui/board"), &cookie, true)
