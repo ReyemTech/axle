@@ -83,7 +83,7 @@ pub fn detect(cwd: &Path, env: &Env, host: &str) -> Detected {
     let deadline = Instant::now() + GIT_TIMEOUT;
     let root = git_toplevel(cwd, deadline).unwrap_or_else(|| cwd.to_path_buf());
     let folder = Some(folder_hash(&root));
-    let key = origin_key(&root, deadline)
+    let key = origin_key(cwd, &root, deadline)
         .map(|o| o.key)
         .or_else(|| local_key(host, &root));
     Detected { key, folder }
@@ -106,15 +106,18 @@ struct OriginKey {
 /// repository seen twice (a cycle), a path that is not a repository, a repository without
 /// an `origin`, or any git error gives `None`, so the caller falls back to a local project.
 /// Linked worktrees share their repository's config, so they resolve like it.
-fn origin_key(root: &Path, deadline: Instant) -> Option<OriginKey> {
-    let mut url = git_origin(root, false, deadline)?;
+/// The session's own repository is read from `cwd`, where git found it, so a relative
+/// `GIT_DIR` inherited from the session keeps its meaning; `root` (its top level) anchors a
+/// relative local-path remote.
+fn origin_key(cwd: &Path, root: &Path, deadline: Instant) -> Option<OriginKey> {
+    let mut url = git_origin(cwd, false, deadline)?;
     if let Some(key) = normalize_origin(&url) {
         return Some(OriginKey {
             key,
             clone_of: None,
         });
     }
-    let mut seen = vec![git_common_dir(root, false, deadline)?];
+    let mut seen = vec![git_common_dir(cwd, false, deadline)?];
     let mut dir = root.to_path_buf();
     let mut clone_of = None;
     for _ in 0..MAX_LOCAL_HOPS {
@@ -281,7 +284,7 @@ pub fn describe(cwd: &Path, env: &Env, host: &str) -> String {
         };
     }
     let root = project_root(cwd);
-    match origin_key(&root, Instant::now() + GIT_TIMEOUT) {
+    match origin_key(cwd, &root, Instant::now() + GIT_TIMEOUT) {
         Some(OriginKey {
             key,
             clone_of: Some(source),

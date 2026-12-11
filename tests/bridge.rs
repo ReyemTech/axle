@@ -2540,3 +2540,37 @@ async fn openhands_bridges_of_one_parent_keep_their_own_session_files() {
     assert_eq!(pid, pb);
     let _ = b.close().await;
 }
+
+/// A session in a subdirectory with a relative `GIT_DIR` (relative to the working directory)
+/// and an explicit `GIT_WORK_TREE` still reads its own origin: the first lookup runs where
+/// git found the repository, not at the top level, so the relative path keeps its meaning.
+#[test]
+fn a_relative_git_dir_from_a_subdirectory_still_reads_the_origin() {
+    let root = TempDir::new();
+    let repo = root.0.join("repo");
+    repo_with_commit(&repo);
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:ReyemTech/iac.git",
+        ],
+    );
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_axl"))
+        .args(["project", "pin", "--show"])
+        .current_dir(&sub)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &root.0)
+        .env("GIT_DIR", "../.git")
+        .env("GIT_WORK_TREE", &repo)
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("github.com/reyemtech/iac"), "{text}");
+}
