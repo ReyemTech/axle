@@ -130,7 +130,7 @@ a skip. The details of when each acts are in
 | `stack_retarget` | the PR's stacked parent merged | retarget the PR's base (with `delivery.retarget_stacked` and a write credential), else a note with the command |
 | `conflict_note` | the PR conflicts with its base while the task is `claimed` or `delivering` | note and a wake, once per head |
 | `auto_complete` | with `delivery.auto_complete`: the stack is clean, or merged, or got new findings after completion | complete the task, or send it back to `claimed` |
-| `stage_merged` | the PR merged into the default branch and no PR of the stack is open | stage move to Merged |
+| `stage_merged` | the PR's work landed on the default branch ([how](#guarantees)) and no PR of the stack is open | stage move to Merged |
 | `release_stage` | a GitHub release or tag contains the merge commit | stage move to Released, with the version |
 | `deploy_stage` | a successful deployment to the required environment contains the merge commit | stage move to Deployed (another environment: a note on the task) |
 
@@ -175,6 +175,33 @@ repositories that credential serves. A repository GitHub does not show (`not_fou
 `missing_permission`) waits on its own; the others go on. A projector error on one PR does
 not stop the other PRs of the same read. Executor work is serialized per repository. Nothing
 is lost while paused: the next good read sees the current state.
+
+**Landing is what the default branch holds.** `stage_merged`, `auto_complete` (for a merged
+stack) and the release and deploy compares all ask the same question: did this merged PR's
+work reach the default branch, and with which commit? It is decided in two steps:
+
+1. **The stack walk.** A PR merged into the default branch landed with its merge commit. A
+   PR merged into a stack parent's branch follows the parents the engine has stored: an
+   open parent means it follows that PR until it merges; a chain of merged parents that
+   reaches the default branch means it landed with the last parent's merge commit.
+2. **What GitHub says.** When the walk does not reach the default branch (no stored parent
+   for the branch it merged into, because no task links that PR or it merged before the
+   engine started; a parent closed without merging; or a merge into the parent's branch
+   after the parent merged, as a merge queue does when it lands a stack in one batch), the
+   observer reads, for each linked merged PR, whether the default branch contains the PR's
+   merge commit (`compare`) and which PR from the branch it merged into merged into the
+   default branch (`pulls?head=…&base=…`). Contained means landed, with the PR's own merge
+   commit, at the time of the first such PR merged after it (else its own merge time). Not
+   contained, but a PR from that branch merged into the default branch after it (a squash
+   or rebase merge rewrites the commits): landed with that PR's merge commit. Neither: the
+   skip names why, and a failed read says "couldn't verify landing: <class>" rather than
+   guessing.
+
+The answer is kept on the PR's snapshot for its merge commit and default branch only. Once it
+says landed it is final and not read again; otherwise it is read again at most once a
+minute, at most ten PRs per repository read, and not at all for a PR merged more than 14
+days ago. A failed read stays on its own PR. A PR read again on its own (a webhook) keeps
+the answer.
 
 ## Operate it
 

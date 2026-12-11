@@ -656,7 +656,12 @@ repository only. A project without stages never causes a request.
   other merge. A longer chain is followed to its root. A child merged into a parent's branch
   after that parent already merged is "merged into" that branch (the commits stayed there).
   The merged child is read once, until its merge is stored; the parent's merge, when the
-  engine reads it, moves the child.
+  engine reads it, moves the child. When the engine has no stored parent to follow (a parent
+  PR no task links, or one merged before the engine started), or a merge queue landed the
+  child while its base still named the parent's branch, it asks GitHub whether the default
+  branch contains the child's merge commit, or which PR merged that branch into the default
+  branch after the child merged: either one moves the child to Merged
+  ([how landing is decided](engine.md#guarantees)).
 - **Stalls.** A PR closed without merging, merged into an unrelated branch (`release/1.4`),
   or merged into a stack whose parent PR was then closed unmerged, leaves the task in In PR
   with a chip "PR closed unmerged", "merged into release/1.4" or "stack closed at #12" and a
