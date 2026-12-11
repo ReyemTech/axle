@@ -160,7 +160,11 @@ fn local_path(url: &str) -> Option<PathBuf> {
         if !scheme.eq_ignore_ascii_case("file") {
             return None;
         }
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        // Only an exact `localhost` authority is this machine (`file://localhostfoo/…` is not).
+        let rest = match rest.strip_prefix("localhost") {
+            Some(path) if path.starts_with('/') => path,
+            _ => rest,
+        };
         return rest.starts_with('/').then(|| PathBuf::from(rest));
     }
     if url

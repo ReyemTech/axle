@@ -308,6 +308,20 @@ fn a_clone_of_a_local_checkout_resolves_to_its_origin() {
         resolve_project(&second, &none, "mac").as_deref(),
         Some("github.com/reyemtech/iac")
     );
+    set_origin(&second, &format!("file://localhost{}", checkout.display()));
+    assert_eq!(
+        resolve_project(&second, &none, "mac").as_deref(),
+        Some("github.com/reyemtech/iac")
+    );
+    // `localhostfoo` is another host, not this machine.
+    set_origin(
+        &second,
+        &format!("file://localhostfoo{}", checkout.display()),
+    );
+    assert_eq!(
+        resolve_project(&second, &none, "mac").as_deref(),
+        Some("local/mac/second")
+    );
     set_origin(&second, "../iac-axl-e5d35529-repo");
     assert_eq!(
         resolve_project(&second.join("."), &none, "mac").as_deref(),
