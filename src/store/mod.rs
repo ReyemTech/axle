@@ -1447,7 +1447,8 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
     ) -> StoreResult<u64>;
     /// How many messages `inbox` with no filter (`importance`: only that importance) would
-    /// return, without writing anything.
+    /// return, without writing anything. For the human, a count of its open rows (all written
+    /// at send time) over an index.
     async fn unread_count(&self, to: Recipient, importance: Option<Importance>)
     -> StoreResult<u64>;
     /// The recipient's direct mail (addressed to its agent or its session, never project or
@@ -1495,10 +1496,11 @@ pub trait Store: Send + Sync {
     /// Delivery receipts for `ids`, in the same order (an unknown id gets an empty receipt).
     async fn message_receipts(&self, ids: &[MessageId]) -> StoreResult<Vec<MessageReceipt>>;
     /// What waits on the human's attention, oldest first, at most `limit`: unarchived
-    /// human-due messages (their own rows, and thread posts not yet materialised) that are not
-    /// plans and either meet their project's threshold in `min` or carry quick-reply options
-    /// (a question). The thresholds apply before the limit. Read-only: nothing is marked
-    /// delivered.
+    /// human-due messages (the human's unacked rows; an agent's post in the thread of a task
+    /// the human created gets its row at send time) that are not plans and either meet their
+    /// project's threshold in `min` or carry quick-reply options (a question). The thresholds
+    /// apply before the limit. Read-only: nothing is marked delivered. An index read of the
+    /// human's open rows, never a scan of every message.
     async fn human_attention(
         &self,
         limit: u32,

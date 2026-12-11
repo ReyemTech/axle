@@ -93,14 +93,78 @@ fn recipient_binds(to: Recipient) -> (Option<String>, Option<String>) {
     (agent.map(|a| a.to_string()), session.map(|s| s.to_string()))
 }
 
-/// Gives the recipient a row for every project / task message now due to it.
+/// Gives the recipient a row for every project / task message now due to it. The human's
+/// rows are all written at send time (`insert_message`), so it has nothing to materialise.
 async fn materialize(
     conn: &mut SqliteConnection,
     in_scope: &str,
     to: Recipient,
 ) -> StoreResult<()> {
-    let (agent, _) = recipient_binds(to);
-    materialize_for(conn, in_scope, agent.as_deref()).await
+    match to {
+        Recipient::Human => Ok(()),
+        Recipient::Agent { agent, .. } => {
+            materialize_for(conn, in_scope, Some(&agent.to_string())).await
+        }
+    }
+}
+
+/// The human's open rows (alias `r`), joined to their messages (alias `m`) in scope `?1`:
+/// literally the predicate of the partial index `message_recipients_human_open`, which every
+/// read of them names.
+macro_rules! human_open_rows {
+    () => {
+        " FROM message_recipients r INDEXED BY message_recipients_human_open
+          JOIN messages m ON m.scope_id = ?1 AND m.id = r.message_id
+         WHERE r.scope_id = ?1 AND r.recipient_agent_id IS NULL
+           AND r.recipient_session_id IS NULL AND r.acked_at IS NULL"
+    };
+}
+
+/// `unread_count` for the human (`?2` importance or NULL): its open rows of mail an agent sent.
+#[doc(hidden)]
+pub fn human_unread_sql() -> &'static str {
+    concat!(
+        "SELECT COUNT(*)",
+        human_open_rows!(),
+        " AND m.from_agent_id IS NOT NULL AND (?2 IS NULL OR m.importance = ?2)"
+    )
+}
+
+/// `human_attention`: `?2` limit, `?3` thresholds (`AttentionThresholds::to_json`: the
+/// message's live project's rank, else `*`), `?4` snooze mode (0 every message, 1 those whose
+/// Reply card is not snoozed at `?5`, 2 only those whose card is).
+#[doc(hidden)]
+pub fn human_attention_sql() -> &'static str {
+    concat!(
+        "SELECT ",
+        message_cols!(),
+        human_open_rows!(),
+        " AND ((CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
+                  >= COALESCE(
+                      json_extract(?3, '$.\"' || (SELECT COALESCE(p.merged_into, p.id)
+                                                     FROM projects p
+                                                    WHERE p.scope_id = ?1
+                                                      AND p.id = m.project_id) || '\"'),
+                      json_extract(?3, '$.\"*\"'))
+                OR m.options IS NOT NULL)
+           AND m.kind <> 'plan'
+           AND (?4 = 0 OR (?4 = 2) = EXISTS (
+                    SELECT 1 FROM needs_you_hides h
+                     WHERE h.scope_id = ?1 AND h.card_key = 'reply:' || m.id
+                       AND (h.until IS NULL OR h.until > ?5)))
+         ORDER BY m.seq LIMIT ?2"
+    )
+}
+
+/// `urgent_attention_tasks`: the tasks of the human's open urgent rows, each once.
+#[doc(hidden)]
+pub fn urgent_attention_tasks_sql() -> &'static str {
+    concat!(
+        "SELECT DISTINCT m.task_id",
+        human_open_rows!(),
+        " AND m.importance = 'urgent' AND m.kind <> 'plan' AND m.task_id IS NOT NULL
+         ORDER BY m.task_id"
+    )
 }
 
 /// Runs a per-id `UPDATE` (binds `?1` scope, `?2` agent, `?3` session, `?4` now, `?5` message
@@ -322,6 +386,14 @@ impl SqliteStore {
         to: Recipient,
         importance: Option<Importance>,
     ) -> StoreResult<u64> {
+        if to == Recipient::Human {
+            let n: i64 = sqlx::query_scalar(human_unread_sql())
+                .bind(self.db.scope())
+                .bind(importance.map(|i| i.as_str()))
+                .fetch_one(&mut *self.db.read().await?)
+                .await?;
+            return Ok(n as u64);
+        }
         let (agent, session) = recipient_binds(to);
         let n: i64 = sqlx::query_scalar(concat!(
             "SELECT (SELECT COUNT(*) FROM message_recipients r
@@ -519,68 +591,27 @@ impl SqliteStore {
         snoozed: i64,
         now: Option<OffsetDateTime>,
     ) -> StoreResult<Vec<Message>> {
-        // `?4` is `AttentionThresholds::to_json`: the message's (live) project's rank, else `*`.
-        sqlx::query(concat!(
-            "SELECT ",
-            message_cols!(),
-            " FROM messages m
-             WHERE m.scope_id = ?1
-               AND ((CASE m.importance WHEN 'urgent' THEN 2 WHEN 'high' THEN 1 ELSE 0 END)
-                      >= COALESCE(
-                          json_extract(?4, '$.\"' || (SELECT COALESCE(p.merged_into, p.id)
-                                                         FROM projects p
-                                                        WHERE p.scope_id = ?1
-                                                          AND p.id = m.project_id) || '\"'),
-                          json_extract(?4, '$.\"*\"'))
-                    OR m.options IS NOT NULL)
-               AND m.kind <> 'plan'
-               AND (EXISTS (SELECT 1 FROM message_recipients r
-                            WHERE r.scope_id = ?1 AND r.message_id = m.id
-                              AND r.recipient_agent_id IS NULL
-                              AND r.recipient_session_id IS NULL AND r.acked_at IS NULL)
-                    OR (",
-            pending_messages!(),
-            "))
-               AND (?5 = 0 OR (?5 = 2) = EXISTS (
-                        SELECT 1 FROM needs_you_hides h
-                         WHERE h.scope_id = ?1 AND h.card_key = 'reply:' || m.id
-                           AND (h.until IS NULL OR h.until > ?6)))
-             ORDER BY m.seq LIMIT ?3"
-        ))
-        .bind(self.db.scope())
-        .bind(Option::<String>::None)
-        .bind(i64::from(limit))
-        .bind(min.to_json())
-        .bind(snoozed)
-        .bind(now.map(ts::enc))
-        .fetch_all(&mut *self.db.read().await?)
-        .await?
-        .iter()
-        .map(message_from)
-        .collect()
+        sqlx::query(human_attention_sql())
+            .bind(self.db.scope())
+            .bind(i64::from(limit))
+            .bind(min.to_json())
+            .bind(snoozed)
+            .bind(now.map(ts::enc))
+            .fetch_all(&mut *self.db.read().await?)
+            .await?
+            .iter()
+            .map(message_from)
+            .collect()
     }
 
     pub(super) async fn urgent_attention_tasks(&self) -> StoreResult<Vec<TaskId>> {
-        sqlx::query(concat!(
-            "SELECT DISTINCT m.task_id FROM messages m
-             WHERE m.scope_id = ?1 AND m.importance = 'urgent' AND m.kind <> 'plan'
-               AND m.task_id IS NOT NULL
-               AND (EXISTS (SELECT 1 FROM message_recipients r
-                            WHERE r.scope_id = ?1 AND r.message_id = m.id
-                              AND r.recipient_agent_id IS NULL
-                              AND r.recipient_session_id IS NULL AND r.acked_at IS NULL)
-                    OR (",
-            pending_messages!(),
-            "))
-             ORDER BY m.task_id"
-        ))
-        .bind(self.db.scope())
-        .bind(Option::<String>::None)
-        .fetch_all(&mut *self.db.read().await?)
-        .await?
-        .iter()
-        .map(|row| uuid_of(row.try_get("task_id")?))
-        .collect()
+        sqlx::query(urgent_attention_tasks_sql())
+            .bind(self.db.scope())
+            .fetch_all(&mut *self.db.read().await?)
+            .await?
+            .iter()
+            .map(|row| uuid_of(row.try_get("task_id")?))
+            .collect()
     }
 
     pub(super) async fn message_receipts(
