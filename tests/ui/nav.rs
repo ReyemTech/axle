@@ -371,6 +371,19 @@ async fn the_needs_page_follows_the_scope() {
     let page = app.get("/ui/needs", Some(&scoped)).await;
     assert!(page.body.contains("Infra needs a key"));
     assert!(!page.body.contains("Web needs a key"));
+    // Its live re-fetch keeps the scope.
+    let href = page
+        .html()
+        .select(&Selector::parse("#needs-you").unwrap())
+        .next()
+        .unwrap()
+        .value()
+        .attr("hx-get")
+        .unwrap()
+        .to_string();
+    let refetch = app.get(&href, Some(&scoped)).await;
+    assert!(refetch.body.contains("Infra needs a key"), "{href}");
+    assert!(!refetch.body.contains("Web needs a key"), "{href}");
     let all = app.get("/ui/needs?project=", Some(&scoped)).await;
     assert!(all.body.contains("Infra needs a key") && all.body.contains("Web needs a key"));
 }

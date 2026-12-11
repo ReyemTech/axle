@@ -2005,6 +2005,8 @@ struct NeedsFullFragment {
     csrf: Option<String>,
     needs: Needs,
     back: &'static str,
+    /// The project key the page is scoped to (`""`: All projects), kept on its re-fetch.
+    scope_key: String,
 }
 
 #[derive(Template)]
@@ -2013,6 +2015,8 @@ struct NeedsPage {
     shell: Shell,
     needs: Needs,
     back: &'static str,
+    /// The project key the page is scoped to (`""`: All projects), kept on its re-fetch.
+    scope_key: String,
 }
 
 /// The full page's own path, which its forms send as `back`.
@@ -2022,6 +2026,9 @@ pub(super) const NEEDS_PAGE: &str = "/ui/needs";
 pub struct NeedsQuery {
     #[serde(default)]
     pub back: Option<String>,
+    /// The full page's project scope, as a key (blank: All projects).
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 /// The region on its own, for a re-fetch: the strip's summary (the default; its rows come
@@ -2035,11 +2042,20 @@ pub async fn needs_fragment(
     let needs = Needs::load(&state, &mut labels).await?;
     let csrf = Some(session.csrf);
     match q.back.as_deref() {
-        Some(NEEDS_PAGE) => html(&NeedsFullFragment {
-            csrf,
-            needs,
-            back: NEEDS_PAGE,
-        }),
+        Some(NEEDS_PAGE) => {
+            let scope_key = q.project.unwrap_or_default().trim().to_string();
+            let needs = if scope_key.is_empty() {
+                needs
+            } else {
+                needs.in_project(&scope_key)
+            };
+            html(&NeedsFullFragment {
+                csrf,
+                needs,
+                back: NEEDS_PAGE,
+                scope_key,
+            })
+        }
         // The strip: its summary only; the rows load when it opens.
         _ => html(&NeedsFragment { needs }),
     }
@@ -2078,13 +2094,15 @@ pub async fn needs_page(
         let pulse = super::views::pulse_with(&state, &mut labels, needs.len()).await?;
         Shell::with_pulse(&session, Nav::Needs, pulse)
     };
-    if let Some(p) = scope {
-        needs = needs.in_project(&p.key);
+    let scope_key = scope.map(|p| p.key).unwrap_or_default();
+    if !scope_key.is_empty() {
+        needs = needs.in_project(&scope_key);
     }
     html(&NeedsPage {
         shell,
         needs,
         back: NEEDS_PAGE,
+        scope_key,
     })
 }
 
