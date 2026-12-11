@@ -338,6 +338,15 @@ pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>, session: S
     }
 }
 
+/// The `id` of a wake or reset event's data.
+fn event_id(data: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(data)
+        .ok()?
+        .get("id")?
+        .as_str()
+        .map(str::to_string)
+}
+
 /// One subscription: re-checks the adapter, then reads the stream until it ends, fails, or
 /// the adapter's channel closes.
 async fn wake_round(
@@ -374,7 +383,17 @@ async fn wake_round(
     }
     let config = &bridge.inner.config;
     let token = config.token()?;
-    let url = format!("{}/v1/events?session={session}", config.server_url);
+    let busy = &bridge.inner.busy;
+    // After the listeners stopped for an in-place switch (`reexec`): what was published
+    // since, replayed by the server; what was already taken is skipped below by its id.
+    let replay = busy.replay_for(session);
+    let url = match replay {
+        Some(ms) => format!(
+            "{}/v1/events?session={session}&replay_ms={ms}",
+            config.server_url
+        ),
+        None => format!("{}/v1/events?session={session}", config.server_url),
+    };
     let mut response = stream_http
         .get(&url)
         .bearer_auth(token)
@@ -383,6 +402,9 @@ async fn wake_round(
         .map_err(|e| format!("wake stream: cannot reach the server at {url}: {e}"))?;
     if !response.status().is_success() {
         return Err(format!("wake stream rejected ({})", response.status()));
+    }
+    if replay.is_some() {
+        busy.replayed(session);
     }
     // Wakes and resets deferred during a switch that did not happen, or handed over by the
     // process before this one.
@@ -410,6 +432,16 @@ async fn wake_round(
                 return Ok(());
             };
             for (event, data) in parser.push(&chunk) {
+                // A wake or reset this process (or the one before it) already took: a
+                // replay overlapping the live stream.
+                if matches!(
+                    event.as_str(),
+                    "WakeRequested" | "AutonomyWakeRequested" | "ResetRequested"
+                ) && let Some(id) = event_id(&data)
+                    && !busy.saw(&id)
+                {
+                    continue;
+                }
                 match event.as_str() {
                     "WakeRequested" | "AutonomyWakeRequested" if usable => lanes.send(data),
                     "WakeCancelled" => lanes.cancel(data),

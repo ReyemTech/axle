@@ -1542,6 +1542,72 @@ store_matrix!(
     }
 );
 
+// A bridge that switched binaries in place (`reexec`) loses nothing published while its
+// listener was stopped: its first stream asks the server for a replay, and what the old
+// process already took is not delivered twice.
+store_matrix!(
+    resumed_bridge_replays_wakes_published_in_the_gap,
+    |store: Arc<dyn Store>| async move {
+        let state = test_state(store);
+        let token = state.auth.create("wake").await.unwrap().1;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let _srv = serve(state.clone(), listener);
+
+        let cfg = wake_config(&server, &token);
+        register(&server, &token, &cfg).await;
+        let session = cfg.session_id;
+        let wake = |s, text: &str, id: &str| Event::WakeRequested {
+            session: s,
+            task: None,
+            trigger: WakeTrigger::HumanPost,
+            text: text.into(),
+            steer_ok: false,
+            id: Some(id.into()),
+        };
+        let stopped = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        // Taken by the old process just before it stopped; then, with no listener at all,
+        // one wake for this session and one for another.
+        for event in [
+            wake(session, "already taken", "wake-old"),
+            wake(session, "in the gap", "wake-gap"),
+            wake(axle::domain::SessionId::new(), "not for us", "wake-other"),
+        ] {
+            state.bus.publish(event).await.unwrap();
+        }
+        let adapter = Arc::new(Recording {
+            steers: Mutex::new(Vec::new()),
+            pokes: Mutex::default(),
+            outcome: PokeOutcome::Sent,
+        });
+        let bridge = axle::bridge::Bridge::new(cfg);
+        bridge.resume_listeners(Some(stopped - 500), &["wake-old".to_string()]);
+        let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+
+        wait_for("the gap's wake", || {
+            !adapter.pokes.lock().unwrap().is_empty()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        state
+            .bus
+            .publish(wake(session, "live", "wake-live"))
+            .await
+            .unwrap();
+        wait_for("the live wake", || adapter.pokes.lock().unwrap().len() >= 2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            *adapter.pokes.lock().unwrap(),
+            ["in the gap".to_string(), "live".to_string()],
+            "the gap's wake once, nothing taken before, nothing twice"
+        );
+        looped.abort();
+    }
+);
+
 /// A fake `/v1/events` whose streams end by themselves (a server restart, as the bridge
 /// sees it): the first connection ends at once, the second delivers a wake for the
 /// session and ends, and `/v1/wake/result` reports are recorded.

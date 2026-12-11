@@ -515,20 +515,63 @@ impl Bridge {
     }
 
     /// The chat sessions an older `axl` in this process had mapped (`reexec`).
-    fn restore_chats(&self, chats: &[(SessionId, String)]) {
+    /// Each with how long ago it was last active, so the next process keeps idle chats idle.
+    fn restore_chats(&self, chats: &[reexec::ResumedChat]) {
         let now = Instant::now();
         let mut seen = self.inner.native_seen.lock().expect("seen lock");
         let mut mapped = self.inner.chats.lock().expect("chats lock");
-        for (id, native) in chats {
-            mapped.insert(*id, native.clone());
+        for c in chats {
+            mapped.insert(c.session, c.native.clone());
+            // Never seen active, or longer ago than this clock can say: not active.
+            let Some(last_seen) = c
+                .idle_ms
+                .and_then(|ms| now.checked_sub(Duration::from_millis(ms)))
+            else {
+                continue;
+            };
             seen.insert(
-                *id,
+                c.session,
                 NativeSeen {
-                    last_seen: now,
-                    registered: true,
+                    last_seen,
+                    registered: c.registered,
                 },
             );
         }
+    }
+
+    /// Continues the wake listeners of the process this one replaced in place (`reexec`):
+    /// each session's next stream asks the server to replay what was published since
+    /// `stopped_ms` (Unix milliseconds), skipping the wake and reset ids in `seen`, which
+    /// that process already took.
+    pub fn resume_listeners(&self, stopped_ms: Option<u64>, seen: &[String]) {
+        self.inner.busy.resume_from(stopped_ms, seen);
+    }
+
+    /// The mapped chat sessions as an in-place switch hands them over (`reexec`).
+    fn resumed_chats(&self) -> Vec<reexec::ResumedChat> {
+        let now = Instant::now();
+        let seen = self.inner.native_seen.lock().expect("seen lock");
+        let mut chats: Vec<_> = self
+            .inner
+            .chats
+            .lock()
+            .expect("chats lock")
+            .iter()
+            .map(|(id, native)| {
+                let s = seen.get(id);
+                reexec::ResumedChat {
+                    session: *id,
+                    native: native.clone(),
+                    idle_ms: s.map(|s| {
+                        u64::try_from(now.saturating_duration_since(s.last_seen).as_millis())
+                            .unwrap_or(u64::MAX)
+                    }),
+                    registered: s.is_some_and(|s| s.registered),
+                }
+            })
+            .collect();
+        chats.sort_by_key(|c| c.session);
+        chats
     }
 
     fn set_adapter(&self, adapter: Arc<dyn wake::WakeAdapter>) {
@@ -1437,6 +1480,7 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
     if let Some(r) = start.resumed() {
         bridge.restore_chats(&r.chats);
         bridge.inner.busy.restore(r.deferred.clone());
+        bridge.resume_listeners(r.listeners_stopped_ms, &r.seen);
     }
     let presence = tokio::spawn(bridge.clone().presence_loop());
     let wakes = if bridge.inner.config.harness == "opencode" {
@@ -1721,6 +1765,58 @@ mod tests {
         async fn poke(&self, _text: &str) -> wake::PokeOutcome {
             wake::PokeOutcome::Failed("stub".into())
         }
+    }
+
+    #[test]
+    fn a_switch_keeps_idle_chats_idle() {
+        let home = TempHome::new();
+        let env = Env::from_pairs([("HOME", home.0.to_str().unwrap())]);
+        let old = Bridge::new(Config::resolve("opencode", &home.0, &env));
+        let (active, idle, unseen) = (SessionId::new(), SessionId::new(), SessionId::new());
+        let now = Instant::now();
+        {
+            let mut chats = old.inner.chats.lock().unwrap();
+            chats.insert(active, "ses_active".into());
+            chats.insert(idle, "ses_idle".into());
+            chats.insert(unseen, "ses_unseen".into());
+            let mut seen = old.inner.native_seen.lock().unwrap();
+            seen.insert(
+                active,
+                NativeSeen {
+                    last_seen: now - Duration::from_secs(5),
+                    registered: true,
+                },
+            );
+            seen.insert(
+                idle,
+                NativeSeen {
+                    last_seen: now - NATIVE_IDLE - Duration::from_secs(60),
+                    registered: true,
+                },
+            );
+        }
+        assert_eq!(old.active_chat_sessions(), [active]);
+        let handed: Vec<reexec::ResumedChat> =
+            serde_json::from_value(serde_json::to_value(old.resumed_chats()).unwrap()).unwrap();
+
+        let new = Bridge::new(Config::resolve("opencode", &home.0, &env));
+        new.restore_chats(&handed);
+        assert_eq!(new.active_chat_sessions(), [active], "idle chats stay idle");
+        assert_eq!(new.inner.chats.lock().unwrap().len(), 3, "all stay mapped");
+        let (due, gone) = due_natives(
+            &new.inner.native_seen.lock().unwrap(),
+            Instant::now(),
+            NATIVE_IDLE,
+        );
+        assert_eq!(due, [(active, true)], "only the active chat heartbeats");
+        assert_eq!(gone, [idle]);
+        let seen = new.inner.native_seen.lock().unwrap();
+        let ago = Instant::now().saturating_duration_since(seen[&active].last_seen);
+        assert!(
+            ago >= Duration::from_secs(5) && ago < Duration::from_secs(10),
+            "{ago:?}"
+        );
+        assert!(!seen.contains_key(&unseen));
     }
 
     #[tokio::test]

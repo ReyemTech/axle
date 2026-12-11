@@ -270,6 +270,15 @@ impl Store for SqliteStore {
         SqliteStore::prune_outbox(self, before, batch).await
     }
 
+    async fn outbox_since(
+        &self,
+        kinds: &[&str],
+        since: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<crate::store::OutboxEvent>> {
+        SqliteStore::outbox_since(self, kinds, since, limit).await
+    }
+
     async fn upsert_project(
         &self,
         key: &str,

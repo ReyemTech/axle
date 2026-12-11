@@ -241,15 +241,34 @@ pub struct Resume {
     /// The Axle session the bridge registered.
     pub session_id: SessionId,
     pub identity: Identity,
-    /// OpenCode's chat sessions this process mapped (Axle session, OpenCode session).
+    /// OpenCode's chat sessions this process mapped, each with how long ago it was last
+    /// active, so an idle chat stays idle.
     #[serde(default)]
-    pub chats: Vec<(SessionId, String)>,
+    pub chats: Vec<ResumedChat>,
     /// Input read from stdin that did not end in a newline yet (base64).
     #[serde(default)]
     pub pending_input: String,
     /// Wakes and resets taken off a stream during the switch, for the new process.
     #[serde(default)]
     pub deferred: Vec<Deferred>,
+    /// When the wake listeners stopped reading (Unix milliseconds): the new process asks the
+    /// server to replay what was published since, less what is in `seen`.
+    #[serde(default)]
+    pub listeners_stopped_ms: Option<u64>,
+    /// The ids of the wakes and resets the old process recently took off its streams.
+    #[serde(default)]
+    pub seen: Vec<String>,
+}
+
+/// One mapped OpenCode chat across a switch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumedChat {
+    pub session: SessionId,
+    pub native: String,
+    /// How long before the switch the chat was last active (milliseconds); `None` when
+    /// this process never saw it active.
+    pub idle_ms: Option<u64>,
+    pub registered: bool,
 }
 
 impl Resume {
@@ -714,7 +733,21 @@ struct BusyState {
     count: usize,
     switching: bool,
     deferred: Vec<Deferred>,
+    /// When the listeners last stopped for a switch: each session's next stream asks for
+    /// a replay since then (once).
+    replay_from: Option<SystemTime>,
+    replayed: HashSet<SessionId>,
+    /// Wake and reset ids taken off a stream recently, newest last.
+    seen: VecDeque<(SystemTime, String)>,
 }
+
+/// How long a seen wake or reset id is remembered: well past any replay's slack.
+const SEEN_KEEP: Duration = Duration::from_secs(120);
+/// At most this many seen ids are remembered.
+const SEEN_MAX: usize = 1024;
+/// Added to a replay window, for the time between a listener stopping and the server
+/// reading the request (and clock reads on either side).
+const REPLAY_SLACK: Duration = Duration::from_secs(2);
 
 impl Default for Busy {
     fn default() -> Self {
@@ -761,8 +794,70 @@ impl Busy {
             return false;
         }
         state.switching = true;
+        // Anything published from now until a listener reads again is replayed for it.
+        state.replay_from = Some(SystemTime::now());
+        state.replayed.clear();
         self.0.switching.send_replace(true);
         true
+    }
+
+    /// When the listeners last stopped for a switch.
+    pub fn replay_from(&self) -> Option<SystemTime> {
+        lock(&self.0.state).replay_from
+    }
+
+    /// The replay `session`'s next stream asks for (`replay_ms`): from when the listeners
+    /// stopped, plus `REPLAY_SLACK`, until a stream that asked for it opened
+    /// ([`Busy::replayed`]).
+    pub fn replay_for(&self, session: SessionId) -> Option<u64> {
+        let state = lock(&self.0.state);
+        let from = state.replay_from?;
+        if state.replayed.contains(&session) {
+            return None;
+        }
+        let gap = from.elapsed().unwrap_or(Duration::ZERO) + REPLAY_SLACK;
+        Some(u64::try_from(gap.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// `session`'s stream opened with its replay: none again until the next stop.
+    pub fn replayed(&self, session: SessionId) {
+        lock(&self.0.state).replayed.insert(session);
+    }
+
+    /// Records a wake or reset id taken off a stream; `false` if it was seen already (a
+    /// replay overlapping what this or the previous process took), so it is skipped.
+    pub fn saw(&self, id: &str) -> bool {
+        let mut state = lock(&self.0.state);
+        let now = SystemTime::now();
+        while state.seen.len() >= SEEN_MAX
+            || state.seen.front().is_some_and(|(at, _)| {
+                now.duration_since(*at).unwrap_or(Duration::ZERO) > SEEN_KEEP
+            })
+        {
+            state.seen.pop_front();
+        }
+        if state.seen.iter().any(|(_, seen)| seen == id) {
+            return false;
+        }
+        state.seen.push_back((now, id.to_string()));
+        true
+    }
+
+    pub fn seen_ids(&self) -> Vec<String> {
+        lock(&self.0.state)
+            .seen
+            .iter()
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
+
+    /// The previous process's replay point and seen ids (from its resume file).
+    pub fn resume_from(&self, stopped_ms: Option<u64>, seen: &[String]) {
+        let mut state = lock(&self.0.state);
+        state.replay_from = stopped_ms.map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
+        state.replayed.clear();
+        let now = SystemTime::now();
+        state.seen.extend(seen.iter().map(|id| (now, id.clone())));
     }
 
     /// Ends a switch that did not happen: listeners read again and take the deferred work.
@@ -851,6 +946,11 @@ pub struct Watch {
     pub min_age: Duration,
     /// When the last switch happened, if one did (the cooldown counts from it).
     pub last_switch: Option<SystemTime>,
+}
+
+fn unix_ms(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn unix_now() -> u64 {
@@ -961,15 +1061,8 @@ fn switch(bridge: &Bridge, shared: &Shared, w: &Watch, version: &str) -> String 
         return "HOME is not set".to_string();
     };
     let (initialize, protocol_version) = shared.initialize();
-    let mut chats: Vec<(SessionId, String)> = bridge
-        .inner
-        .chats
-        .lock()
-        .expect("chats lock")
-        .iter()
-        .map(|(id, native)| (*id, native.clone()))
-        .collect();
-    chats.sort();
+    let chats = bridge.resumed_chats();
+    let busy = &bridge.inner.busy;
     let resume = Resume {
         format: RESUME_FORMAT,
         pid,
@@ -990,7 +1083,9 @@ fn switch(bridge: &Bridge, shared: &Shared, w: &Watch, version: &str) -> String 
         },
         chats,
         pending_input: base64::engine::general_purpose::STANDARD.encode(shared.partial()),
-        deferred: bridge.inner.busy.deferred(),
+        deferred: busy.deferred(),
+        listeners_stopped_ms: busy.replay_from().map(unix_ms),
+        seen: busy.seen_ids(),
     };
     let path = resume_path(home, pid);
     if let Err(e) = super::session_file::write_private_json(&path, &resume) {
@@ -1216,13 +1311,20 @@ mod tests {
                 server: "default".into(),
                 scope: None,
             },
-            chats: vec![(SessionId::new(), "ses_1".into())],
+            chats: vec![ResumedChat {
+                session: SessionId::new(),
+                native: "ses_1".into(),
+                idle_ms: Some(1500),
+                registered: true,
+            }],
             pending_input: base64::engine::general_purpose::STANDARD.encode(b"{\"jsonrpc\""),
             deferred: vec![Deferred {
                 session: SessionId::new(),
                 kind: DeferredKind::Wake,
                 data: "{\"id\":\"w1\"}".into(),
             }],
+            listeners_stopped_ms: Some(1_700_000_000_000),
+            seen: vec!["wake-1".into()],
         }
     }
 
@@ -1322,6 +1424,35 @@ mod tests {
         busy.end_switch();
         assert_eq!(busy.take_deferred(me)[0].data, "w2");
         assert!(busy.admit(me, DeferredKind::Wake, "w3".into()).is_some());
+    }
+
+    #[test]
+    fn a_stopped_listener_replays_once_per_session_and_skips_what_it_saw() {
+        let busy = Busy::default();
+        let (a, b) = (SessionId::new(), SessionId::new());
+        assert_eq!(busy.replay_for(a), None, "nothing stopped yet");
+        assert!(busy.saw("wake-1"));
+        assert!(!busy.saw("wake-1"), "the same id twice is a duplicate");
+        assert!(busy.begin_switch());
+        let ms = busy.replay_for(a).unwrap();
+        assert!(ms >= u64::try_from(REPLAY_SLACK.as_millis()).unwrap());
+        assert!(
+            busy.replay_for(a).is_some(),
+            "until a stream opened with it"
+        );
+        busy.replayed(a);
+        assert_eq!(busy.replay_for(a), None, "once per stop");
+        assert!(busy.replay_for(b).is_some(), "each session replays");
+        busy.end_switch();
+
+        // The next process: the old one's stop time and seen ids, from the resume file.
+        let next = Busy::default();
+        let stopped = unix_ms(SystemTime::now()) - 5000;
+        next.resume_from(Some(stopped), &busy.seen_ids());
+        let ms = next.replay_for(a).unwrap();
+        assert!((7000..9000).contains(&ms), "{ms}");
+        assert!(!next.saw("wake-1"), "taken by the old process: not again");
+        assert!(next.saw("wake-2"), "published in the gap: delivered");
     }
 
     #[tokio::test]

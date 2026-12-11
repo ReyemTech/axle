@@ -245,3 +245,48 @@ store_matrix_raw!(
         assert_eq!(raw.count("SELECT COUNT(*) FROM outbox").await, 3);
     }
 );
+
+store_matrix!(
+    outbox_since_reads_back_the_kinds_asked_for_oldest_first,
+    |store: Arc<dyn Store>| async move {
+        let at = datetime!(2026-12-11 8:00 UTC);
+        for (kind, n, when) in [
+            ("WakeRequested", 0, at - Duration::seconds(10)),
+            ("WakeRequested", 1, at),
+            ("TaskChanged", 2, at + Duration::seconds(1)),
+            ("ResetRequested", 3, at + Duration::seconds(2)),
+            ("WakeCancelled", 4, at + Duration::seconds(3)),
+        ] {
+            store
+                .insert_outbox(kind, None, &serde_json::json!({"n": n}), when)
+                .await
+                .unwrap();
+        }
+        let kinds = ["WakeRequested", "ResetRequested", "WakeCancelled"];
+        let got = store.outbox_since(&kinds, at, 100).await.unwrap();
+        let seen: Vec<(String, i64)> = got
+            .iter()
+            .map(|e| (e.kind.clone(), e.payload["n"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("WakeRequested".to_string(), 1),
+                ("ResetRequested".to_string(), 3),
+                ("WakeCancelled".to_string(), 4)
+            ]
+        );
+        assert_eq!(got[0].created_at, at);
+        // The limit keeps the oldest.
+        let first = store.outbox_since(&kinds, at, 1).await.unwrap();
+        assert_eq!(first[0].payload["n"], 1);
+        assert!(store.outbox_since(&[], at, 10).await.unwrap().is_empty());
+        assert!(
+            store
+                .outbox_since(&kinds, at + Duration::minutes(1), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);

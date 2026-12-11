@@ -292,6 +292,16 @@ impl Store for PausingStore {
         self.inner.prune_outbox(before, batch).await
     }
 
+    async fn outbox_since(
+        &self,
+        kinds: &[&str],
+        since: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<axle::store::OutboxEvent>> {
+        self.before("outbox_since").await;
+        self.inner.outbox_since(kinds, since, limit).await
+    }
+
     async fn upsert_project(
         &self,
         key: &str,

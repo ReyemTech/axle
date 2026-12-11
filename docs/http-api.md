@@ -1069,8 +1069,15 @@ or a project id, and `key`; the server clears its settings cache on it) on its i
 bus. They drive the web UI's live updates and are never sent to an agent stream.
 
 The stream sends keep-alive comments and ends when the server shuts down. There is no
-replay or `Last-Event-ID` yet; after a reconnect, read the inbox. Everything durable is
-always available through the inbox and the tasks.
+`Last-Event-ID`; after a reconnect, read the inbox. Everything durable is always available
+through the inbox and the tasks.
+
+`replay_ms=<n>` (optional) first replays this session's `WakeRequested`,
+`AutonomyWakeRequested`, `WakeCancelled` and `ResetRequested` events published in the last
+`n` milliseconds (from the outbox; at most 10 minutes and 1000 events), then streams live
+events, skipping a live wake or reset whose `id` was already replayed. A bridge that
+[switched to a new `axl` in place](cli.md#the-bridge-switches-to-a-new-axl-in-place) asks for
+the time its listener was stopped, and skips the ids it had already taken.
 
 Behind a proxy, turn off response buffering and allow long idle connections; see
 [Kubernetes](deploy/kubernetes.md#ingress).

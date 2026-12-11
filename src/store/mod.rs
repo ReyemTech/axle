@@ -21,6 +21,7 @@ mod autonomy;
 mod delegations;
 mod delivery;
 mod engine;
+mod events;
 mod forge;
 mod github;
 mod handoffs;
@@ -52,6 +53,7 @@ pub use autonomy::*;
 pub use delegations::*;
 pub use delivery::*;
 pub use engine::*;
+pub use events::*;
 pub use forge::*;
 pub use github::*;
 pub use handoffs::*;
@@ -274,6 +276,14 @@ pub trait Store: Send + Sync {
     /// Deletes this scope's outbox rows created before `before`, at most `batch` per
     /// statement (each its own short write), until none is left; returns how many it deleted.
     async fn prune_outbox(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64>;
+    /// This scope's outbox rows of the given `kinds` created at or after `since`, oldest
+    /// first, at most `limit` (a bridge's replay of what it missed while switching binaries).
+    async fn outbox_since(
+        &self,
+        kinds: &[&str],
+        since: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<OutboxEvent>>;
 
     // ---- projects ----
 

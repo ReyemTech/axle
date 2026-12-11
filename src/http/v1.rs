@@ -1766,14 +1766,89 @@ pub struct SessionQuery {
 /// its JSON. A subscriber that falls behind gets a `Lagged` event (data: how many were
 /// dropped) and should re-read its inbox; the server re-resolves the session's agent and
 /// project at that point, in case a dropped event was a merge. The stream ends when the server shuts down.
+/// `/v1/events`' query: the session, and optionally a replay window.
+#[derive(Debug, Deserialize)]
+pub struct EventsQuery {
+    pub session: SessionId,
+    /// Replays this session's wake, cancel and reset events published in the last this many
+    /// milliseconds (at most `REPLAY_MAX`) before the live ones: a bridge that switched
+    /// binaries in place asks for the time its listener was stopped, so nothing published
+    /// in that gap is lost. Live events already replayed are not sent again.
+    #[serde(default)]
+    pub replay_ms: Option<u64>,
+}
+
+/// The longest replay `/v1/events` serves.
+const REPLAY_MAX: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// The most events one replay sends.
+const REPLAY_LIMIT: u32 = 1000;
+/// The events a replay covers: those only this session's stream carries.
+const REPLAY_KINDS: [&str; 4] = [
+    "WakeRequested",
+    "AutonomyWakeRequested",
+    "WakeCancelled",
+    "ResetRequested",
+];
+
+/// This session's replayable events from the outbox since `replay_ms` ago, as SSE events,
+/// and the ids of the wakes and resets among them (so the live stream skips them).
+async fn replay(
+    state: &AppState,
+    session: SessionId,
+    replay_ms: u64,
+) -> Result<(Vec<SseEvent>, std::collections::HashSet<String>), ApiError> {
+    let window = std::time::Duration::from_millis(replay_ms).min(REPLAY_MAX);
+    let since = state.clock.now() - window;
+    let rows = state
+        .store
+        .outbox_since(&REPLAY_KINDS, since, REPLAY_LIMIT)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut events = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    let session = session.to_string();
+    for row in rows {
+        let named = |k: &str| row.payload.get(k).and_then(serde_json::Value::as_str);
+        if named("session") != Some(session.as_str()) {
+            continue;
+        }
+        if row.kind != "WakeCancelled"
+            && let Some(id) = named("id")
+        {
+            ids.insert(id.to_string());
+        }
+        events.push(
+            SseEvent::default()
+                .event(row.kind)
+                .data(row.payload.to_string()),
+        );
+    }
+    Ok((events, ids))
+}
+
+/// The id of a live wake or reset event, to match against a replay.
+fn replayable_id(event: &Event) -> Option<&str> {
+    match event {
+        Event::WakeRequested { id, .. } | Event::AutonomyWakeRequested { id, .. } => id.as_deref(),
+        Event::ResetRequested { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
 async fn events(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
-    Query(q): Query<SessionQuery>,
+    Query(q): Query<EventsQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let r = session_for(&state, token, q.session).await?;
     // Subscribe before responding, so nothing published after this request is missed.
     let rx = state.bus.subscribe();
+    // Read after subscribing: an event published in between is in both, and the live copy
+    // is skipped by its id.
+    let (replayed, replayed_ids) = match q.replay_ms {
+        Some(ms) => replay(&state, r.session.id, ms).await?,
+        None => (Vec::new(), std::collections::HashSet::new()),
+    };
     let watcher = Watcher {
         store: state.store.clone(),
         session: r.session.id,
@@ -1784,8 +1859,10 @@ async fn events(
     // Counted while the stream lives: dropped when it ends or the client goes away.
     let counted = state.metrics.sse_subscriber(crate::metrics::SseStream::V1);
     let init = (rx, watcher, counted);
+    let replayed_ids = std::sync::Arc::new(replayed_ids);
     let stream = futures_util::stream::unfold(init, move |(mut rx, mut w, counted)| {
         let shutdown = shutdown.clone();
+        let replayed_ids = replayed_ids.clone();
         async move {
             loop {
                 let received = tokio::select! {
@@ -1795,6 +1872,9 @@ async fn events(
                 };
                 match received {
                     Ok(event) => {
+                        if replayable_id(&event).is_some_and(|id| replayed_ids.contains(id)) {
+                            continue;
+                        }
                         if w.wants(&event).await {
                             let sse = SseEvent::default()
                                 .event(event.name())
@@ -1816,6 +1896,10 @@ async fn events(
             }
         }
     });
+    let stream = futures_util::StreamExt::chain(
+        futures_util::stream::iter(replayed.into_iter().map(Ok)),
+        stream,
+    );
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 

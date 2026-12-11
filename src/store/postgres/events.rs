@@ -3,7 +3,8 @@
 use time::OffsetDateTime;
 
 use crate::domain::ProjectId;
-use crate::store::StoreResult;
+use crate::store::{OutboxEvent, StoreResult};
+use sqlx::Row;
 
 use super::PostgresStore;
 
@@ -62,5 +63,35 @@ impl PostgresStore {
                 return Ok(deleted);
             }
         }
+    }
+
+    pub(super) async fn outbox_since(
+        &self,
+        kinds: &[&str],
+        since: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<OutboxEvent>> {
+        let kinds: Vec<String> = kinds.iter().map(|k| (*k).to_string()).collect();
+        let rows = sqlx::query(
+            "SELECT kind, payload::text AS payload, created_at FROM outbox
+              WHERE scope_id = axl_current_scope() AND created_at >= $1 AND kind = ANY($2)
+              ORDER BY seq LIMIT $3",
+        )
+        .bind(since)
+        .bind(&kinds)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let payload: String = row.try_get("payload")?;
+                Ok(OutboxEvent {
+                    kind: row.try_get("kind")?,
+                    payload: serde_json::from_str(&payload)
+                        .map_err(|e| crate::store::StoreError::Corrupt(e.to_string()))?,
+                    created_at: row.try_get("created_at")?,
+                })
+            })
+            .collect()
     }
 }
