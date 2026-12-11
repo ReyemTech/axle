@@ -1,4 +1,4 @@
 {#- ConfirmDialog (src/ui/components/dialog.rs): the shared confirm macro with this
     struct's fields. -#}
 {% import "components/confirm.html" as confirm %}
-{% call confirm::dialog(id, opener, title, consequence, action, verb, token, danger, "", reload, self.input_name(), self.input_label(), self.input_value(), self.input_max()) %}{% for (name, value) in fields %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}{% endcall %}
+{% call confirm::dialog(id, opener, title, consequence, action, verb, token, danger, "", reload, self.input_name(), self.input_label(), self.input_value(), self.input_max(), self.choice_name(), self.choice_label(), self.choice_options()) %}{% for (name, value) in fields %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}{% endcall %}

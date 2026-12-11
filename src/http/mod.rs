@@ -432,19 +432,45 @@ impl AppState {
         let out = crate::service::identity::IdentityService::adopt(&*self.store, &*self.clock, id)
             .await?;
         if let crate::domain::Adoption::Merged(into) = &out {
-            self.bus
-                .emit(crate::events::Event::ProjectMerged {
-                    from: id,
-                    into: into.id,
-                })
-                .await;
-            // The merge committed; a failed recompute is logged, and the next stage save,
-            // advance or Mark done settles those tasks.
-            if let Err(e) = self.delivery.refold(into).await {
-                eprintln!("axl: failed to recompute delivery after merging {id}: {e}");
-            }
+            self.merged(id, into).await;
         }
         Ok(out)
+    }
+
+    /// The owner's "Move into another project…" (see `IdentityService::move_into`): merges
+    /// local project `id` into `target`, then publishes `ProjectMerged` like an adoption's
+    /// merge. Returns the target.
+    pub async fn move_project(
+        &self,
+        id: crate::domain::ProjectId,
+        target: crate::domain::ProjectId,
+    ) -> Result<crate::domain::Project, crate::store::StoreError> {
+        let into = crate::service::identity::IdentityService::move_into(
+            &*self.store,
+            &*self.clock,
+            id,
+            target,
+        )
+        .await?;
+        self.merged(id, &into).await;
+        Ok(into)
+    }
+
+    /// After project `from` merged into `into`: open event streams of `from`'s sessions
+    /// pick up their surviving agent and project ids, and `into`'s shipping tasks are
+    /// recomputed against its stages.
+    async fn merged(&self, from: crate::domain::ProjectId, into: &crate::domain::Project) {
+        self.bus
+            .emit(crate::events::Event::ProjectMerged {
+                from,
+                into: into.id,
+            })
+            .await;
+        // The merge committed; a failed recompute is logged, and the next stage save,
+        // advance or Mark done settles those tasks.
+        if let Err(e) = self.delivery.refold(into).await {
+            eprintln!("axl: failed to recompute delivery after merging {from}: {e}");
+        }
     }
 
     /// Hands forge deliveries and install callbacks to the scopes `scopes` names (a server

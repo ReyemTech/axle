@@ -205,6 +205,31 @@ impl IdentityService {
         store.adopt_project(id, &name, clock.now()).await
     }
 
+    /// The human's "Move into another project…" action: merges local project `id` into
+    /// the existing project `target` the way an adoption merges into an existing project
+    /// (see `Store::move_project`). The target keeps its key and display name, as it does
+    /// when an adoption merges into it. It is the manual path for a local project whose
+    /// folder never recorded a git key (no adopt notice). `NotFound` when `id` is not a
+    /// live local project, or `target` is not another live git project.
+    pub async fn move_into(
+        store: &dyn Store,
+        clock: &dyn Clock,
+        id: ProjectId,
+        target: ProjectId,
+    ) -> Result<Project, StoreError> {
+        // A retired id reads as the project it was folded into: refuse it here rather
+        // than move that one.
+        store
+            .get_project(id)
+            .await?
+            .filter(|p| p.id == id && p.local_host.is_some())
+            .ok_or(StoreError::NotFound("project"))?;
+        if target == id {
+            return Err(StoreError::NotFound("target project"));
+        }
+        store.move_project(id, target, clock.now()).await
+    }
+
     /// The project a caller in a folder belongs to, the way `resolve` finds it, but read-only:
     /// nothing is created or recorded. A local key (or a git key whose folder still has its
     /// local project) is found by `host` and `folder` first, then by the key itself. `None`

@@ -9,7 +9,7 @@
   <p class="muted project-ident"><span class="line-swatch" data-line="{{ p.line }}" aria-hidden="true"></span><code class="row-key">{% if let Some(url) = p.repo_url %}<a href="{{ url }}" rel="noopener noreferrer" target="_blank">{{ p.key }}<span class="visually-hidden"> (open repository in a new tab)</span></a>{% else %}{{ p.key }}{% endif %}</code>{% if let Some(host) = p.local_host %} · local to {{ host }}{% endif %} · since <time datetime="{{ p.created.iso }}" title="{{ p.created.text }}">{{ p.created.text }}</time></p>
 {% endcall %}
 <div class="button-row project-actions">
-  {% if shell.csrf.is_some() %}{{ rename }}{% endif %}
+  {% if shell.csrf.is_some() %}{{ rename }}{% if let Some(d) = move_into %}{{ d }}{% endif %}{% endif %}
   <a class="button-like" href="/ui/board?project={{ p.id }}">Open board</a>
   <a class="button-like" href="/ui/settings?scope={{ p.id }}">Settings for {{ p.name }}</a>
 </div>

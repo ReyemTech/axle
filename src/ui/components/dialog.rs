@@ -4,6 +4,8 @@
 
 use askama::Template;
 
+use super::PickerOptions;
+
 #[derive(Template)]
 #[template(path = "components/dialog.html")]
 pub struct ConfirmDialog {
@@ -27,7 +29,19 @@ pub struct ConfirmDialog {
     reload: bool,
     /// A labelled text field the act needs (Rename's new name).
     input: Option<DialogInput>,
+    /// A labelled searchable choice the act needs (Move's target project).
+    choice: Option<DialogChoice>,
 }
+
+/// A `picker::select` inside a dialog's form.
+struct DialogChoice {
+    name: &'static str,
+    label: &'static str,
+    options: PickerOptions,
+}
+
+/// The options of a dialog without a choice (the confirm macro's default).
+pub static NO_CHOICES: PickerOptions = PickerOptions::empty();
 
 /// A text field inside a dialog's form.
 struct DialogInput {
@@ -59,6 +73,7 @@ impl ConfirmDialog {
             fields: Vec::new(),
             reload: false,
             input: None,
+            choice: None,
         }
     }
 
@@ -81,6 +96,23 @@ impl ConfirmDialog {
             label,
             value: value.to_string(),
             maxlength,
+        });
+        self
+    }
+
+    /// Asks for one of `options` in the form (`name`, shown as `label`) with a searchable
+    /// picker. Put an empty-valued "Choose …" option first, selected, so nothing is chosen
+    /// for the person.
+    pub fn choice(
+        mut self,
+        name: &'static str,
+        label: &'static str,
+        options: PickerOptions,
+    ) -> Self {
+        self.choice = Some(DialogChoice {
+            name,
+            label,
+            options,
         });
         self
     }
@@ -110,6 +142,15 @@ impl ConfirmDialog {
     }
     fn input_max(&self) -> usize {
         self.input.as_ref().map_or(0, |i| i.maxlength)
+    }
+    fn choice_name(&self) -> &str {
+        self.choice.as_ref().map_or("", |c| c.name)
+    }
+    fn choice_label(&self) -> &str {
+        self.choice.as_ref().map_or("", |c| c.label)
+    }
+    fn choice_options(&self) -> &PickerOptions {
+        self.choice.as_ref().map_or(&NO_CHOICES, |c| &c.options)
     }
 }
 

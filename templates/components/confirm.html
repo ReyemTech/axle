@@ -8,8 +8,11 @@
     an id) is sent with the confirm; it renders in both forms. -#}
 {#- Its parameters carry a `c_` prefix: askama inlines a macro's arguments, so a caller's
     argument naming its own `id` or `title` would otherwise read the macro's. -#}
+{#- `c_choice_name` (with `c_choice_label` and `c_choices`, a `PickerOptions`) adds a
+    searchable `picker::select` to the form, as ConfirmDialog::choice does. -#}
 {% import "components/ui.html" as ui %}
-{% macro dialog(c_id, c_opener, c_title, c_consequence, c_action, c_verb, c_token, c_danger = false, c_opener_class = "", c_reload = false, c_input_name = "", c_input_label = "", c_input_value = "", c_input_max = 0) -%}
+{% import "components/picker.html" as picker %}
+{% macro dialog(c_id, c_opener, c_title, c_consequence, c_action, c_verb, c_token, c_danger = false, c_opener_class = "", c_reload = false, c_input_name = "", c_input_label = "", c_input_value = "", c_input_max = 0, c_choice_name = "", c_choice_label = "", c_choices = &crate::ui::components::NO_CHOICES) -%}
 <button type="button" class="{% if c_danger %}danger{% else %}secondary{% endif %}{% if !c_opener_class.is_empty() %} {{ c_opener_class }}{% endif %}" data-js-only data-dialog-open="{{ c_id }}" aria-haspopup="dialog">{{ c_opener }}</button>
 <noscript><details class="confirm-fallback" data-kind="confirm-fallback">
   <summary class="{% if c_danger %}danger{% else %}secondary{% endif %}">{{ c_opener }}</summary>
@@ -20,6 +23,7 @@
       {% call ui::csrf(c_token) %}{% endcall %}
       {{ caller() }}
       {% if !c_input_name.is_empty() %}<span class="field dialog-field"><label for="{{ c_id }}-fallback">{{ c_input_label }}</label><input id="{{ c_id }}-fallback" name="{{ c_input_name }}" value="{{ c_input_value }}" maxlength="{{ c_input_max }}" required></span>
+      {% endif %}{% if !c_choice_name.is_empty() %}<span class="field dialog-field">{% call picker::select(c_id ~ "-choice-fallback", c_choice_name, c_choice_label, c_choices) %}{% endcall %}</span>
       {% endif %}<button type="submit"{% if c_danger %} class="danger"{% endif %}>{{ c_verb }}</button>
     </form>
   </div>
@@ -31,6 +35,7 @@
     {% call ui::csrf(c_token) %}{% endcall %}
     {{ caller() }}
     {% if !c_input_name.is_empty() %}<span class="field dialog-field"><label for="{{ c_id }}-input">{{ c_input_label }}</label><input id="{{ c_id }}-input" name="{{ c_input_name }}" value="{{ c_input_value }}" maxlength="{{ c_input_max }}" required></span>
+    {% endif %}{% if !c_choice_name.is_empty() %}<span class="field dialog-field">{% call picker::select(c_id ~ "-choice", c_choice_name, c_choice_label, c_choices, placeholder = "Type to search") %}{% endcall %}</span>
     {% endif %}<button type="submit"{% if c_danger %} class="danger"{% endif %}>{{ c_verb }}</button>
     <button type="button" class="secondary" data-dialog-close>Close</button>
   </form>

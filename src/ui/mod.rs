@@ -314,6 +314,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/settings/undo", post(settings::undo_setting))
         .route("/ui/settings/section", post(settings::save_section))
         .route("/ui/projects/{id}/adopt", post(actions::adopt_project))
+        .route("/ui/projects/{id}/move", post(actions::move_project))
         .route("/ui/tokens", get(admin::tokens))
         .route("/ui/tokens/{id}/revoke", post(actions::revoke_token))
         .route(

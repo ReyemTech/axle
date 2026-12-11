@@ -567,6 +567,19 @@ pub trait Store: Send + Sync {
         display_name: &str,
         now: OffsetDateTime,
     ) -> StoreResult<Adoption>;
+    /// The owner's manual move: merges local project `id` into the existing project
+    /// `target` exactly as `adopt_project` merges into an existing project (tasks,
+    /// messages, agents and their sessions, history, settings and delivery move; `id` is
+    /// left as a redirect and its key and folder resolve to `target`). `target` keeps its key
+    /// and display name. Returns `target`. `NotFound("project")` unless `id` is a live local
+    /// project of this scope; `NotFound("target project")` unless `target` is another live,
+    /// non-local project of this scope.
+    async fn move_project(
+        &self,
+        id: ProjectId,
+        target: ProjectId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Project>;
 
     // ---- delivery: the GitHub source ----
 

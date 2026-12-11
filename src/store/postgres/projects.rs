@@ -31,6 +31,59 @@ macro_rules! project_cols {
     };
 }
 
+/// What `adopt_project` and `move_project` read of the local project they move.
+struct LocalRow {
+    key: String,
+    host: Option<String>,
+    folder: Option<String>,
+}
+
+impl LocalRow {
+    fn from(row: &PgRow) -> StoreResult<Self> {
+        Ok(Self {
+            key: row.try_get("key")?,
+            host: row.try_get("local_host")?,
+            folder: row.try_get("local_folder")?,
+        })
+    }
+}
+
+/// Records that local project `local`'s key and folder now lead to `to`, so old references
+/// and the folder's next session resolve there.
+async fn record_local_alias(
+    c: &mut PgConnection,
+    local: &LocalRow,
+    to: Uuid,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO project_aliases (id, key, project_id, local_host, local_folder, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(ProjectId::new().as_uuid())
+    .bind(&local.key)
+    .bind(to)
+    .bind(&local.host)
+    .bind(&local.folder)
+    .bind(now)
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// The merge both an adoption onto an existing project and a manual move make: the local
+/// project `src`'s key and folder lead to `dst`, then `merge_project` folds it in.
+async fn fold_local(
+    c: &mut PgConnection,
+    src: Uuid,
+    local: &LocalRow,
+    dst: Uuid,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    record_local_alias(&mut *c, local, dst, now).await?;
+    merge_project(c, src, dst, now).await
+}
+
 /// Moves everything of project `src` into `dst` and leaves `src` as a redirect row
 /// (`merged_into`, key `merged/<id>`). An agent of `src` whose host and harness `dst`
 /// already has is folded into that agent; the others move with their cursors.
@@ -523,9 +576,7 @@ impl PostgresStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::NotFound("project"))?;
-        let old_key: String = row.try_get("key")?;
-        let host: String = row.try_get("local_host")?;
-        let folder: String = row.try_get("local_folder")?;
+        let local = LocalRow::from(&row)?;
         let new_key: String = row.try_get("adopt_key")?;
         let target: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM projects WHERE key = $1 AND merged_into IS NULL AND id <> $2",
@@ -534,19 +585,8 @@ impl PostgresStore {
         .bind(src)
         .fetch_optional(&mut *tx)
         .await?;
-        sqlx::query(
-            "INSERT INTO project_aliases (id, key, project_id, local_host, local_folder, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(ProjectId::new().as_uuid())
-        .bind(&old_key)
-        .bind(target.unwrap_or(src))
-        .bind(&host)
-        .bind(&folder)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
         let Some(dst) = target else {
+            record_local_alias(&mut tx, &local, src, now).await?;
             sqlx::query(
                 "UPDATE projects SET key = $1, display_name = $2, local_host = NULL,
                         local_folder = NULL, adopt_key = NULL
@@ -564,13 +604,56 @@ impl PostgresStore {
                 .ok_or(StoreError::NotFound("project"))?;
             return Ok(Adoption::Renamed(p));
         };
-        merge_project(&mut tx, src, dst, now).await?;
+        fold_local(&mut tx, src, &local, dst, now).await?;
         tx.commit().await?;
         let p = self
             .get_project(dst.into())
             .await?
             .ok_or(StoreError::NotFound("project"))?;
         Ok(Adoption::Merged(p))
+    }
+
+    pub(super) async fn move_project(
+        &self,
+        id: ProjectId,
+        target: ProjectId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Project> {
+        let (src, dst) = (id.as_uuid(), target.as_uuid());
+        // The locks an adoption takes, in its order; then both rows `FOR UPDATE`, so of two
+        // racing moves (or a move and an adoption) the second finds the source retired.
+        // Row-level security keeps both reads to this scope.
+        let mut tx = self.db.write().await?;
+        scope_lock(&mut tx, MERGE_LOCK).await?;
+        task_lock(&mut tx).await?;
+        let row = sqlx::query(
+            "SELECT key, local_host, local_folder FROM projects
+             WHERE id = $1 AND merged_into IS NULL AND local_host IS NOT NULL
+             FOR UPDATE",
+        )
+        .bind(src)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound("project"))?;
+        let local = LocalRow::from(&row)?;
+        let live: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM projects
+              WHERE id = $1 AND id <> $2 AND merged_into IS NULL
+                AND local_host IS NULL AND local_folder IS NULL
+              FOR UPDATE",
+        )
+        .bind(dst)
+        .bind(src)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if live.is_none() {
+            return Err(StoreError::NotFound("target project"));
+        }
+        fold_local(&mut tx, src, &local, dst, now).await?;
+        tx.commit().await?;
+        self.get_project(target)
+            .await?
+            .ok_or(StoreError::NotFound("target project"))
     }
 
     pub(super) async fn rename_project(
