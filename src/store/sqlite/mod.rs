@@ -26,6 +26,7 @@ use super::{
     UsageWritten, WorkspaceWrite,
 };
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
+use super::{DependencyNotice, NoticeKey, NoticeWoke};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
 use super::{ProcessMetrics, ProcessMetricsFilter, SubtreeDone, SubtreeDoneRequest};
 use crate::domain::{
@@ -59,6 +60,7 @@ mod links;
 mod messages;
 mod metrics;
 mod needs_you;
+mod notices;
 mod process_metrics;
 mod projects;
 mod reservations;
@@ -389,6 +391,23 @@ impl Store for SqliteStore {
 
     async fn task_stages(&self, task: TaskId) -> StoreResult<Vec<TaskStageRow>> {
         SqliteStore::task_stages(self, task).await
+    }
+
+    async fn record_notice_wake(
+        &self,
+        key: &NoticeKey,
+        woke: NoticeWoke,
+        reason: &str,
+    ) -> StoreResult<bool> {
+        SqliteStore::record_notice_wake(self, key, woke, reason).await
+    }
+
+    async fn task_notices(&self, task: TaskId) -> StoreResult<Vec<DependencyNotice>> {
+        SqliteStore::task_notices(self, task).await
+    }
+
+    async fn recent_notices(&self, limit: u32) -> StoreResult<Vec<DependencyNotice>> {
+        SqliteStore::recent_notices(self, limit).await
     }
 
     async fn subtask_releases(

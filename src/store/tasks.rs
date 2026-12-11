@@ -9,6 +9,7 @@ use crate::domain::{
 };
 
 use super::completes_into_delivering;
+use super::notices::NoticeKind;
 
 /// What `Store::task_activity` reads for one task: the inputs of its stall check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,11 +229,23 @@ pub struct UnblockRule {
     pub default_ttl: Duration,
 }
 
-/// A task a finished task unblocked, with the note posted in its thread.
+/// A task a finished task (or one that reached a stage) unblocked, with the note posted in
+/// its thread; or, with `kind` [`NoticeKind::Fyi`], a task linked to it by `relates` or
+/// `follow-up` that got an FYI note (unchanged, never woken).
 #[derive(Debug, Clone)]
 pub struct Unblocked {
     pub task: Task,
+    /// The note. Written to the thread only when `noticed`.
     pub note: Message,
+    /// The task that reached the stage (the blocker, or the related task).
+    pub blocker: TaskId,
+    /// What the blocker reached: the ledger's `stage`.
+    pub stage: Reached,
+    pub kind: NoticeKind,
+    /// The ledger row (`dependency_notices`) was inserted by this write, so the note was
+    /// written. `false`: this (task, blocker, stage, kind) was told before; the task's state
+    /// change stands, with its event, but there is no second note and no wake.
+    pub noticed: bool,
     /// The task was open and gated by `blocked-by` links, and its last blocker was just
     /// satisfied: it is new work again (the services announce it as a new task). `false`:
     /// a blocked task waiting on another (`waiting_on`).
@@ -443,15 +456,43 @@ pub fn unblocked_records(
 
 /// The server-written `unblocked` thread note of `dependent`.
 fn system_note(dependent: &Task, text: String, now: OffsetDateTime) -> Message {
+    thread_note(dependent, "unblocked", text, now)
+}
+
+/// The FYI a task linked to `blocker` by `relates` or `follow-up` (either direction) gets
+/// when `blocker` reaches a stage. Like [`released_note`], it names the task by short id and
+/// project key only (a title is peer-written), and quotes the capped release detail.
+pub fn fyi_note(blocker: &Task, reached: Reached, detail: &ReachedDetail) -> String {
+    format!(
+        "FYI: {} ({}) {}. It is linked to this task; nothing here waits on it.",
+        crate::domain::short_id(blocker.id),
+        detail.project,
+        detail.phrase(reached)
+    )
+}
+
+/// The server-written FYI thread note of `related` (see [`fyi_note`]).
+pub fn fyi_message(
+    related: &Task,
+    blocker: &Task,
+    reached: Reached,
+    detail: &ReachedDetail,
+    now: OffsetDateTime,
+) -> Message {
+    thread_note(related, "fyi", fyi_note(blocker, reached, detail), now)
+}
+
+/// A server-written system note in `task`'s thread.
+fn thread_note(task: &Task, subject: &str, text: String, now: OffsetDateTime) -> Message {
     Message {
         id: MessageId::new(),
-        project_id: Some(dependent.project_id),
+        project_id: Some(task.project_id),
         from: Actor::Human,
-        to: Address::Task(dependent.id),
-        subject: Some("unblocked".into()),
+        to: Address::Task(task.id),
+        subject: Some(subject.into()),
         body: text,
         importance: Importance::Normal,
-        task_id: Some(dependent.id),
+        task_id: Some(task.id),
         reply_to: None,
         created_at: now,
         kind: MessageKind::System,

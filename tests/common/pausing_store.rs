@@ -1709,6 +1709,26 @@ impl Store for PausingStore {
         self.inner.task_stages(task).await
     }
 
+    async fn record_notice_wake(
+        &self,
+        key: &NoticeKey,
+        woke: NoticeWoke,
+        reason: &str,
+    ) -> StoreResult<bool> {
+        self.before("record_notice_wake").await;
+        self.inner.record_notice_wake(key, woke, reason).await
+    }
+
+    async fn task_notices(&self, task: TaskId) -> StoreResult<Vec<DependencyNotice>> {
+        self.before("task_notices").await;
+        self.inner.task_notices(task).await
+    }
+
+    async fn recent_notices(&self, limit: u32) -> StoreResult<Vec<DependencyNotice>> {
+        self.before("recent_notices").await;
+        self.inner.recent_notices(limit).await
+    }
+
     async fn subtask_releases(
         &self,
         parents: &[TaskId],

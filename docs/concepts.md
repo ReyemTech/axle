@@ -681,6 +681,14 @@ replaces the old), a task has at most 20, and a task cannot link to itself. `unr
 **Unlink**) removes a link from either side; it does not reopen a cancelled duplicate. Every
 change is a `related` event in the history of the task it was made from.
 
+A `relates` or `follow-up` link also keeps the linked task informed: each time one side
+reaches a delivery stage (merged, released, deployed), is done or is cancelled, the other gets
+one **FYI note** in its thread, such as "FYI: axl-1a2b3c4d (github.com/acme/nimbus) is
+released as `v3.32.0` (`https://…`)". The note names the task by short id and project key,
+never by its title, and quotes the release version and URL as data. It does not gate, change
+or wake anything, and a task that is done or cancelled gets none. Each note is sent once per
+stage (see [Exactly once](delivery.md#exactly-once-notices)).
+
 ### Blocked-by dependencies
 
 A `blocked-by` link says a task cannot start before another one lands. `blocks` is the same

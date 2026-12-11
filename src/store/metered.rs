@@ -2105,6 +2105,29 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn record_notice_wake(
+        &self,
+        key: &NoticeKey,
+        woke: NoticeWoke,
+        reason: &str,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "record_notice_wake",
+            self.inner.record_notice_wake(key, woke, reason),
+        )
+        .await
+    }
+
+    async fn task_notices(&self, task: TaskId) -> StoreResult<Vec<DependencyNotice>> {
+        self.timed("task_notices", self.inner.task_notices(task))
+            .await
+    }
+
+    async fn recent_notices(&self, limit: u32) -> StoreResult<Vec<DependencyNotice>> {
+        self.timed("recent_notices", self.inner.recent_notices(limit))
+            .await
+    }
+
     async fn subtask_releases(
         &self,
         parents: &[TaskId],

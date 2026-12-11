@@ -503,6 +503,13 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "dependency_notices",
+        decision: Decision::Skipped(
+            "the dependency notice ledger: its notes are in the exported threads, and a stage \
+             an imported task already reached does not move again",
+        ),
+    },
+    TableSpec {
         name: "engine_shadow_diffs",
         decision: Decision::Skipped("operational log, rebuilt by the next shadow pass"),
     },

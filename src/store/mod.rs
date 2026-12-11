@@ -30,6 +30,7 @@ mod links;
 mod messages;
 mod metrics;
 mod needs_you;
+mod notices;
 mod process_metrics;
 mod projects;
 mod reservations;
@@ -58,6 +59,7 @@ pub use links::*;
 pub use messages::*;
 pub use metrics::*;
 pub use needs_you::*;
+pub use notices::*;
 pub use process_metrics::*;
 pub use projects::*;
 pub use reservations::*;
@@ -365,6 +367,20 @@ pub trait Store: Send + Sync {
     async fn task_prs(&self, tasks: &[TaskId]) -> StoreResult<Vec<TaskPr>>;
     /// The stages a task reached, in stage order.
     async fn task_stages(&self, task: TaskId) -> StoreResult<Vec<TaskStageRow>>;
+    /// Records how the wake of the `unblock` notice `key` went (after the stage move
+    /// committed). Only the first outcome is kept: `false` when the notice is missing or
+    /// already has one. `reason` is capped at [`NOTICE_REASON_MAX`] characters.
+    async fn record_notice_wake(
+        &self,
+        key: &NoticeKey,
+        woke: NoticeWoke,
+        reason: &str,
+    ) -> StoreResult<bool>;
+    /// The dependency notices that name `task` (told to it, or issued for its stages),
+    /// oldest first.
+    async fn task_notices(&self, task: TaskId) -> StoreResult<Vec<DependencyNotice>>;
+    /// The scope's newest dependency notices, newest first, at most `limit`.
+    async fn recent_notices(&self, limit: u32) -> StoreResult<Vec<DependencyNotice>>;
     /// The observed (not implied) Released rows of the direct subtasks of the listed tasks,
     /// each with its parent's id, newest first: the board's subtask version chips.
     async fn subtask_releases(

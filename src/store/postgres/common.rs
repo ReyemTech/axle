@@ -17,10 +17,10 @@ use crate::domain::{
     WaitingOn,
 };
 use crate::store::{
-    AutoFinish, Blocker, LeaseUpdate, MAX_LINKS, ParentMove, ParentState, ParentStep, Reached,
-    ReachedDetail, ScopeKeyKind, StoreError, StoreResult, TransitionRequest, Transitioned,
+    AutoFinish, Blocker, LeaseUpdate, MAX_LINKS, NoticeKind, ParentMove, ParentState, ParentStep,
+    Reached, ReachedDetail, ScopeKeyKind, StoreError, StoreResult, TransitionRequest, Transitioned,
     UnblockRule, Unblocked, auto_finish, auto_finish_event, block_previous_payload, child_event,
-    children_complete_event, closes_child, options_to, parent_move_event, push_moved,
+    children_complete_event, closes_child, fyi_message, options_to, parent_move_event, push_moved,
     recompute_parent, released_records, send_time_recipient, stages_from_json, stages_to_json,
     unblocked_records,
 };
@@ -581,12 +581,28 @@ pub(super) async fn unblock_waiting(
         // `task` came back with its block cleared: the wait's `until` is on `dep`.
         let (event, note) = unblocked_records(&dep, done, reached, detail, !live, actor, now);
         record_event(&mut *conn, &task, &event, token).await?;
-        insert_message(&mut *conn, &note, token).await?;
+        let noticed = issue_notice(
+            &mut *conn,
+            task.id,
+            done.id,
+            reached,
+            NoticeKind::Unblock,
+            detail,
+            now,
+        )
+        .await?;
+        if noticed {
+            insert_message(&mut *conn, &note, token).await?;
+        }
         out.push(Unblocked {
             task,
             note,
             dependencies: false,
             reached: detail.clone(),
+            blocker: done.id,
+            stage: reached,
+            kind: NoticeKind::Unblock,
+            noticed,
         });
     }
     Ok(out)
@@ -683,12 +699,28 @@ async fn release_dependents(
             p["gating"] = gating;
         }
         insert_event(&mut *conn, &event, token).await?;
-        insert_message(&mut *conn, &note, token).await?;
+        let noticed = issue_notice(
+            &mut *conn,
+            task.id,
+            blocker.id,
+            reached,
+            NoticeKind::Unblock,
+            detail,
+            now,
+        )
+        .await?;
+        if noticed {
+            insert_message(&mut *conn, &note, token).await?;
+        }
         out.push(Unblocked {
             task,
             note,
             dependencies: true,
             reached: detail.clone(),
+            blocker: blocker.id,
+            stage: reached,
+            kind: NoticeKind::Unblock,
+            noticed,
         });
     }
     Ok(out)
@@ -729,6 +761,99 @@ pub(super) async fn unblock_done(
             );
         }
         out.extend(release_dependents(&mut *conn, t, reached, &detail, now, actor, token).await?);
+        out.extend(tell_related(&mut *conn, t, reached, &detail, now, token).await?);
+    }
+    Ok(out)
+}
+
+/// Records the notice `(dependent, blocker, reached, kind)` in the ledger, in the caller's
+/// transaction (scope: the bound scope, under row-level security). `true` when this call
+/// inserted it: the caller then writes the note. A notice issued before (a replayed stage
+/// move, or a racing one: its insert waits for the first to commit, then does nothing) is
+/// left as it is, and `false` tells the caller not to write the note again.
+pub(super) async fn issue_notice(
+    conn: &mut PgConnection,
+    dependent: TaskId,
+    blocker: TaskId,
+    reached: Reached,
+    kind: NoticeKind,
+    detail: &ReachedDetail,
+    now: OffsetDateTime,
+) -> StoreResult<bool> {
+    let done = sqlx::query(
+        "INSERT INTO dependency_notices
+                (dependent_id, blocker_id, stage, kind, version, url, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (scope_id, dependent_id, blocker_id, stage, kind) DO NOTHING",
+    )
+    .bind(dependent.as_uuid())
+    .bind(blocker.as_uuid())
+    .bind(reached.as_str())
+    .bind(kind.as_str())
+    .bind(detail.version.as_deref())
+    .bind(detail.url.as_deref())
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// `blocker` reached `reached`: every task linked to it by `relates` or `follow-up` (either
+/// direction) that is not done or cancelled gets one FYI note in its thread, once per stage
+/// (the ledger's `fyi` rows). The tasks are not changed and nobody is woken.
+async fn tell_related(
+    conn: &mut PgConnection,
+    blocker: &Task,
+    reached: Reached,
+    detail: &ReachedDetail,
+    now: OffsetDateTime,
+    token: Option<TokenId>,
+) -> StoreResult<Vec<Unblocked>> {
+    let related: Vec<Task> = sqlx::query(concat!(
+        "SELECT ",
+        task_cols!(),
+        " FROM tasks
+         WHERE id <> $1 AND status NOT IN ('done', 'cancelled')
+           AND id IN (SELECT target_id FROM task_links
+                       WHERE task_id = $1 AND kind IN ('relates', 'follow-up')
+                      UNION
+                      SELECT task_id FROM task_links
+                       WHERE target_id = $1 AND kind IN ('relates', 'follow-up'))
+         ORDER BY created_at, id"
+    ))
+    .bind(blocker.id.as_uuid())
+    .fetch_all(&mut *conn)
+    .await?
+    .iter()
+    .map(task_from)
+    .collect::<StoreResult<_>>()?;
+    let mut out = Vec::new();
+    for task in related {
+        if !issue_notice(
+            &mut *conn,
+            task.id,
+            blocker.id,
+            reached,
+            NoticeKind::Fyi,
+            detail,
+            now,
+        )
+        .await?
+        {
+            continue;
+        }
+        let note = fyi_message(&task, blocker, reached, detail, now);
+        insert_message(&mut *conn, &note, token).await?;
+        out.push(Unblocked {
+            task,
+            note,
+            dependencies: false,
+            reached: detail.clone(),
+            blocker: blocker.id,
+            stage: reached,
+            kind: NoticeKind::Fyi,
+            noticed: true,
+        });
     }
     Ok(out)
 }
