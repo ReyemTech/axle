@@ -496,6 +496,8 @@
       // A new page's columns arrive capped: a filter kept in the bar asks for every card.
       fetchedAll = false;
       if (searchQuery() !== "") refetchForSearch();
+      // A boosted link to /ui/needs#snoozed pushes the URL without a hashchange.
+      if (window.location.hash === "#snoozed") openSnoozed();
     }
     if (e.target === document.body) markCurrentTab();
   });

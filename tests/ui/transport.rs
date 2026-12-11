@@ -541,3 +541,19 @@ fn a_kept_filter_fetches_every_card_after_a_boosted_swap() {
         "{handler}"
     );
 }
+
+#[test]
+fn a_boosted_link_to_snoozed_opens_its_lists() {
+    // `/ui/needs#snoozed` reached by a boosted link fires no hashchange: the #main settle
+    // handler opens the snoozed lists itself.
+    let js = include_str!("../../static/app.js");
+    let start = js
+        .find("document.addEventListener(\"htmx:afterSettle\", function")
+        .expect("afterSettle handler");
+    let handler = &js[start..start + js[start..].find("});").unwrap()];
+    assert!(
+        handler.contains("if (window.location.hash === \"#snoozed\") openSnoozed();"),
+        "{handler}"
+    );
+    assert!(js.contains("function openSnoozed()"));
+}
