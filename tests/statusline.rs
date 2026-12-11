@@ -50,9 +50,9 @@ fn statusline_passes_original_output_through() {
     want.extend_from_slice(b"\x01\xff done");
     assert_eq!(out.stdout, want);
     assert_eq!(out.code, 3);
-    // No original: nothing printed, success.
+    // No original: a minimal line of Axle's own (the model; no context in this payload).
     let out = run(&input, None, home.path(), Some(PID), NOW);
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, b"Opus");
     assert_eq!(out.code, 0);
 }
 
@@ -138,6 +138,85 @@ fn statusline_fails_open() {
     assert_eq!(out.stdout, b"ok");
     assert!(!bare.join(".axl").exists());
     std::fs::remove_dir_all(&bare).unwrap();
+}
+
+// ---------------------------------------------------------------- context
+
+/// The fixture plus the `context_window` Claude Code sends.
+fn with_context() -> Vec<u8> {
+    let mut v: Value = serde_json::from_slice(&fixture()).unwrap();
+    v["context_window"] = json!({
+        "total_input_tokens": 15234, "total_output_tokens": 4521,
+        "context_window_size": 1_000_000, "used_percentage": 42, "remaining_percentage": 58,
+        "current_usage": {"input_tokens": 8500, "output_tokens": 1200,
+                          "cache_creation_input_tokens": 5000, "cache_read_input_tokens": 2000}
+    });
+    serde_json::to_vec(&v).unwrap()
+}
+
+const SID: &str = "00000000-0000-4000-8000-000000000001";
+
+fn ctx_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn statusline_writes_context_file() {
+    let home = Home::new();
+    let out = run(&with_context(), Some("printf ok"), home.path(), None, NOW);
+    assert_eq!(out.stdout, b"ok");
+    let path = axle::statusline::ctx_path(home.path(), SID).unwrap();
+    let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        written,
+        json!({"session_id": SID, "used_pct": 42.0, "total_tokens": 1_000_000,
+               "at": NOW.unix_timestamp()})
+    );
+    assert_eq!(ctx_mode(&path), 0o600);
+    // Without `~/.axl/sessions` nothing is written, and the line still prints.
+    let bare = std::env::temp_dir().join(format!("axl-statusline-bare-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&bare).unwrap();
+    let out = run(&with_context(), None, &bare, None, NOW);
+    assert_eq!(out.stdout, "Opus · ctx 42%".as_bytes());
+    assert!(!bare.join(".axl").exists());
+    std::fs::remove_dir_all(&bare).unwrap();
+}
+
+/// The `axl statusline -- <command>` binary, as Claude Code runs it: a temp HOME, the
+/// payload on stdin.
+#[test]
+fn statusline_binary_passes_command_through() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let home = Home::new();
+    let input = with_context();
+    // The command reads the same stdin, prints bytes that are not text, then fails.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_axl"))
+        .args([
+            "statusline",
+            "--",
+            r#"wc -c | tr -d ' '; printf '\001\377 done'; exit 7"#,
+        ])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let mut want = format!("{}\n", input.len()).into_bytes();
+    want.extend_from_slice(b"\x01\xff done");
+    assert_eq!(out.stdout, want, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(7));
+    let path = axle::statusline::ctx_path(home.path(), SID).unwrap();
+    let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(written["session_id"], SID);
+    assert_eq!(written["used_pct"], 42.0);
+    assert_eq!(ctx_mode(&path), 0o600);
 }
 
 // ---------------------------------------------------------------- install

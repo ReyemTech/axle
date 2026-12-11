@@ -1946,7 +1946,7 @@ async fn run_mail(
         && let (Ok(blocked), Ok((token, client))) = (&result, &found)
     {
         let deliverable = blocked.is_none();
-        let reading = context_reading(harness, stdin);
+        let reading = context_reading(harness, stdin, home);
         let left = network_budget().saturating_sub(started.elapsed());
         let check = handoff_check(client, &info, token, deliverable, reading);
         if let Ok(Some(compose)) = tokio::time::timeout(left, check).await
@@ -2089,11 +2089,29 @@ async fn handoff_check(
         .filter(|c| !c.trim().is_empty())
 }
 
-/// How full the session's context is, from the Stop payload's transcript (Claude Code) or
-/// rollout (Codex), as `POST /v1/handoff/check`'s `context`; `None` without a transcript or
-/// a known window.
-fn context_reading(harness: Harness, stdin: &str) -> Option<Value> {
+/// How full the session's context is, as `POST /v1/handoff/check`'s `context`: for Claude
+/// Code the statusline's measured value when one is fresh (`context::measured_context`),
+/// else the Stop payload's transcript (Claude Code) or rollout (Codex) over the model's
+/// window; `None` without any of them or a known window.
+fn context_reading(harness: Harness, stdin: &str, home: &Path) -> Option<Value> {
     let input: Value = serde_json::from_str(stdin).ok()?;
+    if harness == Harness::ClaudeCode
+        && let Some(sid) = input["session_id"].as_str()
+        && let Some(m) = context::measured_context(
+            home,
+            &context::statusline_tmp_dir(),
+            sid,
+            time::OffsetDateTime::now_utc(),
+        )
+    {
+        return Some(json!({
+            "percent": m.percent,
+            "tokens": m.tokens,
+            "window": m.window,
+            "source": m.source,
+            "observed_at": m.at.format(&time::format_description::well_known::Rfc3339).ok()?,
+        }));
+    }
     let path = input["transcript_path"].as_str()?;
     let text = context::read_tail(Path::new(path))?;
     let (last, source) = match harness {

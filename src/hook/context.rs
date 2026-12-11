@@ -1,8 +1,16 @@
 //! How full a session's context is, read from its transcript at the Stop hook (session
 //! handoff, "Context filling"): Claude Code's last main-chain assistant `message.usage`, or
 //! Codex's last `token_count`. Only the transcript's tail is read.
+//!
+//! For Claude Code a measured value wins over that estimate: the `context_window` Claude
+//! Code gives only to its statusline, as `axl statusline` leaves it in
+//! `~/.axl/sessions/<session_id>.ctx.json`, else as a third-party statusline leaves it in
+//! `$TMPDIR/claude-ctx-<session_id>.json` (see [`measured_context`]).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use time::OffsetDateTime;
 
 /// The most of a transcript's end that is read, in bytes.
 pub const TAIL: u64 = 512 * 1024;
@@ -93,6 +101,96 @@ pub fn codex_last_context(rollout: &str) -> Option<LastContext> {
             model: None,
         })
     })
+}
+
+/// How old a statusline reading may be and still count, in seconds.
+pub const FRESH_SECS: i64 = 120;
+
+/// The source of a reading from `axl statusline`'s context file.
+pub const SOURCE_AXL: &str = "claude_statusline";
+/// The source of a reading from a third-party statusline's `claude-ctx-<id>.json` file.
+pub const SOURCE_THIRD_PARTY: &str = "claude_statusline_file";
+
+/// A context reading measured by Claude Code itself (through a statusline), not estimated.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Measured {
+    pub percent: f64,
+    /// Tokens in use, when the window is known.
+    pub tokens: Option<i64>,
+    pub window: Option<i64>,
+    /// [`SOURCE_AXL`] or [`SOURCE_THIRD_PARTY`].
+    pub source: &'static str,
+    pub at: OffsetDateTime,
+}
+
+/// The temp directory a third-party statusline writes to: `TMPDIR`, else `/tmp`.
+pub fn statusline_tmp_dir() -> PathBuf {
+    std::env::var_os("TMPDIR")
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
+}
+
+/// The measured context of Claude Code session `session_id` at `now`, in order:
+/// `axl statusline`'s `<home>/.axl/sessions/<id>.ctx.json`, then a third-party
+/// `<tmp>/claude-ctx-<id>.json` (`{session_id, remaining_percentage | used_pct, timestamp}`).
+/// Each counts only for the same session and when at most [`FRESH_SECS`] old (and not from
+/// the future); `None` sends the hook back to the transcript estimate.
+pub fn measured_context(
+    home: &Path,
+    tmp: &Path,
+    session_id: &str,
+    now: OffsetDateTime,
+) -> Option<Measured> {
+    if !crate::statusline::safe_session_id(session_id) {
+        return None;
+    }
+    let fresh = |at: i64| {
+        let age = now.unix_timestamp() - at;
+        // A few seconds of clock skew between processes are not "from the future".
+        (-5..=FRESH_SECS).contains(&age)
+    };
+    let pct = |p: f64| p.is_finite().then(|| p.clamp(0.0, 100.0));
+    let axl = || {
+        let path = crate::statusline::ctx_path(home, session_id)?;
+        let f: crate::statusline::CtxFile =
+            serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        if f.session_id != session_id || !fresh(f.at) {
+            return None;
+        }
+        let percent = pct(f.used_pct)?;
+        let window = f.total_tokens.filter(|w| *w > 0);
+        Some(Measured {
+            percent,
+            tokens: window.map(|w| (w as f64 * percent / 100.0).round() as i64),
+            window,
+            source: SOURCE_AXL,
+            at: OffsetDateTime::from_unix_timestamp(f.at).ok()?,
+        })
+    };
+    let third_party = || {
+        let path = tmp.join(format!("claude-ctx-{session_id}.json"));
+        let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        if v.get("session_id").and_then(Value::as_str) != Some(session_id) {
+            return None;
+        }
+        let at = v.get("timestamp").and_then(Value::as_f64)?;
+        if !at.is_finite() || !fresh(at as i64) {
+            return None;
+        }
+        let num = |k: &str| v.get(k).and_then(Value::as_f64);
+        let percent = num("remaining_percentage")
+            .map(|r| 100.0 - r)
+            .or_else(|| num("used_pct"))
+            .and_then(pct)?;
+        Some(Measured {
+            percent,
+            tokens: None,
+            window: None,
+            source: SOURCE_THIRD_PARTY,
+            at: OffsetDateTime::from_unix_timestamp(at as i64).ok()?,
+        })
+    };
+    axl().or_else(third_party)
 }
 
 /// The last `TAIL` bytes of the file at `path`, from its first whole line.
@@ -215,6 +313,118 @@ mod tests {
         assert_eq!(c.tokens, 194_000);
         assert_eq!(c.window, Some(272_000));
         assert!(codex_last_context("{}").is_none());
+    }
+
+    struct Dirs {
+        root: PathBuf,
+    }
+
+    impl Dirs {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("axl-ctx-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(root.join("home/.axl/sessions")).unwrap();
+            std::fs::create_dir_all(root.join("tmp")).unwrap();
+            Self { root }
+        }
+        fn home(&self) -> PathBuf {
+            self.root.join("home")
+        }
+        fn tmp(&self) -> PathBuf {
+            self.root.join("tmp")
+        }
+        fn axl(&self, id: &str, body: Value) {
+            std::fs::write(
+                crate::statusline::ctx_path(&self.home(), id).unwrap(),
+                body.to_string(),
+            )
+            .unwrap();
+        }
+        fn third(&self, id: &str, body: Value) {
+            std::fs::write(
+                self.tmp().join(format!("claude-ctx-{id}.json")),
+                body.to_string(),
+            )
+            .unwrap();
+        }
+    }
+
+    impl Drop for Dirs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const NOW: OffsetDateTime = time::macros::datetime!(2026-12-01 12:00 UTC);
+    const SID: &str = "00000000-0000-4000-8000-000000000001";
+
+    #[test]
+    fn measured_prefers_axl_then_third_party() {
+        let d = Dirs::new();
+        let now = NOW.unix_timestamp();
+        let measured = || measured_context(&d.home(), &d.tmp(), SID, NOW);
+        assert_eq!(measured(), None);
+        // A third-party file alone, fresh and for this session.
+        d.third(
+            SID,
+            json!({"session_id": SID, "remaining_percentage": 70, "used_pct": 12, "timestamp": now - 30}),
+        );
+        let m = measured().unwrap();
+        assert_eq!(
+            (m.percent, m.source, m.tokens),
+            (30.0, SOURCE_THIRD_PARTY, None)
+        );
+        assert_eq!(m.at.unix_timestamp(), now - 30);
+        // Axle's own file wins over it.
+        d.axl(
+            SID,
+            json!({"session_id": SID, "used_pct": 41.5, "total_tokens": 1_000_000, "at": now - 5}),
+        );
+        let m = measured().unwrap();
+        assert_eq!(m.source, SOURCE_AXL);
+        assert_eq!(m.percent, 41.5);
+        assert_eq!((m.tokens, m.window), (Some(415_000), Some(1_000_000)));
+        // A stale Axle file falls back to the third-party one.
+        d.axl(
+            SID,
+            json!({"session_id": SID, "used_pct": 41.5, "at": now - FRESH_SECS - 1}),
+        );
+        assert_eq!(measured().unwrap().source, SOURCE_THIRD_PARTY);
+        // Another session's Axle file under this name does not count either.
+        d.axl(
+            SID,
+            json!({"session_id": "other", "used_pct": 41.5, "at": now}),
+        );
+        assert_eq!(measured().unwrap().source, SOURCE_THIRD_PARTY);
+    }
+
+    #[test]
+    fn measured_needs_fresh_same_session() {
+        let d = Dirs::new();
+        let now = NOW.unix_timestamp();
+        let measured = || measured_context(&d.home(), &d.tmp(), SID, NOW);
+        for body in [
+            // Stale.
+            json!({"session_id": SID, "remaining_percentage": 70, "timestamp": now - FRESH_SECS - 1}),
+            // From the future.
+            json!({"session_id": SID, "remaining_percentage": 70, "timestamp": now + 60}),
+            // Another session.
+            json!({"session_id": "someone-else", "remaining_percentage": 70, "timestamp": now}),
+            // No percent.
+            json!({"session_id": SID, "timestamp": now}),
+            // No timestamp.
+            json!({"session_id": SID, "remaining_percentage": 70}),
+        ] {
+            d.third(SID, body.clone());
+            assert_eq!(measured(), None, "{body}");
+        }
+        // `used_pct` alone, at the edge of fresh.
+        d.third(
+            SID,
+            json!({"session_id": SID, "used_pct": 12.5, "timestamp": now - FRESH_SECS}),
+        );
+        assert_eq!(measured().unwrap().percent, 12.5);
+        // An unsafe id is never looked up.
+        assert_eq!(measured_context(&d.home(), &d.tmp(), "../x", NOW), None);
     }
 
     #[test]

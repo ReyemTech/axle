@@ -263,3 +263,21 @@ fn sweep_keeps_this_process_and_tolerates_no_dir() {
     let empty = std::env::temp_dir().join(format!("axl-sweep-none-{}", uuid::Uuid::now_v7()));
     assert_eq!(session_file::sweep_dead(&empty), 0);
 }
+
+// `axl statusline`'s context files are named for a Claude session, not a pid: a sweep removes
+// them once they are a day old, whatever process is alive.
+#[test]
+fn sweep_removes_day_old_context_files() {
+    let home = TempHome::new();
+    home.touch("0190-fresh.ctx.json");
+    home.touch("0190-old.ctx.json");
+    let old = std::fs::File::options()
+        .write(true)
+        .open(home.sessions().join("0190-old.ctx.json"))
+        .unwrap();
+    old.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600))
+        .unwrap();
+    drop(old);
+    assert_eq!(session_file::sweep_dead_with(&home.0, |_| true), 1);
+    assert_eq!(home.names(), ["0190-fresh.ctx.json", "usage"]);
+}

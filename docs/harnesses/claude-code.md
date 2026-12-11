@@ -391,12 +391,27 @@ tmux, the pane (`HERDR_PANE_ID`, `TMUX_PANE`); a fresh `startup` in a pane asks
 `stop` hook asks `POST /v1/handoff/check` and, when a handoff is due and no urgent mail came
 first, blocks once with the request to write it.
 
-**How full the context is.** At each turn end the `stop` hook reads the last main-chain
-assistant turn's usage from the transcript's tail (input, cache read, cache creation and output
-tokens; a subagent's turns are skipped), divides by the model's window (1M for Claude 5
-and later, such as `claude-opus-5-5`, and for any `[1m]` model; 200k for older models such as
-`claude-sonnet-4-5`) and sends the percent with `POST /v1/handoff/check`, even when urgent mail
-blocks the turn. A model Axle does not know sends no reading.
+**How full the context is.** At each turn end the `stop` hook sends the percent of the
+context window in use with `POST /v1/handoff/check`, even when urgent mail blocks the turn;
+`handoff.context_percent` is compared with it. It takes the first of:
+
+1. **Axle's statusline reading** (source `claude_statusline`): the `context_window` Claude Code
+   measured and passed to its statusline, as [`axl statusline`](../cli.md#claude-code-statusline-reader)
+   left it in `~/.axl/sessions/<session id>.ctx.json`. Needs `axl install --statusline`.
+2. **A third-party statusline's file** (source `claude_statusline_file`):
+   `$TMPDIR/claude-ctx-<session id>.json` (`/tmp` when `TMPDIR` is unset), as some statusline
+   scripts (GSD's, for one) write it: `{"session_id", "remaining_percentage" or "used_pct",
+   "timestamp"}` in unix seconds. Axle only reads it.
+3. **An estimate from the transcript** (source `claude_transcript`): the last main-chain
+   assistant turn's usage from the transcript's tail (input, cache read, cache creation and
+   output tokens; a subagent's turns are skipped) over the model's window (1M for Claude 5 and
+   later, such as `claude-opus-5-5`, and for any `[1m]` model; 200k for older models such as
+   `claude-sonnet-4-5`). A model Axle does not know sends no reading.
+
+A statusline reading counts only when it names the same Claude session and is at most 120
+seconds old. The session row's context chip names the source in its tooltip. To opt out of the
+statusline wrap, run `axl uninstall --statusline` (or never install it): the hook then falls
+back to the third-party file or the estimate.
 
 **Clearing in place.** Inside herdr (`HERDR_PANE_ID`) or, opt-in, tmux (`TMUX_PANE`), the
 `session-start` hook writes `~/.axl/sessions/<pid>.pane.json` (0600: the pane, and for herdr

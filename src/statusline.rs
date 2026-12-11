@@ -8,6 +8,10 @@
 //! heartbeat. Fail-open: any problem reading or writing the limits is silent, and the
 //! user's line is printed as if Axle were not there. No network I/O, no credentials: the
 //! account is the SHA-256 prefix of `oauthAccount.accountUuid` in `~/.claude.json`.
+//!
+//! It also leaves the measured `context_window` Claude Code passes only to the statusline in
+//! `~/.axl/sessions/<claude-session-id>.ctx.json`, which the Stop hook prefers over its
+//! estimate from the transcript (`hook::context::measured_context`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -56,7 +60,8 @@ pub fn original_command(manifest: &Manifest) -> Option<String> {
 }
 
 /// One run: writes the limits file (when `harness_pid` is known and Claude Code sent rate
-/// limits), then runs `original` with `stdin`.
+/// limits) and the context file (when Claude Code sent `context_window`), then runs
+/// `original` with `stdin`. Without an original, prints a minimal line of its own.
 pub fn run(
     stdin: &[u8],
     original: Option<&str>,
@@ -67,12 +72,114 @@ pub fn run(
     if let Some(pid) = harness_pid {
         let _ = write_limits(stdin, home, pid, now);
     }
+    let _ = write_ctx(stdin, home, now);
     match original {
         Some(cmd) => run_original(cmd, stdin),
         None => Output {
-            stdout: Vec::new(),
+            stdout: minimal_line(stdin).into_bytes(),
             code: 0,
         },
+    }
+}
+
+/// The measured context of one Claude Code session, as `axl statusline` leaves it in
+/// `~/.axl/sessions/<session_id>.ctx.json` for the Stop hook.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CtxFile {
+    /// Claude Code's own session id.
+    pub session_id: String,
+    /// Percent of the context window in use, 0–100.
+    pub used_pct: f64,
+    /// The context window size in tokens, when Claude Code names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<i64>,
+    /// When the statusline saw it, unix seconds.
+    pub at: i64,
+}
+
+/// Whether `id` is safe as a file name part: non-empty, at most 128 bytes, ASCII letters,
+/// digits, `-` and `_` only (so no path separator, no `..`, no hidden file).
+pub fn safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `<home>/.axl/sessions/<session_id>.ctx.json`; `None` for an id that is not
+/// [`safe_session_id`].
+pub fn ctx_path(home: &Path, session_id: &str) -> Option<PathBuf> {
+    safe_session_id(session_id).then(|| {
+        home.join(".axl")
+            .join("sessions")
+            .join(format!("{session_id}.ctx.json"))
+    })
+}
+
+/// The context reading in a statusline payload: `session_id` and `context_window`, with the
+/// percent from `remaining_percentage` (100 minus it), else `used_percentage`, else
+/// `current_usage` (input + cache creation + cache read) over the window size
+/// (`context_window_size` or `total_tokens`). `None` without one of them.
+pub fn ctx_reading(stdin: &[u8], now: OffsetDateTime) -> Option<CtxFile> {
+    let v: Value = serde_json::from_slice(stdin).ok()?;
+    let session_id = v.get("session_id")?.as_str()?;
+    if !safe_session_id(session_id) {
+        return None;
+    }
+    let cw = v.get("context_window").filter(|c| c.is_object())?;
+    let num = |k: &str| cw.get(k).and_then(Value::as_f64).filter(|n| n.is_finite());
+    let window = ["context_window_size", "total_tokens"]
+        .iter()
+        .find_map(|k| cw.get(*k).and_then(Value::as_i64))
+        .filter(|w| *w > 0);
+    let used = num("remaining_percentage")
+        .map(|r| 100.0 - r)
+        .or_else(|| num("used_percentage"))
+        .or_else(|| {
+            let usage = cw.get("current_usage").filter(|u| u.is_object())?;
+            let n = |k: &str| usage.get(k).and_then(Value::as_i64).unwrap_or(0);
+            let tokens =
+                n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens");
+            Some(tokens as f64 * 100.0 / window? as f64)
+        })?;
+    Some(CtxFile {
+        session_id: session_id.to_string(),
+        used_pct: used.clamp(0.0, 100.0),
+        total_tokens: window,
+        at: now.unix_timestamp(),
+    })
+}
+
+/// Writes the context reading, atomically and 0600, into an existing `~/.axl/sessions`
+/// only (Axle never creates `~/.axl` from the statusline).
+fn write_ctx(stdin: &[u8], home: &Path, now: OffsetDateTime) -> Option<()> {
+    let reading = ctx_reading(stdin, now)?;
+    let path = ctx_path(home, &reading.session_id)?;
+    if !path.parent()?.is_dir() {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&reading).ok()?;
+    crate::install::fsutil::write_atomic(&path, &bytes, 0o600).ok()
+}
+
+/// The line printed when there is no statusline of the user's to run: the model's display
+/// name and the context in use, e.g. `Opus · ctx 42%`; empty when the payload has neither.
+pub fn minimal_line(stdin: &[u8]) -> String {
+    let Ok(v) = serde_json::from_slice::<Value>(stdin) else {
+        return String::new();
+    };
+    let model = v
+        .pointer("/model/display_name")
+        .and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty());
+    let ctx = ctx_reading(stdin, OffsetDateTime::UNIX_EPOCH)
+        .map(|c| format!("ctx {}%", c.used_pct.round() as i64));
+    match (model, ctx) {
+        (Some(m), Some(c)) => format!("{m} · {c}"),
+        (Some(m), None) => m.to_string(),
+        (None, Some(c)) => c,
+        (None, None) => String::new(),
     }
 }
 
@@ -214,4 +321,90 @@ fn parent_of(pid: u32) -> Option<u32> {
         .output()
         .ok()?;
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use time::macros::datetime;
+
+    const NOW: OffsetDateTime = datetime!(2026-12-01 12:00 UTC);
+
+    fn payload(cw: Value) -> Vec<u8> {
+        json!({"session_id": "abc-123", "model": {"display_name": "Opus"}, "context_window": cw})
+            .to_string()
+            .into_bytes()
+    }
+
+    #[test]
+    fn ctx_from_remaining_percentage() {
+        let c = ctx_reading(
+            &payload(json!({"remaining_percentage": 58.5, "used_percentage": 1,
+                            "context_window_size": 1_000_000})),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(c.session_id, "abc-123");
+        assert!((c.used_pct - 41.5).abs() < 1e-9, "{}", c.used_pct);
+        assert_eq!(c.total_tokens, Some(1_000_000));
+        assert_eq!(c.at, NOW.unix_timestamp());
+    }
+
+    #[test]
+    fn ctx_from_current_usage_over_window() {
+        let usage = json!({"input_tokens": 1_000, "cache_creation_input_tokens": 9_000,
+                           "cache_read_input_tokens": 40_000, "output_tokens": 77});
+        let c = ctx_reading(
+            &payload(json!({"total_tokens": 200_000, "current_usage": usage})),
+            NOW,
+        )
+        .unwrap();
+        assert!((c.used_pct - 25.0).abs() < 1e-9, "{}", c.used_pct);
+        assert_eq!(c.total_tokens, Some(200_000));
+        // `used_percentage` alone is used too; out-of-range values are clamped.
+        let c = ctx_reading(&payload(json!({"used_percentage": 140})), NOW).unwrap();
+        assert_eq!(c.used_pct, 100.0);
+        assert_eq!(c.total_tokens, None);
+        // Usage without a window, or nothing usable: no reading.
+        assert!(ctx_reading(&payload(json!({"current_usage": usage})), NOW).is_none());
+        assert!(ctx_reading(&payload(json!({})), NOW).is_none());
+        assert!(ctx_reading(&payload(json!(null)), NOW).is_none());
+        assert!(ctx_reading(b"not json", NOW).is_none());
+    }
+
+    #[test]
+    fn unsafe_session_ids_are_refused() {
+        for bad in [
+            "",
+            "..",
+            "../x",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "a b",
+            &"x".repeat(129),
+        ] {
+            assert!(!safe_session_id(bad), "{bad:?}");
+            assert!(ctx_path(Path::new("/h"), bad).is_none(), "{bad:?}");
+        }
+        assert!(safe_session_id("00000000-0000-4000-8000-000000000001"));
+        assert_eq!(
+            ctx_path(Path::new("/h"), "s_1").unwrap(),
+            Path::new("/h/.axl/sessions/s_1.ctx.json")
+        );
+        let body = json!({"session_id": "../../etc/x", "context_window": {"used_percentage": 5}});
+        assert!(ctx_reading(body.to_string().as_bytes(), NOW).is_none());
+    }
+
+    #[test]
+    fn minimal_line_names_model_and_context() {
+        assert_eq!(
+            minimal_line(&payload(json!({"remaining_percentage": 57.6}))),
+            "Opus · ctx 42%"
+        );
+        assert_eq!(minimal_line(&payload(json!(null))), "Opus");
+        assert_eq!(minimal_line(b"{}"), "");
+        assert_eq!(minimal_line(b"garbage"), "");
+    }
 }
