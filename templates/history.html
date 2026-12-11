@@ -1,18 +1,15 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% import "components/ui.html" as ui %}
 {% block title %}History{% endblock %}
 {% block content %}
-<div class="page-head">
-  <h1 class="page-title">History</h1>
+{% call layout::page_head("History") %}
   <p class="muted">Every finished task, newest first. Acking hides a task from the board; it stays here.</p>
-</div>
+{% endcall %}
 <div class="history-bar">
   <form class="filter" method="get" action="/ui/history" role="search">
     {% if auto %}<input type="hidden" name="unseen" value="auto">{% endif %}
-    <label for="history-project" class="visually-hidden">Project</label>
-    <select id="history-project" name="project">
-      <option value=""{% if filter.is_none() %} selected{% endif %}>All projects</option>
-      {% for p in projects %}<option value="{{ p.id }}" title="{{ p.key }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>{% endfor %}
-    </select>
+    {{ project_picker }}
     <label for="history-q" class="visually-hidden">Search titles</label>
     <input id="history-q" class="search-field" type="search" name="q" value="{{ q }}" placeholder="Search titles">
     <button type="submit" class="secondary">Show</button>
@@ -23,9 +20,9 @@
 {% if rows.is_empty() %}
 <p class="empty">{% if auto %}No auto-acked, unseen tasks.{% else %}No finished tasks match.{% endif %}</p>
 {% else %}
-{% if auto %}{% if let Some(token) = csrf %}
+{% if auto %}{% if let Some(token) = shell.csrf %}
 <form class="ack-these" data-bulk-ack method="post" action="/ui/done/ack">
-  <input type="hidden" name="csrf" value="{{ token }}">
+  {% call ui::csrf(token) %}{% endcall %}
   <input type="hidden" name="back" value="{{ back }}">
   {% for r in rows %}<input type="hidden" name="id" value="{{ r.id }}" data-ack-for="{{ r.id }}">{% endfor %}
   <button type="submit" class="secondary">Ack these</button>
@@ -36,7 +33,7 @@
   <li class="row history-row" id="task-{{ r.id }}" data-nav tabindex="-1">
     <div class="row-main">
       <a class="title row-title" href="/ui/tasks/{{ r.id }}">{{ r.title }}</a>
-      <span class="project" data-line="{{ r.project.line }}" title="{{ r.project.key }}">{{ r.project.name }}</span>
+      {% call ui::pill(r.project) %}{% endcall %}
       {% if let Some((pid, ptitle)) = r.parent %}<span class="muted">Subtask of <a href="/ui/tasks/{{ pid }}">{{ ptitle }}</a></span>{% endif %}
       <span class="muted">done <time datetime="{{ r.done_at }}">{{ r.done_ago }}</time></span>
     </div>

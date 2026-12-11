@@ -1,3 +1,4 @@
+{% import "components/ui.html" as ui %}
 <section id="needs-you" class="needs-you" aria-label="Needs you"{% if needs.is_empty() && needs.hidden_len() == 0 %} hidden{% endif %} data-keep-drafts
          hx-get="/ui/needs-you?back={{ back }}" hx-trigger="sse:overview delay:300ms, every 30s, axl:refresh" hx-swap="outerHTML">
 {% if !needs.is_empty() %}
@@ -16,7 +17,7 @@
       <span class="need-what"><span class="aspect" data-aspect="{{ n.aspect }}" aria-hidden="true"></span>{{ n.need.label() }}{% if n.need.key() == "reply" %} <span class="need-importance">{{ n.importance }}</span>{% endif %}</span>
       <span class="card-title"><a class="card-link" href="{{ n.href }}" title="{{ n.title }}">{{ n.title }}</a></span>
       <span class="card-meta">
-        {% if let Some(p) = n.project %}<span class="project" data-line="{{ p.line }}" title="{{ p.key }}">{{ p.name }}</span>{% endif %}
+        {% if let Some(p) = n.project %}{% call ui::pill(p) %}{% endcall %}{% endif %}
         {% if let Some((pk, pl)) = n.priority_chip() %}<span class="chip" data-chip="priority-{{ pk }}" title="Task priority: agents pick higher priority work first">{{ pl }}</span>{% endif %}
         {% if let Some(a) = n.agent %}<span class="need-agent"><span class="visually-hidden">from </span><span class="owner">{{ a }}</span></span>{% endif %}
         <span class="need-wait">waiting <time datetime="{{ n.since }}" title="{{ n.since }}">{{ n.waited }}</time></span>
@@ -26,7 +27,7 @@
       <span class="need-actions">
       {% if n.need.key() == "request" %}{% if let Some(tid) = n.task_id %}{% if let Some(v) = n.request_version %}
         <form method="post" action="/ui/tasks/{{ tid }}/request/approve">
-          <input type="hidden" name="csrf" value="{{ token }}">
+          {% call ui::csrf(token) %}{% endcall %}
           <input type="hidden" name="back" value="{{ back }}">
           <input type="hidden" name="version" value="{{ v }}">
           <button type="submit">Approve request</button>
@@ -35,7 +36,7 @@
       {% else if n.need.key() == "plan" %}{% if let Some(tid) = n.task_id %}{% if let Some(pid) = n.plan_id %}
         {% if n.options.is_empty() %}
         <form method="post" action="/ui/tasks/{{ tid }}/plan/approve">
-          <input type="hidden" name="csrf" value="{{ token }}">
+          {% call ui::csrf(token) %}{% endcall %}
           <input type="hidden" name="back" value="{{ back }}">
           <input type="hidden" name="plan" value="{{ pid }}">
           <button type="submit">Approve plan</button>
@@ -48,7 +49,7 @@
         <details class="need-changes">
           <summary class="button-like">Reply</summary>
           <form class="stack need-reply" method="post" action="/ui/tasks/{{ rt }}/post">
-            <input type="hidden" name="csrf" value="{{ token }}">
+            {% call ui::csrf(token) %}{% endcall %}
             <input type="hidden" name="back" value="{{ back }}">
             <input type="hidden" name="importance" value="high">
             <label for="row-reply-{{ rt }}">Answer in the task thread</label>
@@ -63,7 +64,7 @@
         <details class="need-changes">
           <summary class="button-like">Reply</summary>
           <form class="stack quick-form" method="post" action="/ui/messages">
-            <input type="hidden" name="csrf" value="{{ token }}">
+            {% call ui::csrf(token) %}{% endcall %}
             <input type="hidden" name="back" value="{{ back }}">
             <input type="hidden" name="to_kind" value="{{ r.to_kind }}">
             <input type="hidden" name="to" value="{{ r.to }}">
@@ -91,7 +92,7 @@
       {% else if n.need.key() == "stalled" %}{% if let Some(st) = n.stall %}
         {% if st.can_redispatch %}
         <form method="post" action="/ui/stalls/{{ st.kind }}/{{ st.id }}/redispatch">
-          <input type="hidden" name="csrf" value="{{ token }}">
+          {% call ui::csrf(token) %}{% endcall %}
           <input type="hidden" name="back" value="{{ back }}">
           <button type="submit" title="Ask the agent to dispatch it again from its saved brief (a high-importance note in the task thread)">Re-dispatch</button>
         </form>

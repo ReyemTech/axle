@@ -1,3 +1,4 @@
+{% import "components/ui.html" as ui %}
 <section id="needs-you" class="needs-page" aria-label="Needs you, by kind" data-keep-drafts
          hx-get="/ui/needs-you?back={{ back }}" hx-trigger="sse:overview delay:300ms, every 30s, axl:refresh" hx-swap="outerHTML">
 {% if needs.is_empty() %}
@@ -31,7 +32,7 @@
         {% if let Some(token) = csrf %}
         <span class="need-actions">
           <form method="post" action="/ui/needs/unhide">
-            <input type="hidden" name="csrf" value="{{ token }}">
+            {% call ui::csrf(token) %}{% endcall %}
             <input type="hidden" name="back" value="{{ back }}">
             <input type="hidden" name="key" value="{{ h.card.key }}">
             <button type="submit" class="secondary">Unsnooze</button>
@@ -54,7 +55,7 @@
         {% if let Some(token) = csrf %}
         <span class="need-actions">
           <form method="post" action="/ui/needs/unhide">
-            <input type="hidden" name="csrf" value="{{ token }}">
+            {% call ui::csrf(token) %}{% endcall %}
             <input type="hidden" name="back" value="{{ back }}">
             <input type="hidden" name="key" value="{{ h.card.key }}">
             <button type="submit" class="secondary">Restore</button>

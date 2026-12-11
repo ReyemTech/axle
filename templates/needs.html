@@ -1,9 +1,11 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
 {% block title %}Needs you{% endblock %}
 {% block content %}
-<header class="page-head">
-  <h1 class="page-title">Needs you</h1>
+{#- The included partials read the token as `csrf`, as their fragment structs do. -#}
+{% let csrf = shell.csrf %}
+{% call layout::page_head("Needs you") %}
   <p class="muted">Everything waiting on you, not on an agent, grouped by kind. Highest priority, then oldest first.</p>
-</header>
+{% endcall %}
 {% include "_needs_full.html" %}
 {% endblock %}

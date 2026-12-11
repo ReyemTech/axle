@@ -9,12 +9,6 @@
     return meta ? meta.getAttribute("content") : null;
   }
 
-  // Keep the board's native project selector fast to use; the submit button remains a
-  // no-script fallback and the GET form keeps the selected scope in the address bar.
-  document.addEventListener("change", function (e) {
-    var select = e.target instanceof Element ? e.target.closest("select[data-board-project]") : null;
-    if (select && select.form) select.form.requestSubmit();
-  });
 
   // Every htmx request carries the session's CSRF token (required on POSTs).
   document.addEventListener("htmx:configRequest", function (e) {
@@ -488,8 +482,45 @@
     if (e.key === "Escape") closeKeys(null);
   });
 
+  // A control marked data-autosubmit (the project picker on the board and Settings)
+  // submits its form on change; the form's button remains the no-script fallback and the GET
+  // form keeps the choice in the address bar.
   document.addEventListener("change", function (e) {
     var t = e.target;
-    if (t && t.hasAttribute && t.hasAttribute("data-autosubmit") && t.form) t.form.submit();
+    if (t && t.hasAttribute && t.hasAttribute("data-autosubmit") && t.form) t.form.requestSubmit();
+  });
+
+  // Confirm dialogs (ConfirmDialog): a labelled button opens its native <dialog>; Cancel or
+  // Esc closes it, and the browser returns focus to the opener.
+  document.addEventListener("click", function (e) {
+    var t = e.target instanceof Element ? e.target : null;
+    if (!t) return;
+    var opener = t.closest("[data-dialog-open]");
+    if (opener) {
+      var dialog = document.getElementById(opener.getAttribute("data-dialog-open"));
+      if (dialog && typeof dialog.showModal === "function") dialog.showModal();
+      return;
+    }
+    var closer = t.closest("[data-dialog-close]");
+    if (closer) {
+      var d = closer.closest("dialog");
+      if (d) d.close();
+    }
+  });
+
+  // Toasts: a response's HX-Trigger {"toast": {"text": "...", "tone": "ok"}} adds one to the
+  // shell's #toasts region (aria-live), which clears it after a few seconds.
+  document.body.addEventListener("toast", function (e) {
+    var region = document.getElementById("toasts");
+    var d = e.detail || {};
+    var text = typeof d === "string" ? d : (d.text || d.value || "");
+    if (!region || !text) return;
+    var toast = document.createElement("p");
+    toast.className = "toast";
+    toast.setAttribute("role", "status");
+    toast.setAttribute("data-tone", d.tone === "ok" ? "ok" : "warn");
+    toast.textContent = text;
+    region.appendChild(toast);
+    setTimeout(function () { toast.remove(); }, 6000);
   });
 })();

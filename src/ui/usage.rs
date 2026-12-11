@@ -3,6 +3,7 @@
 //! months. All state is in the query string, so a view can be bookmarked. A filter value that
 //! names nothing gives an empty table, never an error; only a malformed custom date is a 422.
 
+use super::components::{Nav, ProjectPicker, Shell};
 use std::collections::BTreeSet;
 
 use askama::Template;
@@ -15,8 +16,8 @@ use time::{Date, Duration, OffsetDateTime, Time};
 
 use super::SessionCtx;
 use super::views::{
-    BoardQuery, Labels, ProjectLabel, ProjectOption, Pulse, UiError, UiResult, board_filter, html,
-    project_options, pulse_counts,
+    BoardQuery, Labels, ProjectLabel, UiError, UiResult, board_filter, html, picker_over,
+    project_options,
 };
 use crate::domain::{AgentId, Billing, ProjectId, TaskId};
 use crate::http::AppState;
@@ -528,18 +529,12 @@ fn heatmap(rows: &[UsageRow], today: Date, link: &[(&str, String)]) -> Heatmap {
 #[derive(Template)]
 #[template(path = "usage.html")]
 struct UsagePage {
-    csrf: Option<String>,
-    logout: bool,
-    /// A one-line notice above the page (after a session refresh).
-    notice: Option<&'static str>,
-    pulse: Option<Pulse>,
-    nav: &'static str,
+    shell: Shell,
     ranges: Vec<Opt>,
     custom: bool,
     from_day: String,
     to_day: String,
-    projects: Vec<ProjectOption>,
-    project_any: bool,
+    project_picker: ProjectPicker,
     agents: Vec<Opt>,
     agent_any: bool,
     harnesses: Vec<Opt>,
@@ -855,17 +850,15 @@ pub async fn usage_page(
         .map_or("7d", |(_, v, _)| v);
 
     html(&UsagePage {
-        logout: session.logout,
-        notice: session.notice,
-        csrf: Some(session.csrf),
-        pulse: Some(pulse_counts(&state).await?),
-        nav: "usage",
+        shell: Shell::load(&state, &session, Nav::Usage).await?,
         ranges: opts(Range::ALL.iter().map(|(_, v, l)| (*v, *l)), range_value),
         custom: range == Range::Custom,
         from_day: span.from_day,
         to_day: span.to_day,
-        projects: project_options(&labels, project.as_ref().map(|p| p.id)),
-        project_any: project.is_none(),
+        project_picker: picker_over(
+            ProjectPicker::new("usage-project", "project", "Project").with_all("All projects"),
+            &project_options(&labels, project.as_ref().map(|p| p.id)),
+        ),
         agent_any: !agent_opts.iter().any(|o| o.selected),
         agents: agent_opts,
         harnesses,

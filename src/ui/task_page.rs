@@ -1,6 +1,7 @@
 //! The task page (spec §12): the thread, lease state, paged history, children and evidence,
 //! with the human's actions on the task. Everything peer-written is rendered as escaped text.
 
+use super::components::{Nav, ProjectPicker, Shell};
 use std::collections::HashMap;
 
 use askama::Template;
@@ -15,8 +16,8 @@ use super::SessionCtx;
 use super::needs::latest_plan;
 use super::usage::{compact, cost_text, tokens};
 use super::views::{
-    Labels, LeaseView, ProjectLabel, ProjectOption, Pulse, UiError, UiResult, ago, html,
-    lease_view, project_options, pulse_counts, state_mark,
+    Labels, LeaseView, ProjectLabel, ProjectOption, UiError, UiResult, ago, html, lease_view,
+    picker_over, project_options, state_mark,
 };
 use crate::delivery::stages::{acting_stage, next_enabled_after};
 use crate::domain::{
@@ -493,8 +494,8 @@ pub struct DeliveryPanel {
     pub candidates: Vec<crate::service::delivery::github::CandidatePr>,
     /// The GitHub source can be asked to read this task's PR now.
     pub can_recheck: bool,
-    /// "Recheck requested" after Recheck now.
-    pub notice: Option<&'static str>,
+    /// "Recheck requested" after Recheck now: the text and its flash tone (`ok` or `warn`).
+    pub notice: Option<(&'static str, &'static str)>,
     /// The CI and merge links of the In PR and Merged rows.
     pub checks_url: Option<String>,
     pub merge_url: Option<String>,
@@ -531,7 +532,7 @@ async fn delivery_panel(
     task: &Task,
     now: OffsetDateTime,
     error: Option<String>,
-    notice: Option<&'static str>,
+    notice: Option<(&'static str, &'static str)>,
 ) -> UiResult<DeliveryPanel> {
     let view = state
         .delivery
@@ -707,13 +708,7 @@ struct TaskPage {
     delivery: DeliveryPanel,
     /// "What Axle did and why": the delivery engine's newest decision per PR and rule.
     engine: Vec<EngineDecisionRow>,
-    csrf: Option<String>,
-    logout: bool,
-    /// A one-line notice above the page (after a session refresh).
-    notice: Option<&'static str>,
-    /// The top bar's counts (`None` when signed out).
-    pulse: Option<Pulse>,
-    nav: &'static str,
+    shell: Shell,
     task: TaskView,
     /// Hand off / Cancel handoff beside the owner, and its session's handoff state.
     owner_handoff: Option<super::handoff::OwnerHandoff>,
@@ -755,8 +750,10 @@ struct TaskPage {
     blocked: Option<BlockedView>,
     /// Projects that can still be added.
     addable: Vec<ProjectOption>,
-    /// Projects a subtask may be created in.
-    child_projects: Vec<ProjectOption>,
+    /// The project a subtask is created in (the task's or one it spans).
+    child_picker: ProjectPicker,
+    /// The project to add, from `addable`.
+    add_project_picker: ProjectPicker,
 }
 
 /// One row of "What Axle did and why". `reason` can quote GitHub text; askama escapes it.
@@ -861,19 +858,29 @@ pub struct TaskQuery {
     pub merge_failed: Option<String>,
 }
 
-/// The Delivery panel's notice after an action redirected back.
-fn notice_of(q: &TaskQuery) -> Option<&'static str> {
+/// The Delivery panel's notice after an action redirected back, with its flash tone.
+fn notice_of(q: &TaskQuery) -> Option<(&'static str, &'static str)> {
     if q.merged.is_some() {
-        Some("Merged on GitHub. The poller records the Merged stage on its next turn.")
+        Some((
+            "Merged on GitHub. The poller records the Merged stage on its next turn.",
+            "ok",
+        ))
     } else if q.queued.is_some() {
-        Some(
+        Some((
             "Added to the merge queue. GitHub merges the PR once the queue's checks pass; the \
              poller records the Merged stage then.",
-        )
+            "ok",
+        ))
     } else if q.merge_failed.is_some() {
-        Some("GitHub could not merge this PR. Open the pull request on GitHub to see why.")
+        Some((
+            "GitHub could not merge this PR. Open the pull request on GitHub to see why.",
+            "warn",
+        ))
     } else if q.rechecked.is_some() {
-        Some("Recheck requested: GitHub is read on the poller's next turn.")
+        Some((
+            "Recheck requested: GitHub is read on the poller's next turn.",
+            "ok",
+        ))
     } else {
         None
     }
@@ -1348,7 +1355,7 @@ pub(super) async fn render_task_page_with(
     // A subtask lives in the task's project or one of its extra projects.
     let mut allowed = vec![task.project_id];
     allowed.extend(extra.iter().copied());
-    let child_projects = allowed
+    let child_projects: Vec<ProjectOption> = allowed
         .into_iter()
         .map(|p| {
             let label = labels.project(p);
@@ -1387,11 +1394,7 @@ pub(super) async fn render_task_page_with(
         engine,
         delivery: delivery_panel(state, &task, now, error, notice_of(&q)).await?,
         refresh,
-        logout: session.logout,
-        notice: session.notice,
-        csrf: Some(session.csrf),
-        pulse: Some(pulse_counts(state).await?),
-        nav: "board",
+        shell: Shell::load(state, &session, Nav::Board).await?,
         owner_handoff,
         task: view,
         thread,
@@ -1412,7 +1415,14 @@ pub(super) async fn render_task_page_with(
         overlaps,
         delegations,
         evidence,
-        child_projects,
+        child_picker: picker_over(
+            ProjectPicker::new("child-project", "project", "Project"),
+            &child_projects,
+        ),
+        add_project_picker: picker_over(
+            ProjectPicker::new("add-project", "project", "Add a project"),
+            &addable,
+        ),
         plan,
         plan_changed: q.plan_changed.is_some(),
         blocked,
@@ -1449,11 +1459,7 @@ mod tests {
 #[derive(Template)]
 #[template(path = "mark_done.html")]
 struct MarkDonePage {
-    csrf: Option<String>,
-    logout: bool,
-    notice: Option<&'static str>,
-    pulse: Option<Pulse>,
-    nav: &'static str,
+    shell: Shell,
     id: String,
     title: String,
     project: ProjectLabel,
@@ -1488,11 +1494,7 @@ pub(super) async fn render_mark_done_confirm(
         });
     }
     html(&MarkDonePage {
-        logout: session.logout,
-        notice: session.notice,
-        csrf: Some(session.csrf),
-        pulse: Some(pulse_counts(state).await?),
-        nav: "board",
+        shell: Shell::load(state, &session, Nav::Board).await?,
         id: task.id.to_string(),
         title: task.title.clone(),
         project: labels.project(task.project_id),

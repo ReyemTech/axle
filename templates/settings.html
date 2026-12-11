@@ -1,13 +1,15 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% import "components/ui.html" as ui %}
 {% block title %}Settings{% endblock %}
 {% block content %}
-<div class="page-head">
-  <h1 class="page-title">Settings</h1>
-  <p class="muted">Your defaults apply everywhere. A project tab can override most of them for that project; anything it does not set is inherited. Changes take effect on the next page load. Agents can read these settings but never change them.</p>
-</div>
-<nav class="lines settings-tabs" aria-label="Settings scope">
-  {% for t in tabs %}<a href="{{ t.href }}"{% if let Some(k) = t.key %} title="{{ k }}"{% endif %}{% if t.current %} aria-current="page"{% endif %}>{% if let Some(line) = t.line %}<span class="line-swatch" data-line="{{ line }}" aria-hidden="true"></span>{% endif %}{{ t.label }}</a>{% endfor %}
-</nav>
+{% call layout::page_head("Settings") %}
+  <p class="muted">Your defaults apply everywhere. A project can override most of them for that project; anything it does not set is inherited. Changes take effect on the next page load. Agents can read these settings but never change them.</p>
+{% endcall %}
+<form class="settings-scope-picker" method="get" action="/ui/settings">
+  {{ scope_picker }}
+  <button class="secondary" type="submit">Show</button>
+</form>
 {% if let Some(name) = project %}<p class="settings-scope">Overrides for <strong>{{ name }}</strong>. Reset a value to inherit it from your defaults again.</p>
 <p class="settings-scope">Delivery stages (In PR, Merged, Released, Deployed) are set per project on the Projects page: <a class="settings-stages-link" href="/ui/projects#project-{{ scope }}">Delivery stages for {{ name }}</a>.</p>{% endif %}
 <ul class="rows settings">
@@ -23,11 +25,11 @@
       <span class="setting-value">{{ r.value }}</span>
       <span class="setting-source">{{ r.source }}</span>
     </div>
-    {% if let Some(token) = csrf %}
+    {% if let Some(token) = shell.csrf %}
     <div class="setting-actions">
       {% if r.editable %}
       <form class="setting-form" method="post" action="/ui/settings/set">
-        <input type="hidden" name="csrf" value="{{ token }}">
+        {% call ui::csrf(token) %}{% endcall %}
         <input type="hidden" name="scope" value="{{ scope }}">
         <input type="hidden" name="key" value="{{ r.key }}">
         {% for f in r.fields %}
@@ -52,7 +54,7 @@
       </form>
       {% if r.overridden %}
       <form method="post" action="/ui/settings/reset">
-        <input type="hidden" name="csrf" value="{{ token }}">
+        {% call ui::csrf(token) %}{% endcall %}
         <input type="hidden" name="scope" value="{{ scope }}">
         <input type="hidden" name="key" value="{{ r.key }}">
         <button type="submit" class="link">{{ r.reset_label }}</button>

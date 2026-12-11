@@ -1,0 +1,20 @@
+{% import "components/ui.html" as ui %}
+<form class="stack reply" method="post" action="{{ action }}" data-component="composer">
+  {% call ui::csrf(token) %}{% endcall %}
+  {% for (name, value) in hidden %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+  {% if !quick_replies.is_empty() %}
+  <div class="quick-replies" role="group" aria-labelledby="{{ id }}-quick">
+    <span id="{{ id }}-quick" class="quick-label">Quick reply:</span>
+    {% for o in quick_replies %}<button type="submit" class="secondary quick-reply" name="option" value="{{ o }}" formnovalidate>{{ o }}</button>{% endfor %}
+  </div>
+  {% endif %}
+  <label for="{{ id }}">{{ label }}</label>
+  <textarea id="{{ id }}" name="body" rows="{{ rows }}" required></textarea>
+  <div class="button-row">
+    {% if importance %}<select name="importance" aria-label="Importance">
+      <option value="normal">normal</option><option value="high">high</option><option value="urgent">urgent</option>
+    </select>{% endif %}
+    <button type="submit">{{ submit }}</button>
+    <span class="hint" data-send-hint>Ctrl+Enter to send</span>
+  </div>
+</form>

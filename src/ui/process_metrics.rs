@@ -1,37 +1,29 @@
+use super::components::{Nav, ProjectPicker, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Query, State};
 use axum::response::Response;
 
 use super::SessionCtx;
-use super::views::{Pulse, UiError, UiResult, html};
+use super::views::{UiError, UiResult, html};
 use crate::domain::{Project, ProjectId};
 use crate::http::AppState;
 use crate::service::process_metrics::{
     PERIODS, ProcessMetricsError, ProcessMetricsQuery, ProcessMetricsReport, report,
 };
-use crate::service::settings;
 
 #[derive(Template)]
 #[template(path = "process_metrics.html")]
 struct MetricsPage {
-    csrf: Option<String>,
-    notice: Option<&'static str>,
-    logout: bool,
-    pulse: Option<Pulse>,
-    nav: &'static str,
-    theme: &'static str,
+    shell: Shell,
     report: ProcessMetricsReport,
     projects: Vec<Project>,
+    project_picker: ProjectPicker,
     periods: [u8; 3],
     flake_share: Option<String>,
 }
 
 impl MetricsPage {
-    fn selected(&self, id: &ProjectId) -> bool {
-        self.report.project_id == Some(*id)
-    }
-
     fn project_name(&self, id: &ProjectId) -> &str {
         self.projects
             .iter()
@@ -62,23 +54,26 @@ pub(super) async fn metrics_page(
             ProcessMetricsError::Store(error) => error.into(),
         })?;
     let projects = state.store.list_projects().await?;
-    let theme = settings::effective_or_defaults(&*state.store, None)
-        .await
-        .theme();
     let flake_share = report
         .flake_rate
         .map(|rate| format!("{:.1}%", rate * 100.0));
 
+    let project_picker = projects.iter().fold(
+        ProjectPicker::new("metrics-project", "project", "Project").with_all("All projects"),
+        |picker, p| {
+            picker.option(
+                p.id,
+                Some(&p.key),
+                &p.display_name,
+                report.project_id == Some(p.id),
+            )
+        },
+    );
     html(&MetricsPage {
-        csrf: Some(session.csrf),
-        notice: session.notice,
-        logout: session.logout,
-        // The shared pulse refreshes separately. Rendering this report needs no attention scan.
-        pulse: None,
-        nav: "metrics",
-        theme,
+        shell: Shell::load(&state, &session, Nav::Metrics).await?,
         report,
         projects,
+        project_picker,
         periods: PERIODS,
         flake_share,
     })

@@ -23,7 +23,7 @@ your current session is still refused with "Missing or invalid CSRF token."
 
 ## The top bar
 
-Every page shares a bar with the sections (**Overview**, **Board**, **Needs you** with its
+Every page, Engine and Metrics included, shares one bar with the sections (**Overview**, **Board**, **Needs you** with its
 count, **History**, **Usage**, **Metrics**, **Engine**, **Inbox**, **Projects**, **Tokens**,
 **Settings**), a **Filter
 this page** box, and live counts: sessions **live**, tasks **blocked**, and items that **need
@@ -241,6 +241,14 @@ review rounds by pull request, failing checks, observed same-head CI recovery
 and current stalled work. Select a project or all projects and a 7-, 30- or
 90-day period. The stall snapshot uses the current settings, and the refused
 wake count covers the selected period. [Metric definitions](process-metrics.md)
+
+## Component gallery
+
+With `AXL_UI_GALLERY=1` ([configuration](configuration.md)) the server also serves
+`/ui/components`: every UI component (project pill, state marks, chips, project picker,
+table, list, card, confirm dialog, form rows, settings section, empty, loading and error
+lines, flashes and toasts, composer, adopt notice) in each of its states, for reviewing a UI
+change in both themes. It is off by default.
 
 ## Engine
 
@@ -915,16 +923,17 @@ CLI then collects its token. Requests expire after 10 minutes.
 ## Settings
 
 `/ui/settings` holds your preferences. **Your defaults** apply everywhere; each
-project has its own tab whose values override your defaults for that project. Anything a tab
-does not set is inherited: from your defaults, else from the built-in default. Every row says
+project can override them for that project. The **Editing** picker at the top (the same
+project picker as the board's) chooses which: **Your defaults** or one project. Anything a
+project does not set is inherited: from your defaults, else from the built-in default. Every row says
 where its value comes from ("Built-in default", "Your default", "Inherited from your
-defaults", "Overridden for this project") and a value set on the tab has a **Reset to
+defaults", "Overridden for this project") and a value set in that scope has a **Reset to
 inherit** (on your defaults, **Reset to built-in default**). Saving is a normal form post and
 takes effect on the next page load; every change is kept in an append-only log. Agents can
 read the settings ([`settings_get`](mcp-tools.md#settings_get), `whoami`,
 [`GET /v1/settings`](http-api.md#get-v1settings)) but never change them.
 
-A project tab does not repeat the project's [delivery stages](delivery.md): it links to
+A project's settings do not repeat the project's [delivery stages](delivery.md): it links to
 that project's row on **Projects**, where they are set.
 
 | Key | Values (built-in default first) | What it does |

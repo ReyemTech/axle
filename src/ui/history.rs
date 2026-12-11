@@ -2,6 +2,7 @@
 //! and title; `?unseen=auto` lists the auto-acked, unseen set the board links to, with an
 //! "Ack these" form for the rows on the page.
 
+use super::components::{Nav, ProjectPicker, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Query, State};
@@ -11,8 +12,8 @@ use time::format_description::well_known::Rfc3339;
 
 use super::SessionCtx;
 use super::views::{
-    BoardQuery, Labels, ProjectLabel, ProjectOption, Pulse, UiError, UiResult, ago, board_filter,
-    html, project_options, pulse_counts,
+    BoardQuery, Labels, ProjectLabel, UiError, UiResult, ago, board_filter, html, picker_over,
+    project_options,
 };
 use crate::domain::{TaskId, TaskStatus, ack_state};
 use crate::http::AppState;
@@ -54,15 +55,8 @@ pub struct HistoryRow {
 #[derive(Template)]
 #[template(path = "history.html")]
 struct HistoryPage {
-    csrf: Option<String>,
-    logout: bool,
-    /// A one-line notice above the page (after a session refresh).
-    notice: Option<&'static str>,
-    pulse: Option<Pulse>,
-    nav: &'static str,
-    projects: Vec<ProjectOption>,
-    /// The filtered project's id.
-    filter: Option<String>,
+    shell: Shell,
+    project_picker: ProjectPicker,
     q: String,
     auto: bool,
     rows: Vec<HistoryRow>,
@@ -195,13 +189,13 @@ pub async fn history(
     }
 
     html(&HistoryPage {
-        logout: session.logout,
-        notice: session.notice,
-        csrf: Some(session.csrf),
-        pulse: Some(pulse_counts(&state).await?),
-        nav: "history",
-        projects: project_options(&labels, project_id),
-        filter: project_param.clone(),
+        shell: Shell::load(&state, &session, Nav::History).await?,
+        project_picker: picker_over(
+            ProjectPicker::new("history-project", "project", "Project")
+                .with_all("All projects")
+                .hidden_label(),
+            &project_options(&labels, project_id),
+        ),
         q: search.clone(),
         auto,
         rows,

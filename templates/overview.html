@@ -1,6 +1,8 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
 {% block title %}Overview{% endblock %}
 {% block content %}
+{#- The included partials read the token as `csrf`, as their fragment structs do. -#}
+{% let csrf = shell.csrf %}
 {% include "_needs_you.html" %}
 <section id="overview" hx-get="/ui/overview/panel" hx-trigger="sse:overview delay:300ms, every 30s" hx-swap="innerHTML">
 {% include "_overview_panel.html" %}

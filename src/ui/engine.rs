@@ -4,6 +4,7 @@
 //! `state.store`, which is bound to the viewer's scope, and `state.engine`, this process's
 //! runtime for that scope.
 
+use super::components::{Nav, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Query, State};
@@ -12,7 +13,7 @@ use serde::Deserialize;
 use time::OffsetDateTime;
 
 use super::SessionCtx;
-use super::views::{Pulse, UiError, UiResult, ago, html};
+use super::views::{UiError, UiResult, ago, html};
 use crate::delivery::engine::status::{CredentialBudget, ShareView};
 use crate::http::AppState;
 use crate::service::engine_health::{
@@ -130,12 +131,7 @@ pub(super) struct OwnerOverride {
 #[derive(Template)]
 #[template(path = "engine.html")]
 struct EnginePage {
-    csrf: Option<String>,
-    notice: Option<&'static str>,
-    logout: bool,
-    pulse: Option<Pulse>,
-    nav: &'static str,
-    theme: &'static str,
+    shell: Shell,
     now: OffsetDateTime,
     tab: &'static str,
     tabs: &'static [(&'static str, &'static str, &'static str)],
@@ -219,7 +215,6 @@ async fn page(
     health: Option<(String, &'static str)>,
 ) -> UiResult<Response> {
     let defaults = settings::effective_or_defaults(&*state.store, None).await;
-    let theme = defaults.theme();
     // The rule owners sit on the Health tab, under its panel: the other tabs start with
     // their own content.
     let (owners, overrides) = if health.is_some() {
@@ -228,12 +223,7 @@ async fn page(
         (Vec::new(), Vec::new())
     };
     html(&EnginePage {
-        csrf: Some(session.csrf),
-        notice: session.notice,
-        logout: session.logout,
-        pulse: None,
-        nav: "engine",
-        theme,
+        shell: Shell::load(state, &session, Nav::Engine).await?,
         now: state.clock.now(),
         tab,
         tabs: ENGINE_TABS,

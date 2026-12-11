@@ -1,0 +1,39 @@
+{#- Page structure. Import with {% import "components/layout.html" as layout %}. -#}
+
+{#- The page head: the one h1 and, as the call's body, a one-sentence lede. -#}
+{% macro page_head(title) -%}
+<div class="page-head" data-component="page-head">
+  <h1 class="page-title">{{ title }}</h1>
+  {{ caller() }}
+</div>
+{%- endmacro %}
+
+{#- A section head: an uppercase label title with an optional muted note. -#}
+{% macro section_head(id, title, note = "") -%}
+<div class="section-head"><h2 id="{{ id }}" class="section-title">{{ title }}</h2>{% if !note.is_empty() %}
+  <span class="muted">{{ note }}</span>{% endif %}</div>
+{%- endmacro %}
+
+{#- A card: one level on the ground, the call's body inside. Never nest one in another. -#}
+{% macro card(label) -%}
+<section class="panel" aria-label="{{ label }}" data-component="card">
+  <h2 class="panel-title">{{ label }}</h2>
+  {{ caller() }}
+</section>
+{%- endmacro %}
+
+{#- A settings section: a labelled group of setting rows (the call's body) with its count. -#}
+{% macro settings_section(id, title, count) -%}
+<section class="settings-section" id="{{ id }}" aria-labelledby="{{ id }}-title" data-component="settings-section">
+  <h2 id="{{ id }}-title" class="section-title">{{ title }} <span class="count">{{ count }}</span></h2>
+  {{ caller() }}
+</section>
+{%- endmacro %}
+
+{#- A list: card-filled rows with 1px dividers (the call's body is the `li.row`s, each
+    `data-nav` for j/k). -#}
+{% macro list(label) -%}
+<ul class="rows" aria-label="{{ label }}" data-component="list">
+{{ caller() }}
+</ul>
+{%- endmacro %}

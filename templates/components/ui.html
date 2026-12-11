@@ -1,0 +1,65 @@
+{#- Atoms: small, stateless pieces. Import with {% import "components/ui.html" as ui %} and
+    call with {% call ui::pill(p) %}{% endcall %}. Pages use these instead of writing the
+    markup (tests/ui/lint.rs fails a page that hand-writes it). See DESIGN.md "Components". -#}
+
+{#- The session's CSRF field, on every POST form. -#}
+{% macro csrf(token) -%}
+<input type="hidden" name="csrf" value="{{ token }}">
+{%- endmacro %}
+
+{#- A project's name with its line colour (`p` has `line`, `key` and `name`); the key is
+    the tooltip. The Line Is Identity rule: the swatch never means state. -#}
+{% macro pill(p) -%}
+<span class="project" data-line="{{ p.line }}" title="{{ p.key }}">{{ p.name }}</span>
+{%- endmacro %}
+
+{#- A state mark: the aspect glyph and its word, always together (Never Glyph Alone). -#}
+{% macro state(aspect, word) -%}
+<span class="aspect" data-aspect="{{ aspect }}" aria-hidden="true"></span>{{ word }}
+{%- endmacro %}
+
+{#- A text chip: `kind` styles it (`data-chip`), the word carries the meaning. -#}
+{% macro chip(kind, text, title = "") -%}
+<span class="chip" data-chip="{{ kind }}"{% if !title.is_empty() %} title="{{ title }}"{% endif %}>{{ text }}</span>
+{%- endmacro %}
+
+{#- A chip that links out (a PR, its checks, a release): opens in a new tab, no referrer. -#}
+{% macro chip_link(kind, text, href, title = "") -%}
+<a class="chip" data-chip="{{ kind }}" href="{{ href }}" rel="noopener noreferrer" target="_blank"{% if !title.is_empty() %} title="{{ title }}"{% endif %}>{{ text }}</a>
+{%- endmacro %}
+
+{#- A quiet chip (Rule Strong outline, muted text) for facts that are not alerts. -#}
+{% macro chip_quiet(kind, text, title = "") -%}
+<span class="chip quiet" data-chip="{{ kind }}"{% if !title.is_empty() %} title="{{ title }}"{% endif %}>{{ text }}</span>
+{%- endmacro %}
+
+{#- A task's short id (`axl-` and eight hex digits), mono and muted. -#}
+{% macro short_id(id) -%}
+<span class="short-id" title="Task id">{{ id }}</span>
+{%- endmacro %}
+
+{#- An empty state: what is (not) here, and the next action when there is one. -#}
+{% macro empty(text, href = "", action = "") -%}
+<p class="empty">{{ text }}{% if !href.is_empty() %} <a href="{{ href }}">{{ action }}</a>{% endif %}</p>
+{%- endmacro %}
+
+{#- A loading line, for a region that fills itself. -#}
+{% macro loading(text) -%}
+<p class="loading">{{ text }}</p>
+{%- endmacro %}
+
+{#- An error line: the blocked glyph and the message, announced. -#}
+{% macro error_line(text) -%}
+<p class="error" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>{{ text }}</p>
+{%- endmacro %}
+
+{#- A one-line flash above a page or panel: `warn` (the default, e.g. a session refresh) or
+    `ok` (an action went through). -#}
+{% macro flash(text, tone = "warn") -%}
+<p class="notice" data-tone="{{ tone }}" role="status">{{ text }}</p>
+{%- endmacro %}
+
+{#- The toast region (aria-live): app.js adds a toast here on an htmx `toast` trigger. -#}
+{% macro toasts() -%}
+<div id="toasts" class="toasts" aria-live="polite" data-component="toasts"></div>
+{%- endmacro %}

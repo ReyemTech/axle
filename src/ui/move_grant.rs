@@ -2,6 +2,7 @@
 //! connecting a machine, but what it hands out is a one-hour grant to export or import
 //! every record on this server (`crate::http::admin`), not an agent token.
 
+use super::components::{Nav, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Form, Path, State};
@@ -12,7 +13,7 @@ use uuid::Uuid;
 
 use super::SessionCtx;
 use super::task_page::Stamp;
-use super::views::{Pulse, UiError, UiResult, pulse_counts};
+use super::views::{UiError, UiResult};
 use crate::http::AppState;
 
 pub struct GrantRequestCard {
@@ -33,11 +34,7 @@ pub struct GrantRequestCard {
 #[derive(Template)]
 #[template(path = "move_grant.html")]
 struct MoveGrantPage {
-    csrf: Option<String>,
-    logout: bool,
-    notice: Option<&'static str>,
-    pulse: Option<Pulse>,
-    nav: &'static str,
+    shell: Shell,
     error: Option<String>,
     request: Option<GrantRequestCard>,
     outcome: Option<bool>,
@@ -59,11 +56,7 @@ async fn render(
     view: View,
 ) -> UiResult<Response> {
     let page = MoveGrantPage {
-        logout: session.logout,
-        notice: session.notice,
-        csrf: Some(session.csrf),
-        pulse: Some(pulse_counts(state).await?),
-        nav: "tokens",
+        shell: Shell::load(state, &session, Nav::Tokens).await?,
         error: view.error,
         request: view.request,
         outcome: view.outcome,

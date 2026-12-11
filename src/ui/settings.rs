@@ -4,6 +4,7 @@
 //! (`crate::settings`), take effect on the next request, and are recorded in the settings
 //! change log. Also `GET /ui`, which lands where `ui.default_view` says.
 
+use super::components::{Nav, ProjectPicker, Shell};
 use std::collections::HashMap;
 
 use askama::Template;
@@ -14,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::SessionCtx;
-use super::views::{Pulse, UiError, UiResult, html, line_colours, pulse_counts};
+use super::views::{UiError, UiResult, html};
 use crate::domain::{Project, ProjectId};
 use crate::events::Event;
 use crate::http::AppState;
@@ -57,16 +58,6 @@ pub struct SettingsQuery {
     /// `user` (default) or a project id.
     #[serde(default)]
     pub scope: Option<String>,
-}
-
-/// One tab: the owner's defaults or a project.
-pub struct ScopeTab {
-    pub href: String,
-    pub label: String,
-    /// The project's key (a tooltip) and line colour; `None` for the defaults tab.
-    pub key: Option<String>,
-    pub line: Option<u8>,
-    pub current: bool,
 }
 
 pub struct Choice {
@@ -114,13 +105,9 @@ pub struct SettingRow {
 #[derive(Template)]
 #[template(path = "settings.html")]
 struct SettingsPage {
-    csrf: Option<String>,
-    logout: bool,
-    /// A one-line notice above the page (after a session refresh).
-    notice: Option<&'static str>,
-    pulse: Option<Pulse>,
-    nav: &'static str,
-    tabs: Vec<ScopeTab>,
+    shell: Shell,
+    /// Which scope the page edits: your defaults or one project.
+    scope_picker: ProjectPicker,
     /// The scope the forms write: `user` or the project id.
     scope: String,
     /// The project of a project tab.
@@ -161,24 +148,13 @@ pub async fn settings_page(
             .cmp(&b.display_name)
             .then_with(|| a.key.cmp(&b.key))
     });
-    let lines = line_colours(&all);
     let current = project.as_ref().map(|p| p.id);
-    let mut tabs = vec![ScopeTab {
-        href: "/ui/settings".into(),
-        label: "Your defaults".into(),
-        key: None,
-        line: None,
-        current: current.is_none(),
-    }];
-    for p in &all {
-        tabs.push(ScopeTab {
-            href: format!("/ui/settings?scope={}", p.id),
-            label: p.display_name.clone(),
-            key: Some(p.key.clone()),
-            line: Some(lines.get(&p.id).copied().unwrap_or(0)),
-            current: current == Some(p.id),
-        });
-    }
+    let scope_picker = all.iter().fold(
+        ProjectPicker::new("settings-scope", "scope", "Editing")
+            .with_all("Your defaults")
+            .autosubmit(),
+        |picker, p| picker.option(p.id, Some(&p.key), &p.display_name, current == Some(p.id)),
+    );
     let effective = settings::effective(&*state.store, current).await?;
     let rows = effective
         .entries
@@ -186,12 +162,8 @@ pub async fn settings_page(
         .map(|e| row(e, scope, &all))
         .collect();
     html(&SettingsPage {
-        logout: session.logout,
-        notice: session.notice,
-        csrf: Some(session.csrf),
-        pulse: Some(pulse_counts(&state).await?),
-        nav: "settings",
-        tabs,
+        shell: Shell::load(&state, &session, Nav::Settings).await?,
+        scope_picker,
         scope: scope.db_key(),
         project: project.map(|p| p.display_name),
         rows,

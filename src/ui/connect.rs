@@ -5,6 +5,7 @@
 //! The one-time code is rendered once, in the response to the POST that creates it: never
 //! redirected to, never in a URL, and never listed again (only its label and expiry are).
 
+use super::components::{Nav, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Form, Path, State};
@@ -16,7 +17,7 @@ use time::OffsetDateTime;
 use super::SessionCtx;
 use super::admin;
 use super::task_page::Stamp;
-use super::views::{Pulse, UiError, UiResult, pulse_counts};
+use super::views::{UiError, UiResult};
 use crate::domain::{Enrollment, EnrollmentId, EnrollmentKind};
 use crate::http::AppState;
 use crate::service::enroll::EnrollError;
@@ -248,12 +249,7 @@ pub struct RequestCard {
 #[derive(Template)]
 #[template(path = "connect.html")]
 struct ConnectPage {
-    csrf: Option<String>,
-    logout: bool,
-    /// A one-line notice above the page (after a session refresh).
-    notice: Option<&'static str>,
-    pulse: Option<Pulse>,
-    nav: &'static str,
+    shell: Shell,
     error: Option<String>,
     request: Option<RequestCard>,
     /// A decision just made: `true` approved, `false` denied.
@@ -286,11 +282,7 @@ async fn render(
     view: View,
 ) -> UiResult<Response> {
     let page = ConnectPage {
-        logout: session.logout,
-        notice: session.notice,
-        csrf: Some(session.csrf),
-        pulse: Some(pulse_counts(state).await?),
-        nav: "tokens",
+        shell: Shell::load(state, &session, Nav::Tokens).await?,
         error: view.error,
         request: view.request,
         outcome: view.outcome,
