@@ -223,6 +223,10 @@ pub struct Reviews {
     pub complete: bool,
 }
 
+/// The login a review without an author is recorded under (GitHub's name for a deleted
+/// account).
+pub const GHOST_LOGIN: &str = "ghost";
+
 fn complete_default() -> bool {
     true
 }
@@ -231,7 +235,9 @@ impl Reviews {
     /// Each reviewer's standing verdict: their latest approval, change request or dismissal
     /// (a plain comment does not change it), as GitHub counts it. A dismissed review stands
     /// for nothing, so it is left out; a reviewer whose latest opinion was dismissed has no
-    /// standing. Ordered by submission (a review without a time sorts first).
+    /// standing. A review without an author (`ghost`, a deleted account) cannot be told
+    /// apart from another, so each one stands on its own: a later one never replaces an
+    /// earlier change request. Ordered by submission (a review without a time sorts first).
     pub fn standing(&self) -> Vec<&Review> {
         let mut latest: Vec<&Review> = Vec::new();
         for r in self
@@ -239,9 +245,10 @@ impl Reviews {
             .iter()
             .filter(|r| r.verdict != Verdict::Commented)
         {
+            let ghost = r.reviewer.login.eq_ignore_ascii_case(GHOST_LOGIN);
             match latest
                 .iter_mut()
-                .find(|l| l.reviewer.login.eq_ignore_ascii_case(&r.reviewer.login))
+                .find(|l| !ghost && l.reviewer.login.eq_ignore_ascii_case(&r.reviewer.login))
             {
                 // Items come oldest first: by time when both have one, else the later item
                 // (the connection's order) wins.
@@ -486,6 +493,47 @@ mod tests {
             login: login.into(),
             bot,
         }
+    }
+
+    fn review(login: &str, verdict: Verdict, minute: u8) -> Review {
+        Review {
+            reviewer: person(login, false),
+            access: Access::Unknown,
+            verdict,
+            head_sha: Some("aaa".into()),
+            submitted_at: Some(
+                datetime!(2026-12-09 10:00 UTC) + time::Duration::minutes(minute.into()),
+            ),
+            comments: None,
+        }
+    }
+
+    #[test]
+    fn authorless_reviews_stand_apart() {
+        // Two deleted accounts: the second's approval does not replace the first's change
+        // request, while a named reviewer's later approval still replaces their own.
+        let reviews = Reviews {
+            items: vec![
+                review(GHOST_LOGIN, Verdict::ChangesRequested, 0),
+                review("r", Verdict::ChangesRequested, 1),
+                review(GHOST_LOGIN, Verdict::Approved, 2),
+                review("r", Verdict::Approved, 3),
+            ],
+            complete: true,
+        };
+        let standing: Vec<_> = reviews
+            .standing()
+            .iter()
+            .map(|r| (r.reviewer.login.as_str(), r.verdict))
+            .collect();
+        assert_eq!(
+            standing,
+            [
+                (GHOST_LOGIN, Verdict::ChangesRequested),
+                (GHOST_LOGIN, Verdict::Approved),
+                ("r", Verdict::Approved),
+            ]
+        );
     }
 
     fn comment(id: &str) -> Comment {

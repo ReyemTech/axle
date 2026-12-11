@@ -199,7 +199,7 @@ pub(crate) fn to_snapshot(
                 Some(Review {
                     reviewer: r.author.as_ref().map_or_else(
                         || Person {
-                            login: "ghost".into(),
+                            login: crate::delivery::engine::model::GHOST_LOGIN.into(),
                             bot: false,
                         },
                         person,
