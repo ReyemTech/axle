@@ -614,8 +614,9 @@ now** and after a merge from the task page:
 
 1. One GraphQL query per page of 20 open PRs (up to 5 pages a pass; a bigger repository is
    read in turns): state, draft, branches and head, `mergeable` and the merge state, the last
-   30 commits, the CI rollup with each check, the latest review per reviewer, the review
-   threads (resolved, outdated, first comment and who else replied), the last 50
+   30 commits, the CI rollup with each check, the last 100 reviews (every round, not only
+   each reviewer's latest; a reviewer's latest approval or change request is what stands),
+   the review threads (resolved, outdated, first comment and who else replied), the last 50
    conversation comments and the changed files. A PR with more than 50 review threads reads
    the rest in further pages of 50 (up to 500 threads); past that, or when a later page
    fails, its threads count as incomplete, so it is not completed as clean.

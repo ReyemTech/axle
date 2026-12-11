@@ -314,6 +314,84 @@ async fn engine_shadow_shows_counts_and_both_reasons() {
 }
 
 #[tokio::test]
+async fn engine_shadow_says_when_the_engine_decided_and_when_it_compared() {
+    // The engine decided at 09:00; the comparison was written again at 09:14. The row says
+    // both, not only the last comparison.
+    let app = app().await;
+    let cookie = app.login().await;
+    let k = key("acme/web", 7);
+    let detail = serde_json::json!({});
+    let act = app
+        .state
+        .store
+        .record_engine_action(&EngineActionWrite {
+            key: &k,
+            head_sha: "aaaaaaaa1",
+            rule: "ci_note",
+            task_id: None,
+            decision: DecisionKind::Action,
+            action_kind: Some("note_ci_failing"),
+            idempotency_key: Some("ci_note:acme/web#7@aaaaaaaa1"),
+            reason: "CI failing on head aaaaaaa: lint",
+            mode: ActionMode::Shadow,
+            outcome: ActionOutcome::Pending,
+            error_class: None,
+            credential: None,
+            detail: &detail,
+            now: datetime!(2026-11-27 09:00 UTC),
+        })
+        .await
+        .unwrap();
+    for (n, action) in [(7, Some(act.id)), (8, None)] {
+        app.state
+            .store
+            .upsert_shadow_diff(&ShadowDiffWrite {
+                key: &key("acme/web", n),
+                head_sha: "aaaaaaaa1",
+                rule: "ci_note",
+                task_id: None,
+                verdict: ShadowVerdict::EngineOnly,
+                engine_decision: DecisionKind::Action,
+                engine_reason: "CI failing on head aaaaaaa: lint",
+                old_reason: "no note",
+                engine_kind: Some("note_ci_failing"),
+                old_kind: None,
+                engine_action_id: action,
+                now: datetime!(2026-11-27 09:14 UTC),
+            })
+            .await
+            .unwrap();
+    }
+    let diffs = app
+        .state
+        .store
+        .list_shadow_diffs(&axle::store::ShadowDiffFilter::default())
+        .await
+        .unwrap();
+    let decided = |n: i64| diffs.iter().find(|d| d.key.number == n).unwrap().decided_at;
+    assert_eq!(decided(7), Some(datetime!(2026-11-27 09:00 UTC)));
+    assert_eq!(decided(8), None);
+    let page = app.get("/ui/engine/shadow", Some(&cookie)).await;
+    assert!(select_texts(&page, "thead th").iter().any(|h| h == "When"));
+    let cells = select_texts(&page, "td.engine-when");
+    assert_eq!(cells.len(), 2, "{cells:?}");
+    let with = cells
+        .iter()
+        .find(|c| c.contains("decided"))
+        .expect("a decided cell");
+    assert!(
+        with.starts_with("decided ") && with.contains(" · compared "),
+        "{with}"
+    );
+    assert!(
+        cells
+            .iter()
+            .any(|c| c.starts_with("compared ") && !c.contains("decided")),
+        "{cells:?}"
+    );
+}
+
+#[tokio::test]
 async fn engine_shadow_shows_mismatch_with_both_kinds() {
     let app = app().await;
     let cookie = app.login().await;

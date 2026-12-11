@@ -186,13 +186,14 @@ pub(crate) fn to_snapshot(
     };
     let reviews = Reviews {
         items: pr
-            .latest_reviews
+            .reviews
             .items()
             .filter_map(|r| {
                 let verdict = match r.state.as_str() {
                     "APPROVED" => Verdict::Approved,
                     "CHANGES_REQUESTED" => Verdict::ChangesRequested,
                     "COMMENTED" => Verdict::Commented,
+                    "DISMISSED" => Verdict::Dismissed,
                     _ => return None,
                 };
                 Some(Review {
@@ -215,6 +216,7 @@ pub(crate) fn to_snapshot(
                 })
             })
             .collect(),
+        complete: pr.reviews.is_complete(),
     };
     let threads = Threads {
         items: pr
@@ -468,7 +470,7 @@ mod tests {
 
     #[test]
     fn reviews_carry_comment_counts() {
-        let p = pr(json!({"latestReviews": {"nodes": [
+        let p = pr(json!({"reviews": {"nodes": [
             {"author": {"__typename": "Bot", "login": "codex"}, "state": "COMMENTED",
              "commit": {"oid": "aaa"}, "comments": {"totalCount": 2}},
             {"author": {"__typename": "User", "login": "r"}, "state": "APPROVED"}]}}));
@@ -484,11 +486,11 @@ mod tests {
             "authorAssociation": a, "state": st, "submittedAt": "2026-12-09T10:00:00Z",
             "commit": {"oid": "aaa"}})
         };
-        let p = pr(json!({"latestReviews": {"nodes": [
+        let p = pr(json!({"reviews": {"nodes": [
             rv("MEMBER", "APPROVED"), rv("FIRST_TIMER", "CHANGES_REQUESTED"),
             rv("MANNEQUIN", "COMMENTED"), rv("OWNER", "PENDING"), rv("OWNER", "DISMISSED")]}}));
         let items = snap(&p).reviews.items;
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 4);
         assert_eq!(
             (items[0].access, items[0].verdict),
             (Access::Member, Verdict::Approved)
@@ -501,7 +503,42 @@ mod tests {
             (items[2].access, items[2].verdict),
             (Access::Unknown, Verdict::Commented)
         );
+        assert_eq!(
+            (items[3].access, items[3].verdict),
+            (Access::Owner, Verdict::Dismissed)
+        );
         assert_eq!(items[0].head_sha.as_deref(), Some("aaa"));
+    }
+
+    #[test]
+    fn reviews_keep_each_reviewers_history() {
+        // Two Codex rounds and a reviewer's change request answered by their approval:
+        // every review is kept, oldest first, not only each reviewer's latest.
+        let rv = |who: &str, kind: &str, st: &str, sha: &str, at: &str, n: i64| {
+            json!({"author": {"__typename": kind, "login": who}, "authorAssociation": "MEMBER",
+            "state": st, "submittedAt": at, "commit": {"oid": sha}, "comments": {"totalCount": n}})
+        };
+        let p = pr(json!({"reviews": {"totalCount": 4, "nodes": [
+            rv("chatgpt-codex-connector", "Bot", "COMMENTED", "aaa", "2026-12-09T10:00:00Z", 2),
+            rv("r", "User", "CHANGES_REQUESTED", "aaa", "2026-12-09T10:05:00Z", 0),
+            rv("chatgpt-codex-connector", "Bot", "COMMENTED", "bbb", "2026-12-09T11:00:00Z", 0),
+            rv("r", "User", "APPROVED", "bbb", "2026-12-09T11:05:00Z", 0)]}}));
+        let s = snap(&p);
+        assert!(s.reviews.complete);
+        let shas: Vec<_> = s
+            .reviews
+            .items
+            .iter()
+            .map(|r| r.head_sha.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(shas, ["aaa", "aaa", "bbb", "bbb"]);
+        let standing = s.reviews.standing();
+        assert_eq!(standing.len(), 1);
+        assert_eq!(standing[0].verdict, Verdict::Approved);
+        // More reviews than the read returned: marked incomplete.
+        let p = pr(json!({"reviews": {"totalCount": 101, "nodes": [
+            rv("r", "User", "APPROVED", "bbb", "2026-12-09T11:05:00Z", 0)]}}));
+        assert!(!snap(&p).reviews.complete);
     }
 
     #[test]
@@ -543,7 +580,7 @@ mod tests {
 
     #[test]
     fn review_without_author_is_kept_as_ghost() {
-        let p = pr(json!({"latestReviews": {"nodes": [{
+        let p = pr(json!({"reviews": {"nodes": [{
             "author": null, "authorAssociation": "OWNER", "state": "CHANGES_REQUESTED",
             "submittedAt": "2026-12-09T10:00:00Z", "commit": {"oid": "aaa"}}]}}));
         let items = snap(&p).reviews.items;

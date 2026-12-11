@@ -498,6 +498,7 @@ fn diff_from(r: &SqliteRow) -> StoreResult<ShadowDiff> {
         engine_kind: r.try_get("engine_kind")?,
         old_kind: r.try_get("old_kind")?,
         engine_action_id: opt_uuid(r, "engine_action_id")?,
+        decided_at: None,
         first_seen_at: ts::dec(r.try_get("first_seen_at")?)?,
         last_seen_at: ts::dec(r.try_get("last_seen_at")?)?,
         seen_count: r.try_get("seen_count")?,
@@ -775,10 +776,15 @@ impl SqliteStore {
         f: &ShadowDiffFilter,
     ) -> StoreResult<Vec<ShadowDiff>> {
         let in_scope = self.db.scope();
+        // The decision row's first sighting is when the engine decided; it is read here,
+        // not stored on the diff, so a pruned row leaves it unknown.
         let rows = sqlx::query(concat!(
             "SELECT ",
             diff_cols!(),
-            " FROM engine_shadow_diffs
+            ", (SELECT a.first_seen_at FROM engine_actions a
+                 WHERE a.scope_id = engine_shadow_diffs.scope_id
+                   AND a.id = engine_shadow_diffs.engine_action_id) AS decided_at
+               FROM engine_shadow_diffs
               WHERE scope_id = ?1 AND (?2 IS NULL OR verdict = ?2)
                 AND (?3 IS NULL OR repo_path = ?3)
                 AND (?4 IS NULL OR rule = ?4 OR substr(rule, 1, length(?4) + 1) = ?4 || ':')
@@ -792,7 +798,16 @@ impl SqliteStore {
         .bind(f.row_limit())
         .fetch_all(&mut *self.db.read().await?)
         .await?;
-        rows.iter().map(diff_from).collect()
+        rows.iter()
+            .map(|r| {
+                let mut d = diff_from(r)?;
+                d.decided_at = r
+                    .try_get::<Option<String>, _>("decided_at")?
+                    .map(|t| ts::dec(&t))
+                    .transpose()?;
+                Ok(d)
+            })
+            .collect()
     }
 
     pub(super) async fn shadow_diff_counts(&self) -> StoreResult<ShadowCounts> {

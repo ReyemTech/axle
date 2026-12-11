@@ -50,8 +50,10 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
             short(head)
         ));
     }
+    // A reviewer's standing verdict: a change request they later approved over no longer
+    // blocks (the reviews hold every round, not only the latest per reviewer).
     if s.reviews
-        .items
+        .standing()
         .iter()
         .any(|r| r.verdict == Verdict::ChangesRequested)
     {
@@ -719,6 +721,32 @@ mod tests {
         assert_eq!(
             unclean(&clean(), &[cap], &ctx(TaskStatus::Claimed)).as_deref(),
             Some("the review cap was reached on PR #7")
+        );
+    }
+
+    #[test]
+    fn a_change_request_the_reviewer_approved_over_does_not_block() {
+        // The reviews hold every round: "rev" asked for changes on an earlier head, then
+        // approved this one. Only the standing verdict counts.
+        let mut s = clean();
+        s.reviews.items.insert(
+            0,
+            Review {
+                reviewer: person("rev", false),
+                access: Access::Collaborator,
+                verdict: Verdict::ChangesRequested,
+                head_sha: Some("0ld00000".into()),
+                submitted_at: Some(datetime!(2026-12-09 09:00 UTC)),
+                comments: Some(1),
+            },
+        );
+        assert_eq!(unclean(&s, &[], &ctx(TaskStatus::Claimed)), None);
+        // The other way round, the change request stands.
+        s.reviews.items[0].submitted_at = Some(datetime!(2026-12-09 11:00 UTC));
+        s.reviews.items.swap(0, 1);
+        assert_eq!(
+            unclean(&s, &[], &ctx(TaskStatus::Claimed)).as_deref(),
+            Some("a reviewer asked for changes on PR #7")
         );
     }
 

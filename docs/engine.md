@@ -34,6 +34,11 @@ Four steps, in order: **observe** the forge, store a **snapshot**, **decide**, *
   source's health. It records state; it never decides.
 - **Decide and act.** After each drain the rule pass runs every rule on every in-flight PR
   that has a snapshot (and for 30 minutes more on a task that just left the in-flight set).
+  An open PR whose snapshot is older than twice the reconcile interval
+  (`AXL_ENGINE_RECONCILE_SECS`, so 20 minutes by default) is skipped, with "the snapshot is
+  Nm old" in the engine log, until a drain refreshes it: the rules never act on reviews, CI
+  or threads the engine has stopped reading. Each decision records the snapshot it was made
+  from (`snapshot_taken_at` in its detail).
   Each rule returns an action or a skip with its reason. The executor claims each action in
   the send ledger (`engine_sends`), performs it, and records the decision in
   `engine_actions`.
@@ -216,7 +221,10 @@ the answer.
   how often the same decision was reached. Filter by repository, PR, rule, outcome and
   credential. The task page shows the same per PR under "What Axle did and why".
 - **Shadow**: actions of an embedder's rules that only record. Rows a pre-0.2.0 server wrote
-  while comparing the engine with the old poller stay until they are pruned.
+  while comparing the engine with the old poller stay until they are pruned. Each row says
+  when the engine **decided** (its first decision to act on that head, or its newest skip)
+  and when the comparison was last **compared**; a pass writes the comparison again each
+  run, so the second time is always recent.
 
 **Healthy looks like this:** the status line says `running · acts for every delivery rule`,
 the reconcile says `webhooks healthy` (if you set them up), the work queue is short with no

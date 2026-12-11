@@ -276,6 +276,7 @@ impl Fx {
                 task_id: Some(self.task.id.as_uuid()),
                 credential: None,
                 decisions: &ds,
+                snapshot_taken_at: None,
             },
             Some(&live),
             axle::clock::Clock::now(&*self.clock),

@@ -89,7 +89,35 @@ pub struct PrDecisions<'a> {
     /// The key (`CredentialSource::key`) of the write credential an action would use (`None`: no write credential).
     pub credential: Option<&'a str>,
     pub decisions: &'a [Decision],
+    /// When the snapshot the decisions were made from was taken; recorded in each new
+    /// row's detail as `snapshot_taken_at` (not a custom action's, whose detail is the
+    /// embedder's), so a decision shows what it saw.
+    pub snapshot_taken_at: Option<OffsetDateTime>,
 }
+
+/// `detail` with the snapshot's time (`PrDecisions::snapshot_taken_at`) added, when known
+/// and `detail` is an object.
+fn with_snapshot(mut detail: serde_json::Value, d: &PrDecisions<'_>) -> serde_json::Value {
+    if let (Some(at), Some(o)) = (d.snapshot_taken_at, detail.as_object_mut()) {
+        let at = at
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| at.to_string());
+        o.insert(SNAPSHOT_TAKEN_AT.into(), serde_json::Value::String(at));
+    }
+    detail
+}
+
+/// An action's detail with the snapshot's time, except a custom action's: its detail is the
+/// embedder's payload, kept as the rule gave it.
+fn action_detail(a: &Action, d: &PrDecisions<'_>) -> serde_json::Value {
+    match &a.kind {
+        ActionKind::Custom { .. } => a.kind.detail(),
+        _ => with_snapshot(a.kind.detail(), d),
+    }
+}
+
+/// The `engine_actions.detail` field naming when the decision's snapshot was taken.
+pub const SNAPSHOT_TAKEN_AT: &str = "snapshot_taken_at";
 
 pub struct Executor {
     store: Arc<dyn Store>,
@@ -206,11 +234,14 @@ impl Executor {
             }
             let row = match decision {
                 Decision::Skip { reason, .. } | Decision::Satisfied { reason, .. } => {
-                    let detail = if matches!(decision, Decision::Satisfied { .. }) {
-                        serde_json::json!({ "satisfied": true })
-                    } else {
-                        serde_json::json!({})
-                    };
+                    let detail = with_snapshot(
+                        if matches!(decision, Decision::Satisfied { .. }) {
+                            serde_json::json!({ "satisfied": true })
+                        } else {
+                            serde_json::json!({})
+                        },
+                        d,
+                    );
                     self.store
                         .record_engine_action(&EngineActionWrite {
                             key: d.key,
@@ -250,7 +281,7 @@ impl Executor {
                         (None, true) => (done_reason.as_str(), ActionOutcome::Skipped),
                         (None, false) => (a.reason.as_str(), ActionOutcome::Pending),
                     };
-                    let detail = a.kind.detail();
+                    let detail = action_detail(a, d);
                     self.store
                         .record_engine_action(&EngineActionWrite {
                             key: d.key,
@@ -345,7 +376,7 @@ impl Executor {
         now: OffsetDateTime,
     ) -> StoreResult<EngineAction> {
         let live = self.live.as_ref().expect("act runs on a live executor");
-        let detail = a.kind.detail();
+        let detail = action_detail(a, d);
         let rule = a.rule.as_str();
         let write =
             |mode: ActionMode, outcome: ActionOutcome, class: Option<String>, reason: String| {

@@ -809,6 +809,59 @@ fn diff<'a>(
     }
 }
 
+store_matrix!(shadow_diff_lists_when_the_engine_decided, |store: Arc<
+    dyn Store,
+>| async move {
+    // The diff names the engine's decision row; the list reads that row's first sighting
+    // as `decided_at`, however often the comparison was written again since.
+    let k = key(7);
+    let act = record(
+        &store,
+        &Act {
+            decision: DecisionKind::Action,
+            outcome: ActionOutcome::Pending,
+            ..Act::new(&k, "ci_note", "CI failing")
+        },
+        T0,
+    )
+    .await;
+    // A later sighting of the same decision does not move it.
+    record(
+        &store,
+        &Act {
+            decision: DecisionKind::Action,
+            outcome: ActionOutcome::Pending,
+            ..Act::new(&k, "ci_note", "CI failing")
+        },
+        T0 + Duration::minutes(5),
+    )
+    .await;
+    let mut w = diff(
+        &k,
+        ShadowVerdict::EngineOnly,
+        "CI failing",
+        T0 + Duration::minutes(15),
+    );
+    w.engine_action_id = Some(act.id);
+    let written = store.upsert_shadow_diff(&w).await.unwrap();
+    assert_eq!(written.decided_at, None, "only the list reads it");
+    w.now = T0 + Duration::minutes(20);
+    store.upsert_shadow_diff(&w).await.unwrap();
+    let k8 = key(8);
+    store
+        .upsert_shadow_diff(&diff(&k8, ShadowVerdict::Match, "skip", T0))
+        .await
+        .unwrap();
+    let rows = store
+        .list_shadow_diffs(&ShadowDiffFilter::default())
+        .await
+        .unwrap();
+    let row = |n: i64| rows.iter().find(|d| d.key.number == n).unwrap();
+    assert_eq!(row(7).decided_at, Some(T0));
+    assert_eq!(row(7).last_seen_at, T0 + Duration::minutes(20));
+    assert_eq!(row(8).decided_at, None, "no decision row named");
+});
+
 store_matrix!(shadow_diff_mismatch_round_trips_both_kinds, |store: Arc<
     dyn Store,
 >| async move {

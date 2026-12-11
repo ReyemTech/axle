@@ -12,7 +12,7 @@ use axle::delivery::engine::compare::SHADOW_WINDOW;
 use axle::delivery::engine::decide::{Action, ActionKind, Decision, RuleId};
 use axle::delivery::engine::execute::{Executor, PrDecisions};
 use axle::delivery::engine::log::LogSink;
-use axle::delivery::engine::model::PrSnapshot;
+use axle::delivery::engine::model::{Access, Person, PrSnapshot, Review, Verdict};
 use axle::delivery::engine::review::Codex;
 use axle::delivery::engine::rules::RulePass;
 use axle::domain::{
@@ -68,6 +68,7 @@ store_matrix!(executor_records_each_decision_once, |store: Arc<
         task_id: Some(task),
         credential: Some("env:AXL_GITHUB_MERGE_TOKEN"),
         decisions: &ds,
+        snapshot_taken_at: None,
     };
     for i in 0..3 {
         let rows = ex
@@ -151,6 +152,7 @@ store_matrix!(
                     task_id: None,
                     credential: None,
                     decisions: &ds,
+                    snapshot_taken_at: None,
                 },
                 T0,
             )
@@ -913,5 +915,119 @@ store_matrix!(
             complete_then_reopen_on(&store, true, false, true).await,
             (Some(ShadowVerdict::Match), Some(ShadowVerdict::EngineOnly))
         );
+    }
+);
+
+/// A Codex review by the bot on `head` with `comments` review comments, at `at`.
+fn codex_review(head: &str, comments: i64, at: OffsetDateTime) -> Review {
+    Review {
+        reviewer: Person {
+            login: "chatgpt-codex-connector[bot]".into(),
+            bot: true,
+        },
+        access: Access::None,
+        verdict: Verdict::Commented,
+        head_sha: Some(head.into()),
+        submitted_at: Some(at),
+        comments: Some(comments),
+    }
+}
+
+store_matrix!(
+    pass_compares_the_engines_first_decision_not_a_later_skip,
+    |store: Arc<dyn Store>| async move {
+        // T0: Codex's last round (on an earlier commit) had findings and head H is not
+        // reviewed, so the engine decides a round is due. Codex then answers on H (asked by
+        // someone else), and the rule skips. The diff says the engine decided at T0 (not
+        // when it was last compared), and its newest decision is the skip.
+        let clock = Arc::new(TestClock::new(T0));
+        linked(&store, &clock).await;
+        let mut first = snapshot("passing");
+        first
+            .reviews
+            .items
+            .push(codex_review("0ld00000", 2, T0 - Duration::hours(1)));
+        store_snapshot(&store, &first).await;
+        pass(&store, &clock).run().await;
+        let rounds = |store: Arc<dyn Store>| async move {
+            store
+                .list_engine_actions(&EngineActionFilter {
+                    rule: Some("review_round".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+        };
+        let rows = rounds(store.clone()).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].decision, DecisionKind::Action, "{rows:?}");
+        assert_eq!(
+            rows[0].detail["snapshot_taken_at"], "2026-12-09T09:00:00Z",
+            "the decision records the snapshot it saw"
+        );
+        let decided = rows[0].id;
+
+        clock.advance(Duration::minutes(14));
+        let mut answered = first.clone();
+        answered
+            .reviews
+            .items
+            .push(codex_review("aaaaaaaa1", 0, T0 + Duration::minutes(14)));
+        answered.taken_at = T0 + Duration::minutes(14);
+        store_snapshot(&store, &answered).await;
+        clock.advance(Duration::minutes(6));
+        pass(&store, &clock).run().await;
+
+        let rows = rounds(store.clone()).await;
+        let newest = rows.iter().max_by_key(|r| r.last_seen_at).unwrap();
+        assert_eq!(newest.decision, DecisionKind::Skip, "{rows:?}");
+        assert!(newest.reason.starts_with("Codex reviewed head"), "{rows:?}");
+        let diffs = store
+            .list_shadow_diffs(&ShadowDiffFilter {
+                rule: Some("review_round".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(diffs.len(), 1, "{diffs:?}");
+        let d = &diffs[0];
+        assert_eq!(d.engine_action_id, Some(decided));
+        assert_eq!(d.decided_at, Some(T0));
+        assert_eq!(d.last_seen_at, T0 + Duration::minutes(20));
+        // The old side is what the old poller itself did: it asked for no round, so the
+        // engine's request is engine-only, though someone else asked and Codex answered.
+        assert_eq!(d.verdict, ShadowVerdict::EngineOnly, "{d:?}");
+        assert!(d.old_reason.starts_with("no round requested"), "{d:?}");
+    }
+);
+
+store_matrix!(
+    pass_skips_an_open_pr_whose_snapshot_is_stale,
+    |store: Arc<dyn Store>| async move {
+        // The drain has not refreshed the snapshot for longer than the pass allows: nothing
+        // is decided on it, until a fresh one is stored.
+        let clock = Arc::new(TestClock::new(T0 + Duration::minutes(25)));
+        linked(&store, &clock).await;
+        store_snapshot(&store, &snapshot("failing")).await;
+        let r = pass(&store, &clock)
+            .with_max_snapshot_age(Duration::minutes(20))
+            .run()
+            .await;
+        assert_eq!((r.prs, r.stale), (0, 1));
+        assert!(
+            store
+                .list_engine_actions(&EngineActionFilter::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut fresh = snapshot("failing");
+        fresh.taken_at = T0 + Duration::minutes(10);
+        store_snapshot(&store, &fresh).await;
+        let r = pass(&store, &clock)
+            .with_max_snapshot_age(Duration::minutes(20))
+            .run()
+            .await;
+        assert_eq!((r.prs, r.stale), (1, 0));
     }
 );

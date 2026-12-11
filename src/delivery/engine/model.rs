@@ -181,6 +181,8 @@ word_enum!(Verdict {
     Approved => "approved",
     ChangesRequested => "changes_requested",
     Commented => "commented",
+    /// An approval or change request someone dismissed: it no longer stands.
+    Dismissed => "dismissed",
 });
 
 word_enum!(
@@ -209,10 +211,48 @@ pub struct Review {
     pub comments: Option<i64>,
 }
 
-/// The latest verdict per reviewer.
+/// The PR's reviews, oldest first: every review the forge returned (the last 100 on
+/// GitHub), not only each reviewer's latest, so a reviewer's earlier rounds and verdicts
+/// are there too. `standing` gives each reviewer's verdict that counts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reviews {
     pub items: Vec<Review>,
+    /// Every review the forge holds was read (`false`: older ones are missing). A snapshot
+    /// stored before this was recorded reads as complete.
+    #[serde(default = "complete_default")]
+    pub complete: bool,
+}
+
+fn complete_default() -> bool {
+    true
+}
+
+impl Reviews {
+    /// Each reviewer's standing verdict: their latest approval, change request or dismissal
+    /// (a plain comment does not change it), as GitHub counts it. A dismissed review stands
+    /// for nothing, so it is left out; a reviewer whose latest opinion was dismissed has no
+    /// standing. Ordered by submission (a review without a time sorts first).
+    pub fn standing(&self) -> Vec<&Review> {
+        let mut latest: Vec<&Review> = Vec::new();
+        for r in self
+            .items
+            .iter()
+            .filter(|r| r.verdict != Verdict::Commented)
+        {
+            match latest
+                .iter_mut()
+                .find(|l| l.reviewer.login.eq_ignore_ascii_case(&r.reviewer.login))
+            {
+                // Items come oldest first; a later item with the same time wins too.
+                Some(l) if r.submitted_at >= l.submitted_at => *l = r,
+                Some(_) => {}
+                None => latest.push(r),
+            }
+        }
+        latest.retain(|r| r.verdict != Verdict::Dismissed);
+        latest.sort_by_key(|r| r.submitted_at);
+        latest
+    }
 }
 
 /// Characters kept per comment body.
@@ -511,6 +551,7 @@ mod tests {
                     submitted_at: Some(datetime!(2026-12-09 10:30 UTC)),
                     comments: Some(0),
                 }],
+                complete: true,
             },
             threads: Threads {
                 items: vec![Thread {

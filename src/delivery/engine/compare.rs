@@ -1093,4 +1093,27 @@ mod tests {
         let o = old(RuleId::REVIEW_ROUND, &marks, &cap, T0 - SHADOW_WINDOW).unwrap();
         assert_eq!(o.kind, Some("note_review_cap"));
     }
+
+    #[test]
+    fn decided_at_is_the_first_action_not_a_later_skip() {
+        // The engine asked for a round at T0; 14 minutes later Codex answered and the rule
+        // skips. The engine side, and the diff's decision row, is the T0 action.
+        let act = row(
+            DecisionKind::Action,
+            Some("request_review"),
+            "request round 2 of 3",
+            T0,
+        );
+        let mut skip = row(
+            DecisionKind::Skip,
+            None,
+            "Codex reviewed head bbbbbbb",
+            T0 + time::Duration::minutes(14),
+        );
+        skip.last_seen_at = T0 + time::Duration::minutes(20);
+        let e = engine_side(&[act.clone(), skip]).unwrap();
+        assert_eq!(e.action_id, Some(act.id));
+        assert_eq!(e.acted_at, Some(T0));
+        assert_eq!(e.reason, "request round 2 of 3");
+    }
 }
