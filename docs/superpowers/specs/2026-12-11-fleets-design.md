@@ -459,6 +459,17 @@ instead:
   autonomous wake (see "Automatic dispatch");
 - else it raises a Needs you card "Review feedback on <task>: **Run follow-up**".
 
+**Triggers that land while the run is still live** (after the harness's last read, before
+`/finish`) are not lost:
+- The wake router records every trigger aimed at a live fleet run's session as a
+  `run_pending_triggers` row: run id, trigger kind, note and time. It doesn't drop them for
+  lack of a wake channel.
+- Settle, in the same transaction that ends the run, reads the rows newer than the run's last
+  inbox/thread read. If any exist, it applies the rule above as if each had arrived after the
+  exit: a follow-up run under autonomy, else the Needs you card.
+- Triggers the harness already consumed (it read the reply, plan approval or review before
+  finishing) are older than that read mark, so they don't fire twice.
+
 The follow-up run's session takes the task over at bind. This is how G3 holds: review
 rounds, CI fixes and plan approvals work as for interactive sessions, one run per round.
 There is no `fleet.followups` setting; one is added only if an override proves necessary.
