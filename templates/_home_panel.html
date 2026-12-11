@@ -1,0 +1,63 @@
+{% import "components/ui.html" as ui %}
+{#- Home's Projects, Agents and Recent (src/ui/home.rs, Panel), re-fetched on `overview`. -#}
+<section class="home-section home-projects" aria-labelledby="home-projects-title">
+  <div class="section-head"><h2 id="home-projects-title" class="section-title">Projects</h2>
+    <span class="muted">tasks by state, live agents, autonomy and delivery; each count opens the Board</span></div>
+  {% if projects.is_empty() %}
+  {% call ui::empty("No projects yet. A project appears when an agent first connects from it.", "/ui/connect", "Connect a machine") %}{% endcall %}
+  {% else %}
+  <ul class="rows project-strip" aria-label="Projects">
+  {% for p in projects %}
+    <li class="row project-row" id="home-project-{{ p.id }}" data-nav tabindex="-1">
+      <span class="project-row-name">{% call ui::pill(p.label) %}{% endcall %}</span>
+      <span class="project-row-counts">{% for (aspect, word, n, href) in p.counts %}<a class="project-count{% if *n == 0 %} is-zero{% endif %}" href="{{ href }}" data-count="{{ word }}">{% call ui::state(aspect, word) %}{% endcall %} <span class="num">{{ n }}</span></a>{% endfor %}</span>
+      <span class="project-row-live">{% if p.live > 0 %}{% call ui::state("live", "live") %}{% endcall %} <span class="num">{{ p.live }}</span>{% else %}<span class="muted">no live agent</span>{% endif %}</span>
+      <span class="project-row-autonomy">{% if p.autonomy_held %}{% call ui::chip("autonomy-held", p.autonomy) %}{% endcall %}{% else %}{% call ui::chip_quiet("autonomy", p.autonomy) %}{% endcall %}{% endif %}</span>
+      <span class="project-row-delivery">{% if p.delivery_problem %}{% call ui::chip("delivery-problem", p.delivery) %}{% endcall %}{% else %}{% call ui::chip_quiet("delivery", p.delivery) %}{% endcall %}{% endif %}</span>
+    </li>
+  {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+<section class="home-section home-agents" aria-labelledby="home-agents-title">
+  <div class="section-head"><h2 id="home-agents-title" class="section-title">Agents <span class="count">{{ live.len() }}</span></h2>
+    <span class="muted">live now; {{ stale.len() }} more seen in the last 24 hours</span></div>
+  {% if live.is_empty() && stale.is_empty() %}
+  {% call ui::empty("No agents yet.", "/ui/tokens#connect", "Connect a machine") %}{% endcall %}
+  {% else %}
+  {% if live.is_empty() %}{% call ui::empty("No agent is live right now.") %}{% endcall %}{% else %}
+  <ul class="agents" aria-label="Live agents">
+  {% for a in live %}{% include "_home_agent.html" %}{% endfor %}
+  </ul>
+  {% endif %}
+  {% if !stale.is_empty() %}
+  <details class="home-stale">
+    <summary class="button-like">Show {{ stale.len() }} stale</summary>
+    <ul class="agents" aria-label="Stale agents">
+    {% for a in stale %}{% include "_home_agent.html" %}{% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+  {% endif %}
+</section>
+<section class="home-section home-recent" aria-labelledby="home-recent-title">
+  <div class="section-head"><h2 id="home-recent-title" class="section-title">Recent</h2>
+    <span class="muted">finished in the last 2 hours</span>
+    <a class="section-link" href="{{ activity_href }}">Open Activity →</a></div>
+  {% if recent.is_empty() %}
+  {% call ui::empty("Nothing finished in the last 2 hours.") %}{% endcall %}
+  {% else %}
+  <ul class="rows" aria-label="Finished in the last 2 hours">
+  {% for r in recent %}
+    <li class="row recent-row" data-nav tabindex="-1">
+      <span class="finished-outcome">{% call ui::state("done", "done") %}{% endcall %}</span>
+      <a class="row-title" href="/ui/tasks/{{ r.id }}">{{ r.title }}</a>
+      {% call ui::pill(r.project) %}{% endcall %}
+      {% if let Some(o) = r.owner %}<span class="muted">by <span class="owner">{{ o }}</span></span>{% endif %}
+      {% if let Some((text, url)) = r.pr %}{% call ui::chip_link("pr", text, url, "The task's pull request") %}{% endcall %}{% endif %}
+      <span class="muted"><time datetime="{{ r.done_at }}" title="{{ r.done_at }}">{{ r.done_ago }}</time></span>
+    </li>
+  {% endfor %}
+  </ul>
+  {% endif %}
+</section>

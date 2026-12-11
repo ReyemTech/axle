@@ -24,13 +24,7 @@ _need_card.html aspect 1
 _need_card.html chip 1
 _need_card.html confirm 4
 _needs_full.html aspect 2
-_needs_rows.html aspect 1
-_needs_rows.html chip 1
 _needs_you.html aspect 1
-_overview_panel.html aspect 2
-_overview_panel.html chip 1
-_overview_panel.html confirm 2
-_overview_panel.html empty 1
 _pending.html aspect 1
 _pending.html confirm 1
 _pending.html empty 1
@@ -38,10 +32,6 @@ board.html aspect 13
 connect.html aspect 4
 handoff.html confirm 1
 handoff.html empty 1
-history.html empty 1
-inbox.html aspect 2
-inbox.html all-projects 1
-inbox.html empty 2
 login.html aspect 1
 mark_done.html page-head 1
 move_grant.html aspect 4

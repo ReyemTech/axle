@@ -39,13 +39,14 @@ pub async fn landing(State(state): State<AppState>) -> UiResult<Response> {
         None => None,
     };
     let filter = |base: &str| match &project {
+        Some(p) if base.contains('?') => format!("{base}&project={}", p.id),
         Some(p) => format!("{base}?project={}", p.id),
         None => base.to_string(),
     };
     let to = match view.page.as_str() {
         "needs-you" => "/ui/#needs-you".to_string(),
-        "inbox" => "/ui/inbox".to_string(),
-        "tasks" => filter("/ui/history"),
+        "inbox" => "/ui/activity".to_string(),
+        "tasks" => filter("/ui/activity?view=finished"),
         _ => filter("/ui/board"),
     };
     Ok(Redirect::to(&to).into_response())

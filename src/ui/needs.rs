@@ -41,7 +41,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 use super::SessionCtx;
-use super::inbox::{ReplyTarget, reply_target};
+use super::activity::{ReplyTarget, reply_target};
 use super::views::{Labels, ProjectLabel, UiResult, html};
 use crate::domain::ProjectId;
 use crate::domain::{
@@ -487,6 +487,13 @@ impl NeedCard {
         let p = self.priority?;
         Some((p.as_str(), p.label()?))
     }
+
+    /// The priority chip's `data-chip` (`priority-high`).
+    pub fn priority_kind(&self) -> String {
+        self.priority_chip()
+            .map(|(k, _)| format!("priority-{k}"))
+            .unwrap_or_default()
+    }
 }
 
 /// The target of a "Stalled" card's actions.
@@ -673,7 +680,7 @@ async fn reply_card(state: &AppState, id: &str) -> StoreResult<Option<NeedCard>>
         class: Need::Reply.class(),
         aspect: m.importance.as_str(),
         title: m.subject.clone().unwrap_or_default(),
-        href: format!("/ui/inbox?m={}", m.id),
+        href: format!("/ui/activity?m={}", m.id),
         project: None,
         agent: None,
         task_title: None,
@@ -967,7 +974,7 @@ async fn cards_from(
                 class: Need::Reply.class(),
                 aspect: m.importance.as_str(),
                 title,
-                href: format!("/ui/inbox?m={}", m.id),
+                href: format!("/ui/activity?m={}", m.id),
                 project: m.project_id.map(|p| labels.project(p)),
                 agent,
                 task_title,
@@ -2165,14 +2172,14 @@ fn autonomy_stop(
 
 #[derive(Template)]
 #[template(path = "_needs_you.html")]
-pub(super) struct NeedsFragment {
-    pub(super) needs: Needs,
+pub(super) struct NeedsFragment<'a> {
+    pub(super) needs: &'a Needs,
 }
 
-impl NeedsFragment {
+impl<'a> NeedsFragment<'a> {
     /// The strip's summary as every tab receives it: counts only, the same for every viewer
     /// (the rows, with their forms and token, load per viewer when it opens).
-    pub(super) fn summary(needs: Needs) -> Self {
+    pub(super) fn summary(needs: &'a Needs) -> Self {
         Self { needs }
     }
 }
@@ -2184,6 +2191,8 @@ struct NeedsRows {
     csrf: Option<String>,
     needs: Needs,
     back: String,
+    /// Where a row's "See the steps" opens: the Needs you page.
+    needs_href: String,
 }
 
 /// The page the strip is on, from htmx's `HX-Current-URL`: its forms send the human back
@@ -2233,6 +2242,7 @@ pub async fn needs_rows(
         csrf: Some(session.csrf),
         needs,
         back: strip_back(&headers),
+        needs_href: NEEDS_PAGE.into(),
     })
 }
 

@@ -401,6 +401,9 @@ async fn store_calls_per_route() {
     let needs = board.ui("/ui/needs").await;
     let task = board.ui(&task_path).await;
     let engine = board.ui("/ui/engine").await;
+    let activity = board.ui("/ui/activity").await;
+    let activity_all = board.ui("/ui/activity?view=all").await;
+    let finished = board.ui("/ui/activity?view=finished").await;
 
     // UI rework 2/6b: the boosted board, the shared top bar counts and the item actions.
     let (cookie, csrf) = board.session().await;
@@ -419,6 +422,25 @@ async fn store_calls_per_route() {
     let pulse_shared = board.ui("/ui/pulse").await;
     let (strip_shared, _) = board
         .in_session("GET", "/ui/needs-you", &cookie, &item, None)
+        .await;
+    // UI rework 4/6: Home reads Needs you and the top bar from the shared snapshot, so a
+    // boosted Home (a tab is open whenever one is boosted) builds no Needs you of its own;
+    // its live regions re-fetch from it too.
+    let (home_boosted, home_html) = board
+        .in_session("GET", "/ui/", &cookie, &boosted, None)
+        .await;
+    assert!(home_html.contains(r#"id="home-attention""#), "{home_html}");
+    let (home_attention, _) = board
+        .in_session("GET", "/ui/home/attention", &cookie, &item, None)
+        .await;
+    let (home_panel, _) = board
+        .in_session("GET", "/ui/home/panel", &cookie, &item, None)
+        .await;
+    let (activity_boosted, _) = board
+        .in_session("GET", "/ui/activity", &cookie, &boosted, None)
+        .await;
+    let (finished_boosted, _) = board
+        .in_session("GET", "/ui/activity?view=finished", &cookie, &boosted, None)
         .await;
     let (_, needs_html) = board
         .in_session("GET", "/ui/needs", &cookie, &[], None)
@@ -544,7 +566,15 @@ async fn store_calls_per_route() {
     let task_list = measure(&board.state, call("task_list")).await;
 
     report(&[
-        ("GET /ui/ (overview)", &overview),
+        ("GET /ui/ (home)", &overview),
+        ("GET /ui/activity", &activity),
+        ("GET /ui/activity?view=all", &activity_all),
+        ("GET /ui/activity finished", &finished),
+        ("GET /ui/ (home, boosted)", &home_boosted),
+        ("GET /ui/home/attention", &home_attention),
+        ("GET /ui/home/panel", &home_panel),
+        ("GET /ui/activity (boosted)", &activity_boosted),
+        ("GET /ui/activity fin. (b.)", &finished_boosted),
         ("GET /ui/pulse (top bar)", &pulse),
         ("GET /ui/board", &board_page),
         ("GET /ui/needs", &needs),
@@ -582,7 +612,18 @@ async fn store_calls_per_route() {
     budget("snooze in place", &snooze, 4);
     budget("ack in place", &ack, 6);
 
-    budget("overview", &overview, 32);
+    // Home: the shared counts (computed here, no tab open), the panel's task lists by state,
+    // its agents' sessions and Recent.
+    budget("home", &overview, 33);
+    budget("home, boosted", &home_boosted, 14);
+    budget("home attention re-fetch", &home_attention, 3);
+    budget("home panel re-fetch", &home_panel, 14);
+    // Activity: the top bar's counts plus one read per list; thread titles in one read.
+    budget("activity", &activity, 24);
+    budget("activity, all messages", &activity_all, 24);
+    budget("activity, finished", &finished, 21);
+    budget("activity, boosted", &activity_boosted, 5);
+    budget("activity finished, boosted", &finished_boosted, 2);
     budget("board", &board_page, 56);
     budget("needs", &needs, 20);
     budget("task page", &task, 46);

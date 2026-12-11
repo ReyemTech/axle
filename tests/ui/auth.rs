@@ -6,7 +6,7 @@ use super::*;
 #[tokio::test]
 async fn ui_requires_login() {
     let app = app().await;
-    for path in ["/ui/", "/ui/board", "/ui/live", "/ui/overview/panel"] {
+    for path in ["/ui/", "/ui/board", "/ui/live", "/ui/home/panel"] {
         let page = app.get(path, None).await;
         assert_eq!(page.status, StatusCode::SEE_OTHER, "{path}");
         assert_eq!(page.location.as_deref(), Some("/ui/login"), "{path}");

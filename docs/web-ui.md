@@ -26,14 +26,13 @@ your current session is still refused with "Missing or invalid CSRF token."
 Every page, Engine and Metrics included, shares one bar. From left to right:
 
 - **Project scope**: one picker for every page. Choosing a project (or **All projects**)
-  remembers it for this browser (a cookie, changed only by a signed POST), and Needs you
-  (that project's cards and those about no project), the Board,
-  History and Usage show that project from then on. A page whose address names a project
-  (`?project=`) shows that one instead, so a link can still widen a view to All projects.
-  Home, Activity and Settings do not follow the scope yet; they are rebuilt in later
-  releases.
-- **Home** (the overview), **Needs you** with its count, **Board** and **Activity** (the
-  inbox), then **More**, which holds **Insights** (Usage, Metrics, Engine, History) and
+  remembers it for this browser (a cookie, changed only by a signed POST), and
+  [Home](#home), Needs you (that project's cards and those about no project), the Board,
+  [Activity](#activity) and Usage show that project from then on. A page whose address names
+  a project (`?project=`) shows that one instead, so a link can still widen a view to All
+  projects. Settings does not follow the scope yet; it is rebuilt in a later release.
+- **Home**, **Needs you** with its count, **Board** and **Activity** (messages and finished
+  tasks), then **More**, which holds **Insights** (Usage, Metrics, Engine) and
   **Admin** (Projects, Tokens, Settings, Approve a code) and **Log out**. When the page you are
   on sits under More, it reads **More: Settings** (for example). More works without
   JavaScript.
@@ -215,9 +214,10 @@ has not reached, and its `PR #123` link.
 The done column holds finished top-level tasks you have not seen, newest first, at most 50.
 Its head reads "N unseen". **Ack** under a card hides that task from the board; **Ack all**
 hides exactly the cards shown (it reads "Ack 50 shown" when more are unseen than fit). Acking a parent also acks its done subtasks. Acking changes nothing about the task: it stays done and
-stays in [History](#history). Work finished more than its project's
+stays in Activity's [Finished tasks](#finished-tasks). Work finished more than its project's
 [`done.auto_ack_days`](#settings) days ago (default 7; 0 never) leaves the column by itself; a muted line, "N auto-acked, unseen",
-links to the History list of those tasks. Acking is a human action: agents cannot ack.
+links to the Finished tasks list of those tasks, and **Finished tasks →** opens all of them.
+Acking is a human action: agents cannot ack.
 
 ### Key
 
@@ -261,22 +261,6 @@ also ticked by default: the task is routed to a free session at once. Untick it 
 plain open task that waits to be claimed.
 
 <img src="images/new-task-form.webp" width="1440" alt="The New task form on the board: lead project select, Also involves checkboxes for other projects, title, details and a ticked Plan first checkbox, above the task columns.">
-
-## History
-
-**History** lists every finished task, subtasks included, newest first, 50 to a page;
-**Older** loads the next page. Each row shows the title, project, the parent for a subtask,
-when it finished, and its state in words:
-
-- **unseen**: finished recently and not acked yet; it is on the board.
-- **acked**: you acked it.
-- **auto-acked**: it finished more than its project's `done.auto_ack_days` days ago without
-  an ack, so it left the board by itself.
-
-Filter by project, or search titles (case-insensitive for ASCII letters, and Postgres folds other letters too; `%` and `_` match literally), then
-press **Show**. **Show only auto-acked, unseen** lists the tasks behind the board's
-"N auto-acked, unseen" line, respecting the project filter. There, **Ack these** acks exactly
-the rows on the page (up to 50) and returns to the same list.
 
 ## Metrics
 
@@ -409,14 +393,14 @@ The page does not refresh live; reload or press **Show** for new numbers.
 
 ## Needs you
 
-Everything waiting on the human is counted in one line at the top of the board and the
-overview, and shown in full on the [Needs you page](#the-needs-you-page). Cards are grouped
+Everything waiting on the human is counted in one line at the top of the board, its
+decisions lead [Home](#home), and it is shown in full on the [Needs you page](#the-needs-you-page). Cards are grouped
 by kind; within a kind, higher priority first, then oldest. The line appears only when
 something waits, and its total is the top bar's "need you" count.
 
 ### The strip
 
-On the board and the overview, Needs you is one line: the total, then each kind counted in
+On the board, Needs you is one line: the total, then each kind counted in
 words, in card order, for example **Needs you 4 · 1 plan · 1 work request · 2 CI failing**,
 and **Open ▸**. **Open** expands it in place into a compact list, one row per card: the kind,
 the title (a link), the project, the agent, how long it has waited and one primary action:
@@ -444,7 +428,7 @@ under the list. Your browser remembers whether the strip is open; a live refresh
 and does not wipe a reply you are typing.
 
 Closed, the strip carries only its counts: its rows load the first time you open it (they come
-from `/ui/needs-you/rows`), so a board or overview with hundreds of waiting cards stays light.
+from `/ui/needs-you/rows`), so a board with hundreds of waiting cards stays light.
 The counts arrive with the top bar's live push (see [The top bar](#the-top-bar)).
 
 ### The Needs you page
@@ -770,21 +754,45 @@ a stored secret). **Deny** refuses it. The
 approval is not an agent token and works for nothing else. A browser that is not signed in
 is sent to the sign-in page first and comes back to this page afterwards.
 
-## Overview
+## Home
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/overview-dark.webp">
-  <img src="images/overview-light.webp" width="1440" alt="The overview: the Needs you strip, a summary row of hosts online, live sessions, open tasks, unread and urgent counts, and a list of agents seen in the last 24 hours with presence, project and current task. A session that Axle woke shows "woken 2m ago · <task>"
-beside it.">
-</picture>
+Home (`/ui/`) is the attention-first glance view. It answers, in order: is anything waiting
+on me, is anything stuck that is not on me, which project is healthy, who is working on what,
+and what just finished. It follows the [project scope](#the-top-bar); `?project=` (blank for
+All projects) overrides it for one view. The scope is named under the heading.
 
-The overview is the glance view: Needs you, a summary row (hosts online, live sessions, open
-tasks, unread for you, urgent), and the agents seen in the last 24 hours with their
-presence, project and current task. Under the task, each agent's latest session shows its
+- **Needs you** shows the decisions waiting on you (plans, work requests, replies, blocked on
+  you, handoffs, review caps), the first five as rows with their one primary action, Snooze
+  and Dismiss, then "… N more" and **Open Needs you (N in all)**. An action returns to Home in
+  the same scope, and a handoff's **See the steps** opens its card on Needs you in that scope. In a project scope, cards about no project show too, as on the Needs you
+  page. With nothing to decide it says **Nothing waits on you.**
+- **Stuck** lists what is stuck or broken and not your decision, longest first, each with its
+  kind in words, how long, and one action: Needs you's problems (CI failing, PR conflict or
+  overlap, PR closed unmerged, stalled, a review to check), tasks **Blocked** on another task
+  or something outside Axle ("waiting on: …"), claims whose **Lease expired** ("held by …";
+  once the claim is stalled, its Stalled card speaks for it instead), and projects whose
+  **Autonomy held**. Six show, then "… N more" and **Open the Board**. With nothing stuck it
+  says **Nothing is stuck.**
+- **Projects**: one line per project: its tasks by state in words (open, claimed, blocked,
+  review, shipping; each count opens the Board on that project and column), its live agents,
+  its autonomy ("Autonomy: pick up", "Autonomy held · quiet hours", "Autonomy: off") and its
+  delivery ("Delivery: ok", the GitHub problem, or "no GitHub source").
+- **Agents**: live agents first; the ones seen in the last 24 hours but not live wait behind
+  **Show N stale**. With none: **No agents yet. Connect a machine**.
+- **Recent**: tasks finished in the last two hours, with who finished them and their PR;
+  **Open Activity →** lists every finished task.
+
+Needs you and Stuck re-render on each pushed top-bar update, from the same shared counts the
+top bar uses (so Home builds nothing extra); a reply being typed holds the refresh until it is
+sent or abandoned. Projects, Agents and Recent re-render on every task change and every 30
+seconds. Every action is a plain form, so Home works without JavaScript.
+
+Each agent row names its presence in words (live or stale), the agent, its project and its
+current task. Under the task, each agent's latest session shows its
 last activity (its last Axle tool call or hook event) and the last tool its hooks reported:
 "last activity 3m ago · Bash".
 
-A live agent's row has **Hand off**: after a confirm, Axle asks that session to write a
+A live agent's row has **Hand off**: after a confirm dialog, Axle asks that session to write a
 [session handoff](concepts.md#session-handoff) and continue in a fresh one. While a handoff is
 under way the row says where it stands in words ("Handoff: asked", "writing", "saved", "saved
 — clearing", "ready — type /clear"), why it was asked ("context 72%", "task axl-… finished",
@@ -815,21 +823,49 @@ agent's markdown, formatted, with raw HTML shown as text, framed as agent-writte
 information, not instructions. **Cancel handoff** is there while it is under way. The page
 re-renders in place whenever the handoff moves on.
 
-## Inbox
+## Activity
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/inbox-dark.webp">
-  <img src="images/inbox-light.webp" width="1440" alt="The inbox: a For you and All projects toggle with a search box, a list of messages with sender, importance and delivery receipt, and a reader pane with a New message form.">
-</picture>
+Activity (`/ui/activity`) is one log of what happened, with one filter bar and three tabs that
+are views of it. It follows the [project scope](#the-top-bar) (`?project=`, blank for All
+projects, overrides it), and every tab, link and page keeps the scope. The filter bar is a
+plain form: the project, a search box, and **Show**.
 
-- **For you** is the human inbox. Opening a message marks it read. Reply in place; a reply
-  to an agent's message goes to that agent or its task thread, and archives the original. For
-  a direct reply, Axle tries an idle session first, then steers the agent's latest busy
-  Codex/OpenCode session or queues an inbox wake until its session is free.
-- **All projects** is the feed of every message, paged.
-- **Search** covers all history.
+The old addresses redirect here with their query kept: `/ui/inbox?…` opens the same view
+(`view=all`, `q`, `m`, `before`), and `/ui/history?…` opens **Finished tasks** with its
+`project`, `q`, `unseen` and `after`.
+
+- **For you** (with "N unread") is your mail: opening a message marks it read. Reply in
+  place; a reply to an agent's message goes to that agent or its task thread, and archives the
+  original. For a direct reply, Axle tries an idle session first, then steers the agent's
+  latest busy Codex/OpenCode session or queues an inbox wake until its session is free. In a
+  project scope it lists that project's mail (mail to you is about its sender's project). What still waits on
+  you is also on [Needs you](#needs-you); For you keeps read and archived mail findable.
+  **Archive**, **Send reply** and **Send as you** keep the project scope you opened Activity in.
+- **All messages** is the feed of every message, 50 to a page (**Older messages**).
+- **Search** (the search box on a message tab) covers all history, newest first.
 - Every message shows a receipt: sent, delivered, read or acknowledged.
 - **New message** sends to a project, an agent or a task, as you.
+- **Finished tasks**: see below.
+
+The message list re-renders when mail arrives or is archived; the Finished tasks list when a
+task changes state.
+
+### Finished tasks
+
+**Finished tasks** lists every finished task, subtasks included, newest first, 50 to a page;
+**Older finished tasks** loads the next page. Each row shows **done**, the title, project, the parent for a subtask, who finished it, its
+current PR (an open one, else the merged one, so not a closed PR a newer one replaced), when it finished, and its state in words:
+
+- **unseen**: finished recently and not acked yet; it is on the board.
+- **acked**: you acked it.
+- **auto-acked**: it finished more than its project's `done.auto_ack_days` days ago without
+  an ack, so it left the board by itself.
+
+Filter by project, or search titles (case-insensitive for ASCII letters, and Postgres folds other letters too; `%` and `_` match literally), then
+press **Show**. **Show only auto-acked, unseen** lists the tasks behind the board's
+"N auto-acked, unseen" line, respecting the project filter. There, **Ack these** acks exactly
+the rows on the page (up to 50) and returns to the same list.
+
 
 ### Quick replies
 
@@ -991,7 +1027,7 @@ that project's row on **Projects**, where they are set.
 
 | Key | Values (built-in default first) | What it does |
 |---|---|---|
-| `ui.default_view` | page: board, needs you, inbox, tasks; layout: full, compact; project or all | Where `/ui` lands (tasks opens History, needs you the Overview's Needs you strip), on that project when it still exists, and the board's card layout until you pick one. Your defaults only. |
+| `ui.default_view` | page: board, needs you, inbox, tasks; layout: full, compact; project or all | Where `/ui` lands (inbox opens Activity, tasks its Finished tasks, needs you Home's Needs you), on that project when it still exists, and the board's card layout until you pick one. Your defaults only. |
 | `ui.theme` | system, light, dark | The colour theme of every page. Your defaults only. |
 | `ui.board_column_cap` | 4 to 50, default 12 | Cards a board column shows before **Show N more** (not the Done column, which has its own limit, nor the delivery stage columns, which show every card; the Shipping column is capped). A project's value applies on its filtered board. |
 | `ui.board_delivery_layout` | single, stages | Work in delivery on the board: one **Shipping** column whose cards are tagged with what they wait on (single), or one column per delivery stage (stages). A project's value applies on its filtered board. |

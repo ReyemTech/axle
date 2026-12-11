@@ -34,18 +34,23 @@ async fn hand_off_button_on_live_rows() {
         [format!("/ui/sessions/{}/handoff", live.session.id)]
     );
     assert_eq!(
-        select_texts(&page, &format!("{} button", row_sel(&live))),
+        select_texts(
+            &page,
+            &format!("{} button[data-dialog-open]", row_sel(&live))
+        ),
         ["Hand off"]
     );
-    let confirm = Selector::parse(&format!("{} form", row_sel(&live))).unwrap();
+    // It asks first, in a confirm dialog that says what happens.
     assert_eq!(
-        page.html()
-            .select(&confirm)
-            .next()
-            .unwrap()
-            .value()
-            .attr("data-confirm"),
-        Some("Ask claude-code@mac to write a handoff and continue in a fresh session?")
+        select_texts(&page, &format!("{} dialog .dialog-title", row_sel(&live))),
+        ["Ask claude-code@mac to hand off?"]
+    );
+    assert_eq!(
+        select_texts(
+            &page,
+            &format!("{} dialog .dialog-consequence", row_sel(&live))
+        ),
+        ["Axle asks the agent to write a session handoff, then it continues in a fresh session."]
     );
     assert!(actions(&page, &row_sel(&stale)).is_empty());
 }
@@ -91,7 +96,7 @@ async fn hand_off_requests_human_trigger() {
         [format!("/ui/handoffs/{}/cancel", h.id)]
     );
     assert_eq!(
-        select_texts(&page, &format!("{} button", row_sel(&a))),
+        select_texts(&page, &format!("{} button[data-dialog-open]", row_sel(&a))),
         ["Cancel handoff"]
     );
     let cancel = app
@@ -360,7 +365,7 @@ async fn loaded_chip_and_card() {
     );
     // Nothing to cancel; a new handoff can be asked for.
     assert_eq!(
-        select_texts(&page, &format!("{} button", row_sel(&b))),
+        select_texts(&page, &format!("{} button[data-dialog-open]", row_sel(&b))),
         ["Hand off"]
     );
     // No continue prompt can reach it (no wake channel): the human says anything.

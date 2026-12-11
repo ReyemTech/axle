@@ -71,7 +71,7 @@ async fn nav_has_four_primary_items_and_more_with_insights_and_admin() {
     assert_eq!(select_texts(&page, ".more-group"), ["Insights", "Admin"]);
     assert_eq!(
         select_texts(&page, "ul[aria-labelledby=more-insights] a"),
-        ["Usage", "Metrics", "Engine", "History"]
+        ["Usage", "Metrics", "Engine"]
     );
     assert_eq!(
         select_texts(&page, "ul[aria-labelledby=more-admin] a"),
@@ -109,7 +109,7 @@ async fn aria_current_marks_the_page_and_more_names_it() {
         select_texts(&home, "nav.tabs a[aria-current=page]"),
         ["Home"]
     );
-    let inbox = app.get("/ui/inbox", Some(&cookie)).await;
+    let inbox = app.get("/ui/activity", Some(&cookie)).await;
     assert_eq!(
         select_texts(&inbox, "nav.tabs a[aria-current=page]"),
         ["Activity"]
@@ -202,7 +202,7 @@ async fn changing_the_scope_restarts_history_pagination() {
         &cookie,
         &form(&csrf, &[("project", &web.to_string())]),
         &format!(
-            "http://localhost/ui/history?project={infra}&q=x&after={}",
+            "http://localhost/ui/activity?view=finished&project={infra}&q=x&after={}",
             t.id
         ),
     )
@@ -210,7 +210,7 @@ async fn changing_the_scope_restarts_history_pagination() {
     assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
     assert_eq!(
         page.location.as_deref(),
-        Some(format!("/ui/history?q=x&project={web}").as_str())
+        Some(format!("/ui/activity?view=finished&q=x&project={web}").as_str())
     );
 }
 
@@ -556,8 +556,10 @@ async fn an_explicit_all_projects_survives_the_pages_own_links() {
         .await;
     assert_eq!(high.status, StatusCode::OK);
     // History: its own links keep the explicit All.
-    let history = app.get("/ui/history?project=&q=x", Some(&scoped)).await;
-    let own: Vec<String> = hrefs(&history, "main a[href^='/ui/history?']");
+    let history = app
+        .get("/ui/activity?view=finished&project=&q=x", Some(&scoped))
+        .await;
+    let own: Vec<String> = hrefs(&history, "main a[href^='/ui/activity?view=finished&']");
     assert!(own.iter().all(|h| h.contains("project=")), "{own:?}");
     // Without the override, links carry the remembered project as before.
     let remembered = app.get("/ui/board", Some(&scoped)).await;

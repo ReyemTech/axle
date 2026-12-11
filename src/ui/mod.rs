@@ -1,6 +1,6 @@
 //! The web UI (spec §12, §7): sign-in per `AXL_UI_AUTH` (none, admin secret or trusted
 //! header) with a server-side cookie session, CSRF on
-//! every POST, the overview, the board, task pages, the unified inbox, projects and tokens,
+//! every POST, Home, the board, task pages, Activity (messages and finished tasks), projects and tokens,
 //! the human's actions, and a live SSE stream that re-renders changed cards.
 //!
 //! UI routes do not use bearer tokens. A request is signed in by the `axl_ui_<suffix>` cookie
@@ -14,6 +14,7 @@
 //! session (see [`session_refreshed`]).
 
 pub mod actions;
+pub mod activity;
 pub mod admin;
 pub mod assets;
 pub mod components;
@@ -21,8 +22,7 @@ pub mod connect;
 pub mod delivery;
 mod engine;
 pub mod handoff;
-pub mod history;
-pub mod inbox;
+pub mod home;
 pub mod markdown;
 pub mod move_grant;
 pub mod nav;
@@ -208,8 +208,9 @@ pub fn routes(state: AppState) -> Router<AppState> {
     let session_state = state.clone();
     let signed_in = Router::new()
         .route("/ui", get(settings::landing))
-        .route("/ui/", get(views::overview))
-        .route("/ui/overview/panel", get(views::overview_panel))
+        .route("/ui/", get(home::home))
+        .route("/ui/home/attention", get(home::attention))
+        .route("/ui/home/panel", get(home::panel))
         .route("/ui/pulse", get(views::pulse))
         .route("/ui/components", get(components::gallery::gallery))
         .route("/ui/board", get(views::board))
@@ -217,7 +218,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/board/autonomy", get(views::board_autonomy))
         .route("/ui/board/density", get(views::set_density))
         .route("/ui/tasks/{id}/card", get(views::card_fragment))
-        .route("/ui/history", get(history::history))
+        .route("/ui/activity", get(activity::activity))
+        .route("/ui/history", get(activity::history_redirect))
         .route("/ui/usage", get(usage::usage_page))
         .route("/ui/metrics", get(process_metrics::metrics_page))
         .route("/ui/engine", get(engine::engine_page))
@@ -278,7 +280,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/needs", get(needs::needs_page))
         .route("/ui/needs/hide", post(actions::needs_hide))
         .route("/ui/needs/unhide", post(actions::needs_unhide))
-        .route("/ui/inbox", get(inbox::inbox))
+        .route("/ui/inbox", get(activity::inbox_redirect))
         .route("/ui/inbox/{id}/archive", post(actions::archive))
         .route("/ui/inbox/{id}/dismiss", post(actions::dismiss))
         .route("/ui/messages", post(actions::send_message))

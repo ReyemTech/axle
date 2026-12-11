@@ -1,9 +1,9 @@
-//! The overview and the live stream (`/ui/live`), embedded assets and the stylesheet.
+//! Home's panel and the live stream (`/ui/live`), embedded assets and the stylesheet.
 
 use super::*;
 
 #[tokio::test]
-async fn overview_counters_and_agent_cards() {
+async fn home_projects_and_agent_rows() {
     let app = app().await;
     let cookie = app.login().await;
     let _stale = app.agent(INFRA, "old-box", "codex").await;
@@ -35,12 +35,25 @@ async fn overview_counters_and_agent_cards() {
 
     let page = app.get("/ui/", Some(&cookie)).await;
     assert_eq!(page.status, StatusCode::OK);
-    let counter = |name: &str| select_texts(&page, &format!("[data-counter={name}] .value"));
-    assert_eq!(counter("hosts"), ["1"]);
-    assert_eq!(counter("sessions"), ["2"]);
-    assert_eq!(counter("open"), ["2"]);
-    assert_eq!(counter("unread"), ["2"]);
-    assert_eq!(counter("urgent"), ["1"]);
+    // One line per project: its counts by state in words, and its live agents.
+    let infra = mac.agent.project_id.unwrap();
+    let row = format!("#home-project-{infra}");
+    let count = |word: &str| select_texts(&page, &format!("{row} [data-count={word}] .num"));
+    assert_eq!(count("open"), ["2"]);
+    assert_eq!(count("claimed"), ["1"]);
+    assert_eq!(count("blocked"), ["0"]);
+    assert_eq!(
+        select_texts(&page, &format!("{row} .project-row-live")),
+        ["live 1"]
+    );
+    assert_eq!(select_texts(&page, ".project-row").len(), 2);
+    // Unread mail is counted on Activity's For you tab, not here.
+    let activity = app.get("/ui/activity", Some(&cookie)).await;
+    assert!(
+        select_texts(&activity, "nav[aria-label='Activity views'] a")[0].contains("2 unread"),
+        "{}",
+        activity.body
+    );
 
     let cards = select_texts(&page, ".agent");
     assert_eq!(cards.len(), 3, "{cards:?}");
@@ -52,12 +65,14 @@ async fn overview_counters_and_agent_cards() {
     assert!(mac_card.contains("acme/platform-infra"), "{mac_card}");
 
     // The panel fragment is what live updates fetch.
-    let panel = app.get("/ui/overview/panel", Some(&cookie)).await;
+    let panel = app.get("/ui/home/panel", Some(&cookie)).await;
     assert_eq!(panel.status, StatusCode::OK);
     assert!(!panel.body.contains("<html"));
+    assert_eq!(select_texts(&panel, ".home-agents .agent.is-live").len(), 2);
+    // The stale agent waits behind a labelled toggle.
     assert_eq!(
-        select_texts(&panel, "[data-counter=sessions] .value"),
-        ["2"]
+        select_texts(&panel, ".home-stale > summary"),
+        ["Show 1 stale"]
     );
 }
 

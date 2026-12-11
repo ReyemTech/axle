@@ -404,9 +404,10 @@
     }
   }
   // A live refresh of a region marked data-keep-drafts (Needs you, the task page's live
-  // section with its plan form) must not wipe something being written: while it has focus,
-  // an open disclosure or a typed but unsent field, the refresh waits, and runs once the
-  // draft is gone (sent, cleared or abandoned with focus elsewhere).
+  // section with its plan form, Home's panel) must not wipe something being written or
+  // confirmed: while it has focus, an open disclosure or confirm dialog, or a typed but
+  // unsent field, the refresh waits, and runs once the draft is gone (sent, cleared, closed
+  // or abandoned with focus elsewhere).
   function hasDraft(region) {
     return regionHasDraft(region) || alsoRegions(region).some(regionHasDraft);
   }
@@ -424,7 +425,7 @@
         !active.matches("details[data-needs-strip] > summary")) {
       return true;
     }
-    if (region.querySelector("details[open]:not([data-needs-strip])")) return true;
+    if (region.querySelector("details[open]:not([data-needs-strip]), dialog[open]")) return true;
     return Array.prototype.some.call(
       region.querySelectorAll("textarea, input[type=text], input:not([type])"),
       function (f) { return f.value.trim() !== ""; }
@@ -445,7 +446,8 @@
       htmx.trigger(region, "axl:refresh");
     });
   }
-  ["focusout", "input", "toggle"].forEach(function (name) {
+  // `close` (a dialog closing) does not bubble; the capture listener still sees it.
+  ["focusout", "input", "toggle", "close"].forEach(function (name) {
     document.addEventListener(name, function () { setTimeout(catchUp, 0); }, true);
   });
 

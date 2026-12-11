@@ -312,7 +312,7 @@ async fn needs_you_cards_match_the_count() {
     }
     app.clock.advance(time::Duration::minutes(12));
 
-    for path in ["/ui/board", "/ui/"] {
+    for path in ["/ui/board"] {
         let page = with_rows(&app, path, &cookie).await;
         assert_eq!(select_texts(&page, "#needs-you[hidden]").len(), 0, "{path}");
         let whats = select_texts(&page, "#needs-you .need-what");
@@ -795,7 +795,7 @@ async fn cmd_enter_sends_message_forms() {
     let task = app.task(&agent, "Hinted", None).await;
     for path in [
         "/ui/board".to_string(),
-        "/ui/inbox".to_string(),
+        "/ui/activity".to_string(),
         format!("/ui/tasks/{}", task.id),
     ] {
         let page = app.get(&path, Some(&cookie)).await;

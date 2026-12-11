@@ -127,7 +127,7 @@ pub(super) async fn message_view(
         task,
         receipt: None,
         unread: false,
-        href: format!("/ui/inbox?view=all&m={}", m.id),
+        href: format!("/ui/activity?view=all&m={}", m.id),
         kind: m.kind.as_str(),
         agent_written: matches!(m.from, Actor::Agent(..)),
         options: m.options.clone(),

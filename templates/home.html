@@ -1,0 +1,14 @@
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% block title %}Home{% endblock %}
+{% block content %}
+{% call layout::page_head("Home") %}
+  <p class="muted home-lede">What waits on you, what is stuck, and who is working. Scope: <strong data-home-scope>{{ scope_name }}</strong> <span class="home-live">· updated live</span></p>
+{% endcall %}
+{{ attention }}
+{#- data-keep-drafts: a refresh waits while a Hand off confirmation is open or Show stale is
+    expanded (static/app.js), and catches up on axl:refresh once they close. -#}
+<div id="home-panel" data-keep-drafts hx-get="{{ panel_url }}" hx-trigger="sse:overview delay:300ms, every 30s, axl:refresh" hx-swap="innerHTML">
+{{ panel }}
+</div>
+{% endblock %}

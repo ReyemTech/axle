@@ -115,7 +115,7 @@ async fn markdown_renders_in_plan_thread_inbox_and_needs_you() {
 
     // Inbox reader.
     let reader = app
-        .get(&format!("/ui/inbox?m={}", to_human.id), Some(&cookie))
+        .get(&format!("/ui/activity?m={}", to_human.id), Some(&cookie))
         .await;
     assert_inert(&reader, "reader");
     assert_eq!(select_texts(&reader, ".reader .md h3"), ["Steps"]);
@@ -186,7 +186,7 @@ async fn quick_replies_render_as_escaped_labelled_buttons() {
     );
 
     let reader = app
-        .get(&format!("/ui/inbox?m={}", q.id), Some(&cookie))
+        .get(&format!("/ui/activity?m={}", q.id), Some(&cookie))
         .await;
     assert!(!reader.body.contains(HOSTILE));
     assert_eq!(
@@ -207,7 +207,7 @@ async fn quick_replies_render_as_escaped_labelled_buttons() {
         1
     );
     let none = app
-        .get(&format!("/ui/inbox?m={}", plain.id), Some(&cookie))
+        .get(&format!("/ui/activity?m={}", plain.id), Some(&cookie))
         .await;
     assert!(select_texts(&none, ".quick-replies").is_empty());
 }
@@ -287,7 +287,7 @@ async fn clicking_a_quick_reply_replies_and_archives() {
         )
         .await;
     assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
-    assert_eq!(page.location, Some(format!("/ui/inbox?m={}", second.id)));
+    assert_eq!(page.location, Some(format!("/ui/activity?m={}", second.id)));
     assert_eq!(
         agent_bodies(&app, &infra).await,
         ["Yes", "Hold\n\n  until 5pm  "]

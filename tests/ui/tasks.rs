@@ -296,9 +296,9 @@ async fn message_html_escaped() {
         .await
         .unwrap();
     for path in [
-        format!("/ui/inbox?m={}", to_human.id),
-        "/ui/inbox?view=all".to_string(),
-        "/ui/inbox?q=alert".to_string(),
+        format!("/ui/activity?m={}", to_human.id),
+        "/ui/activity?view=all".to_string(),
+        "/ui/activity?q=alert".to_string(),
         format!("/ui/tasks/{}", task.id),
     ] {
         let page = app.get(&path, Some(&cookie)).await;
@@ -307,7 +307,7 @@ async fn message_html_escaped() {
         assert!(!page.body.contains("<b>subj"), "{path}");
     }
     let reader = app
-        .get(&format!("/ui/inbox?m={}", to_human.id), Some(&cookie))
+        .get(&format!("/ui/activity?m={}", to_human.id), Some(&cookie))
         .await;
     assert_eq!(select_texts(&reader, ".reader .peer-text"), [evil]);
     let thread = app
@@ -400,21 +400,21 @@ async fn inbox_split_view_receipts_and_search() {
         .unwrap();
 
     // The human inbox lists it, unread.
-    let inbox = app.get("/ui/inbox", Some(&cookie)).await;
+    let inbox = app.get("/ui/activity", Some(&cookie)).await;
     assert_eq!(
-        select_texts(&inbox, "#inbox-list .msg-subject"),
+        select_texts(&inbox, "#activity-list .msg-subject"),
         ["Need a decision"]
     );
-    assert_eq!(select_texts(&inbox, "#inbox-list .unread").len(), 1);
+    assert_eq!(select_texts(&inbox, "#activity-list .unread").len(), 1);
     // Opening it shows the reader and marks it read.
     let open = app
-        .get(&format!("/ui/inbox?m={}", question.id), Some(&cookie))
+        .get(&format!("/ui/activity?m={}", question.id), Some(&cookie))
         .await;
     assert_eq!(
         select_texts(&open, ".reader .peer-text"),
         ["Blue or green?"]
     );
-    assert_eq!(select_texts(&open, "#inbox-list .unread").len(), 0);
+    assert_eq!(select_texts(&open, "#activity-list .unread").len(), 0);
 
     // Reply to the agent as the human: it reaches the agent's inbox, replying to the question.
     let mut events = app.state.bus.subscribe();
@@ -457,16 +457,16 @@ async fn inbox_split_view_receipts_and_search() {
 
     // Receipts in the all-project feed: the reply was delivered (the agent fetched it), the
     // question was replied to.
-    let all = app.get("/ui/inbox?view=all", Some(&cookie)).await;
-    let receipts = select_texts(&all, "#inbox-list .receipt");
+    let all = app.get("/ui/activity?view=all", Some(&cookie)).await;
+    let receipts = select_texts(&all, "#activity-list .receipt");
     assert_eq!(receipts, ["delivered", "replied"], "newest first");
     app.state
         .messages
         .mark_read(Caller::Agent(&infra), &[got[0].message.id])
         .await
         .unwrap();
-    let all = app.get("/ui/inbox?view=all", Some(&cookie)).await;
-    assert_eq!(select_texts(&all, "#inbox-list .receipt")[0], "read");
+    let all = app.get("/ui/activity?view=all", Some(&cookie)).await;
+    assert_eq!(select_texts(&all, "#activity-list .receipt")[0], "read");
 
     // A project-wide message nobody fetched yet is only "sent".
     let page = app
@@ -486,13 +486,13 @@ async fn inbox_split_view_receipts_and_search() {
         )
         .await;
     assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
-    let all = app.get("/ui/inbox?view=all", Some(&cookie)).await;
-    assert_eq!(select_texts(&all, "#inbox-list .receipt")[0], "sent");
+    let all = app.get("/ui/activity?view=all", Some(&cookie)).await;
+    assert_eq!(select_texts(&all, "#activity-list .receipt")[0], "sent");
 
     // Search.
-    let found = app.get("/ui/inbox?q=green", Some(&cookie)).await;
+    let found = app.get("/ui/activity?q=green", Some(&cookie)).await;
     assert_eq!(found.status, StatusCode::OK);
-    let previews = select_texts(&found, "#inbox-list .msg-preview");
+    let previews = select_texts(&found, "#activity-list .msg-preview");
     assert_eq!(previews.len(), 2, "{previews:?}");
 
     // Archiving (acking) takes it out of the human inbox.
@@ -504,8 +504,8 @@ async fn inbox_split_view_receipts_and_search() {
         )
         .await;
     assert_eq!(page.status, StatusCode::SEE_OTHER);
-    let inbox = app.get("/ui/inbox", Some(&cookie)).await;
-    assert!(select_texts(&inbox, "#inbox-list .msg-subject").is_empty());
+    let inbox = app.get("/ui/activity", Some(&cookie)).await;
+    assert!(select_texts(&inbox, "#activity-list .msg-subject").is_empty());
 }
 
 #[tokio::test]
@@ -531,8 +531,8 @@ async fn inbox_feed_is_paged() {
             .await
             .unwrap();
     }
-    let first = app.get("/ui/inbox?view=all", Some(&cookie)).await;
-    let subjects = select_texts(&first, "#inbox-list .msg-subject");
+    let first = app.get("/ui/activity?view=all", Some(&cookie)).await;
+    let subjects = select_texts(&first, "#activity-list .msg-subject");
     assert_eq!(subjects.len(), 50);
     assert_eq!(subjects[0], "note 54");
     let older = Selector::parse("a.older").unwrap();
@@ -546,7 +546,7 @@ async fn inbox_feed_is_paged() {
         .unwrap()
         .replace("&amp;", "&");
     let second = app.get(&href, Some(&cookie)).await;
-    let subjects = select_texts(&second, "#inbox-list .msg-subject");
+    let subjects = select_texts(&second, "#activity-list .msg-subject");
     assert_eq!(subjects, ["note 4", "note 3", "note 2", "note 1", "note 0"]);
     assert!(second.html().select(&older).next().is_none());
 }

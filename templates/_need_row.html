@@ -1,0 +1,100 @@
+{% import "components/ui.html" as ui %}
+{#- One Needs you row with its primary action, Snooze and Dismiss: the strip's rows and Home's Needs you section. Needs `n`, `idx` (its number on the Needs you page), `csrf` and `back`. -#}
+    <li class="need-row" id="need-{{ idx }}" data-need="{{ n.need.key() }}" data-importance="{{ n.importance }}" data-nav tabindex="-1">
+      <span class="need-what">{% call ui::state(n.aspect, n.need.label()) %}{% endcall %}{% if n.need.key() == "reply" %} <span class="need-importance">{{ n.importance }}</span>{% endif %}</span>
+      <span class="card-title"><a class="card-link" href="{{ n.href }}" title="{{ n.title }}">{{ n.title }}</a></span>
+      <span class="card-meta">
+        {% if let Some(p) = n.project %}{% call ui::pill(p) %}{% endcall %}{% endif %}
+        {% if let Some((_, pl)) = n.priority_chip() %}{% call ui::chip(n.priority_kind(), pl, "Task priority: agents pick higher priority work first") %}{% endcall %}{% endif %}
+        {% if let Some(a) = n.agent %}<span class="need-agent"><span class="visually-hidden">from </span><span class="owner">{{ a }}</span></span>{% endif %}
+        <span class="need-wait">waiting <time datetime="{{ n.since }}" title="{{ n.since }}">{{ n.waited }}</time></span>
+        {% for u in n.also_unblocks %}<span class="need-unblocks">Also unblocks: {{ u }}</span>{% endfor %}
+      </span>
+      {% if let Some(token) = csrf %}
+      <span class="need-actions">
+      {% if n.need.key() == "request" %}{% if let Some(tid) = n.task_id %}{% if let Some(v) = n.request_version %}
+        <form method="post" action="/ui/tasks/{{ tid }}/request/approve">
+          {% call ui::csrf(token) %}{% endcall %}
+          <input type="hidden" name="back" value="{{ back }}">
+          <input type="hidden" name="version" value="{{ v }}">
+          <button type="submit">Approve request</button>
+        </form>
+      {% endif %}{% endif %}
+      {% else if n.need.key() == "plan" %}{% if let Some(tid) = n.task_id %}{% if let Some(pid) = n.plan_id %}
+        {% if n.options.is_empty() %}
+        <form method="post" action="/ui/tasks/{{ tid }}/plan/approve">
+          {% call ui::csrf(token) %}{% endcall %}
+          <input type="hidden" name="back" value="{{ back }}">
+          <input type="hidden" name="plan" value="{{ pid }}">
+          <button type="submit">Approve plan</button>
+        </form>
+        {% else %}
+        <a class="button-like" href="{{ n.href }}">Choose a path</a>
+        {% endif %}
+      {% endif %}{% endif %}
+      {% else if n.need.key() == "blocked" || n.need.key() == "no-progress" %}{% if let Some(rt) = n.reply_task %}
+        <details class="need-changes">
+          <summary class="button-like">Reply</summary>
+          <form class="stack need-reply" method="post" action="/ui/tasks/{{ rt }}/post">
+            {% call ui::csrf(token) %}{% endcall %}
+            <input type="hidden" name="back" value="{{ back }}">
+            <input type="hidden" name="importance" value="high">
+            <label for="row-reply-{{ rt }}">Answer in the task thread</label>
+            <textarea id="row-reply-{{ rt }}" name="body" rows="2" required></textarea>
+            <button type="submit">Send to the agent</button>
+            <span class="hint" data-send-hint>Ctrl+Enter to send</span>
+          </form>
+        </details>
+      {% endif %}
+      {% else if n.need.key() == "reply" %}
+        {% if let Some(r) = n.reply %}{% if let Some(mid) = n.message_id %}
+        <details class="need-changes">
+          <summary class="button-like">Reply</summary>
+          <form class="stack quick-form" method="post" action="/ui/messages">
+            {% call ui::csrf(token) %}{% endcall %}
+            <input type="hidden" name="back" value="{{ back }}">
+            <input type="hidden" name="to_kind" value="{{ r.to_kind }}">
+            <input type="hidden" name="to" value="{{ r.to }}">
+            <input type="hidden" name="reply_to" value="{{ mid }}">
+            <input type="hidden" name="subject" value="{{ r.subject }}">
+            {% if !n.options.is_empty() %}
+            <div class="quick-replies" role="group" aria-labelledby="row-quick-{{ mid }}">
+              <span id="row-quick-{{ mid }}" class="quick-label">Quick reply:</span>
+              {% for o in n.options %}<button type="submit" class="secondary quick-reply" name="option" value="{{ o }}">{{ o }}</button>{% endfor %}
+            </div>
+            {% endif %}
+            <label for="row-note-{{ mid }}">Your reply{% if !n.options.is_empty() %} <span class="muted">(optional with a quick reply)</span>{% endif %}</label>
+            <textarea id="row-note-{{ mid }}" name="body" rows="2"{% if n.options.is_empty() %} required{% endif %}></textarea>
+            <button type="submit">Send reply</button>
+            <span class="hint" data-send-hint>Ctrl+Enter to send</span>
+          </form>
+        </details>
+        {% endif %}{% else %}
+        <a class="button-like" href="{{ n.href }}">Open and reply</a>
+        {% endif %}
+      {% else if n.need.key() == "review" %}
+        <a class="button-like" href="{{ n.href }}">Review the work</a>
+      {% else if n.need.key() == "ci-failing" || n.need.key() == "pr-conflict" || n.need.key() == "pr-overlap" || n.need.key() == "review-cap" || n.need.key() == "review-round" %}
+        {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% else %}<a class="button-like" href="{{ n.href }}">Open the task</a>{% endif %}
+      {% else if n.need.key() == "stalled" %}{% if let Some(st) = n.stall %}
+        {% if st.can_redispatch %}
+        <form method="post" action="/ui/stalls/{{ st.kind }}/{{ st.id }}/redispatch">
+          {% call ui::csrf(token) %}{% endcall %}
+          <input type="hidden" name="back" value="{{ back }}">
+          <button type="submit" title="Ask the agent to dispatch it again from its saved brief (a high-importance note in the task thread)">Re-dispatch</button>
+        </form>
+        {% else %}
+        <a class="button-like" href="{{ n.href }}">Open the task</a>
+        {% endif %}
+      {% endif %}
+      {% else if n.need.key() == "handoff-loaded" %}
+        <a class="button-like" href="{{ n.href }}">View handoff</a>
+      {% else if n.need.key() == "handoff-ready" %}
+        <a class="button-like" href="{{ needs_href }}#need-{{ idx }}">See the steps</a>
+      {% else %}
+        <a class="button-like" href="{{ n.href }}">Open the task</a>
+      {% endif %}
+      {% include "_need_hide.html" %}
+      </span>
+      {% endif %}
+    </li>
