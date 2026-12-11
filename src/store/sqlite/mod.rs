@@ -18,12 +18,12 @@ use super::{
     AddProjectsRequest, AttemptQuery, CiWrite, CiWritten, ClaimAttempt, ClaimRequest, Claimable,
     Claimant, CompleteRequest, Completed, DeliveryHook, EditRequest, InFlight, InboxFilter,
     InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest,
-    Moved, NewEnrollment, NewToken, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer,
-    PriorityOutcome, PriorityRequest, ProjectsAdded, Recipient, RelateRequest, Related, RepriceRow,
-    RequestAdmission, RequestInsert, Reservation, ReviewMarkWrite, ReviewWrite, SignalInsert,
-    StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert,
-    TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow,
-    UsageWritten, WorkspaceWrite,
+    Moved, NewEnrollment, NewToken, OutboxRow, ParentInserted, PollOutcome, PrSnapshot, Priced,
+    Pricer, PriorityOutcome, PriorityRequest, ProjectsAdded, Recipient, RelateRequest, Related,
+    RepriceRow, RequestAdmission, RequestInsert, Reservation, ReviewMarkWrite, ReviewWrite,
+    SignalInsert, StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage,
+    TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter,
+    UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -262,8 +262,20 @@ impl Store for SqliteStore {
         project: Option<ProjectId>,
         payload: &serde_json::Value,
         now: OffsetDateTime,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<i64> {
         SqliteStore::insert_outbox(self, kind, project, payload, now).await
+    }
+
+    async fn outbox_high_watermark(&self) -> StoreResult<i64> {
+        SqliteStore::outbox_high_watermark(self).await
+    }
+
+    async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
+        SqliteStore::outbox_since(self, after, limit).await
+    }
+
+    async fn outbox_listener(&self) -> StoreResult<Option<sqlx::postgres::PgListener>> {
+        SqliteStore::outbox_listener(self).await
     }
 
     async fn prune_outbox(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {

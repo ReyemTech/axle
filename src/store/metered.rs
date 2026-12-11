@@ -340,12 +340,26 @@ impl Store for MeteredStore {
         project: Option<ProjectId>,
         payload: &serde_json::Value,
         now: OffsetDateTime,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<i64> {
         self.timed(
             "insert_outbox",
             self.inner.insert_outbox(kind, project, payload, now),
         )
         .await
+    }
+
+    async fn outbox_high_watermark(&self) -> StoreResult<i64> {
+        self.timed("outbox_high_watermark", self.inner.outbox_high_watermark())
+            .await
+    }
+
+    async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
+        self.timed("outbox_since", self.inner.outbox_since(after, limit))
+            .await
+    }
+
+    async fn outbox_listener(&self) -> StoreResult<Option<sqlx::postgres::PgListener>> {
+        self.inner.outbox_listener().await
     }
 
     async fn prune_outbox(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {

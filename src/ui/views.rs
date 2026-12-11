@@ -2572,7 +2572,10 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
         | Event::AutonomyWakeRequested { .. }
         | Event::WakeCancelled { .. }
         | Event::WakeResult { .. }
-        | Event::ResetRequested { .. } => {
+        | Event::ResetRequested { .. }
+        | Event::EngineNudge { .. }
+        | Event::WakeSettled { .. }
+        | Event::Lagged { .. } => {
             return Ok(Vec::new());
         }
         // A setting changed: the settings page redirects after its own write, and the

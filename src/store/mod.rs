@@ -272,7 +272,14 @@ pub trait Store: Send + Sync {
         project: Option<ProjectId>,
         payload: &serde_json::Value,
         now: OffsetDateTime,
-    ) -> StoreResult<()>;
+    ) -> StoreResult<i64>;
+    /// The greatest outbox sequence committed in this scope, or zero when empty.
+    async fn outbox_high_watermark(&self) -> StoreResult<i64>;
+    /// This scope's outbox rows with `seq > after`, ascending and capped by `limit`.
+    async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>>;
+    /// A listener subscribed to this store's scoped event channel on PostgreSQL. SQLite has
+    /// no cross-process notification listener and returns `None`.
+    async fn outbox_listener(&self) -> StoreResult<Option<sqlx::postgres::PgListener>>;
     /// Deletes this scope's outbox rows created before `before`, at most `batch` per
     /// statement (each its own short write), until none is left; returns how many it deleted.
     async fn prune_outbox(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64>;

@@ -1,10 +1,10 @@
 //! The readiness probe and the event outbox.
 
+use sqlx::Row;
 use time::OffsetDateTime;
 
 use crate::domain::{ProjectId, SessionId};
-use crate::store::{OutboxEvent, StoreResult};
-use sqlx::Row;
+use crate::store::{OutboxEvent, OutboxRow, StoreResult};
 
 use super::PostgresStore;
 
@@ -22,20 +22,68 @@ impl PostgresStore {
         project: Option<ProjectId>,
         payload: &serde_json::Value,
         now: OffsetDateTime,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<i64> {
         let mut tx = self.db.write().await?;
-        sqlx::query(
+        let seq: i64 = sqlx::query_scalar(
             "INSERT INTO outbox (kind, project_id, payload, created_at, published_at)
-             VALUES ($1, $2, $3::jsonb, $4, $4)",
+             VALUES ($1, $2, $3::jsonb, $4, $4) RETURNING seq",
         )
         .bind(kind)
         .bind(project.map(|p| p.as_uuid()))
         .bind(payload.to_string())
         .bind(now)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
+        let channel = format!(
+            "axl_events_{}",
+            self.db.scope_id().to_string().replace('-', "")
+        );
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(channel)
+            .bind(seq.to_string())
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(seq)
+    }
+
+    pub(super) async fn outbox_high_watermark(&self) -> StoreResult<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) FROM outbox WHERE scope_id = axl_current_scope()",
+        )
+        .fetch_one(&mut *self.db.read().await?)
+        .await?)
+    }
+
+    pub(super) async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
+        let rows = sqlx::query(
+            "SELECT seq, kind, payload FROM outbox
+              WHERE scope_id = axl_current_scope() AND seq > $1
+              ORDER BY seq LIMIT $2",
+        )
+        .bind(after)
+        .bind(i64::from(limit.max(1)))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(OutboxRow {
+                    seq: row.try_get("seq")?,
+                    kind: row.try_get("kind")?,
+                    payload: row.try_get("payload")?,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn outbox_listener(&self) -> StoreResult<Option<sqlx::postgres::PgListener>> {
+        let channel = format!(
+            "axl_events_{}",
+            self.db.scope_id().to_string().replace('-', "")
+        );
+        let mut listener = self.db.listener().await?;
+        listener.listen(&channel).await?;
+        Ok(Some(listener))
     }
 
     pub(super) async fn prune_outbox(

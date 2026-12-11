@@ -2017,6 +2017,18 @@ async fn events(
                         () = shutdown.wait() => return None,
                     };
                     match received {
+                        Ok(Event::Lagged { dropped }) => {
+                            if let Err(e) = w.reload().await {
+                                eprintln!(
+                                    "axl: reloading session {} after relay reconnect: {e}",
+                                    w.session
+                                );
+                            }
+                            let sse = SseEvent::default()
+                                .event("Lagged")
+                                .data(dropped.to_string());
+                            return Some((Ok(sse), (rx, w, counted, cursors)));
+                        }
                         Ok(event) => {
                             if replayable_id(&event).is_some_and(|id| {
                                 replayed_ids.lock().expect("replayed ids lock").contains(id)

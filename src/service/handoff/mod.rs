@@ -668,7 +668,7 @@ impl HandoffService {
         bus: &EventBus,
         shutdown: Shutdown,
     ) -> tokio::task::JoinHandle<()> {
-        let mut rx = bus.subscribe();
+        let mut rx = bus.subscribe_local();
         tokio::spawn(async move {
             loop {
                 let next = tokio::select! {

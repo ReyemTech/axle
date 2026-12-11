@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use sqlx::postgres::PgListener;
 use sqlx::{AssertSqlSafe, PgPool, Postgres, SqlSafeStr, Transaction};
 
 use crate::domain::ScopeId;
@@ -58,6 +59,12 @@ impl ScopedPool {
 
     pub(super) fn scope_id(&self) -> ScopeId {
         self.scope
+    }
+
+    /// Opens the dedicated connection used to receive this scope's notifications. Outbox
+    /// rows are still read through `read()` so row-level security is bound per transaction.
+    pub(super) async fn listener(&self) -> Result<PgListener, sqlx::Error> {
+        PgListener::connect_with(&self.pool).await
     }
 
     /// A read-only transaction bound to the scope. A read needs no commit: dropping it
