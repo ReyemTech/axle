@@ -458,14 +458,48 @@ axl github status                    # every repo now reads and writes as app:in
 ```
 
 The App gets Metadata read, Contents and Pull requests read and write, Checks read, Commit
-statuses read and write and Deployments read (add `--workflows` for Workflows read and
-write; without it the App cannot merge PRs that change `.github/workflows/`), and its webhook points at `/v1/forge/github/webhook` on the server. Install it on
+statuses read and write, Deployments read and Merge queues read (add `--workflows` for
+Workflows read and write; without it the App cannot merge PRs that change
+`.github/workflows/`), and subscribes to *Pull request*, *Pull request review*, *Pull
+request review comment*, *Pull request review thread*, *Check run*, *Check suite*,
+*Status*, *Push*, *Release*, *Deployment*, *Deployment status* and *Merge group*. Its
+webhook points at `/v1/forge/github/webhook` on the server. Install it on
 the repositories of your projects from the page the command opens; `axl serve` picks the
 installation up at its hourly refresh, or at once when you run `axl github status`. `axl github status` also shows each repository's webhook health over the last day:
 the deliveries of the App installation that reads it and of its projects' repository
 webhooks. A
 repository whose branch rules let only named people merge can keep merging with a token:
 set [`delivery.write_credential`](web-ui.md#settings) to `pat` and store a merge token.
+
+#### Keeping the App in sync
+
+An App created before Axle asked for something new (Merge queues read and the
+`merge_group` event, for example) keeps its old settings: GitHub never updates an App from
+a manifest again, and has **no API to change an App's permissions or subscribed events**.
+Only its webhook configuration can be changed through the API. So:
+
+- **Automatic:** the webhook URL, content type (`json`) and secret. `axl github app sync`
+  pushes them (`PATCH /app/hook/config`).
+- **One click each:** missing permissions and events. `axl github app sync` opens the App's
+  **Permissions & events** page with the list of what to add; after you click **Save
+  changes**, GitHub asks each installation's admin to accept, and the command opens each
+  installation's settings page, where **Review request** accepts. Until an installation
+  accepts, it keeps its old permissions.
+
+`axl github app create` on a server that already has an App runs `sync` instead (`--new`
+creates another App). `axl github app sync --check` only reports, for scripts: exit 0 in
+sync, 3 on drift ([`axl github`](cli.md#axl-github)).
+
+**The server checks too**, at start and then daily, with the stored App: the same
+comparison, read only, except that it does not compare the webhook URL (an App may deliver
+through a proxy at another address). When something is missing it raises **one** Needs you
+card, "GitHub App settings", listing what is missing with links to the App's permissions
+page and the installation to accept on, and "Run `axl github app sync` to fix". The daily
+check does not raise it again while the same things are missing (a dismissal holds until
+they change), and the card goes away once a check, the server's or `axl github app sync`'s,
+finds the App in sync. The Engine page's Health tab shows **App settings: in sync** or
+**N missing**. The check is held in memory, so after a restart the card returns with the
+first check.
 
 **With tokens.** Without an App, store a read token and, for merges and review requests, a
 merge token:
@@ -501,7 +535,10 @@ only queues the PRs to read again.
   secret to `AXL_GITHUB_WEBHOOK_SECRET` (or store the App with its secret). Subscribe to
   *Pull request*, *Pull request review*, *Pull request review comment*, *Pull request
   review thread*, *Issue comment*, *Check suite*, *Check run*, *Status*, *Push*, *Release*,
-  *Create* and *Deployment status*. Installation events are always sent to Apps.
+  *Create*, *Deployment status* and *Merge group* (which needs Merge queues read).
+  Installation events are always sent to Apps. `axl github app sync` sets the URL and
+  secret for you and lists the missing events ([keeping the App in
+  sync](#keeping-the-app-in-sync)).
 - **With a repository webhook** (no App): on **Projects → Delivery → Webhook**, create the
   project's signing secret, then add a repository webhook on GitHub with the URL
   `…/v1/forge/github/webhook?hook=<id>`, where `<id>` is the last part of the project's

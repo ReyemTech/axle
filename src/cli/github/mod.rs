@@ -1,6 +1,8 @@
 //! `axl github`: connect the server to GitHub (`docs/cli.md`, DE 6/8).
 //!
-//! - `axl github app create`: register a GitHub App from a manifest ([`app`]);
+//! - `axl github app create`: register a GitHub App from a manifest ([`app`]), or hand off
+//!   to `sync` when the server already has one;
+//! - `axl github app sync`: bring the App's settings in line with the manifest ([`sync`]);
 //! - `axl github token [--merge]`: store a checked fine-grained token ([`token`]);
 //! - `axl github status`: which credential serves each repo ([`status`]);
 //! - `axl github revoke <id>`: revoke a stored credential.
@@ -12,6 +14,7 @@
 
 pub mod app;
 pub mod status;
+pub mod sync;
 pub mod token;
 
 use std::io::{self, IsTerminal, Read, Write};
@@ -25,6 +28,7 @@ use crate::client::{AxlDir, ClientError, resolve_host, resolve_server_url};
 
 pub use app::{AppCreateArgs, AppCreateOutcome, app_create};
 pub use status::{StatusArgs, render_status, revoke, status};
+pub use sync::{AppSyncArgs, AppSyncOutcome, DRIFT_EXIT, app_sync};
 pub use token::{TokenArgs, TokenOutcome, token, token_template_url};
 
 const GITHUB_ASK: GrantAsk = GrantAsk {
@@ -44,6 +48,9 @@ pub trait GithubHooks: HostHooks {
     fn read_secret(&self, question: &str) -> io::Result<String>;
     /// Reads all of stdin (`--token-stdin`).
     fn read_stdin(&self) -> io::Result<String>;
+    /// Waits until the person presses Enter (`axl github app sync`, only when
+    /// [`terminal`](Self::terminal)).
+    fn wait_enter(&self, _prompt: &str) {}
     /// How long `axl github app create` waits for GitHub's redirect.
     fn callback_wait(&self) -> Duration {
         Duration::from_secs(10 * 60)
@@ -78,6 +85,13 @@ impl GithubHooks for SystemGithubHooks {
     fn read_secret(&self, question: &str) -> io::Result<String> {
         let _ = super::prompt::interactive_prompt();
         cliclack::password(question).mask('•').interact()
+    }
+
+    fn wait_enter(&self, prompt: &str) {
+        let _ = write!(io::stderr(), "{prompt}… ");
+        let _ = io::stderr().flush();
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
     }
 
     fn read_stdin(&self) -> io::Result<String> {

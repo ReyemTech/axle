@@ -6,6 +6,7 @@
 
 pub mod api;
 pub mod app;
+pub mod app_sync;
 pub mod budget;
 pub mod client;
 pub mod contain;

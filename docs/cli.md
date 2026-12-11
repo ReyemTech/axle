@@ -690,7 +690,8 @@ superuser ([Postgres backups](deploy/backup.md#postgres)).
 ## `axl github`
 
 ```sh
-axl github app create [--org ORG] [--name NAME] [--webhook-url URL] [--workflows] [--print] [--no-browser]
+axl github app create [--org ORG] [--name NAME] [--webhook-url URL] [--workflows] [--print] [--no-browser] [--new]
+axl github app sync [--check] [--webhook-url URL] [--no-browser]
 axl github token [--merge [--workflows]] [--org ORG] [--token-stdin] [--print] [--no-browser]
 axl github status [--json] [--no-browser]
 axl github revoke <id> [--no-browser]
@@ -712,7 +713,7 @@ env lines and can be piped or redirected as is.
 1. It starts a page on `127.0.0.1` and opens it; the page sends Axle's App manifest to
    GitHub's new-App form (yours, or the organization's with `--org`). The manifest holds
    the permissions (Metadata read, Contents and Pull requests read and write, Checks read,
-   Commit statuses read and write, Deployments read; Workflows read and write with
+   Commit statuses read and write, Deployments read, Merge queues read; Workflows read and write with
    `--workflows`, without which the App cannot merge PRs that change `.github/workflows/`,
    and the command says so), the webhook events, the webhook URL, and the install callback
    (`/v1/forge/github/install/callback` as setup URL and OAuth callback, with "request
@@ -728,6 +729,10 @@ env lines and can be piped or redirected as is.
    secret store (Vault, a Kubernetes Secret), and stores nothing.
 4. It opens the App's **Install** page: install it on the repositories of your projects.
 
+When the server already has an App (stored, or `AXL_GITHUB_APP_ID`), `create` does not make
+a second one: it says so and runs `axl github app sync` instead, with the same
+`--webhook-url` and `--no-browser`. Pass `--new` to create another App anyway.
+
 GitHub hands the App's secrets out only once. If the server refuses them after GitHub has
 created the App, the CLI saves them, the OAuth client too, to `~/.axl/github-app-<id>.env` (readable only by you)
 and says how to go on: set them on the server as env vars, or delete the App on GitHub and
@@ -738,6 +743,37 @@ uses, plus `/v1/forge/github/webhook`; `--webhook-url` replaces it. A `localhost
 `127.x` URL is sent inactive, with a warning, since GitHub cannot reach it. GitHub App
 names are unique: the default is `Axle <org>` (or `Axle bot`); pass `--name` or change it on
 GitHub's form. The CLI waits 10 minutes for GitHub.
+
+**`axl github app sync`** brings the server's App in line with what Axle asks for, as
+GitHub sees it ([keeping the App in sync](delivery.md#keeping-the-app-in-sync)). The server
+reads the App with its own key (`GET /app`, `GET /app/hook/config`, and the installations
+bound to it), then:
+
+1. **Webhook.** It pushes what differs itself (`PATCH /app/hook/config`) and prints each
+   change: the URL (`--webhook-url`, else `AXL_PUBLIC_URL` plus `/v1/forge/github/webhook`;
+   without either the URL is not checked), the content type (`json`), and the server's
+   webhook secret when GitHub has none. GitHub masks a secret it has, so a different one
+   is not detected.
+2. **Permissions and events.** GitHub has no API to change these, so the command prints
+   each one missing (a higher level than asked for counts as having it), prints and opens
+   the App's **Permissions & events** page
+   (`<github>/settings/apps/<slug>/permissions`, or
+   `<github>/organizations/<org>/settings/apps/<slug>/permissions` for an organization's
+   App), and waits for Enter while you add them and click **Save changes**. It then reads
+   the App again.
+3. **Installations.** GitHub asks each installation's admin to accept new permissions. For
+   every installation bound to this server that has not, it prints and opens its settings
+   page (`<github>/settings/installations/<id>`, or
+   `<github>/organizations/<org>/settings/installations/<id>`), where **Review request**
+   accepts them, waits for Enter, and checks once more.
+
+It ends with "GitHub App <slug> is in sync" or what is still missing. Without a terminal
+on stdin it does not wait: it prints and opens the pages and checks again at once.
+`--no-browser` prints the pages without opening them.
+
+`--check` changes nothing and opens nothing: it prints what differs and exits **0** when
+the App is in sync and **3** when it is not (any error exits 1). `sync` without `--check`,
+and `create` when it hands off, also exit 3 while something is still missing.
 
 **`axl github token`** stores a fine-grained personal token: the read token, or with
 `--merge` the token that writes (merges, review requests, retargets). It opens GitHub's

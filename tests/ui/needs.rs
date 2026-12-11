@@ -2393,3 +2393,55 @@ async fn a_card_actions_return_stays_on_the_needs_pages() {
         assert_eq!(returns(foreign).await, "/ui/board#needs-you", "{foreign}");
     }
 }
+
+/// What a check of the GitHub App found: `events` missing on the App.
+fn app_report(events: &[&str]) -> axle::service::github_app_sync::AppSyncReport {
+    use axle::delivery::github::app_sync::AppDiff;
+    axle::service::github_app_sync::AppSyncReport {
+        app_id: "4242".into(),
+        slug: "axle-acme".into(),
+        permissions_url:
+            "https://github.com/organizations/acme/settings/apps/axle-acme/permissions".into(),
+        diff: AppDiff {
+            events: events.iter().map(|e| e.to_string()).collect(),
+            ..AppDiff::default()
+        },
+        pushed: Vec::new(),
+        webhook_url: None,
+        installations: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn github_app_drift_is_one_card_until_in_sync() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let _a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let now = app.clock.now();
+    app.state
+        .app_drift
+        .record(&app_report(&["merge_group"]), now);
+    let card = "GitHub App axle-acme is missing 1 setting".to_string();
+    assert_eq!(need_titles(&app, &cookie).await.0, vec![card.clone()]);
+    // The daily check finds the same drift: still one card, the same one.
+    app.clock.advance(time::Duration::days(1));
+    app.state
+        .app_drift
+        .record(&app_report(&["merge_group"]), app.clock.now());
+    let cookie = app.login().await;
+    assert_eq!(need_titles(&app, &cookie).await.0, vec![card]);
+    assert_eq!(app.state.app_drift.drift().unwrap().since, now);
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let text = page.text();
+    assert!(
+        text.contains("App event merge_group (not subscribed)"),
+        "{text}"
+    );
+    assert!(text.contains("Run `axl github app sync` to fix."), "{text}");
+    assert!(text.contains("Open the App's permissions"), "{text}");
+    // In sync: the card goes away.
+    app.state
+        .app_drift
+        .record(&app_report(&[]), app.clock.now());
+    assert_eq!(need_titles(&app, &cookie).await.0, Vec::<String>::new());
+}

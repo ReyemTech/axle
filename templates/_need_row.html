@@ -76,6 +76,8 @@
         <a class="button-like" href="{{ n.href }}">Review the work</a>
       {% else if n.need.key() == "ci-failing" || n.need.key() == "pr-conflict" || n.need.key() == "pr-overlap" || n.need.key() == "review-cap" || n.need.key() == "review-round" %}
         {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% else %}<a class="button-like" href="{{ n.href }}">Open the task</a>{% endif %}
+      {% else if n.need.key() == "github-app" %}
+        <a class="button-like" href="{{ n.href }}" rel="noopener noreferrer" target="_blank">Open the App's permissions</a>
       {% else if n.need.key() == "stalled" %}{% if let Some(st) = n.stall %}
         {% if st.can_redispatch %}
         <form method="post" action="/ui/stalls/{{ st.kind }}/{{ st.id }}/redispatch">

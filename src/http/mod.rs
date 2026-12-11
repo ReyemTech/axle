@@ -121,6 +121,9 @@ pub struct AppState {
     pub metrics: Arc<crate::metrics::Metrics>,
     /// When a request's session touch and lease renewal are due (shared with `tasks`).
     pub throttle: Arc<SessionThrottle>,
+    /// What the last check of the GitHub App's settings found (`service::github_app_sync`):
+    /// the Needs you card and the Health tab's line read it. In memory, per replica.
+    pub app_drift: Arc<crate::service::github_app_sync::AppDriftState>,
 }
 
 /// A one-way "the server is stopping" flag that any number of tasks can wait on.
@@ -318,6 +321,7 @@ impl AppState {
             receivers: Arc::new(crate::service::receiver::StoreLeases::new(store.clone())),
             metrics,
             throttle,
+            app_drift: Arc::new(crate::service::github_app_sync::AppDriftState::new()),
             config: Arc::new(config),
             store,
             cache,

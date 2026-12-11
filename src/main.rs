@@ -541,6 +541,24 @@ enum GithubAppCommand {
         /// Print the URLs instead of opening a browser
         #[arg(long)]
         no_browser: bool,
+        /// Create another App even though the server already has one (without it, create
+        /// checks the existing App with `axl github app sync`)
+        #[arg(long = "new")]
+        new_app: bool,
+    },
+    /// Bring the server's GitHub App in line with Axle's manifest: pushes webhook URL and
+    /// secret drift, then opens the App's Permissions & events page and each installation's
+    /// page to accept, for what GitHub's API cannot change. Exits 3 while out of sync
+    Sync {
+        /// Change nothing and open nothing; exit 0 in sync, 3 on drift
+        #[arg(long)]
+        check: bool,
+        /// The webhook URL to keep (default AXL_PUBLIC_URL plus /v1/forge/github/webhook)
+        #[arg(long, value_name = "URL")]
+        webhook_url: Option<String>,
+        /// Print the URLs instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
     },
 }
 
@@ -1055,7 +1073,22 @@ async fn start_github_credentials(state: &AppState) {
         parts.push("none".to_string());
     }
     eprintln!("axl: GitHub credentials: {}", parts.join(" · "));
+    // The App's settings (permissions, events, webhook) against the manifest: now, once the
+    // installations are bound, then daily; drift is a Needs you card.
+    let app_checks = {
+        let (resolver, state) = (resolver.clone(), state.clone());
+        move || {
+            axle::service::github_app_sync::spawn_checks(
+                resolver,
+                state.store.clone(),
+                state.clock.clone(),
+                state.app_drift.clone(),
+                state.shutdown.clone(),
+            )
+        }
+    };
     if !matches!(app, Ok(Some(_))) {
+        app_checks();
         return;
     }
     let service = Arc::new(ForgeCredentialService::new(
@@ -1082,6 +1115,7 @@ async fn start_github_credentials(state: &AppState) {
         Err(_) => eprintln!("axl: GitHub App: sync: timed out; retrying hourly"),
     }
     tokio::spawn(service.run_refresh(state.shutdown.clone()));
+    app_checks();
 }
 
 /// Starts the GitHub poller when `AXL_GITHUB_TOKEN` is set. Without one the GitHub source
@@ -1304,11 +1338,12 @@ async fn github(command: GithubCommand) -> CliResult {
                     workflows,
                     print,
                     no_browser,
+                    new_app,
                 },
         } => {
             let flow = axle::cli::flow::select(axle::cli::flow::process_flow_kind(false));
             flow.intro("axl github app create");
-            axle::cli::github::app_create(
+            let got = axle::cli::github::app_create(
                 &mut env,
                 axle::cli::github::AppCreateArgs {
                     org,
@@ -1317,10 +1352,40 @@ async fn github(command: GithubCommand) -> CliResult {
                     workflows,
                     print,
                     no_browser,
+                    new_app,
                 },
             )
             .await?;
             flow.outro("Done");
+            if got.synced.is_some_and(|s| !s.in_sync()) {
+                std::process::exit(i32::from(axle::cli::github::DRIFT_EXIT));
+            }
+        }
+        GithubCommand::App {
+            command:
+                GithubAppCommand::Sync {
+                    check,
+                    webhook_url,
+                    no_browser,
+                },
+        } => {
+            let flow = axle::cli::flow::select(axle::cli::flow::process_flow_kind(check));
+            flow.intro("axl github app sync");
+            let got = axle::cli::github::app_sync(
+                &mut env,
+                axle::cli::github::AppSyncArgs {
+                    no_browser,
+                    check,
+                    webhook_url,
+                },
+            )
+            .await?;
+            if got.in_sync() {
+                flow.outro("In sync");
+            } else {
+                flow.outro("Out of sync");
+                std::process::exit(i32::from(axle::cli::github::DRIFT_EXIT));
+            }
         }
         GithubCommand::Status { json, no_browser } => {
             axle::cli::github::status(
