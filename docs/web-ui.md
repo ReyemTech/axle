@@ -855,7 +855,9 @@ agent has started there, the project's row carries an amber **Git remote found**
 it** button. It appears only on the project of that exact folder. Pressing it renames the
 project to the git key, or, when a project with that key already exists (the box says so),
 merges this one into it. The board then shows the tasks under the git project. Nothing
-changes until you press it.
+changes until you press it. A clone or worktree whose `origin` is a local checkout counts as
+having that checkout's remote, so a `local/` project an older bridge made for one gets the
+box too.
 
 ## Tokens
 

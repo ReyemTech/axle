@@ -1,11 +1,13 @@
 //! Project resolution for a bridge session (spec §6 "Projects"): `AXL_PROJECT`, then the
-//! nearest `.axl` file, then the normalised git `origin`, else a local project
+//! nearest `.axl` file, then the normalised git `origin` (following a clone of a local
+//! checkout to that checkout's own `origin`), else a local project
 //! `local/<host>/<folder>` (docs/superpowers/specs/2026-11-28-local-projects-design.md).
 //! Never an error: an unusable pin is logged once and treated as no project.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -70,23 +72,153 @@ pub fn resolve_project(cwd: &Path, env: &Env, host: &str) -> Option<String> {
     detect(cwd, env, host).key
 }
 
-/// Resolution in order: `AXL_PROJECT`, the nearest `.axl`, the git `origin`, else
-/// `local/<host>/<folder>` for the git top level (or `cwd` outside a repository).
+/// Resolution in order: `AXL_PROJECT`, the nearest `.axl`, the git `origin` (see
+/// `origin_key`), else `local/<host>/<folder>` for the git top level (or `cwd` outside a
+/// repository).
 pub fn detect(cwd: &Path, env: &Env, host: &str) -> Detected {
     if let Some(key) = pinned(cwd, env) {
         return Detected { key, folder: None };
     }
-    let root = project_root(cwd);
+    // One deadline for every git call detection makes, however many local hops it follows.
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let root = git_toplevel(cwd, deadline).unwrap_or_else(|| cwd.to_path_buf());
     let folder = Some(folder_hash(&root));
-    let key = git_origin(cwd)
-        .and_then(|url| normalize_origin(&url))
+    let key = origin_key(cwd, &root, deadline)
+        .map(|o| o.key)
         .or_else(|| local_key(host, &root));
     Detected { key, folder }
 }
 
+/// Most local hops `origin_key` follows: a clone of a clone of a clone of a checkout.
+pub const MAX_LOCAL_HOPS: usize = 3;
+
+/// The project key a folder's git `origin` gives, and how it was reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OriginKey {
+    key: String,
+    /// The local repository the folder was cloned from, when `origin` is a local path.
+    clone_of: Option<PathBuf>,
+}
+
+/// The normalised `origin` of the repository at `root`. When `origin` is a local path (an
+/// absolute or relative path, `~/…`, or a `file://` URL) to another git repository, that
+/// repository's own `origin` is used instead, for at most `MAX_LOCAL_HOPS` hops; a
+/// repository seen twice (a cycle), a path that is not a repository, a repository without
+/// an `origin`, or any git error gives `None`, so the caller falls back to a local project.
+/// Linked worktrees share their repository's config, so they resolve like it.
+/// The session's own repository is read from `cwd`, where git found it, so a relative
+/// `GIT_DIR` inherited from the session keeps its meaning; `root` (its top level) anchors a
+/// relative local-path remote.
+fn origin_key(cwd: &Path, root: &Path, deadline: Instant) -> Option<OriginKey> {
+    let mut url = git_origin(cwd, false, deadline)?;
+    if let Some(key) = normalize_origin(&url) {
+        return Some(OriginKey {
+            key,
+            clone_of: None,
+        });
+    }
+    let mut seen = vec![git_common_dir(cwd, false, deadline)?];
+    let mut dir = root.to_path_buf();
+    let mut clone_of = None;
+    for _ in 0..MAX_LOCAL_HOPS {
+        let next = local_repository(&dir, &url)?;
+        let id = git_common_dir(&next, true, deadline)?;
+        if seen.contains(&id) {
+            return None;
+        }
+        seen.push(id);
+        clone_of.get_or_insert_with(|| next.clone());
+        url = git_origin(&next, true, deadline)?;
+        if let Some(key) = normalize_origin(&url) {
+            return Some(OriginKey { key, clone_of });
+        }
+        dir = next;
+    }
+    None
+}
+
+/// The repository a local-path remote `url` of the repository at `dir` names: canonical,
+/// and either a work tree (it has a `.git`) or a bare repository (`HEAD` and `objects`).
+/// `None` for a URL that is not a local path, or a path that is not a repository.
+fn local_repository(dir: &Path, url: &str) -> Option<PathBuf> {
+    let path = local_path(url)?;
+    let path = if path.is_relative() {
+        dir.join(path)
+    } else {
+        path
+    };
+    // Resolves `..` and symlinks; a symlink loop is an error, so `None`.
+    let path = std::fs::canonicalize(path).ok()?;
+    let work_tree = path.join(".git").exists();
+    let bare = path.join("HEAD").is_file() && path.join("objects").is_dir();
+    (work_tree || bare).then_some(path)
+}
+
+/// `%XX` escapes decoded; every other character kept as is. `None` when the decoded bytes
+/// are not UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A remote URL that names a local path, as that path (`~` expanded from `HOME`); `None`
+/// for a network URL. Git reads `host:path` as scp-like unless a `/` comes before the `:`.
+fn local_path(url: &str) -> Option<PathBuf> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("file") {
+            return None;
+        }
+        // Only an empty or an exact `localhost` authority is this machine
+        // (`file://localhostfoo/…` is not). The path is percent-decoded
+        // (`file:///tmp/source%20repo` is `/tmp/source repo`), but not parsed as a URL: git
+        // keeps a literal `#` or `?` as part of the file name, not a fragment or query.
+        let rest = match rest.strip_prefix("localhost") {
+            Some(path) if path.starts_with('/') => path,
+            _ => rest,
+        };
+        if !rest.starts_with('/') {
+            return None;
+        }
+        return Some(PathBuf::from(percent_decode(rest)?));
+    }
+    if url
+        .split_once(':')
+        .is_some_and(|(before, _)| !before.contains('/'))
+    {
+        return None;
+    }
+    if url == "~" || url.starts_with("~/") {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        return Some(match url.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => home,
+        });
+    }
+    Some(PathBuf::from(url))
+}
+
 /// The folder a session's project belongs to: the git top level, else `cwd`.
 pub fn project_root(cwd: &Path) -> PathBuf {
-    git_toplevel(cwd).unwrap_or_else(|| cwd.to_path_buf())
+    git_toplevel(cwd, Instant::now() + GIT_TIMEOUT).unwrap_or_else(|| cwd.to_path_buf())
 }
 
 /// The pin for `cwd`: `Some(key)` when `AXL_PROJECT` or an `.axl` file decides it (`None`
@@ -151,12 +283,22 @@ pub fn describe(cwd: &Path, env: &Env, host: &str) -> String {
             None => format!("no project ({} is not usable)", file.display()),
         };
     }
-    match detect(cwd, env, host).key {
-        Some(k) if k.starts_with(LOCAL_PREFIX) => format!(
-            "{k} (local project: this folder has no git remote; pin a key with `axl project pin <key>`)"
+    let root = project_root(cwd);
+    match origin_key(cwd, &root, Instant::now() + GIT_TIMEOUT) {
+        Some(OriginKey {
+            key,
+            clone_of: Some(source),
+        }) => format!(
+            "{key} (clone of {} → {key}: from that repository's git origin remote)",
+            source.display()
         ),
-        Some(k) => format!("{k} (from the git origin remote)"),
-        None => "no project".to_string(),
+        Some(OriginKey { key, .. }) => format!("{key} (from the git origin remote)"),
+        None => match local_key(host, &root) {
+            Some(k) => format!(
+                "{k} (local project: this folder has no git remote; pin a key with `axl project pin <key>`)"
+            ),
+            None => "no project".to_string(),
+        },
     }
 }
 
@@ -221,21 +363,74 @@ pub fn is_folder_hash(value: &str) -> bool {
 }
 
 /// `git rev-parse --show-toplevel` in `cwd`, if git is installed and `cwd` is in a work tree.
-fn git_toplevel(cwd: &Path) -> Option<PathBuf> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["rev-parse", "--show-toplevel"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+fn git_toplevel(cwd: &Path, deadline: Instant) -> Option<PathBuf> {
+    git_stdout(cwd, &["rev-parse", "--show-toplevel"], false, deadline).map(PathBuf::from)
+}
+
+/// The longest project detection's git calls may take together (one shared deadline, however
+/// many local hops are followed) before the running call is killed and treated as failed, so
+/// a hung filesystem never holds up a session start (the bridge and hooks are fail-open).
+const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Variables that would point `git -C <dir>` at another repository than `dir`.
+const GIT_REPO_VARS: [&str; 4] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+];
+
+/// The trimmed standard output of `git -C <dir> <args>`; `None` if git is missing, fails,
+/// prints nothing, or is still running at `deadline`. `isolated` drops the variables that
+/// would redirect git elsewhere, for repositories other than the session's own.
+fn git_stdout(dir: &Path, args: &[&str], isolated: bool, deadline: Instant) -> Option<String> {
+    if Instant::now() >= deadline {
         return None;
     }
-    let top = String::from_utf8(out.stdout).ok()?;
-    let top = top.trim();
-    (!top.is_empty()).then(|| PathBuf::from(top))
+    use std::io::Read;
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if isolated {
+        for var in GIT_REPO_VARS {
+            cmd.env_remove(var);
+        }
+    }
+    let mut child = cmd.spawn().ok()?;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    let out = out.trim();
+    (!out.is_empty()).then(|| out.to_string())
+}
+
+/// The canonical path of the repository's common git directory (shared by all its
+/// worktrees), which identifies a repository however it is reached.
+fn git_common_dir(dir: &Path, isolated: bool, deadline: Instant) -> Option<PathBuf> {
+    let common = PathBuf::from(git_stdout(
+        dir,
+        &["rev-parse", "--git-common-dir"],
+        isolated,
+        deadline,
+    )?);
+    std::fs::canonicalize(dir.join(common)).ok()
 }
 
 /// `key` if it is a valid project key; else logs why and gives `None`.
@@ -260,27 +455,20 @@ pub fn nearest_project_file(cwd: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// `git config --get remote.origin.url` in `cwd`, if git is installed and there is one.
-fn git_origin(cwd: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["config", "--get", "remote.origin.url"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let url = String::from_utf8(out.stdout).ok()?;
-    let url = url.trim();
-    (!url.is_empty()).then(|| url.to_string())
+/// `git config --get remote.origin.url` in `dir`, if git is installed and there is one.
+fn git_origin(dir: &Path, isolated: bool, deadline: Instant) -> Option<String> {
+    git_stdout(
+        dir,
+        &["config", "--get", "remote.origin.url"],
+        isolated,
+        deadline,
+    )
 }
 
 /// A git remote URL as `host/path`: lowercase, no user, no port, no `.git` suffix. SSH
 /// (`git@host:owner/repo`), `ssh://`, `https://` and `git://` forms of one repository
-/// collapse to the same key. Local paths and anything unparsable give `None`.
+/// collapse to the same key. Local paths and anything unparsable give `None` (`detect`
+/// follows a local path to that repository's own `origin`).
 pub fn normalize_origin(url: &str) -> Option<String> {
     let url = url.trim();
     if url.is_empty() || url.chars().any(char::is_whitespace) {

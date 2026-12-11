@@ -494,6 +494,14 @@ fn instructions_send_claimed_work_to_a_subagent_worktree() {
         assert!(INSTRUCTIONS.contains(line), "{line}");
         assert!(axle::mcp::INSTRUCTIONS.contains(line), "{line}");
     }
+    // The worktree comes from the project's own checkout, so its sessions keep the project.
+    assert!(
+        INSTRUCTIONS.contains(
+            "Create a task's worktree with `git worktree add` from the project's own checkout; \
+             never clone a local path for it"
+        ),
+        "{INSTRUCTIONS}"
+    );
     // Each harness's own delegation tool, and the fallback for the rest.
     for harness_word in [
         "Claude Code: the `Agent` tool",

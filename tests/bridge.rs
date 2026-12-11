@@ -219,6 +219,225 @@ fn local_projects_for_folders_without_a_remote() {
     assert_ne!(da.folder, db.folder);
 }
 
+/// A repository with one empty commit (so it can be cloned and given worktrees).
+fn repo_with_commit(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q"]);
+    git(
+        dir,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    );
+}
+
+/// `git clone <from> <to>` (a local path, so `to`'s origin is that path).
+fn clone(from: &Path, to: &Path) {
+    git(
+        to.parent().unwrap(),
+        &["clone", "-q", from.to_str().unwrap(), to.to_str().unwrap()],
+    );
+}
+
+fn set_origin(dir: &Path, url: &str) {
+    git(dir, &["remote", "remove", "origin"]);
+    git(dir, &["remote", "add", "origin", url]);
+}
+
+#[test]
+fn a_clone_of_a_local_checkout_resolves_to_its_origin() {
+    let root = TempDir::new();
+    let none = Env::default();
+    let checkout = root.0.join("iac");
+    repo_with_commit(&checkout);
+    git(
+        &checkout,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:ReyemTech/iac.git",
+        ],
+    );
+
+    // A clone whose origin is the checkout's path: the checkout's GitHub key, and the
+    // clone's own folder (so the server can offer to move a local project it made before).
+    let repo = root.0.join("iac-axl-e5d35529-repo");
+    clone(&checkout, &repo);
+    let d = detect(&repo.join("."), &none, "macmini");
+    assert_eq!(d.key.as_deref(), Some("github.com/reyemtech/iac"));
+    assert_eq!(d.folder, Some(folder_hash(&repo)));
+    let why = describe(&repo, &none, "macmini");
+    assert!(
+        why.contains(&format!("clone of {}", checkout.display()))
+            && why.contains("→ github.com/reyemtech/iac"),
+        "{why}"
+    );
+
+    // A worktree added from that clone shares its config: the same key, its own folder.
+    let wt = root.0.join("iac-axl-fdf480ae-v2");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "v2", wt.to_str().unwrap()],
+    );
+    let sub = wt.join("deep");
+    std::fs::create_dir_all(&sub).unwrap();
+    let d = detect(&sub, &none, "macmini");
+    assert_eq!(d.key.as_deref(), Some("github.com/reyemtech/iac"));
+    assert_eq!(d.folder, Some(folder_hash(&wt)));
+
+    // Two hops: a clone of the clone.
+    let second = root.0.join("second");
+    clone(&repo, &second);
+    assert_eq!(
+        resolve_project(&second, &none, "mac").as_deref(),
+        Some("github.com/reyemtech/iac")
+    );
+
+    // A `file://` origin, and a relative one (from the repository's top level).
+    set_origin(&second, &format!("file://{}", checkout.display()));
+    assert_eq!(
+        resolve_project(&second, &none, "mac").as_deref(),
+        Some("github.com/reyemtech/iac")
+    );
+    set_origin(&second, &format!("file://localhost{}", checkout.display()));
+    assert_eq!(
+        resolve_project(&second, &none, "mac").as_deref(),
+        Some("github.com/reyemtech/iac")
+    );
+    // A `file://` URL's path is percent-decoded: a checkout whose folder has a space.
+    let spaced = root.0.join("source repo");
+    clone(&checkout, &spaced);
+    set_origin(&spaced, "git@github.com:ReyemTech/iac.git");
+    let encoded = spaced.display().to_string().replace(' ', "%20");
+    set_origin(&second, &format!("file://{encoded}"));
+    assert_eq!(
+        resolve_project(&second, &none, "mac").as_deref(),
+        Some("github.com/reyemtech/iac")
+    );
+    // A literal `#` or `?` is part of the file name, not a URL fragment or query.
+    for name in ["source#repo", "source?repo"] {
+        let odd = root.0.join(name);
+        clone(&checkout, &odd);
+        set_origin(&odd, "git@github.com:ReyemTech/iac.git");
+        set_origin(&second, &format!("file://{}", odd.display()));
+        assert_eq!(
+            resolve_project(&second, &none, "mac").as_deref(),
+            Some("github.com/reyemtech/iac"),
+            "{name}"
+        );
+    }
+    // `localhostfoo` is another host, not this machine.
+    set_origin(
+        &second,
+        &format!("file://localhostfoo{}", checkout.display()),
+    );
+    assert_eq!(
+        resolve_project(&second, &none, "mac").as_deref(),
+        Some("local/mac/second")
+    );
+    set_origin(&second, "../iac-axl-e5d35529-repo");
+    assert_eq!(
+        resolve_project(&second.join("."), &none, "mac").as_deref(),
+        Some("github.com/reyemtech/iac")
+    );
+
+    // The pin still wins.
+    std::fs::write(wt.join(".axl"), "project = \"pinned/key\"\n").unwrap();
+    assert_eq!(
+        resolve_project(&sub, &none, "mac").as_deref(),
+        Some("pinned/key")
+    );
+}
+
+#[test]
+fn local_origins_that_lead_nowhere_stay_local() {
+    let root = TempDir::new();
+    let none = Env::default();
+
+    // A clone of a repository without a remote.
+    let plain = root.0.join("plain");
+    repo_with_commit(&plain);
+    let copy = root.0.join("copy");
+    clone(&plain, &copy);
+    let d = detect(&copy, &none, "mac");
+    assert_eq!(d.key.as_deref(), Some("local/mac/copy"));
+    assert_eq!(d.folder, Some(folder_hash(&copy)));
+    assert!(describe(&copy, &none, "mac").contains("local project"));
+
+    // Two repositories that are each other's origin.
+    let a = root.0.join("a");
+    let b = root.0.join("b");
+    repo_with_commit(&a);
+    clone(&a, &b);
+    git(&a, &["remote", "add", "origin", b.to_str().unwrap()]);
+    assert_eq!(
+        resolve_project(&a, &none, "mac").as_deref(),
+        Some("local/mac/a")
+    );
+    // A repository that is its own origin, through its `.git` directory.
+    set_origin(&b, &format!("{}/.git", b.display()));
+    assert_eq!(
+        resolve_project(&b, &none, "mac").as_deref(),
+        Some("local/mac/b")
+    );
+
+    // A chain longer than the hop limit (four local hops to the GitHub remote).
+    let top = root.0.join("top");
+    repo_with_commit(&top);
+    git(
+        &top,
+        &["remote", "add", "origin", "https://github.com/acme/top.git"],
+    );
+    let mut prev = top;
+    let mut chain = Vec::new();
+    for name in ["h1", "h2", "h3", "h4"] {
+        let next = root.0.join(name);
+        clone(&prev, &next);
+        chain.push(next.clone());
+        prev = next;
+    }
+    assert_eq!(
+        resolve_project(&chain[2], &none, "mac").as_deref(),
+        Some("github.com/acme/top"),
+        "three hops resolve"
+    );
+    assert_eq!(
+        resolve_project(&chain[3], &none, "mac").as_deref(),
+        Some("local/mac/h4"),
+        "four hops do not"
+    );
+
+    // An origin path that is not a repository, or does not exist, or is a symlink loop.
+    let notrepo = root.0.join("notrepo");
+    std::fs::create_dir_all(&notrepo).unwrap();
+    for url in [
+        notrepo.display().to_string(),
+        root.0.join("missing").display().to_string(),
+    ] {
+        set_origin(&copy, &url);
+        assert_eq!(
+            resolve_project(&copy, &none, "mac").as_deref(),
+            Some("local/mac/copy"),
+            "{url}"
+        );
+    }
+    std::os::unix::fs::symlink(root.0.join("loop"), root.0.join("loop")).unwrap();
+    set_origin(&copy, root.0.join("loop").to_str().unwrap());
+    assert_eq!(
+        resolve_project(&copy, &none, "mac").as_deref(),
+        Some("local/mac/copy")
+    );
+}
+
 #[test]
 fn folder_names_normalise_like_keys() {
     for (raw, want) in [
@@ -2320,4 +2539,38 @@ async fn openhands_bridges_of_one_parent_keep_their_own_session_files() {
             .expect("the remaining bridge pairs");
     assert_eq!(pid, pb);
     let _ = b.close().await;
+}
+
+/// A session in a subdirectory with a relative `GIT_DIR` (relative to the working directory)
+/// and an explicit `GIT_WORK_TREE` still reads its own origin: the first lookup runs where
+/// git found the repository, not at the top level, so the relative path keeps its meaning.
+#[test]
+fn a_relative_git_dir_from_a_subdirectory_still_reads_the_origin() {
+    let root = TempDir::new();
+    let repo = root.0.join("repo");
+    repo_with_commit(&repo);
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:ReyemTech/iac.git",
+        ],
+    );
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_axl"))
+        .args(["project", "pin", "--show"])
+        .current_dir(&sub)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &root.0)
+        .env("GIT_DIR", "../.git")
+        .env("GIT_WORK_TREE", &repo)
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("github.com/reyemtech/iac"), "{text}");
 }
