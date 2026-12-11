@@ -25,7 +25,7 @@ mod shell;
 mod table;
 
 pub use composer::Composer;
-pub use dialog::ConfirmDialog;
+pub use dialog::{ConfirmDialog, NO_CHOICES};
 pub use picker::{PickerGroup, PickerItem, PickerOptions};
 pub use project_picker::{PickerOption, ProjectPicker};
 pub use shell::{GO_KEYS, GoKey, NAV_ITEMS, Nav, NavGroup, NavItem, Shell, TopBar, go_keys};

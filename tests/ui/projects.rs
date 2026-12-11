@@ -1,6 +1,7 @@
 //! Projects (UI rework 5/6): the list with each project's state, the detail page with its
 //! sections, the dialogs for short acts (with and without script), deep links, and the
-//! adopt notice ("Move tasks and history to it") on both pages.
+//! adopt notice ("Move tasks and history to it") and "Move into another project…" on both
+//! pages.
 
 use super::*;
 
@@ -437,4 +438,169 @@ async fn deep_links_name_the_project_section() {
         list.attrs(&format!("li#project-{id} a.row-open"), "href"),
         [detail(id)]
     );
+}
+
+#[tokio::test]
+async fn move_into_another_project_lists_git_projects_and_moves() {
+    const FOLDER: &str = "a1b2c3d4e5f60718";
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent(WEB, "mac", "codex").await;
+    // A clone of the infra repo whose folder never recorded its remote: no adopt notice.
+    let local = app
+        .agent_in(
+            "local/macmini/iac-axl-3b16c77e-ghmain",
+            Some(FOLDER),
+            "macmini",
+            "codex",
+        )
+        .await;
+    let other_local = app
+        .agent_in(
+            "local/macmini/scratch",
+            Some("0f1e2d3c4b5a6978"),
+            "macmini",
+            "codex",
+        )
+        .await;
+    app.task(&local, "drain the old node pool", None).await;
+    let id = local.agent.project_id.unwrap();
+    let target = infra.agent.project_id.unwrap();
+    let web_id = web.agent.project_id.unwrap();
+    let scratch = other_local.agent.project_id.unwrap();
+    let action = format!("/ui/projects/{id}/move");
+
+    // The button is on local projects only, on both pages.
+    let opener = format!("button[data-dialog-open=\"move-{id}\"]");
+    for path in ["/ui/projects".to_string(), detail(id)] {
+        let page = app.get(&path, Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&page, &opener),
+            ["Move into another project…"],
+            "{path}"
+        );
+        assert!(select_texts(&page, ".adopt").is_empty(), "{path}");
+        // The dialog names what moves and that this project is removed, and posts with
+        // CSRF to the move route.
+        let dialog = select_texts(&page, &format!("dialog#move-{id}")).join(" ");
+        assert!(dialog.contains("tasks, messages, history"), "{dialog}");
+        assert!(dialog.contains("is then removed"), "{dialog}");
+        let form_sel = format!("dialog#move-{id} form[action=\"{action}\"]");
+        assert_eq!(
+            page.attrs(&format!("{form_sel} input[name=csrf]"), "value"),
+            std::slice::from_ref(&csrf),
+            "{path}"
+        );
+        assert_eq!(
+            select_texts(&page, &format!("{form_sel} button[type=submit]")),
+            ["Move project"]
+        );
+        // The picker lists the scope's git projects, not local ones (itself included).
+        let mut values = page.attrs(
+            &format!("{form_sel} select[data-picker][name=target] option"),
+            "value",
+        );
+        values.sort();
+        let mut want = vec![String::new(), target.to_string(), web_id.to_string()];
+        want.sort();
+        assert_eq!(values, want, "{path}");
+        assert_eq!(
+            select_texts(&page, &format!("label[for=\"move-{id}-choice\"]")),
+            ["Move into"]
+        );
+    }
+    for git in [target, web_id] {
+        let page = app.get(&detail(git), Some(&cookie)).await;
+        assert!(
+            select_texts(&page, &format!("button[data-dialog-open=\"move-{git}\"]")).is_empty()
+        );
+    }
+    let list = app.get("/ui/projects", Some(&cookie)).await;
+    assert!(
+        select_texts(
+            &list,
+            &format!("button[data-dialog-open=\"move-{target}\"]")
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        select_texts(
+            &list,
+            &format!("button[data-dialog-open=\"move-{scratch}\"]")
+        ),
+        ["Move into another project…"]
+    );
+
+    // CSRF is required.
+    let target_s = target.to_string();
+    let r = app
+        .post_form(&action, Some(&cookie), &format!("target={target}"))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // No choice, or a local project, is refused on the page.
+    let r = app
+        .post_form(&action, Some(&cookie), &form(&csrf, &[("target", "")]))
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert!(
+        r.body.contains("Choose a project to move into."),
+        "{}",
+        r.body
+    );
+    let r = app
+        .post_form(
+            &action,
+            Some(&cookie),
+            &form(&csrf, &[("target", &scratch.to_string())]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    // A git project cannot be moved by hand.
+    let r = app
+        .post_form(
+            &format!("/ui/projects/{web_id}/move"),
+            Some(&cookie),
+            &form(&csrf, &[("target", &target_s)]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+
+    // The move lands on the target's page with the local project's work.
+    let r = app
+        .post_form(
+            &action,
+            Some(&cookie),
+            &form(&csrf, &[("target", &target_s)]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location, Some(detail(target)));
+    let page = app.get(&detail(target), Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let tasks = app
+        .state
+        .store
+        .list_tasks(&axle::store::TaskFilter {
+            project: Some(target),
+            ..axle::store::TaskFilter::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        tasks.iter().any(|t| t.title == "drain the old node pool"),
+        "{tasks:?}"
+    );
+    let list = app.get("/ui/projects", Some(&cookie)).await;
+    assert!(list.attrs(&format!("li#project-{id}"), "id").is_empty());
+    // A second post has nothing to move.
+    let r = app
+        .post_form(
+            &action,
+            Some(&cookie),
+            &form(&csrf, &[("target", &target_s)]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
 }

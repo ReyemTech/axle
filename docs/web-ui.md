@@ -972,10 +972,21 @@ it became. The board then shows the tasks under the git project. Nothing changes
 press it. A clone or worktree whose `origin` is a local checkout counts as having that
 checkout's remote, so a `local/` project an older bridge made for one gets the box too.
 
+When there is no box (the folder has had no session since it got its remote, or the bridge
+never saw one), move it by hand: a local project's row and page carry **Move into another
+project…**. Its dialog has a searchable **Move into** picker of this scope's git projects
+(never local ones, nor projects of other scopes) and says what happens: the local project's
+tasks, messages, history, agents and their sessions, settings and delivery move into the
+project you choose, which keeps its own name and key, and the local project is removed. Its
+key and folder keep leading to that project, so running sessions and old links land there.
+**Move project** merges it exactly as the box does when the git project already exists, and
+opens the target's page. The button shows only when the scope has a git project to move
+into; a git project has none.
+
 ### A project's page
 
-`/ui/projects/<id>` has the project's name, key and machine, then **Rename…**, **Open
-board** and **Settings for <name>** (its overrides on the [Settings page](#settings)). An
+`/ui/projects/<id>` has the project's name, key and machine, then **Rename…** (and, for a
+local project, **Move into another project…**), **Open board** and **Settings for <name>** (its overrides on the [Settings page](#settings)). An
 **On this page** index (a row of links on a phone) jumps to its sections; each section has
 an address of its own (`#delivery`, `#webhook`, `#autonomy`, `#wake-ups`, `#overrides`), so
 the board's autonomy chip, Home's "Autonomy held" row and the Settings page link straight

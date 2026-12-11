@@ -3,7 +3,10 @@
 //! Wake-ups and Overrides sections. Short acts (Rename, Rotate and Delete the webhook, Turn
 //! autonomy off) are `ConfirmDialog`s that state the consequence; each works without
 //! script as a second, deliberate click. A local project whose folder found its git remote
-//! shows the adopt notice ("Move tasks and history to it") on both pages.
+//! shows the adopt notice ("Move tasks and history to it") on both pages. Any local project
+//! also has "Move into another project…" on both pages: a dialog that picks one of the
+//! scope's git projects to merge it into, for a clone whose folder never recorded its
+//! remote (so it has no adopt notice).
 //!
 //! Old links to `/ui/projects#project-<id>` still land on the list's row, which links to the
 //! detail page (and app.js follows such a link there at once).
@@ -18,7 +21,7 @@ use serde::Deserialize;
 
 use super::SessionCtx;
 use super::admin::{AutonomyPanel, AutonomyView, PanelRow, StageBox, repo_url};
-use super::components::{ConfirmDialog, Nav, Shell};
+use super::components::{ConfirmDialog, Nav, PickerOptions, Shell};
 use super::signals::{FreshSecret, SignalPanel};
 use super::task_page::Stamp;
 use super::views::{Labels, UiError, UiResult, html};
@@ -60,6 +63,8 @@ pub struct ListRow {
     pub auto_start: bool,
     pub adopt_key: Option<String>,
     pub adopt_exists: bool,
+    /// "Move into another project…", on a local project when the scope has a git project.
+    pub move_into: Option<ConfirmDialog>,
     /// What the search box matches: name, key and machine, lowercased.
     pub search: String,
 }
@@ -178,6 +183,7 @@ pub async fn projects(
             auto_start: settings.get(Some(p.id)).auto_start_peer_requests(),
             adopt_exists: p.adopt_key.as_deref().is_some_and(|k| keys.contains(k)),
             adopt_key: p.adopt_key.clone(),
+            move_into: move_dialog(p, &all, &session.csrf),
             search,
         });
     }
@@ -194,6 +200,51 @@ pub async fn projects(
         q,
         webhooks,
     })
+}
+
+// ---------------------------------------------------------------- move
+
+/// "Move into another project…" for local project `p`: a dialog that picks one of `all`'s
+/// git projects (live, not local; `all` is this scope's) and posts it to
+/// `/ui/projects/{id}/move`. `None` for a git project, or when there is no git project to
+/// move into.
+pub fn move_dialog(p: &Project, all: &[Project], token: &str) -> Option<ConfirmDialog> {
+    p.local_host.as_ref()?;
+    let mut targets: Vec<&Project> = all
+        .iter()
+        .filter(|q| q.id != p.id && q.local_host.is_none() && !q.key.starts_with("merged/"))
+        .collect();
+    if targets.is_empty() {
+        return None;
+    }
+    targets.sort_by(|a, b| {
+        a.display_name
+            .cmp(&b.display_name)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    let options = targets.into_iter().fold(
+        PickerOptions::new().option("", "Choose a project", true),
+        |o, q| o.option(q.id, format!("{} ({})", q.display_name, q.key), false),
+    );
+    let id = p.id;
+    Some(
+        ConfirmDialog::new(
+            format!("move-{id}"),
+            "Move into another project…",
+            format!("Move {} into another project", p.display_name),
+            format!(
+                "Its tasks, messages, history, agents and their sessions, settings and \
+                 delivery move into the project you choose, which keeps its own name and \
+                 key. {} ({}) is then removed; its key and folder lead to that project.",
+                p.display_name, p.key
+            ),
+            format!("/ui/projects/{id}/move"),
+            "Move project",
+            token,
+        )
+        .choice("target", "Move into", options)
+        .reload(),
+    )
 }
 
 // ---------------------------------------------------------------- detail
@@ -236,6 +287,8 @@ struct ProjectDetailPage {
     /// This project's scope on the Settings page.
     settings_href: String,
     rename: ConfirmDialog,
+    /// "Move into another project…" (a local project only).
+    move_into: Option<ConfirmDialog>,
     rotate: Option<ConfirmDialog>,
     delete: Option<ConfirmDialog>,
     /// "GitHub token expires 2026-12-31" and whether that is within 7 days.
@@ -322,6 +375,7 @@ pub async fn render_detail(
         &p.display_name,
         DISPLAY_NAME_MAX,
     );
+    let move_into = move_dialog(p, &all, &token);
     let has_hook = signals.webhook.enabled && signals.webhook.status.is_some();
     let rotate = has_hook.then(|| {
         ConfirmDialog::new(
@@ -388,6 +442,7 @@ pub async fn render_detail(
         overrides,
         settings_href: format!("/ui/settings?scope={}", p.id),
         rename,
+        move_into,
         rotate,
         delete,
         token_expiry,

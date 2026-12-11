@@ -366,6 +366,16 @@ impl Store for PausingStore {
         self.inner.adopt_project(id, display_name, now).await
     }
 
+    async fn move_project(
+        &self,
+        id: ProjectId,
+        target: ProjectId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Project> {
+        self.before("move_project").await;
+        self.inner.move_project(id, target, now).await
+    }
+
     async fn upsert_agent(
         &self,
         project: Option<ProjectId>,

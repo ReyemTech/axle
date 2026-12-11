@@ -28,6 +28,63 @@ macro_rules! project_cols {
     };
 }
 
+/// What `adopt_project` and `move_project` read of the local project they move.
+struct LocalRow {
+    key: String,
+    host: Option<String>,
+    folder: Option<String>,
+}
+
+impl LocalRow {
+    fn from(row: &SqliteRow) -> StoreResult<Self> {
+        Ok(Self {
+            key: row.try_get("key")?,
+            host: row.try_get("local_host")?,
+            folder: row.try_get("local_folder")?,
+        })
+    }
+}
+
+/// Records that local project `local`'s key and folder now lead to `to` (id text), so old
+/// references and the folder's next session resolve there.
+async fn record_local_alias(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    local: &LocalRow,
+    to: &str,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO project_aliases (scope_id, id, key, project_id, local_host,
+                                      local_folder, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )
+    .bind(in_scope)
+    .bind(ProjectId::new().to_string())
+    .bind(&local.key)
+    .bind(to)
+    .bind(&local.host)
+    .bind(&local.folder)
+    .bind(ts::enc(now))
+    .execute(&mut *c)
+    .await?;
+    Ok(())
+}
+
+/// The merge both an adoption onto an existing project and a manual move make: the local
+/// project `src`'s key and folder lead to `dst`, then `merge_project` folds it in.
+async fn fold_local(
+    c: &mut SqliteConnection,
+    in_scope: &str,
+    src: &str,
+    local: &LocalRow,
+    dst: &str,
+    now: OffsetDateTime,
+) -> StoreResult<()> {
+    record_local_alias(&mut *c, in_scope, local, dst, now).await?;
+    merge_project(c, in_scope, src, dst, now).await
+}
+
 /// Moves everything of project `src` into `dst` (both ids as text) and leaves `src` as a
 /// redirect row (`merged_into`, key `merged/<id>`). An agent of `src` whose host and harness
 /// `dst` already has is folded into that agent; the others move with their cursors.
@@ -583,9 +640,7 @@ impl SqliteStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::NotFound("project"))?;
-        let old_key: String = row.try_get("key")?;
-        let host: String = row.try_get("local_host")?;
-        let folder: String = row.try_get("local_folder")?;
+        let local = LocalRow::from(&row)?;
         let new_key: String = row.try_get("adopt_key")?;
         let target: Option<String> = sqlx::query_scalar(
             "SELECT id FROM projects WHERE scope_id = ?1 AND key = ?2 AND merged_into IS NULL
@@ -596,22 +651,8 @@ impl SqliteStore {
         .bind(&src)
         .fetch_optional(&mut *tx)
         .await?;
-        let dst = target.clone().unwrap_or_else(|| src.clone());
-        sqlx::query(
-            "INSERT INTO project_aliases (scope_id, id, key, project_id, local_host,
-                                          local_folder, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )
-        .bind(in_scope)
-        .bind(ProjectId::new().to_string())
-        .bind(&old_key)
-        .bind(&dst)
-        .bind(&host)
-        .bind(&folder)
-        .bind(ts::enc(now))
-        .execute(&mut *tx)
-        .await?;
         let Some(dst) = target else {
+            record_local_alias(&mut tx, in_scope, &local, &src, now).await?;
             sqlx::query(
                 "UPDATE projects SET key = ?2, display_name = ?3, local_host = NULL,
                         local_folder = NULL, adopt_key = NULL
@@ -630,13 +671,56 @@ impl SqliteStore {
                 .ok_or(StoreError::NotFound("project"))?;
             return Ok(Adoption::Renamed(p));
         };
-        merge_project(&mut tx, in_scope, &src, &dst, now).await?;
+        fold_local(&mut tx, in_scope, &src, &local, &dst, now).await?;
         tx.commit().await?;
         let p = self
             .get_project(uuid_of(&dst)?)
             .await?
             .ok_or(StoreError::NotFound("project"))?;
         Ok(Adoption::Merged(p))
+    }
+
+    pub(super) async fn move_project(
+        &self,
+        id: ProjectId,
+        target: ProjectId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Project> {
+        let in_scope = self.db.scope();
+        let src = id.to_string();
+        let dst = target.to_string();
+        // The write transaction holds the database's write lock, so both guards and the
+        // fold see one state: of two racing moves (or a move and an adoption), the second
+        // finds the source already retired.
+        let mut tx = self.db.write().await?;
+        let row = sqlx::query(
+            "SELECT key, local_host, local_folder FROM projects
+             WHERE scope_id = ?1 AND id = ?2 AND merged_into IS NULL AND local_host IS NOT NULL",
+        )
+        .bind(in_scope)
+        .bind(&src)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound("project"))?;
+        let local = LocalRow::from(&row)?;
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM projects
+              WHERE scope_id = ?1 AND id = ?2 AND id <> ?3 AND merged_into IS NULL
+                AND local_host IS NULL AND local_folder IS NULL)",
+        )
+        .bind(in_scope)
+        .bind(&dst)
+        .bind(&src)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !live {
+            return Err(StoreError::NotFound("target project"));
+        }
+        fold_local(&mut tx, in_scope, &src, &local, &dst, now).await?;
+        tx.commit().await?;
+        self.get_project(target)
+            .await?
+            .ok_or(StoreError::NotFound("target project"))
     }
 
     pub(super) async fn rename_project(

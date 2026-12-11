@@ -509,6 +509,21 @@ impl Store for MeteredStore {
         out
     }
 
+    async fn move_project(
+        &self,
+        id: ProjectId,
+        target: ProjectId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Project> {
+        // A merge carries the folded project's settings to the survivor.
+        let out = self
+            .timed("move_project", self.inner.move_project(id, target, now))
+            .await;
+        self.clear_settings();
+        self.clear_identity();
+        out
+    }
+
     async fn upsert_agent(
         &self,
         project: Option<ProjectId>,

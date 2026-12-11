@@ -32,6 +32,16 @@ impl PickerOptions {
         Self::default()
     }
 
+    /// No options (usable in a `static`).
+    pub const fn empty() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    /// Whether there are no options.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
     /// Adds an option outside any group.
     pub fn option(mut self, value: impl ToString, label: impl ToString, selected: bool) -> Self {
         self.items.push(PickerItem {

@@ -340,6 +340,15 @@ impl Store for PostgresStore {
         PostgresStore::adopt_project(self, id, display_name, now).await
     }
 
+    async fn move_project(
+        &self,
+        id: ProjectId,
+        target: ProjectId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Project> {
+        PostgresStore::move_project(self, id, target, now).await
+    }
+
     async fn rename_project(&self, id: ProjectId, display_name: &str) -> StoreResult<()> {
         PostgresStore::rename_project(self, id, display_name).await
     }

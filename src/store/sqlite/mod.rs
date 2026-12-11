@@ -326,6 +326,15 @@ impl Store for SqliteStore {
         SqliteStore::adopt_project(self, id, display_name, now).await
     }
 
+    async fn move_project(
+        &self,
+        id: ProjectId,
+        target: ProjectId,
+        now: OffsetDateTime,
+    ) -> StoreResult<Project> {
+        SqliteStore::move_project(self, id, target, now).await
+    }
+
     async fn rename_project(&self, id: ProjectId, display_name: &str) -> StoreResult<()> {
         SqliteStore::rename_project(self, id, display_name).await
     }

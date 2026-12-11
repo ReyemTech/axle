@@ -5,7 +5,7 @@
 {% block title %}Projects{% endblock %}
 {% block content %}
 {% call layout::page_head("Projects") %}
-  <p class="muted">Every project, whatever the scope, with its tasks by state, delivery and autonomy on one row. Open a project for its delivery stages, webhook, autonomy, wake-ups and overrides. A project's key comes from its git remote; a folder without one gets a local project, "local to" its machine, and once the folder has a remote you can move its tasks and history to it.</p>
+  <p class="muted">Every project, whatever the scope, with its tasks by state, delivery and autonomy on one row. Open a project for its delivery stages, webhook, autonomy, wake-ups and overrides. A project's key comes from its git remote; a folder without one gets a local project, "local to" its machine, and once the folder has a remote you can move its tasks and history to it. Move into another project… merges a local project into one of your git projects by hand.</p>
 {% endcall %}
 {% if let Some(w) = webhooks %}
 <section class="panel webhook-health" aria-labelledby="webhook-health-title" data-healthy="{{ w.healthy }}">
@@ -49,6 +49,7 @@
       {% if let Some(w) = p.no_writes %}<span class="project-fact source-health" data-source="github-writes">{% call ui::chip("stalled", "Review rounds not requested") %}{% endcall %} {{ w }}</span>{% endif %}
     </div>
     <a class="row-open" href="/ui/projects/{{ p.id }}">Open {{ p.name }}<span aria-hidden="true"> →</span></a>
+    {% if shell.csrf.is_some() %}{% if let Some(d) = p.move_into %}<div class="button-row project-move">{{ d }}</div>{% endif %}{% endif %}
     {% if let Some(remote) = p.adopt_key %}{% if let Some(token) = shell.csrf %}
     {% call project::adopt_notice(p, remote, token) %}{% endcall %}
     {% endif %}{% endif %}

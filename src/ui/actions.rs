@@ -1425,6 +1425,43 @@ pub async fn adopt_project(
 }
 
 #[derive(Deserialize)]
+pub struct MoveProjectForm {
+    /// The project to move into (its id).
+    #[serde(default)]
+    target: String,
+}
+
+/// `POST /ui/projects/{id}/move` (`csrf`, `target`): "Move into another project…" merges
+/// local project `id` into the git project `target` (see `IdentityService::move_into`),
+/// then shows the target's page.
+pub async fn move_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Form(form): Form<MoveProjectForm>,
+) -> UiResult<Response> {
+    let id: ProjectId = id
+        .parse()
+        .map_err(|_| UiError::NotFound("No such project."))?;
+    let target: ProjectId = form
+        .target
+        .trim()
+        .parse()
+        .map_err(|_| UiError::Invalid("Choose a project to move into.".into()))?;
+    match state.move_project(id, target).await {
+        Ok(into) => Ok(see_other(&format!("/ui/projects/{}", into.id))),
+        Err(StoreError::NotFound("target project")) => Err(UiError::Invalid(
+            "Choose another git project to move into: that one is local, gone, or this project \
+             itself."
+                .into(),
+        )),
+        Err(StoreError::NotFound(_)) => Err(UiError::NotFound(
+            "Only a local project can be moved, and this one is not (or it was moved already).",
+        )),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Deserialize)]
 pub struct RenameHostForm {
     #[serde(default)]
     host: String,

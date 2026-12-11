@@ -985,3 +985,143 @@ store_matrix!(
         assert_eq!(unread, mail.len() as u64, "{mail:?}");
     }
 );
+
+store_matrix!(
+    move_merges_a_local_project_without_a_remote,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let remote = env.session(GIT, Some(OTHER_FOLDER), "laptop").await;
+        let target = remote.project.clone().unwrap();
+        env.task(&remote, "existing").await;
+        // A clone whose folder never recorded its remote: no adopt key, so no adopt notice.
+        let session = SessionId::new();
+        let a = env.session_as(LOCAL, Some(FOLDER), "mac", session).await;
+        let local = a.project.clone().unwrap();
+        assert_eq!(local.adopt_key, None);
+        let task = env.task(&a, "local work").await;
+        env.broadcast(&a, "local note").await;
+        let history = env.store.task_events(task.id).await.unwrap().len();
+        assert!(history > 0);
+
+        let into = IdentityService::move_into(&*env.store, &*env.clock, local.id, target.id)
+            .await
+            .unwrap();
+        assert_eq!(into.id, target.id);
+        assert_eq!(into.key, GIT, "the target keeps its key");
+        assert_eq!(into.display_name, target.display_name, "and its name");
+        assert_eq!(
+            env.task_titles(target.id).await,
+            vec!["existing", "local work"]
+        );
+        assert_eq!(
+            env.store.task_events(task.id).await.unwrap().len(),
+            history,
+            "the task's history moves with it"
+        );
+        let notes = env
+            .store
+            .list_messages(Some(target.id), None, 50)
+            .await
+            .unwrap();
+        assert!(notes.iter().any(|m| m.body == "local note"), "{notes:?}");
+        // The local agent moved, with its session.
+        let moved = env.store.get_agent(a.agent.id).await.unwrap().unwrap();
+        assert_eq!(moved.project_id, Some(target.id));
+
+        // The old id, key and folder resolve to the target (the alias); the local project
+        // is gone from listings.
+        assert_eq!(
+            env.store.get_project(local.id).await.unwrap().unwrap().id,
+            target.id
+        );
+        let keys: Vec<String> = env
+            .store
+            .list_projects()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.key)
+            .collect();
+        assert_eq!(keys, vec![GIT.to_string()]);
+        let old = env.session_as(LOCAL, Some(FOLDER), "mac", session).await;
+        assert_eq!(old.project.unwrap().id, target.id);
+        assert_eq!(old.agent.id, a.agent.id);
+        assert_eq!(old.session.id, session);
+        let plain = env.session(LOCAL, None, "mac").await;
+        assert_eq!(plain.project.unwrap().id, target.id);
+
+        // A second move has nothing to move.
+        assert!(matches!(
+            env.store
+                .move_project(local.id, target.id, env.clock.now())
+                .await,
+            Err(StoreError::NotFound("project"))
+        ));
+        assert!(matches!(
+            IdentityService::move_into(&*env.store, &*env.clock, local.id, target.id).await,
+            Err(StoreError::NotFound("project"))
+        ));
+        assert_eq!(
+            env.task_titles(target.id).await,
+            vec!["existing", "local work"]
+        );
+    }
+);
+
+store_matrix!(
+    move_refuses_what_is_not_a_local_to_git_move,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let now = env.clock.now();
+        let git = env.session(GIT, Some(OTHER_FOLDER), "laptop").await;
+        let git = git.project.unwrap();
+        let other = env
+            .session("github.com/acme/other", None, "laptop")
+            .await
+            .project
+            .unwrap();
+        let a = env.session(LOCAL, Some(FOLDER), "mac").await;
+        let local = a.project.clone().unwrap();
+        let b = env
+            .session("local/mac/scratch", Some(OTHER_FOLDER), "mac")
+            .await;
+        let local2 = b.project.unwrap();
+        env.task(&a, "stays").await;
+
+        // A git project is not moved by hand, into anything.
+        assert!(matches!(
+            env.store.move_project(git.id, other.id, now).await,
+            Err(StoreError::NotFound("project"))
+        ));
+        assert!(matches!(
+            IdentityService::move_into(&*env.store, &*env.clock, git.id, other.id).await,
+            Err(StoreError::NotFound("project"))
+        ));
+        // Not into itself, an unknown project or another local project.
+        for target in [local.id, axle::domain::ProjectId::new(), local2.id] {
+            assert!(
+                matches!(
+                    env.store.move_project(local.id, target, now).await,
+                    Err(StoreError::NotFound("target project"))
+                ),
+                "{target}"
+            );
+        }
+        assert!(matches!(
+            IdentityService::move_into(&*env.store, &*env.clock, local.id, local.id).await,
+            Err(StoreError::NotFound("target project"))
+        ));
+        // Nothing moved.
+        assert_eq!(env.task_titles(local.id).await, vec!["stays"]);
+        let mut keys: Vec<String> = env
+            .store
+            .list_projects()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.key)
+            .collect();
+        keys.sort();
+        assert_eq!(keys.len(), 4, "{keys:?}");
+    }
+);
