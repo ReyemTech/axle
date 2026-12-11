@@ -6,6 +6,6 @@
   <form method="post" action="{{ action }}" class="button-row">
     {% call ui::csrf(token) %}{% endcall %}
     <button type="submit"{% if danger %} class="danger"{% endif %}>{{ verb }}</button>
-    <button type="button" class="secondary" data-dialog-close>Cancel</button>
+    <button type="button" class="secondary" data-dialog-close>Close</button>
   </form>
 </dialog>

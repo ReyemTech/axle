@@ -212,6 +212,11 @@ async fn the_page_lists_every_key_with_its_source() {
     // The scope is the shared project picker: your defaults (value "") or one project.
     let scopes = page.texts("select#settings-scope[name=scope] option");
     assert_eq!(scopes, vec!["Your defaults", "acme/platform-infra"]);
+    // It switches the scope on change; the Show button is the no-script fallback.
+    assert_eq!(
+        page.texts("select#settings-scope[data-autosubmit]").len(),
+        1
+    );
     assert_eq!(
         page.texts("select#settings-scope option[selected]"),
         vec!["Your defaults"]

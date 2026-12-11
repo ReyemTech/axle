@@ -150,7 +150,9 @@ pub async fn settings_page(
     });
     let current = project.as_ref().map(|p| p.id);
     let scope_picker = all.iter().fold(
-        ProjectPicker::new("settings-scope", "scope", "Editing").with_all("Your defaults"),
+        ProjectPicker::new("settings-scope", "scope", "Editing")
+            .with_all("Your defaults")
+            .autosubmit(),
         |picker, p| picker.option(p.id, Some(&p.key), &p.display_name, current == Some(p.id)),
     );
     let effective = settings::effective(&*state.store, current).await?;
