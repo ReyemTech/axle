@@ -8,5 +8,10 @@
     "version": "2.2.3",
     "vendoredVersion": "2.2.3",
     "sha256": "83eca6fa0611fe2b0bf1700b424b88b5eced38ef448ef9760a2ea08fbc875611"
+  },
+  "htmx-ext-preload": {
+    "version": "2.1.2",
+    "vendoredVersion": "2.1.2",
+    "sha256": "7504ccd4c10e44b0aed3d62f30156e8a0abc7b9f18f3980f0fad58b465563466"
   }
 }

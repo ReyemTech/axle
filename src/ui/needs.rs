@@ -1932,10 +1932,57 @@ fn autonomy_stop(
 #[derive(Template)]
 #[template(path = "_needs_you.html")]
 pub(super) struct NeedsFragment {
-    pub(super) csrf: Option<String>,
     pub(super) needs: Needs,
-    /// Where the decision forms send the human back to.
-    pub(super) back: &'static str,
+}
+
+impl NeedsFragment {
+    /// The strip's summary as every tab receives it: counts only, the same for every viewer
+    /// (the rows, with their forms and token, load per viewer when it opens).
+    pub(super) fn summary(needs: Needs) -> Self {
+        Self { needs }
+    }
+}
+
+/// The strip's rows, loaded when it opens.
+#[derive(Template)]
+#[template(path = "_needs_rows.html")]
+struct NeedsRows {
+    csrf: Option<String>,
+    needs: Needs,
+    back: &'static str,
+}
+
+/// The page the strip is on, from htmx's `HX-Current-URL`: its forms send the human back
+/// there (the overview or the board, the default).
+fn strip_back(headers: &axum::http::HeaderMap) -> &'static str {
+    let url = headers
+        .get("hx-current-url")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let path = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    if path == "/ui/" || path == "/ui" {
+        "/ui/"
+    } else {
+        "/ui/board"
+    }
+}
+
+/// `GET /ui/needs-you/rows`: the strip's rows, when it is first opened.
+pub async fn needs_rows(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    headers: axum::http::HeaderMap,
+) -> UiResult<Response> {
+    let mut labels = Labels::load(&*state.store).await?;
+    let needs = Needs::load(&state, &mut labels).await?;
+    html(&NeedsRows {
+        csrf: Some(session.csrf),
+        needs,
+        back: strip_back(&headers),
+    })
 }
 
 /// The full page's cards, grouped by kind: `/ui/needs`, and its live re-fetch.
@@ -1964,9 +2011,8 @@ pub struct NeedsQuery {
     pub back: Option<String>,
 }
 
-/// The region on its own, for the live re-fetch: the strip for the board (`back=/ui/board`,
-/// the default) and the overview (`back=/ui/`), the grouped cards for the full page
-/// (`back=/ui/needs`).
+/// The region on its own, for a re-fetch: the strip's summary (the default; its rows come
+/// from `/ui/needs-you/rows`), or the grouped cards for the full page (`back=/ui/needs`).
 pub async fn needs_fragment(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
@@ -1981,16 +2027,8 @@ pub async fn needs_fragment(
             needs,
             back: NEEDS_PAGE,
         }),
-        Some("/ui/") => html(&NeedsFragment {
-            csrf,
-            needs,
-            back: "/ui/",
-        }),
-        _ => html(&NeedsFragment {
-            csrf,
-            needs,
-            back: "/ui/board",
-        }),
+        // The strip: its summary only; the rows load when it opens.
+        _ => html(&NeedsFragment { needs }),
     }
 }
 
@@ -2002,9 +2040,14 @@ pub async fn needs_page(
 ) -> UiResult<Response> {
     let mut labels = Labels::load(&*state.store).await?;
     let needs = Needs::load(&state, &mut labels).await?;
-    let pulse = super::views::pulse_with(&state, &mut labels, needs.len()).await?;
+    let shell = if session.partial {
+        Shell::content_only(&session, Nav::Needs)
+    } else {
+        let pulse = super::views::pulse_with(&state, &mut labels, needs.len()).await?;
+        Shell::with_pulse(&session, Nav::Needs, pulse)
+    };
     html(&NeedsPage {
-        shell: Shell::with_pulse(&session, Nav::Needs, pulse),
+        shell,
         needs,
         back: NEEDS_PAGE,
     })

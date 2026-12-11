@@ -12,7 +12,7 @@ async fn new_task_form_has_lead_also_and_plan_first() {
         infra.agent.project_id.unwrap(),
         web_app.agent.project_id.unwrap(),
     );
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     assert!(board.text().contains("Lead project"));
     assert!(board.text().contains("Also involves"));
     assert_eq!(select_texts(&board, "input[name=also]").len(), 2);
@@ -253,13 +253,13 @@ async fn needs_you_cards_match_the_count() {
     let infra = app.agent(INFRA, "mac", "claude-code").await;
 
     // Nothing waiting: the strip is hidden and the count is zero.
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     assert_eq!(select_texts(&board, "#needs-you[hidden]").len(), 1);
-    // It re-fetches itself on every live event, like the overview.
+    // Its summary is pushed on the live stream, computed once for every tab.
     assert_eq!(
         select_texts(
             &board,
-            "#needs-you[hx-trigger*='sse:overview'][hx-get^='/ui/needs-you']"
+            "#needs-you[sse-swap='needs-strip'][hx-get^='/ui/needs-you']"
         )
         .len(),
         1
@@ -313,7 +313,7 @@ async fn needs_you_cards_match_the_count() {
     app.clock.advance(time::Duration::minutes(12));
 
     for path in ["/ui/board", "/ui/"] {
-        let page = app.get(path, Some(&cookie)).await;
+        let page = with_rows(&app, path, &cookie).await;
         assert_eq!(select_texts(&page, "#needs-you[hidden]").len(), 0, "{path}");
         let whats = select_texts(&page, "#needs-you .need-what");
         assert_eq!(whats.len(), 3, "{path}: {whats:?} {}", page.text());
@@ -334,14 +334,14 @@ async fn needs_you_cards_match_the_count() {
         assert_eq!(page.html().select(&link).count(), 1);
     }
     // The board's Claimed column shows the planning task with its plan state in words.
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     assert_eq!(
         select_texts(&board, ".column[data-status=claimed] .card .status"),
         ["plan awaiting you"]
     );
-    // The fragment (live re-fetch) is the same strip; approving inline returns to the board.
-    let fragment = app.get("/ui/needs-you?back=/ui/board", Some(&cookie)).await;
-    assert_eq!(select_texts(&fragment, ".need-row").len(), 3);
+    // The rows (loaded when the strip opens) are the same; approving inline returns to the
+    // board.
+    assert_eq!(select_texts(&board, ".need-row").len(), 3);
     let csrf = csrf_of(&board);
     let plan_id = input_value(&board, ".need-row input[name=plan]");
     let page = app
@@ -352,8 +352,8 @@ async fn needs_you_cards_match_the_count() {
         )
         .await;
     assert_eq!(page.location.as_deref(), Some("/ui/board#needs-you"));
-    let fragment = app.get("/ui/needs-you", Some(&cookie)).await;
-    assert_eq!(select_texts(&fragment, ".need-row").len(), 2);
+    let board = with_rows(&app, "/ui/board", &cookie).await;
+    assert_eq!(select_texts(&board, ".need-row").len(), 2);
     let pulse = app.get("/ui/pulse", Some(&cookie)).await;
     assert_eq!(select_texts(&pulse, ".pulse-item")[2], "2 need you");
 }
@@ -439,7 +439,7 @@ async fn needs_you_shows_every_review_and_peeks_without_delivering() {
         .unwrap();
     // A review of an agent's task waits its grace period (`needs_you.escalate_after_hours`).
     app.clock.advance(time::Duration::hours(6));
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     assert_eq!(
         select_texts(&board, "#needs-you .card-title"),
         ["Agent-made work", "Prod is down"]
@@ -583,7 +583,7 @@ async fn live_refreshes_keep_drafts_and_leases_fresh() {
     let cookie = app.login().await;
     let infra = app.agent(INFRA, "mac", "claude-code").await;
     let task = submitted_plan(&app, &infra, "Gated work").await;
-    let board = app.get("/ui/board", Some(&cookie)).await;
+    let board = with_rows(&app, "/ui/board", &cookie).await;
     // Leases renewed by heartbeat publish nothing, so lease and presence views re-render on
     // a timer as well as on events.
     assert_eq!(

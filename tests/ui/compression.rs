@@ -113,11 +113,14 @@ async fn pages_link_hashed_immutable_assets() {
     let cookie = app.login().await;
     let page = app.get("/ui/", Some(&cookie)).await;
     let urls = asset_urls(&page);
-    assert_eq!(urls.len(), 4, "{urls:?}");
-    for (url, plain) in urls
-        .iter()
-        .zip(["app.css", "htmx.min.js", "htmx-ext-sse.js", "app.js"])
-    {
+    assert_eq!(urls.len(), 5, "{urls:?}");
+    for (url, plain) in urls.iter().zip([
+        "app.css",
+        "htmx.min.js",
+        "htmx-ext-sse.js",
+        "htmx-ext-preload.js",
+        "app.js",
+    ]) {
         assert_eq!(*url, axle::ui::assets::url(plain));
         let (stem, ext) = plain.rsplit_once('.').unwrap();
         let hash = url
@@ -170,7 +173,14 @@ async fn pages_link_hashed_immutable_assets() {
     // The error page renders through the one shell, so it links every shell asset, hashed.
     assert_eq!(
         asset_urls(&missing),
-        ["app.css", "htmx.min.js", "htmx-ext-sse.js", "app.js"].map(axle::ui::assets::url),
+        [
+            "app.css",
+            "htmx.min.js",
+            "htmx-ext-sse.js",
+            "htmx-ext-preload.js",
+            "app.js"
+        ]
+        .map(axle::ui::assets::url),
         "{}",
         missing.body
     );

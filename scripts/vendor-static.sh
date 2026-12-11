@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Refresh vendored htmx from npm, or check the current files offline.
+# Refresh vendored htmx and its extensions from npm, or check the current files offline.
 set -euo pipefail
 
 check=false
@@ -66,6 +66,7 @@ vendor_asset() {
 
 vendor_asset htmx.org dist/htmx.min.js htmx.min.js
 vendor_asset htmx-ext-sse dist/sse.js htmx-ext-sse.js
+vendor_asset htmx-ext-preload dist/preload.js htmx-ext-preload.js
 
 if [[ $check == false ]]; then
   mv -- "$stage/htmx.min.js" "$stage/htmx-ext-sse.js" static/

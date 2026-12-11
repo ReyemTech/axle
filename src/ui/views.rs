@@ -1269,8 +1269,8 @@ struct BoardPage {
     /// The columns re-fetch URL, with the board's filters.
     columns_href: String,
     columns: Vec<ColumnView>,
-    needs: Needs,
-    back: &'static str,
+    /// The Needs you strip; `None` on a boosted navigation, where it loads itself.
+    needs: Option<Needs>,
     /// Where the Done column's Ack forms return to: the board, with its project filter.
     ack_back: String,
     /// The viewer's card density, and the links that switch it.
@@ -2154,10 +2154,17 @@ pub async fn board(
         ProjectPicker::new("new-project", "project", "Lead project").required(),
         &projects,
     );
-    let needs = Needs::load(&state, &mut labels).await?;
-    let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
+    // A boosted navigation shows the page without waiting for Needs you: the strip loads
+    // itself next (and the top bar it would count for is kept).
+    let (shell, needs) = if session.partial {
+        (Shell::content_only(&session, Nav::Board), None)
+    } else {
+        let needs = Needs::load(&state, &mut labels).await?;
+        let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
+        (Shell::with_pulse(&session, Nav::Board, pulse), Some(needs))
+    };
     html(&BoardPage {
-        shell: Shell::with_pulse(&session, Nav::Board, pulse),
+        shell,
         project_picker,
         project_switcher_oob: false,
         projects,
@@ -2168,7 +2175,6 @@ pub async fn board(
         columns_href: with_query("/ui/board/columns", scope, &[]),
         columns,
         needs,
-        back: "/ui/board",
         ack_back: board_href(scope, &[]),
         compact,
         detailed_href: density_href("detailed"),
@@ -2297,8 +2303,8 @@ struct OverviewPage {
     shell: Shell,
     counters: Counters,
     agents: Vec<AgentCard>,
-    needs: Needs,
-    back: &'static str,
+    /// The Needs you strip; `None` on a boosted navigation, where it loads itself.
+    needs: Option<Needs>,
 }
 
 #[derive(Template)]
@@ -2494,14 +2500,23 @@ pub async fn overview(
 ) -> UiResult<Response> {
     let (counters, agents) = overview_data(&state).await?;
     let mut labels = Labels::load(&*state.store).await?;
-    let needs = Needs::load(&state, &mut labels).await?;
-    let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
+    // A boosted navigation shows the page without waiting for Needs you: the strip loads
+    // itself next (and the top bar it would count for is kept).
+    let (shell, needs) = if session.partial {
+        (Shell::content_only(&session, Nav::Overview), None)
+    } else {
+        let needs = Needs::load(&state, &mut labels).await?;
+        let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
+        (
+            Shell::with_pulse(&session, Nav::Overview, pulse),
+            Some(needs),
+        )
+    };
     html(&OverviewPage {
-        shell: Shell::with_pulse(&session, Nav::Overview, pulse),
+        shell,
         counters,
         agents,
         needs,
-        back: "/ui/",
     })
 }
 
@@ -2578,9 +2593,9 @@ pub(super) async fn pulse_with(
 /// of band (`oob`), so the tab follows the same refresh.
 #[derive(Template)]
 #[template(path = "_pulse_live.html")]
-struct PulseFragment {
-    p: Pulse,
-    oob: bool,
+pub(super) struct PulseFragment {
+    pub(super) p: Pulse,
+    pub(super) oob: bool,
 }
 
 pub async fn pulse(State(state): State<AppState>) -> UiResult<Response> {

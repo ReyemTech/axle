@@ -30,6 +30,7 @@ mod process_metrics;
 pub mod settings;
 pub mod signals;
 pub mod task_page;
+pub mod transport;
 pub mod usage;
 pub mod views;
 
@@ -78,6 +79,8 @@ pub struct UiState {
     cookie: String,
     /// The one-shot cookie that shows `SESSION_REFRESHED` on the next page.
     notice_cookie: String,
+    /// The top bar's counts, computed once per burst of events for every open tab.
+    pub(crate) pulse: transport::PulseHub,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +98,8 @@ pub struct SessionCtx {
     pub logout: bool,
     /// A one-line notice for the top of the page (after a session refresh).
     pub notice: Option<&'static str>,
+    /// A boosted navigation: the page renders only its content (`transport`).
+    pub partial: bool,
 }
 
 /// The session cookie name for a server bound to `bind` and reached at `public_url`:
@@ -115,6 +120,7 @@ impl UiState {
             login_limit: RateLimiter::per_minute(LOGIN_PER_MINUTE),
             notice_cookie: format!("{cookie}_notice"),
             cookie,
+            pulse: transport::PulseHub::default(),
         }
     }
 
@@ -134,6 +140,7 @@ impl UiState {
             csrf: random_hex(),
             logout: true,
             notice: None,
+            partial: false,
         };
         let mut sessions = self.sessions();
         sessions.retain(|_, s| s.expires_at > now);
@@ -156,6 +163,7 @@ impl UiState {
                 csrf: s.csrf.clone(),
                 logout: true,
                 notice: None,
+                partial: false,
             }),
             Some(_) => {
                 sessions.remove(id);
@@ -257,6 +265,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
             post(actions::remove_related),
         )
         .route("/ui/needs-you", get(needs::needs_fragment))
+        .route("/ui/needs-you/rows", get(needs::needs_rows))
         .route("/ui/needs", get(needs::needs_page))
         .route("/ui/needs/hide", post(actions::needs_hide))
         .route("/ui/needs/unhide", post(actions::needs_unhide))
@@ -433,6 +442,8 @@ async fn require_session(State(state): State<AppState>, req: Request, next: Next
         return to_login(req.headers(), req.uri().path());
     };
     session.logout = !open;
+    session.partial = transport::wants_content_only(req.headers(), req.method());
+    let boost = transport::BoostFlags::of(req.headers(), req.method());
     let mut req = req;
     let mut clear_notice = None;
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
@@ -455,9 +466,17 @@ async fn require_session(State(state): State<AppState>, req: Request, next: Next
         clear_notice = Some(ui_cookie(&state, &state.ui.notice_cookie, "", 0));
     }
     req.extensions_mut().insert(session);
+    // An htmx request that started a fresh session (an expired one, a restart): the page's
+    // CSRF token belongs to the old session, so its next POST would be refused. Reload it.
+    let renewed_under_htmx = new_cookie.is_some() && req.headers().contains_key("hx-request");
     let mut res = next.run(req).await;
     for cookie in [new_cookie, clear_notice].into_iter().flatten() {
         res.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    transport::finish_boosted(&mut res, boost);
+    if renewed_under_htmx {
+        res.headers_mut()
+            .insert("hx-refresh", HeaderValue::from_static("true"));
     }
     res
 }
@@ -675,37 +694,52 @@ async fn live(
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     // Subscribe before responding, so nothing published after this request is missed.
     let rx = state.bus.subscribe();
+    // The top bar's pushes, computed once for every tab; the latest goes out first.
+    let (pulse_rx, latest) = state.ui.pulse.subscribe(&state);
     let shutdown = state.shutdown.clone();
     let mut recheck = tokio::time::interval(LIVE_SESSION_RECHECK);
     recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Counted while the stream lives: dropped when it ends or the page goes away.
     let counted = state.metrics.sse_subscriber(crate::metrics::SseStream::Ui);
-    let init = (rx, recheck, state, session.id, counted);
-    let stream =
-        futures_util::stream::unfold(init, move |(mut rx, mut recheck, state, id, counted)| {
-            let shutdown = shutdown.clone();
-            async move {
-                loop {
-                    let received = tokio::select! {
-                        received = rx.recv() => received,
-                        _ = recheck.tick() => {
-                            // Ends the stream once the session is gone.
-                            state.ui.get(&id, state.clock.now())?;
-                            continue;
-                        }
-                        () = shutdown.wait() => return None,
-                    };
-                    // Logged out or expired since the stream opened: send nothing more.
-                    state.ui.get(&id, state.clock.now())?;
-                    let frames = match received {
-                        Ok(event) => views::live_frames(&state, &event).await,
-                        Err(RecvError::Lagged(_)) => views::refresh_frames(),
-                        Err(RecvError::Closed) => return None,
-                    };
-                    return Some((frames, (rx, recheck, state, id, counted)));
+    let init = (rx, pulse_rx, recheck, state, session.id, counted);
+    let first: Vec<views::Frames> = latest.map(|p| (*p).clone()).into_iter().collect();
+    let stream = futures_util::stream::iter(first)
+        .chain(futures_util::stream::unfold(
+            init,
+            move |(mut rx, mut pulse_rx, mut recheck, state, id, counted)| {
+                let shutdown = shutdown.clone();
+                async move {
+                    loop {
+                        let received = tokio::select! {
+                            received = rx.recv() => received,
+                            changed = pulse_rx.changed() => {
+                                if changed.is_err() {
+                                    continue;
+                                }
+                                state.ui.get(&id, state.clock.now())?;
+                                let push = pulse_rx.borrow_and_update().clone();
+                                let frames = push.map(|p| (*p).clone()).unwrap_or_default();
+                                return Some((frames, (rx, pulse_rx, recheck, state, id, counted)));
+                            }
+                            _ = recheck.tick() => {
+                                // Ends the stream once the session is gone.
+                                state.ui.get(&id, state.clock.now())?;
+                                continue;
+                            }
+                            () = shutdown.wait() => return None,
+                        };
+                        // Logged out or expired since the stream opened: send nothing more.
+                        state.ui.get(&id, state.clock.now())?;
+                        let frames = match received {
+                            Ok(event) => views::live_frames(&state, &event).await,
+                            Err(RecvError::Lagged(_)) => views::refresh_frames(),
+                            Err(RecvError::Closed) => return None,
+                        };
+                        return Some((frames, (rx, pulse_rx, recheck, state, id, counted)));
+                    }
                 }
-            }
-        })
+            },
+        ))
         .flat_map(|frames| {
             futures_util::stream::iter(
                 frames

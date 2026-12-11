@@ -24,8 +24,9 @@ _need_card.html aspect 1
 _need_card.html chip 1
 _need_card.html confirm 4
 _needs_full.html aspect 2
-_needs_you.html aspect 2
-_needs_you.html chip 1
+_needs_rows.html aspect 1
+_needs_rows.html chip 1
+_needs_you.html aspect 1
 _overview_panel.html aspect 2
 _overview_panel.html chip 1
 _overview_panel.html confirm 2

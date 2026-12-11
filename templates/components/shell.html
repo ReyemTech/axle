@@ -1,38 +1,42 @@
-<!doctype html>
 {#- The one page layout (Shell, src/ui/components/shell.rs). Every page extends it and holds
     a `shell` field. Signed in: the top bar, the delivery banner, the notice and `content`,
     with the CSRF token bound as `token` for the page's forms. Signed out (`shell.csrf` is
-    None): the bare variant around `bare`. -#}
+    None): the bare variant around `bare`. A boosted navigation (`shell.partial`) renders
+    only `<title>` and `<main id="main">`: htmx swaps the main region and keeps the top bar
+    and the live stream (src/ui/transport.rs). -#}
 {% import "components/ui.html" as ui %}
+{% if !shell.partial %}<!doctype html>
 <html lang="en"{% if let Some(theme) = shell.theme() %} data-theme="{{ theme }}"{% endif %}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'>
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"historyCacheSize":0,"refreshOnHistoryMiss":false,"attributesToSettle":["class","width","height"]}'>
 {% if let Some(token) = shell.csrf %}<meta name="csrf-token" content="{{ token }}">{% endif %}
-<title>{% block title %}axle{% endblock %} · axle</title>
-<link rel="stylesheet" href="{{ crate::ui::assets::url("app.css") }}">
+{% endif %}<title>{% block title %}axle{% endblock %} · axle</title>
+{% if !shell.partial %}<link rel="stylesheet" href="{{ crate::ui::assets::url("app.css") }}">
 <script src="{{ crate::ui::assets::url("htmx.min.js") }}" defer></script>
 <script src="{{ crate::ui::assets::url("htmx-ext-sse.js") }}" defer></script>
+<script src="{{ crate::ui::assets::url("htmx-ext-preload.js") }}" defer></script>
 <script src="{{ crate::ui::assets::url("app.js") }}" defer></script>
 </head>
+{% endif %}
 {% if let Some(token) = shell.csrf %}
-<body hx-ext="sse" sse-connect="/ui/live">
+{% if !shell.partial %}<body hx-ext="sse, preload" sse-connect="/ui/live" hx-boost="true">
 {{ shell.topbar() }}
 <div id="delivery-banner" hx-get="/ui/delivery/banner" hx-trigger="load, sse:delivery-health, every 60s" hx-swap="innerHTML" aria-live="polite"></div>
-<main class="page">
+{% endif %}<main id="main" class="page" data-nav-current="{{ shell.nav_href() }}">
 {% if let Some(n) = shell.notice %}{% call ui::flash(n, "warn") %}{% endcall %}{% endif %}
 {% block content %}{% endblock %}
 </main>
-{% call ui::toasts() %}{% endcall %}
+{% if !shell.partial %}{% call ui::toasts() %}{% endcall %}
 <footer class="keys" aria-hidden="true"><kbd>j</kbd> <kbd>k</kbd> move <span class="sep"></span> <kbd>Enter</kbd> expand <span class="sep"></span> <kbd>/</kbd> filter</footer>
-</body>
+</body>{% endif %}
 {% else %}
 <body class="bare">
-<main class="page narrow">
+<main id="main" class="page narrow">
 {% block bare %}{% endblock %}
 </main>
 </body>
 {% endif %}
-</html>
+{% if !shell.partial %}</html>{% endif %}

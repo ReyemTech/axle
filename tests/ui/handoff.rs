@@ -27,7 +27,7 @@ async fn hand_off_button_on_live_rows() {
     let stale = app.agent(INFRA, "linux", "codex").await;
     app.clock.advance(time::Duration::minutes(5));
     let live = app.agent(INFRA, "mac", "claude-code").await;
-    let page = app.get("/ui/", Some(&cookie)).await;
+    let page = with_rows(&app, "/ui/", &cookie).await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     assert_eq!(
         actions(&page, &row_sel(&live)),
@@ -81,7 +81,7 @@ async fn hand_off_requests_human_trigger() {
     assert_eq!(h.trigger, HandoffTrigger::Human);
     assert_eq!(h.requested_by, HandoffBy::Human);
     // The row says where it stands, in words, and offers Cancel handoff.
-    let page = app.get("/ui/", Some(&cookie)).await;
+    let page = with_rows(&app, "/ui/", &cookie).await;
     assert_eq!(
         select_texts(&page, &format!("{} .agent-handoff", row_sel(&a))),
         ["Handoff: asked"]
@@ -148,7 +148,7 @@ async fn needs_you_handoff_ready_card() {
         .unwrap()
         .unwrap();
     // Not yet: the card shows once the reset is the human's.
-    let page = app.get("/ui/", Some(&cookie)).await;
+    let page = with_rows(&app, "/ui/", &cookie).await;
     assert!(select_texts(&page, "[data-need=\"handoff-ready\"]").is_empty());
     app.state
         .store
@@ -160,7 +160,7 @@ async fn needs_you_handoff_ready_card() {
         .await
         .unwrap()
         .unwrap();
-    let page = app.get("/ui/", Some(&cookie)).await;
+    let page = with_rows(&app, "/ui/", &cookie).await;
     assert_eq!(
         select_texts(&page, "[data-need=\"handoff-ready\"] .need-what"),
         ["Handoff ready"]
@@ -189,7 +189,7 @@ async fn needs_you_handoff_ready_card() {
         .await;
     assert_eq!(cancel.status, StatusCode::SEE_OTHER);
     assert_eq!(cancel.location.as_deref(), Some("/ui/#needs-you"));
-    let page = app.get("/ui/", Some(&cookie)).await;
+    let page = with_rows(&app, "/ui/", &cookie).await;
     assert!(select_texts(&page, "[data-need=\"handoff-ready\"]").is_empty());
 }
 
@@ -266,14 +266,14 @@ async fn context_chip_words() {
     let cookie = app.login().await;
     let a = app.agent(INFRA, "mac", "claude-code").await;
     context_at(&app, &a, 72.4).await;
-    let page = app.get("/ui/", Some(&cookie)).await;
+    let page = with_rows(&app, "/ui/", &cookie).await;
     let high = format!("{} .chip[data-chip=\"context-high\"]", row_sel(&a));
     assert_eq!(select_texts(&page, &high), ["Context 72% · high"]);
     let title = attr_of(&page, &high, "title");
     assert!(title[0].contains("Claude Code transcript"), "{title:?}");
     app.clock.advance(time::Duration::seconds(30));
     context_at(&app, &a, 41.0).await;
-    let page = app.get("/ui/", Some(&cookie)).await;
+    let page = with_rows(&app, "/ui/", &cookie).await;
     assert_eq!(
         select_texts(
             &page,
@@ -296,7 +296,7 @@ async fn handoff_chip_states() {
         .await
         .unwrap()
         .unwrap();
-    let page = app.get("/ui/", Some(&cookie)).await;
+    let page = with_rows(&app, "/ui/", &cookie).await;
     assert_eq!(
         select_texts(&page, &format!("{} .agent-handoff-why", row_sel(&a))),
         ["context 72%"]
@@ -309,7 +309,7 @@ async fn handoff_chip_states() {
         .unwrap()
         .unwrap()
         .0;
-    let page = app.get("/ui/", Some(&cookie)).await;
+    let page = with_rows(&app, "/ui/", &cookie).await;
     assert_eq!(
         select_texts(&page, &format!("{} .agent-handoff", row_sel(&a))),
         ["Handoff: saved"]
@@ -331,7 +331,7 @@ async fn handoff_chip_states() {
         },
     )
     .await;
-    let page = app.get("/ui/", Some(&cookie)).await;
+    let page = with_rows(&app, "/ui/", &cookie).await;
     assert_eq!(
         select_texts(&page, &format!("{} .agent-handoff", row_sel(&a))),
         ["Handoff: saved — clearing"]
@@ -353,7 +353,7 @@ async fn loaded_chip_and_card() {
         .await
         .unwrap()
         .unwrap();
-    let page = app.get("/ui/", Some(&cookie)).await;
+    let page = with_rows(&app, "/ui/", &cookie).await;
     assert_eq!(
         select_texts(&page, &format!("{} .agent-handoff", row_sel(&b))),
         ["Handoff: loaded"]
@@ -384,7 +384,7 @@ async fn loaded_chip_and_card() {
         .touch_tool_call(b.session.id, app.clock.now())
         .await
         .unwrap();
-    let page = app.get("/ui/", Some(&cookie)).await;
+    let page = with_rows(&app, "/ui/", &cookie).await;
     assert!(select_texts(&page, "[data-need=\"handoff-loaded\"]").is_empty());
 }
 
