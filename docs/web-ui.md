@@ -30,6 +30,8 @@ Every page, Engine and Metrics included, shares one bar. From left to right:
   (that project's cards and those about no project), the Board,
   History and Usage show that project from then on. A page whose address names a project
   (`?project=`) shows that one instead, so a link can still widen a view to All projects.
+  Home, Activity and Settings do not follow the scope yet; they are rebuilt in later
+  releases.
 - **Home** (the overview), **Needs you** with its count, **Board** and **Activity** (the
   inbox), then **More**, which holds **Insights** (Usage, Metrics, Engine, History) and
   **Admin** (Projects, Tokens, Settings, Approve a code) and **Log out**. When the page you are
