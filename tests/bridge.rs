@@ -313,6 +313,16 @@ fn a_clone_of_a_local_checkout_resolves_to_its_origin() {
         resolve_project(&second, &none, "mac").as_deref(),
         Some("github.com/reyemtech/iac")
     );
+    // A `file://` URL's path is percent-decoded: a checkout whose folder has a space.
+    let spaced = root.0.join("source repo");
+    clone(&checkout, &spaced);
+    set_origin(&spaced, "git@github.com:ReyemTech/iac.git");
+    let encoded = spaced.display().to_string().replace(' ', "%20");
+    set_origin(&second, &format!("file://{encoded}"));
+    assert_eq!(
+        resolve_project(&second, &none, "mac").as_deref(),
+        Some("github.com/reyemtech/iac")
+    );
     // `localhostfoo` is another host, not this machine.
     set_origin(
         &second,

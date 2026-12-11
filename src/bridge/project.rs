@@ -160,12 +160,20 @@ fn local_path(url: &str) -> Option<PathBuf> {
         if !scheme.eq_ignore_ascii_case("file") {
             return None;
         }
-        // Only an exact `localhost` authority is this machine (`file://localhostfoo/…` is not).
+        // Only an empty or an exact `localhost` authority is this machine
+        // (`file://localhostfoo/…` is not). The URL's path is percent-decoded
+        // (`file:///tmp/source%20repo` is `/tmp/source repo`), which `to_file_path` does.
         let rest = match rest.strip_prefix("localhost") {
             Some(path) if path.starts_with('/') => path,
             _ => rest,
         };
-        return rest.starts_with('/').then(|| PathBuf::from(rest));
+        if !rest.starts_with('/') {
+            return None;
+        }
+        return url::Url::parse(&format!("file://{rest}"))
+            .ok()?
+            .to_file_path()
+            .ok();
     }
     if url
         .split_once(':')
