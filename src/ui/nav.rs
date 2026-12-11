@@ -86,7 +86,10 @@ pub async fn set_scope(
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
+    // From the search page (the palette without script) there is no page to return to:
+    // go Home, now in the chosen scope.
     let back = super::same_origin_back(&headers, host)
+        .filter(|to| !to.starts_with("/ui/search"))
         .map(|to| with_project(&to, chosen))
         .unwrap_or_else(|| "/ui/".to_string());
     let mut res = Redirect::to(&back).into_response();

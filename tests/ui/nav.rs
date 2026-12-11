@@ -283,6 +283,17 @@ async fn the_palette_lists_pages_projects_and_resolves_a_short_id() {
     assert!(select_texts(&miss, "#palette-tasks ~ ul a").is_empty());
     assert!(miss.text().contains("No task with the id"));
 
+    // Choosing a scope on the search page goes Home rather than back to the search.
+    let (back, _) = post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", "")]),
+        "http://localhost/ui/search?q=web",
+    )
+    .await;
+    assert_eq!(back.location.as_deref(), Some("/ui/"));
+
     // Without JS, /ui/search is a page with the same results.
     let page = app.get("/ui/search?q=board", Some(&cookie)).await;
     assert_eq!(page.status, StatusCode::OK);
