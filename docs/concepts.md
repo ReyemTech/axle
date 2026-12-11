@@ -28,7 +28,11 @@ The bridge works out a session's project from its working directory, in this ord
 2. The nearest `.axl` file walking up from the working directory, a TOML file with
    `project = "<key>"`. `axl project pin <key>` writes one (see [CLI](cli.md#axl-project)).
 3. The git `origin` remote, normalised: lowercase, no user or port, no `.git` suffix. SSH,
-   `ssh://`, `https://` and `git://` forms of one repository give the same key.
+   `ssh://`, `https://` and `git://` forms of one repository give the same key. When
+   `origin` is a local path (absolute, relative, `~/…` or `file://`) to another git
+   repository, as in a clone of a local checkout or a worktree of such a clone, that
+   repository's `origin` is used instead, for up to three hops; a cycle, a path that is not
+   a repository, or a repository with no `origin` gives a local project.
 4. Otherwise, a **local project** for the folder (below).
 
 ```toml
@@ -52,6 +56,11 @@ name inside a repository, else the working directory's), each lowercased with ev
 characters other than letters, digits, `.`, `_` and `-` turned into one `-`, at most 64
 bytes. `~/Code/Axl SaaS` on `mac` is `local/mac/axl-saas`. The UI shows it as
 "axl-saas · local to mac" and links it nowhere.
+
+A clone of a local checkout is not a local project: it takes the checkout's own git key
+(above). Create task worktrees with `git worktree add` from the project's checkout rather
+than by cloning it, though; folders an older bridge put under `local/` offer
+**Move tasks and history to it** (below) the next time a session starts there.
 
 The bridge also sends a hash of the folder's absolute path (never the path itself), and the
 server finds local projects by host and hash, not by name. So subdirectories of one

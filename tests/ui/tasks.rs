@@ -690,6 +690,72 @@ async fn adopt_a_git_remote_from_the_projects_page() {
     assert_eq!(page.status, StatusCode::NOT_FOUND);
 }
 
+/// A worktree of a clone of a local checkout used to register as `local/<host>/<folder>`;
+/// once the bridge follows the clone to the checkout's origin, the same folder reports the
+/// git key, and the bogus local project offers to merge into the existing one.
+#[tokio::test]
+async fn a_local_project_from_a_clone_merges_into_the_existing_git_project() {
+    const FOLDER: &str = "00112233445566ff";
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+
+    let iac = app
+        .agent_in("github.com/reyemtech/iac", None, "macmini", "claude-code")
+        .await;
+    let iac_id = iac.agent.project_id.unwrap();
+    let bogus = app
+        .agent_in(
+            "local/macmini/iac-axl-fdf480ae-v2",
+            Some(FOLDER),
+            "macmini",
+            "codex",
+        )
+        .await;
+    app.task(&bogus, "rotate the cluster certs", None).await;
+    let id = bogus.agent.project_id.unwrap();
+    assert_ne!(id, iac_id);
+
+    // The next session there detects the git key for the same folder.
+    let again = app
+        .agent_in("github.com/reyemtech/iac", Some(FOLDER), "macmini", "codex")
+        .await;
+    assert_eq!(
+        again.agent.project_id,
+        Some(id),
+        "stays until the human moves it"
+    );
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    let sel = Selector::parse(&format!("#project-{id} .adopt")).unwrap();
+    let shown: String = page
+        .html()
+        .select(&sel)
+        .next()
+        .expect("banner on the local project")
+        .text()
+        .collect();
+    assert!(
+        shown.contains("github.com/reyemtech/iac")
+            && shown.contains("that project already exists; this one merges into it")
+            && shown.contains("Move tasks and history to it"),
+        "{shown}"
+    );
+
+    let page = app
+        .post_form(
+            &format!("/ui/projects/{id}/adopt"),
+            Some(&cookie),
+            &form(&csrf, &[]),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    let page = app.get("/ui/projects", Some(&cookie)).await.text();
+    assert!(!page.contains("iac-axl-fdf480ae-v2"), "{page}");
+    let board = app.get("/ui/board", Some(&cookie)).await.text();
+    assert!(board.contains("rotate the cluster certs"), "{board}");
+    assert!(board.contains("reyemtech/iac"), "{board}");
+}
+
 #[tokio::test]
 async fn rename_project_sanitises_display_name() {
     let app = app().await;

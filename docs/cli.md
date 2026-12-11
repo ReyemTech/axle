@@ -782,8 +782,8 @@ remote. An existing `.axl` keeps its other lines and comments; only `project` ch
 key must use letters, digits and `. _ : @ - /`, up to 200 bytes.
 
 `--show` prints the key a session started here would use and where it comes from:
-`AXL_PROJECT`, the `.axl` file (with its path), the git `origin` remote, or a local project
-for a folder with no remote. See [projects and identity](concepts.md#projects-and-identity).
+`AXL_PROJECT`, the `.axl` file (with its path), the git `origin` remote (for a clone of a
+local checkout, `clone of <path> → <key>`), or a local project for a folder with no remote. See [projects and identity](concepts.md#projects-and-identity).
 Neither form needs the server.
 
 Three more lines cover token usage: `usage` (`on`, or `off (AXL_USAGE=off)` /

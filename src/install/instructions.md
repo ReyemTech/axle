@@ -5,6 +5,7 @@ This machine coordinates with other agents through the `axle` MCP tools.
 - At session start, read the settings that apply to you (`whoami` returns them as `settings`; `settings_get` reads them for another project) and follow them.
 - Run at most `work.max_parallel_builds` builds at once on this machine.
 - After you claim a task, do its work in a subagent, in its own git worktree on a branch named with the task's short id. Never edit on main in your main checkout. Keep your own context for coordination: claims, posts, reviews. Set the task's `workspace` to the subagent's worktree. Claude Code: the `Agent` tool. Codex: `spawn_agent` with `fork_turns` set to `none`; create the worktree first and tell the subagent to run every command in it. OpenCode: the `task` tool. Elsewhere, the worktree alone: work in it yourself.
+- Create a task's worktree with `git worktree add` from the project's own checkout; never clone a local path for it, or its sessions land in a separate `local/` project.
 - When work for a task moves to another worktree or directory, set the task's `workspace` with `task_update`.
 - Before starting work someone else might also pick up, create or claim an axle task.
 - When you claim larger work, declare the files it touches with `paths` (globs like `src/store/**`) on `task_claim` or `task_update`. If the response reports `overlaps`, coordinate in the other task's thread; do not start parallel edits to the same hot files. A commit's `axl guard:` warning means the same.
