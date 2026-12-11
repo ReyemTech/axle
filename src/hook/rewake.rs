@@ -245,7 +245,9 @@ pub async fn run(
     home: Option<&Path>,
     env: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> (i32, Option<String>) {
-    if !hosts_rewake(env) {
+    if !hosts_rewake(env)
+        || crate::session_mode::off_by_env(env(crate::session_mode::SESSION_ENV).as_deref())
+    {
         return (0, None);
     }
     let input: StopInput = serde_json::from_str(stdin).unwrap_or_default();

@@ -123,6 +123,28 @@ request without that id uses the bridge's own session. See
 
 A session belongs to the token that registered it. Another token cannot use it.
 
+### One-shot runs and session pruning
+
+Some harness runs are not agent sessions: a `codex review` an agent starts before a push, or
+a `codex exec` script. Codex starts its MCP servers and hooks for these too, so without care
+each one would register a session that dies a minute later.
+
+- **`codex exec` and `codex review`** are detected from the Codex process's own arguments.
+  The bridge registers nothing at start, writes no session file and runs no wake; it
+  registers only if the run actually calls an Axle tool. The hooks print and send nothing,
+  so the review never sees the Axle rules or the mail of the agent that started it.
+- **`AXL_SESSION=off`** turns Axle off for any run (see
+  [configuration](configuration.md#bridge-and-hooks-axl-bridge-axl-hook)): the hooks stay
+  silent and the bridge answers every tool call with `axle session off`. The rules tell
+  agents to run local reviews as `AXL_SESSION=off codex review --base <base>`.
+- **The server prunes what is left.** Once an hour, a session that is dead (no heartbeat or
+  tool call for 6 hours) and empty (it never owned, created or acted on a task, never sent a
+  message, has no per-session mail, delegation, handoff, pending wake or pinned workspace)
+  is hidden from `agent_list`, the Overview and every other session list. A heartbeat or
+  tool call brings it back. A hidden session not heard from for 24 hours is deleted with
+  its bookkeeping (last tool, runtime, wake log); one with token usage records is kept
+  hidden instead, so usage history stays whole.
+
 A **machine** is a token: every enrollment mints one for the machine that asked. Two
 machines must not share a host name, or they become one agent with one inbox, claims and
 leases. Enrollment and login refuse a name another machine's token has used in the last 14

@@ -1398,6 +1398,24 @@ macro_rules! session_cols {
     };
 }
 
+/// The session aliased `s` is empty (`store::sessions`): nothing durable points at it. Shared
+/// by the session prune's hide and purge.
+macro_rules! empty_session {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM tasks t
+                      WHERE t.owner_session_id = s.id OR t.created_by_session_id = s.id)
+         AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.actor_session_id = s.id)
+         AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.from_session_id = s.id)
+         AND NOT EXISTS (SELECT 1 FROM message_recipients r
+                          WHERE r.recipient_session_id = s.id OR r.acked_by_session_id = s.id)
+         AND NOT EXISTS (SELECT 1 FROM delegations d WHERE d.session_id = s.id)
+         AND NOT EXISTS (SELECT 1 FROM session_handoffs h
+                          WHERE h.session_id = s.id OR h.to_session_id = s.id)
+         AND NOT EXISTS (SELECT 1 FROM pending_wakes p WHERE p.session_id = s.id)
+         AND NOT EXISTS (SELECT 1 FROM task_workspaces w WHERE w.pin_session = s.id)"
+    };
+}
+
 /// The guarded state change behind `Store::transition_task`, inside the caller's
 /// transaction (which commits it, also when the guard did not match).
 pub(super) async fn transition_in(

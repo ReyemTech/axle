@@ -3,7 +3,7 @@
 use time::OffsetDateTime;
 
 use crate::domain::{Agent, AgentId, ProjectId, Session, SessionId, TokenId};
-use crate::store::{StoreError, StoreResult};
+use crate::store::{SessionPrune, StoreError, StoreResult};
 
 use super::PostgresStore;
 use super::common::{agent_from, begin, live_project, session_from};
@@ -148,11 +148,13 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
-        let done = sqlx::query("UPDATE sessions SET last_heartbeat_at = $1 WHERE id = $2")
-            .bind(now)
-            .bind(id.as_uuid())
-            .execute(&mut *tx)
-            .await?;
+        let done = sqlx::query(
+            "UPDATE sessions SET last_heartbeat_at = $1, hidden_at = NULL WHERE id = $2",
+        )
+        .bind(now)
+        .bind(id.as_uuid())
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         if done.rows_affected() == 0 {
             return Err(StoreError::NotFound("session"));
@@ -167,7 +169,8 @@ impl PostgresStore {
     ) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
-            "UPDATE sessions SET last_tool_call_at = $1, last_heartbeat_at = $1 WHERE id = $2",
+            "UPDATE sessions SET last_tool_call_at = $1, last_heartbeat_at = $1, hidden_at = NULL
+             WHERE id = $2",
         )
         .bind(now)
         .bind(id.as_uuid())
@@ -220,6 +223,7 @@ impl PostgresStore {
                     a.harness AS a_harness, a.created_at AS a_created_at
              FROM sessions s JOIN agents a ON a.id = s.agent_id
              WHERE ($1::uuid IS NULL OR a.project_id = $1) AND a.merged_into IS NULL
+               AND s.hidden_at IS NULL
              ORDER BY s.started_at, s.id"
         );
         sqlx::query(sql)
@@ -229,5 +233,58 @@ impl PostgresStore {
             .iter()
             .map(|row| Ok((agent_from(row, "a_")?, session_from(row)?)))
             .collect()
+    }
+
+    pub(super) async fn prune_idle_sessions(
+        &self,
+        hide_before: OffsetDateTime,
+        purge_before: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<SessionPrune> {
+        let mut tx = begin(&self.db).await?;
+        let hidden = sqlx::query(concat!(
+            "UPDATE sessions AS s SET hidden_at = $1
+              WHERE s.scope_id = axl_current_scope() AND s.hidden_at IS NULL
+                AND s.started_at < $2 AND s.last_heartbeat_at < $2
+                AND s.last_tool_call_at < $2 AND ",
+            empty_session!()
+        ))
+        .bind(now)
+        .bind(hide_before)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        // Locked, and re-checked by the lock: a session that heartbeats first is skipped, and
+        // one that heartbeats after waits and then finds itself gone (and registers again).
+        let doomed: Vec<uuid::Uuid> = sqlx::query_scalar(concat!(
+            "SELECT s.id FROM sessions AS s
+              WHERE s.scope_id = axl_current_scope() AND s.hidden_at IS NOT NULL
+                AND s.started_at < $1 AND s.last_heartbeat_at < $1
+                AND s.last_tool_call_at < $1
+                AND NOT EXISTS (SELECT 1 FROM usage_records u WHERE u.session_id = s.id)
+                AND ",
+            empty_session!(),
+            " FOR UPDATE OF s"
+        ))
+        .bind(purge_before)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !doomed.is_empty() {
+            for sql in [
+                "DELETE FROM session_tools WHERE session_id = ANY($1)",
+                "DELETE FROM session_runtime WHERE session_id = ANY($1)",
+                "DELETE FROM session_limit_accounts WHERE session_id = ANY($1)",
+                "DELETE FROM wake_attempts WHERE session_id = ANY($1)",
+                "UPDATE account_limits SET session_id = NULL WHERE session_id = ANY($1)",
+                "DELETE FROM sessions WHERE id = ANY($1)",
+            ] {
+                sqlx::query(sql).bind(&doomed).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(SessionPrune {
+            hidden,
+            purged: doomed.len() as u64,
+        })
     }
 }

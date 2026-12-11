@@ -4799,3 +4799,103 @@ async fn claude_stop_prefers_measured_context() {
     assert_eq!(c["percent"], 10.0);
     assert_eq!(c["window"], 1_000_000);
 }
+
+/// A listener standing in for the server; `connections` counts what reached it.
+struct Listener(std::net::TcpListener);
+
+impl Listener {
+    fn new() -> Self {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        Self(l)
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.0.local_addr().unwrap())
+    }
+
+    fn connections(&self) -> usize {
+        std::iter::from_fn(|| self.0.accept().ok()).count()
+    }
+}
+
+#[test]
+fn session_off_hooks_print_and_send_nothing() {
+    let home = TempDir::new();
+    let server = Listener::new();
+    for harness in ["claude-code", "codex"] {
+        write_session_for(&home.0, SessionId::new(), &server.url(), "p", harness);
+        for event in EVENTS.iter().chain(&["session-end"]) {
+            let o = hook_envs(
+                &home.0,
+                &[event, "--harness", harness],
+                r#"{"session_id":"s1","hook_event_name":"x"}"#,
+                Some("tok"),
+                &[("AXL_SESSION", "off")],
+            );
+            assert_eq!(
+                (o.code, o.stdout.as_str(), o.stderr.as_str()),
+                (0, "", ""),
+                "{harness} {event}"
+            );
+        }
+    }
+    assert_eq!(server.connections(), 0);
+}
+
+#[test]
+fn one_shot_codex_hooks_stay_silent() {
+    let home = TempDir::new();
+    let server = Listener::new();
+    // The agent that started the review has a session up the tree (this process): without
+    // the one-shot check, the review's hooks would report to it and inject its rules.
+    write_session_for(&home.0, SessionId::new(), &server.url(), "p", "codex");
+    let work = TempDir::new();
+    let codex = common::fake_bin::fake_bin(
+        &work.0.join("bin"),
+        "codex",
+        "#!/bin/sh\n\"$AXL_BIN\" hook \"$EVENT\" --harness codex\nstatus=$?\nexit $status\n",
+    );
+    let run = |args: &[&str], event: &str| {
+        let mut child = Command::new(&codex)
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", &home.0)
+            .env("AXL_RELEASES_URL", "off")
+            .env("AXL_TOKEN", "tok")
+            .env("AXL_BIN", env!("CARGO_BIN_EXE_axl"))
+            .env("EVENT", event)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"session_id":"s1","hook_event_name":"x"}"#)
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for args in [&["review", "--base", "main"][..], &["exec", "say hi"]] {
+        for event in EVENTS {
+            let out = run(args, event);
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{args:?} {event}");
+        }
+    }
+    assert_eq!(server.connections(), 0);
+    // The same wrapper as an interactive Codex: SessionStart injects the rules as usual.
+    let out = run(&[], "session-start");
+    let o = Out {
+        code: out.status.code().unwrap(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    };
+    assert!(
+        o.stdout.contains("## Axle") || o.stdout.contains("axle"),
+        "{o:?}"
+    );
+}

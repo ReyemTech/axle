@@ -57,6 +57,10 @@ Start Codex in a repository and ask it to call `whoami`. The agent shows up as
   context, never a `decision: block`. These are the tool names in Codex's PostToolUse
   payloads; other tools never trigger it.
 - Token usage, reported on `Stop` and `SessionEnd` (below).
+- One-shot runs (`codex exec`, `codex review`) are no sessions: the bridge registers only if
+  the run calls an Axle tool, and the hooks stay silent. Codex hands MCP servers only a few
+  environment variables, so the bridge reads the Codex command line instead of
+  `AXL_SESSION`. See [one-shot runs](../concepts.md#one-shot-runs-and-session-pruning).
 - Subagents for claimed work: the Axle rules ask for `spawn_agent` (multi-agent v2) in a
   worktree of the task's own. `spawn_agent` takes no working directory, so the agent creates
   the worktree and tells the subagent to run every command there. Axle tracks each one as a

@@ -108,6 +108,20 @@ pub struct Config {
     /// The canonical folder this bridge serves, recorded in the session file for hooks that
     /// pair with their bridge by workspace (OpenHands); `None` for every other harness.
     pub workspace: Option<String>,
+    /// When this bridge enrols its session (`crate::session_mode`).
+    pub enrol: Enrol,
+}
+
+/// When a bridge enrols its Axle session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Enrol {
+    /// At start: the session file, presence and wakes run from the first moment.
+    AtStart,
+    /// A one-shot run (`codex exec`, `codex review`; the subcommand): nothing at start, and
+    /// presence only once the run calls an Axle tool. No session file and no wakes.
+    OnFirstCall(String),
+    /// `AXL_SESSION=off`: never; every tool call answers `session_mode::SESSION_OFF`.
+    Never,
 }
 
 /// The pid that names this bridge's files under `~/.axl/sessions` (`<pid>.json`, its turn,
@@ -190,6 +204,11 @@ impl Config {
                 .then(|| crate::hook::canonical_dir(cwd))
                 .flatten(),
             harness: harness_label,
+            enrol: if crate::session_mode::off_by_env(env.get(crate::session_mode::SESSION_ENV)) {
+                Enrol::Never
+            } else {
+                Enrol::AtStart
+            },
         }
     }
 
@@ -358,6 +377,8 @@ struct Inner {
     /// The limits file as last sent, and when: an unchanged file is not sent again, and a
     /// changed one at most once per `LIMITS_FILE_EVERY`.
     limits_sent: StdMutex<(Option<Vec<u8>>, Option<Instant>)>,
+    /// `Enrol::OnFirstCall`: the presence loop the first tool call started.
+    late_presence: StdMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// The shortest time between two sends of the statusline's limits file.
@@ -463,6 +484,7 @@ impl Bridge {
                 too_old: StdMutex::new(None),
                 limits_file,
                 limits_sent: StdMutex::new((None, None)),
+                late_presence: StdMutex::new(None),
             }),
         }
     }
@@ -1209,6 +1231,10 @@ impl ServerHandler for Bridge {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        // A run that has not enrolled lists the built-in tools: no request reaches the server.
+        if self.inner.config.enrol != Enrol::AtStart {
+            return Ok(ListToolsResult::with_all_items(AxleMcp::tool_definitions()));
+        }
         let remote = match self.upstream(self.inner.config.session_id, None).await {
             Ok(client) => match tokio::time::timeout(CALL_TIMEOUT, client.list_all_tools()).await {
                 Ok(Ok(tools)) => Some(tools),
@@ -1238,6 +1264,16 @@ impl ServerHandler for Bridge {
             Some(meta) if context.meta.is_empty() => (***meta).clone(),
             _ => (**context.meta).clone(),
         };
+        match &self.inner.config.enrol {
+            Enrol::Never => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    crate::session_mode::SESSION_OFF,
+                )])
+                .into());
+            }
+            Enrol::OnFirstCall(_) => self.start_late_presence(),
+            Enrol::AtStart => {}
+        }
         self.note_codex_call(&request, &meta);
         // A hook's bind probe (codex_binding): the meta is recorded above; it is answered
         // here, never forwarded, so it works with the server down and costs it nothing.
@@ -1266,6 +1302,15 @@ impl ServerHandler for Bridge {
 }
 
 impl Bridge {
+    /// `Enrol::OnFirstCall`: starts the presence loop (it registers at once) unless a
+    /// call already did.
+    fn start_late_presence(&self) {
+        let mut late = self.inner.late_presence.lock().expect("presence lock");
+        if late.is_none() {
+            *late = Some(tokio::spawn(self.clone().presence_loop()));
+        }
+    }
+
     /// Registers `session` if it is a new chat session, then forwards one call as it.
     async fn call_as(&self, session: SessionId, request: CallToolRequestParams) -> CallToolResult {
         self.ensure_registered(session).await;
@@ -1289,7 +1334,19 @@ impl Bridge {
 pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
     let env = Env::from_process();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let config = Config::resolve(harness, &cwd, &env);
+    let mut config = Config::resolve(harness, &cwd, &env);
+    // Codex starts its MCP servers for `codex exec` and `codex review` too, with only a few
+    // environment variables: its own arguments tell a one-shot run.
+    if config.enrol == Enrol::AtStart
+        && config.harness == "codex"
+        && let Some(command) =
+            crate::session_mode::one_shot_codex_ancestor(std::os::unix::process::parent_id())
+    {
+        config.enrol = Enrol::OnFirstCall(command);
+    }
+    if config.enrol != Enrol::AtStart {
+        return run_unenrolled(config, stop).await;
+    }
     // A Codex bridge marks itself live, so a hook can tell whether its thread can be tied
     // to exactly one bridge under the shared daemon.
     let session_id = config.session_id;
@@ -1341,6 +1398,37 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
         codex_binding::unmark_bridge(home, std::os::unix::process::parent_id(), session_id);
     }
     drop(session_file);
+}
+
+/// A bridge that has not enrolled (`Enrol::OnFirstCall` or `Never`): no session file, no
+/// Codex mark, no presence and no wakes; it serves the tools until stdin closes.
+async fn run_unenrolled(config: Config, stop: impl Future<Output = ()>) {
+    match &config.enrol {
+        Enrol::Never => eprintln!("axl: AXL_SESSION=off: no Axle session for this run"),
+        Enrol::OnFirstCall(command) => eprintln!(
+            "axl: one-shot `{} {command}` run: an Axle session starts only if it calls a tool",
+            config.harness
+        ),
+        Enrol::AtStart => {}
+    }
+    let bridge = Bridge::new(config);
+    tokio::select! {
+        served = serve_stdio(bridge.clone()) => {
+            if let Err(e) = served {
+                eprintln!("axl: stdio MCP session ended: {e}");
+            }
+        }
+        () = stop => {}
+    }
+    if let Some(presence) = bridge
+        .inner
+        .late_presence
+        .lock()
+        .expect("presence lock")
+        .take()
+    {
+        presence.abort();
+    }
 }
 
 async fn serve_stdio(bridge: Bridge) -> Result<(), String> {

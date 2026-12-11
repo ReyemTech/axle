@@ -608,6 +608,20 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn prune_idle_sessions(
+        &self,
+        hide_before: OffsetDateTime,
+        purge_before: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<crate::store::SessionPrune> {
+        self.timed(
+            "prune_idle_sessions",
+            self.inner
+                .prune_idle_sessions(hide_before, purge_before, now),
+        )
+        .await
+    }
+
     async fn host_uses(&self, since: OffsetDateTime) -> StoreResult<Vec<crate::store::HostUse>> {
         self.timed("host_uses", self.inner.host_uses(since)).await
     }

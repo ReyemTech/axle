@@ -525,6 +525,16 @@ async fn spawn_bridge_as(harness: &str, cwd: &Path, env: &[(&str, &str)]) -> Bri
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    connect(cmd).await
+}
+
+/// Spawns `cmd` (a bridge, or a wrapper that runs one) and connects an MCP client to its
+/// stdio.
+async fn connect(mut cmd: Command) -> Bridge {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let mut child = cmd.spawn().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stdin = child.stdin.take().unwrap();
@@ -2573,4 +2583,114 @@ fn a_relative_git_dir_from_a_subdirectory_still_reads_the_origin() {
     let text =
         String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     assert!(text.contains("github.com/reyemtech/iac"), "{text}");
+}
+
+/// Every request path a server that answers everything 404 has seen.
+async fn recording_server(seen: Arc<Mutex<Vec<String>>>) -> String {
+    use axum::http::{StatusCode, Uri};
+    let app = axum::Router::new().fallback(move |uri: Uri| {
+        let seen = seen.clone();
+        async move {
+            seen.lock().unwrap().push(uri.path().to_string());
+            StatusCode::NOT_FOUND
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+fn sessions_dir_is_empty(home: &Path) -> bool {
+    std::fs::read_dir(home.join(".axl").join("sessions"))
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(true)
+}
+
+fn tool_names(tools: &[rmcp::model::Tool]) -> Vec<String> {
+    let mut names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn session_off_bridge_never_reaches_the_server() {
+    let seen = Arc::default();
+    let server = recording_server(Arc::clone(&seen)).await;
+    let home = TempDir::new();
+    let work = TempDir::new();
+    let bridge = spawn_bridge_as(
+        "claude-code",
+        &work.0,
+        &[
+            ("HOME", home.0.to_str().unwrap()),
+            ("AXL_SERVER_URL", server.as_str()),
+            ("AXL_TOKEN", "axl_test"),
+            ("AXL_HEARTBEAT_MS", "50"),
+            ("AXL_SESSION", "off"),
+        ],
+    )
+    .await;
+
+    let tools = bridge.client.list_all_tools().await.unwrap();
+    assert_eq!(tool_names(&tools), tool_names(&AxleMcp::tool_definitions()));
+    let (is_error, text) = bridge.call("whoami").await;
+    assert!(is_error);
+    assert!(text.starts_with("axle session off:"), "{text}");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    assert!(sessions_dir_is_empty(&home.0), "no session file");
+    let (ok, stderr) = bridge.close().await;
+    assert!(ok);
+    assert!(stderr.contains("AXL_SESSION=off"), "{stderr}");
+}
+
+#[tokio::test]
+async fn one_shot_codex_bridge_enrols_only_when_a_tool_is_called() {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let server = recording_server(Arc::clone(&seen)).await;
+    let home = TempDir::new();
+    let work = TempDir::new();
+    // Codex runs its MCP servers as children: the bridge's parent is `codex review`. Not
+    // `exec`ed, so the shell running the fake stays the parent.
+    let codex = common::fake_bin::fake_bin(
+        &work.0.join("bin"),
+        "codex",
+        "#!/bin/sh\n\"$AXL_BIN\" bridge --harness codex\nstatus=$?\nexit $status\n",
+    );
+    let mut cmd = Command::new(&codex);
+    cmd.args(["review", "--base", "main"])
+        .current_dir(&work.0)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("AXL_BIN", env!("CARGO_BIN_EXE_axl"))
+        .env("HOME", home.0.to_str().unwrap())
+        .env("AXL_SERVER_URL", server.as_str())
+        .env("AXL_TOKEN", "axl_test")
+        .env("AXL_HEARTBEAT_MS", "50");
+    let bridge = connect(cmd).await;
+
+    let tools = bridge.client.list_all_tools().await.unwrap();
+    assert_eq!(tool_names(&tools), tool_names(&AxleMcp::tool_definitions()));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "nothing before a tool call: {:?}",
+        seen.lock().unwrap()
+    );
+    assert!(sessions_dir_is_empty(&home.0), "no session file");
+
+    // The run calls a tool: from now on it is a session like any other.
+    let _ = bridge.call("whoami").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let paths = seen.lock().unwrap().clone();
+    assert!(paths.iter().any(|p| p == "/v1/register"), "{paths:?}");
+    assert!(paths.iter().any(|p| p == "/mcp"), "{paths:?}");
+    let (ok, stderr) = bridge.close().await;
+    assert!(ok);
+    assert!(stderr.contains("one-shot `codex review` run"), "{stderr}");
 }
