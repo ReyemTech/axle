@@ -15,6 +15,7 @@
 
 pub mod actions;
 pub mod admin;
+pub mod assets;
 pub mod connect;
 pub mod delivery;
 mod engine;
@@ -37,7 +38,7 @@ use std::net::SocketAddr;
 use std::sync::Mutex;
 
 use axum::body::Body;
-use axum::extract::{Form, Path, Query, Request, State};
+use axum::extract::{Form, Query, Request, State};
 use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -310,7 +311,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         ));
     Router::new()
         .route("/ui/login", get(login_page).post(login))
-        .route("/ui/static/{file}", get(asset))
+        .route("/ui/static/{file}", get(assets::asset))
         .merge(signed_in)
         .route_layer(middleware::from_fn_with_state(state, allowed_host))
         .route_layer(middleware::from_fn(security_headers))
@@ -655,49 +656,6 @@ async fn logout(
     res.headers_mut()
         .insert(header::SET_COOKIE, clear_cookie(&state));
     res
-}
-
-// ---------------------------------------------------------------- static assets
-
-/// The vendored and own static files, embedded in the binary.
-async fn asset(Path(file): Path<String>, headers: HeaderMap) -> Response {
-    let (body, content_type): (&'static str, &'static str) = match file.as_str() {
-        "htmx.min.js" => (
-            include_str!("../../static/htmx.min.js"),
-            "text/javascript; charset=utf-8",
-        ),
-        "htmx-ext-sse.js" => (
-            include_str!("../../static/htmx-ext-sse.js"),
-            "text/javascript; charset=utf-8",
-        ),
-        "app.js" => (
-            include_str!("../../static/app.js"),
-            "text/javascript; charset=utf-8",
-        ),
-        "app.css" => (
-            include_str!("../../static/app.css"),
-            "text/css; charset=utf-8",
-        ),
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-    // A content hash, so browsers revalidate exactly when an asset changes.
-    let digest = Sha256::digest(body.as_bytes());
-    let etag: String = std::iter::once("\"".to_string())
-        .chain(digest[..12].iter().map(|b| format!("{b:02x}")))
-        .chain(std::iter::once("\"".to_string()))
-        .collect();
-    let fresh = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v == etag);
-    let cache = [
-        (header::CACHE_CONTROL, "no-cache".to_string()),
-        (header::ETAG, etag),
-    ];
-    if fresh {
-        return (StatusCode::NOT_MODIFIED, cache).into_response();
-    }
-    (cache, [(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
 // ---------------------------------------------------------------- live stream

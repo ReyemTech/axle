@@ -60,6 +60,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["macros", "serde-well-known"] }
 toml = "0.9"
+tower-http = { version = "0.6.11", default-features = false, features = ["compression-br", "compression-gzip"] }
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1.29.3", features = ["v7", "serde", "v5"] }
 askama = "0.16.1"

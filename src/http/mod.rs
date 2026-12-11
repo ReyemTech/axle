@@ -535,7 +535,18 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             timing::request_timing,
         ))
+        .layer(compression())
         .with_state(state)
+}
+
+/// gzip and brotli for responses whose client asks for them: HTML, CSS, JS, JSON and SVG.
+/// Never for `text/event-stream` (`/ui/live`, `/v1/events`, MCP streams), which must reach
+/// the client event by event, nor for images, gRPC or bodies under 32 bytes.
+fn compression()
+-> tower_http::compression::CompressionLayer<impl tower_http::compression::Predicate> {
+    use tower_http::compression::predicate::{NotForContentType, Predicate};
+    tower_http::compression::CompressionLayer::new()
+        .compress_when(tower_http::compression::DefaultPredicate::new().and(NotForContentType::SSE))
 }
 
 /// Adds `X-Axl-Server-Version` and `X-Axl-Min-Client` to every response, probes included.

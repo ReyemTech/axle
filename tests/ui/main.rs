@@ -29,6 +29,7 @@ mod auth;
 mod autonomy;
 mod blocked;
 mod board;
+mod compression;
 mod declutter;
 mod delegations;
 mod delivery_panel;
