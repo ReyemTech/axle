@@ -1608,6 +1608,114 @@ store_matrix!(
     }
 );
 
+/// What each `/v1/events` request asked: (`replay_ms`, `session` in the query, the
+/// `X-Axl-Session` header).
+type Asked = Arc<Mutex<Vec<(Option<String>, Option<String>, Option<String>)>>>;
+
+/// A fake `/v1/events` for a resumed bridge: the first stream drops in the middle of its
+/// replay (no `ReplayDone`), the second replays it all and ends with `ReplayDone`, and later
+/// ones send nothing. Wake reports are accepted.
+async fn fake_dropping_replay(asked: Asked) -> String {
+    use axum::extract::Query;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, post};
+
+    let app = axum::Router::new()
+        .route(
+            "/v1/events",
+            get(
+                move |headers: HeaderMap,
+                      Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    let session = headers
+                        .get("x-axl-session")
+                        .map(|v| v.to_str().unwrap().to_string());
+                    let n = {
+                        let mut a = asked.lock().unwrap();
+                        a.push((
+                            q.get("replay_ms").cloned(),
+                            q.get("session").cloned(),
+                            session.clone(),
+                        ));
+                        a.len()
+                    };
+                    let s = session.or_else(|| q.get("session").cloned()).unwrap();
+                    let wake = |id: &str, text: &str| {
+                        let data = serde_json::json!({
+                            "session": s, "task": null, "trigger": "queue",
+                            "text": text, "id": id,
+                        });
+                        format!("event: WakeRequested\ndata: {data}\n\n")
+                    };
+                    let body = match n {
+                        1 => wake("wake-1", "first"),
+                        2 => format!(
+                            "{}{}event: ReplayDone\ndata: {{}}\n\n",
+                            wake("wake-1", "first"),
+                            wake("wake-2", "second")
+                        ),
+                        _ => ": nothing new\n\n".to_string(),
+                    };
+                    ([("content-type", "text/event-stream")], body)
+                },
+            ),
+        )
+        .route("/v1/wake/result", post(|| async { StatusCode::NO_CONTENT }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+// A replay that drops before its `ReplayDone` is asked for again on the next stream; what
+// the first one delivered is not delivered twice, and once it is complete no stream asks
+// for it again. The replay names the session in a header, never in the URL.
+#[tokio::test]
+async fn a_replay_cut_off_midway_is_asked_for_again() {
+    let asked: Asked = Arc::default();
+    let server = fake_dropping_replay(asked.clone()).await;
+    let cfg = wake_config(&server, "tok-1");
+    let session = cfg.session_id;
+    let adapter = Arc::new(Recording {
+        steers: Mutex::default(),
+        pokes: Mutex::default(),
+        outcome: PokeOutcome::Sent,
+    });
+    let bridge = axle::bridge::Bridge::new(cfg);
+    let stopped = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    bridge.resume_listeners(Some(stopped), &[]);
+    let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+
+    wait_for("both wakes", || adapter.pokes.lock().unwrap().len() >= 2).await;
+    wait_for("a stream after the replay", || {
+        asked.lock().unwrap().len() >= 4
+    })
+    .await;
+    looped.abort();
+    assert_eq!(
+        *adapter.pokes.lock().unwrap(),
+        ["first".to_string(), "second".to_string()]
+    );
+    let asked = asked.lock().unwrap().clone();
+    for (i, (replay, query_session, header)) in asked.iter().enumerate() {
+        if i < 2 {
+            assert!(
+                replay.is_some(),
+                "stream {i} asks for the replay: {asked:?}"
+            );
+            assert_eq!(*query_session, None, "no session id in the URL");
+            assert_eq!(header.as_deref(), Some(session.to_string().as_str()));
+        } else {
+            assert_eq!(
+                *replay, None,
+                "stream {i}: the replay was complete: {asked:?}"
+            );
+        }
+    }
+}
+
 /// A fake `/v1/events` whose streams end by themselves (a server restart, as the bridge
 /// sees it): the first connection ends at once, the second delivers a wake for the
 /// session and ends, and `/v1/wake/result` reports are recorded.

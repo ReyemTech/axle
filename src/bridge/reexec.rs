@@ -258,6 +258,9 @@ pub struct Resume {
     /// The ids of the wakes and resets the old process recently took off its streams.
     #[serde(default)]
     pub seen: Vec<String>,
+    /// Each session's wake lanes' book ([`WakeBook`]).
+    #[serde(default)]
+    pub wake_books: Vec<(SessionId, WakeBook)>,
 }
 
 /// One mapped OpenCode chat across a switch.
@@ -719,8 +722,28 @@ pub enum DeferredKind {
 #[derive(Clone)]
 pub struct Busy(Arc<BusyInner>);
 
+/// A session's wake lanes' memory of ids, which an in-place switch carries over: a later
+/// `WakeCancelled` must still find a delivery that may have left a prompt queued, and a
+/// wake that arrives after its cancel must still be dropped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeBook {
+    /// Delivered wakes whose cancel would still need the adapter's cleanup.
+    #[serde(default)]
+    pub settled_cleanup: Vec<String>,
+    /// Cancels that arrived before their wake.
+    #[serde(default)]
+    pub cancelled: Vec<String>,
+}
+
+/// Reads a session's current [`WakeBook`].
+pub type WakeBookReader = Arc<dyn Fn() -> WakeBook + Send + Sync>;
+
 struct BusyInner {
     state: StdMutex<BusyState>,
+    /// Each session's wake lanes, to read their books at a switch.
+    books: StdMutex<std::collections::HashMap<SessionId, WakeBookReader>>,
+    /// Books from the process before this one, until each session's lanes take theirs.
+    restored_books: StdMutex<std::collections::HashMap<SessionId, WakeBook>>,
     /// Mirrors `BusyState::switching`, for the listeners to wait on.
     switching: tokio::sync::watch::Sender<bool>,
     /// Wake listeners reading their stream now.
@@ -755,6 +778,8 @@ impl Default for Busy {
             state: StdMutex::new(BusyState::default()),
             switching: tokio::sync::watch::channel(false).0,
             readers: AtomicUsize::new(0),
+            books: StdMutex::default(),
+            restored_books: StdMutex::default(),
         }))
     }
 }
@@ -807,8 +832,8 @@ impl Busy {
     }
 
     /// The replay `session`'s next stream asks for (`replay_ms`): from when the listeners
-    /// stopped, plus `REPLAY_SLACK`, until a stream that asked for it opened
-    /// ([`Busy::replayed`]).
+    /// stopped, plus `REPLAY_SLACK`, until a stream that asked for it received the whole
+    /// replay (its `ReplayDone`, [`Busy::replayed`]).
     pub fn replay_for(&self, session: SessionId) -> Option<u64> {
         let state = lock(&self.0.state);
         let from = state.replay_from?;
@@ -880,6 +905,36 @@ impl Busy {
     pub async fn no_switch(&self) {
         let mut rx = self.0.switching.subscribe();
         let _ = rx.wait_for(|s| !*s).await;
+    }
+
+    /// Registers `session`'s wake lanes (`read` gives their book at a switch); returns the
+    /// book the process before this one left for them, to start from.
+    pub fn track_wakes(&self, session: SessionId, read: WakeBookReader) -> WakeBook {
+        lock(&self.0.books).insert(session, read);
+        lock(&self.0.restored_books)
+            .remove(&session)
+            .unwrap_or_default()
+    }
+
+    /// Every session's wake book, for the resume file; empty books are left out.
+    pub fn wake_books(&self) -> Vec<(SessionId, WakeBook)> {
+        let mut books: Vec<_> = lock(&self.0.books)
+            .iter()
+            .map(|(s, read)| (*s, read()))
+            .chain(
+                lock(&self.0.restored_books)
+                    .iter()
+                    .map(|(s, b)| (*s, b.clone())),
+            )
+            .filter(|(_, b)| *b != WakeBook::default())
+            .collect();
+        books.sort_by_key(|(s, _)| *s);
+        books
+    }
+
+    /// The books the process before this one left (from its resume file).
+    pub fn restore_wake_books(&self, books: Vec<(SessionId, WakeBook)>) {
+        lock(&self.0.restored_books).extend(books);
     }
 
     /// Held by a wake listener while it reads its stream.
@@ -1086,6 +1141,7 @@ fn switch(bridge: &Bridge, shared: &Shared, w: &Watch, version: &str) -> String 
         deferred: busy.deferred(),
         listeners_stopped_ms: busy.replay_from().map(unix_ms),
         seen: busy.seen_ids(),
+        wake_books: busy.wake_books(),
     };
     let path = resume_path(home, pid);
     if let Err(e) = super::session_file::write_private_json(&path, &resume) {
@@ -1325,6 +1381,13 @@ mod tests {
             }],
             listeners_stopped_ms: Some(1_700_000_000_000),
             seen: vec!["wake-1".into()],
+            wake_books: vec![(
+                SessionId::new(),
+                WakeBook {
+                    settled_cleanup: vec!["wake-9".into()],
+                    cancelled: vec!["wake-8".into()],
+                },
+            )],
         }
     }
 

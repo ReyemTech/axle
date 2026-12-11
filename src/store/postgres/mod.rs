@@ -286,11 +286,12 @@ impl Store for PostgresStore {
 
     async fn outbox_since(
         &self,
+        session: SessionId,
         kinds: &[&str],
         since: OffsetDateTime,
         limit: u32,
     ) -> StoreResult<Vec<crate::store::OutboxEvent>> {
-        PostgresStore::outbox_since(self, kinds, since, limit).await
+        PostgresStore::outbox_since(self, session, kinds, since, limit).await
     }
 
     async fn upsert_project(

@@ -1769,7 +1769,10 @@ pub struct SessionQuery {
 /// `/v1/events`' query: the session, and optionally a replay window.
 #[derive(Debug, Deserialize)]
 pub struct EventsQuery {
-    pub session: SessionId,
+    /// The session; without it, the `X-Axl-Session` header names it (what a bridge sends,
+    /// so its session id is not in the URL).
+    #[serde(default)]
+    pub session: Option<SessionId>,
     /// Replays this session's wake, cancel and reset events published in the last this many
     /// milliseconds (at most `REPLAY_MAX`) before the live ones: a bridge that switched
     /// binaries in place asks for the time its listener was stopped, so nothing published
@@ -1782,6 +1785,8 @@ pub struct EventsQuery {
 const REPLAY_MAX: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// The most events one replay sends.
 const REPLAY_LIMIT: u32 = 1000;
+/// Sent after a replay's events, so the client knows it has all of them.
+pub const REPLAY_DONE: &str = "ReplayDone";
 /// The events a replay covers: those only this session's stream carries.
 const REPLAY_KINDS: [&str; 4] = [
     "WakeRequested",
@@ -1801,19 +1806,14 @@ async fn replay(
     let since = state.clock.now() - window;
     let rows = state
         .store
-        .outbox_since(&REPLAY_KINDS, since, REPLAY_LIMIT)
+        .outbox_since(session, &REPLAY_KINDS, since, REPLAY_LIMIT)
         .await
         .map_err(ApiError::internal)?;
     let mut events = Vec::new();
     let mut ids = std::collections::HashSet::new();
-    let session = session.to_string();
     for row in rows {
-        let named = |k: &str| row.payload.get(k).and_then(serde_json::Value::as_str);
-        if named("session") != Some(session.as_str()) {
-            continue;
-        }
         if row.kind != "WakeCancelled"
-            && let Some(id) = named("id")
+            && let Some(id) = row.payload.get("id").and_then(serde_json::Value::as_str)
         {
             ids.insert(id.to_string());
         }
@@ -1823,6 +1823,7 @@ async fn replay(
                 .data(row.payload.to_string()),
         );
     }
+    events.push(SseEvent::default().event(REPLAY_DONE).data("{}"));
     Ok((events, ids))
 }
 
@@ -1838,9 +1839,20 @@ fn replayable_id(event: &Event) -> Option<&str> {
 async fn events(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<EventsQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    let r = session_for(&state, token, q.session).await?;
+    let from_header = headers
+        .get(crate::mcp::SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<SessionId>().ok());
+    let Some(session) = q.session.or(from_header) else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "name the session: ?session=<id> or the X-Axl-Session header",
+        ));
+    };
+    let r = session_for(&state, token, session).await?;
     // Subscribe before responding, so nothing published after this request is missed.
     let rx = state.bus.subscribe();
     // Read after subscribing: an event published in between is in both, and the live copy

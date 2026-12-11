@@ -1072,12 +1072,17 @@ The stream sends keep-alive comments and ends when the server shuts down. There 
 `Last-Event-ID`; after a reconnect, read the inbox. Everything durable is always available
 through the inbox and the tasks.
 
+The session can also be named by the `X-Axl-Session` header instead of `?session=`; the
+bridge does that for a replay, so the session id is not in the URL.
+
 `replay_ms=<n>` (optional) first replays this session's `WakeRequested`,
 `AutonomyWakeRequested`, `WakeCancelled` and `ResetRequested` events published in the last
-`n` milliseconds (from the outbox; at most 10 minutes and 1000 events), then streams live
-events, skipping a live wake or reset whose `id` was already replayed. A bridge that
+`n` milliseconds (from the outbox; at most 10 minutes and this session's oldest 1000
+events), then sends `event: ReplayDone` (data `{}`), then streams live events, skipping a
+live wake or reset whose `id` was already replayed. A bridge that
 [switched to a new `axl` in place](cli.md#the-bridge-switches-to-a-new-axl-in-place) asks for
-the time its listener was stopped, and skips the ids it had already taken.
+the time its listener was stopped and skips the ids it had already taken; a stream that ends
+before `ReplayDone` asks for the replay again.
 
 Behind a proxy, turn off response buffering and allow long idle connections; see
 [Kubernetes](deploy/kubernetes.md#ingress).

@@ -276,10 +276,12 @@ pub trait Store: Send + Sync {
     /// Deletes this scope's outbox rows created before `before`, at most `batch` per
     /// statement (each its own short write), until none is left; returns how many it deleted.
     async fn prune_outbox(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64>;
-    /// This scope's outbox rows of the given `kinds` created at or after `since`, oldest
-    /// first, at most `limit` (a bridge's replay of what it missed while switching binaries).
+    /// This scope's outbox rows of the given `kinds` whose payload names `session` and that
+    /// were created at or after `since`, oldest first, at most `limit` (a bridge's replay of
+    /// what it missed while switching binaries).
     async fn outbox_since(
         &self,
+        session: SessionId,
         kinds: &[&str],
         since: OffsetDateTime,
         limit: u32,

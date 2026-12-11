@@ -294,12 +294,13 @@ impl Store for PausingStore {
 
     async fn outbox_since(
         &self,
+        session: SessionId,
         kinds: &[&str],
         since: OffsetDateTime,
         limit: u32,
     ) -> StoreResult<Vec<axle::store::OutboxEvent>> {
         self.before("outbox_since").await;
-        self.inner.outbox_since(kinds, since, limit).await
+        self.inner.outbox_since(session, kinds, since, limit).await
     }
 
     async fn upsert_project(

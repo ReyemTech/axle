@@ -272,11 +272,12 @@ impl Store for SqliteStore {
 
     async fn outbox_since(
         &self,
+        session: SessionId,
         kinds: &[&str],
         since: OffsetDateTime,
         limit: u32,
     ) -> StoreResult<Vec<crate::store::OutboxEvent>> {
-        SqliteStore::outbox_since(self, kinds, since, limit).await
+        SqliteStore::outbox_since(self, session, kinds, since, limit).await
     }
 
     async fn upsert_project(

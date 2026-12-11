@@ -2,7 +2,7 @@
 
 use time::OffsetDateTime;
 
-use crate::domain::ProjectId;
+use crate::domain::{ProjectId, SessionId};
 use crate::store::{OutboxEvent, StoreError, StoreResult};
 use sqlx::Row;
 
@@ -74,6 +74,7 @@ impl SqliteStore {
 
     pub(super) async fn outbox_since(
         &self,
+        session: SessionId,
         kinds: &[&str],
         since: OffsetDateTime,
         limit: u32,
@@ -83,12 +84,14 @@ impl SqliteStore {
             "SELECT kind, payload, created_at FROM outbox
               WHERE scope_id = ?1 AND created_at >= ?2
                 AND kind IN (SELECT value FROM json_each(?3))
+                AND json_extract(payload, '$.session') = ?5
               ORDER BY seq LIMIT ?4",
         )
         .bind(self.db.scope())
         .bind(ts::enc(since))
         .bind(kinds)
-        .bind(i64::from(limit));
+        .bind(i64::from(limit))
+        .bind(session.to_string());
         let rows = q.fetch_all(&mut *self.db.read().await?).await?;
         rows.iter()
             .map(|row| {

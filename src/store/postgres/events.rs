@@ -2,7 +2,7 @@
 
 use time::OffsetDateTime;
 
-use crate::domain::ProjectId;
+use crate::domain::{ProjectId, SessionId};
 use crate::store::{OutboxEvent, StoreResult};
 use sqlx::Row;
 
@@ -67,6 +67,7 @@ impl PostgresStore {
 
     pub(super) async fn outbox_since(
         &self,
+        session: SessionId,
         kinds: &[&str],
         since: OffsetDateTime,
         limit: u32,
@@ -75,11 +76,13 @@ impl PostgresStore {
         let rows = sqlx::query(
             "SELECT kind, payload::text AS payload, created_at FROM outbox
               WHERE scope_id = axl_current_scope() AND created_at >= $1 AND kind = ANY($2)
+                AND payload->>'session' = $4
               ORDER BY seq LIMIT $3",
         )
         .bind(since)
         .bind(&kinds)
         .bind(i64::from(limit))
+        .bind(session.to_string())
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter()

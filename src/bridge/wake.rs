@@ -338,6 +338,9 @@ pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>, session: S
     }
 }
 
+/// The server's marker after a replay (`/v1/events?replay_ms=`).
+const REPLAY_DONE: &str = "ReplayDone";
+
 /// The `id` of a wake or reset event's data.
 fn event_id(data: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(data)
@@ -387,24 +390,25 @@ async fn wake_round(
     // After the listeners stopped for an in-place switch (`reexec`): what was published
     // since, replayed by the server; what was already taken is skipped below by its id.
     let replay = busy.replay_for(session);
-    let url = match replay {
-        Some(ms) => format!(
-            "{}/v1/events?session={session}&replay_ms={ms}",
-            config.server_url
-        ),
-        None => format!("{}/v1/events?session={session}", config.server_url),
+    let request = match replay {
+        // The session goes in a header, not the URL (`/v1/events` reads either).
+        Some(ms) => stream_http
+            .get(format!("{}/v1/events?replay_ms={ms}", config.server_url))
+            .header(crate::mcp::SESSION_HEADER, session.to_string()),
+        None => stream_http.get(format!("{}/v1/events?session={session}", config.server_url)),
     };
-    let mut response = stream_http
-        .get(&url)
+    let url = format!("{}/v1/events", config.server_url);
+    let mut response = request
         .bearer_auth(token)
         .send()
         .await
         .map_err(|e| format!("wake stream: cannot reach the server at {url}: {e}"))?;
     if !response.status().is_success() {
+        // A server from before the replay: listen without it.
+        if replay.is_some() && response.status() == reqwest::StatusCode::BAD_REQUEST {
+            busy.replayed(session);
+        }
         return Err(format!("wake stream rejected ({})", response.status()));
-    }
-    if replay.is_some() {
-        busy.replayed(session);
     }
     // Wakes and resets deferred during a switch that did not happen, or handed over by the
     // process before this one.
@@ -432,6 +436,12 @@ async fn wake_round(
                 return Ok(());
             };
             for (event, data) in parser.push(&chunk) {
+                // The whole replay arrived: a stream that drops from now on does not ask
+                // for it again. One that drops before does, and skips what it already took.
+                if event == REPLAY_DONE {
+                    busy.replayed(session);
+                    continue;
+                }
                 // A wake or reset this process (or the one before it) already took: a
                 // replay overlapping the live stream.
                 if matches!(
@@ -527,6 +537,26 @@ impl Default for Pending {
 }
 
 impl Pending {
+    /// What an in-place switch carries over (`reexec::WakeBook`).
+    fn book(&self) -> crate::bridge::reexec::WakeBook {
+        let state = self.state.lock().expect("pending lock");
+        crate::bridge::reexec::WakeBook {
+            settled_cleanup: state.settled_cleanup.order.iter().cloned().collect(),
+            cancelled: state.cancelled.order.iter().cloned().collect(),
+        }
+    }
+
+    /// Starts from the book the process before this one left.
+    fn seed(&self, book: &crate::bridge::reexec::WakeBook) {
+        let mut state = self.state.lock().expect("pending lock");
+        for id in &book.settled_cleanup {
+            state.settled_cleanup.insert(id.clone());
+        }
+        for id in &book.cancelled {
+            state.cancelled.insert(id.clone());
+        }
+    }
+
     fn insert(&self, id: String) -> bool {
         let mut state = self.state.lock().expect("pending lock");
         if state.ids.contains(&id) {
@@ -627,6 +657,13 @@ impl Lanes {
         http: &reqwest::Client,
     ) -> Self {
         let pending = Pending::default();
+        // What these lanes remember of ids lives on across an in-place switch (`reexec`).
+        let reader = pending.clone();
+        let book = bridge
+            .inner
+            .busy
+            .track_wakes(session, Arc::new(move || reader.book()));
+        pending.seed(&book);
         Self {
             steer: lane(bridge, adapter, session, http, &pending),
             idle: lane(bridge, adapter, session, http, &pending),
@@ -1014,6 +1051,54 @@ mod tests {
         assert!(!pending.cancel("wake-1"));
         pending.begin("wake-1");
         assert!(!pending.finish("wake-1", false));
+    }
+
+    #[test]
+    fn a_switch_keeps_what_the_lanes_remember() {
+        use crate::bridge::reexec::{Busy, WakeBook};
+        let session = SessionId::new();
+        // The old process: one delivery that may have left a prompt queued, and one cancel
+        // that came before its wake.
+        let old = Pending::default();
+        assert!(old.insert("wake-2".into()));
+        old.begin("wake-2");
+        assert!(!old.finish("wake-2", true));
+        assert!(!old.cancel("wake-3"));
+        let old_busy = Busy::default();
+        let reader = old.clone();
+        old_busy.track_wakes(session, std::sync::Arc::new(move || reader.book()));
+        let books = old_busy.wake_books();
+        assert_eq!(
+            books,
+            [(
+                session,
+                WakeBook {
+                    settled_cleanup: vec!["wake-2".into()],
+                    cancelled: vec!["wake-3".into()],
+                }
+            )]
+        );
+        let books: Vec<(SessionId, WakeBook)> =
+            serde_json::from_value(serde_json::to_value(&books).unwrap()).unwrap();
+
+        // The new process: its lanes start from that book.
+        let busy = Busy::default();
+        busy.restore_wake_books(books);
+        let new = Pending::default();
+        let reader = new.clone();
+        new.seed(&busy.track_wakes(session, std::sync::Arc::new(move || reader.book())));
+        assert!(
+            new.cancel("wake-2"),
+            "a late cancel still cleans up the queued prompt"
+        );
+        assert!(
+            !new.insert("wake-3".into()),
+            "a wake cancelled before it arrived stays dropped"
+        );
+        assert_eq!(
+            busy.track_wakes(SessionId::new(), std::sync::Arc::new(WakeBook::default)),
+            WakeBook::default()
+        );
     }
 
     #[test]

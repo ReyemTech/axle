@@ -247,23 +247,25 @@ store_matrix_raw!(
 );
 
 store_matrix!(
-    outbox_since_reads_back_the_kinds_asked_for_oldest_first,
+    outbox_since_reads_back_one_sessions_kinds_oldest_first,
     |store: Arc<dyn Store>| async move {
         let at = datetime!(2026-12-11 8:00 UTC);
-        for (kind, n, when) in [
-            ("WakeRequested", 0, at - Duration::seconds(10)),
-            ("WakeRequested", 1, at),
-            ("TaskChanged", 2, at + Duration::seconds(1)),
-            ("ResetRequested", 3, at + Duration::seconds(2)),
-            ("WakeCancelled", 4, at + Duration::seconds(3)),
+        let (me, other) = (SessionId::new(), SessionId::new());
+        for (kind, n, s, when) in [
+            ("WakeRequested", 0, me, at - Duration::seconds(10)),
+            ("WakeRequested", 1, me, at),
+            ("WakeRequested", 2, other, at),
+            ("TaskChanged", 3, me, at + Duration::seconds(1)),
+            ("ResetRequested", 4, me, at + Duration::seconds(2)),
+            ("WakeCancelled", 5, me, at + Duration::seconds(3)),
         ] {
             store
-                .insert_outbox(kind, None, &serde_json::json!({"n": n}), when)
+                .insert_outbox(kind, None, &serde_json::json!({"n": n, "session": s}), when)
                 .await
                 .unwrap();
         }
         let kinds = ["WakeRequested", "ResetRequested", "WakeCancelled"];
-        let got = store.outbox_since(&kinds, at, 100).await.unwrap();
+        let got = store.outbox_since(me, &kinds, at, 100).await.unwrap();
         let seen: Vec<(String, i64)> = got
             .iter()
             .map(|e| (e.kind.clone(), e.payload["n"].as_i64().unwrap()))
@@ -272,21 +274,71 @@ store_matrix!(
             seen,
             [
                 ("WakeRequested".to_string(), 1),
-                ("ResetRequested".to_string(), 3),
-                ("WakeCancelled".to_string(), 4)
+                ("ResetRequested".to_string(), 4),
+                ("WakeCancelled".to_string(), 5)
             ]
         );
         assert_eq!(got[0].created_at, at);
         // The limit keeps the oldest.
-        let first = store.outbox_since(&kinds, at, 1).await.unwrap();
+        let first = store.outbox_since(me, &kinds, at, 1).await.unwrap();
         assert_eq!(first[0].payload["n"], 1);
-        assert!(store.outbox_since(&[], at, 10).await.unwrap().is_empty());
         assert!(
             store
-                .outbox_since(&kinds, at + Duration::minutes(1), 10)
+                .outbox_since(me, &[], at, 10)
                 .await
                 .unwrap()
                 .is_empty()
+        );
+        assert!(
+            store
+                .outbox_since(me, &kinds, at + Duration::minutes(1), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+// Other sessions' events never crowd one session out of its replay: the session filter
+// comes before the limit.
+store_matrix!(
+    outbox_since_filters_the_session_before_the_limit,
+    |store: Arc<dyn Store>| async move {
+        let at = datetime!(2026-12-11 8:00 UTC);
+        let (me, other) = (SessionId::new(), SessionId::new());
+        for n in 0..1100 {
+            store
+                .insert_outbox(
+                    "WakeRequested",
+                    None,
+                    &serde_json::json!({"n": n, "session": other}),
+                    at,
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .insert_outbox(
+                "WakeRequested",
+                None,
+                &serde_json::json!({"n": "mine", "session": me}),
+                at + Duration::seconds(1),
+            )
+            .await
+            .unwrap();
+        let got = store
+            .outbox_since(me, &["WakeRequested"], at, 1000)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].payload["n"], "mine");
+        assert_eq!(
+            store
+                .outbox_since(other, &["WakeRequested"], at, 1000)
+                .await
+                .unwrap()
+                .len(),
+            1000
         );
     }
 );
