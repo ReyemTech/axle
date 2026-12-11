@@ -520,3 +520,100 @@ store_matrix!(
         );
     }
 );
+
+/// The PR-writing rules (`ActionKind::needs_open_pr`); the rest act on a merged PR too.
+const PR_WRITERS: [&str; 5] = [
+    "ci_note",
+    "findings_note",
+    "review_round",
+    "stack_retarget",
+    "conflict_note",
+];
+
+/// After a pass on the engine whose decisions came from a stale open snapshot: no PR-writing
+/// action is performed or claimed in the ledger, each is recorded as a live skip naming
+/// `why`, and the rules that act on a merged PR are performed as before.
+async fn assert_no_pr_writes(f: &Fx, fake: &Fake, why: &str) {
+    for r in rules() {
+        let writer = PR_WRITERS.contains(&r);
+        assert_eq!(fake.count(r), usize::from(!writer), "{r}");
+        if writer {
+            let row = f.newest(r).await;
+            assert_eq!(
+                (row.mode, row.outcome),
+                (ActionMode::Live, ActionOutcome::Skipped),
+                "{r}"
+            );
+            assert!(row.reason.contains(why), "{r}: {}", row.reason);
+            let sk = send_key(&format!("{r}:github.com/acme/web#9@aaa"));
+            assert!(f.store.engine_send(&sk).await.unwrap().is_none(), "{r}");
+        }
+    }
+}
+
+store_matrix!(
+    executor_sends_nothing_to_a_pr_a_newer_snapshot_shows_merged,
+    |store: Arc<dyn Store>| async move {
+        // The decisions were made on the open snapshot taken at T0; the observer has since
+        // stored one that shows the PR merged.
+        let f = fx(store).await;
+        let mut merged = f.snap.clone();
+        merged.change.state = axle::delivery::engine::model::CrState::Merged;
+        merged.taken_at = T0 + Duration::minutes(1);
+        let k = merged.key();
+        let json = merged.to_json();
+        f.store
+            .upsert_pr_snapshot(&axle::store::SnapshotWrite {
+                key: &k,
+                head_sha: &merged.change.head_sha,
+                base_sha: &merged.change.base_sha,
+                state: merged.change.state.as_str(),
+                draft: false,
+                ci: merged.checks.rollup.as_str(),
+                merge_state: merged.change.merge_state.as_str(),
+                patch_hash: None,
+                snapshot: &json,
+                credential: &merged.observed_with,
+                taken_at: merged.taken_at,
+            })
+            .await
+            .unwrap();
+        let fake = Arc::new(Fake::default());
+        let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::ZERO);
+        f.set("engine").await;
+        f.pass(&ex, &running(false)).await;
+        assert_no_pr_writes(&f, &fake, "the PR is merged now (its newest snapshot)").await;
+    }
+);
+
+store_matrix!(
+    executor_sends_nothing_to_a_pr_axles_row_shows_closed,
+    |store: Arc<dyn Store>| async move {
+        // No newer snapshot, but Axle's PR row (written by the poller) shows it closed.
+        let f = fx(store).await;
+        f.store
+            .update_pr_snapshot(
+                &axle::store::PrSnapshot {
+                    repo: "acme/web".into(),
+                    number: 9,
+                    state: axle::domain::PrState::Closed,
+                    title: "t".into(),
+                    head_ref: "feat".into(),
+                    head_sha: "aaa".into(),
+                    base_ref: "main".into(),
+                    default_branch: Some("main".into()),
+                    merged_at: None,
+                    merge_commit_sha: None,
+                    mergeable: None,
+                },
+                T0,
+            )
+            .await
+            .unwrap();
+        let fake = Arc::new(Fake::default());
+        let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::ZERO);
+        f.set("engine").await;
+        f.pass(&ex, &running(false)).await;
+        assert_no_pr_writes(&f, &fake, "the PR is closed now (Axle's PR row)").await;
+    }
+);
