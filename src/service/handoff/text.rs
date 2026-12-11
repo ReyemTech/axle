@@ -43,6 +43,15 @@ pub const NOT_REQUESTED: &str = "No handoff was requested for this session. Hand
                                  from Axle (context, task done, or the owner's Hand off \
                                  button).";
 
+/// Why a saved handoff was cancelled when its session kept working after the save.
+pub const OUTDATED: &str = "Outdated: the session kept working";
+
+/// The detail of a handoff asked again because the last one was outdated.
+pub const REASKED: &str = "Asked again: the last handoff was outdated";
+
+/// Why a handoff not yet saved was cancelled when its session was cleared.
+pub const CLEARED_UNSAVED: &str = "Cleared before the handoff was saved";
+
 /// The first prompt of the fresh session.
 pub const CONTINUE: &str =
     "Axle: you are continuing from the session handoff above. Start with its Next steps.";

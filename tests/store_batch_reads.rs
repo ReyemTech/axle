@@ -367,6 +367,7 @@ store_matrix!(
                 by: HandoffBy::Human,
                 task: None,
                 context_percent: None,
+                detail: None,
                 now: env.clock.now(),
             })
             .await

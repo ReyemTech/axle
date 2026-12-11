@@ -622,6 +622,15 @@ A compaction before the reset, or before you type `/clear`, cancels the handoff 
 ending. **Cancel handoff** on the row or the card cancels it by hand. The body stays readable
 with `session_handoff read` whatever happens.
 
+A saved handoff describes the session at the moment it was saved. If the session keeps
+working before it is cleared (you type a prompt instead of `/clear`, or an autonomy or other
+wake runs a turn), the handoff is **outdated**: Axle cancels it ("Outdated: the session kept
+working") and never loads it into a fresh session, so a later `/clear` starts clean rather
+than from stale notes. It then asks for a new handoff once, while the reason still holds
+(your request always; a full context while it is still over the threshold; a finished task
+while the session still holds no other). A second outdated handoff in a row is only
+cancelled. Clearing a session before its handoff is saved cancels the request.
+
 ## Subtasks across projects
 
 Work that spans repositories is a **parent** task with **children**:

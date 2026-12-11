@@ -82,6 +82,8 @@ pub struct NewHandoff {
     pub by: HandoffBy,
     pub task: Option<TaskId>,
     pub context_percent: Option<f64>,
+    /// Why it was asked, when that is worth showing (a handoff asked again).
+    pub detail: Option<String>,
     pub now: OffsetDateTime,
 }
 

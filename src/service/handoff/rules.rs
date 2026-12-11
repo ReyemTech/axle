@@ -144,6 +144,21 @@ pub fn task_done_due(enabled: bool, on_task_done: bool, mode: &Mode, holds_other
     enabled && on_task_done && matches!(mode, Mode::Driver(_)) && !holds_other
 }
 
+/// Whether a handoff saved at `saved_at` no longer describes its session (the session kept
+/// working after the save): its session entered a busy turn after the save (`turn_at` is
+/// stamped with server time only when the turn state flips, and the save stamps the saving
+/// turn busy, so only a later turn counts), or `wakes_since` wakes other than the handoff's
+/// own compose and continue prompts were sent to it since.
+pub fn outdated(
+    saved_at: OffsetDateTime,
+    turn: TurnState,
+    turn_at: Option<OffsetDateTime>,
+    wakes_since: u32,
+) -> bool {
+    let new_turn = turn == TurnState::Busy && turn_at.is_some_and(|at| at > saved_at);
+    new_turn || wakes_since > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +309,36 @@ mod tests {
         assert!(!task_done_due(true, true, &herdr, true), "holds another");
         assert!(!task_done_due(false, true, &herdr, false));
         assert!(!task_done_due(true, false, &herdr, false));
+    }
+
+    #[test]
+    fn outdated_rules() {
+        let saved = NOW;
+        let later = NOW + Duration::seconds(30);
+        let earlier = NOW - Duration::seconds(30);
+        assert!(
+            outdated(saved, TurnState::Busy, Some(later), 0),
+            "a new turn"
+        );
+        assert!(
+            !outdated(saved, TurnState::Busy, Some(earlier), 0),
+            "the saving turn"
+        );
+        assert!(
+            !outdated(saved, TurnState::Busy, Some(saved), 0),
+            "stamped by the save"
+        );
+        assert!(!outdated(saved, TurnState::Busy, None, 0));
+        assert!(
+            !outdated(saved, TurnState::Idle, Some(later), 0),
+            "the save turn ended"
+        );
+        assert!(!outdated(saved, TurnState::Unknown, Some(later), 0));
+        assert!(
+            outdated(saved, TurnState::Idle, Some(later), 1),
+            "woken since"
+        );
+        assert!(outdated(saved, TurnState::Idle, Some(earlier), 2));
     }
 
     #[test]

@@ -1055,6 +1055,7 @@ impl Env {
                 by: axle::domain::HandoffBy::Human,
                 task: None,
                 context_percent: None,
+                detail: None,
                 now: self.clock.now(),
             })
             .await

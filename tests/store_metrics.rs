@@ -97,6 +97,7 @@ impl Env {
                 by: HandoffBy::Human,
                 task: None,
                 context_percent: None,
+                detail: None,
                 now: self.now(),
             })
             .await

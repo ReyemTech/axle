@@ -735,3 +735,96 @@ async fn live_handoff_not_hidden_by_siblings() {
         [format!("/ui/handoffs/{}/cancel", h.id)]
     );
 }
+
+/// An outdated handoff says why it was cancelled; the one asked again in its place says so.
+#[tokio::test]
+async fn outdated_and_asked_again_lines() {
+    use axle::service::handoff::text;
+    let app = app().await;
+    let cookie = app.login().await;
+    let lines = |page: &Page| select_texts(page, ".handoff-line .handoff-line-text");
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let h = saved(&app, &a, "## Goal").await;
+    move_to(
+        &app,
+        &h,
+        axle::store::HandoffChange {
+            detail: Some(text::OUTDATED),
+            ..axle::store::HandoffChange::to(HandoffState::Cancelled, app.clock.now())
+        },
+    )
+    .await;
+    let page = app
+        .get(&format!("/ui/handoffs/{}", h.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        lines(&page).last().map(String::as_str),
+        Some("Handoff cancelled: outdated: the session kept working")
+    );
+
+    app.clock.advance(time::Duration::seconds(5));
+    let again = app
+        .state
+        .store
+        .create_handoff(&axle::store::NewHandoff {
+            session: a.session.id,
+            agent: a.agent.id,
+            project: a.project.as_ref().unwrap().id,
+            trigger: HandoffTrigger::Human,
+            by: HandoffBy::Human,
+            task: None,
+            context_percent: None,
+            detail: Some(text::REASKED.to_string()),
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let page = app
+        .get(&format!("/ui/handoffs/{}", again.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        lines(&page),
+        [
+            "Handoff asked by you",
+            "Asked again: the last handoff was outdated"
+        ]
+    );
+    // Saved and waiting for the clear: the detail is not the reason it waits.
+    app.clock.advance(time::Duration::seconds(5));
+    app.state
+        .handoff
+        .save(a.session.id, "## Goal")
+        .await
+        .unwrap()
+        .unwrap();
+    let again = app
+        .state
+        .store
+        .get_handoff(again.id)
+        .await
+        .unwrap()
+        .unwrap();
+    app.clock.advance(time::Duration::seconds(5));
+    move_to(
+        &app,
+        &again,
+        axle::store::HandoffChange {
+            reset_mode: Some(axle::domain::ResetMode::Human),
+            ..axle::store::HandoffChange::to(HandoffState::AwaitingClear, app.clock.now())
+        },
+    )
+    .await;
+    let page = app
+        .get(&format!("/ui/handoffs/{}", again.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        lines(&page),
+        [
+            "Handoff asked by you",
+            "Asked again: the last handoff was outdated",
+            "Handoff saved by claude-code@mac",
+            "Waiting for you to type /clear"
+        ]
+    );
+}
