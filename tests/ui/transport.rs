@@ -474,3 +474,17 @@ async fn theme_changes_reload_the_whole_page() {
     }
     assert_eq!(theme, 1);
 }
+
+#[tokio::test]
+async fn density_links_are_not_boosted() {
+    // app.js rewrites their href on click to keep expanded columns; a boosted link would
+    // request the href htmx captured earlier and collapse them.
+    let app = app().await;
+    let cookie = app.login().await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&board, "a[data-density-link][hx-boost=\"false\"]"),
+        ["Detailed", "Compact"]
+    );
+    assert!(select_texts(&board, "a[data-density-link]:not([hx-boost=\"false\"])").is_empty());
+}

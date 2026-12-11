@@ -42,6 +42,8 @@
   }
   // Detailed / Compact links carry the expansion of the first render; on click, use the
   // expansion on screen instead so switching density keeps what is expanded.
+  // The links are not boosted (hx-boost="false"): htmx would request the href it read when
+  // it processed the link, not the one rewritten here.
   document.addEventListener("click", function (e) {
     var link = e.target instanceof Element ? e.target.closest("a[data-density-link]") : null;
     if (!link || !document.getElementById("columns")) return;
