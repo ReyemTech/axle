@@ -44,17 +44,17 @@ impl SqliteStore {
     }
 
     pub(super) async fn outbox_high_watermark(&self) -> StoreResult<i64> {
-        let scope = self.db.scope();
+        let in_scope = self.db.scope();
         Ok(
             sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM outbox WHERE scope_id = ?1")
-                .bind(scope)
+                .bind(in_scope)
                 .fetch_one(&mut *self.db.read().await?)
                 .await?,
         )
     }
 
     pub(super) async fn outbox_start_cursor(&self, lookback: i64) -> StoreResult<OutboxCursor> {
-        let scope = self.db.scope();
+        let in_scope = self.db.scope();
         let rows = sqlx::query(
             "WITH high AS (
                  SELECT COALESCE(MAX(seq), 0) AS seq FROM outbox WHERE scope_id = ?1
@@ -66,7 +66,7 @@ impl SqliteStore {
              SELECT high.seq AS high, recent.seq AS recent
                FROM high LEFT JOIN recent ON true ORDER BY recent.seq",
         )
-        .bind(scope)
+        .bind(in_scope)
         .bind(lookback.max(0))
         .fetch_all(&mut *self.db.read().await?)
         .await?;
@@ -86,12 +86,12 @@ impl SqliteStore {
     }
 
     pub(super) async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
-        let scope = self.db.scope();
+        let in_scope = self.db.scope();
         let rows = sqlx::query(
             "SELECT seq, kind, payload FROM outbox
               WHERE scope_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
         )
-        .bind(scope)
+        .bind(in_scope)
         .bind(after)
         .bind(i64::from(limit.max(1)))
         .fetch_all(&mut *self.db.read().await?)
