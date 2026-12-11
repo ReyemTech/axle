@@ -210,6 +210,11 @@ async fn run(state: AppState) {
                 () = shutdown.wait() => return,
             }
         }
+        // Coalesce the burst. This receiver is the hub's own (a broadcast receiver has its
+        // own cursor), so draining it takes nothing from the tabs' streams. Every drained
+        // event was published after its write committed, and the computation below runs
+        // after the drain, so it reads them all; an event published after the drain stays
+        // queued and triggers the next round.
         loop {
             match rx.try_recv() {
                 Ok(_) | Err(TryRecvError::Lagged(_)) => {}
