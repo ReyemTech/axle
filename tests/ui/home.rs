@@ -270,6 +270,10 @@ async fn home_regions_refresh_live_and_boosted_home_is_content_only() {
     );
     assert!(page.attrs("#home-attention", "data-keep-drafts").len() == 1);
     assert!(page.attrs("#home-panel", "hx-trigger")[0].contains("sse:overview"));
+    // The panel's refresh waits while a confirmation or Show stale is open (static/app.js
+    // keys on data-keep-drafts) and catches up on axl:refresh.
+    assert!(page.attrs("#home-panel", "data-keep-drafts").len() == 1);
+    assert!(page.attrs("#home-panel", "hx-trigger")[0].contains("axl:refresh"));
 
     // A plan arrives: the attention fragment shows it, on its own (no page around it).
     submitted_plan(&app, &infra, "Plan the bucket").await;
@@ -306,4 +310,11 @@ async fn home_regions_refresh_live_and_boosted_home_is_content_only() {
     assert_eq!(boosted.status, StatusCode::OK);
     assert!(!boosted.body.contains("data-component=\"topbar\""));
     assert!(boosted.body.contains("id=\"home-attention\""));
+}
+
+#[test]
+fn app_js_holds_a_kept_region_while_a_confirm_dialog_is_open() {
+    let js = include_str!("../../static/app.js");
+    assert!(js.contains("dialog[open]"));
+    assert!(js.contains(r#"["focusout", "input", "toggle", "close"]"#));
 }

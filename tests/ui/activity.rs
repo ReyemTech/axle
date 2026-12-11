@@ -220,6 +220,74 @@ async fn ack_these_clears_the_auto_acked_count() {
 }
 
 #[tokio::test]
+async fn board_finished_links_keep_an_explicit_all_projects() {
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent("github.com/acme/web", "mac", "codex").await;
+    for (who, title) in [(&infra, "infra old"), (&web, "web old")] {
+        let t = app.task(who, title, None).await;
+        app.complete(who, t.id).await;
+    }
+    app.clock.advance(time::Duration::days(8));
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let pid = infra.agent.project_id.unwrap();
+    let (_, cookies) = super::nav::post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &pid.to_string())]),
+        "http://localhost/ui/board",
+    )
+    .await;
+    let scoped = format!("{cookie}; {}", super::nav::scope_pair(&cookies));
+    let hrefs = |page: &Page, css: &str| -> Vec<String> {
+        page.html()
+            .select(&Selector::parse(css).unwrap())
+            .filter_map(|a| a.value().attr("href").map(str::to_string))
+            .collect()
+    };
+    // The Board opened with `?project=` (All) while a project is remembered: Finished tasks
+    // and the auto-acked count keep the explicit All, so Activity shows every project.
+    let board = app.get("/ui/board?project=", Some(&scoped)).await;
+    assert_eq!(
+        hrefs(&board, "a.history-link"),
+        ["/ui/activity?view=finished&project="]
+    );
+    assert_eq!(
+        hrefs(&board, ".auto-acked a"),
+        ["/ui/activity?view=finished&unseen=auto&project="]
+    );
+    let page = app
+        .get(
+            "/ui/activity?view=finished&unseen=auto&project=",
+            Some(&scoped),
+        )
+        .await;
+    let mut titles = select_texts(&page, ".history-row .title");
+    titles.sort();
+    assert_eq!(titles, ["infra old", "web old"]);
+    // The remembered scope alone: the links name that project.
+    let remembered = app.get("/ui/board", Some(&scoped)).await;
+    assert_eq!(
+        hrefs(&remembered, "a.history-link"),
+        [format!("/ui/activity?view=finished&project={pid}")]
+    );
+    assert_eq!(
+        hrefs(&remembered, ".auto-acked a"),
+        [format!(
+            "/ui/activity?view=finished&unseen=auto&project={pid}"
+        )]
+    );
+    // No scope at all: no `project=`.
+    let plain = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        hrefs(&plain, "a.history-link"),
+        ["/ui/activity?view=finished"]
+    );
+}
+
+#[tokio::test]
 async fn auto_unseen_honours_the_project_filter() {
     let app = app().await;
     let infra = app.agent(INFRA, "mac", "claude-code").await;

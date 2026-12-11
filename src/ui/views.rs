@@ -1266,6 +1266,23 @@ fn board_href(scope: Scope, expand: &[&str]) -> String {
     with_query("/ui/board", scope, expand)
 }
 
+/// Activity's finished tasks (only the auto-acked, unseen ones when `auto`) in the board's
+/// project scope, keeping an explicit All projects (`project=` blank) so Activity does not
+/// fall back to the remembered scope.
+fn activity_href(scope: Scope, auto: bool) -> String {
+    let project = scope.project.map(|p| p.to_string());
+    let mut pairs = vec![("view", "finished")];
+    if auto {
+        pairs.push(("unseen", "auto"));
+    }
+    if let Some(p) = project.as_deref() {
+        pairs.push(("project", p));
+    } else if scope.all {
+        pairs.push(("project", ""));
+    }
+    super::activity::href(&pairs)
+}
+
 /// How urgently a card asks for attention (lower first): urgent mail in its thread, a plan
 /// awaiting the human, blocked (itself or a subtask), in review (itself or a subtask), a
 /// lease expired or under a fifth left, then everything else.
@@ -1679,14 +1696,8 @@ async fn columns(
                 unseen: state.store.count_tasks(&unseen).await?,
                 auto_unseen,
                 ack_all_label: String::new(),
-                history_href: match project {
-                    Some(p) => format!("/ui/activity?view=finished&project={p}"),
-                    None => "/ui/activity?view=finished".to_string(),
-                },
-                auto_href: match project {
-                    Some(p) => format!("/ui/activity?view=finished&unseen=auto&project={p}"),
-                    None => "/ui/activity?view=finished&unseen=auto".to_string(),
-                },
+                history_href: activity_href(scope, false),
+                auto_href: activity_href(scope, true),
             });
             state
                 .store
