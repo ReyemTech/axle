@@ -347,15 +347,27 @@ impl Board {
             req = req.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
         }
         let req = req.body(form.map_or_else(Body::empty, Body::from)).unwrap();
-        let mut out = (StatusCode::OK, String::new());
-        let cost = measure(&self.state, async {
+        let mut out = (StatusCode::OK, String::new(), None);
+        let mut cost = measure(&self.state, async {
             let res = router(self.state.clone()).oneshot(req).await.unwrap();
             let status = res.status();
+            // The request's own count (`Server-Timing`): store calls made by this request's
+            // task only, not by the hub working in the background meanwhile.
+            let own = res
+                .headers()
+                .get("server-timing")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split("desc=\"").nth(1))
+                .and_then(|v| v.split(' ').next())
+                .and_then(|n| n.parse::<u64>().ok());
             let body = res.into_body().collect().await.unwrap().to_bytes();
-            out = (status, String::from_utf8_lossy(&body).into_owned());
+            out = (status, String::from_utf8_lossy(&body).into_owned(), own);
         })
         .await;
         assert!(out.0.is_success(), "{path}: {} {}", out.0, out.1);
+        if let Some(own) = out.2 {
+            cost.calls = own;
+        }
         (cost, out.1)
     }
 }
@@ -421,9 +433,8 @@ async fn store_calls_per_route() {
         ("back", "/ui/needs"),
     ])
     .unwrap();
-    // The tab closes first, so the hub's recomputation after the hide does not run inside
-    // the measurement; the action's out-of-band counts come from the kept snapshot.
-    drop(tab);
+    // With the tab still open, the action's out-of-band counts come from the hub's snapshot
+    // (the hub's recomputation after the hide is not this request's cost).
     let (snooze, snooze_body) = board
         .in_session("POST", "/ui/needs/hide", &cookie, &item, Some(hide_form))
         .await;
@@ -431,6 +442,7 @@ async fn store_calls_per_route() {
         snooze_body.contains(r#"id="tab-need-count""#),
         "out-of-band counts: {snooze_body}"
     );
+    drop(tab);
     // A finished, unseen task to Ack.
     let me = &board.agents[0];
     let done = board

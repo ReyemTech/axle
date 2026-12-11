@@ -1606,16 +1606,39 @@ async fn review_cap_needs(
 ) -> StoreResult<Vec<NeedCard>> {
     let mut capped = Vec::new();
     let mut wanted = Vec::new();
-    for pr in state.store.reviewed_open_prs().await? {
-        if !labels.wants(pr.task_id) {
-            continue;
+    let prs: Vec<_> = state
+        .store
+        .reviewed_open_prs()
+        .await?
+        .into_iter()
+        .filter(|pr| labels.wants(pr.task_id))
+        .collect();
+    // The PRs' tasks from the unfinished-status lists Needs you reads anyway (only Open is
+    // extra), not one read per PR: a done or cancelled task's PR is no card.
+    let mut live: std::collections::HashMap<TaskId, Task> = std::collections::HashMap::new();
+    if !prs.is_empty() {
+        for status in [
+            TaskStatus::Requested,
+            TaskStatus::Open,
+            TaskStatus::Planning,
+            TaskStatus::Claimed,
+            TaskStatus::Blocked,
+            TaskStatus::Review,
+            TaskStatus::Delivering,
+        ] {
+            live.extend(
+                labels
+                    .tasks_in(status)
+                    .await?
+                    .into_iter()
+                    .map(|t| (t.id, t)),
+            );
         }
-        let Some(task) = state.store.get_task(pr.task_id).await? else {
+    }
+    for pr in prs {
+        let Some(task) = live.get(&pr.task_id).cloned() else {
             continue;
         };
-        if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
-            continue;
-        }
         let cap = all.get(Some(task.project_id)).review_max_rounds();
         let at = pr.checked_at.unwrap_or(task.updated_at);
         if pr.review_rounds >= cap {
