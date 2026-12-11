@@ -167,9 +167,10 @@ async fn pages_link_hashed_immutable_assets() {
         )
         .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    // The error page renders through the one shell, so it links every shell asset, hashed.
     assert_eq!(
         asset_urls(&missing),
-        [axle::ui::assets::url("app.css")],
+        ["app.css", "htmx.min.js", "htmx-ext-sse.js", "app.js"].map(axle::ui::assets::url),
         "{}",
         missing.body
     );
