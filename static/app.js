@@ -480,15 +480,27 @@
     }
   }, true);
 
-  // Boosted navigation swaps only <main>; the kept top bar marks the new page's tab.
+  // Boosted navigation swaps only <main>; the kept top bar marks the new page's item, and
+  // More names the current page when it sits in its menu ("More: Settings").
   function markCurrentTab() {
     var main = document.getElementById("main");
     if (!main) return;
     var href = main.getAttribute("data-nav-current") || "";
-    document.querySelectorAll("nav.tabs a").forEach(function (a) {
-      if (href && a.getAttribute("href") === href) a.setAttribute("aria-current", "page");
-      else a.removeAttribute("aria-current");
+    var underMore = "";
+    document.querySelectorAll("nav.tabs a[data-nav-item]").forEach(function (a) {
+      if (href && a.getAttribute("href") === href) {
+        a.setAttribute("aria-current", "page");
+        if (a.closest("details.more")) underMore = a.textContent.trim();
+      } else a.removeAttribute("aria-current");
     });
+    var more = document.querySelector("details.more");
+    if (more) {
+      more.open = false;
+      var label = more.querySelector("[data-more-current]");
+      if (label) label.textContent = underMore ? ": " + underMore : "";
+      var summary = more.querySelector("summary");
+      if (summary) summary.toggleAttribute("data-current", !!underMore);
+    }
   }
   document.addEventListener("htmx:afterSettle", function (e) {
     if (e.target && e.target.id === "main") {
@@ -550,6 +562,97 @@
       var d = closer.closest("dialog");
       if (d) d.close();
     }
+  });
+
+  // More: closes on a click outside it or on Escape (focus returns to its summary).
+  document.addEventListener("click", function (e) {
+    var t = e.target instanceof Element ? e.target : null;
+    document.querySelectorAll("details.more[open]").forEach(function (d) {
+      if (!t || !d.contains(t) || (t.closest("a") && d.contains(t.closest("a")))) d.open = false;
+    });
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key !== "Escape") return;
+    document.querySelectorAll("details.more[open]").forEach(function (d) {
+      d.open = false;
+      var s = d.querySelector("summary");
+      if (s) s.focus();
+    });
+  });
+
+  // The ⌘K / Ctrl+K palette (spec C.5): a native modal <dialog>, so focus stays inside it
+  // and Esc closes it; on close, focus returns to where it was. Results come from
+  // /ui/search/results as server-rendered (escaped) HTML; arrows move between them and
+  // Enter follows the focused link or button. Without script, the bar's link opens the
+  // /ui/search page instead.
+  var paletteReturn = null;
+  var isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
+  document.querySelectorAll("[data-palette-key]").forEach(function (k) {
+    k.textContent = isMac ? "\u2318K" : "Ctrl K";
+  });
+  document.documentElement.classList.add("js");
+  function palette() { return document.getElementById("palette"); }
+  function openPalette() {
+    var d = palette();
+    if (!d || typeof d.showModal !== "function") return false;
+    if (d.open) return true;
+    paletteReturn = document.activeElement;
+    d.showModal();
+    var input = document.getElementById("palette-q");
+    if (input) {
+      input.value = "";
+      input.focus();
+      if (window.htmx) window.htmx.trigger(input, "palette-open");
+    }
+    return true;
+  }
+  function paletteItems() {
+    var d = palette();
+    return d ? Array.prototype.slice.call(d.querySelectorAll("[data-palette-item]")) : [];
+  }
+  document.addEventListener("click", function (e) {
+    var t = e.target instanceof Element ? e.target.closest("[data-palette-open]") : null;
+    if (t && openPalette()) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+  document.addEventListener("keydown", function (e) {
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === "k" || e.key === "K")) {
+      var d = palette();
+      if (d && d.open) { e.preventDefault(); d.close(); return; }
+      if (openPalette()) e.preventDefault();
+      return;
+    }
+    var dlg = palette();
+    if (!dlg || !dlg.open || !dlg.contains(e.target)) return;
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    var items = paletteItems();
+    if (!items.length) return;
+    e.preventDefault();
+    var i = items.indexOf(document.activeElement);
+    if (e.key === "ArrowDown") i = i < 0 ? 0 : Math.min(items.length - 1, i + 1);
+    else if (i <= 0) { document.getElementById("palette-q").focus(); return; }
+    else i -= 1;
+    items[i].focus();
+  });
+  document.addEventListener("keydown", function (e) {
+    // Enter in the field opens the first result, as a jump.
+    if (e.key !== "Enter" || !(e.target instanceof Element) || e.target.id !== "palette-q") return;
+    var first = paletteItems()[0];
+    if (first) { e.preventDefault(); first.click(); }
+  });
+  document.addEventListener("close", function (e) {
+    if (e.target !== palette()) return;
+    var back = paletteReturn;
+    paletteReturn = null;
+    if (back && typeof back.focus === "function" && document.contains(back)) back.focus();
+  }, true);
+  // A palette link navigates (boosted); close the dialog so the new page is not covered.
+  document.addEventListener("click", function (e) {
+    var a = e.target instanceof Element ? e.target.closest("#palette a[data-palette-item]") : null;
+    var d = palette();
+    if (a && d && d.open) d.close();
   });
 
   // Toasts: a response's HX-Trigger {"toast": {"text": "...", "tone": "ok"}} adds one to the

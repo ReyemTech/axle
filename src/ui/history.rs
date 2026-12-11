@@ -96,8 +96,9 @@ fn href(auto: bool, project: Option<&str>, q: &str, after: Option<&str>) -> Stri
 pub async fn history(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
-    Query(q): Query<HistoryQuery>,
+    Query(mut q): Query<HistoryQuery>,
 ) -> UiResult<Response> {
+    q.project = super::nav::scoped_project(&state, &session, q.project.take()).await?;
     let now = state.clock.now();
     let project = board_filter(
         &*state.store,

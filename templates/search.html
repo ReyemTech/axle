@@ -1,0 +1,14 @@
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% block title %}Search or jump{% endblock %}
+{% block content %}
+{% call layout::page_head("Search or jump") %}
+  <p class="muted">Pages, project scope, or a task by its id (<code>axl-…</code>). Press Ctrl K or ⌘K on any page to open this as a palette.</p>
+{% endcall %}
+<form action="/ui/search" method="get" role="search" class="button-row">
+  <label for="search-page-q" class="visually-hidden">Search pages and projects, or type a task id</label>
+  <input id="search-page-q" name="q" type="search" value="{{ results.q }}" autocomplete="off">
+  <button type="submit">Search</button>
+</form>
+<div class="palette-page">{{ results }}</div>
+{% endblock %}

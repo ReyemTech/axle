@@ -1,0 +1,337 @@
+//! Navigation (rework phase 3): the four primary items and More, `aria-current`, the
+//! remembered project scope and its URL override, the palette's search and the Wake-ups
+//! toggle behind a confirm.
+
+use super::*;
+use axle::domain::short_id;
+
+/// `name=value` pairs from every `Set-Cookie` of a response, joined for a `Cookie` header.
+async fn post_cookies(
+    app: &App,
+    path: &str,
+    cookie: &str,
+    body: &str,
+    referer: &str,
+) -> (Page, Vec<String>) {
+    let req = Request::post(path)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::COOKIE, cookie)
+        .header(header::HOST, "localhost")
+        .header(header::REFERER, referer)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = app.router.clone().oneshot(req).await.unwrap();
+    let cookies: Vec<String> = res
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect();
+    let status = res.status();
+    let location = res
+        .headers()
+        .get(header::LOCATION)
+        .map(|v| v.to_str().unwrap().to_string());
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        Page {
+            status,
+            location,
+            set_cookie: None,
+            body: String::from_utf8(bytes.to_vec()).unwrap(),
+        },
+        cookies,
+    )
+}
+
+/// The scope cookie's `name=value` from a set of `Set-Cookie` values.
+fn scope_pair(cookies: &[String]) -> String {
+    let c = cookies
+        .iter()
+        .find(|c| c.split('=').next().unwrap().ends_with("_scope"))
+        .expect("scope cookie");
+    cookie_pair(c)
+}
+
+#[tokio::test]
+async fn nav_has_four_primary_items_and_more_with_insights_and_admin() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let primary: Vec<String> = select_texts(&page, "nav.tabs > a[data-nav-item]")
+        .iter()
+        .map(|t| t.split_whitespace().next().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(primary, ["Home", "Needs", "Board", "Activity"]);
+    assert_eq!(
+        select_texts(&page, "nav.tabs details.more > summary")[0].trim(),
+        "More"
+    );
+    assert_eq!(select_texts(&page, ".more-group"), ["Insights", "Admin"]);
+    assert_eq!(
+        select_texts(&page, "ul[aria-labelledby=more-insights] a"),
+        ["Usage", "Metrics", "Engine", "History"]
+    );
+    assert_eq!(
+        select_texts(&page, "ul[aria-labelledby=more-admin] a"),
+        ["Projects", "Tokens", "Settings", "Approve a code"]
+    );
+    assert_eq!(
+        select_texts(&page, ".more-menu .logout button"),
+        ["Log out"]
+    );
+    // The old eleven tabs are gone from the row.
+    assert!(select_texts(&page, "nav.tabs > a").len() == 4);
+}
+
+#[tokio::test]
+async fn aria_current_marks_the_page_and_more_names_it() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&board, "nav.tabs a[aria-current=page]"),
+        ["Board"]
+    );
+    assert!(select_texts(&board, "summary[data-current]").is_empty());
+    let settings = app.get("/ui/settings", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&settings, "nav.tabs a[aria-current=page]"),
+        ["Settings"]
+    );
+    assert_eq!(
+        select_texts(&settings, "summary[data-current] [data-more-current]"),
+        [": Settings"]
+    );
+    let home = app.get("/ui/", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&home, "nav.tabs a[aria-current=page]"),
+        ["Home"]
+    );
+    let inbox = app.get("/ui/inbox", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&inbox, "nav.tabs a[aria-current=page]"),
+        ["Activity"]
+    );
+}
+
+#[tokio::test]
+async fn the_scope_is_remembered_and_the_url_wins() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let b = app.agent(WEB_APP, "mac", "claude-code").await;
+    app.task(&a, "Infra only task", None).await;
+    app.task(&b, "Web only task", None).await;
+    let infra = a.agent.project_id.unwrap();
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let (page, cookies) = post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &infra.to_string())]),
+        "http://localhost/ui/board",
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    assert_eq!(page.location.as_deref(), Some("/ui/board"));
+    let both = format!("{cookie}; {}", scope_pair(&cookies));
+
+    // Remembered: the board shows only the scoped project, and the picker selects it.
+    let board = app.get("/ui/board", Some(&both)).await;
+    assert!(board.body.contains("Infra only task"));
+    assert!(!board.body.contains("Web only task"));
+    let selected = board
+        .html()
+        .select(&Selector::parse("#scope-picker option[selected]").unwrap())
+        .next()
+        .unwrap()
+        .value()
+        .attr("value")
+        .unwrap()
+        .to_string();
+    assert_eq!(selected, infra.to_string());
+
+    // The URL wins: blank is All projects for this view.
+    let all = app.get("/ui/board?project=", Some(&both)).await;
+    assert!(all.body.contains("Infra only task") && all.body.contains("Web only task"));
+
+    // A boosted navigation honours the same scope.
+    let req = Request::get("/ui/board")
+        .header(header::COOKIE, &both)
+        .header("HX-Request", "true")
+        .header("HX-Boosted", "true")
+        .body(Body::empty())
+        .unwrap();
+    let boosted = app.send(req).await;
+    assert!(boosted.body.contains("Infra only task"));
+    assert!(!boosted.body.contains("Web only task"));
+
+    // All projects forgets it; a page URL naming a project follows the new choice.
+    let (page, cookies) = post_cookies(
+        &app,
+        "/ui/scope",
+        &both,
+        &form(&csrf, &[("project", "")]),
+        &format!("http://localhost/ui/board?project={infra}&priority=high"),
+    )
+    .await;
+    assert_eq!(page.location.as_deref(), Some("/ui/board?priority=high"));
+    assert!(
+        cookies
+            .iter()
+            .any(|c| c.contains("_scope=;") && c.contains("Max-Age=0"))
+    );
+}
+
+#[tokio::test]
+async fn changing_the_scope_needs_the_csrf_token_and_a_real_project() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.post_form("/ui/scope", Some(&cookie), "project=").await;
+    assert_eq!(page.status, StatusCode::FORBIDDEN);
+    let csrf = csrf_for(&app, &cookie).await;
+    let page = app
+        .post_form(
+            "/ui/scope",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[("project", "0190b5a0-0000-7000-8000-000000000001")],
+            ),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::NOT_FOUND);
+    // The picker's form carries the token.
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(
+            &board,
+            "form.scope[method=post][action='/ui/scope'] input[name=csrf]"
+        )
+        .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn the_palette_lists_pages_projects_and_resolves_a_short_id() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let b = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = app.task(&a, "Rotate <b>keys</b>", None).await;
+    let other = app.task(&b, "Web thing", None).await;
+    let cookie = app.login().await;
+
+    let all = app.get("/ui/search/results?q=", Some(&cookie)).await;
+    assert_eq!(all.status, StatusCode::OK);
+    assert!(all.body.contains("Go to Board") && all.body.contains("Go to Settings"));
+    assert!(all.body.contains("Scope to All projects"));
+    let projects = select_texts(&all, "#palette-projects ~ ul button");
+    assert_eq!(projects.len(), 3, "{projects:?}");
+    // Project choices are CSRF-protected POSTs.
+    assert_eq!(
+        select_texts(&all, "form[action='/ui/scope'] input[name=csrf]").len(),
+        3
+    );
+
+    let filtered = app.get("/ui/search/results?q=sett", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&filtered, "#palette-pages ~ ul a"),
+        ["Go to Settings Admin"]
+    );
+
+    let short = short_id(t.id);
+    let found = app
+        .get(&format!("/ui/search/results?q={short}"), Some(&cookie))
+        .await;
+    let hrefs: Vec<String> = found
+        .html()
+        .select(&Selector::parse("#palette-tasks ~ ul a").unwrap())
+        .map(|a| a.value().attr("href").unwrap().to_string())
+        .collect();
+    assert_eq!(hrefs, [format!("/ui/tasks/{}", t.id)]);
+    // A peer-written title is escaped, never markup.
+    assert!(
+        found.body.contains("Rotate &#60;b&#62;keys"),
+        "{}",
+        found.body
+    );
+    assert!(!found.body.contains("<b>keys</b>"));
+
+    // Scope isolation: with a remembered scope, another project's task is not listed.
+    let csrf = csrf_for(&app, &cookie).await;
+    let (_, cookies) = post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(
+            &csrf,
+            &[("project", &a.agent.project_id.unwrap().to_string())],
+        ),
+        "http://localhost/ui/",
+    )
+    .await;
+    let scoped = format!("{cookie}; {}", scope_pair(&cookies));
+    let miss = app
+        .get(
+            &format!("/ui/search/results?q={}", short_id(other.id)),
+            Some(&scoped),
+        )
+        .await;
+    assert!(select_texts(&miss, "#palette-tasks ~ ul a").is_empty());
+    assert!(miss.text().contains("No task with the id"));
+
+    // Without JS, /ui/search is a page with the same results.
+    let page = app.get("/ui/search?q=board", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("Go to Board"));
+}
+
+#[tokio::test]
+async fn wake_ups_toggle_states_its_state_and_requires_a_confirm() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    // The opener is a plain button naming the state; only the dialog's form posts.
+    let opener = select_texts(&page, ".wake > button[data-dialog-open=wake-toggle]");
+    assert_eq!(opener, ["Wake-ups: on"]);
+    assert!(select_texts(&page, ".wake > form").is_empty());
+    assert_eq!(
+        select_texts(
+            &page,
+            "dialog#wake-toggle form[action='/ui/settings/wake-pause'] button[type=submit]"
+        ),
+        ["Pause wake-ups"]
+    );
+    let pause_fields = page
+        .html()
+        .select(&Selector::parse("dialog#wake-toggle input[name=pause][value=on]").unwrap())
+        .count();
+    assert_eq!(pause_fields, 1);
+    assert!(
+        page.body
+            .contains("No agent is woken for new work until you resume")
+    );
+
+    let csrf = csrf_of(&page);
+    let (res, _) = post_cookies(
+        &app,
+        "/ui/settings/wake-pause",
+        &cookie,
+        &form(&csrf, &[("pause", "on")]),
+        "http://localhost/ui/board",
+    )
+    .await;
+    assert_eq!(res.location.as_deref(), Some("/ui/board"));
+    let paused = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&paused, ".wake[data-state=paused] > button"),
+        ["Wake-ups: paused"]
+    );
+    assert_eq!(
+        select_texts(&paused, "dialog#wake-toggle button[type=submit]"),
+        ["Resume wake-ups"]
+    );
+}

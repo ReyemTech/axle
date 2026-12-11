@@ -5,12 +5,14 @@
 
 use askama::Template;
 
+use crate::domain::ProjectId;
 use crate::http::AppState;
 use crate::store::StoreResult;
 use crate::ui::SessionCtx;
-use crate::ui::views::{Pulse, pulse_counts};
+use crate::ui::components::{ConfirmDialog, ProjectPicker};
+use crate::ui::views::{Pulse, ScopeProject, pulse_counts};
 
-/// The top bar's sections, in their order there. `None` marks no tab current (sign-in).
+/// The top bar's sections. `None` marks no item current (sign-in, the gallery).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Nav {
     None,
@@ -25,72 +27,56 @@ pub enum Nav {
     Projects,
     Tokens,
     Settings,
+    /// Approve a code (connect a machine, move grant).
+    Connect,
 }
 
-/// One top-bar tab: where it goes and its label.
+/// Where a nav item sits: the primary row or a group of the More menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavGroup {
+    Primary,
+    Insights,
+    Admin,
+}
+
+/// One nav item: where it goes, its label and its group.
 pub struct NavItem {
     pub nav: Nav,
     pub href: &'static str,
     pub label: &'static str,
+    pub group: NavGroup,
 }
 
-/// The top bar's tabs. Phase 3 of the UI rework regroups them; until then, all eleven.
-pub const NAV_ITEMS: [NavItem; 11] = [
+const fn item(nav: Nav, href: &'static str, label: &'static str, group: NavGroup) -> NavItem {
     NavItem {
-        nav: Nav::Overview,
-        href: "/ui/",
-        label: "Overview",
-    },
-    NavItem {
-        nav: Nav::Board,
-        href: "/ui/board",
-        label: "Board",
-    },
-    NavItem {
-        nav: Nav::Needs,
-        href: "/ui/needs",
-        label: "Needs you",
-    },
-    NavItem {
-        nav: Nav::History,
-        href: "/ui/history",
-        label: "History",
-    },
-    NavItem {
-        nav: Nav::Usage,
-        href: "/ui/usage",
-        label: "Usage",
-    },
-    NavItem {
-        nav: Nav::Metrics,
-        href: "/ui/metrics",
-        label: "Metrics",
-    },
-    NavItem {
-        nav: Nav::Engine,
-        href: "/ui/engine",
-        label: "Engine",
-    },
-    NavItem {
-        nav: Nav::Inbox,
-        href: "/ui/inbox",
-        label: "Inbox",
-    },
-    NavItem {
-        nav: Nav::Projects,
-        href: "/ui/projects",
-        label: "Projects",
-    },
-    NavItem {
-        nav: Nav::Tokens,
-        href: "/ui/tokens",
-        label: "Tokens",
-    },
-    NavItem {
-        nav: Nav::Settings,
-        href: "/ui/settings",
-        label: "Settings",
-    },
+        nav,
+        href,
+        label,
+        group,
+    }
+}
+
+/// Every destination (spec C.1): four primary items, then More's Insights and Admin.
+/// Home is the overview and Activity the inbox until phase 4 rebuilds them; History sits
+/// under Insights until Activity absorbs it.
+pub const NAV_ITEMS: [NavItem; 12] = [
+    item(Nav::Overview, "/ui/", "Home", NavGroup::Primary),
+    item(Nav::Needs, "/ui/needs", "Needs you", NavGroup::Primary),
+    item(Nav::Board, "/ui/board", "Board", NavGroup::Primary),
+    item(Nav::Inbox, "/ui/inbox", "Activity", NavGroup::Primary),
+    item(Nav::Usage, "/ui/usage", "Usage", NavGroup::Insights),
+    item(Nav::Metrics, "/ui/metrics", "Metrics", NavGroup::Insights),
+    item(Nav::Engine, "/ui/engine", "Engine", NavGroup::Insights),
+    item(Nav::History, "/ui/history", "History", NavGroup::Insights),
+    item(Nav::Projects, "/ui/projects", "Projects", NavGroup::Admin),
+    item(Nav::Tokens, "/ui/tokens", "Tokens", NavGroup::Admin),
+    item(Nav::Settings, "/ui/settings", "Settings", NavGroup::Admin),
+    item(
+        Nav::Connect,
+        "/ui/connect",
+        "Approve a code",
+        NavGroup::Admin,
+    ),
 ];
 
 /// What every page's layout needs: signed in, the top bar and its counts; signed out, the
@@ -104,6 +90,8 @@ pub struct Shell {
     pub(crate) notice: Option<&'static str>,
     pub(crate) pulse: Option<Pulse>,
     pub(crate) nav: Nav,
+    /// The remembered project scope, selected in the top bar's picker.
+    pub(crate) scope: Option<ProjectId>,
     /// A boosted navigation: render `<title>` and `<main id="main">` only, no top bar and
     /// no pulse (`crate::ui::transport`).
     pub(crate) partial: bool,
@@ -127,6 +115,7 @@ impl Shell {
             notice: session.notice,
             pulse: None,
             nav,
+            scope: session.scope,
             partial: true,
         }
     }
@@ -140,6 +129,7 @@ impl Shell {
             notice: session.notice,
             pulse: Some(pulse),
             nav,
+            scope: session.scope,
             partial: session.partial,
         }
     }
@@ -152,6 +142,7 @@ impl Shell {
             notice: None,
             pulse: None,
             nav: Nav::None,
+            scope: None,
             partial: false,
         }
     }
@@ -175,7 +166,8 @@ impl Shell {
     }
 }
 
-/// The dark top bar: brand, tabs, page filter, pulse, wake-ups switch and Log out.
+/// The dark top bar: brand, project scope, the four primary items and More, the palette,
+/// the page filter, the pulse, the Wake-ups toggle (with a confirm) and, in More, Log out.
 #[derive(Template)]
 #[template(path = "components/topbar.html")]
 pub struct TopBar<'a> {
@@ -183,12 +175,68 @@ pub struct TopBar<'a> {
 }
 
 impl TopBar<'_> {
-    fn items(&self) -> &'static [NavItem] {
-        &NAV_ITEMS
+    fn primary(&self) -> impl Iterator<Item = &'static NavItem> {
+        NAV_ITEMS.iter().filter(|i| i.group == NavGroup::Primary)
+    }
+
+    fn insights(&self) -> impl Iterator<Item = &'static NavItem> {
+        NAV_ITEMS.iter().filter(|i| i.group == NavGroup::Insights)
+    }
+
+    fn admin(&self) -> impl Iterator<Item = &'static NavItem> {
+        NAV_ITEMS.iter().filter(|i| i.group == NavGroup::Admin)
     }
 
     fn current(&self, item: &NavItem) -> bool {
         item.nav == self.shell.nav
+    }
+
+    /// The current page's label when it sits under More, so the closed menu still says
+    /// where you are ("More: Settings").
+    fn more_current(&self) -> Option<&'static str> {
+        NAV_ITEMS
+            .iter()
+            .find(|i| i.nav == self.shell.nav && i.group != NavGroup::Primary)
+            .map(|i| i.label)
+    }
+
+    /// The project scope picker over every project, the remembered one selected.
+    fn picker(&self) -> ProjectPicker {
+        let projects: &[ScopeProject] = self.shell.pulse.as_ref().map_or(&[], |p| &p.projects);
+        projects.iter().fold(
+            ProjectPicker::new("scope-picker", "project", "Project scope")
+                .with_all("All projects")
+                .hidden_label()
+                .autosubmit(),
+            |p, o| p.option(o.id, Some(&o.key), &o.name, self.shell.scope == Some(o.id)),
+        )
+    }
+
+    /// Pause or resume, behind a confirm that names the consequence.
+    fn wake_dialog(&self, paused: &bool, token: &str) -> ConfirmDialog {
+        let dialog = if *paused {
+            ConfirmDialog::new(
+                "wake-toggle",
+                "Wake-ups: paused",
+                "Resume wake-ups?",
+                "Agents are woken again for new work, and queued wake-ups are placed now.",
+                "/ui/settings/wake-pause",
+                "Resume wake-ups",
+                token,
+            )
+        } else {
+            ConfirmDialog::new(
+                "wake-toggle",
+                "Wake-ups: on",
+                "Pause wake-ups?",
+                "No agent is woken for new work until you resume. Work already running goes on.",
+                "/ui/settings/wake-pause",
+                "Pause wake-ups",
+                token,
+            )
+            .field("pause", "on")
+        };
+        dialog.reload()
     }
 }
 

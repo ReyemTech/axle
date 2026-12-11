@@ -1297,6 +1297,7 @@ pub struct WakePauseForm {
 /// The wake-up kill switch. Resuming places the work that queued up meanwhile.
 pub async fn set_wake_paused(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Form(form): Form<WakePauseForm>,
 ) -> UiResult<Response> {
     let pause = form.pause == "on";
@@ -1320,7 +1321,13 @@ pub async fn set_wake_paused(
             }
         }
     }
-    Ok(see_other("/ui/"))
+    // Back to the page the toggle was used on (its bar now shows the new state).
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let back = super::same_origin_back(&headers, host).unwrap_or_else(|| "/ui/".into());
+    Ok(see_other(&back))
 }
 
 /// "Move tasks and history to it": adopts the git remote a local project's folder now has

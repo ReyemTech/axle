@@ -25,6 +25,7 @@ pub mod history;
 pub mod inbox;
 pub mod markdown;
 pub mod move_grant;
+pub mod nav;
 pub mod needs;
 mod process_metrics;
 pub mod settings;
@@ -79,6 +80,8 @@ pub struct UiState {
     cookie: String,
     /// The one-shot cookie that shows `SESSION_REFRESHED` on the next page.
     notice_cookie: String,
+    /// The remembered project scope's cookie (`nav`).
+    pub(crate) scope_cookie: String,
     /// The top bar's counts, computed once per burst of events for every open tab.
     pub(crate) pulse: transport::PulseHub,
 }
@@ -100,6 +103,9 @@ pub struct SessionCtx {
     pub notice: Option<&'static str>,
     /// A boosted navigation: the page renders only its content (`transport`).
     pub partial: bool,
+    /// The remembered project scope (the top bar's picker, `nav::SCOPE_COOKIE`); `None` is
+    /// All projects. Pages read it through [`nav::scoped_project`].
+    pub scope: Option<crate::domain::ProjectId>,
 }
 
 /// The session cookie name for a server bound to `bind` and reached at `public_url`:
@@ -119,6 +125,7 @@ impl UiState {
             sessions: Mutex::new(HashMap::new()),
             login_limit: RateLimiter::per_minute(LOGIN_PER_MINUTE),
             notice_cookie: format!("{cookie}_notice"),
+            scope_cookie: format!("{cookie}_scope"),
             cookie,
             pulse: transport::PulseHub::default(),
         }
@@ -141,6 +148,7 @@ impl UiState {
             logout: true,
             notice: None,
             partial: false,
+            scope: None,
         };
         let mut sessions = self.sessions();
         sessions.retain(|_, s| s.expires_at > now);
@@ -164,6 +172,7 @@ impl UiState {
                 logout: true,
                 notice: None,
                 partial: false,
+                scope: None,
             }),
             Some(_) => {
                 sessions.remove(id);
@@ -288,6 +297,9 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/projects/{id}/hook/rotate", post(signals::rotate_hook))
         .route("/ui/projects/{id}/hook/delete", post(signals::delete_hook))
         .route("/ui/settings/wake-pause", post(actions::set_wake_paused))
+        .route("/ui/scope", post(nav::set_scope))
+        .route("/ui/search", get(nav::search_page))
+        .route("/ui/search/results", get(nav::search_results))
         .route("/ui/settings", get(settings::settings_page))
         .route("/ui/settings/set", post(settings::set_setting))
         .route("/ui/settings/reset", post(settings::reset_setting))
@@ -392,7 +404,7 @@ fn session_cookie<'a>(state: &AppState, headers: &'a HeaderMap) -> Option<&'a st
 
 /// A `Set-Cookie` for `name=value` under `/ui` (`HttpOnly`, `SameSite=Strict`, and `Secure`
 /// when configured) lasting `max_age` seconds; 0 clears it.
-fn ui_cookie(state: &AppState, name: &str, value: &str, max_age: i64) -> HeaderValue {
+pub(crate) fn ui_cookie(state: &AppState, name: &str, value: &str, max_age: i64) -> HeaderValue {
     let secure = if state.config.cookie_secure {
         "; Secure"
     } else {
@@ -443,6 +455,8 @@ async fn require_session(State(state): State<AppState>, req: Request, next: Next
     };
     session.logout = !open;
     session.partial = transport::wants_content_only(req.headers(), req.method());
+    session.scope = cookie_value(req.headers(), &state.ui.scope_cookie)
+        .and_then(|v| v.parse::<crate::domain::ProjectId>().ok());
     let boost = transport::BoostFlags::of(req.headers(), req.method());
     let mut req = req;
     let mut clear_notice = None;
@@ -515,7 +529,7 @@ fn session_refreshed(
 
 /// The path and query of the request's `Referer` when it is an http(s) URL on `host` (the
 /// request's own `Host`) under `/ui`; `None` otherwise, so it cannot be an open redirect.
-fn same_origin_back(headers: &HeaderMap, host: &str) -> Option<String> {
+pub(crate) fn same_origin_back(headers: &HeaderMap, host: &str) -> Option<String> {
     let referer = headers.get(header::REFERER)?.to_str().ok()?;
     let rest = referer
         .strip_prefix("https://")

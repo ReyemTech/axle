@@ -56,7 +56,7 @@ async fn render(
     view: View,
 ) -> UiResult<Response> {
     let page = MoveGrantPage {
-        shell: Shell::load(state, &session, Nav::Tokens).await?,
+        shell: Shell::load(state, &session, Nav::Connect).await?,
         error: view.error,
         request: view.request,
         outcome: view.outcome,

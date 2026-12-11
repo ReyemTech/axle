@@ -2131,8 +2131,9 @@ pub async fn board(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
     headers: HeaderMap,
-    Query(q): Query<BoardQuery>,
+    Query(mut q): Query<BoardQuery>,
 ) -> UiResult<Response> {
+    q.project = super::nav::scoped_project(&state, &session, q.project.take()).await?;
     let filter = board_filter(&*state.store, &q).await?;
     let mut labels = Labels::load(&*state.store).await?;
     let filter_id = filter.as_ref().map(|p| p.id);
@@ -2547,6 +2548,30 @@ pub struct Pulse {
     /// The owner's `ui.theme` (`light`, `dark` or `system`), set on every signed-in page
     /// with the top bar.
     pub theme: &'static str,
+    /// Every project, by name, for the top bar's scope picker and the palette.
+    pub projects: Vec<ScopeProject>,
+}
+
+/// One project the scope picker offers.
+pub struct ScopeProject {
+    pub id: ProjectId,
+    pub key: String,
+    pub name: String,
+}
+
+/// Every project in `labels`, by name then key.
+pub(super) fn scope_projects(labels: &Labels<'_>) -> Vec<ScopeProject> {
+    let mut all: Vec<ScopeProject> = labels
+        .projects
+        .values()
+        .map(|p| ScopeProject {
+            id: p.id,
+            key: p.key.clone(),
+            name: p.display_name.clone(),
+        })
+        .collect();
+    all.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
+    all
 }
 
 pub async fn pulse_counts(state: &AppState) -> StoreResult<Pulse> {
@@ -2586,6 +2611,7 @@ pub(super) async fn pulse_with(
         theme: settings::effective_or_defaults(&*state.store, None)
             .await
             .theme(),
+        projects: scope_projects(labels),
     })
 }
 

@@ -1,0 +1,23 @@
+{#- The palette's grouped results (src/ui/nav.rs). Links open a page or task; a project is a
+    small POST form that sets the scope. Titles are peer-written: askama escapes them. -#}
+{% import "components/ui.html" as ui %}
+<div class="palette-groups" data-component="palette-results">
+{% if !tasks.is_empty() %}<section class="palette-group" aria-labelledby="palette-tasks">
+  <h3 id="palette-tasks" class="palette-group-title">Tasks</h3>
+  <ul>{% for t in tasks %}<li><a class="palette-item" href="{{ t.href }}" data-palette-item><span class="short-id">{{ t.short }}</span> {{ t.title }} <span class="muted">in {{ t.project }}</span></a></li>{% endfor %}</ul>
+</section>{% endif %}
+{% if task_missing %}<p class="palette-note muted" role="status">No task with the id {{ q }} in this scope.</p>{% endif %}
+{% if !pages.is_empty() %}<section class="palette-group" aria-labelledby="palette-pages">
+  <h3 id="palette-pages" class="palette-group-title">Pages</h3>
+  <ul>{% for p in pages %}<li><a class="palette-item" href="{{ p.href }}" data-palette-item>Go to {{ p.label }}{% if let Some(g) = p.group %} <span class="muted">{{ g }}</span>{% endif %}</a></li>{% endfor %}</ul>
+</section>{% endif %}
+{% if !projects.is_empty() %}<section class="palette-group" aria-labelledby="palette-projects">
+  <h3 id="palette-projects" class="palette-group-title">Project scope</h3>
+  <ul>{% for p in projects %}<li><form method="post" action="/ui/scope" hx-boost="false">
+    {% call ui::csrf(token) %}{% endcall %}
+    <input type="hidden" name="project" value="{{ p.id }}">
+    <button type="submit" class="palette-item" data-palette-item{% if p.current %} aria-current="true"{% endif %}>Scope to {{ p.name }}{% if let Some(k) = p.key %} <span class="muted">{{ k }}</span>{% endif %}{% if p.current %} <span class="muted">(current)</span>{% endif %}</button>
+  </form></li>{% endfor %}</ul>
+</section>{% endif %}
+{% if self.is_empty() && !task_missing %}<p class="palette-note muted" role="status">Nothing matches “{{ q }}”.</p>{% endif %}
+</div>

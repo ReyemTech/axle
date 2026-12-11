@@ -3,8 +3,9 @@
 <dialog id="{{ id }}" class="dialog" aria-labelledby="{{ id }}-title" data-component="dialog" data-kind="confirm">
   <h2 id="{{ id }}-title" class="dialog-title">{{ title }}</h2>
   <p class="dialog-consequence">{{ consequence }}</p>
-  <form method="post" action="{{ action }}" class="button-row">
+  <form method="post" action="{{ action }}" class="button-row"{% if reload %} hx-boost="false"{% endif %}>
     {% call ui::csrf(token) %}{% endcall %}
+    {% for (name, value) in fields %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
     <button type="submit"{% if danger %} class="danger"{% endif %}>{{ verb }}</button>
     <button type="button" class="secondary" data-dialog-close>Close</button>
   </form>

@@ -317,19 +317,19 @@ async fn every_page_renders_through_the_shell() {
     let task = app.task(&infra, "Ship the shell", None).await;
     let cookie = app.login().await;
     for (path, current) in [
-        ("/ui/".to_string(), "Overview"),
+        ("/ui/".to_string(), "Home"),
         ("/ui/board".to_string(), "Board"),
         ("/ui/needs".to_string(), "Needs you"),
         ("/ui/history".to_string(), "History"),
         ("/ui/usage".to_string(), "Usage"),
         ("/ui/metrics".to_string(), "Metrics"),
         ("/ui/engine".to_string(), "Engine"),
-        ("/ui/inbox".to_string(), "Inbox"),
+        ("/ui/inbox".to_string(), "Activity"),
         ("/ui/projects".to_string(), "Projects"),
         ("/ui/tokens".to_string(), "Tokens"),
         ("/ui/settings".to_string(), "Settings"),
         (format!("/ui/tasks/{}", task.id), "Board"),
-        ("/ui/connect".to_string(), "Tokens"),
+        ("/ui/connect".to_string(), "Approve a"),
     ] {
         let page = app.get(&path, Some(&cookie)).await;
         assert_eq!(page.status, StatusCode::OK, "{path}: {}", page.body);
@@ -350,8 +350,10 @@ async fn every_page_renders_through_the_shell() {
             "{path}: the pulse counts"
         );
         assert!(
-            doc.select(&sel("form.wake-pause button")).next().is_some(),
-            "{path}: Pause wake-ups"
+            doc.select(&sel(".wake > button[data-dialog-open]"))
+                .next()
+                .is_some(),
+            "{path}: the Wake-ups toggle"
         );
         assert!(
             doc.select(&sel("html[data-theme]")).next().is_some(),

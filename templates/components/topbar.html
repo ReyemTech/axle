@@ -1,26 +1,59 @@
 {#- The top bar (TopBar, src/ui/components/shell.rs): the only place the bar's markup lives.
-    Boosted navigation keeps it; its counts arrive as the live stream's `pulse` event. Pause
-    and Log out reload the page (they change the bar itself). -#}
+    Boosted navigation keeps it; its counts arrive as the live stream's `pulse` event, and
+    app.js marks the new page's item current. The scope picker, the Wake-ups toggle and Log
+    out reload the page (they change the bar itself). Without JS: the picker keeps a Set
+    button, More is a native disclosure and the palette link opens the /ui/search page. -#}
 {% import "components/pulse.html" as pulse %}
 {% import "components/ui.html" as ui %}
 <header class="topbar" data-component="topbar">
-  <a class="brand" href="/ui"><span class="brand-mark" aria-hidden="true"></span>axle</a>
-  <nav class="tabs" aria-label="Sections" preload="mousedown">
-    {% for item in self.items() %}<a href="{{ item.href }}"{% if self.current(item) %} aria-current="page"{% endif %}>{{ item.label }}{% if item.nav == Nav::Needs %}{% if let Some(p) = shell.pulse %} {% call pulse::tab_count(p, false) %}{% endcall %}{% endif %}{% endif %}</a>
+  <a class="brand" href="/ui/"><span class="brand-mark" aria-hidden="true"></span>axle</a>
+  {% if let Some(token) = shell.csrf %}{% if let Some(p) = shell.pulse %}
+  <form class="scope" method="post" action="/ui/scope" hx-boost="false" data-component="scope">
+    {% call ui::csrf(token) %}{% endcall %}
+    {{ self.picker() }}
+    <button type="submit" class="secondary scope-set">Set scope</button>
+  </form>
+  {% endif %}{% endif %}
+  <nav class="tabs" aria-label="Sections" preload="mousedown" data-component="nav">
+    {% for item in self.primary() %}<a href="{{ item.href }}" data-nav-item{% if self.current(item) %} aria-current="page"{% endif %}>{{ item.label }}{% if item.nav == Nav::Needs %}{% if let Some(p) = shell.pulse %} {% call pulse::tab_count(p, false) %}{% endcall %}{% endif %}{% endif %}</a>
     {% endfor %}
+    <details class="more" data-component="nav-more">
+      <summary{% if self.more_current().is_some() %} data-current{% endif %}>More<span class="more-current" data-more-current>{% if let Some(label) = self.more_current() %}: {{ label }}{% endif %}</span><span class="caret" aria-hidden="true"></span></summary>
+      <div class="more-menu">
+        <p class="more-group" id="more-insights">Insights</p>
+        <ul aria-labelledby="more-insights">
+          {% for item in self.insights() %}<li><a href="{{ item.href }}" data-nav-item{% if self.current(item) %} aria-current="page"{% endif %}>{{ item.label }}</a></li>
+          {% endfor %}
+        </ul>
+        <p class="more-group" id="more-admin">Admin</p>
+        <ul aria-labelledby="more-admin">
+          {% for item in self.admin() %}<li><a href="{{ item.href }}" data-nav-item{% if self.current(item) %} aria-current="page"{% endif %}>{{ item.label }}</a></li>
+          {% endfor %}
+        </ul>
+        {% if let Some(token) = shell.csrf %}{% if shell.logout %}<form class="logout" method="post" hx-boost="false" action="/ui/logout">
+          {% call ui::csrf(token) %}{% endcall %}
+          <button type="submit" class="link">Log out</button>
+        </form>{% endif %}{% endif %}
+      </div>
+    </details>
   </nav>
+  <a class="palette-open" href="/ui/search" data-palette-open aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K">Search or jump <kbd data-palette-key>Ctrl K</kbd></a>
   <input id="search" class="search" type="search" placeholder="Filter this page  /" aria-label="Filter this page (press /)" autocomplete="off">
   <div id="pulse" class="pulse" sse-swap="pulse" hx-swap="innerHTML" aria-live="polite">
 {% if let Some(p) = shell.pulse %}{% call pulse::counts(p) %}{% endcall %}{% endif %}
   </div>
-  {% if let Some(token) = shell.csrf %}
-  {% if let Some(p) = shell.pulse %}<form class="wake-pause" method="post" hx-boost="false" action="/ui/settings/wake-pause">
-    {% call ui::csrf(token) %}{% endcall %}
-    {% if p.wake_paused %}<button type="submit" class="link">Resume wake-ups</button>{% else %}<input type="hidden" name="pause" value="on"><button type="submit" class="link">Pause wake-ups</button>{% endif %}
-  </form>{% endif %}
-  {% if shell.logout %}<form class="logout" method="post" hx-boost="false" action="/ui/logout">
-    {% call ui::csrf(token) %}{% endcall %}
-    <button type="submit" class="link">Log out</button>
-  </form>{% endif %}
-  {% endif %}
+  {% if let Some(token) = shell.csrf %}{% if let Some(p) = shell.pulse %}
+  <div class="wake" data-component="wake-toggle" data-state="{% if p.wake_paused %}paused{% else %}on{% endif %}">{{ self.wake_dialog(p.wake_paused, token) }}</div>
+  {% endif %}{% endif %}
 </header>
+{% if shell.pulse.is_some() %}
+<dialog id="palette" class="dialog palette" aria-labelledby="palette-title" data-component="palette">
+  <h2 id="palette-title" class="visually-hidden">Search or jump</h2>
+  <form action="/ui/search" method="get" role="search" hx-boost="false">
+    <label for="palette-q" class="visually-hidden">Search pages and projects, or type a task id (axl-…)</label>
+    <input id="palette-q" class="palette-input" name="q" type="search" autocomplete="off" spellcheck="false" placeholder="Pages, projects, or a task id axl-…" hx-get="/ui/search/results" hx-trigger="input changed delay:120ms, search, palette-open" hx-target="#palette-results" hx-swap="innerHTML" aria-describedby="palette-help">
+  </form>
+  <p id="palette-help" class="palette-help muted">Arrow keys move, Enter opens, Esc closes.</p>
+  <div id="palette-results" class="palette-results" aria-live="polite"></div>
+</dialog>
+{% endif %}

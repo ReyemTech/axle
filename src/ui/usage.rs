@@ -680,8 +680,9 @@ fn time_rows(
 pub async fn usage_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
-    Query(q): Query<UsageQuery>,
+    Query(mut q): Query<UsageQuery>,
 ) -> UiResult<Response> {
+    q.project = super::nav::scoped_project(&state, &session, q.project.take()).await?;
     let now = state.clock.now();
     let range = Range::parse(&q);
     let span = span(range, &q, now)?;
