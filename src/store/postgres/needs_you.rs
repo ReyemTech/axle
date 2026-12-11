@@ -2,7 +2,7 @@
 
 use sqlx::Row;
 
-use crate::domain::TaskEvent;
+use crate::domain::{TaskEvent, TaskId};
 use crate::store::{NeedsYouHide, StoreResult};
 
 use super::PostgresStore;
@@ -88,5 +88,24 @@ impl PostgresStore {
         }
         tx.commit().await?;
         Ok(n)
+    }
+
+    pub(super) async fn task_titles(&self, ids: &[TaskId]) -> StoreResult<Vec<(TaskId, String)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<uuid::Uuid> = ids.iter().map(|t| t.as_uuid()).collect();
+        sqlx::query("SELECT id, title FROM tasks WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(&mut *self.db.read().await?)
+            .await?
+            .iter()
+            .map(|r| {
+                Ok((
+                    r.try_get::<uuid::Uuid, _>("id")?.into(),
+                    r.try_get("title")?,
+                ))
+            })
+            .collect()
     }
 }

@@ -1147,6 +1147,10 @@ impl Store for SqliteStore {
         SqliteStore::prune_needs_you_hides(self, stale).await
     }
 
+    async fn task_titles(&self, ids: &[TaskId]) -> StoreResult<Vec<(TaskId, String)>> {
+        SqliteStore::task_titles(self, ids).await
+    }
+
     async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
         SqliteStore::append_task_event(self, event).await
     }

@@ -1098,9 +1098,12 @@ impl SqliteStore {
             serde_json::to_string(&tasks.iter().map(|i| i.to_string()).collect::<Vec<_>>())
                 .expect("strings serialize");
         // The same rule as `UNSATISFIED_SQL` (`blockers_clear!`), for many blocked tasks.
+        // `CROSS JOIN` keeps the links as the outer loop (found by `task_id` through the
+        // primary key); left to itself SQLite walked every task in scope and probed the links
+        // for each, about 30 ms per board render on a 6,000-task database.
         sqlx::query(concat!(
             "SELECT bl.task_id AS blocked, bt.id, bt.title FROM task_links bl
-               JOIN tasks bt ON bt.scope_id = ?1 AND bt.id = bl.target_id
+               CROSS JOIN tasks bt ON bt.scope_id = ?1 AND bt.id = bl.target_id
               WHERE bl.scope_id = ?1 AND bl.kind = 'blocked-by'
                 AND bl.task_id IN (SELECT value FROM json_each(?2)) AND NOT ",
             link_satisfied!("bl.until_stage"),

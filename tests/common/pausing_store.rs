@@ -803,6 +803,11 @@ impl Store for PausingStore {
         self.inner.prune_needs_you_hides(stale).await
     }
 
+    async fn task_titles(&self, ids: &[TaskId]) -> StoreResult<Vec<(TaskId, String)>> {
+        self.before("task_titles").await;
+        self.inner.task_titles(ids).await
+    }
+
     async fn append_task_event(&self, event: &TaskEvent) -> StoreResult<()> {
         self.before("append_task_event").await;
         self.maybe_fail("append_task_event")?;
