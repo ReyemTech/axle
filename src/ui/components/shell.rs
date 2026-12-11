@@ -15,14 +15,14 @@ use crate::ui::views::{Pulse, ScopeProject, pulse_counts};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Nav {
     None,
-    Overview,
+    Home,
     Board,
     Needs,
-    History,
+    /// Messages and finished tasks (Inbox and History merged).
+    Activity,
     Usage,
     Metrics,
     Engine,
-    Inbox,
     Projects,
     Tokens,
     Settings,
@@ -56,17 +56,15 @@ const fn item(nav: Nav, href: &'static str, label: &'static str, group: NavGroup
 }
 
 /// Every destination (spec C.1): four primary items, then More's Insights and Admin.
-/// Home is the overview and Activity the inbox until phase 4 rebuilds them; History sits
-/// under Insights until Activity absorbs it.
-pub const NAV_ITEMS: [NavItem; 12] = [
-    item(Nav::Overview, "/ui/", "Home", NavGroup::Primary),
+/// Activity is Inbox and History merged (spec D.2); their old URLs redirect to it.
+pub const NAV_ITEMS: [NavItem; 11] = [
+    item(Nav::Home, "/ui/", "Home", NavGroup::Primary),
     item(Nav::Needs, "/ui/needs", "Needs you", NavGroup::Primary),
     item(Nav::Board, "/ui/board", "Board", NavGroup::Primary),
-    item(Nav::Inbox, "/ui/inbox", "Activity", NavGroup::Primary),
+    item(Nav::Activity, "/ui/activity", "Activity", NavGroup::Primary),
     item(Nav::Usage, "/ui/usage", "Usage", NavGroup::Insights),
     item(Nav::Metrics, "/ui/metrics", "Metrics", NavGroup::Insights),
     item(Nav::Engine, "/ui/engine", "Engine", NavGroup::Insights),
-    item(Nav::History, "/ui/history", "History", NavGroup::Insights),
     item(Nav::Projects, "/ui/projects", "Projects", NavGroup::Admin),
     item(Nav::Tokens, "/ui/tokens", "Tokens", NavGroup::Admin),
     item(Nav::Settings, "/ui/settings", "Settings", NavGroup::Admin),

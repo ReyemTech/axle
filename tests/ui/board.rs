@@ -204,8 +204,11 @@ async fn board_done_column_shows_unseen_newest_first() {
         select_texts(&page, ".column[data-status=done] .auto-acked a"),
         ["1 auto-acked, unseen \u{2192}"]
     );
-    assert!(page.body.contains("href=\"/ui/history?unseen=auto\""));
-    assert!(page.body.contains("href=\"/ui/history\""));
+    assert!(
+        page.body
+            .contains("href=\"/ui/activity?view=finished&#38;unseen=auto\"")
+    );
+    assert!(page.body.contains("href=\"/ui/activity?view=finished\""));
     // Each per-card Ack button is named for its card.
     assert!(page.body.contains("aria-label=\"Ack second\""));
     assert!(page.body.contains("aria-label=\"Ack first\""));
@@ -238,15 +241,16 @@ async fn auto_acked_link_carries_the_project_filter() {
         .await;
     assert!(
         page.body.contains(&format!(
-            "href=\"/ui/history?unseen=auto&#38;project={pid}\""
+            "href=\"/ui/activity?view=finished&#38;unseen=auto&#38;project={pid}\""
         )),
         "{}",
         page.body
     );
     // History keeps the filter too.
     assert!(
-        page.body
-            .contains(&format!("href=\"/ui/history?project={pid}\"")),
+        page.body.contains(&format!(
+            "href=\"/ui/activity?view=finished&#38;project={pid}\""
+        )),
         "{}",
         page.body
     );
@@ -387,8 +391,8 @@ async fn ack_back_never_leaves_the_ui() {
         assert_eq!(page.location.as_deref(), Some("/ui/board"), "{back}");
     }
     for back in [
-        "/ui/history?unseen=auto",
-        "/ui/history",
+        "/ui/activity?view=finished&unseen=auto",
+        "/ui/activity?view=finished",
         "/ui/board?project=x",
     ] {
         let page = app

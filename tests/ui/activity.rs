@@ -1,4 +1,4 @@
-//! The history page and acknowledging done tasks from it and from the board.
+//! Activity (Inbox and History merged): its tabs, scope, redirects from the old URLs, finished tasks and acknowledging done tasks from them and from the board.
 
 use super::*;
 
@@ -27,7 +27,7 @@ async fn history_lists_every_done_task_paged() {
     app.complete(&infra, child.id).await;
     let cookie = app.login().await;
 
-    let p1 = app.get("/ui/history", Some(&cookie)).await;
+    let p1 = app.get("/ui/activity?view=finished", Some(&cookie)).await;
     assert_eq!(p1.status, StatusCode::OK);
     let titles = select_texts(&p1, ".history-row .title");
     assert_eq!(titles.len(), 50);
@@ -39,11 +39,13 @@ async fn history_lists_every_done_task_paged() {
     assert_eq!(select_texts(&p2, ".history-row .title"), ["t1", "t0"]);
     assert!(select_texts(&p2, "a[rel=next]").is_empty());
 
-    let bad = app.get("/ui/history?after=nope", Some(&cookie)).await;
+    let bad = app
+        .get("/ui/activity?view=finished&after=nope", Some(&cookie))
+        .await;
     assert_eq!(bad.status, StatusCode::NOT_FOUND);
     let unknown = app
         .get(
-            &format!("/ui/history?after={}", TaskId::new()),
+            &format!("/ui/activity?view=finished&after={}", TaskId::new()),
             Some(&cookie),
         )
         .await;
@@ -52,7 +54,10 @@ async fn history_lists_every_done_task_paged() {
     // A cursor at a task that exists but is not done is as unknown as a missing one.
     let open = app.task(&infra, "still open", None).await;
     let not_done = app
-        .get(&format!("/ui/history?after={}", open.id), Some(&cookie))
+        .get(
+            &format!("/ui/activity?view=finished&after={}", open.id),
+            Some(&cookie),
+        )
         .await;
     assert_eq!(not_done.status, StatusCode::NOT_FOUND);
 }
@@ -71,7 +76,7 @@ async fn history_shows_ack_state() {
     let recent = app.task(&infra, "recent", None).await;
     app.complete(&infra, recent.id).await;
     let cookie = app.login().await;
-    let page = app.get("/ui/history", Some(&cookie)).await;
+    let page = app.get("/ui/activity?view=finished", Some(&cookie)).await;
     assert_eq!(
         select_texts(&page, ".history-row .title"),
         ["recent", "acked", "old"]
@@ -100,23 +105,37 @@ async fn history_filters_by_project_and_title() {
     let cookie = app.login().await;
     let titles = |p: &Page| select_texts(p, ".history-row .title");
     let by_key = app
-        .get(&format!("/ui/history?project={INFRA}"), Some(&cookie))
+        .get(
+            &format!("/ui/activity?view=finished&project={INFRA}"),
+            Some(&cookie),
+        )
         .await;
     assert_eq!(titles(&by_key), ["infra work"]);
     let by_id = app
         .get(
-            &format!("/ui/history?project={}", infra.agent.project_id.unwrap()),
+            &format!(
+                "/ui/activity?view=finished&project={}",
+                infra.agent.project_id.unwrap()
+            ),
             Some(&cookie),
         )
         .await;
     assert_eq!(titles(&by_id), ["infra work"]);
-    let by_title = app.get("/ui/history?q=FLAKY", Some(&cookie)).await;
+    let by_title = app
+        .get("/ui/activity?view=finished&q=FLAKY", Some(&cookie))
+        .await;
     assert_eq!(titles(&by_title), ["fix the flaky test"]);
-    let literal = app.get("/ui/history?q=%25+sure_", Some(&cookie)).await;
+    let literal = app
+        .get("/ui/activity?view=finished&q=%25+sure_", Some(&cookie))
+        .await;
     assert_eq!(titles(&literal), ["100% sure_thing"]);
-    let blank = app.get("/ui/history?q=+", Some(&cookie)).await;
+    let blank = app
+        .get("/ui/activity?view=finished&q=+", Some(&cookie))
+        .await;
     assert_eq!(titles(&blank).len(), 3);
-    let missing = app.get("/ui/history?project=nope", Some(&cookie)).await;
+    let missing = app
+        .get("/ui/activity?view=finished&project=nope", Some(&cookie))
+        .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
 }
 
@@ -132,10 +151,13 @@ async fn history_next_link_keeps_filters() {
     let cookie = app.login().await;
     let pid = infra.agent.project_id.unwrap();
     let page = app
-        .get(&format!("/ui/history?project={pid}&q=a%26b"), Some(&cookie))
+        .get(
+            &format!("/ui/activity?view=finished&project={pid}&q=a%26b"),
+            Some(&cookie),
+        )
         .await;
     let next = href_of(&page, "a[rel=next]");
-    assert!(next.starts_with("/ui/history?"), "{next}");
+    assert!(next.starts_with("/ui/activity?view=finished&"), "{next}");
     assert!(next.contains(&format!("project={pid}")), "{next}");
     assert!(next.contains("q=a%26b"), "{next}");
     assert!(next.contains("after="), "{next}");
@@ -156,16 +178,18 @@ async fn ack_these_clears_the_auto_acked_count() {
     app.complete(&infra, recent.id).await;
     let cookie = app.login().await;
 
-    let all = app.get("/ui/history", Some(&cookie)).await;
+    let all = app.get("/ui/activity?view=finished", Some(&cookie)).await;
     assert!(select_texts(&all, "form.ack-these").is_empty());
 
-    let page = app.get("/ui/history?unseen=auto", Some(&cookie)).await;
+    let page = app
+        .get("/ui/activity?view=finished&unseen=auto", Some(&cookie))
+        .await;
     assert_eq!(select_texts(&page, ".history-row .title").len(), 2);
     assert_eq!(select_texts(&page, "form.ack-these button"), ["Ack these"]);
     let ids = hidden_values(&page, "form.ack-these input[name=id]");
     assert_eq!(ids.len(), 2);
     let back = hidden_values(&page, "form.ack-these input[name=back]");
-    assert_eq!(back, ["/ui/history?unseen=auto"]);
+    assert_eq!(back, ["/ui/activity?view=finished&unseen=auto"]);
     let csrf = csrf_of(&page);
     let mut fields = vec![("csrf", csrf.as_str()), ("back", back[0].as_str())];
     fields.extend(ids.iter().map(|i| ("id", i.as_str())));
@@ -177,7 +201,10 @@ async fn ack_these_clears_the_auto_acked_count() {
         )
         .await;
     assert_eq!(post.status, StatusCode::SEE_OTHER);
-    assert_eq!(post.location.as_deref(), Some("/ui/history?unseen=auto"));
+    assert_eq!(
+        post.location.as_deref(),
+        Some("/ui/activity?view=finished&unseen=auto")
+    );
 
     let board = app.get("/ui/board", Some(&cookie)).await;
     assert!(select_texts(&board, ".auto-acked").is_empty());
@@ -185,7 +212,9 @@ async fn ack_these_clears_the_auto_acked_count() {
         select_texts(&board, ".column[data-status=done] .card-title"),
         ["recent"]
     );
-    let after = app.get("/ui/history?unseen=auto", Some(&cookie)).await;
+    let after = app
+        .get("/ui/activity?view=finished&unseen=auto", Some(&cookie))
+        .await;
     assert!(select_texts(&after, ".history-row").is_empty());
     assert!(select_texts(&after, "form.ack-these").is_empty());
 }
@@ -204,19 +233,24 @@ async fn auto_unseen_honours_the_project_filter() {
     let pid = infra.agent.project_id.unwrap();
     let page = app
         .get(
-            &format!("/ui/history?unseen=auto&project={pid}"),
+            &format!("/ui/activity?view=finished&unseen=auto&project={pid}"),
             Some(&cookie),
         )
         .await;
     assert_eq!(select_texts(&page, ".history-row .title"), ["infra old"]);
     let back = hidden_values(&page, "form.ack-these input[name=back]");
-    assert_eq!(back, [format!("/ui/history?unseen=auto&project={pid}")]);
+    assert_eq!(
+        back,
+        [format!(
+            "/ui/activity?view=finished&unseen=auto&project={pid}"
+        )]
+    );
 }
 
 #[tokio::test]
-async fn history_is_in_the_nav_and_requires_login() {
+async fn activity_is_in_the_nav_and_requires_login() {
     let app = app().await;
-    let signed_out = app.get("/ui/history", None).await;
+    let signed_out = app.get("/ui/activity?view=finished", None).await;
     assert!(
         signed_out
             .location
@@ -226,11 +260,19 @@ async fn history_is_in_the_nav_and_requires_login() {
     );
     let cookie = app.login().await;
     let board = app.get("/ui/board", Some(&cookie)).await;
-    assert!(select_texts(&board, "nav.tabs a").contains(&"History".to_string()));
-    let history = app.get("/ui/history", Some(&cookie)).await;
+    assert!(select_texts(&board, "nav.tabs a").contains(&"Activity".to_string()));
+    assert!(!select_texts(&board, "nav.tabs a").contains(&"History".to_string()));
+    let history = app.get("/ui/activity?view=finished", Some(&cookie)).await;
     assert_eq!(
         select_texts(&history, "nav.tabs a[aria-current=page]"),
-        ["History"]
+        ["Activity"]
+    );
+    assert_eq!(
+        select_texts(
+            &history,
+            "nav[aria-label='Activity views'] a[aria-current=page]"
+        ),
+        ["Finished tasks"]
     );
 }
 
@@ -274,7 +316,9 @@ async fn history_bulk_ack_links_each_id_to_its_row() {
     let recent = app.task(&infra, "recent", None).await;
     app.complete(&infra, recent.id).await;
     let cookie = app.login().await;
-    let page = app.get("/ui/history?unseen=auto", Some(&cookie)).await;
+    let page = app
+        .get("/ui/activity?view=finished&unseen=auto", Some(&cookie))
+        .await;
     let ids = hidden_values(&page, "form.ack-these[data-bulk-ack] input[name=id]");
     assert!(!ids.is_empty());
     assert_eq!(
@@ -351,7 +395,7 @@ async fn auto_ack_follows_each_projects_setting() {
     app.clock.advance(time::Duration::days(3));
     let cookie = app.login().await;
 
-    let page = app.get("/ui/history", Some(&cookie)).await;
+    let page = app.get("/ui/activity?view=finished", Some(&cookie)).await;
     assert_eq!(
         select_texts(&page, ".history-row .title"),
         ["web work", "infra work"]
@@ -360,7 +404,9 @@ async fn auto_ack_follows_each_projects_setting() {
         select_texts(&page, ".history-row .ack-state"),
         ["auto-acked", "unseen"]
     );
-    let auto = app.get("/ui/history?unseen=auto", Some(&cookie)).await;
+    let auto = app
+        .get("/ui/activity?view=finished&unseen=auto", Some(&cookie))
+        .await;
     assert_eq!(select_texts(&auto, ".history-row .title"), ["web work"]);
     let board = app.get("/ui/board", Some(&cookie)).await;
     let titles = select_texts(&board, ".card-title");
@@ -371,9 +417,207 @@ async fn auto_ack_follows_each_projects_setting() {
     set(SettingScope::User, 0).await;
     app.clock.advance(time::Duration::days(30));
     let cookie = app.login().await;
-    let page = app.get("/ui/history", Some(&cookie)).await;
+    let page = app.get("/ui/activity?view=finished", Some(&cookie)).await;
     assert_eq!(
         select_texts(&page, ".history-row .ack-state"),
         ["auto-acked", "unseen"]
+    );
+}
+
+// ---------------------------------------------------------------- Activity
+
+async fn to_human(app: &App, from: &Resolved, subject: &str) -> axle::domain::Message {
+    app.state
+        .messages
+        .send(
+            &Actor::Agent(from.agent.id, from.session.id),
+            NewMessage {
+                to: Address::Human,
+                subject: Some(subject.into()),
+                body: "hello".into(),
+                importance: Importance::Normal,
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn old_inbox_and_history_urls_redirect_with_their_query() {
+    let app = app().await;
+    let cookie = app.login().await;
+    for (from, to) in [
+        ("/ui/inbox", "/ui/activity"),
+        ("/ui/inbox?view=all", "/ui/activity?view=all"),
+        (
+            "/ui/inbox?view=all&before=b1&m=m1",
+            "/ui/activity?view=all&before=b1&m=m1",
+        ),
+        ("/ui/inbox?q=a%26b+c", "/ui/activity?q=a%26b+c"),
+        ("/ui/history", "/ui/activity?view=finished"),
+        (
+            "/ui/history?project=p1&q=a%26b&unseen=auto&after=t1",
+            "/ui/activity?view=finished&project=p1&q=a%26b&unseen=auto&after=t1",
+        ),
+        (
+            "/ui/history?project=",
+            "/ui/activity?view=finished&project=",
+        ),
+        // History never had a view: one in its URL does not override Finished tasks.
+        ("/ui/history?view=all&q=x", "/ui/activity?view=finished&q=x"),
+    ] {
+        let page = app.get(from, Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::PERMANENT_REDIRECT, "{from}");
+        assert_eq!(page.location.as_deref(), Some(to), "{from}");
+    }
+    // The old inbox's own view name still reads as For you.
+    let old = app.get("/ui/activity?view=inbox", Some(&cookie)).await;
+    assert_eq!(old.status, StatusCode::OK);
+    assert_eq!(
+        select_texts(
+            &old,
+            "nav[aria-label='Activity views'] a[aria-current=page]"
+        ),
+        ["For you"]
+    );
+}
+
+#[tokio::test]
+async fn activity_tabs_filters_and_empty_states() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/activity", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(select_texts(&page, "h1"), ["Activity"]);
+    assert_eq!(
+        select_texts(&page, "nav[aria-label='Activity views'] a"),
+        ["For you", "All messages", "Finished tasks"]
+    );
+    assert_eq!(
+        select_texts(&page, "nav.tabs a[aria-current=page]"),
+        ["Activity"]
+    );
+    assert!(page.text().contains("Nothing for you."), "{}", page.text());
+    // The filter bar is a plain GET form: it works without JavaScript.
+    assert_eq!(page.attrs(".activity-bar form", "method"), ["get"]);
+    assert_eq!(page.attrs(".activity-bar form", "action"), ["/ui/activity"]);
+
+    let all = app.get("/ui/activity?view=all", Some(&cookie)).await;
+    assert!(all.text().contains("No messages yet."));
+    assert_eq!(
+        all.attrs(".activity-bar input[name=view]", "value"),
+        ["all"]
+    );
+    let finished = app.get("/ui/activity?view=finished", Some(&cookie)).await;
+    assert!(finished.text().contains("No finished tasks yet."));
+    let none = app
+        .get("/ui/activity?view=finished&q=nothing", Some(&cookie))
+        .await;
+    assert!(none.text().contains("No finished tasks match."));
+    let search = app.get("/ui/activity?q=nothing", Some(&cookie)).await;
+    assert!(search.text().contains("No message matches."));
+}
+
+#[tokio::test]
+async fn activity_follows_the_project_scope() {
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent(WEB_APP, "mini", "codex").await;
+    to_human(&app, &infra, "infra note").await;
+    to_human(&app, &web, "web note").await;
+    let a = app.task(&infra, "infra done", None).await;
+    app.complete(&infra, a.id).await;
+    let b = app.task(&web, "web done", None).await;
+    app.complete(&web, b.id).await;
+    let cookie = app.login().await;
+    let pid = infra.agent.project_id.unwrap();
+
+    let all = app.get("/ui/activity", Some(&cookie)).await;
+    assert_eq!(select_texts(&all, ".msg-subject").len(), 2);
+    assert!(select_texts(&all, "nav[aria-label='Activity views'] a")[0].contains("2 unread"));
+    let mine = app
+        .get(&format!("/ui/activity?project={pid}"), Some(&cookie))
+        .await;
+    assert_eq!(select_texts(&mine, ".msg-subject"), ["infra note"]);
+    assert_eq!(
+        select_texts(&mine, "[data-activity-scope]"),
+        ["acme/platform-infra"]
+    );
+    // Its tabs and message links keep the scope.
+    for h in mine.attrs("nav[aria-label='Activity views'] a", "href") {
+        assert!(h.contains(&format!("project={pid}")), "{h}");
+    }
+    for h in mine.attrs(".msg-link", "href") {
+        assert!(h.contains(&format!("project={pid}")), "{h}");
+    }
+    let feed = app
+        .get(
+            &format!("/ui/activity?view=all&project={pid}"),
+            Some(&cookie),
+        )
+        .await;
+    let subjects = select_texts(&feed, ".msg-subject");
+    assert!(subjects.contains(&"infra note".to_string()), "{subjects:?}");
+    assert!(!subjects.iter().any(|s| s.contains("web")), "{subjects:?}");
+    let found = app
+        .get(&format!("/ui/activity?q=note&project={pid}"), Some(&cookie))
+        .await;
+    assert_eq!(select_texts(&found, ".msg-subject"), ["infra note"]);
+    let done = app
+        .get(
+            &format!("/ui/activity?view=finished&project={pid}"),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(select_texts(&done, ".history-row .title"), ["infra done"]);
+    // An explicit All projects shows both.
+    let both = app
+        .get("/ui/activity?view=finished&project=", Some(&cookie))
+        .await;
+    assert_eq!(select_texts(&both, ".history-row .title").len(), 2);
+}
+
+#[tokio::test]
+async fn all_messages_page_by_cursor_and_lists_refresh_live() {
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let pid = infra.agent.project_id.unwrap();
+    for i in 0..51 {
+        to_human(&app, &infra, &format!("m{i}")).await;
+        app.clock.advance(time::Duration::seconds(1));
+    }
+    let cookie = app.login().await;
+    let p1 = app
+        .get(
+            &format!("/ui/activity?view=all&project={pid}"),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(select_texts(&p1, ".msg-subject").len(), 50);
+    let older = href_of(&p1, "a.older");
+    assert!(
+        older.starts_with("/ui/activity?view=all&project="),
+        "{older}"
+    );
+    assert!(older.contains("before="), "{older}");
+    let p2 = app.get(&older, Some(&cookie)).await;
+    assert_eq!(select_texts(&p2, ".msg-subject"), ["m0"]);
+    // Message lists re-fetch on `inbox`, finished tasks on `board`, each its own URL.
+    assert!(p1.attrs("#activity-list", "hx-trigger")[0].contains("sse:inbox"));
+    assert_eq!(
+        p1.attrs("#activity-list", "hx-get"),
+        [format!("/ui/activity?view=all&project={pid}")]
+    );
+    let done = app.get("/ui/activity?view=finished", Some(&cookie)).await;
+    assert!(done.attrs("#activity-list", "hx-trigger")[0].contains("sse:board"));
+    // Finished rows say who finished them.
+    let t = app.task(&infra, "shipped", None).await;
+    app.complete(&infra, t.id).await;
+    let done = app.get("/ui/activity?view=finished", Some(&cookie)).await;
+    assert!(
+        select_texts(&done, ".history-row")[0].contains("by claude-code@mac"),
+        "{}",
+        done.body
     );
 }

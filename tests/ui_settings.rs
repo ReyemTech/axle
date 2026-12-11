@@ -527,7 +527,7 @@ async fn the_ui_keys_take_effect_on_the_next_page() {
 
     assert_eq!(
         app.get("/ui").await.location,
-        Some(format!("/ui/history?project={project}"))
+        Some(format!("/ui/activity?view=finished&project={project}"))
     );
     let board = app.get("/ui/board").await;
     assert_eq!(board.attr("html", "data-theme").as_deref(), Some("dark"));
@@ -584,7 +584,7 @@ async fn the_ui_keys_take_effect_on_the_next_page() {
     assert_eq!(all.texts("section[data-status=open] article.card").len(), 5);
 
     // Other landing pages.
-    for (page, to) in [("inbox", "/ui/inbox"), ("needs-you", "/ui/#needs-you")] {
+    for (page, to) in [("inbox", "/ui/activity"), ("needs-you", "/ui/#needs-you")] {
         let saved = app
             .post(
                 "/ui/settings/set",

@@ -12,7 +12,6 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
-use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 use super::SessionCtx;
@@ -410,6 +409,11 @@ impl<'a> Labels<'a> {
                 line: 0,
             },
         }
+    }
+
+    /// Remembers an agent already read (with its session), so its label needs no read.
+    pub(super) fn know_agent(&mut self, agent: &Agent) {
+        self.agents.insert(agent.id, Some(agent.clone()));
     }
 
     async fn agent(&mut self, id: AgentId) -> StoreResult<Option<&Agent>> {
@@ -1299,9 +1303,9 @@ pub struct DoneHead {
     pub auto_unseen: u64,
     /// The bulk button: "Ack all", or "Ack N shown" when more are unseen than the cards.
     pub ack_all_label: String,
-    /// `/ui/history`, plus `?project=<id>` when the board is filtered.
+    /// Activity's Finished tasks, plus `&project=<id>` when the board is filtered.
     pub history_href: String,
-    /// `/ui/history?unseen=auto`, plus `&project=<id>` when the board is filtered.
+    /// Activity's auto-acked unseen tasks, plus `&project=<id>` when the board is filtered.
     pub auto_href: String,
 }
 
@@ -1676,12 +1680,12 @@ async fn columns(
                 auto_unseen,
                 ack_all_label: String::new(),
                 history_href: match project {
-                    Some(p) => format!("/ui/history?project={p}"),
-                    None => "/ui/history".to_string(),
+                    Some(p) => format!("/ui/activity?view=finished&project={p}"),
+                    None => "/ui/activity?view=finished".to_string(),
                 },
                 auto_href: match project {
-                    Some(p) => format!("/ui/history?unseen=auto&project={p}"),
-                    None => "/ui/history?unseen=auto".to_string(),
+                    Some(p) => format!("/ui/activity?view=finished&unseen=auto&project={p}"),
+                    None => "/ui/activity?view=finished&unseen=auto".to_string(),
                 },
             });
             state
@@ -2359,69 +2363,6 @@ pub async fn children(State(state): State<AppState>, Path(id): Path<String>) -> 
     html(&ChildrenFragment { children })
 }
 
-// ---------------------------------------------------------------- overview
-
-pub struct Counters {
-    pub hosts: usize,
-    pub sessions: usize,
-    pub open: usize,
-    pub unread: u32,
-    pub urgent: u32,
-}
-
-pub struct AgentCard {
-    pub id: String,
-    pub project: Option<ProjectLabel>,
-    pub host: String,
-    pub harness: String,
-    pub current_task: Option<String>,
-    pub live: bool,
-    pub last_seen: String,
-    pub last_seen_at: String,
-    /// `woken 2m ago · <task>` from the session's latest wake that was sent.
-    pub woken: Option<String>,
-    /// `last activity 3m ago · Bash`: the latest session's last tool call (an MCP call or
-    /// a hook event) and the last tool its hooks reported.
-    pub activity: String,
-    /// The latest session (what Hand off acts on).
-    pub session_id: String,
-    /// The agent's label, for the Hand off confirm.
-    pub label: String,
-    /// The latest session's handoff (live, or ended or loaded just now).
-    pub handoff: Option<super::handoff::HandoffPanel>,
-    /// How full the latest session's context is.
-    pub context: Option<super::handoff::ContextChip>,
-}
-
-impl AgentCard {
-    /// The live handoff's id (what Cancel handoff acts on).
-    pub fn live_handoff(&self) -> Option<&str> {
-        self.handoff
-            .as_ref()
-            .filter(|h| h.live)
-            .map(|h| h.id.as_str())
-    }
-}
-
-#[derive(Template)]
-#[template(path = "overview.html")]
-struct OverviewPage {
-    shell: Shell,
-    counters: Counters,
-    agents: Vec<AgentCard>,
-    /// The Needs you strip's summary on a full page; `None` on a boosted navigation, where
-    /// it loads itself.
-    strip: Option<String>,
-}
-
-#[derive(Template)]
-#[template(path = "_overview_panel.html")]
-struct OverviewPanel {
-    csrf: Option<String>,
-    counters: Counters,
-    agents: Vec<AgentCard>,
-}
-
 /// "12s ago", "5m ago", "3h ago", "2d ago".
 pub(super) fn ago(now: OffsetDateTime, t: OffsetDateTime) -> String {
     let secs = (now - t).whole_seconds().max(0);
@@ -2431,210 +2372,6 @@ pub(super) fn ago(now: OffsetDateTime, t: OffsetDateTime) -> String {
         s if s < 86_400 => format!("{}h ago", s / 3600),
         s => format!("{}d ago", s / 86_400),
     }
-}
-
-async fn overview_data(state: &AppState) -> UiResult<(Counters, Vec<AgentCard>)> {
-    let now = state.clock.now();
-    let live_since = now - state.config.presence_stale;
-    let sessions = state.store.list_sessions(None).await?;
-    let live: Vec<_> = sessions
-        .iter()
-        .filter(|(_, s)| s.last_heartbeat_at >= live_since)
-        .collect();
-    let hosts: HashSet<&str> = live.iter().map(|(a, _)| a.host.as_str()).collect();
-    let open = state
-        .store
-        .list_tasks(&TaskFilter {
-            status: Some(TaskStatus::Open),
-            ..TaskFilter::default()
-        })
-        .await?
-        .len();
-    let unread = state
-        .messages
-        .human_unread_count(None)
-        .await
-        .map_err(|e| UiError::Internal(e.to_string()))?;
-    let urgent = state
-        .messages
-        .human_unread_count(Some(Importance::Urgent))
-        .await
-        .map_err(|e| UiError::Internal(e.to_string()))?;
-    let counters = Counters {
-        hosts: hosts.len(),
-        sessions: live.len(),
-        open,
-        unread,
-        urgent,
-    };
-
-    // One card per agent: its most recently seen session, if seen within the window.
-    let mut latest: HashMap<AgentId, (&Agent, OffsetDateTime, SessionId)> = HashMap::new();
-    let mut active_at: HashMap<SessionId, OffsetDateTime> = HashMap::new();
-    for (agent, session) in &sessions {
-        let seen = session.last_heartbeat_at;
-        active_at.insert(session.id, session.last_tool_call_at);
-        let entry = latest.entry(agent.id).or_insert((agent, seen, session.id));
-        if seen > entry.1 {
-            entry.1 = seen;
-            entry.2 = session.id;
-        }
-    }
-    let mut recent: Vec<_> = latest
-        .into_values()
-        .filter(|(_, seen, _)| *seen >= now - AGENT_WINDOW)
-        .collect();
-    recent.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| a.0.harness.cmp(&b.0.harness))
-            .then_with(|| a.0.host.cmp(&b.0.host))
-    });
-    let mut labels = Labels::load(&*state.store).await?;
-    let ids: Vec<SessionId> = recent.iter().map(|(_, _, s)| *s).collect();
-    let tools: HashMap<SessionId, String> = state
-        .store
-        .session_tools(&ids)
-        .await?
-        .into_iter()
-        .map(|t| (t.session, t.tool))
-        .collect();
-    // Each agent's most recently updated held task, from one read per held status (not one
-    // read per agent of every task it ever owned, done ones included). Held tasks are the
-    // live work the top bar and the board read on every page too, so this stays bounded by
-    // what is in flight, not by history, and costs four reads however many agents show.
-    let mut held: HashMap<AgentId, (OffsetDateTime, String)> = HashMap::new();
-    for status in [
-        TaskStatus::Planning,
-        TaskStatus::Claimed,
-        TaskStatus::Blocked,
-        TaskStatus::Review,
-    ] {
-        let tasks = state
-            .store
-            .list_tasks(&TaskFilter {
-                status: Some(status),
-                ..TaskFilter::default()
-            })
-            .await?;
-        for t in tasks {
-            let Some(owner) = t.owner_agent_id else {
-                continue;
-            };
-            match held.get(&owner) {
-                Some((at, _)) if *at > t.updated_at => {}
-                _ => {
-                    held.insert(owner, (t.updated_at, t.title));
-                }
-            }
-        }
-    }
-    // What each card shows of its session (last wake, handoff, context) in one read each,
-    // not several per agent.
-    let (wakes, handoffs, runtime) = if ids.is_empty() {
-        (HashMap::new(), Vec::new(), HashMap::new())
-    } else {
-        let wakes: HashMap<SessionId, crate::domain::WakeAttempt> = state
-            .store
-            .last_wakes_sent(&ids)
-            .await?
-            .into_iter()
-            .filter_map(|w| Some((w.session_id?, w)))
-            .collect();
-        let runtime: HashMap<SessionId, crate::store::SessionRuntime> = state
-            .store
-            .session_runtime(&ids)
-            .await?
-            .into_iter()
-            .map(|r| (r.session_id, r))
-            .collect();
-        (
-            wakes,
-            state.store.handoffs_of_sessions(&ids).await?,
-            runtime,
-        )
-    };
-    let mut agents = Vec::with_capacity(recent.len());
-    for (agent, seen, session) in recent {
-        let activity = match (active_at.get(&session), tools.get(&session)) {
-            (Some(at), Some(tool)) => format!("last activity {} · {tool}", ago(now, *at)),
-            (Some(at), None) => format!("last activity {}", ago(now, *at)),
-            (None, _) => String::new(),
-        };
-        let woken = match wakes.get(&session) {
-            Some(w) => {
-                let task = match w.task_id {
-                    Some(t) => labels.task_title(t).await?,
-                    None => None,
-                };
-                Some(match task {
-                    Some(title) => format!("woken {} · {title}", ago(now, w.at)),
-                    None => format!("woken {}", ago(now, w.at)),
-                })
-            }
-            None => None,
-        };
-        let current_task = held.remove(&agent.id).map(|(_, title)| title);
-        let label = labels.agent_label(agent.id).await?;
-        let handoff = super::handoff::session_panel_from(&handoffs, agent.id, session, &label, now);
-        let threshold = crate::service::settings::effective(&*state.store, agent.project_id)
-            .await?
-            .handoff()
-            .context_percent;
-        let context = super::handoff::context_chip_from(runtime.get(&session), threshold, now);
-        agents.push(AgentCard {
-            session_id: session.to_string(),
-            label,
-            handoff,
-            context,
-            id: agent.id.to_string(),
-            project: agent.project_id.map(|p| labels.project(p)),
-            host: agent.host.clone(),
-            harness: agent.harness.clone(),
-            current_task,
-            live: seen >= live_since,
-            last_seen: ago(now, seen),
-            last_seen_at: seen.format(&Rfc3339).unwrap_or_default(),
-            woken,
-            activity,
-        });
-    }
-    Ok((counters, agents))
-}
-
-pub async fn overview(
-    State(state): State<AppState>,
-    Extension(session): Extension<SessionCtx>,
-) -> UiResult<Response> {
-    let (counters, agents) = overview_data(&state).await?;
-    // A boosted navigation shows the page without waiting for Needs you: the strip loads
-    // itself next (and the top bar it would count for is kept).
-    let (shell, strip) = if session.partial {
-        (Shell::content_only(&session, Nav::Overview), None)
-    } else {
-        let snap = super::transport::snapshot(&state).await?;
-        (
-            Shell::with_pulse(&session, Nav::Overview, snap.pulse.clone()),
-            Some(snap.strip.clone()),
-        )
-    };
-    html(&OverviewPage {
-        shell,
-        counters,
-        agents,
-        strip,
-    })
-}
-
-pub async fn overview_panel(
-    State(state): State<AppState>,
-    Extension(session): Extension<SessionCtx>,
-) -> UiResult<Response> {
-    let (counters, agents) = overview_data(&state).await?;
-    html(&OverviewPanel {
-        csrf: Some(session.csrf),
-        counters,
-        agents,
-    })
 }
 
 // ---------------------------------------------------------------- pulse
@@ -2650,6 +2387,9 @@ pub struct Pulse {
     pub wake_paused: bool,
     /// Autonomy is on and held in at least one project.
     pub autonomy_held: bool,
+    /// Each project with autonomy on: its chip in words ("Autonomy: pick up", "Autonomy
+    /// held · quiet hours") and whether it is held (Home's Projects and Stuck read these).
+    pub autonomy: Vec<(ProjectId, String, bool)>,
     /// The owner's `ui.theme` (`light`, `dark` or `system`), set on every signed-in page
     /// with the top bar.
     pub theme: &'static str,
@@ -2703,17 +2443,23 @@ pub(super) async fn pulse_with(
         .map(|(a, _)| a.id)
         .collect();
     let blocked = labels.tasks_in(TaskStatus::Blocked).await?.len();
+    let autonomy: Vec<(ProjectId, String, bool)> = state
+        .autonomy
+        .status_on()
+        .await?
+        .iter()
+        .filter_map(|s| {
+            let held = s.state() == crate::service::autonomy::summary::State::Held;
+            s.chip().map(|chip| (s.project, chip, held))
+        })
+        .collect();
     Ok(Pulse {
         live: live.len(),
         blocked,
         need,
         wake_paused: state.store.server_settings().await?.wake_paused,
-        autonomy_held: state
-            .autonomy
-            .status_on()
-            .await?
-            .iter()
-            .any(|s| s.state() == crate::service::autonomy::summary::State::Held),
+        autonomy_held: autonomy.iter().any(|(_, _, held)| *held),
+        autonomy,
         theme: settings::effective_or_defaults(&*state.store, None)
             .await
             .theme(),

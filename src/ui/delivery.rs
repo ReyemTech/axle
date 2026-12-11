@@ -68,6 +68,11 @@ impl SourceHealth {
         .await
     }
 
+    /// Whether `project` delivers through the GitHub source (stages on, a repo set).
+    pub fn uses_github(&self, project: ProjectId) -> bool {
+        self.projects.contains_key(&project)
+    }
+
     fn token_problem(&self) -> Option<&GithubHealth> {
         self.rows
             .get(TOKEN_SCOPE)

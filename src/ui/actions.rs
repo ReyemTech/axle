@@ -245,8 +245,8 @@ pub struct DecisionForm {
 }
 
 /// Where an action taken on a Needs-you card returns, by the page that showed it (`back`):
-/// the board's or the overview's strip, or the full Needs you page; `None` for any other
-/// page. The board and the Needs you page keep the project scope their URL chose
+/// the board's strip, Home's Needs you section, or the full Needs you page; `None` for any
+/// other page. Each keeps the project scope its URL chose
 /// (`?project=<key>`, or blank for an explicit All projects), so the remembered scope does
 /// not replace it; any other query, or any other page, is refused.
 pub(super) fn needs_return(back: &str) -> Option<String> {
@@ -260,7 +260,7 @@ pub(super) fn needs_return(back: &str) -> Option<String> {
     };
     match path {
         "/ui/board" => Some(format!("/ui/board{scope}#needs-you")),
-        "/ui/" if scope.is_empty() => Some("/ui/#needs-you".into()),
+        "/ui/" => Some(format!("/ui/{scope}#needs-you")),
         super::needs::NEEDS_PAGE => Some(format!("{}{scope}", super::needs::NEEDS_PAGE)),
         _ => None,
     }
@@ -922,7 +922,7 @@ pub struct AckForm {
     back: String,
 }
 
-/// Where an ack returns to: the board or History (with any query), else the board. `//`,
+/// Where an ack returns to: the board or Activity (with any query), else the board. `//`,
 /// `/\`, absolute URLs, non-ASCII text and other UI pages all fall back, so the redirect never leaves the UI.
 fn ack_back(back: &str) -> &str {
     let ok = |page: &str| {
@@ -931,7 +931,7 @@ fn ack_back(back: &str) -> &str {
                 .strip_prefix(page)
                 .is_some_and(|rest| rest.starts_with('?'))
     };
-    if (ok("/ui/board") || ok("/ui/history"))
+    if (ok("/ui/board") || ok("/ui/activity"))
         && back.is_ascii()
         && !back.chars().any(char::is_control)
     {
@@ -1068,8 +1068,8 @@ pub async fn send_message(
         .map_err(message_error)?;
     Ok(see_other(&match (needs_return(&form.back), reply_to) {
         (Some(page), Some(_)) => page,
-        (None, Some(original)) => format!("/ui/inbox?m={original}"),
-        (_, None) => format!("/ui/inbox?view=all&m={}", sent.id),
+        (None, Some(original)) => format!("/ui/activity?m={original}"),
+        (_, None) => format!("/ui/activity?view=all&m={}", sent.id),
     }))
 }
 
@@ -1105,7 +1105,7 @@ async fn dismiss_one(state: &AppState, id: &str, form: &DismissForm) -> UiResult
         .await
         .map_err(message_error)?;
     Ok(see_other(&match form.back.as_str() {
-        "/ui/inbox" => "/ui/inbox".to_string(),
+        "/ui/inbox" | "/ui/activity" => "/ui/activity".to_string(),
         back => needs_return(back).unwrap_or_else(|| "/ui/board#needs-you".into()),
     }))
 }
@@ -1120,7 +1120,7 @@ pub async fn archive(State(state): State<AppState>, Path(id): Path<String>) -> U
         .ack(Caller::Human, &[id])
         .await
         .map_err(message_error)?;
-    Ok(see_other("/ui/inbox"))
+    Ok(see_other("/ui/activity"))
 }
 
 // ---------------------------------------------------------------- projects and tokens

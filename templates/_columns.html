@@ -12,7 +12,7 @@
       <button type="submit" class="secondary">{{ d.ack_all_label }}</button>
     </form>
     {% endif %}{% endif %}
-    <a class="history-link" href="{{ d.history_href }}">History →</a>
+    <a class="history-link" href="{{ d.history_href }}">Finished tasks →</a>
     {% if d.auto_unseen > 0 %}<p class="auto-acked"><a href="{{ d.auto_href }}">{{ d.auto_unseen }} auto-acked, unseen →</a></p>{% endif %}
   </div>
   {% endif %}

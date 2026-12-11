@@ -569,16 +569,15 @@ async fn overview_empty_state_points_at_connect() {
     let cookie = app.login().await;
     let page = app.get("/ui/", Some(&cookie)).await;
     assert!(
-        page.text()
-            .contains("No agents yet. Connect a machine to get started."),
+        page.text().contains("No agents yet. Connect a machine"),
         "{}",
         page.text()
     );
     assert!(
-        page.attrs("#overview a", "href")
+        page.attrs("#home-panel a", "href")
             .contains(&"/ui/tokens#connect".to_string())
     );
-    let panel = app.get("/ui/overview/panel", Some(&cookie)).await;
+    let panel = app.get("/ui/home/panel", Some(&cookie)).await;
     assert!(panel.text().contains("No agents yet."));
 }
 

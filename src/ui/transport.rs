@@ -139,6 +139,9 @@ pub type Push = Arc<Frames>;
 pub struct Snapshot {
     pub pulse: Pulse,
     pub needs: NeedsCount,
+    /// The cards themselves (every project, without a viewer's token): Home's Needs you and
+    /// Stuck sections pick from them instead of building Needs you again.
+    pub cards: Needs,
     /// The strip's summary (`needs-strip`), the same for every viewer.
     pub strip: String,
     /// `EventBus::published` and the hub's own generation when the computation began.
@@ -341,12 +344,13 @@ async fn compute(state: &AppState) -> UiResult<Snapshot> {
     let needs = Needs::load(state, &mut labels).await?;
     let pulse = pulse_with(state, &mut labels, needs.len()).await?;
     let count = needs.count();
-    let strip = NeedsFragment::summary(needs)
+    let strip = NeedsFragment::summary(&needs)
         .render()?
         .replace(['\r', '\n'], " ");
     Ok(Snapshot {
         pulse,
         needs: count,
+        cards: needs,
         strip,
         published,
         generation,

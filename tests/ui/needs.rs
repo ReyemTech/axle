@@ -1393,7 +1393,7 @@ async fn the_strip_is_one_line_that_counts_each_kind() {
     let app = app().await;
     let cookie = app.login().await;
     five_needs(&app).await;
-    for path in ["/ui/board", "/ui/"] {
+    for path in ["/ui/board"] {
         let page = with_rows(&app, path, &cookie).await;
         // One summary line: the total, then each kind counted in words, in card order.
         assert_eq!(
@@ -1748,7 +1748,7 @@ async fn keyboard_selection_skips_the_closed_strips_rows() {
 async fn nothing_waiting_hides_the_strip_and_says_so_on_the_page() {
     let app = app().await;
     let cookie = app.login().await;
-    for path in ["/ui/board", "/ui/"] {
+    for path in ["/ui/board"] {
         let page = with_rows(&app, path, &cookie).await;
         assert_eq!(select_texts(&page, "#needs-you[hidden]").len(), 1, "{path}");
         assert!(
@@ -2130,7 +2130,7 @@ async fn the_strip_links_to_hidden_cards_when_all_are_hidden() {
     submitted_plan(&app, &a, "Split the bucket").await;
     let card = hide_fields(&app, &cookie, "plan").await;
     hide(&app, &cookie, &card, "1h").await;
-    for page in ["/ui/board", "/ui/"] {
+    for page in ["/ui/board"] {
         let board = app.get(page, Some(&cookie)).await;
         assert!(
             select_texts(&board, "#needs-you[hidden]").is_empty(),
@@ -2376,6 +2376,7 @@ async fn a_card_actions_return_stays_on_the_needs_pages() {
         ),
         ("/ui/board?project=web", "/ui/board?project=web#needs-you"),
         ("/ui/", "/ui/#needs-you"),
+        ("/ui/?project=web", "/ui/?project=web#needs-you"),
     ] {
         assert_eq!(returns(back).await, to, "{back}");
     }
@@ -2387,7 +2388,6 @@ async fn a_card_actions_return_stays_on_the_needs_pages() {
         "/ui/needs?project=web&next=//evil.example",
         "/ui/needs?project=web%0d%0aSet-Cookie:x",
         "/ui/needs?project=%2F%2Fevil.example%3F",
-        "/ui/?project=web",
         "/ui/tasks?project=web",
     ] {
         assert_eq!(returns(foreign).await, "/ui/board#needs-you", "{foreign}");

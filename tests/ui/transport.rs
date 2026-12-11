@@ -66,7 +66,7 @@ async fn boosted_navigation_renders_only_the_content() {
         "/ui/board",
         "/ui/",
         "/ui/needs",
-        "/ui/history",
+        "/ui/activity?view=finished",
         "/ui/settings",
     ] {
         let full = app.get(path, Some(&cookie)).await;
@@ -295,7 +295,7 @@ async fn the_strip_ships_counts_and_loads_its_rows_on_open() {
     let app = app().await;
     let cookie = app.login().await;
     one_need(&app).await;
-    for path in ["/ui/board", "/ui/"] {
+    for path in ["/ui/board"] {
         let page = app.get(path, Some(&cookie)).await;
         assert_eq!(
             select_texts(&page, "#needs-you .needs-head .count"),
@@ -531,7 +531,7 @@ async fn the_closed_strip_links_to_its_cards_without_js() {
     let app = app().await;
     let cookie = app.login().await;
     one_need(&app).await;
-    for path in ["/ui/board", "/ui/"] {
+    for path in ["/ui/board"] {
         let page = app.get(path, Some(&cookie)).await;
         assert_eq!(
             select_texts(

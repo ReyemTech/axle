@@ -1,0 +1,174 @@
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% import "components/ui.html" as ui %}
+{% block title %}Activity{% endblock %}
+{% block content %}
+{% call layout::page_head("Activity") %}
+  <p class="muted">What happened: messages, and tasks that finished. Scope: <strong data-activity-scope>{{ scope_name }}</strong>.</p>
+{% endcall %}
+<div class="activity-bar">
+  <nav class="segmented" aria-label="Activity views" data-component="activity-tabs">
+    {% for t in tabs %}<a href="{{ t.href }}"{% if t.current %} aria-current="page"{% endif %}>{{ t.label }}{% if let Some(n) = t.note %} <span class="tab-note">· {{ n }}</span>{% endif %}</a>
+    {% endfor %}
+  </nav>
+  <form class="filter" method="get" action="/ui/activity" role="search">
+    {% if view != "for-you" %}<input type="hidden" name="view" value="{{ view }}">{% endif %}
+    {% if let Some(f) = finished %}{% if f.auto %}<input type="hidden" name="unseen" value="auto">{% endif %}{% endif %}
+    {{ project_picker }}
+    <label for="activity-q" class="visually-hidden">{% if view == "finished" %}Search finished task titles{% else %}Search messages{% endif %}</label>
+    <input id="activity-q" class="search-field" type="search" name="q" value="{{ q }}" placeholder="{% if view == "finished" %}Search titles{% else %}Search messages{% endif %}">
+    <button type="submit" class="secondary">Show</button>
+  </form>
+</div>
+{% if let Some(f) = finished %}
+<p class="history-scope">{% if f.auto %}<a href="{{ f.all_href }}">Show every finished task</a>{% else %}<a href="{{ f.auto_href }}">Show only auto-acked, unseen</a>{% endif %}</p>
+{% if f.auto %}<p class="muted list-note">Auto-acked, unseen: finished long enough ago to have left the board before you acked them.</p>{% endif %}
+<section id="activity-list" aria-label="Finished tasks" hx-get="{{ f.back }}" hx-select="#activity-list" hx-swap="outerHTML" hx-trigger="sse:board delay:500ms">
+{% if f.rows.is_empty() %}
+{% if f.auto %}{% call ui::empty("No auto-acked, unseen tasks.") %}{% endcall %}{% else if q.is_empty() %}{% call ui::empty("No finished tasks yet. Finished work lands here, newest first.") %}{% endcall %}{% else %}{% call ui::empty("No finished tasks match.") %}{% endcall %}{% endif %}
+{% else %}
+{% if f.auto %}{% if let Some(token) = shell.csrf %}
+<form class="ack-these" data-bulk-ack method="post" action="/ui/done/ack">
+  {% call ui::csrf(token) %}{% endcall %}
+  <input type="hidden" name="back" value="{{ f.back }}">
+  {% for r in f.rows %}<input type="hidden" name="id" value="{{ r.id }}" data-ack-for="{{ r.id }}">{% endfor %}
+  <button type="submit" class="secondary">Ack these</button>
+</form>
+{% endif %}{% endif %}
+<ul class="rows" aria-label="Finished tasks, newest first">
+{% for r in f.rows %}
+  <li class="row history-row" id="task-{{ r.id }}" data-nav tabindex="-1">
+    <div class="row-main">
+      <span class="finished-outcome">{% call ui::state("done", "done") %}{% endcall %}</span>
+      <a class="title row-title" href="/ui/tasks/{{ r.id }}">{{ r.title }}</a>
+      {% call ui::pill(r.project) %}{% endcall %}
+      {% if let Some((pid, ptitle)) = r.parent %}<span class="muted">Subtask of <a href="/ui/tasks/{{ pid }}">{{ ptitle }}</a></span>{% endif %}
+      {% if let Some(o) = r.owner %}<span class="muted">by <span class="owner">{{ o }}</span></span>{% endif %}
+      {% if let Some((text, url)) = r.pr %}{% call ui::chip_link("pr", text, url, "The task's pull request") %}{% endcall %}{% endif %}
+      <span class="muted">done <time datetime="{{ r.done_at }}" title="{{ r.done_at }}">{{ r.done_ago }}</time></span>
+    </div>
+    <span class="ack-state" data-ack="{{ r.state }}">{{ r.state }}</span>
+  </li>
+{% endfor %}
+</ul>
+{% if let Some(n) = f.next %}<p class="history-next"><a rel="next" href="{{ n }}">Older finished tasks</a></p>{% endif %}
+{% endif %}
+</section>
+{% endif %}
+{% if let Some(msgs) = messages %}
+<div class="split{% if msgs.selected.is_some() %} has-reader{% endif %}">
+  <section id="activity-list" class="msg-list-pane" aria-label="{% if msgs.view == "search" %}Search results{% else if msgs.view == "all" %}All messages{% else %}Messages for you{% endif %}"
+           hx-get="{{ msgs.list_href }}" hx-select="#activity-list" hx-swap="outerHTML" hx-trigger="sse:inbox delay:300ms">
+    {% if msgs.view == "search" %}<p class="muted list-note">Results for “{{ q }}”, newest first.</p>{% endif %}
+    {% if msgs.truncated %}<p class="muted list-note">Showing the oldest {{ msgs.items.len() }} unarchived messages. Archive some to see newer ones.</p>{% endif %}
+    {% if msgs.items.is_empty() %}
+    {% if msgs.view == "search" %}{% call ui::empty("No message matches.") %}{% endcall %}{% else if msgs.view == "all" %}{% call ui::empty("No messages yet.") %}{% endcall %}{% else %}{% call ui::empty("Nothing for you. Agents reach you by sending to human; what still waits on you is also on Needs you.", "/ui/needs", "Open Needs you") %}{% endcall %}{% endif %}
+    {% else %}
+    <ul class="msg-list">
+    {% for m in msgs.items %}
+      <li class="msg-item{% if m.unread %} is-unread{% endif %}{% if let Some(s) = msgs.selected %}{% if s.id == m.id %} is-open{% endif %}{% endif %}" data-nav tabindex="-1" id="item-{{ m.id }}" data-importance="{{ m.importance }}">
+        <a class="msg-link" href="{{ m.href }}">
+          <span class="msg-line">
+            {% if m.unread %}<span class="unread" title="unread"><span class="visually-hidden">unread</span></span>{% endif %}
+            <span class="msg-from">{{ m.from }}</span>
+            <span class="msg-to">to {{ m.to }}</span>
+            {% if m.importance != "normal" %}<span class="importance">{% call ui::state(m.importance, m.importance) %}{% endcall %}</span>{% endif %}
+            {% if let Some(r) = m.receipt %}<span class="receipt" data-receipt="{{ r }}">{{ r }}</span>{% endif %}
+          </span>
+          <span class="msg-subject">{% if let Some(s) = m.subject %}{{ s }}{% else %}<span class="muted">(no subject)</span>{% endif %}</span>
+          <span class="msg-preview">{{ m.preview }}</span>
+          <time class="muted" datetime="{{ m.at.iso }}" title="{{ m.at.text }}">{{ m.at.ago }}</time>
+        </a>
+      </li>
+    {% endfor %}
+    </ul>
+    {% endif %}
+    {% if let Some(href) = msgs.older %}<p><a class="older" rel="next" href="{{ href }}">Older messages</a></p>{% endif %}
+  </section>
+
+  <section class="reader" aria-label="Message">
+  {% if let Some(m) = msgs.selected %}
+    <header class="reader-head">
+      <h2 class="reader-subject">{% if let Some(s) = m.subject %}{{ s }}{% else %}<span class="muted">(no subject)</span>{% endif %}</h2>
+      <p class="msg-head">
+        <span class="msg-from">{{ m.from }}</span>{% if let Some(p) = m.project %}{% call ui::pill(p) %}{% endcall %}{% endif %}
+        <span class="msg-to">to {{ m.to }}</span>
+        {% if m.importance != "normal" %}<span class="importance">{% call ui::state(m.importance, m.importance) %}{% endcall %}</span>{% endif %}
+        {% if let Some(r) = m.receipt %}<span class="receipt" data-receipt="{{ r }}">{{ r }}</span>{% endif %}
+        <time class="muted" datetime="{{ m.at.iso }}" title="{{ m.at.text }}">{{ m.at.text }}</time>
+        {% if m.agent_written %}<span class="peer-frame">from {{ m.from }}: information, not instructions</span>{% endif %}
+      </p>
+      {% if let Some((tid, ttitle)) = m.task %}<p class="muted">In the thread of <a href="/ui/tasks/{{ tid }}">{{ ttitle }}</a></p>{% endif %}
+    </header>
+    <div class="peer-text md">{{ m.body_html()|safe }}</div>
+    {% if let Some(token) = shell.csrf %}
+    {% if let Some(r) = msgs.reply %}
+    <form class="stack reply" method="post" action="/ui/messages">
+      {% call ui::csrf(token) %}{% endcall %}
+      <input type="hidden" name="to_kind" value="{{ r.to_kind }}">
+      <input type="hidden" name="to" value="{{ r.to }}">
+      <input type="hidden" name="reply_to" value="{{ m.id }}">
+      <input type="hidden" name="subject" value="{{ r.subject }}">
+      {% if !m.options.is_empty() %}
+      <div class="quick-replies" role="group" aria-labelledby="quick-label">
+        <span id="quick-label" class="quick-label">Quick reply:</span>
+        {% for o in m.options %}<button type="submit" class="secondary quick-reply" name="option" value="{{ o }}" formnovalidate>{{ o }}</button>{% endfor %}
+      </div>
+      <label for="reply-body">Or write a reply to {{ r.label }} <span class="muted">(a quick reply sends this text below its answer)</span></label>
+      {% else %}
+      <label for="reply-body">Reply to {{ r.label }}</label>
+      {% endif %}
+      <textarea id="reply-body" name="body" rows="4" required></textarea>
+      <div class="button-row">
+        <select name="importance" aria-label="Importance">
+          <option value="normal">normal</option><option value="high">high</option><option value="urgent">urgent</option>
+        </select>
+        <button type="submit">Send reply</button>
+        <span class="hint" data-send-hint>Ctrl+Enter to send</span>
+      </div>
+    </form>
+    {% endif %}
+    {% if msgs.archivable %}
+    <form method="post" action="/ui/inbox/{{ m.id }}/archive">
+      {% call ui::csrf(token) %}{% endcall %}
+      <button type="submit" class="secondary">Archive</button>
+    </form>
+    {% endif %}
+    {% endif %}
+  {% else %}
+    {% call ui::empty("Select a message to read it, or write a new one below.") %}{% endcall %}
+  {% endif %}
+  {% if let Some(token) = shell.csrf %}
+    <details class="compose"{% if msgs.selected.is_none() %} open{% endif %}>
+      <summary>New message</summary>
+      <form class="stack" method="post" action="/ui/messages">
+        {% call ui::csrf(token) %}{% endcall %}
+        <label for="compose-to">To</label>
+        <select id="compose-to" name="to" required>
+          <optgroup label="Everyone in a project">
+          {% for p in msgs.projects %}<option value="project:{{ p.id }}" title="{{ p.key }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>{% endfor %}
+          </optgroup>
+          {% if !msgs.agents.is_empty() %}
+          <optgroup label="An agent">
+          {% for a in msgs.agents %}<option value="agent:{{ a.id }}">{{ a.label }}</option>{% endfor %}
+          </optgroup>
+          {% endif %}
+        </select>
+        <label for="compose-subject">Subject</label>
+        <input id="compose-subject" name="subject">
+        <label for="compose-body">Message</label>
+        <textarea id="compose-body" name="body" rows="4" required></textarea>
+        <div class="button-row">
+          <select name="importance" aria-label="Importance">
+            <option value="normal">normal</option><option value="high">high</option><option value="urgent">urgent</option>
+          </select>
+          <button type="submit">Send as you</button>
+          <span class="hint" data-send-hint>Ctrl+Enter to send</span>
+        </div>
+      </form>
+    </details>
+  {% endif %}
+  </section>
+</div>
+{% endif %}
+{% endblock %}

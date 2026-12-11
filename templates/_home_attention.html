@@ -1,0 +1,45 @@
+{% import "components/ui.html" as ui %}
+{#- Home's Needs you and Stuck (src/ui/home.rs, Attention). Re-fetched on each pushed pulse;
+    data-keep-drafts holds the refresh while a reply is being written. -#}
+<div id="home-attention" class="home-attention" data-keep-drafts data-component="home-attention"
+     hx-get="{{ region }}" hx-trigger="sse:pulse delay:200ms, axl:refresh" hx-swap="outerHTML">
+<section id="needs-you" class="home-section home-needs" aria-labelledby="home-needs-title">
+  <div class="section-head">
+    <h2 id="home-needs-title" class="section-title">Needs you <span class="count">{{ decisions.len() }}</span></h2>
+    <span class="muted">decisions waiting on you{% if self.problems() > 0 %}; {{ self.problems() }} problem{% if self.problems() != 1 %}s{% endif %} under Stuck{% endif %}</span>
+  </div>
+  {% if decisions.is_empty() %}
+  {% call ui::empty("Nothing waits on you.") %}{% endcall %}
+  {% else %}
+  <ul class="need-rows" aria-label="Decisions waiting on you, oldest kind first">
+  {% for (idx, n) in self.top() %}
+    {% include "_need_row.html" %}
+  {% endfor %}
+  </ul>
+  {% endif %}
+  <p class="home-foot">{% if self.decisions_more() > 0 %}<span class="muted">… {{ self.decisions_more() }} more.</span> {% endif %}<a href="{{ needs_href }}">Open Needs you ({{ total }} in all) →</a></p>
+</section>
+<section id="stuck" class="home-section home-stuck" aria-labelledby="home-stuck-title">
+  <div class="section-head">
+    <h2 id="home-stuck-title" class="section-title">Stuck <span class="count">{{ stuck.len() }}</span></h2>
+    <span class="muted">stuck or broken, not waiting on you</span>
+  </div>
+  {% if stuck.is_empty() %}
+  {% call ui::empty("Nothing is stuck.") %}{% endcall %}
+  {% else %}
+  <ul class="rows stuck-rows" aria-label="Stuck, longest first">
+  {% for s in self.stuck_shown() %}
+    <li class="row stuck-row" data-stuck="{{ s.what }}" data-nav tabindex="-1">
+      <span class="stuck-what">{% call ui::state(s.aspect, s.what) %}{% endcall %}</span>
+      <a class="row-title" href="{{ s.href }}">{{ s.title }}</a>
+      {% if let Some(p) = s.project %}{% call ui::pill(p) %}{% endcall %}{% endif %}
+      {% if let Some(d) = s.detail %}<span class="muted stuck-detail">{{ d }}</span>{% endif %}
+      {% if !s.since.is_empty() %}<span class="muted">for <time datetime="{{ s.since }}" title="{{ s.since }}">{{ s.waited }}</time></span>{% endif %}
+      {% if let Some((href, label, external)) = s.action %}<a class="button-like stuck-action" href="{{ href }}"{% if *external %} rel="noopener noreferrer" target="_blank"{% endif %}>{{ label }}</a>{% endif %}
+    </li>
+  {% endfor %}
+  </ul>
+  {% endif %}
+  <p class="home-foot">{% if self.stuck_more() > 0 %}<span class="muted">… {{ self.stuck_more() }} more.</span> {% endif %}<a href="{{ board_href }}">Open the Board →</a></p>
+</section>
+</div>

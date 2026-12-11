@@ -25,6 +25,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use time::macros::datetime;
 use tower::ServiceExt;
 
+mod activity;
 mod auth;
 mod autonomy;
 mod blocked;
@@ -38,7 +39,7 @@ mod delivery_signals;
 mod engine;
 mod github_source;
 mod handoff;
-mod history;
+mod home;
 mod links;
 mod lint;
 mod live;
@@ -137,6 +138,15 @@ struct Page {
 impl Page {
     fn html(&self) -> Html {
         Html::parse_document(&self.body)
+    }
+
+    /// The `name` attribute of every element matching `css`.
+    fn attrs(&self, css: &str, name: &str) -> Vec<String> {
+        let sel = Selector::parse(css).unwrap();
+        self.html()
+            .select(&sel)
+            .filter_map(|e| e.value().attr(name).map(str::to_string))
+            .collect()
     }
 
     /// Every text node, joined by spaces.

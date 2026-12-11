@@ -1,0 +1,12 @@
+{% extends "components/shell.html" %}
+{% import "components/layout.html" as layout %}
+{% block title %}Home{% endblock %}
+{% block content %}
+{% call layout::page_head("Home") %}
+  <p class="muted home-lede">What waits on you, what is stuck, and who is working. Scope: <strong data-home-scope>{{ scope_name }}</strong> <span class="home-live">· updated live</span></p>
+{% endcall %}
+{{ attention }}
+<div id="home-panel" hx-get="{{ panel_url }}" hx-trigger="sse:overview delay:300ms, every 30s" hx-swap="innerHTML">
+{{ panel }}
+</div>
+{% endblock %}

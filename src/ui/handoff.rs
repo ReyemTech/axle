@@ -349,7 +349,7 @@ pub async fn handoff_page(
         None => None,
     };
     let page = HandoffPage {
-        shell: Shell::load(&state, &session, Nav::Overview).await?,
+        shell: Shell::load(&state, &session, Nav::Home).await?,
         id: h.id.to_string(),
         project: labels.project(h.project_id),
         chip: format!("Handoff: {}", state_word(h.state)),
