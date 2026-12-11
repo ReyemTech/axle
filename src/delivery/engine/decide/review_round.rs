@@ -131,15 +131,18 @@ pub fn rule(
         })
         .filter(|c| ctx.reviewer.is_request(&c.body) && after_last(c.created_at))
         .collect();
-    // A timed mark is Axle's own request, made by its credential, and is timed at Axle's
-    // newest request comment: its author is that comment's (a person's when the merge token
-    // is a person's), and a bot's when no such comment is in the snapshot. An older request
-    // made with a person's token does not decide it after Axle switched to its GitHub App.
-    let marked_by_bot = requests
-        .iter()
-        .filter(|c| c.body.contains(REQUEST_MARKER))
-        .max_by_key(|c| c.created_at)
-        .is_none_or(|c| c.author.as_ref().is_some_and(|a| a.bot));
+    // A timed mark is Axle's own request, made by its credential, and is timed at its own
+    // request comment: its author is the author of Axle's request comment nearest that time
+    // (a person's when the merge token is a person's), and a bot's when no such comment is
+    // in the snapshot. Neither an older request made with a person's token nor a newer one
+    // for another head decides it.
+    let marked_by_bot = |t: OffsetDateTime| {
+        requests
+            .iter()
+            .filter(|c| c.body.contains(REQUEST_MARKER))
+            .min_by_key(|c| (c.created_at - t).abs())
+            .is_none_or(|c| c.author.as_ref().is_some_and(|a| a.bot))
+    };
     let asked = requests
         .iter()
         .map(|c| (c.created_at, c.author.as_ref().is_some_and(|a| a.bot)))
@@ -150,7 +153,7 @@ pub fn rule(
                 .filter_map(|m| mark_str(m, AT))
                 .filter_map(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
                 .filter(|t| after_last(*t))
-                .map(|t| (t, marked_by_bot)),
+                .map(|t| (t, marked_by_bot(t))),
         )
         .max_by_key(|(t, _)| *t);
     let mut lapsed = None;
@@ -678,6 +681,27 @@ pub(crate) mod tests {
                 ignored_at: Some(asked)
             }
         );
+    }
+
+    #[test]
+    fn review_round_ignores_a_newer_request_for_another_head() {
+        // Axle's GitHub App asked for this head; a person's marker request that came later
+        // (for another head, its mark not this head's) does not make this mark a person's.
+        let c = ctx(TaskStatus::Claimed);
+        let asked = datetime!(2026-12-09 11:50 UTC);
+        let mut s = due();
+        s.conversation.comments.push(bot_request(asked));
+        s.conversation.comments.push(comment(
+            "c-pat",
+            person("octo", false),
+            &format!("@codex review\n\n{REQUEST_MARKER}"),
+            asked + time::Duration::minutes(20),
+        ));
+        let timed = mark(json!({ "requested_head": HEAD, "at": "2026-12-09T11:50:00Z" }));
+        let r = rule(&s, &[timed], &c, asked + time::Duration::minutes(60));
+        // The person's request at 12:10 is the newest and lapsed at 12:40: Codex ignored a
+        // person, not the bot, so the engine asks again instead of telling the owner.
+        assert!(matches!(act(r).kind, ActionKind::RequestReview { .. }));
     }
 
     #[test]
