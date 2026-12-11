@@ -50,6 +50,11 @@ pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Optio
             short(head)
         ));
     }
+    // A standing change request can sit in the reviews the read left out (more than the
+    // last 100): the PR does not count as clean until all of them were read.
+    if !s.reviews.complete {
+        return Some(format!("not every review on PR #{n} was read"));
+    }
     // A reviewer's standing verdict: a change request they later approved over no longer
     // blocks (the reviews hold every round, not only the latest per reviewer).
     if s.reviews
@@ -747,6 +752,14 @@ mod tests {
         assert_eq!(
             unclean(&s, &[], &ctx(TaskStatus::Claimed)).as_deref(),
             Some("a reviewer asked for changes on PR #7")
+        );
+
+        // With reviews left unread, a change request could stand among them.
+        let mut partial = clean();
+        partial.reviews.complete = false;
+        assert_eq!(
+            unclean(&partial, &[], &ctx(TaskStatus::Claimed)).as_deref(),
+            Some("not every review on PR #7 was read")
         );
     }
 

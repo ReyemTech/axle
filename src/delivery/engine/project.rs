@@ -107,7 +107,10 @@ pub fn ci_of(s: &PrSnapshot) -> (CiState, Vec<String>) {
 }
 
 /// Where reviews stand: by each reviewer's standing verdict (`Reviews::standing`), any
-/// change request wins over approvals; with neither standing, any comment review.
+/// change request wins over approvals; with neither standing, any comment review. With
+/// more than the last 100 reviews (`Reviews::complete` false) it reads those 100, so a
+/// change request older than them is missed here; the rules do not count such a PR as
+/// clean (`auto_complete::unclean`).
 pub fn review_state_of(s: &PrSnapshot) -> ReviewState {
     let standing = s.reviews.standing();
     let v = |w: Verdict| standing.iter().any(|r| r.verdict == w);
