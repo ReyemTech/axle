@@ -47,6 +47,9 @@ pub struct AppCreateArgs {
     /// Print the App's secrets as env lines instead of storing them on the server.
     pub print: bool,
     pub no_browser: bool,
+    /// Create another App even though the server already has one (otherwise `create` hands
+    /// off to `sync`).
+    pub new_app: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +58,8 @@ pub struct AppCreateOutcome {
     pub slug: String,
     pub stored: bool,
     pub install_url: String,
+    /// Set when the server already had an App and `create` checked it with `sync` instead.
+    pub synced: Option<super::AppSyncOutcome>,
 }
 
 /// The App manifest GitHub's new-App form takes.
@@ -374,6 +379,33 @@ pub async fn app_create(
     let f = crate::cli::flow::current();
     let client = OwnerClient::connect(env, args.no_browser).await?;
     let info: GithubInfo = decode("/v1/admin/github", client.get("/v1/admin/github").await?)?;
+    if let Some(existing) = info.app.as_ref().filter(|_| !args.new_app) {
+        f.say(
+            notes(&mut *env.out, &mut *env.err, args.print),
+            Level::Info,
+            format!(
+                "This server already has the GitHub App {} ({}): checking its settings with                  axl github app sync instead of creating a second App. Pass --new to create                  another",
+                existing.app_id, existing.from
+            ),
+        );
+        let synced = super::sync::sync_with(
+            env,
+            &client,
+            super::AppSyncArgs {
+                no_browser: args.no_browser,
+                check: false,
+                webhook_url: args.webhook_url.clone(),
+            },
+        )
+        .await?;
+        return Ok(AppCreateOutcome {
+            app_id: existing.app_id.clone(),
+            slug: synced.report.slug.clone(),
+            stored: false,
+            install_url: String::new(),
+            synced: Some(synced),
+        });
+    }
     if !args.print && !info.secret_key {
         return Err(usage(
             "the server has no AXL_SECRET_KEY, so it cannot store the App: set it and restart \
@@ -525,6 +557,7 @@ pub async fn app_create(
         slug: app.slug,
         stored,
         install_url,
+        synced: None,
     })
 }
 

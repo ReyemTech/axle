@@ -100,6 +100,8 @@ pub struct RecordedRequest {
 
 type Routes = Arc<Mutex<HashMap<(String, String), (Vec<StubResponse>, usize)>>>;
 
+/// Clones share the routes and the recorded requests.
+#[derive(Clone)]
 pub struct GithubStub {
     pub url: String,
     routes: Routes,

@@ -10,6 +10,8 @@
 //!   (`dry_run`: check only);
 //! - `POST /v1/admin/github/app`: store the App's ID, private key and webhook secret, then
 //!   read its installations;
+//! - `POST /v1/admin/github/app/sync`: compare the App's settings on GitHub with Axle's
+//!   manifest (`service::github_app_sync`); with `apply`, push webhook drift;
 //! - `DELETE /v1/admin/github/credentials/{id}`: revoke one.
 //!
 //! No answer holds a token, key, webhook secret or sealed value. A credential stored while
@@ -47,6 +49,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/github/credentials/{id}", delete(revoke))
         .route("/admin/github/tokens", post(store_token))
         .route("/admin/github/app", post(store_app))
+        .route("/admin/github/app/sync", post(sync_app))
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
 
@@ -373,4 +376,53 @@ async fn store_app(State(state): State<AppState>, Json(req): Json<AppRequest>) -
         "oauth_stored": oauth_stored,
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct SyncRequest {
+    /// The webhook URL to compare with (and push); default the server's own
+    /// (`AXL_PUBLIC_URL`), none without one.
+    #[serde(default)]
+    webhook_url: Option<String>,
+    /// Push webhook drift (`PATCH /app/hook/config`); otherwise only compare.
+    #[serde(default)]
+    apply: bool,
+}
+
+/// `POST /v1/admin/github/app/sync`: the App's settings against the manifest
+/// (`service::github_app_sync::AppSyncReport`). The result also updates the drift the
+/// Needs you card shows. 409 `no_app` without an App.
+async fn sync_app(State(state): State<AppState>, Json(req): Json<SyncRequest>) -> Response {
+    use crate::service::github_app_sync::{CHECK_TIMEOUT, check, server_webhook_url};
+    let Some(resolver) = state.credentials.clone() else {
+        return service_error(ForgeCredentialError::NoApp);
+    };
+    let webhook_url = req
+        .webhook_url
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .or_else(|| server_webhook_url(&state.config));
+    let now = state.clock.now();
+    let found = tokio::time::timeout(
+        CHECK_TIMEOUT,
+        check(&resolver, &*state.store, webhook_url, req.apply, now),
+    )
+    .await;
+    match found {
+        Ok(Ok(report)) => {
+            state.app_drift.record(&report, now);
+            Json(report).into_response()
+        }
+        Ok(Err(e)) => {
+            if matches!(e, ForgeCredentialError::NoApp) {
+                state.app_drift.clear();
+            }
+            service_error(e)
+        }
+        Err(_) => fail(
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout",
+            "GitHub did not answer in time",
+        ),
+    }
 }

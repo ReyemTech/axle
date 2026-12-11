@@ -337,7 +337,9 @@ It has three tabs:
     `delivery.engine_rules`, `running · acts for the rules set to engine, records the rest`), **Reconcile** (the interval in use and
     whether [webhooks](delivery.md#webhooks) are healthy: while they are not, it is at most
     `AXL_GITHUB_POLL_SECS`), **Last reconcile** (when, how many repos, when the next is due),
-    **Started** and **Log kept** (`AXL_ENGINE_LOG_RETENTION_DAYS`). Last reconcile and Started
+    **Started**, **App settings** (once the server has checked its GitHub App: `in sync` or
+    `N missing`, see [keeping the App in sync](delivery.md#keeping-the-app-in-sync)) and
+    **Log kept** (`AXL_ENGINE_LOG_RETENTION_DAYS`). Last reconcile and Started
     are this server's own figures, in memory: a restart resets them, and with several
     replicas each shows its own.
   - **Work queue**: each queued repo or PR with its reason, state (**queued**, **leased**,
@@ -567,6 +569,13 @@ A card is one of:
 - **Review round needed**: a review round is due on an open PR under the cap and Axle has no
   write token (`AXL_GITHUB_MERGE_TOKEN`) to post `@codex review`; its agent was told to post
   it. With **Open the PR** and a link to the task; it goes away once Codex reviews the head.
+- **GitHub App settings**: the server's check of its GitHub App (at start and daily) found
+  a permission, event or webhook setting Axle asks for missing, or an installation that has
+  not accepted one ("GitHub App axle-acme is missing 2 settings", with the list). **Open the
+  App's permissions** opens the App's Permissions & events page on GitHub, and a second link
+  the installation's page where its admin accepts. Run `axl github app sync` to fix; one
+  card however often the check runs, gone once the App is in sync
+  ([keeping the App in sync](delivery.md#keeping-the-app-in-sync)).
 - **Handoff ready**: a session saved its [session handoff](concepts.md#session-handoff) and
   waits for you to type `/clear` in it ("Handoff ready — type /clear in claude-code on mac",
   with the herdr or tmux pane when known). **Cancel handoff** keeps the session as it is.

@@ -88,6 +88,9 @@ pub enum Need {
     HandoffReady,
     /// A handoff was loaded into a fresh session no continue prompt reached.
     HandoffLoaded,
+    /// The GitHub App lacks a permission, event or webhook setting Axle asks for, or an
+    /// installation has not accepted one (`service::github_app_sync`).
+    GithubApp,
 }
 
 impl Need {
@@ -101,6 +104,7 @@ impl Need {
             | Need::Reply
             | Need::HandoffReady
             | Need::HandoffLoaded
+            | Need::GithubApp
             | Need::ReviewCap
             | Need::ReviewRound => Class::Decision,
             Need::CiFailing
@@ -131,6 +135,7 @@ impl Need {
             Need::Stalled => "stalled",
             Need::HandoffReady => "handoff-ready",
             Need::HandoffLoaded => "handoff-loaded",
+            Need::GithubApp => "github-app",
         }
     }
 
@@ -152,6 +157,7 @@ impl Need {
             Need::Stalled => "Stalled",
             Need::HandoffReady => "Handoff ready",
             Need::HandoffLoaded => "Handoff loaded",
+            Need::GithubApp => "GitHub App settings",
         }
     }
 
@@ -175,6 +181,7 @@ impl Need {
             Need::Stalled => ("stalled", "stalled"),
             Need::HandoffReady => ("handoff ready", "handoffs ready"),
             Need::HandoffLoaded => ("handoff loaded", "handoffs loaded"),
+            Need::GithubApp => ("GitHub App settings", "GitHub App settings"),
         };
         format!("{n} {}", if n == 1 { one } else { many })
     }
@@ -456,7 +463,8 @@ pub struct NeedCard {
     /// version the decision applies to.
     pub request_head: Option<String>,
     pub request_version: Option<i64>,
-    /// For review-cap cards: the PR.
+    /// For review-cap cards: the PR; for the GitHub App card: the first installation's
+    /// settings page (where its admin accepts new permissions).
     pub pr_url: Option<String>,
     /// For stalled cards: what the actions act on.
     pub stall: Option<StallCard>,
@@ -599,10 +607,11 @@ enum Source {
     ReviewCap,
     Stalled,
     Handoffs,
+    GithubApp,
     Replies,
 }
 
-const EVERY_SOURCE: [Source; 12] = [
+const EVERY_SOURCE: [Source; 13] = [
     Source::Requests,
     Source::Plans,
     Source::Blocked,
@@ -614,6 +623,7 @@ const EVERY_SOURCE: [Source; 12] = [
     Source::ReviewCap,
     Source::Stalled,
     Source::Handoffs,
+    Source::GithubApp,
     Source::Replies,
 ];
 
@@ -654,6 +664,7 @@ pub(super) async fn card_by_key(state: &AppState, key: &str) -> StoreResult<Opti
             },
         ),
         "handoff-ready" | "handoff-loaded" => (&[Source::Handoffs], Vec::new()),
+        "github-app" => (&[Source::GithubApp], Vec::new()),
         "reply" => return reply_card(state, subject).await,
         _ => return Ok(None),
     };
@@ -939,6 +950,11 @@ async fn cards_from(
     }
     if want(Source::Handoffs) {
         cards.extend(handoff_needs(state, labels, now).await?);
+    }
+    if want(Source::GithubApp)
+        && let Some(card) = github_app_need(state, now)
+    {
+        cards.push(card);
     }
 
     if want(Source::Replies) {
@@ -1598,6 +1614,68 @@ async fn overlap_needs(
         });
     }
     Ok(cards)
+}
+
+/// The one "GitHub App settings" card: what the last check of the App's settings found
+/// missing (`service::github_app_sync`), with the App's **Permissions & events** page as
+/// its link and the first installation's settings page (where its admin accepts) as its
+/// second. One card however often the check runs: its fingerprint is what is missing, so a
+/// dismissal holds until that changes; it goes away when a check finds the App in sync.
+fn github_app_need(state: &AppState, now: OffsetDateTime) -> Option<NeedCard> {
+    let drift = state.app_drift.drift()?;
+    let r = &drift.report;
+    let mut lines = r.lines();
+    if r.diff.needs_owner() {
+        lines.push(format!(
+            "Add them on the App's settings page: {}",
+            r.permissions_url
+        ));
+    }
+    for i in &r.installations {
+        lines.push(format!(
+            "Accept them on {}'s installation: {}",
+            i.account, i.url
+        ));
+    }
+    lines.push("Run `axl github app sync` to fix.".to_string());
+    let missing = r.missing_count();
+    Some(NeedCard {
+        need: Need::GithubApp,
+        class: Need::GithubApp.class(),
+        aspect: "blocked",
+        title: format!(
+            "GitHub App {} is missing {missing} setting{}",
+            r.slug,
+            if missing == 1 { "" } else { "s" }
+        ),
+        href: r.permissions_url.clone(),
+        project: None,
+        agent: None,
+        task_title: None,
+        preview: Some(lines.join(" · ")),
+        plan_html: None,
+        waited: waited(now, drift.since),
+        since: drift.since.format(&Rfc3339).unwrap_or_default(),
+        task_id: None,
+        plan_id: None,
+        message_id: None,
+        importance: "high",
+        options: Vec::new(),
+        reply: None,
+        reply_task: None,
+        request_head: None,
+        request_version: None,
+        pr_url: r.installations.first().map(|i| i.url.clone()),
+        autonomy_project: None,
+        stall: None,
+        handoff_id: None,
+        key: format!("github-app:{}", r.app_id),
+        fingerprint: fingerprint(&[&r.signature()]),
+        about: None,
+        also_unblocks: Vec::new(),
+        subject: None,
+        priority: None,
+    })
 }
 
 /// "Review cap reached" cards: open tasks whose open PR has as many review rounds as its
@@ -2387,7 +2465,7 @@ mod tests {
         }
     }
 
-    const DECISIONS: [Need; 9] = [
+    const DECISIONS: [Need; 10] = [
         Need::ApprovePlan,
         Need::WorkRequest,
         Need::BlockedOnYou,
@@ -2397,6 +2475,7 @@ mod tests {
         Need::HandoffLoaded,
         Need::ReviewCap,
         Need::ReviewRound,
+        Need::GithubApp,
     ];
     const PROBLEMS: [Need; 7] = [
         Need::CiFailing,

@@ -9,6 +9,9 @@
   <div class="counter"><dt class="label">Last reconcile</dt><dd class="value">{% if let Some(m) = rt.last_reconcile %}{{ self.ago(m.at) }} ({{ m.repos }} repos){% else %}none yet{% endif %}{% if let Some(n) = self.next_reconcile() %} · next {{ n }}{% endif %} · this server</dd></div>
   <div class="counter"><dt class="label">Started</dt><dd class="value"><time datetime="{{ rt.started_at }}" title="{{ rt.started_at }}">{{ self.ago(rt.started_at) }}</time> on this server</dd></div>
   {% endif %}
+  {% if let Some(a) = app_settings %}
+  <div class="counter"><dt class="label">App settings</dt><dd class="value">{{ a }}</dd></div>
+  {% endif %}
   {% if !self.bare() %}
   <div class="counter"><dt class="label">Log kept</dt><dd class="value">{% if h.retention_days == 0 %}forever{% else %}{{ h.retention_days }} days{% endif %}</dd></div>
   {% endif %}

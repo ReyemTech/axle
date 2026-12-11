@@ -880,3 +880,41 @@ async fn health_says_when_the_engine_acts_for_a_rule() {
         ["running · acts for the rules set to engine, records the rest"]
     );
 }
+
+#[tokio::test]
+async fn health_names_the_github_app_settings_once_checked() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/engine/health/panel", Some(&cookie)).await;
+    assert!(
+        !page.text().contains("App settings"),
+        "no line before a check"
+    );
+    let mut report = axle::service::github_app_sync::AppSyncReport {
+        app_id: "4242".into(),
+        slug: "axle-acme".into(),
+        permissions_url: "https://github.com/settings/apps/axle-acme/permissions".into(),
+        diff: Default::default(),
+        pushed: Vec::new(),
+        webhook_url: None,
+        installations: Vec::new(),
+    };
+    report.diff.events = vec!["merge_group".into()];
+    app.state.app_drift.record(&report, NOW);
+    let text = app
+        .get("/ui/engine/health/panel", Some(&cookie))
+        .await
+        .text();
+    assert!(text.contains("App settings"), "{text}");
+    assert!(
+        text.contains("1 missing (run axl github app sync)"),
+        "{text}"
+    );
+    report.diff.events.clear();
+    app.state.app_drift.record(&report, NOW);
+    let text = app
+        .get("/ui/engine/health/panel", Some(&cookie))
+        .await
+        .text();
+    assert!(text.contains("in sync"), "{text}");
+}

@@ -99,6 +99,10 @@ struct Hooks {
     typed: Option<String>,
     stdin: Option<String>,
     opened: Mutex<Vec<String>>,
+    /// The `no_browser` flag of each `open_url`.
+    no_browser: Mutex<Vec<bool>>,
+    /// The prompts `wait_enter` was called with.
+    waited: Mutex<Vec<String>>,
     asked: Mutex<Vec<String>>,
     browser: Option<Browser>,
     /// No admin secret: the owner approves a grant; the code to approve lands here.
@@ -133,8 +137,9 @@ impl HostHooks for Hooks {
 }
 
 impl GithubHooks for Hooks {
-    fn open_url(&self, url: &str, _no_browser: bool) {
+    fn open_url(&self, url: &str, no_browser: bool) {
         self.opened.lock().unwrap().push(url.to_string());
+        self.no_browser.lock().unwrap().push(no_browser);
         if let Some(b) = &self.browser {
             b(url);
         }
@@ -147,6 +152,9 @@ impl GithubHooks for Hooks {
         self.typed
             .clone()
             .ok_or_else(|| io::Error::other("no typed answer scripted"))
+    }
+    fn wait_enter(&self, prompt: &str) {
+        self.waited.lock().unwrap().push(prompt.to_string());
     }
     fn read_stdin(&self) -> io::Result<String> {
         self.stdin
@@ -624,7 +632,8 @@ fn manifest_has_permissions_and_events() {
     assert_eq!(
         m["default_permissions"],
         json!({ "metadata": "read", "contents": "write", "pull_requests": "write",
-                "checks": "read", "statuses": "write", "deployments": "read" })
+                "checks": "read", "statuses": "write", "deployments": "read",
+                "merge_queues": "read" })
     );
     assert_eq!(
         m["hook_attributes"]["url"],
@@ -640,6 +649,7 @@ fn manifest_has_permissions_and_events() {
         .map(|e| e.as_str().unwrap())
         .collect();
     assert!(events.contains(&"pull_request") && events.contains(&"check_run"));
+    assert!(events.contains(&"merge_group"), "{events:?}");
     assert_eq!(m["request_oauth_on_install"], true);
     assert_eq!(m["setup_on_update"], true);
     assert_eq!(
@@ -746,6 +756,7 @@ fn app_args() -> axle::cli::github::AppCreateArgs {
         workflows: false,
         print: false,
         no_browser: true,
+        new_app: false,
     }
 }
 
@@ -978,4 +989,451 @@ async fn app_create_store_failure_keeps_secrets() {
     // Nothing reached stdout, and no install page was opened for an App nobody stored.
     assert!(!String::from_utf8(out).unwrap().contains("cs_kept"));
     assert_eq!(hooks.opened().len(), 1);
+}
+
+// --- axl github app sync ---------------------------------------------------------------
+
+const HOOK_URL: &str = "https://axle.example.com/v1/forge/github/webhook";
+
+/// `GET /app` for an organization App with `perms` and `events`.
+fn app_json(perms: &[(&str, &str)], events: &[&str]) -> serde_json::Value {
+    let p: serde_json::Map<String, serde_json::Value> = perms
+        .iter()
+        .map(|(n, l)| (n.to_string(), json!(l)))
+        .collect();
+    json!({ "id": 4242, "slug": "axle-acme", "owner": { "login": "acme", "type": "Organization" },
+            "permissions": p, "events": events })
+}
+
+fn full_perms() -> Vec<(&'static str, &'static str)> {
+    axle::delivery::github::permissions::APP_PERMISSIONS.to_vec()
+}
+
+fn full_events() -> Vec<&'static str> {
+    axle::delivery::github::permissions::APP_EVENTS.to_vec()
+}
+
+/// `GET /app/installations` with installation 77 on `acme`, granting `perms` and `events`.
+fn installations_json(perms: &[(&str, &str)], events: &[&str]) -> serde_json::Value {
+    let p: serde_json::Map<String, serde_json::Value> = perms
+        .iter()
+        .map(|(n, l)| (n.to_string(), json!(l)))
+        .collect();
+    json!([{ "id": 77, "account": { "login": "acme", "type": "Organization" },
+             "repository_selection": "all", "permissions": p, "events": events }])
+}
+
+/// A server with a stored App (webhook secret `whsec_stored`) and installation 77 bound.
+async fn server_with_app(installation: serde_json::Value) -> Server {
+    let s = server_with(false, true).await;
+    s.stub.on(
+        "GET",
+        "/app",
+        vec![StubResponse::ok(app_json(&full_perms(), &full_events()))],
+    );
+    s.stub.get(
+        "/app/installations?per_page=100&page=1",
+        vec![StubResponse::ok(installation)],
+    );
+    let resolver = s.state.credentials.clone().unwrap();
+    // A single-scope server binds every installation (as `axl serve` sets it).
+    resolver.set_binding(axle::delivery::github::resolver::Binding::Auto);
+    let svc = axle::service::forge_credentials::ForgeCredentialService::new(
+        s.state.store.clone(),
+        s.state.clock.clone(),
+        resolver,
+    );
+    svc.store_app(
+        "4242".into(),
+        &common::app_key::test_pem(),
+        Some("whsec_stored".into()),
+        "owner",
+    )
+    .await
+    .unwrap();
+    svc.sync_installations().await.unwrap();
+    s.stub.clear();
+    s
+}
+
+fn hook_config(url: &str, secret: bool) -> serde_json::Value {
+    json!({ "url": url, "content_type": "json", "insecure_ssl": "0",
+            "secret": if secret { json!("********") } else { serde_json::Value::Null } })
+}
+
+fn sync_args() -> axle::cli::github::AppSyncArgs {
+    axle::cli::github::AppSyncArgs {
+        no_browser: true,
+        check: false,
+        webhook_url: Some(HOOK_URL.into()),
+    }
+}
+
+fn methods(stub: &GithubStub) -> Vec<String> {
+    stub.requests()
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path_and_query))
+        .collect()
+}
+
+#[tokio::test]
+async fn app_sync_in_sync_changes_nothing() {
+    let s = server_with_app(installations_json(&full_perms(), &full_events())).await;
+    s.stub.get(
+        "/app/hook/config",
+        vec![StubResponse::ok(hook_config(HOOK_URL, true))],
+    );
+    let home = TempHome::new();
+    let hooks = Hooks::owner();
+    let mut out = Vec::new();
+    let got = axle::cli::github::app_sync(&mut env(&home, &s, &mut out, &hooks), sync_args())
+        .await
+        .unwrap();
+    assert!(got.in_sync(), "{:?}", got.report);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("GitHub App axle-acme is in sync"), "{text}");
+    assert!(hooks.opened().is_empty());
+    assert!(
+        !methods(&s.stub).iter().any(|m| m.starts_with("PATCH")),
+        "{:?}",
+        methods(&s.stub)
+    );
+    // The server's drift is clear, so no card and the Health tab says in sync.
+    assert!(s.state.app_drift.drift().is_none());
+    assert_eq!(s.state.app_drift.summary().map(|(_, n)| n), Some(0));
+}
+
+#[tokio::test]
+async fn app_sync_pushes_webhook_drift() {
+    let s = server_with_app(installations_json(&full_perms(), &full_events())).await;
+    s.stub.get(
+        "/app/hook/config",
+        vec![StubResponse::ok(hook_config(
+            "https://old.example.com/hook",
+            false,
+        ))],
+    );
+    s.stub.on(
+        "PATCH",
+        "/app/hook/config",
+        vec![StubResponse::ok(hook_config(HOOK_URL, true))],
+    );
+    let home = TempHome::new();
+    let hooks = Hooks::owner();
+    let mut out = Vec::new();
+    let got = axle::cli::github::app_sync(&mut env(&home, &s, &mut out, &hooks), sync_args())
+        .await
+        .unwrap();
+    assert!(got.in_sync(), "{:?}", got.report);
+    let patch = s
+        .stub
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "PATCH")
+        .expect("the webhook config is pushed");
+    let body: serde_json::Value = serde_json::from_str(&patch.body).unwrap();
+    assert_eq!(body["url"], HOOK_URL);
+    assert_eq!(body["secret"], "whsec_stored");
+    assert!(
+        patch
+            .authorization
+            .as_deref()
+            .is_some_and(|a| a.starts_with("Bearer ey")),
+        "sent with the App's JWT"
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains(&format!(
+            "Updated Webhook URL: https://old.example.com/hook → {HOOK_URL}"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("Updated Webhook secret"), "{text}");
+    assert!(
+        !text.contains("whsec_stored"),
+        "the secret is never printed: {text}"
+    );
+}
+
+#[tokio::test]
+async fn app_sync_check_reports_drift_without_changes() {
+    let mut perms = full_perms();
+    perms.retain(|(n, _)| *n != "merge_queues");
+    let mut events = full_events();
+    events.retain(|e| *e != "merge_group");
+    let s = server_with_app(installations_json(&perms, &events)).await;
+    s.stub.on(
+        "GET",
+        "/app",
+        vec![StubResponse::ok(app_json(&perms, &events))],
+    );
+    s.stub.get(
+        "/app/hook/config",
+        vec![StubResponse::ok(hook_config(
+            "https://old.example.com/hook",
+            true,
+        ))],
+    );
+    let home = TempHome::new();
+    let hooks = Hooks {
+        terminal: true,
+        ..Hooks::owner()
+    };
+    let mut out = Vec::new();
+    let got = axle::cli::github::app_sync(
+        &mut env(&home, &s, &mut out, &hooks),
+        axle::cli::github::AppSyncArgs {
+            check: true,
+            ..sync_args()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!got.in_sync());
+    assert_eq!(axle::cli::github::DRIFT_EXIT, 3);
+    assert!(
+        !methods(&s.stub).iter().any(|m| m.starts_with("PATCH")),
+        "--check pushes nothing: {:?}",
+        methods(&s.stub)
+    );
+    assert!(hooks.opened().is_empty(), "--check opens nothing");
+    assert!(
+        hooks.waited.lock().unwrap().is_empty(),
+        "--check waits for nothing"
+    );
+    let text = String::from_utf8(out).unwrap();
+    for want in [
+        "GitHub App axle-acme is missing 5 settings:",
+        "Webhook URL: https://old.example.com/hook → ",
+        "App permission Merge queues: read (has none)",
+        "App event merge_group (not subscribed)",
+        "Installation on acme: Merge queues: read (has none) not accepted",
+        "Installation on acme: event merge_group not accepted",
+        "App settings: http://127.0.0.1",
+        "/organizations/acme/settings/apps/axle-acme/permissions",
+        "/organizations/acme/settings/installations/77",
+    ] {
+        assert!(text.contains(want), "{want:?} missing from {text}");
+    }
+    // The check also feeds the server's Needs you card.
+    let drift = s.state.app_drift.drift().expect("drift recorded");
+    assert_eq!(drift.report.missing_count(), 5);
+}
+
+#[tokio::test]
+async fn app_sync_opens_settings_then_installation_and_rechecks() {
+    let mut perms = full_perms();
+    perms.retain(|(n, _)| *n != "merge_queues");
+    let mut events = full_events();
+    events.retain(|e| *e != "merge_group");
+    let s = server_with_app(installations_json(&perms, &events)).await;
+    s.stub.on(
+        "GET",
+        "/app",
+        vec![StubResponse::ok(app_json(&perms, &events))],
+    );
+    s.stub.get(
+        "/app/hook/config",
+        vec![StubResponse::ok(hook_config(HOOK_URL, true))],
+    );
+    let stub_url = s.stub.url.clone();
+    // The "browser": the owner saves the App's settings when its page opens, and the
+    // installation's admin accepts when the installation's page opens.
+    let stub = s.stub.clone();
+    let hooks = Hooks {
+        terminal: true,
+        browser: Some(Box::new(move |url: &str| {
+            if url.ends_with("/settings/apps/axle-acme/permissions") {
+                stub.on(
+                    "GET",
+                    "/app",
+                    vec![StubResponse::ok(app_json(&full_perms(), &full_events()))],
+                );
+            } else if url.ends_with("/settings/installations/77") {
+                stub.get(
+                    "/app/installations?per_page=100&page=1",
+                    vec![StubResponse::ok(installations_json(
+                        &full_perms(),
+                        &full_events(),
+                    ))],
+                );
+            }
+        })),
+        ..Hooks::owner()
+    };
+    let home = TempHome::new();
+    let mut out = Vec::new();
+    let mut genv = env(&home, &s, &mut out, &hooks);
+    let got = axle::cli::github::app_sync(&mut genv, sync_args())
+        .await
+        .unwrap();
+    assert!(got.in_sync(), "{:?}", got.report);
+    let opened = hooks.opened();
+    assert_eq!(
+        opened,
+        vec![
+            format!("{stub_url}/organizations/acme/settings/apps/axle-acme/permissions"),
+            format!("{stub_url}/organizations/acme/settings/installations/77"),
+        ]
+    );
+    assert!(
+        hooks.no_browser.lock().unwrap().iter().all(|n| *n),
+        "--no-browser is passed to every open"
+    );
+    assert_eq!(hooks.waited.lock().unwrap().len(), 2);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("GitHub has no API"), "{text}");
+    assert!(
+        text.contains("Accept the new permissions on acme's installation"),
+        "{text}"
+    );
+    assert!(text.contains("GitHub App axle-acme is in sync"), "{text}");
+    assert!(s.state.app_drift.drift().is_none(), "the card clears");
+}
+
+#[tokio::test]
+async fn app_sync_without_a_terminal_does_not_wait() {
+    let mut perms = full_perms();
+    perms.retain(|(n, _)| *n != "merge_queues");
+    let s = server_with_app(installations_json(&full_perms(), &full_events())).await;
+    s.stub.on(
+        "GET",
+        "/app",
+        vec![StubResponse::ok(app_json(&perms, &full_events()))],
+    );
+    s.stub.get(
+        "/app/hook/config",
+        vec![StubResponse::ok(hook_config(HOOK_URL, true))],
+    );
+    let home = TempHome::new();
+    let hooks = Hooks::owner();
+    let mut out = Vec::new();
+    let got = axle::cli::github::app_sync(&mut env(&home, &s, &mut out, &hooks), sync_args())
+        .await
+        .unwrap();
+    assert!(!got.in_sync());
+    assert!(hooks.waited.lock().unwrap().is_empty());
+    assert_eq!(
+        hooks.opened().len(),
+        1,
+        "the App's page is still printed and opened"
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("Still out of sync:"), "{text}");
+}
+
+#[tokio::test]
+async fn app_create_hands_off_to_sync_when_an_app_exists() {
+    let s = server_with_app(installations_json(&full_perms(), &full_events())).await;
+    conversion(&s.stub);
+    s.stub.get(
+        "/app/hook/config",
+        vec![StubResponse::ok(hook_config(HOOK_URL, true))],
+    );
+    let home = TempHome::new();
+    let hooks = Hooks {
+        browser: Some(github_browser()),
+        ..Hooks::owner()
+    };
+    let mut out = Vec::new();
+    let got = axle::cli::github::app_create(
+        &mut env(&home, &s, &mut out, &hooks),
+        axle::cli::github::AppCreateArgs {
+            webhook_url: Some(HOOK_URL.into()),
+            ..app_args()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.app_id, "4242");
+    assert!(got.synced.as_ref().is_some_and(|s| s.in_sync()));
+    assert!(hooks.opened().is_empty(), "no new-App form opened");
+    assert!(
+        !methods(&s.stub).iter().any(|m| m.contains("app-manifests")),
+        "no second App: {:?}",
+        methods(&s.stub)
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("already has the GitHub App 4242"), "{text}");
+    assert!(text.contains("--new"), "{text}");
+}
+
+#[tokio::test]
+async fn app_sync_without_an_app_says_create() {
+    let s = server_with(false, true).await;
+    let home = TempHome::new();
+    let hooks = Hooks::owner();
+    let mut out = Vec::new();
+    let err = axle::cli::github::app_sync(&mut env(&home, &s, &mut out, &hooks), sync_args())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("axl github app create"), "{err}");
+}
+
+/// The server's own check (at start, then daily): drift is recorded once and keeps its
+/// `since` while unchanged; the App back in sync clears it. It never pushes anything and
+/// does not compare the webhook URL (an App may deliver through a proxy).
+#[tokio::test]
+async fn server_check_records_drift_once_and_clears_in_sync() {
+    use axle::service::github_app_sync::check_and_record;
+    let mut perms = full_perms();
+    perms.retain(|(n, _)| *n != "merge_queues");
+    let s = server_with_app(installations_json(&full_perms(), &full_events())).await;
+    s.stub.on(
+        "GET",
+        "/app",
+        vec![StubResponse::ok(app_json(&perms, &full_events()))],
+    );
+    s.stub.get(
+        "/app/hook/config",
+        vec![StubResponse::ok(hook_config(
+            "https://proxy.example.com/hook",
+            false,
+        ))],
+    );
+    let resolver = s.state.credentials.clone().unwrap();
+    let run = || {
+        check_and_record(
+            &resolver,
+            &*s.state.store,
+            &*s.state.clock,
+            &s.state.app_drift,
+        )
+    };
+    run().await;
+    let first = s.state.app_drift.drift().expect("drift raised");
+    let lines = first.report.lines();
+    assert_eq!(
+        lines,
+        vec![
+            "Webhook secret: not set → the server's webhook secret".to_string(),
+            "App permission Merge queues: read (has none)".to_string(),
+        ],
+        "the URL is not compared; the missing secret is"
+    );
+    run().await;
+    let second = s.state.app_drift.drift().unwrap();
+    assert_eq!(
+        second.since, first.since,
+        "the same drift is not raised again"
+    );
+    assert!(
+        !methods(&s.stub).iter().any(|m| m.starts_with("PATCH")),
+        "the server check changes nothing"
+    );
+    s.stub.on(
+        "GET",
+        "/app",
+        vec![StubResponse::ok(app_json(&full_perms(), &full_events()))],
+    );
+    s.stub.get(
+        "/app/hook/config",
+        vec![StubResponse::ok(hook_config(
+            "https://proxy.example.com/hook",
+            true,
+        ))],
+    );
+    run().await;
+    assert!(s.state.app_drift.drift().is_none(), "in sync clears it");
+    assert_eq!(s.state.app_drift.summary().map(|(_, n)| n), Some(0));
 }

@@ -59,6 +59,8 @@ pub const APP_PERMISSIONS: &[(&str, &str)] = &[
     ("checks", "read"),
     ("statuses", "write"),
     ("deployments", "read"),
+    // The `merge_group` event needs it ("Merge queues" repository permission).
+    ("merge_queues", "read"),
 ];
 
 /// Workflows: write, only when the operator opts in (PRs that change workflow files).
@@ -77,6 +79,7 @@ pub const APP_EVENTS: &[&str] = &[
     "release",
     "deployment",
     "deployment_status",
+    "merge_group",
 ];
 
 /// `read` < `write` < `admin`; anything else ranks as none.
@@ -119,6 +122,7 @@ fn one(pair: &str) -> String {
         "issues" => "Issues".to_string(),
         "actions" => "Actions".to_string(),
         "administration" => "Administration".to_string(),
+        "merge_queues" => "Merge queues".to_string(),
         other => {
             let spaced = other.replace('_', " ");
             let mut chars = spaced.chars();

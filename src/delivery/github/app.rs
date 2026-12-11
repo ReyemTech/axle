@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use time::{Duration, OffsetDateTime};
 
+use super::app_sync::{AppSettings, HookConfig};
 use super::client::{REQUEST_TIMEOUT, next_page};
 use super::credentials::{CredentialError, SecretToken};
 use crate::store::RepoSelection;
@@ -313,6 +314,53 @@ struct WireApp {
     slug: String,
 }
 
+#[derive(Deserialize)]
+struct WireAppSettings {
+    slug: String,
+    #[serde(default)]
+    owner: Option<WireAccount>,
+    #[serde(default)]
+    permissions: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    events: Vec<String>,
+}
+
+impl From<WireAppSettings> for AppSettings {
+    fn from(w: WireAppSettings) -> Self {
+        let (owner_login, owner_kind) = w
+            .owner
+            .map(|a| (a.login, a.kind.to_ascii_lowercase()))
+            .unwrap_or_default();
+        Self {
+            slug: w.slug,
+            owner_login,
+            owner_kind,
+            permissions: w.permissions,
+            events: w.events,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct WireHookConfig {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+}
+
+impl From<WireHookConfig> for HookConfig {
+    fn from(w: WireHookConfig) -> Self {
+        Self {
+            url: w.url.filter(|u| !u.trim().is_empty()),
+            content_type: w.content_type.filter(|c| !c.trim().is_empty()),
+            secret_set: w.secret.is_some_and(|s| !s.trim().is_empty()),
+        }
+    }
+}
+
 /// The App's own endpoints, as the App (JWT) or as one installation (its token).
 pub struct AppClient {
     http: reqwest::Client,
@@ -441,6 +489,60 @@ impl AppClient {
         let (status, body, _) = self.send("GET", "/app", Auth::App(app, now)).await?;
         match status {
             200..=299 => Ok(decode::<WireApp>(&body)?.slug),
+            401 => Err(CredentialError::AppAuth),
+            s => Err(CredentialError::Mint(format!("HTTP {s}"))),
+        }
+    }
+
+    /// `GET /app`: the App's slug, owner, permissions and subscribed events.
+    pub async fn app_settings(
+        &self,
+        app: &AppSecrets,
+        now: OffsetDateTime,
+    ) -> Result<AppSettings, CredentialError> {
+        let (status, body, _) = self.send("GET", "/app", Auth::App(app, now)).await?;
+        match status {
+            200..=299 => Ok(decode::<WireAppSettings>(&body)?.into()),
+            401 => Err(CredentialError::AppAuth),
+            s => Err(CredentialError::Mint(format!("HTTP {s}"))),
+        }
+    }
+
+    /// `GET /app/hook/config`: the App's webhook URL, content type and whether a secret is
+    /// set (GitHub masks it).
+    pub async fn hook_config(
+        &self,
+        app: &AppSecrets,
+        now: OffsetDateTime,
+    ) -> Result<HookConfig, CredentialError> {
+        let (status, body, _) = self
+            .send("GET", "/app/hook/config", Auth::App(app, now))
+            .await?;
+        match status {
+            200..=299 => Ok(decode::<WireHookConfig>(&body)?.into()),
+            401 => Err(CredentialError::AppAuth),
+            s => Err(CredentialError::Mint(format!("HTTP {s}"))),
+        }
+    }
+
+    /// `PATCH /app/hook/config` with `changes` (`url`, `content_type`, `secret`); the
+    /// configuration GitHub answers with. The body is never logged.
+    pub async fn update_hook_config(
+        &self,
+        app: &AppSecrets,
+        changes: &serde_json::Value,
+        now: OffsetDateTime,
+    ) -> Result<HookConfig, CredentialError> {
+        let (status, body, _) = self
+            .send_body(
+                "PATCH",
+                "/app/hook/config",
+                Auth::App(app, now),
+                Some(changes),
+            )
+            .await?;
+        match status {
+            200..=299 => Ok(decode::<WireHookConfig>(&body)?.into()),
             401 => Err(CredentialError::AppAuth),
             s => Err(CredentialError::Mint(format!("HTTP {s}"))),
         }
@@ -616,6 +718,17 @@ impl AppClient {
         path: &str,
         auth: Auth<'_>,
     ) -> Result<(u16, Vec<u8>, reqwest::header::HeaderMap), CredentialError> {
+        self.send_body(method, path, auth, None).await
+    }
+
+    /// `send_full`, with an optional JSON body (`PATCH /app/hook/config`).
+    async fn send_body(
+        &self,
+        method: &str,
+        path: &str,
+        auth: Auth<'_>,
+        json: Option<&serde_json::Value>,
+    ) -> Result<(u16, Vec<u8>, reqwest::header::HeaderMap), CredentialError> {
         let url = format!("{}{}", self.api_url, path);
         let bearer = match auth {
             Auth::App(app, now) => app.jwt(now),
@@ -624,10 +737,14 @@ impl AppClient {
         let mut value = HeaderValue::from_str(&format!("Bearer {}", bearer.expose()))
             .map_err(|_| CredentialError::AppKey)?;
         value.set_sensitive(true);
-        let req = match method {
+        let mut req = match method {
             "POST" => self.http.post(&url),
+            "PATCH" => self.http.patch(&url),
             _ => self.http.get(&url),
         };
+        if let Some(body) = json {
+            req = req.json(body);
+        }
         let resp = req
             .header(ACCEPT, "application/vnd.github+json")
             .header(USER_AGENT, "axle")

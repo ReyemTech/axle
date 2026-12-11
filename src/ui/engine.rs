@@ -436,7 +436,16 @@ async fn health_panel_html(state: &AppState, window: HealthWindow) -> UiResult<S
     } else {
         Some(false)
     };
-    Ok(HealthPanel { h, acting }.render()?)
+    let app_settings = state.app_drift.summary().map(|(_, missing)| match missing {
+        0 => "in sync".to_string(),
+        n => format!("{n} missing (run axl github app sync)"),
+    });
+    Ok(HealthPanel {
+        h,
+        acting,
+        app_settings,
+    }
+    .render()?)
 }
 
 /// Whether the engine acts for any rule: one set to engine in the owner's defaults or in a
@@ -461,6 +470,9 @@ struct HealthPanel {
     h: EngineHealth,
     /// While it runs: whether it acts for any rule (`None`: unknown).
     acting: Option<bool>,
+    /// The GitHub App's settings against the manifest (`service::github_app_sync`): "in
+    /// sync" or "N missing"; `None` before the server checked an App.
+    app_settings: Option<String>,
 }
 
 /// `90s`, `10m`, `2h`.
