@@ -598,11 +598,14 @@ harness keeps its MCP session and needs no restart. Unix only (macOS and Linux).
   no wake or session reset being delivered. While it waits (at most 10 seconds) it holds new
   requests in the pipe; still busy after that, it lets them through and tries again at the
   next check. Requests are never lost or cut: input read but not yet a whole line moves to the
-  new process.
+  new process. Once the switch is committed, the bridge stops reading its wake stream; a wake
+  or reset it already took but had not started is never started there, and the new process
+  (or this one, if the exec fails) delivers it.
 - **What carries over.** A private file `~/.axl/sessions/<pid>.resume.json` (mode 0600, read
   once and removed by the new process) holds the client's `initialize`, the negotiated MCP
   protocol version, the Axle session id and the identity the bridge sends (host, harness,
-  project, folder, server, scope), and OpenCode's mapped chat sessions. The new process
+  project, folder, server, scope), OpenCode's mapped chat sessions, and any wakes or resets
+  deferred during the switch. The new process
   continues as the same Axle session (it heartbeats, it does not register a new one), answers
   the replayed `initialize` itself, and sends the client `notifications/tools/list_changed`
   so it lists the tools again. stderr shows `axl: switching the bridge in place from axl A to

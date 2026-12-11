@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::project::Env;
-use super::reexec::BusyGuard;
+use super::reexec::{BusyGuard, DeferredKind};
 use super::sse::SseParser;
 use super::{Bridge, Config, HTTP_TIMEOUT, Rejected};
 use crate::domain::{SessionId, TaskId, TurnState, WakeChannel, WakeTrigger};
@@ -329,6 +329,11 @@ pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>, session: S
             Ok(Err(reason)) => bridge.problem(&reason),
             Err(_) => bridge.problem("wake listener failed unexpectedly; retrying"),
         }
+        // Stopped for an in-place switch that did not happen: listen again at once.
+        if bridge.inner.busy.switching() {
+            bridge.inner.busy.no_switch().await;
+            continue;
+        }
         tokio::time::sleep(delay).await;
     }
 }
@@ -342,6 +347,8 @@ async fn wake_round(
     stream_http: &reqwest::Client,
     lanes: &Lanes,
 ) -> Result<(), String> {
+    // Never open a stream while an in-place switch is under way (`reexec`).
+    bridge.inner.busy.no_switch().await;
     let usable = adapter.check().await;
     // This session's resets are handled on every stream it opens: the pane's locator can
     // appear after the stream did (SessionStart writes `pane.json`), and `reset` looks the
@@ -377,6 +384,21 @@ async fn wake_round(
     if !response.status().is_success() {
         return Err(format!("wake stream rejected ({})", response.status()));
     }
+    // Wakes and resets deferred during a switch that did not happen, or handed over by the
+    // process before this one.
+    for d in bridge.inner.busy.take_deferred(session) {
+        match d.kind {
+            DeferredKind::Wake if usable => lanes.send(d.data),
+            DeferredKind::Reset => {
+                if let Some(r) = &resets {
+                    r.send(d.data);
+                }
+            }
+            // No wake channel now: kept for a round that has one.
+            DeferredKind::Wake => bridge.inner.busy.restore(vec![d]),
+        }
+    }
+    let _reading = bridge.inner.busy.reading();
     let mut parser = SseParser::default();
     let read = async {
         loop {
@@ -407,6 +429,9 @@ async fn wake_round(
             bridge.set_wake_channel(session, WakeChannel::None);
             Ok(())
         }
+        // An in-place switch: stop taking events, so none is cut off by the exec. Each one
+        // read so far was handed to a lane (or deferred) synchronously.
+        () = bridge.inner.busy.switch_started() => Ok(()),
     };
     // Wakes already taken off the stream are still delivered (or reported) by their lanes,
     // which do not hold up the next stream.
@@ -587,7 +612,18 @@ impl Lanes {
 
     /// Queues one `WakeRequested` payload on its lane, unless the same wake is already
     /// queued or in flight. An unreadable payload still goes to a lane, which reports it.
+    /// During an in-place switch (`reexec`) it is deferred instead, never started, and
+    /// delivered by the process that runs next.
     fn send(&self, data: String) {
+        // Queued or delivering, an admitted wake holds off a switch.
+        let Some((data, busy)) =
+            self.bridge
+                .inner
+                .busy
+                .admit(self.session, DeferredKind::Wake, data)
+        else {
+            return;
+        };
         let wake = serde_json::from_str::<WakeData>(&data).ok();
         if let Some(id) = wake.as_ref().and_then(|w| w.id.clone())
             && !self.pending.insert(id)
@@ -599,8 +635,7 @@ impl Lanes {
         } else {
             &self.idle
         };
-        // Queued or delivering, the wake holds off an in-place switch (`reexec`).
-        let _ = lane.send((data, self.bridge.inner.busy.start()));
+        let _ = lane.send((data, busy));
     }
 
     /// Cancels a queued or in-flight wake, if the id belongs to this session's lanes.
@@ -828,6 +863,7 @@ struct ResetData {
 struct Resets {
     queue: tokio::sync::mpsc::UnboundedSender<(String, BusyGuard)>,
     busy: crate::bridge::reexec::Busy,
+    session: SessionId,
 }
 
 impl Resets {
@@ -854,11 +890,18 @@ impl Resets {
                 }
             }
         });
-        Self { queue, busy }
+        Self {
+            queue,
+            busy,
+            session,
+        }
     }
 
+    /// Queues one reset, or defers it during an in-place switch (`reexec`).
     fn send(&self, data: String) {
-        let _ = self.queue.send((data, self.busy.start()));
+        if let Some(admitted) = self.busy.admit(self.session, DeferredKind::Reset, data) {
+            let _ = self.queue.send(admitted);
+        }
     }
 }
 

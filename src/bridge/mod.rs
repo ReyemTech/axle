@@ -1436,6 +1436,7 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
     let bridge = Bridge::new(config);
     if let Some(r) = start.resumed() {
         bridge.restore_chats(&r.chats);
+        bridge.inner.busy.restore(r.deferred.clone());
     }
     let presence = tokio::spawn(bridge.clone().presence_loop());
     let wakes = if bridge.inner.config.harness == "opencode" {

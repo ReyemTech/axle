@@ -247,6 +247,9 @@ pub struct Resume {
     /// Input read from stdin that did not end in a newline yet (base64).
     #[serde(default)]
     pub pending_input: String,
+    /// Wakes and resets taken off a stream during the switch, for the new process.
+    #[serde(default)]
+    pub deferred: Vec<Deferred>,
 }
 
 impl Resume {
@@ -672,29 +675,173 @@ impl Transport<RoleServer> for StdioTransport {
 
 // ---------------------------------------------------------------- the switch
 
-/// Counts work an exec would cut short (a wake or reset being delivered). Cheap to clone.
-#[derive(Clone, Default)]
-pub struct Busy(Arc<AtomicUsize>);
+/// What a wake listener took off its stream while a switch was under way: delivered by
+/// whichever process runs next (this one if the exec fails, else the new one, through the
+/// resume file).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deferred {
+    pub session: SessionId,
+    pub kind: DeferredKind,
+    /// The event's data, as the stream sent it.
+    pub data: String,
+}
 
-impl Busy {
-    pub fn start(&self) -> BusyGuard {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        BusyGuard(self.0.clone())
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeferredKind {
+    Wake,
+    Reset,
+}
 
-    pub fn idle(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == 0
+/// The gate between wake and reset delivery and a switch. Work is admitted (and counted
+/// until done) only while no switch is under way; once one starts, new work is deferred,
+/// never started, and the wake listeners stop reading their streams, so nothing is taken
+/// that the exec could cut off. Cheap to clone.
+#[derive(Clone)]
+pub struct Busy(Arc<BusyInner>);
+
+struct BusyInner {
+    state: StdMutex<BusyState>,
+    /// Mirrors `BusyState::switching`, for the listeners to wait on.
+    switching: tokio::sync::watch::Sender<bool>,
+    /// Wake listeners reading their stream now.
+    readers: AtomicUsize,
+}
+
+#[derive(Default)]
+struct BusyState {
+    /// Admitted work not done yet.
+    count: usize,
+    switching: bool,
+    deferred: Vec<Deferred>,
+}
+
+impl Default for Busy {
+    fn default() -> Self {
+        Self(Arc::new(BusyInner {
+            state: StdMutex::new(BusyState::default()),
+            switching: tokio::sync::watch::channel(false).0,
+            readers: AtomicUsize::new(0),
+        }))
     }
 }
 
-/// Held while one piece of work runs.
-pub struct BusyGuard(Arc<AtomicUsize>);
+impl Busy {
+    /// Admits one wake or reset for delivery, with the guard it holds until done; `None`
+    /// when a switch is under way, in which case it is kept for the next process.
+    pub fn admit(
+        &self,
+        session: SessionId,
+        kind: DeferredKind,
+        data: String,
+    ) -> Option<(String, BusyGuard)> {
+        let mut state = lock(&self.0.state);
+        if state.switching {
+            state.deferred.push(Deferred {
+                session,
+                kind,
+                data,
+            });
+            return None;
+        }
+        state.count += 1;
+        Some((data, BusyGuard(self.0.clone())))
+    }
+
+    /// No admitted work is unfinished.
+    pub fn idle(&self) -> bool {
+        lock(&self.0.state).count == 0
+    }
+
+    /// Starts a switch if nothing admitted is unfinished; whether it did. From now on new
+    /// work is deferred and the listeners stop reading.
+    pub fn begin_switch(&self) -> bool {
+        let mut state = lock(&self.0.state);
+        if state.count > 0 {
+            return false;
+        }
+        state.switching = true;
+        self.0.switching.send_replace(true);
+        true
+    }
+
+    /// Ends a switch that did not happen: listeners read again and take the deferred work.
+    pub fn end_switch(&self) {
+        lock(&self.0.state).switching = false;
+        self.0.switching.send_replace(false);
+    }
+
+    pub fn switching(&self) -> bool {
+        lock(&self.0.state).switching
+    }
+
+    /// Resolves once a switch is under way.
+    pub async fn switch_started(&self) {
+        let mut rx = self.0.switching.subscribe();
+        let _ = rx.wait_for(|s| *s).await;
+    }
+
+    /// Resolves once no switch is under way.
+    pub async fn no_switch(&self) {
+        let mut rx = self.0.switching.subscribe();
+        let _ = rx.wait_for(|s| !*s).await;
+    }
+
+    /// Held by a wake listener while it reads its stream.
+    pub fn reading(&self) -> ReadingGuard {
+        self.0.readers.fetch_add(1, Ordering::SeqCst);
+        ReadingGuard(self.0.clone())
+    }
+
+    fn readers(&self) -> usize {
+        self.0.readers.load(Ordering::SeqCst)
+    }
+
+    /// The deferred work, as the resume file carries it.
+    pub fn deferred(&self) -> Vec<Deferred> {
+        lock(&self.0.state).deferred.clone()
+    }
+
+    /// Work deferred by the process before this one (from its resume file).
+    pub fn restore(&self, deferred: Vec<Deferred>) {
+        lock(&self.0.state).deferred.extend(deferred);
+    }
+
+    /// Takes `session`'s deferred work for delivery; nothing while a switch is under way.
+    pub fn take_deferred(&self, session: SessionId) -> Vec<Deferred> {
+        let mut state = lock(&self.0.state);
+        if state.switching {
+            return Vec::new();
+        }
+        let (mine, rest) = std::mem::take(&mut state.deferred)
+            .into_iter()
+            .partition(|d| d.session == session);
+        state.deferred = rest;
+        mine
+    }
+}
+
+/// Held while one admitted wake or reset is queued or being delivered.
+pub struct BusyGuard(Arc<BusyInner>);
 
 impl Drop for BusyGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut state = lock(&self.0.state);
+        state.count = state.count.saturating_sub(1);
     }
 }
+
+/// Held while a wake listener reads its stream.
+pub struct ReadingGuard(Arc<BusyInner>);
+
+impl Drop for ReadingGuard {
+    fn drop(&mut self) {
+        self.0.readers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The longest a switch waits for the wake listeners to stop reading.
+const READERS_STOP: Duration = Duration::from_secs(2);
 
 /// How the watcher is set up, from the environment.
 pub struct Watch {
@@ -749,8 +896,16 @@ pub async fn watch(bridge: Bridge, shared: Arc<Shared>, w: Watch) {
             Seen::Newer { snapshot, version } => (snapshot, version),
         };
         shared.pause();
-        if !wait_idle(&bridge, &shared, HOLD).await {
-            // Busy: let the held requests through and look again next poll.
+        let busy = &bridge.inner.busy;
+        // Idle, then gate new wakes and resets, then wait for the listeners to stop reading
+        // and look once more: nothing can start between the last look and the exec.
+        if !wait_idle(&bridge, &shared, HOLD).await
+            || !busy.begin_switch()
+            || !wait_readers(busy, READERS_STOP).await
+            || !shared.idle()
+        {
+            // Busy: let the held requests and wakes through and look again next poll.
+            busy.end_switch();
             shared.unpause();
             continue;
         }
@@ -760,6 +915,7 @@ pub async fn watch(bridge: Bridge, shared: Arc<Shared>, w: Watch) {
             "axl: could not switch the bridge to axl {version} ({failed}); staying on {}",
             env!("CARGO_PKG_VERSION")
         );
+        busy.end_switch();
         shared.unpause();
         baseline = snapshot;
         last_switch = Some(SystemTime::now());
@@ -783,6 +939,18 @@ async fn wait_idle(bridge: &Bridge, shared: &Shared, hold: Duration) -> bool {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Waits up to `limit` for every wake listener to stop reading; whether they did.
+async fn wait_readers(busy: &Busy, limit: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    while busy.readers() > 0 {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
 }
 
 /// Writes the resume file and execs the launch path; returns only on failure, with why.
@@ -822,6 +990,7 @@ fn switch(bridge: &Bridge, shared: &Shared, w: &Watch, version: &str) -> String 
         },
         chats,
         pending_input: base64::engine::general_purpose::STANDARD.encode(shared.partial()),
+        deferred: bridge.inner.busy.deferred(),
     };
     let path = resume_path(home, pid);
     if let Err(e) = super::session_file::write_private_json(&path, &resume) {
@@ -866,10 +1035,22 @@ mod tests {
         }
     }
 
+    /// An executable file holding `body`, written by a `/bin/sh` child that has exited
+    /// before this returns (as `tests/common/fake_bin.rs` does): this process never holds it
+    /// open for writing, so a sibling test's fork cannot make running it fail with
+    /// `ETXTBSY` on Linux.
     fn file(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                body,
+            ])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "writing {} failed", path.display());
     }
 
     #[test]
@@ -1005,16 +1186,10 @@ mod tests {
         file(&bad, "#!/bin/sh\nexit 3\n");
         let slow = t.0.join("slow");
         file(&slow, "#!/bin/sh\nsleep 5\necho axl 9.9.9\n");
-        // Written by this process: retry briefly past a racing fork's ETXTBSY.
-        let mut got = None;
-        for _ in 0..20 {
-            got = probe_version(&good, VERSION_TIMEOUT).await;
-            if got.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert_eq!(got.as_deref(), Some("9.9.9"));
+        assert_eq!(
+            probe_version(&good, VERSION_TIMEOUT).await.as_deref(),
+            Some("9.9.9")
+        );
         assert_eq!(probe_version(&bad, VERSION_TIMEOUT).await, None);
         let started = std::time::Instant::now();
         assert_eq!(probe_version(&slow, Duration::from_millis(300)).await, None);
@@ -1043,6 +1218,11 @@ mod tests {
             },
             chats: vec![(SessionId::new(), "ses_1".into())],
             pending_input: base64::engine::general_purpose::STANDARD.encode(b"{\"jsonrpc\""),
+            deferred: vec![Deferred {
+                session: SessionId::new(),
+                kind: DeferredKind::Wake,
+                data: "{\"id\":\"w1\"}".into(),
+            }],
         }
     }
 
@@ -1088,6 +1268,82 @@ mod tests {
             Start::ResumedBlind(_)
         ));
         assert!(matches!(Start::detect(path.to_str(), 9), Start::Fresh));
+    }
+
+    #[test]
+    fn a_wake_in_delivery_holds_off_the_switch() {
+        let busy = Busy::default();
+        let me = SessionId::new();
+        let (data, guard) = busy.admit(me, DeferredKind::Wake, "w1".into()).unwrap();
+        assert_eq!(data, "w1");
+        assert!(!busy.idle());
+        assert!(
+            !busy.begin_switch(),
+            "never while a wake is being delivered"
+        );
+        assert!(!busy.switching());
+        drop(guard);
+        assert!(busy.idle());
+        assert!(busy.begin_switch());
+    }
+
+    #[test]
+    fn a_wake_arriving_during_the_switch_is_kept_for_the_next_process() {
+        let busy = Busy::default();
+        let (me, other) = (SessionId::new(), SessionId::new());
+        assert!(busy.begin_switch());
+        // Arrives after the last idle check: never started, so the exec cannot cut it off.
+        assert!(busy.admit(me, DeferredKind::Wake, "w2".into()).is_none());
+        assert!(
+            busy.admit(other, DeferredKind::Reset, "r1".into())
+                .is_none()
+        );
+        assert!(busy.idle(), "deferred work is not running work");
+        assert!(busy.take_deferred(me).is_empty(), "held while switching");
+        let carried = busy.deferred();
+        assert_eq!(carried.len(), 2);
+
+        // The exec succeeds: the new process gets it through the resume file.
+        let mut r = resume(1);
+        r.deferred = carried.clone();
+        let back: Resume = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        let next = Busy::default();
+        next.restore(back.deferred);
+        let mine = next.take_deferred(me);
+        assert_eq!(mine.len(), 1);
+        assert_eq!(
+            (mine[0].kind, mine[0].data.as_str()),
+            (DeferredKind::Wake, "w2")
+        );
+        assert!(next.take_deferred(me).is_empty(), "taken once");
+        assert_eq!(next.take_deferred(other)[0].data, "r1");
+
+        // The exec fails: this process delivers it once the switch ends.
+        busy.end_switch();
+        assert_eq!(busy.take_deferred(me)[0].data, "w2");
+        assert!(busy.admit(me, DeferredKind::Wake, "w3".into()).is_some());
+    }
+
+    #[tokio::test]
+    async fn listeners_stop_reading_when_a_switch_starts() {
+        let busy = Busy::default();
+        let reading = busy.reading();
+        let listener = {
+            let busy = busy.clone();
+            tokio::spawn(async move {
+                busy.switch_started().await;
+                drop(reading);
+                busy.no_switch().await;
+            })
+        };
+        assert!(!wait_readers(&busy, Duration::from_millis(50)).await);
+        assert!(busy.begin_switch());
+        assert!(wait_readers(&busy, Duration::from_secs(2)).await);
+        busy.end_switch();
+        tokio::time::timeout(Duration::from_secs(2), listener)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
