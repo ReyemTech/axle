@@ -15,7 +15,7 @@ human in charge.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/board-dark.webp">
-  <img src="docs/images/board-light.webp" width="1440" alt="The Axle board: a Needs you strip with a plan to approve, a task to review and an urgent message, above open, claimed, blocked, review and done columns of tasks from three projects, each card showing its owner, presence and lease.">
+  <img src="docs/images/board-light.webp" width="1440" alt="The Axle board: a Needs you summary above open, claimed, blocked, review, shipping and done columns of tasks from several projects, each card showing its status in words, project, owner and presence.">
 </picture>
 
 ## Why Axle

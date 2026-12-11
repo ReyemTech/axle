@@ -123,7 +123,7 @@ recount Needs you. A change Axle is not told about as an event (rare) shows with
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/board-dark.webp">
-  <img src="images/board-light.webp" width="1440" alt="The board with a Needs you strip above five columns: open, claimed, blocked, review and done. Cards show title, status, project, holder, presence and lease time left.">
+  <img src="images/board-light.webp" width="1440" alt="The board under the top bar: the Board title, a one-line Needs you summary with an Open button, one filter row (Priority, View, Key, New task), then open, claimed, blocked, review, shipping and done columns. Cards show title, status word, project, short id, holder and presence.">
 </picture>
 
 The board has five columns: **open**, **claimed** (which also holds `planning` tasks),
@@ -634,7 +634,7 @@ card says "Also unblocks: &lt;title&gt;", since your decision there unblocks bot
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/task-plan-approval-dark.webp">
-  <img src="images/task-plan-approval.webp" width="1440" alt="A task page with a plan awaiting approval: the plan text, an Approve plan button and a Request changes note field, then lease, subtasks, thread and history sections, with Post to the thread, Take over and Projects panels on the right.">
+  <img src="images/task-plan-approval.webp" width="1440" alt="A task page with a plan awaiting approval: the plan text, one Approve button per path the plan offers, Approve as written and a Request changes note field, then the lease and delivery sections, with Post to the thread, Priority, Take over and Projects panels on the right.">
 </picture>
 
 Under the title, the header names the status, the project, the priority ("priority: high";
@@ -917,7 +917,7 @@ answers are written by the agent, so they are shown as plain text, never as mark
 
 ## Projects
 
-<img src="images/projects.webp" width="1440" alt="The Projects page listing three projects by display name with their keys and a rename field for each.">
+<img src="images/projects.webp" width="1440" alt="The Projects page: a search field, then one row per project with its key, tasks by state, delivery stages, autonomy and delivery health, and an Open link to the project's page.">
 
 Projects appear here on first contact. **Projects** lists every project, whatever the
 [project scope](#the-top-bar), one row each: the display name (it opens the project's page),
@@ -1030,7 +1030,7 @@ next good poll.
 
 ## Tokens
 
-<img src="images/tokens.webp" width="1440" alt="The Tokens page listing four agent tokens by label with active or revoked state, last use and creation time, and a Revoke button on each active token.">
+<img src="images/tokens.webp" width="1440" alt="The Tokens page: Connect a machine with a one-time code form, then the active tokens, each with its state in words, last use, host, a Rename host field and a Revoke button that opens a confirm.">
 
 One row per agent token: label, state, last use and creation time. The last use is
 recorded at most every 5 minutes per token, so it can lag a busy token by that much.
@@ -1199,4 +1199,4 @@ on every use (`no-cache` with an `ETag`, so an unchanged file costs a `304`).
 
 At phone width the Needs you rows wrap onto two lines and the board's columns scroll sideways.
 
-<img src="images/board-mobile.webp" width="390" alt="The board on a 390 pixel wide phone screen: the top bar, the Needs you cards stacked, then the first board column with the next ones scrolling sideways.">
+<img src="images/board-mobile.webp" width="390" alt="The board on a 390 pixel wide phone screen: the two-row top bar, the Board title, the Needs you summary, the filter row, then the first board column with the next ones scrolling sideways.">
