@@ -464,11 +464,13 @@ instead:
 - The wake router records every trigger aimed at a live fleet run's session as a
   `run_pending_triggers` row: run id, trigger kind, note and time. It doesn't drop them for
   lack of a wake channel.
-- Settle, in the same transaction that ends the run, reads the rows newer than the run's last
-  inbox/thread read. If any exist, it applies the rule above as if each had arrived after the
+- Each `run_pending_triggers` row names the message, event or review it stands for. Settle, in
+  the same transaction that ends the run, takes the rows whose item the run never consumed: a
+  message not marked read by the run's session, a plan approval or review event the session
+  never fetched (tracked per id, not by a last-read time, since `fetch_inbox` filters and pages).
+  If any exist, it applies the rule above as if each had arrived after the
   exit: a follow-up run under autonomy, else the Needs you card.
-- Triggers the harness already consumed (it read the reply, plan approval or review before
-  finishing) are older than that read mark, so they don't fire twice.
+- Triggers whose item the harness did consume are dropped, so nothing fires twice.
 
 The follow-up run's session takes the task over at bind. This is how G3 holds: review
 rounds, CI fixes and plan approvals work as for interactive sessions, one run per round.
