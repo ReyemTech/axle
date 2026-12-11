@@ -651,7 +651,9 @@ async fn store_calls_per_route() {
     budget("top bar, computed", &pulse_cold, 19);
     budget("top bar, shared", &pulse_shared, 0);
     budget("strip summary, shared", &strip_shared, 0);
-    budget("board, boosted", &board_boosted, 40);
+    // UI rework 6/6: the board has no project picker of its own (the top bar's scope), so
+    // it no longer reads which projects have board work.
+    budget("board, boosted", &board_boosted, 35);
     budget("snooze in place", &snooze, 4);
     budget("ack in place", &ack, 6);
 
@@ -667,7 +669,7 @@ async fn store_calls_per_route() {
     budget("activity, finished", &finished, 21);
     budget("activity, boosted", &activity_boosted, 5);
     budget("activity finished, boosted", &finished_boosted, 2);
-    budget("board", &board_page, 56);
+    budget("board", &board_page, 54);
     // Projects: one read each for the projects, deliveries, settings and webhook health,
     // the task lists by state Home reads too, and the top bar; nothing per project.
     budget("projects", &projects, 30);
@@ -684,7 +686,10 @@ async fn store_calls_per_route() {
     // answers with reads the (just cleared, then cached) settings once.
     budget("setting saved in place", &setting_saved, 4);
     budget("needs", &needs, 20);
-    budget("task page", &task, 46);
+    // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
+    budget("task page", &task, 45);
+    // Engine: the top bar and one read per panel (queue, repos, failures, budget).
+    budget("engine", &engine, 25);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     budget("mcp whoami", &whoami, 7);

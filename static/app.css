@@ -639,9 +639,6 @@ body.bare { display: grid; min-height: 100vh; align-content: center; }
 
 /* ---------------------------------------------------------------- board */
 .board-bar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 12px; }
-.board-project-switcher { display: flex; align-items: center; gap: 4px; min-width: 0; }
-.board-project-switcher select { width: clamp(130px, 22vw, 250px); }
-.board-project-switcher button { height: 30px; padding: 0 9px; white-space: nowrap; }
 .key { margin-left: auto; position: relative; }
 .density { margin-left: auto; }
 .density + .key { margin-left: 0; }
@@ -1215,7 +1212,10 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .segmented a { display: flex; align-items: center; height: 28px; padding: 0 12px; color: var(--muted); text-decoration: none; font-size: 13px; }
 .segmented a:hover { color: var(--text); background: var(--surface-2); }
 .segmented a:is([aria-current="page"], [aria-current="true"]) { background: var(--text); color: var(--bg); font-weight: 600; }
-.priority-filter { display: flex; align-items: center; gap: 6px; margin: -4px 0 12px; }
+.priority-filter { display: flex; align-items: center; gap: 6px; }
+.board-bar .filter-label { color: var(--muted); font-size: 12px; }
+/* The board's h1: compact, so the columns keep the fold. */
+.board-title { margin: 0 0 8px; font-size: 16px; }
 .priority-filter .filter-label { color: var(--muted); font-size: 12px; }
 .filter { display: flex; gap: 8px; align-items: center; min-width: 0; }
 .activity-bar .filter { flex: 1 1 220px; max-width: 480px; }
@@ -1411,8 +1411,6 @@ a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
   .pulse { order: 5; margin-left: 0; flex-wrap: wrap; gap: 10px; }
   .topbar .wake { order: 6; margin-bottom: 6px; }
   .palette-open { padding: 0 6px; }
-  .board-project-switcher { flex: 1 1 100%; }
-  .board-project-switcher select { flex: 1 1 auto; width: 100%; min-width: 0; }
   .density a { padding: 0 8px; }
   .priority-filter .segmented a { padding: 0 8px; }
   .page { padding: 12px; }
@@ -1671,3 +1669,15 @@ html:not(.js) [data-js-only] { display: none; }
   .project-section .delivery-sources :is(label, select, input) { grid-column: 1; }
 }
 .chip[data-chip="overridden"] { border-color: var(--warn); background: transparent; color: var(--warn); }
+
+/* The keyboard help dialog (`?`): the go-to links, then the other keys. */
+.keys-help { width: min(480px, calc(100vw - 32px)); max-width: none; }
+.keys-help-group { margin: 12px 0 4px; font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.keys-help-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.keys-help-list li, .keys-help-list a { display: flex; align-items: center; gap: 10px; }
+.keys-help-list a { color: var(--text); text-decoration: none; padding: 2px 4px; border-radius: 4px; flex: 1; }
+.keys-help-list a:hover, .keys-help-list a:focus-visible { background: var(--surface-2); }
+.keys-help-keys { min-width: 96px; color: var(--muted); }
+.keys button.link { font-size: 12px; }
+.dialog-note { display: grid; gap: 4px; flex: 1 1 100%; }
+.dialog-note textarea { width: 100%; }

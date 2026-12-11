@@ -1,7 +1,7 @@
 {% import "components/ui.html" as ui %}
 {% for col in columns %}
 <section class="column" data-status="{{ col.status }}"{% if let Some(st) = col.stage %} data-stage="{{ st }}"{% endif %}{% if col.shipping %} data-shipping{% endif %} aria-label="{{ col.label }}"{% if col.more.is_some() %} data-capped{% endif %}{% if col.expanded %} data-expanded{% endif %}>
-  <header><span class="aspect" data-aspect="{{ col.status }}" aria-hidden="true"></span><h2>{{ col.label }}</h2>{% if col.stage.is_some() %}<span class="sep" aria-hidden="true">·</span>{% endif %}<span class="count"{% if col.done.is_some() %} id="done-unseen"{% endif %}>{% if let Some(d) = col.done %}{{ d.unseen }} unseen{% else %}{{ col.total + col.requested.len() }}{% endif %}</span></header>
+  <header>{% call ui::state_with(col.status) %}<h2>{{ col.label }}</h2>{% endcall %}{% if col.stage.is_some() %}<span class="sep" aria-hidden="true">·</span>{% endif %}<span class="count"{% if col.done.is_some() %} id="done-unseen"{% endif %}>{% if let Some(d) = col.done %}{{ d.unseen }} unseen{% else %}{{ col.total + col.requested.len() }}{% endif %}</span></header>
   {% if let Some(d) = col.done %}
   <div class="done-tools">
     {% if let Some(token) = csrf %}{% if !col.cards.is_empty() %}
@@ -18,7 +18,7 @@
   {% endif %}
   {% if !col.requested.is_empty() %}
   <div class="lane" data-lane="requested">
-    <h3 class="lane-head"><span class="aspect" data-aspect="requested" aria-hidden="true"></span>Requested <span class="count">{{ col.requested.len() }}</span></h3>
+    <h3 class="lane-head">{% call ui::state("requested", "Requested") %}{% endcall %} <span class="count">{{ col.requested.len() }}</span></h3>
     <p class="lane-note">Asked of this project by another agent. Waiting for you to approve; nobody can claim these.</p>
     <div class="cards">
     {% for card in col.requested %}{% include "_card.html" %}{% endfor %}
@@ -37,11 +37,11 @@
   {% endfor %}
   {% if let Some(m) = col.more %}<a class="show-more" href="{{ m.href }}" hx-get="{{ m.hx }}" hx-target="#columns" hx-swap="innerHTML" hx-push-url="{{ m.href }}">Show {{ m.hidden }} more</a>{% endif %}
   {% if let Some(m) = col.fewer %}<a class="show-fewer" href="{{ m.href }}" hx-get="{{ m.hx }}" hx-target="#columns" hx-swap="innerHTML" hx-push-url="{{ m.href }}">Show top {{ col.cap }}</a>{% endif %}
-  {% if col.cards.is_empty() && col.requested.is_empty() && col.gated.is_empty() %}<p class="empty">{{ col.empty_text }}</p>{% endif %}
+  {% if col.cards.is_empty() && col.requested.is_empty() && col.gated.is_empty() %}{% call ui::empty(col.empty_text) %}{% endcall %}{% endif %}
   </div>
   {% if !col.gated.is_empty() %}
   <div class="lane" data-lane="blocked-by" data-expand-key="blocked-by"{% if col.gated_more.is_some() %} data-capped{% endif %}{% if col.gated_expanded %} data-expanded{% endif %}>
-    <h3 class="lane-head"><span class="aspect" data-aspect="gated" aria-hidden="true"></span>Blocked by other tasks <span class="count">{{ col.gated_total }}</span></h3>
+    <h3 class="lane-head">{% call ui::state("gated", "Blocked by other tasks") %}{% endcall %} <span class="count">{{ col.gated_total }}</span></h3>
     <p class="lane-note">Open, but nobody can claim these until the tasks they wait on are done, cancelled or merged.</p>
     <div class="cards">
     {% for card in col.gated %}{% include "_card.html" %}{% endfor %}

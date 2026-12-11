@@ -1,7 +1,7 @@
 //! The UI component library (docs/superpowers/specs/2026-12-11-ui-rework-design.md §B).
 //!
 //! Two kinds, one rule: a page composes components and never writes their markup itself
-//! (`tests/ui/lint.rs` enforces it with a ratchet).
+//! (`tests/ui/lint.rs` enforces it, with no exceptions).
 //!
 //! - **Macros** in `templates/components/{ui,forms,layout,pulse}.html` for small stateless
 //!   pieces: the CSRF field, the project pill, state marks, chips, short ids, empty, loading
@@ -25,5 +25,5 @@ mod table;
 pub use composer::Composer;
 pub use dialog::ConfirmDialog;
 pub use project_picker::{PickerOption, ProjectPicker};
-pub use shell::{NAV_ITEMS, Nav, NavGroup, NavItem, Shell, TopBar};
+pub use shell::{GO_KEYS, GoKey, NAV_ITEMS, Nav, NavGroup, NavItem, Shell, TopBar, go_keys};
 pub use table::{Cell, Column, DataTable};

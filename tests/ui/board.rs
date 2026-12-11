@@ -1276,18 +1276,9 @@ mod priority {
             hrefs.contains(&format!("/ui/board?project={project}")),
             "{hrefs:?}"
         );
-        let selected_project = attr_of(
-            &page,
-            "#board-project-switcher select[name=project] option[selected]",
-            "value",
-        );
-        assert_eq!(selected_project, project.to_string());
-        let selected_priority = attr_of(
-            &page,
-            "#board-project-switcher input[type=hidden][name=priority]",
-            "value",
-        );
-        assert_eq!(selected_priority, "high");
+        // The board has no project picker of its own: the top bar's scope is the one.
+        assert!(select_texts(&page, "#board-project-switcher, #board-project").is_empty());
+        assert_eq!(select_texts(&page, "#scope-picker").len(), 1);
     }
 
     #[tokio::test]
@@ -1771,4 +1762,43 @@ async fn the_blocked_by_lane_is_capped_like_its_column() {
             1
         );
     }
+}
+
+/// UI rework 6/6: the board has one h1, one filter row (Priority, View, Key, New task) and
+/// no project picker of its own; the Key's states each carry their word.
+#[tokio::test]
+async fn board_has_a_title_and_one_filter_row() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    app.task(&infra, "Some work", None).await;
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(select_texts(&page, "h1"), ["Board"]);
+    assert_eq!(
+        select_texts(&page, "[data-component=filter-bar] .filter-label"),
+        ["Priority", "View"]
+    );
+    assert_eq!(
+        select_texts(&page, "[data-component=filter-bar] nav.priority-filter a").len(),
+        5
+    );
+    assert_eq!(
+        select_texts(&page, "[data-component=filter-bar] details.key summary"),
+        ["Key"]
+    );
+    assert_eq!(
+        select_texts(
+            &page,
+            "[data-component=filter-bar] details.new-task summary"
+        ),
+        ["New task"]
+    );
+    assert!(select_texts(&page, "#board-project-switcher, select#board-project").is_empty());
+    // Never glyph alone: every state mark in the Key is followed by its word.
+    for dt in select_texts(&page, "details.key dt") {
+        assert!(!dt.trim().is_empty(), "a Key entry without words");
+    }
+    // The column fragment carries no picker out of band any more.
+    let cols = app.get("/ui/board/columns", Some(&cookie)).await;
+    assert!(!cols.body.contains("hx-swap-oob"), "{}", cols.body);
 }

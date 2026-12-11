@@ -50,7 +50,9 @@ Every page, Engine and Metrics included, shares one bar. From left to right:
 ### Search or jump
 
 `⌘K` / `Ctrl K`, or the bar's **Search or jump**, opens a palette over the page. Type to narrow
-it: **Pages** go to a section, **Project scope** switches the bar's picker, and a task id
+it: **Pages** go to a section, **Settings** match a setting's key (`work.max_parallel_builds`)
+or its label and open its row on the Settings page, **Project scope** switches the bar's
+picker, and a task id
 (`axl-1a2b3c4d`, or its 8 digits) jumps to that task. With a project scope set, only that
 project's tasks are found. Arrow keys move through the results, `Enter` opens one (from the
 field it opens the first), and `Esc` closes the palette and puts focus back where it was.
@@ -60,6 +62,40 @@ When [autonomy](concepts.md#autonomy) is on in a project but held there (a limit
 `work.autonomy_limit_percent`, no limit reading, the API budget, quiet hours), the bar shows
 **autonomy held**, linking to the Projects page that says why (each held project's row, and
 its page's Autonomy section).
+
+### Keyboard shortcuts
+
+Press `?` (or **Keyboard shortcuts** at the foot of any page) for the list. Shortcuts wait
+while you type in a field and while another dialog is open.
+
+| Keys | Does |
+|---|---|
+| `g` `h` | Home |
+| `g` `n` | Needs you |
+| `g` `b` | Board |
+| `g` `a` | Activity |
+| `g` `u` | Usage |
+| `g` `m` | Metrics |
+| `g` `e` | Engine |
+| `g` `p` | Projects |
+| `g` `s` | Settings |
+| `g` `t` | Tokens |
+| `⌘K` / `Ctrl K` | Search or jump |
+| `/` | Filter this page |
+| `j` `k` | Move down and up a list; `Enter` expands the selected card |
+| `⌘ Enter` / `Ctrl Enter` | Send the form you are writing in |
+| `Esc` | Close a dialog or menu |
+
+Press `g`, then the page's key within a second and a half. The go-to keys load the page like
+a click on the bar's link, without a reload.
+
+### Confirm dialogs
+
+An act you cannot take back (cancel or force-release a task, unlink a PR or a dependency,
+revoke a token, scope or code, cancel a handoff, turn autonomy off) opens a small dialog that
+names it and says what happens next, with the act's own verb on the button. `Esc` or
+**Close** leaves everything as it was and puts focus back on the button you pressed. Without
+JavaScript the same button opens the dialog's text and form in place.
 
 ### Moving around without reloads
 
@@ -111,14 +147,12 @@ session, so its card sits in **Claimed** with both subtasks as its stops, and th
 task's page shows "Subtask of" the new parent and a "moved under new parent" event. Once its
 last subtask closes, that parent moves to **Done** by itself (or **Shipping** while a PR of
 its own delivers), and its thread gets a "subtasks finished" note from Axle listing each
-subtask's outcome. Use the single-line **Project** selector above the columns to switch scope. It lists **All
-projects** and projects represented by visible board work: Open (including Requested),
-Claimed and Planning, Blocked, Review, Shipping or delivery stages, and unacknowledged Done
-work. Auto-acked unseen Done work also keeps its project in the selector. Membership is based
-on the full board work set, so priority ordering and column caps do not hide a project. A
-project with no board work stays available while selected, so you can see its empty board.
-Spanning parent tasks make each participating project available. The **New task** form still
-lists every project for its lead and **Also involves** choices. Every card also shows its short id (`axl-…`) and,
+subtask's outcome. The board shows the top bar's [project scope](#the-top-bar); it has no
+project picker of its own. A link with `?project=` shows that project (or All projects with
+`?project=`) without changing the remembered scope. One row above the columns holds the
+filters: **Priority** (Any, Urgent, High, Normal, Low), **View** (Detailed or Compact), the
+autonomy chip, **Key** and **New task**. The **New task** form lists every project for its
+lead and **Also involves** choices. Every card also shows its short id (`axl-…`) and,
 once a pull request is linked, a `PR #123` link. With the [GitHub source](delivery.md#github)
 on, the card adds, as labelled chips: `CI passing`, `CI failing`, `CI pending` or `no CI`
 (while the task is in PR or earlier, each linking to the PR's checks), `merged 2h ago`
@@ -722,14 +756,16 @@ On the side:
   by you, with an optional note, also when its owner's session is gone or no one ever
   claimed it. The owner and lease are cleared; the history shows *done* "marked done by the
   human: <your note>". Tasks waiting on it unblock and its parent rolls up as when an agent
-  completes it. Without open subtasks the browser asks once. With open subtasks (any task
+  completes it. Without open subtasks **Mark done…** opens a confirm dialog that says who
+loses the claim, with the optional note inside it. With open subtasks (any task
   below it not done or cancelled) a confirm page lists them and offers **Mark only this
   task done** (they stay open with their owners) or **Mark this task and its N open
   subtasks done** (each is recorded done by you with the same note, deepest first, all or
   nothing; a delivering subtask keeps its owner), plus **Cancel**. A delivering task has its
   own **Mark done** in the Delivery panel, which skips the remaining stages.
 - **Take over**: **Force release** (back to `open`, also offered while delivering) and
-  **Cancel task**. Both ask for confirmation.
+  **Cancel task**. Each opens a confirm dialog that names the consequence (the holder loses
+the claim and the task reopens; a cancelled task stops for good).
 - **Projects**: the lead and participating projects, and **Add project** for a top-level
   task. Projects are never removed.
 - **Link a task**: pick what this task is (*related to*, *a follow-up of*, *a duplicate of*,

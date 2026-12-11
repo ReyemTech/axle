@@ -1,23 +1,21 @@
+{% import "components/confirm.html" as confirm %}
 {% import "components/ui.html" as ui %}
 {% if pending.is_empty() %}
-<p class="empty">Nothing waiting. A code or device login you start shows up here until it is used, approved or expires.</p>
+{% call ui::empty("Nothing waiting. A code or device login you start shows up here until it is used, approved or expires.") %}{% endcall %}
 {% else %}
 <ul class="rows">
 {% for p in pending %}
   <li class="row" id="enrollment-{{ p.id }}" data-nav tabindex="-1">
     <div class="row-main">
       <span class="row-title">{{ p.title }}</span>
-      <span class="token-state"><span class="aspect" data-aspect="open" aria-hidden="true"></span>waiting</span>
+      <span class="token-state">{% call ui::state("open", "waiting") %}{% endcall %}</span>
       <span class="muted">{{ p.kind }}</span>
       {% if let Some(ip) = p.ip %}<span class="muted">from {{ ip }}</span>{% endif %}
       <span class="muted">created <time datetime="{{ p.created.iso }}" title="{{ p.created.text }}">{{ p.created.ago }}</time></span>
       <span class="muted" data-countdown="{{ p.left }}">{{ p.left_text }}</span>
     </div>
     {% if let Some(token) = csrf %}
-    <form method="post" action="/ui/enrollments/{{ p.id }}/revoke" data-confirm="Revoke {{ p.title }}? Its code stops working at once.">
-      {% call ui::csrf(token) %}{% endcall %}
-      <button type="submit" class="danger">Revoke</button>
-    </form>
+    <div class="button-row">{% call confirm::dialog("revoke-enrollment-" ~ p.id, "Revoke…", "Revoke " ~ p.title ~ "?", "Its code stops working at once.", "/ui/enrollments/" ~ p.id ~ "/revoke", "Revoke", token, true) %}{% endcall %}</div>
     {% endif %}
   </li>
 {% endfor %}

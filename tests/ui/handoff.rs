@@ -406,7 +406,15 @@ async fn task_page_hand_off_button() {
         actions(&page, ".owner-handoff"),
         [format!("/ui/sessions/{}/handoff", a.session.id)]
     );
-    assert_eq!(select_texts(&page, ".owner-handoff button"), ["Hand off"]);
+    // The opener names the act; its confirm dialog says what happens.
+    assert_eq!(
+        select_texts(&page, ".owner-handoff button[data-dialog-open]"),
+        ["Hand off…"]
+    );
+    assert_eq!(
+        select_texts(&page, ".owner-handoff dialog .dialog-consequence"),
+        ["Axle asks the agent to write a session handoff; it then continues in a fresh session."]
+    );
     let h = app
         .state
         .handoff

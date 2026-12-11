@@ -756,6 +756,27 @@ struct TaskPage {
     add_project_picker: ProjectPicker,
 }
 
+impl TaskPage {
+    /// What Mark done does, for its confirm dialog.
+    fn mark_done_consequence(&self) -> String {
+        match &self.task.owner {
+            Some(o) => format!(
+                "It is recorded as done by you, and {o} loses the claim. Your note goes into \
+                 its history."
+            ),
+            None => "It is recorded as done by you. Your note goes into its history.".into(),
+        }
+    }
+
+    /// What Force release does, for its confirm dialog.
+    fn release_consequence(&self) -> String {
+        match &self.task.owner {
+            Some(o) => format!("{o} loses the claim; the task reopens for any agent to claim."),
+            None => "Its owner loses the claim; the task reopens for any agent to claim.".into(),
+        }
+    }
+}
+
 /// One row of "What Axle did and why". `reason` can quote GitHub text; askama escapes it.
 pub struct EngineDecisionRow {
     pub pr: String,

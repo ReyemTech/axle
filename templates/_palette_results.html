@@ -13,6 +13,10 @@
   <h3 id="palette-pages" class="palette-group-title">Pages</h3>
   <ul>{% for p in pages %}<li><a class="palette-item" href="{{ p.href }}" data-palette-item>Go to {{ p.label }}{% if let Some(g) = p.group %} <span class="muted">{{ g }}</span>{% endif %}</a></li>{% endfor %}</ul>
 </section>{% endif %}
+{% if !settings.is_empty() %}<section class="palette-group" aria-labelledby="palette-settings">
+  <h3 id="palette-settings" class="palette-group-title">Settings</h3>
+  <ul>{% for st in settings %}<li><a class="palette-item" href="{{ st.href }}" data-palette-item>{{ st.label }} <span class="muted mono">{{ st.key }}</span></a></li>{% endfor %}</ul>
+</section>{% endif %}
 {% if !projects.is_empty() %}<section class="palette-group" aria-labelledby="palette-projects">
   <h3 id="palette-projects" class="palette-group-title">Project scope</h3>
   <ul>{% for p in projects %}<li><form method="post" action="/ui/scope" hx-boost="false">

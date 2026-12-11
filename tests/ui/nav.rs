@@ -570,3 +570,109 @@ async fn an_explicit_all_projects_survives_the_pages_own_links() {
             .all(|h| h.contains(&format!("project={id}")))
     );
 }
+
+/// The palette finds a setting by its key or its label and opens its Settings row; an empty
+/// query lists no settings (they would crowd out the pages).
+#[tokio::test]
+async fn the_palette_finds_a_setting_by_key() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let hrefs = |r: &Page| -> Vec<String> {
+        r.html()
+            .select(&Selector::parse("#palette-settings ~ ul a").unwrap())
+            .map(|a| a.value().attr("href").unwrap().to_string())
+            .collect()
+    };
+    let by_key = app
+        .get(
+            "/ui/search/results?q=work.max_parallel_builds",
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(
+        hrefs(&by_key),
+        ["/ui/settings#setting-work.max_parallel_builds"]
+    );
+    assert_eq!(
+        select_texts(&by_key, "#palette-settings ~ ul a .mono"),
+        ["work.max_parallel_builds"]
+    );
+    // Partial keys and labels match too, case-insensitively.
+    let partial = app.get("/ui/search/results?q=REVIEW.", Some(&cookie)).await;
+    assert!(
+        hrefs(&partial)
+            .iter()
+            .all(|h| h.starts_with("/ui/settings#setting-review.")),
+        "{:?}",
+        hrefs(&partial)
+    );
+    assert!(!hrefs(&partial).is_empty());
+    let none = app.get("/ui/search/results?q=", Some(&cookie)).await;
+    assert!(hrefs(&none).is_empty());
+    // The row the link names exists on the Settings page.
+    let settings = app.get("/ui/settings", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&settings, "#setting-work\\.max_parallel_builds .row-key"),
+        ["work.max_parallel_builds"]
+    );
+}
+
+/// The keyboard help (`?`) is a labelled dialog in the kept top bar: one go-to link per
+/// `g` shortcut, from the same table app.js reads, and a visible opener at the foot of the
+/// page instead of the old aria-hidden footer.
+#[tokio::test]
+async fn the_keyboard_help_lists_the_go_to_shortcuts() {
+    use axle::ui::components::go_keys;
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    let help = select_texts(
+        &page,
+        "dialog#keys-help[aria-labelledby=keys-help-title] h2",
+    );
+    assert_eq!(help, ["Keyboard shortcuts"]);
+    let links: Vec<(String, String)> = page
+        .html()
+        .select(&Selector::parse("#keys-help a[data-go-key]").unwrap())
+        .map(|a| {
+            (
+                a.value().attr("data-go-key").unwrap().to_string(),
+                a.value().attr("href").unwrap().to_string(),
+            )
+        })
+        .collect();
+    let want: Vec<(String, String)> = go_keys()
+        .map(|g| (g.key.to_string(), g.href.to_string()))
+        .collect();
+    assert_eq!(links, want);
+    for (key, href) in [
+        ("h", "/ui/"),
+        ("b", "/ui/board"),
+        ("a", "/ui/activity"),
+        ("p", "/ui/projects"),
+        ("s", "/ui/settings"),
+    ] {
+        assert!(
+            links.contains(&(key.to_string(), href.to_string())),
+            "g {key} -> {href}: {links:?}"
+        );
+    }
+    // Every go-to link says where it goes, in words.
+    for label in select_texts(&page, "#keys-help a[data-go-key]") {
+        assert!(label.starts_with("g "), "{label}");
+    }
+    assert_eq!(
+        select_texts(&page, "footer.keys button[data-dialog-open=keys-help]"),
+        ["Keyboard shortcuts ?"]
+    );
+    assert!(select_texts(&page, "footer[aria-hidden]").is_empty());
+    // A boosted navigation keeps the bar, so the dialog is not sent again.
+    let req = Request::get("/ui/board")
+        .header(header::COOKIE, &cookie)
+        .header("HX-Request", "true")
+        .header("HX-Boosted", "true")
+        .body(Body::empty())
+        .unwrap();
+    let boosted = app.send(req).await;
+    assert!(select_texts(&boosted, "#keys-help").is_empty());
+}

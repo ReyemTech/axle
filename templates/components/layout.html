@@ -37,3 +37,16 @@
 {{ caller() }}
 </ul>
 {%- endmacro %}
+
+
+{#- A table whose cells carry markup (chips, times, links): the scroll wrapper, the table and
+    its caption; the call's body is the `<thead>` and `<tbody>`. For plain-text cells use the
+    typed DataTable. `extra` adds classes to the table; `shown` shows the caption. -#}
+{% macro table(caption, extra = "", shown = false) -%}
+<div class="usage-scroll" data-component="data-table">
+<table class="usage-table{% if !extra.is_empty() %} {{ extra }}{% endif %}">
+  <caption{% if !shown %} class="visually-hidden"{% endif %}>{{ caption }}</caption>
+  {{ caller() }}
+</table>
+</div>
+{%- endmacro %}

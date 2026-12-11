@@ -26,7 +26,7 @@
     <ul class="need-rows">
     {% for h in needs.snoozed %}
       <li class="need-row" data-hidden-need="{{ h.card.need.key() }}">
-        <span class="need-what"><span class="aspect" data-aspect="{{ h.card.aspect }}" aria-hidden="true"></span>{{ h.card.need.label() }}</span>
+        <span class="need-what">{% call ui::state(h.card.aspect, h.card.need.label()) %}{% endcall %}</span>
         <span class="card-title"><a class="card-link" href="{{ h.card.href }}" title="{{ h.card.title }}">{{ h.card.title }}</a></span>
         <span class="card-meta">{% if let Some((l, iso)) = h.until %}<span class="need-until">until <time datetime="{{ iso }}">{{ l }}</time></span>{% endif %}</span>
         {% if let Some(token) = csrf %}
@@ -50,7 +50,7 @@
     <ul class="need-rows">
     {% for h in needs.dismissed %}
       <li class="need-row" data-hidden-need="{{ h.card.need.key() }}">
-        <span class="need-what"><span class="aspect" data-aspect="{{ h.card.aspect }}" aria-hidden="true"></span>{{ h.card.need.label() }}</span>
+        <span class="need-what">{% call ui::state(h.card.aspect, h.card.need.label()) %}{% endcall %}</span>
         <span class="card-title"><a class="card-link" href="{{ h.card.href }}" title="{{ h.card.title }}">{{ h.card.title }}</a></span>
         {% if let Some(token) = csrf %}
         <span class="need-actions">

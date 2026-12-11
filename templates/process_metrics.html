@@ -1,4 +1,5 @@
 {% extends "components/shell.html" %}
+{% import "components/ui.html" as ui %}
 {% import "components/layout.html" as layout %}
 {% block title %}Process metrics{% endblock %}
 {% block content %}
@@ -24,8 +25,7 @@
     <h2 id="metrics-stages" class="section-title">Cycle time by stage</h2>
     <span class="muted">Averages and sample counts</span>
   </div>
-  <div class="usage-scroll">
-    <table class="usage-table">
+  {% call layout::table("Cycle time by stage", "") %}
       <thead>
         <tr>
           <th scope="col">Interval</th>
@@ -52,42 +52,37 @@
         </tr>
         {% endfor %}
       </tbody>
-    </table>
-  </div>
+  {% endcall %}
   <p class="muted">Completed intervals ended during the selected period. In-progress age includes work that started earlier.</p>
 </section>
 <section aria-labelledby="metrics-reviews">
   <div class="section-head"><h2 id="metrics-reviews" class="section-title">Review rounds by pull request</h2></div>
   {% if report.review_rounds.is_empty() %}
-  <p class="empty">No newly observed reviewed heads in this period.</p>
+  {% call ui::empty("No newly observed reviewed heads in this period.") %}{% endcall %}
   {% else %}
-  <div class="usage-scroll">
-    <table class="usage-table">
+  {% call layout::table("Review rounds by pull request", "") %}
       <thead><tr><th scope="col">Pull request</th><th scope="col" class="num">Observed rounds</th></tr></thead>
       <tbody>
         {% for row in report.review_rounds %}
-        <tr><th scope="row"><a href="https://github.com/{{ row.repo }}/pull/{{ row.number }}">{{ row.repo }} #{{ row.number }}</a></th><td class="num">{{ row.rounds }}</td></tr>
+        <tr><th scope="row"><a href="https://github.com/{{ row.repo }}/pull/{{ row.number }}" rel="noopener noreferrer" target="_blank">{{ row.repo }} #{{ row.number }}</a></th><td class="num">{{ row.rounds }}</td></tr>
         {% endfor %}
       </tbody>
-    </table>
-  </div>
+  {% endcall %}
   {% endif %}
 </section>
 <section aria-labelledby="metrics-ci">
   <div class="section-head"><h2 id="metrics-ci" class="section-title">CI failures by check</h2></div>
   {% if report.ci_causes.is_empty() %}
-  <p class="empty">No failing check names observed in this period.</p>
+  {% call ui::empty("No failing check names observed in this period.") %}{% endcall %}
   {% else %}
-  <div class="usage-scroll">
-    <table class="usage-table">
+  {% call layout::table("CI failures by check", "") %}
       <thead><tr><th scope="col">Failing check</th><th scope="col" class="num">Observations</th></tr></thead>
       <tbody>
         {% for check in report.ci_causes %}
         <tr><th scope="row">{{ check.name }}</th><td class="num">{{ check.observations }}</td></tr>
         {% endfor %}
       </tbody>
-    </table>
-  </div>
+  {% endcall %}
   {% endif %}
   <dl class="counters">
     <div class="counter"><dt class="label">Observed failure episodes</dt><dd class="value">{{ report.flakes.failure_episodes }}</dd></div>
@@ -99,10 +94,9 @@
 <section aria-labelledby="metrics-stalls">
   <div class="section-head"><h2 id="metrics-stalls" class="section-title">Stalled tasks now</h2><span class="muted">{{ report.stalled_tasks.len() }} tasks</span></div>
   {% if report.stalled_tasks.is_empty() %}
-  <p class="empty">No stalled tasks at the snapshot.</p>
+  {% call ui::empty("No stalled tasks at the snapshot.") %}{% endcall %}
   {% else %}
-  <div class="usage-scroll">
-    <table class="usage-table">
+  {% call layout::table("Stalled tasks now", "") %}
       <thead><tr><th scope="col">Task</th><th scope="col">Project</th><th scope="col" class="num">Idle age</th><th scope="col" class="num">Stall threshold</th></tr></thead>
       <tbody>
         {% for task in report.stalled_tasks %}
@@ -114,8 +108,7 @@
         </tr>
         {% endfor %}
       </tbody>
-    </table>
-  </div>
+  {% endcall %}
   {% endif %}
   <dl class="counters">
     <div class="counter"><dt class="label">Refused wakes in retained logs</dt><dd class="value">{{ report.refused_wakes }}</dd></div>

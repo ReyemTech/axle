@@ -28,6 +28,8 @@ use crate::ui::views::{UiError, UiResult, html};
 const SCOPE_MAX_AGE: i64 = 365 * 24 * 60 * 60;
 /// At most this many projects in one palette answer.
 const PROJECT_LIMIT: usize = 8;
+/// Settings the palette lists at most for one query.
+const SETTING_LIMIT: usize = 8;
 
 /// The project a page filters by, as its `?project=` value: `url` when the page's URL
 /// names one (blank: All projects), else the remembered scope while that project exists.
@@ -161,6 +163,13 @@ pub struct ProjectHit {
     current: bool,
 }
 
+/// One setting the palette offers: it opens the Settings row.
+pub struct SettingHit {
+    href: String,
+    key: &'static str,
+    label: &'static str,
+}
+
 /// The task a short id names.
 pub struct TaskHit {
     href: String,
@@ -177,6 +186,7 @@ pub struct PaletteResults {
     pages: Vec<PageHit>,
     projects: Vec<ProjectHit>,
     tasks: Vec<TaskHit>,
+    settings: Vec<SettingHit>,
     /// The query looked like a short id that names no task in scope.
     task_missing: bool,
     token: String,
@@ -184,7 +194,10 @@ pub struct PaletteResults {
 
 impl PaletteResults {
     fn is_empty(&self) -> bool {
-        self.pages.is_empty() && self.projects.is_empty() && self.tasks.is_empty()
+        self.pages.is_empty()
+            && self.projects.is_empty()
+            && self.tasks.is_empty()
+            && self.settings.is_empty()
     }
 }
 
@@ -292,7 +305,23 @@ async fn search(state: &AppState, session: &SessionCtx, raw: &str) -> UiResult<P
             }
         }
     }
+    // Settings by key (`work.max_parallel_builds`) or label, once something is typed.
+    let settings = if q.is_empty() {
+        Vec::new()
+    } else {
+        crate::settings::KEYS
+            .iter()
+            .filter(|k| k.key.contains(&q) || k.label.to_lowercase().contains(&q))
+            .take(SETTING_LIMIT)
+            .map(|k| SettingHit {
+                href: format!("/ui/settings#setting-{}", k.key),
+                key: k.key,
+                label: k.label,
+            })
+            .collect()
+    };
     Ok(PaletteResults {
+        settings,
         task_missing: digits.is_some() && tasks.is_empty(),
         q: raw.trim().to_string(),
         pages,

@@ -76,6 +76,40 @@ pub const NAV_ITEMS: [NavItem; 11] = [
     ),
 ];
 
+/// The go-to shortcuts (spec C.5): `g` then this key opens the page. The keyboard help
+/// dialog lists them, and app.js reads its links, so this table is the only place they are
+/// defined.
+pub const GO_KEYS: [(char, Nav); 10] = [
+    ('h', Nav::Home),
+    ('n', Nav::Needs),
+    ('b', Nav::Board),
+    ('a', Nav::Activity),
+    ('u', Nav::Usage),
+    ('m', Nav::Metrics),
+    ('e', Nav::Engine),
+    ('p', Nav::Projects),
+    ('t', Nav::Tokens),
+    ('s', Nav::Settings),
+];
+
+/// One go-to shortcut: its key and where it goes.
+pub struct GoKey {
+    pub key: char,
+    pub href: &'static str,
+    pub label: &'static str,
+}
+
+/// The go-to shortcuts with their pages' links and labels, in [`GO_KEYS`] order.
+pub fn go_keys() -> impl Iterator<Item = GoKey> {
+    GO_KEYS.iter().filter_map(|(key, nav)| {
+        NAV_ITEMS.iter().find(|i| i.nav == *nav).map(|i| GoKey {
+            key: *key,
+            href: i.href,
+            label: i.label,
+        })
+    })
+}
+
 /// What every page's layout needs: signed in, the top bar and its counts; signed out, the
 /// bare variant (sign-in, errors).
 pub struct Shell {
@@ -186,6 +220,10 @@ impl TopBar<'_> {
 
     fn admin(&self) -> impl Iterator<Item = &'static NavItem> {
         NAV_ITEMS.iter().filter(|i| i.group == NavGroup::Admin)
+    }
+
+    fn go_keys(&self) -> impl Iterator<Item = GoKey> {
+        go_keys()
     }
 
     fn current(&self, item: &NavItem) -> bool {

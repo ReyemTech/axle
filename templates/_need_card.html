@@ -1,11 +1,12 @@
+{% import "components/confirm.html" as confirm %}
 {% import "components/ui.html" as ui %}
 {# One full Needs-you card (plan text, reply boxes, every action), for the Needs you page. Needs `n`, `idx`, `csrf` and `back`. #}
 <article class="need-card" id="need-{{ idx }}" data-need="{{ n.need.key() }}" data-importance="{{ n.importance }}" data-nav tabindex="-1">
-  <p class="need-what"><span class="aspect" data-aspect="{{ n.aspect }}" aria-hidden="true"></span>{% if let Some(h) = n.request_head %}{{ h }}{% else %}{{ n.need.label() }}{% endif %}{% if n.need.key() == "reply" %} <span class="need-importance">{{ n.importance }}</span>{% endif %}</p>
+  <p class="need-what">{% call ui::state_with(n.aspect) %}{% if let Some(h) = n.request_head %}{{ h }}{% else %}{{ n.need.label() }}{% endif %}{% endcall %}{% if n.need.key() == "reply" %} <span class="need-importance">{{ n.importance }}</span>{% endif %}</p>
   <h3 class="card-title"><a class="card-link" href="{{ n.href }}">{{ n.title }}</a></h3>
   <div class="card-meta">
     {% if let Some(p) = n.project %}{% call ui::pill(p) %}{% endcall %}{% endif %}
-    {% if let Some((pk, pl)) = n.priority_chip() %}<span class="chip" data-chip="priority-{{ pk }}" title="Task priority: agents pick higher priority work first">{{ pl }}</span>{% endif %}
+    {% if let Some((pk, pl)) = n.priority_chip() %}{% call ui::chip("priority-" ~ pk, pl, "Task priority: agents pick higher priority work first") %}{% endcall %}{% endif %}
     {% if let Some(a) = n.agent %}<span class="need-agent"><span class="visually-hidden">from </span><span class="owner">{{ a }}</span></span>{% endif %}
     <span class="need-wait">waiting <time datetime="{{ n.since }}" title="{{ n.since }}">{{ n.waited }}</time></span>
   </div>
@@ -106,16 +107,9 @@
       <button type="submit">Send to the agent</button>
       <span class="hint" data-send-hint>Ctrl+Enter to send</span>
     </form>
-    <form method="post" action="/ui/tasks/{{ rt }}/force-release" data-confirm="Release this task so another agent can claim it?">
-      {% call ui::csrf(token) %}{% endcall %}
-      <button type="submit" class="secondary">Release task</button>
-    </form>
+    {% call confirm::dialog("need-" ~ idx ~ "-release", "Release task…", "Release this task?", "Its agent loses the claim and the task reopens, so another agent can claim it.", "/ui/tasks/" ~ rt ~ "/force-release", "Release task", token) %}{% endcall %}
     {% if let Some(pid) = n.autonomy_project %}
-    <form method="post" action="/ui/projects/{{ pid }}/autonomy/off" data-confirm="Turn autonomy off for this project? Turns already started finish; no new ones start.">
-      {% call ui::csrf(token) %}{% endcall %}
-      <input type="hidden" name="back" value="{{ back }}">
-      <button type="submit" class="secondary">Turn autonomy off</button>
-    </form>
+    {% call confirm::dialog("need-" ~ idx ~ "-autonomy-off", "Turn autonomy off…", "Turn autonomy off for this project?", "Turns already started finish; no new ones start.", "/ui/projects/" ~ pid ~ "/autonomy/off", "Turn autonomy off", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}
     {% endif %}
     <a class="need-open" href="{{ n.href }}">Open the task</a>
   {% endif %}
@@ -146,19 +140,11 @@
       <button type="submit" title="Ask the agent to dispatch it again from its saved brief (a high-importance note in the task thread)">Re-dispatch from the saved brief</button>
     </form>
     {% endif %}
-    <form method="post" action="/ui/stalls/{{ st.kind }}/{{ st.id }}/release" data-confirm="{% if st.kind == "task" %}Release this task so another agent can claim it?{% else %}Mark this delegation lost? Its brief stays saved.{% endif %}">
-      {% call ui::csrf(token) %}{% endcall %}
-      <input type="hidden" name="back" value="{{ back }}">
-      <button type="submit" class="secondary">{% if st.kind == "task" %}Release the task{% else %}Release: mark lost{% endif %}</button>
-    </form>
+    {% if st.kind == "task" %}{% call confirm::dialog("need-" ~ idx ~ "-stall-release", "Release the task…", "Release this task?", "Its agent loses the claim and the task reopens, so another agent can claim it.", "/ui/stalls/" ~ st.kind ~ "/" ~ st.id ~ "/release", "Release the task", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}{% else %}{% call confirm::dialog("need-" ~ idx ~ "-stall-release", "Release: mark lost…", "Mark this delegation lost?", "Its brief stays saved, so it can be dispatched again.", "/ui/stalls/" ~ st.kind ~ "/" ~ st.id ~ "/release", "Mark lost", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}{% endif %}
     <a class="need-open" href="{{ n.href }}">Open the task</a>
   {% endif %}
   {% else if n.need.key() == "handoff-ready" %}{% if let Some(hid) = n.handoff_id %}
-    <form method="post" action="/ui/handoffs/{{ hid }}/cancel" data-confirm="Cancel this handoff? The session keeps its context.">
-      {% call ui::csrf(token) %}{% endcall %}
-      <input type="hidden" name="back" value="{{ back }}">
-      <button type="submit" class="secondary">Cancel handoff</button>
-    </form>
+    {% call confirm::dialog("need-" ~ idx ~ "-cancel-handoff", "Cancel handoff…", "Cancel this handoff?", "The session keeps its context and carries on where it is.", "/ui/handoffs/" ~ hid ~ "/cancel", "Cancel handoff", token) %}<input type="hidden" name="back" value="{{ back }}">{% endcall %}
   {% endif %}
   {% else if n.need.key() == "handoff-loaded" %}
     <a class="button-like handoff-view" href="{{ n.href }}">View handoff</a>

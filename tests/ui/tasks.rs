@@ -136,7 +136,7 @@ async fn force_release_reopens_and_records_event() {
     assert_eq!(
         select_texts(
             &detail,
-            &format!("form[action='{page_path}/force-release'] button")
+            &format!("dialog form[action='{page_path}/force-release'] button[type=submit]")
         )
         .len(),
         1
@@ -1217,16 +1217,22 @@ async fn mark_done_offered_in_every_live_state() {
         let path = format!("/ui/tasks/{}", t.id);
         let page = app.get(&path, Some(&cookie)).await;
         assert_eq!(
+            select_texts(&page, "#mark-done button[data-dialog-open]"),
+            ["Mark done…"],
+            "{}",
+            t.title
+        );
+        assert_eq!(
             select_texts(
                 &page,
-                &format!("#mark-done form[action='{path}/mark-done'] button")
+                &format!("#mark-done dialog form[action='{path}/mark-done'] button[type=submit]")
             ),
             ["Mark done"],
             "{}",
             t.title
         );
         assert_eq!(
-            select_texts(&page, "#mark-done label[for=done-note]").len(),
+            select_texts(&page, "#mark-done dialog textarea[name=note]").len(),
             1
         );
     }
@@ -1264,9 +1270,19 @@ async fn mark_done_records_the_note_in_history() {
     let csrf = csrf_for(&app, &cookie).await;
     let path = format!("/ui/tasks/{}", task.id);
     let page = app.get(&path, Some(&cookie)).await;
-    // No open subtasks: the browser confirms once, then the post applies.
+    // No open subtasks: a confirm dialog names who loses the claim and holds the note,
+    // then the post applies.
     assert_eq!(
-        select_texts(&page, "#mark-done form[data-confirm]").len(),
+        select_texts(
+            &page,
+            "#mark-done dialog[data-kind=confirm] .dialog-consequence"
+        ),
+        [
+            "It is recorded as done by you, and claude-code@mac loses the claim. Your note goes into its history."
+        ]
+    );
+    assert_eq!(
+        select_texts(&page, "#mark-done dialog form textarea[name=note]").len(),
         1
     );
 
@@ -1340,8 +1356,8 @@ async fn mark_done_asks_about_open_subtasks() {
     let (parent, [open, held, finished, grand]) = parent_with_subtasks(&app, &infra).await;
     let path = format!("/ui/tasks/{}", parent.id);
     let page = app.get(&path, Some(&cookie)).await;
-    // It has open subtasks: the server asks, so no browser confirm.
-    assert!(select_texts(&page, "#mark-done form[data-confirm]").is_empty());
+    // It has open subtasks: the server asks on its own page, so no confirm dialog.
+    assert!(select_texts(&page, "#mark-done dialog").is_empty());
     assert!(page.text().contains("It has 2 open subtasks"));
     let ask = app
         .post_form(

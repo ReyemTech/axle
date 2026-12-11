@@ -370,9 +370,8 @@ Overview counters are one ruled line of label/value pairs inside a card; an aler
 
 **The rule:** a page composes components and never writes their markup itself. Each
 component is the one place a named rule above is implemented, so a rule is enforced once.
-`tests/ui/lint.rs` fails a page that hand-writes covered markup; pages not migrated yet are
-listed with their counts in `templates/components/lint-baseline.txt`, and a count may only
-fall. It also fails a POST form without the CSRF field and any selector defined twice in
+`tests/ui/lint.rs` fails any page that hand-writes covered markup; there is no baseline and
+no exception. It also fails a POST form without the CSRF field and any selector defined twice in
 `static/app.css`. `/ui/components` (with `AXL_UI_GALLERY=1`) shows every component in every
 state.
 

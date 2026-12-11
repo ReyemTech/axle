@@ -547,16 +547,6 @@
   document.addEventListener("htmx:afterSwap", afterSwap);
   document.addEventListener("htmx:oobAfterSwap", afterSwap);
 
-  // Destructive forms ask first (`data-confirm` holds the question). Capture phase, so a
-  // refusal also stops htmx's boosted submit.
-  document.addEventListener("submit", function (e) {
-    var f = e.target;
-    var question = f && f.getAttribute && f.getAttribute("data-confirm");
-    if (question && !window.confirm(question)) {
-      e.preventDefault();
-      e.stopPropagation();
-    }
-  }, true);
 
   // Boosted navigation swaps only <main>; the kept top bar marks the new page's item, and
   // More names the current page when it sits in its menu ("More: Settings").
@@ -775,6 +765,58 @@
     var a = e.target instanceof Element ? e.target.closest("#palette a[data-palette-item]") : null;
     var d = palette();
     if (a && d && d.open) d.close();
+  });
+
+  // Go-to shortcuts and the keyboard help (spec C.5): `g` then a key opens a page; `?`
+  // opens the help dialog. The help dialog's links (data-go-key, from GO_KEYS in
+  // src/ui/components/shell.rs) are the one list of them. Nothing fires while you type in
+  // a field, hold a modifier, or have another dialog open.
+  var goPending = 0;
+  function anyDialogOpen() {
+    return !!document.querySelector("dialog[open]");
+  }
+  function goTo(key) {
+    var link = document.querySelector('#keys-help a[data-go-key="' + key + '"]');
+    if (!link) return false;
+    var href = link.getAttribute("href");
+    // The kept top bar's link navigates boosted (content-only), like a click on it.
+    var nav = document.querySelector('nav.tabs a[data-nav-item][href="' + href + '"]');
+    (nav || link).click();
+    return true;
+  }
+  document.addEventListener("keydown", function (e) {
+    if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+    var t = e.target;
+    if (t instanceof HTMLElement &&
+        (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) {
+      goPending = 0;
+      return;
+    }
+    var help = document.getElementById("keys-help");
+    if (e.key === "?") {
+      if (!help || typeof help.showModal !== "function") return;
+      e.preventDefault();
+      goPending = 0;
+      if (help.open) help.close();
+      else if (!anyDialogOpen()) help.showModal();
+      return;
+    }
+    if (goPending && Date.now() - goPending < 1500) {
+      goPending = 0;
+      if (e.key.length === 1 && goTo(e.key.toLowerCase())) {
+        e.preventDefault();
+        if (help && help.open) help.close();
+      }
+      return;
+    }
+    goPending = 0;
+    if (e.key === "g" && !e.shiftKey && (!anyDialogOpen() || (help && help.open))) goPending = Date.now();
+  });
+  // A go-to link in the help dialog closes it as it navigates.
+  document.addEventListener("click", function (e) {
+    var a = e.target instanceof Element ? e.target.closest("#keys-help a[data-go-key]") : null;
+    var help = document.getElementById("keys-help");
+    if (a && help && help.open) help.close();
   });
 
   // Toasts: a response's HX-Trigger {"toast": {"text": "...", "tone": "ok"}} adds one to the

@@ -50,10 +50,33 @@
 <dialog id="palette" class="dialog palette" aria-labelledby="palette-title" data-component="palette">
   <h2 id="palette-title" class="visually-hidden">Search or jump</h2>
   <form action="/ui/search" method="get" role="search" hx-boost="false">
-    <label for="palette-q" class="visually-hidden">Search pages and projects, or type a task id (axl-…)</label>
-    <input id="palette-q" class="palette-input" name="q" type="search" autocomplete="off" spellcheck="false" placeholder="Pages, projects, or a task id axl-…" hx-get="/ui/search/results" hx-trigger="input changed delay:120ms, search, palette-open" hx-target="#palette-results" hx-swap="innerHTML" aria-describedby="palette-help">
+    <label for="palette-q" class="visually-hidden">Search pages, settings and projects, or type a task id (axl-…)</label>
+    <input id="palette-q" class="palette-input" name="q" type="search" autocomplete="off" spellcheck="false" placeholder="Pages, settings, projects, or a task id axl-…" hx-get="/ui/search/results" hx-trigger="input changed delay:120ms, search, palette-open" hx-target="#palette-results" hx-swap="innerHTML" aria-describedby="palette-help">
   </form>
   <p id="palette-help" class="palette-help muted">Arrow keys move, Enter opens, Esc closes.</p>
   <div id="palette-results" class="palette-results" aria-live="polite"></div>
+</dialog>
+<dialog id="keys-help" class="dialog keys-help" aria-labelledby="keys-help-title" data-component="keys-help">
+  <h2 id="keys-help-title" class="dialog-title">Keyboard shortcuts</h2>
+  <p class="muted">Shortcuts wait while you type in a field.</p>
+  <h3 class="keys-help-group">Go to a page: <kbd>g</kbd> then a key</h3>
+  <ul class="keys-help-list">
+    {% for g in self.go_keys() %}<li><a href="{{ g.href }}" data-go-key="{{ g.key }}"><span class="keys-help-keys"><kbd>g</kbd> <kbd>{{ g.key }}</kbd></span> {{ g.label }}</a></li>
+    {% endfor %}
+  </ul>
+  <h3 class="keys-help-group">Everywhere</h3>
+  <ul class="keys-help-list">
+    <li><span class="keys-help-keys"><kbd data-palette-key>Ctrl K</kbd></span> Search or jump</li>
+    <li><span class="keys-help-keys"><kbd>/</kbd></span> Filter this page</li>
+    <li><span class="keys-help-keys"><kbd>?</kbd></span> This list</li>
+    <li><span class="keys-help-keys"><kbd>Esc</kbd></span> Close a dialog or menu</li>
+  </ul>
+  <h3 class="keys-help-group">Lists and forms</h3>
+  <ul class="keys-help-list">
+    <li><span class="keys-help-keys"><kbd>j</kbd> <kbd>k</kbd></span> Move down and up a list</li>
+    <li><span class="keys-help-keys"><kbd>Enter</kbd></span> Expand the selected card</li>
+    <li><span class="keys-help-keys"><kbd>Ctrl</kbd> or <kbd>⌘</kbd> <kbd>Enter</kbd></span> Send the form you are writing in</li>
+  </ul>
+  <form method="dialog" class="button-row"><button type="submit" class="secondary">Close</button></form>
 </dialog>
 {% endif %}
