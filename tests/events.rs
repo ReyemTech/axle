@@ -27,6 +27,7 @@ async fn sqlite_event_published_on_one_app_state_reaches_another_with_its_varian
     worker.bus.wait_relay_ready().await;
     let mut api_events = api.bus.subscribe();
     let mut api_local = api.bus.subscribe_local();
+    let api_published = api.bus.published();
 
     worker
         .bus
@@ -53,6 +54,8 @@ async fn sqlite_event_published_on_one_app_state_reaches_another_with_its_varian
             ..
         } if text == "cross-replica wake" && id == "wake-cross-replica-test"
     ));
+    // The UI's snapshot cache keys on `published`: a relayed change must invalidate it.
+    assert!(api.bus.published() > api_published);
     assert!(
         tokio::time::timeout(Duration::from_millis(100), api_local.recv())
             .await
