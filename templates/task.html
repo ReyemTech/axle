@@ -313,9 +313,10 @@
     {% for d in g.links %}
       <li class="child related dep" data-status="{{ d.status }}" data-dep-state="{{ d.state }}">
         <span class="station" data-status="{{ d.status }}" title="{{ d.status }}" aria-hidden="true"></span>
-        <span class="related-kind dep-state" data-dep-state="{{ d.state }}" title="{% if d.state == "waiting" %}Not done, cancelled or merged yet{% else %}Satisfied: {{ d.state }}{% endif %}">{{ d.state }}</span>
+        <span class="related-kind dep-state" data-dep-state="{{ d.state }}" title="{% if d.state == "waiting" %}Not done, cancelled or {{ d.until }} yet{% else %}Satisfied: {{ d.state }}{% endif %}">{{ d.state }}</span>
         <a class="child-title" href="/ui/tasks/{{ d.id }}"><span class="short-id" title="Task id">{{ d.short_id }}</span> <span class="project" data-line="{{ d.project.line }}" title="{{ d.project.key }}">{{ d.project.name }}</span> {{ d.title }}</a>
         <span class="child-owner"><span class="child-state">{{ d.status }}</span></span>
+        <span class="dep-until muted" data-until="{{ d.until }}">{{ d.label }}</span>
         {% if let Some(token) = csrf %}
         <form class="related-remove" method="post" action="/ui/tasks/{{ task.id }}/related/{{ d.id }}/remove" data-confirm="Remove this dependency?">
           <input type="hidden" name="csrf" value="{{ token }}">
@@ -499,8 +500,16 @@
         <option value="relates"{% if link_form.kind == "relates" %} selected{% endif %}>related to</option>
         <option value="follow-up"{% if link_form.kind == "follow-up" %} selected{% endif %}>a follow-up of</option>
         {% if task.status != "done" %}<option value="duplicate"{% if link_form.kind == "duplicate" %} selected{% endif %}>a duplicate of (cancels this task)</option>{% endif %}
-        <option value="blocked-by"{% if link_form.kind == "blocked-by" %} selected{% endif %}>blocked by (not claimable until it is done or merged)</option>
-        <option value="blocks"{% if link_form.kind == "blocks" %} selected{% endif %}>blocking (it waits until this is done or merged)</option>
+        <option value="blocked-by"{% if link_form.kind == "blocked-by" %} selected{% endif %}>blocked by (not claimable until it reaches the stage below)</option>
+        <option value="blocks"{% if link_form.kind == "blocks" %} selected{% endif %}>blocking (it waits until this reaches the stage below)</option>
+      </select>
+      <label for="related-until">Waits until the blocker is <span class="muted">(blocked by and blocking only)</span></label>
+      <select id="related-until" name="until">
+        <option value=""{% if link_form.until.is_empty() %} selected{% endif %}>default: released if another project that publishes releases, else merged</option>
+        <option value="merged"{% if link_form.until == "merged" %} selected{% endif %}>merged</option>
+        <option value="released"{% if link_form.until == "released" %} selected{% endif %}>released</option>
+        <option value="deployed"{% if link_form.until == "deployed" %} selected{% endif %}>deployed</option>
+        <option value="done"{% if link_form.until == "done" %} selected{% endif %}>done</option>
       </select>
       <label for="related-task">Other task <span class="muted">(id or link)</span></label>
       <input id="related-task" name="task" required autocomplete="off" value="{{ link_form.task }}"{% if link_form.error.is_some() %} aria-invalid="true" aria-describedby="related-error"{% endif %}>

@@ -16,8 +16,9 @@ use serde_json::{Value, json};
 
 use super::{AxleMcp, Labels, ToolError, project_view, render, timestamp};
 use crate::domain::{
-    Address, Agent, DeliveryStage, Eligibility, Importance, LinkKind, MessageId, Priority, Project,
-    ProjectId, Session, SessionId, Task, TaskId, TaskStatus, WaitingOn, short_id,
+    Address, Agent, DeliveryStage, DependUntil, Eligibility, Importance, LinkKind, MessageId,
+    Priority, Project, ProjectId, Session, SessionId, Task, TaskId, TaskStatus, WaitingOn,
+    short_id,
 };
 use crate::service::delivery::link_refused;
 use crate::service::identity::Resolved;
@@ -216,8 +217,42 @@ pub struct TaskCreateParams {
     #[schemars(description = PRIORITY_DESCRIPTION)]
     pub priority: Option<PriorityParam>,
     /// Task ids this task is blocked by: it cannot be claimed (and is not offered or
-    /// announced) until each is done, cancelled or merged. At most 20.
+    /// announced) until each is done, cancelled, or at the `blocked_until` stage. At most 20.
     pub blocked_by: Option<Vec<String>>,
+    #[schemars(description = BLOCKED_UNTIL_DESCRIPTION)]
+    pub blocked_until: Option<DependUntilParam>,
+}
+
+/// The `blocked_until` description of `task_create`.
+const BLOCKED_UNTIL_DESCRIPTION: &str = "The delivery stage every `blocked_by` task must reach \
+     before this one can be claimed: `merged`, `released`, `deployed` or `done` (the status; a \
+     cancelled blocker always frees it). Left out, each link waits for `released` when the \
+     blocker is in another project that publishes releases (its `released` stage is on and it \
+     has a release source), else `merged`. The response lists what each link waits for.";
+
+/// The delivery stage a dependency on a task waits for.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DependUntilParam {
+    /// Its own PR is merged (or a later stage).
+    Merged,
+    /// A release containing it is published (or a later stage).
+    Released,
+    /// A release containing it is deployed to the required environment.
+    Deployed,
+    /// The task itself is `done`.
+    Done,
+}
+
+impl From<DependUntilParam> for DependUntil {
+    fn from(u: DependUntilParam) -> Self {
+        match u {
+            DependUntilParam::Merged => DependUntil::Merged,
+            DependUntilParam::Released => DependUntil::Released,
+            DependUntilParam::Deployed => DependUntil::Deployed,
+            DependUntilParam::Done => DependUntil::Done,
+        }
+    }
 }
 
 /// A work request: a task you ask another project's agents to take.
@@ -328,10 +363,15 @@ pub enum UpdateStatusParam {
 pub struct WaitingOnParam {
     /// `true`: waits on the human (shown to them as "Blocked on you").
     pub human: Option<bool>,
-    /// Waits on this task (id); when it is done or merged, yours is unblocked automatically.
+    /// Waits on this task (id); when it is done or reaches `until`, yours is unblocked
+    /// automatically.
     pub task: Option<String>,
     /// Waits on something outside Axle, in words (at most 500 characters).
     pub external: Option<String>,
+    /// With `task` only: the stage it must reach, `merged`, `released`, `deployed` or `done`.
+    /// Left out: `released` when that task is in another project that publishes releases,
+    /// else `merged`.
+    pub until: Option<DependUntilParam>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -359,7 +399,7 @@ pub struct TaskUpdateParams {
     /// Links from this task to other tasks (creator or owner only; at most 20 per task). Both
     /// tasks show the link. `duplicate` cancels this task as a duplicate of the target.
     /// `blocked-by` keeps this task from being claimed until the target is done, cancelled or
-    /// merged; `blocks` is the same link the other way round.
+    /// at the link's `until` stage; `blocks` is the same link the other way round.
     pub related: Option<Vec<RelatedParam>>,
     /// Task ids whose link with this task to remove, whichever task added it (creator or
     /// owner only).
@@ -401,6 +441,11 @@ pub struct RelatedParam {
     /// The other task's id.
     pub id: String,
     pub kind: LinkKindParam,
+    /// With `blocked-by` / `blocks` only: the stage the blocker must reach, `merged`,
+    /// `released`, `deployed` or `done`. Left out: an existing link keeps its stage; a new
+    /// one waits for `released` when the blocker is in another project that publishes
+    /// releases, else `merged`. A new value on an existing link replaces it.
+    pub until: Option<DependUntilParam>,
 }
 
 /// What this task is to the other one.
@@ -414,7 +459,7 @@ pub enum LinkKindParam {
     /// This task duplicates the other: it is cancelled (refused once it is done).
     Duplicate,
     /// This task is blocked by the other: it cannot be claimed until the other is done,
-    /// cancelled or merged.
+    /// cancelled or at the link's `until` stage (`merged` by default).
     BlockedBy,
     /// This task blocks the other (stored as the other's `blocked-by`).
     Blocks,
@@ -652,7 +697,10 @@ impl AxleMcp {
              `placement`); a task whose plan was approved takes its steps directly unless it has \
              a PR of its own. Steps you create under a sanctioned task you hold need no plan of \
              their own unless you pass `requires_plan: true`. `blocked_by` (task ids) keeps it \
-             from being claimed until each is done, cancelled or merged."
+             from being claimed until each is done, cancelled or at `blocked_until` (`merged`, \
+             `released`, `deployed` or `done`; left out, `released` for a blocker in another \
+             project that publishes releases, else `merged`; `blocked_until` in the response \
+             says what each waits for)."
         ),
         annotations(
             read_only_hint = false,
@@ -856,11 +904,14 @@ impl AxleMcp {
              body (creator or owner), add participating projects to a top-level task \
              (`add_projects`; creator or owner), and/or link it to other tasks (`related`: \
              `relates`, `follow-up`, `duplicate`, which cancels this task, `blocked-by` or \
-             `blocks`, which gate claiming until the blocker is done, cancelled or merged; \
+             `blocks`, which gate claiming until the blocker is done, cancelled or at the link's \
+             `until` stage: `merged`, `released`, `deployed` or `done`; left out, `released` for \
+             a blocker in another project that publishes releases, else `merged`; \
              `unrelate` removes links; creator or owner), and/or move a top-level task under a \
              parent (`parent`; creator or owner). `blocked` on a task you hold blocked updates its \
              reason, `waiting_on` or `unblock`. A task waiting on another task is unblocked when \
-             that task is done or merged. Report the pull request you opened for it with `pr` \
+             that task is done or reaches `waiting_on.until` (same stages and default as \
+             `related`). Report the pull request you opened for it with `pr` \
              (its URL; creator or owner). Declare the files it touches with `paths` (globs, \
              replacing the declared set; holder only): overlaps with other live work are reported, never blocked. Set \
              its `priority` (low, normal or high; creator or holder); only the human sets or \
@@ -1371,6 +1422,7 @@ impl AxleMcp {
             start_now: false,
             priority: p.priority.map(Into::into),
             blocked_by,
+            blocked_until: p.blocked_until.map(Into::into),
         };
         let created = match p.from_message {
             Some(m) => {
@@ -1391,6 +1443,12 @@ impl AxleMcp {
             }
         };
         let mut v = self.full(&mut self.labels(), &created.task).await?;
+        let chosen = self
+            .until_chosen(created.task.id, |l| l.task_id == created.task.id)
+            .await?;
+        if !chosen.is_empty() {
+            v["blocked_until"] = json!(chosen);
+        }
         // A subtask of a running task went beside it, under a new parent: say so, so the
         // caller keeps working on its own task (ids only, no peer text).
         if let (Some(parent), Some(notice)) = (created.placed_under(), created.notice()) {
@@ -1524,6 +1582,9 @@ impl AxleMcp {
                 "short_id": short_id(d.other.id),
                 "title": labels.task_title(&d.other).await?,
                 "satisfied": d.satisfied,
+                "until": d.until.as_str(),
+                "blocker_stage": d.blocker_stage.map(|s| s.as_str()),
+                "label": d.label(&d.other),
             }));
         }
         let mut blocks = vec![];
@@ -1533,6 +1594,9 @@ impl AxleMcp {
                 "short_id": short_id(d.other.id),
                 "title": labels.task_title(&d.other).await?,
                 "satisfied": d.satisfied,
+                "until": d.until.as_str(),
+                "blocker_stage": d.blocker_stage.map(|s| s.as_str()),
+                "label": format!("{} {}", short_id(d.other.id), d.label(&detail.task)),
             }));
         }
         // Agent-reported text: the path and branch are framed as their recorder's words.
@@ -1665,8 +1729,20 @@ impl AxleMcp {
         let id: TaskId = parse_id("task", &p.id)?;
         let add_projects = p.add_projects.unwrap_or_default();
         let mut related = Vec::new();
+        let mut until = Vec::new();
         for r in p.related.unwrap_or_default() {
-            related.push((parse_id::<TaskId>("task", &r.id)?, LinkKind::from(r.kind)));
+            let target = parse_id::<TaskId>("task", &r.id)?;
+            let kind = LinkKind::from(r.kind);
+            if let Some(u) = r.until {
+                if kind.stored().0 != LinkKind::BlockedBy {
+                    return Err(ToolError::invalid(
+                        "`until` goes only with a `blocked-by` or `blocks` link: it is the \
+                         stage the blocker must reach",
+                    ));
+                }
+                until.push((target, DependUntil::from(u)));
+            }
+            related.push((target, kind));
         }
         let mut unrelate = Vec::new();
         for r in p.unrelate.unwrap_or_default() {
@@ -1755,9 +1831,12 @@ impl AxleMcp {
                 "`waiting_on` and `unblock` go with `status: blocked`",
             ));
         }
-        let waiting_on = match p.waiting_on {
-            Some(w) => Some(waiting_on(w)?),
-            None => None,
+        let (waiting_on, wait_until) = match p.waiting_on {
+            Some(w) => {
+                let (w, u) = waiting_on(w)?;
+                (Some(w), u)
+            }
+            None => (None, None),
         };
         if p.unblock
             .as_deref()
@@ -1785,7 +1864,7 @@ impl AxleMcp {
         if !related.is_empty() || !unrelate.is_empty() {
             self.state
                 .tasks
-                .check_relate(Caller::Agent(me), id, &related, &unrelate)
+                .check_relate(Caller::Agent(me), id, &related, &unrelate, &until)
                 .await?;
         }
         if let Some(parent) = parent {
@@ -1843,6 +1922,7 @@ impl AxleMcp {
                             reason,
                             waiting_on,
                             unblock: p.unblock,
+                            until: wait_until,
                         };
                         match link {
                             Some(link) => {
@@ -1916,13 +1996,15 @@ impl AxleMcp {
                     .await?,
             );
         }
+        let mut chosen = Vec::new();
         if !related.is_empty() || !unrelate.is_empty() {
-            task = Some(
-                self.state
-                    .tasks
-                    .relate(Caller::Agent(me), id, &related, &unrelate)
-                    .await?,
-            );
+            let (t, c) = self
+                .state
+                .tasks
+                .relate_with(Caller::Agent(me), id, &related, &unrelate, &until)
+                .await?;
+            task = Some(t);
+            chosen = c;
         }
         if let Some(ws) = &workspace {
             task = Some(self.state.tasks.set_workspace(me, id, ws).await?);
@@ -1940,6 +2022,14 @@ impl AxleMcp {
                 self.summary(&mut labels, &task).await?
             }
         };
+        if !chosen.is_empty() {
+            v["until"] = json!(
+                chosen
+                    .iter()
+                    .map(|(t, u)| json!({ "id": short_id(*t), "until": u.as_str() }))
+                    .collect::<Vec<_>>()
+            );
+        }
         if let Some(link) = &link {
             let stack = self
                 .state
@@ -1952,6 +2042,29 @@ impl AxleMcp {
             }
         }
         Ok(v)
+    }
+
+    /// Each `blocked-by` link of `task` that `pick` selects: the blocker's short id and the
+    /// stage the link waits for, as a create's response reports them.
+    async fn until_chosen(
+        &self,
+        task: TaskId,
+        pick: impl Fn(&crate::domain::TaskLink) -> bool,
+    ) -> Result<Vec<Value>, ToolError> {
+        Ok(self
+            .state
+            .tasks
+            .related(task)
+            .await?
+            .iter()
+            .filter(|r| r.link.kind == LinkKind::BlockedBy && pick(&r.link))
+            .map(|r| {
+                json!({
+                    "id": short_id(r.link.target_id),
+                    "until": r.link.until.unwrap_or(DependUntil::Merged).as_str(),
+                })
+            })
+            .collect())
     }
 
     /// `v` (a just-claimed task) with the paths declared for it and their overlaps, when the
@@ -2253,10 +2366,17 @@ fn non_blank(s: Option<String>) -> Option<String> {
 }
 
 /// `waiting_on` as the service takes it: exactly one of `human: true`, `task`, `external`.
-fn waiting_on(w: WaitingOnParam) -> Result<WaitingOn, ToolError> {
+fn waiting_on(w: WaitingOnParam) -> Result<(WaitingOn, Option<DependUntil>), ToolError> {
     const SHAPE: &str = "`waiting_on` takes exactly one of {\"human\": true}, \
                          {\"task\": \"<id>\"} or {\"external\": \"<text>\"}";
-    match (w.human, w.task, w.external) {
+    let until = w.until.map(DependUntil::from);
+    if until.is_some() && w.task.is_none() {
+        return Err(ToolError::invalid(
+            "`waiting_on.until` goes only with `waiting_on.task`: it is the stage that task \
+             must reach",
+        ));
+    }
+    let wait = match (w.human, w.task, w.external) {
         (Some(true), None, None) => Ok(WaitingOn::Human),
         (None, Some(t), None) => Ok(WaitingOn::Task(parse_id("waiting_on task", &t)?)),
         (None, None, Some(text)) => match non_blank(Some(text)) {
@@ -2269,7 +2389,8 @@ fn waiting_on(w: WaitingOnParam) -> Result<WaitingOn, ToolError> {
             )),
         },
         _ => Err(ToolError::invalid(SHAPE)),
-    }
+    }?;
+    Ok((wait, until))
 }
 
 /// Where a reported PR landed in its task's stack, for `task_update`'s response.

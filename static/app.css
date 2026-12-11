@@ -857,11 +857,13 @@ body.bare { display: grid; min-height: 100vh; align-content: center; }
 .related .child-owner { grid-column: 3; }
 .related-remove { grid-column: 4; grid-row: 1; }
 /* Dependencies: a Blocked by and a Blocks list, each row's link state as a word (waiting,
-   merged, done, cancelled) in the text-safe twin of its meaning. */
+   merged, released, deployed, done, cancelled) in the text-safe twin of its meaning. */
 .dep-head { margin: 8px 0 4px; font-size: 12px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); }
 .dep-head:first-of-type { margin-top: 0; }
 .dep-state[data-dep-state="waiting"] { color: var(--danger); }
-.dep-state:is([data-dep-state="merged"], [data-dep-state="done"]) { color: var(--ok); }
+.dep-state:is([data-dep-state="merged"], [data-dep-state="released"], [data-dep-state="deployed"], [data-dep-state="done"]) { color: var(--ok); }
+/* The stage the link waits for and where the blocker is now, under the owner line. */
+.dep-until { grid-column: 3; font-size: 12px; color: var(--muted); }
 
 /* ---------------------------------------------------------------- pages, panels */
 .page-head { display: grid; gap: 4px; margin-bottom: 12px; max-width: 75ch; }

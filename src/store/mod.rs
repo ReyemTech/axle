@@ -83,10 +83,11 @@ use time::{Duration, OffsetDateTime};
 use crate::config::Backend;
 use crate::domain::{
     Actor, Adoption, Agent, AgentId, Billing, DelegationId, DeliverySignal, DeliveryVersion,
-    Enrollment, EnrollmentId, GithubHealth, HealthState, Importance, InboxItem, Message, MessageId,
-    Project, ProjectDelivery, ProjectId, ProjectWakeSettings, ScopeId, ScopeInfo, ServerSettings,
-    Session, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskPr, TaskStageRow,
-    TokenId, TokenInfo, TurnState, UsageId, WakeAttempt, WakeChannel, Workspace,
+    DependUntil, Enrollment, EnrollmentId, GithubHealth, HealthState, Importance, InboxItem,
+    Message, MessageId, Project, ProjectDelivery, ProjectId, ProjectWakeSettings, ScopeId,
+    ScopeInfo, ServerSettings, Session, SessionId, Task, TaskEvent, TaskEventKind, TaskId,
+    TaskLink, TaskPr, TaskStageRow, TokenId, TokenInfo, TurnState, UsageId, WakeAttempt,
+    WakeChannel, Workspace,
 };
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
@@ -861,7 +862,7 @@ pub trait Store: Send + Sync {
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,
-        blocked_by: &[TaskId],
+        blocked_by: &[(TaskId, DependUntil)],
     ) -> StoreResult<TaskInsert>;
     /// Puts a new parent above a running task and adds a subtask beside it, in one transaction
     /// (on Postgres: `MERGE_LOCK` shared, `TASK_LOCK`, then the task's row). Applies only if,

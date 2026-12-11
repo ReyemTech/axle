@@ -457,3 +457,102 @@ async fn a_refused_link_shows_its_reason_in_the_form() {
         assert_eq!(input_value(&page, "#related-task"), task);
     }
 }
+
+#[tokio::test]
+async fn a_dependency_shows_the_stage_it_waits_for_and_the_form_sets_it() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let lib = app.task(&infra, "Publish the lib", None).await;
+    let app_task = app.task(&infra, "Use the lib", None).await;
+    let other = app.task(&infra, "Notes", None).await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let path = format!("/ui/tasks/{}", app_task.id);
+
+    // The form offers each stage, and the default.
+    let page = app.get(&path, Some(&cookie)).await;
+    let sel = Selector::parse("#related-until option").unwrap();
+    let stages: Vec<String> = page
+        .html()
+        .select(&sel)
+        .filter_map(|o| o.value().attr("value").map(str::to_string))
+        .collect();
+    assert_eq!(stages, ["", "merged", "released", "deployed", "done"]);
+
+    // A stage with a link that is not a dependency is refused, with the values kept.
+    let res = app
+        .post_form(
+            &format!("{path}/related"),
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("task", &other.id.to_string()),
+                    ("kind", "relates"),
+                    ("until", "released"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    assert!(
+        select_texts(&res, "#related-error")[0].contains("blocked by or blocking"),
+        "{}",
+        res.body
+    );
+
+    let res = app
+        .post_form(
+            &format!("{path}/related"),
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("task", &lib.id.to_string()),
+                    ("kind", "blocked-by"),
+                    ("until", "released"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    app.state
+        .store
+        .advance_stage(&axle::store::StageMove {
+            task: lib.id,
+            to: axle::domain::DeliveryStage::Merged,
+            implied: vec![],
+            signal_id: None,
+            detail: None,
+            actor: Actor::Human,
+            token: None,
+            now: axle::clock::Clock::now(&*app.clock),
+            unblock: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let page = app.get(&path, Some(&cookie)).await;
+    let short = axle::domain::short_id;
+    assert_eq!(
+        select_texts(&page, "[data-deps=blocked-by] .dep-until"),
+        [format!(
+            "Waits for {} to be released (merged now)",
+            short(lib.id)
+        )]
+    );
+    assert_eq!(
+        select_texts(&page, "[data-deps=blocked-by] .dep-state"),
+        ["waiting"]
+    );
+    let page = app
+        .get(&format!("/ui/tasks/{}", lib.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        select_texts(&page, "[data-deps=blocks] .dep-until"),
+        [format!(
+            "Waits for {} to be released (merged now)",
+            short(lib.id)
+        )]
+    );
+}

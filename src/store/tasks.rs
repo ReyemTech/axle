@@ -3,9 +3,9 @@
 use time::{Duration, OffsetDateTime};
 
 use crate::domain::{
-    Actor, Address, AgentId, BlockDetail, Importance, Message, MessageId, MessageKind, PlanState,
-    Priority, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, TokenId,
-    WaitingOn,
+    Actor, Address, AgentId, BlockDetail, DeliveryStage, DependUntil, Importance, Message,
+    MessageId, MessageKind, PlanState, Priority, ProjectId, SessionId, Task, TaskEvent,
+    TaskEventKind, TaskId, TaskStatus, TokenId, WaitingOn,
 };
 
 use super::completes_into_delivering;
@@ -166,16 +166,20 @@ pub struct TransitionRequest {
 /// `blocked` the stored values are already empty). `blocked_at` is set on entering `blocked`.
 ///
 /// A `WaitingOn::Task(t)` is guarded in the store: the write applies only while `t` exists,
-/// is not `done` / `cancelled`, has no own delivery stage `merged` or later, is not the task itself or one of its ancestors, and does not
-/// (through the tasks it waits on) wait on this task. A guard miss writes nothing.
+/// is not `done` / `cancelled`, does not already meet `until` (its own delivery stage at or
+/// past it), is not the task itself or one of its ancestors, and does not (through the tasks
+/// it waits on) wait on this task. A guard miss writes nothing.
 #[derive(Debug, Clone, Default)]
 pub struct BlockWrite {
     pub reason: Option<String>,
     pub waiting_on: Option<WaitingOn>,
     pub unblock: Option<String>,
+    /// With `waiting_on: Task`: the stage the awaited task must reach (`None`: `merged`).
+    /// Written whenever `waiting_on` is (`waiting_until`), and only then.
+    pub until: Option<DependUntil>,
     /// An update of a block: adds the replaced values (`previous_reason`,
-    /// `previous_waiting_on`, `previous_unblock`), read under the write's lock, to the
-    /// event's payload.
+    /// `previous_waiting_on`, `previous_unblock`, `previous_until`), read under the write's
+    /// lock, to the event's payload.
     pub record_previous: bool,
 }
 
@@ -202,7 +206,13 @@ pub fn block_previous_payload(
         "previous_unblock".into(),
         previous
             .and_then(|b| b.unblock.clone())
-            .map_or(null, Into::into),
+            .map_or(null.clone(), Into::into),
+    );
+    map.insert(
+        "previous_until".into(),
+        previous
+            .and_then(|b| b.until)
+            .map_or(null, |u| u.as_str().into()),
     );
     map.into()
 }
@@ -227,15 +237,20 @@ pub struct Unblocked {
     /// satisfied: it is new work again (the services announce it as a new task). `false`:
     /// a blocked task waiting on another (`waiting_on`).
     pub dependencies: bool,
+    /// What the blocker reached: its furthest own delivery stage, and that stage's release
+    /// detail (capped, see [`ReachedDetail`]).
+    pub reached: ReachedDetail,
 }
 
 /// How a satisfied task got there, in words for a note: `done`, `cancelled` (written "was
-/// cancelled") or `merged` (its own delivery stage reached `merged` or later).
+/// cancelled"), or its own delivery stage (`merged`, `released`, `deployed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reached {
     Done,
     Cancelled,
     Merged,
+    Released,
+    Deployed,
 }
 
 impl Reached {
@@ -244,6 +259,8 @@ impl Reached {
             Reached::Done => "done",
             Reached::Cancelled => "cancelled",
             Reached::Merged => "merged",
+            Reached::Released => "released",
+            Reached::Deployed => "deployed",
         }
     }
 
@@ -252,27 +269,130 @@ impl Reached {
             Reached::Done => "is done",
             Reached::Cancelled => "was cancelled",
             Reached::Merged => "is merged",
+            Reached::Released => "is released",
+            Reached::Deployed => "is deployed",
         }
     }
 
-    /// How `task` is satisfied: its status, else its own stage (`own_merged`), else `None`.
-    pub fn of(task: &Task, own_merged: bool) -> Option<Reached> {
+    /// How `task` is satisfied: its status, else its own furthest stage (`own`) when that is
+    /// `merged` or later, else `None`. Whether a given dependency is satisfied is its
+    /// `until`'s rule (`DependUntil::satisfied`), which the store applies in SQL.
+    pub fn of(task: &Task, own: Option<DeliveryStage>) -> Option<Reached> {
         match task.status {
             TaskStatus::Done => Some(Reached::Done),
             TaskStatus::Cancelled => Some(Reached::Cancelled),
-            _ if own_merged => Some(Reached::Merged),
-            _ => None,
+            _ => match own {
+                Some(DeliveryStage::Merged) => Some(Reached::Merged),
+                Some(DeliveryStage::Released) => Some(Reached::Released),
+                Some(DeliveryStage::Deployed) => Some(Reached::Deployed),
+                Some(DeliveryStage::InPr) | None => None,
+            },
         }
     }
 }
 
+/// The longest release version an unblock note or payload carries.
+pub const REACHED_VERSION_MAX: usize = 64;
+/// The longest release URL an unblock note or payload carries.
+pub const REACHED_URL_MAX: usize = 300;
+
+/// What a satisfied blocker reached, for its dependents' notes and events: its furthest own
+/// stage, the version and URL recorded with that stage (`task_stages.detail`), and its
+/// project's key. The version and URL come from delivery signals, which a CI job or webhook
+/// writes: [`ReachedDetail::new`] caps them and strips control characters and backticks,
+/// and the notes quote them as code, so they read as data. The project key is Axle's own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReachedDetail {
+    pub stage: Option<DeliveryStage>,
+    pub version: Option<String>,
+    pub url: Option<String>,
+    pub project: String,
+}
+
+impl ReachedDetail {
+    /// From the blocker's furthest stage and that stage's stored `detail` JSON. A URL that is
+    /// not `http(s)://` is dropped.
+    pub fn new(
+        stage: Option<DeliveryStage>,
+        detail: Option<&serde_json::Value>,
+        project: String,
+    ) -> Self {
+        let field = |k: &str, max: usize| {
+            detail
+                .and_then(|d| d.get(k))
+                .and_then(serde_json::Value::as_str)
+                .map(|v| clean_signal_text(v, max))
+                .filter(|v| !v.is_empty())
+        };
+        ReachedDetail {
+            stage,
+            version: field("version", REACHED_VERSION_MAX),
+            url: field("url", REACHED_URL_MAX)
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
+            project,
+        }
+    }
+
+    /// The `stage`, `version` and `url` payload fields.
+    fn payload_into(&self, p: &mut serde_json::Value) {
+        p["stage"] = self.stage.map(|s| s.as_str()).into();
+        p["version"] = self.version.clone().into();
+        p["url"] = self.url.clone().into();
+    }
+
+    /// The release words after the reached words: `` as `v3.32.0` (`<url>`)``, when known.
+    fn release_words(&self) -> String {
+        let mut out = String::new();
+        if let Some(v) = &self.version {
+            out.push_str(&format!(" as `{v}`"));
+        }
+        if let Some(u) = &self.url {
+            out.push_str(&format!(" (`{u}`)"));
+        }
+        out
+    }
+
+    /// "is released as `v1` (`url`)", or for a task that is done past `merged`, "is done
+    /// (released as `v1` …)".
+    fn phrase(&self, reached: Reached) -> String {
+        let release = self.release_words();
+        match reached {
+            Reached::Merged | Reached::Released | Reached::Deployed => {
+                format!("{}{release}", reached.words())
+            }
+            Reached::Done | Reached::Cancelled => match self.stage {
+                Some(s) if s >= DeliveryStage::Merged => {
+                    format!("{} (its stage: {}{release})", reached.words(), s.as_str())
+                }
+                _ => reached.words().to_string(),
+            },
+        }
+    }
+}
+
+/// Signal-written text as data: control characters and backticks removed, trimmed, at most
+/// `max` characters.
+fn clean_signal_text(text: &str, max: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && *c != '`')
+        .take(max)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// The system note an unblocked task gets in its thread.
-pub fn unblocked_note(done: &Task, reached: Reached, reopened: bool) -> String {
+pub fn unblocked_note(
+    done: &Task,
+    reached: Reached,
+    detail: &ReachedDetail,
+    reopened: bool,
+) -> String {
     let base = format!(
         "unblocked: \"{}\" ({}) {}",
         done.title,
         done.id,
-        reached.words()
+        detail.phrase(reached)
     );
     if reopened {
         format!(
@@ -291,11 +411,24 @@ pub fn unblocked_records(
     dependent: &Task,
     done: &Task,
     reached: Reached,
+    detail: &ReachedDetail,
     reopened: bool,
     actor: Actor,
     now: OffsetDateTime,
 ) -> (TaskEvent, Message) {
-    let text = unblocked_note(done, reached, reopened);
+    let text = unblocked_note(done, reached, detail, reopened);
+    let mut payload = serde_json::json!({
+        "waiting_task_id": done.id.to_string(),
+        "reached": reached.as_str(),
+        "reopened": reopened,
+        "until": dependent
+            .block
+            .as_ref()
+            .and_then(|b| b.until)
+            .unwrap_or(DependUntil::Merged)
+            .as_str(),
+    });
+    detail.payload_into(&mut payload);
     let event = TaskEvent {
         id: uuid::Uuid::now_v7(),
         task_id: dependent.id,
@@ -303,13 +436,14 @@ pub fn unblocked_records(
         actor,
         kind: TaskEventKind::Unblocked,
         note: Some(text.clone()),
-        payload: Some(serde_json::json!({
-            "waiting_task_id": done.id.to_string(),
-            "reached": reached.as_str(),
-            "reopened": reopened,
-        })),
+        payload: Some(payload),
     };
-    let note = Message {
+    (event, system_note(dependent, text, now))
+}
+
+/// The server-written `unblocked` thread note of `dependent`.
+fn system_note(dependent: &Task, text: String, now: OffsetDateTime) -> Message {
+    Message {
         id: MessageId::new(),
         project_id: Some(dependent.project_id),
         from: Actor::Human,
@@ -322,35 +456,41 @@ pub fn unblocked_records(
         created_at: now,
         kind: MessageKind::System,
         options: Vec::new(),
-    };
-    (event, note)
+    }
 }
 
 /// The note an open task gets when its last unsatisfied blocker (`blocked-by`) is satisfied.
-/// It names the blocker by id only: the note is Axle's own text, and a title is peer-written
-/// (`task_get` shows it, framed).
-pub fn released_note(blocker: &Task, reached: Reached) -> String {
+/// It names the blocker by short id and project key only: the note is Axle's own text, and
+/// a title is peer-written (`task_get` shows it, framed). The release version and URL are
+/// signal-written, capped and quoted (see [`ReachedDetail`]).
+pub fn released_note(blocker: &Task, reached: Reached, detail: &ReachedDetail) -> String {
     format!(
         "unblocked: blocker {} ({}) {}; nothing blocks this task any more, so it is open to \
          claim.",
         crate::domain::short_id(blocker.id),
-        blocker.id,
-        reached.words()
+        detail.project,
+        detail.phrase(reached)
     )
 }
 
-/// The `unblocked` event (payload `blocked_by`, `reached`; the store adds `gating`, the links
-/// the release covers, its dedupe key: see `release_dependents`) and thread note for
-/// `dependent`, an open task whose last blocker `blocker` was just satisfied. The note goes to
-/// the task's thread, so its creator reads it.
+/// The `unblocked` event (payload `blocked_by`, `reached`, `stage`, `version`, `url`; the
+/// store adds `gating`, the links the release covers, its dedupe key: see
+/// `release_dependents`) and thread note for `dependent`, an open task whose last blocker
+/// `blocker` was just satisfied. The note goes to the task's thread, so its creator reads it.
 pub fn released_records(
     dependent: &Task,
     blocker: &Task,
     reached: Reached,
+    detail: &ReachedDetail,
     actor: Actor,
     now: OffsetDateTime,
 ) -> (TaskEvent, Message) {
-    let text = released_note(blocker, reached);
+    let text = released_note(blocker, reached, detail);
+    let mut payload = serde_json::json!({
+        "blocked_by": blocker.id.to_string(),
+        "reached": reached.as_str(),
+    });
+    detail.payload_into(&mut payload);
     let event = TaskEvent {
         id: uuid::Uuid::now_v7(),
         task_id: dependent.id,
@@ -358,26 +498,9 @@ pub fn released_records(
         actor,
         kind: TaskEventKind::Unblocked,
         note: Some(text.clone()),
-        payload: Some(serde_json::json!({
-            "blocked_by": blocker.id.to_string(),
-            "reached": reached.as_str(),
-        })),
+        payload: Some(payload),
     };
-    let note = Message {
-        id: MessageId::new(),
-        project_id: Some(dependent.project_id),
-        from: Actor::Human,
-        to: Address::Task(dependent.id),
-        subject: Some("unblocked".into()),
-        body: text,
-        importance: Importance::Normal,
-        task_id: Some(dependent.id),
-        reply_to: None,
-        created_at: now,
-        kind: MessageKind::System,
-        options: Vec::new(),
-    };
-    (event, note)
+    (event, system_note(dependent, text, now))
 }
 
 /// A request to append participating projects to a task (see `Store::add_task_projects`).
@@ -419,7 +542,7 @@ pub struct InsertParentRequest<'a> {
     pub child_event: &'a TaskEvent,
     /// The subtask's blockers: a `blocked-by` link to each is written with it (validated by
     /// the caller, as for `insert_task`).
-    pub child_blocked_by: &'a [TaskId],
+    pub child_blocked_by: &'a [(TaskId, DependUntil)],
     /// The running task's `moved_under_new_parent` event (`at` is its new `updated_at`).
     pub moved_event: &'a TaskEvent,
     /// The first message of the new parent's thread.

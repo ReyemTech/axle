@@ -217,6 +217,7 @@ async fn cross_scope_reference_refused() {
                 waiting_on: Some(WaitingOn::Task(a_task)),
                 unblock: None,
                 record_previous: false,
+                until: None,
             });
             wait.unblock = None;
             assert!(w.b.transition_task(&wait).await.unwrap().is_none());
@@ -259,6 +260,7 @@ async fn cross_scope_reference_refused() {
                     editor: None,
                     token: None,
                     max_links: 10,
+                    until: &[],
                     cancel: None,
                     event: TaskEvent {
                         id: uuid::Uuid::now_v7(),

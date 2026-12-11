@@ -91,3 +91,14 @@ task's. `related` keeps listing every link, with the new labels.
 
 Board badges, the task page's link form for the new kinds, and showing gated tasks apart in
 the UI.
+
+## Addendum (2026-12-11): dependencies name their stage
+
+"Merged is enough" held inside one project but not across them: a dependent that needs another
+project's published package was freed at the blocker's merge, before the release existed (iac
+waiting on nimbus). [Dependency stages](2026-12-11-dependency-stages-design.md) replaces the
+fixed rule: each `blocked-by` link and each `waiting_on {task}` wait stores an `until`
+(`merged`, `released`, `deployed`, `done`; `NULL` reads as `merged`), the one SQL fragment
+compares stage ranks against it, and a cross-project dependency on a project that publishes
+releases defaults to `released`. Option C becomes the `until = merged` case. The release
+version and URL are carried in the unblock note and event.

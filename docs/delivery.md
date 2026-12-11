@@ -11,6 +11,7 @@ behaves exactly as before.
 - [Link a task to its pull request](#link-a-task-to-its-pull-request)
 - [What happens at `task_complete`](#what-happens-at-task_complete)
 - [Moving a task along](#moving-a-task-along)
+- [Which stage unblocks what](#which-stage-unblocks-what)
 - [Parents](#parents)
 - [Turning stages off](#turning-stages-off)
 - [Released and Deployed: generic signals](#released-and-deployed-generic-signals)
@@ -111,6 +112,28 @@ Moves are forward only. A task whose furthest stage precedes the first enabled s
 project starts at Released and the PR is only open) sits in the first enabled column, reading
 "waiting for Released". You can also force release a delivering task (back to `open`, the PR
 link kept) or cancel it.
+
+## Which stage unblocks what
+
+Every stage move (Advance stage, a merged PR, a release or deploy signal) and every finish
+checks the tasks that depend on the task that moved. A
+[blocked-by link](concepts.md#blocked-by-dependencies) or a block waiting on a task
+(`waiting_on.task`) names the stage it waits for, its `until`:
+
+| `until` | Freed when the blocker… |
+| --- | --- |
+| `merged` | reaches Merged, Released or Deployed, or is done |
+| `released` | reaches Released or Deployed, or is done |
+| `deployed` | reaches Deployed, or is done |
+| `done` | is done |
+
+A cancelled blocker frees every blocked-by link, never a wait. Left out, `until` is
+`released` for a dependency on a task in another project whose Released stage is on and whose
+release source is not `none`, else `merged`. A project without a Released stage never
+releases, so a link waiting for `released` on one of its tasks is freed when that task is
+done. Each dependency is freed once: the stage after the one that freed it moves nothing.
+The unblock note and event carry the stage reached and, for a release, its version and URL
+from the signal (cut to 64 and 300 characters).
 
 ## Parents
 

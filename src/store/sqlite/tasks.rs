@@ -5,8 +5,8 @@ use sqlx::{Row, SqliteConnection};
 use time::{Duration as TimeDuration, OffsetDateTime};
 
 use crate::domain::{
-    Actor, Message, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskStatus,
-    TokenId,
+    Actor, DependUntil, Message, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId,
+    TaskStatus, TokenId,
 };
 use crate::store::{
     AddProjectsRequest, Blocker, ClaimAttempt, ClaimRequest, Claimable, Claimant, Cover,
@@ -373,7 +373,7 @@ impl SqliteStore {
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,
-        blocked_by: &[TaskId],
+        blocked_by: &[(TaskId, DependUntil)],
     ) -> StoreResult<TaskInsert> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
@@ -1098,17 +1098,14 @@ impl SqliteStore {
             serde_json::to_string(&tasks.iter().map(|i| i.to_string()).collect::<Vec<_>>())
                 .expect("strings serialize");
         // The same rule as `UNSATISFIED_SQL` (`blockers_clear!`), for many blocked tasks.
-        sqlx::query(
+        sqlx::query(concat!(
             "SELECT bl.task_id AS blocked, bt.id, bt.title FROM task_links bl
                JOIN tasks bt ON bt.scope_id = ?1 AND bt.id = bl.target_id
               WHERE bl.scope_id = ?1 AND bl.kind = 'blocked-by'
-                AND bl.task_id IN (SELECT value FROM json_each(?2))
-                AND bt.status NOT IN ('done', 'cancelled')
-                AND NOT EXISTS (SELECT 1 FROM task_stages bs
-                                 WHERE bs.scope_id = ?1 AND bs.task_id = bt.id
-                                   AND bs.stage IN ('merged', 'released', 'deployed'))
-              ORDER BY bl.task_id, bt.created_at, bt.id",
-        )
+                AND bl.task_id IN (SELECT value FROM json_each(?2)) AND NOT ",
+            link_satisfied!("bl.until_stage"),
+            " ORDER BY bl.task_id, bt.created_at, bt.id"
+        ))
         .bind(in_scope)
         .bind(listed)
         .fetch_all(&mut *self.db.read().await?)

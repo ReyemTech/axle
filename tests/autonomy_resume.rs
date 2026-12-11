@@ -1089,6 +1089,7 @@ fn probe_request(
             waiting_on: Some(WaitingOn::Human),
             unblock: None,
             record_previous: false,
+            until: None,
         }),
         unblock: None,
         version: Some(t.version),

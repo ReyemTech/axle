@@ -99,6 +99,7 @@ impl Env {
                     reason: Some("waiting".into()),
                     waiting_on: Some(on),
                     unblock: None,
+                    until: None,
                 },
             )
             .await
@@ -134,6 +135,7 @@ store_matrix!(block_detail_is_stored_and_cleared, |store: Arc<
                 reason: Some("  needs the staging DB password\nsecond line ".into()),
                 waiting_on: Some(WaitingOn::External("  ops ticket OPS-12 ".into())),
                 unblock: Some("the password in the vault".into()),
+                until: None,
             },
         )
         .await
@@ -185,6 +187,7 @@ store_matrix!(block_detail_is_stored_and_cleared, |store: Arc<
                     reason: Some("x".into()),
                     waiting_on: None,
                     unblock: Some("u".repeat(501)),
+                    until: None,
                 },
             )
             .await,
@@ -215,6 +218,7 @@ store_matrix!(
                     reason: None,
                     waiting_on: Some(WaitingOn::Human),
                     unblock: Some("paste the token in the thread".into()),
+                    until: None,
                 },
             )
             .await
@@ -337,6 +341,7 @@ store_matrix!(waits_that_could_never_end_are_refused, |store: Arc<
                 waiting_on: Some(WaitingOn::Task(x.id)),
                 unblock: None,
                 record_previous: false,
+                until: None,
             }),
             unblock: None,
             version: None,
@@ -568,6 +573,7 @@ store_matrix!(
                         reason: Some("waiting".into()),
                         waiting_on: Some(WaitingOn::Task(other.id)),
                         unblock: None,
+                        until: None,
                     },
                 )
                 .await

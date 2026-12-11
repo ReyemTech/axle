@@ -462,7 +462,8 @@ Create an open task. Its body becomes the first message of its thread.
 | `from_message` | string | Promote this message to a task; an empty title or body default to the message's. |
 | `requires_plan` | boolean | Require a human-approved plan before work. Left out, the project's `work.require_plan_default` setting decides (off unless the human turned it on), except for a step: a subtask you create under a sanctioned task you hold that is past its plan gate (its plan approved, or no gate) needs no plan of its own. An explicit value always wins. |
 | `priority` | string | How soon this should be worked on: `low`, `normal` (default), `high` or `urgent`. Use this, not a `[P0]`-`[P3]` title prefix. Only the human sets or clears `urgent`: an agent asking for it is refused, see [priority](#priority). |
-| `blocked_by` | string array | Task ids this task is [blocked by](concepts.md#blocked-by-dependencies): it cannot be claimed, offered or announced until each is done, cancelled or merged. The links are written with the task. At most 20; each must exist (else `linked task <id> not found`). |
+| `blocked_by` | string array | Task ids this task is [blocked by](concepts.md#blocked-by-dependencies): it cannot be claimed, offered or announced until each is done, cancelled or at its link's `until` stage. The links are written with the task. At most 20; each must exist (else `linked task <id> not found`). |
+| `blocked_until` | string | The stage every `blocked_by` link waits for: `merged`, `released`, `deployed` or `done`. Left out, each link takes [its default](concepts.md#blocked-by-dependencies): `released` for a blocker in another project that publishes releases, else `merged`. The response's `blocked_until` lists `{id, until}` for each link. |
 
 ```json
 { "title": "Add rate limiting to /login", "body": "Return 429 after 10 failed attempts per minute." }
@@ -633,7 +634,7 @@ title. Each change is a `workspace` event whose
 payload holds the new and previous values.
 
 A blocked task also carries `blocked`: `reason`, `since`, `waiting_on` (`{"human": true}`,
-`{"task": "<id>"}`, `{"external": "<text>"}` or `null`) and `unblock`. The agent-written
+`{"task": "<id>", "until": "<stage>"}`, `{"external": "<text>"}` or `null`) and `unblock`. The agent-written
 texts are framed like a title.
 `related` lists every [link](concepts.md#related-tasks) of the task, whichever task added it:
 `kind` is what the task that added it is to the other (`relates`, `follow-up`, `duplicate`),
@@ -643,9 +644,12 @@ texts are framed like a title.
 "blocked-by"` from both tasks; `direction` says which side this task is on.
 
 `blocked_by` and `blocks` list the task's [blocked-by links](concepts.md#blocked-by-dependencies)
-by direction: `id`, `short_id`, framed `title` and `satisfied`, whether the link's blocker is
-done, cancelled or merged (for `blocked_by` the other task, for `blocks` this one). A task is
-claimable once every `blocked_by` entry is satisfied.
+by direction: `id`, `short_id`, framed `title`, `satisfied` (whether the link's blocker is
+done, cancelled or at the link's stage; for `blocked_by` the blocker is the other task, for
+`blocks` this one), `until` (the stage the link waits for), `blocker_stage` (the blocker's own
+furthest stage, or `null`) and `label`, such as `waits for axl-0d189b87 to be released (now:
+merged)` (in `blocks`, prefixed with the waiting task's short id). A task is claimable once
+every `blocked_by` entry is satisfied.
 
 Errors: `task not found`, `task id "…" is not a valid id`.
 
@@ -685,7 +689,7 @@ Errors:
 - `you are not eligible for this task (harness, host or project)`
 - `task not found`, `the task is done`, `the task is cancelled`
 - `waiting for the human to approve this request` (a work request the human has not approved yet)
-- `blocked by axl-xxxxxxxx, …: it can be claimed once each is done, cancelled or merged (task_get lists them under blocked_by)`
+- `blocked by axl-xxxxxxxx, …: it can be claimed once each is done, cancelled or at the stage its link waits for (task_get lists them under blocked_by, with `until`)`
   (open work, or a lapsed claim, with an unsatisfied [blocker](concepts.md#blocked-by-dependencies);
   read under the claim's lock. Taking back your own held task is not gated. The blockers are
   named by short id only; `task_get` shows their titles, framed.)
@@ -724,12 +728,12 @@ merged) changes no status.
 | `id` | string, required | Task id. |
 | `status` | string | `blocked` (needs `reason`) or `review` (work done, awaiting a check). Owner only. |
 | `reason` | string | Why it is blocked, or a note for review. Only with `status`. |
-| `waiting_on` | object | With `status: blocked`: exactly one of `{"human": true}`, `{"task": "<id>"}` or `{"external": "<text>"}` (at most 500 characters). |
+| `waiting_on` | object | With `status: blocked`: exactly one of `{"human": true}`, `{"task": "<id>"}` or `{"external": "<text>"}` (at most 500 characters). With `task`, `until` names the stage it must reach (`merged`, `released`, `deployed` or `done`; the default as for `related`); with anything else `until` is refused. |
 | `unblock` | string | With `status: blocked`: what would unblock it, at most 500 characters. |
 | `title` | string | New title. Creator or owner. |
 | `body` | string | New body. Creator or owner. |
 | `add_projects` | string array | Projects to add to a top-level task. Creator or owner. Never removed; adding one already listed does nothing. |
-| `related` | array of `{id, kind}` | Links from this task to others. Creator or owner. `kind` is `relates`, `follow-up` (this task follows up the other), `duplicate` (this task duplicates the other: it is cancelled with a note in its thread; refused once it is done), `blocked-by` (this task cannot be claimed until the other is done, cancelled or merged) or `blocks` (the other task is blocked by this one; stored as the other's `blocked-by`). The linked task needs no rights; both tasks show the link. At most 20 links per task; one link per pair, so a new kind replaces the old one. A `blocked-by` / `blocks` link that would close a cycle is refused: ``blocked-by axl-… would make a cycle: it is already blocked by or waits on this one (directly or through other tasks)``; the walk follows both `blocked-by` links and the task a blocked task waits on (`waiting_on`). |
+| `related` | array of `{id, kind}` | Links from this task to others. Creator or owner. `kind` is `relates`, `follow-up` (this task follows up the other), `duplicate` (this task duplicates the other: it is cancelled with a note in its thread; refused once it is done), `blocked-by` (this task cannot be claimed until the other is done, cancelled or at the link's `until` stage) or `blocks` (the other task is blocked by this one; stored as the other's `blocked-by`). Each entry may carry `until` with `blocked-by` / `blocks` only (else ``` `until` goes only with a `blocked-by` or `blocks` link ```): `merged`, `released`, `deployed` or `done`. Left out, an existing link keeps its stage and a new one takes [the default](concepts.md#blocked-by-dependencies); a new stage on an existing link replaces it and gates the task again. The response's `until` lists `{id, until}` for each dependency added. The linked task needs no rights; both tasks show the link. At most 20 links per task; one link per pair, so a new kind replaces the old one. A `blocked-by` / `blocks` link that would close a cycle is refused: ``blocked-by axl-… would make a cycle: it is already blocked by or waits on this one (directly or through other tasks)``; the walk follows both `blocked-by` links and the task a blocked task waits on (`waiting_on`). |
 | `unrelate` | string array | Task ids whose link with this task to remove, whichever task added it. Creator or owner. Removing does not reopen a duplicate. |
 | `parent` | string | Move this top-level task under this parent (id). Creator or owner. See below. |
 | `pr` | string | URL of a pull request you opened. Creator or owner, in any status except `done` and `cancelled`. Each PR reported is added to the task's stack (until the task is merged); the response's `pr_stack` says where it landed, such as `PR #13 is 2 of 2 of this task`. Report every PR you open for the task: Axle follows each one (CI, reviews, conflicts) and completes the task only once all of them are clean or merged. See [delivery](delivery.md#pr-stacks). |
@@ -756,17 +760,19 @@ then reads `…, edited by <agent>]` when someone other than the creator changed
 outside Axle. `status: blocked` on a task you already hold blocked updates it instead: pass
 any of `reason`, `waiting_on` and `unblock` (the rest are kept) and the history records
 `block_updated` with the previous values. A task can't wait on itself, on its own parent or
-ancestor, on a done or cancelled task, on a task whose own pull request has already merged
-(`axl-… has already merged; nothing to wait for`: the wait would be over before it began),
+ancestor, on a done or cancelled task, on a task already at the wait's `until` stage
+(`axl-… is already released or further; nothing to wait for …`: the wait would be over before
+it began; wait for a later stage instead),
 or on a task that already waits on it or is blocked by it (directly or through others,
 following both waits and `blocked-by` links).
 
 **Automatic unblock.** When a task is done (by `task_complete`, or later through delivery: its
 last stage, **Mark done**, stages turned off, or its last delivering child finishing), or its
-own pull request is merged (its delivery stage reaches `merged` or later, even before it is
-done), every blocked task waiting on it leaves
+own delivery stage reaches a waiting task's `until` (`merged` by default; even before it is
+done), every blocked task waiting on it for that stage leaves
 `blocked` with a system note in its thread (`unblocked: "<title>" (<id>) is done`, or `… is
-merged`) and an `unblocked` event (payload `waiting_task_id`, `reached`, `reopened`): back to `claimed` with a fresh lease when its owner's session is live,
+released as `v1.2.0` (`<url>`)`) and an `unblocked` event (payload `waiting_task_id`,
+`reached`, `reopened`, `until`, `stage`, `version`, `url`): back to `claimed` with a fresh lease when its owner's session is live,
 else back to `open` with no owner, as if released. A cancelled task unblocks nothing; its
 waiters stay blocked until their owner re-points or releases them.
 
@@ -894,7 +900,8 @@ no trailing `/` or `.`, no `..` or `//`),
 `` `reason` goes with `status`; pass `status: blocked` or `status: review` ``,
 `` `waiting_on` and `unblock` go with `status: blocked` ``,
 `` `waiting_on` takes exactly one of … ``, `a task cannot wait on itself`,
-`cannot wait on a <done|cancelled> task: …`, `axl-… has already merged; nothing to wait for`, `a subtask cannot wait on its own parent or
+`cannot wait on a <done|cancelled> task: …`, `axl-… is already <stage> or further; nothing to wait for …`,
+`` `waiting_on.until` goes only with `waiting_on.task` … ``, `` `until` goes only with a `blocked-by` or `blocks` link … ``, `a subtask cannot wait on its own parent or
 ancestor: …`, `waiting on task <id> would make a cycle: …`,
 `the task to wait on does not exist`,
 `not the owner of this task`, `cannot move a <from> task to <to>`,

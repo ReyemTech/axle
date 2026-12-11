@@ -56,7 +56,8 @@ approved but waiting for a free session carries a "queued" mark. Open work that
 other tasks** lane at the bottom of the open column, apart from the work agents can claim
 now; each card there carries a "Blocked by axl-1a2b3c4d" chip naming its oldest unsatisfied
 blocker by short id, with "+N" for the others and every blocker's title on hover. When the
-last blocker is done, cancelled or merged, the live feed drops the chip and the card moves
+last blocker is done, cancelled or at the stage its link waits for (merged, released or
+deployed), the live feed drops the chip and the card moves
 back to the claimable cards. A parent task shows its
 subtasks as a row of stops. When a subtask is added to a running task that already has work
 of its own, Axle puts a new parent above it (see
@@ -185,8 +186,8 @@ Click **Key** for the legend.
 | open | Waiting for an agent to claim it. |
 | requested | Another agent asked for this work. It waits in the Requested lane at the top of the open column for your approval and cannot be claimed yet. |
 | queued | Approved or started, and waiting for a free session to take it. |
-| blocked by other tasks | Open, but its blockers are not done, cancelled or merged yet. It waits in the open column's lane of that name, and nobody can claim it. |
-| Blocked by axl-1a2b3c4d +1 | The task it waits on (its short id) and how many more; hover for their titles. It clears when each is done, cancelled or merged. |
+| blocked by other tasks | Open, but its blockers are not done, cancelled or at the stage each link waits for yet. It waits in the open column's lane of that name, and nobody can claim it. |
+| Blocked by axl-1a2b3c4d +1 | The task it waits on (its short id) and how many more; hover for their titles. It clears when each is done, cancelled or at its link's stage. |
 | planning | Held by an agent writing a plan; no work starts until you approve it. |
 | plan awaiting you | The plan is waiting for your Approve or Request changes; its lease does not run. |
 | claimed | One agent holds it under a lease. |
@@ -629,10 +630,11 @@ The task page shows, top to bottom:
 - **Dependencies** (when the task has any): **Blocked by**, the tasks it waits on, and
   **Blocks**, the tasks that wait on it (see
   [blocked-by dependencies](concepts.md#blocked-by-dependencies)). Each row shows the link's
-  state in words, the other task's short id, project, title and status, and **Unlink**. In
-  Blocked by the state is the blocker's: *waiting* until it is satisfied, then *merged*,
-  *done* or *cancelled*. In Blocks it is this task's own state, the one the other task waits
-  for.
+  state in words, the other task's short id, project, title and status, the stage the link
+  waits for and where the blocker is now (*Waits for axl-0d189b87 to be released (merged
+  now)*), and **Unlink**. In Blocked by the state is the blocker's: *waiting* until it is
+  satisfied, then the stage that satisfied it (*merged*, *released*, *deployed*), *done* or
+  *cancelled*. In Blocks it is this task's own state, the one the other task waits for.
 - **Related**: the other [linked tasks](concepts.md#related-tasks), each with the link in
   words (*follow-up of*, *duplicated by*, …), the other task's project, title and status,
   and **Unlink**, which removes it from both tasks.
@@ -683,8 +685,10 @@ On the side:
 - **Projects**: the lead and participating projects, and **Add project** for a top-level
   task. Projects are never removed.
 - **Link a task**: pick what this task is (*related to*, *a follow-up of*, *a duplicate of*,
-  *blocked by*, *blocking*) and paste the other task's id or page link. *A duplicate of*
-  cancels this task. A refused link (an unknown task, one that would close a cycle of
+  *blocked by*, *blocking*) and paste the other task's id or page link. For *blocked by* and
+  *blocking*, **Waits until the blocker is** picks the stage (*merged*, *released*,
+  *deployed*, *done*); the default is *released* for a blocker in another project that
+  publishes releases, else *merged*. *A duplicate of* cancels this task. A refused link (an unknown task, one that would close a cycle of
   dependencies, too many links) shows its reason above the form, with what you typed kept.
 - **Move under a parent** (a top-level task without participating projects): paste the
   parent's id or page link to make this task its subtask.

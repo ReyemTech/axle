@@ -3,13 +3,15 @@
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use crate::domain::{LinkKind, TaskId, TaskLink, TaskStatus};
+use crate::domain::{DependUntil, LinkKind, TaskId, TaskLink, TaskStatus};
 use crate::store::{
-    BLOCKER_DEPTH, RelateRequest, Related, StoreError, StoreResult, related_payload,
+    BLOCKER_DEPTH, RelateRequest, Related, StoreError, StoreResult, related_payload, until_for,
 };
 
 use super::PostgresStore;
-use super::common::{begin, insert_event, parse_text, task_from, task_lock, transition_in};
+use super::common::{
+    begin, insert_event, parse_text, task_from, task_lock, transition_in, until_of,
+};
 
 /// Whether `blocker` depends on `task`, directly or through other tasks, at most
 /// `BLOCKER_DEPTH` deep: following `blocked-by` links and the `waiting_on` task of blocked
@@ -97,6 +99,7 @@ impl PostgresStore {
             }
         }
         let mut added = Vec::new();
+        let mut previous_until = Vec::new();
         for (target, asked) in req.add {
             let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM tasks WHERE id = $1")
                 .bind(target.as_uuid())
@@ -114,17 +117,31 @@ impl PostgresStore {
             } else {
                 (req.task, *target)
             };
-            let same: Option<i32> = sqlx::query_scalar(
-                "SELECT 1 FROM task_links WHERE task_id = $1 AND target_id = $2 AND kind = $3",
+            let until = (kind == LinkKind::BlockedBy).then(|| until_for(req.until, *target));
+            // The pair's link of this kind and direction, and its `until` (`NULL`: merged).
+            let same: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT until_stage FROM task_links WHERE task_id = $1 AND target_id = $2
+                 AND kind = $3",
             )
             .bind(from.as_uuid())
             .bind(to.as_uuid())
             .bind(kind.as_str())
             .fetch_optional(&mut *tx)
             .await?;
-            if same.is_some() {
-                continue;
-            }
+            let replaced = match same {
+                Some(stored) => {
+                    let stored = stored
+                        .as_deref()
+                        .map(parse_text::<DependUntil>)
+                        .transpose()?
+                        .unwrap_or(DependUntil::Merged);
+                    match until {
+                        Some(u) if u != stored => Some(stored),
+                        _ => continue,
+                    }
+                }
+                None => None,
+            };
             if reversed {
                 // The blocked task's row, so a claim of it in flight either commits first or
                 // sees this link (its guard reads it after taking the same row lock). Under
@@ -145,20 +162,25 @@ impl PostgresStore {
                 .execute(&mut *tx)
                 .await?;
             sqlx::query(
-                "INSERT INTO task_links (task_id, target_id, kind, created_at)
-                 VALUES ($1, $2, $3, $4)",
+                "INSERT INTO task_links (task_id, target_id, kind, created_at, until_stage)
+                 VALUES ($1, $2, $3, $4, $5)",
             )
             .bind(from.as_uuid())
             .bind(to.as_uuid())
             .bind(kind.as_str())
             .bind(req.event.at)
+            .bind(until.map(|u| u.as_str()))
             .execute(&mut *tx)
             .await?;
+            if let Some(p) = replaced {
+                previous_until.push((*target, p));
+            }
             added.push(TaskLink {
                 task_id: from,
                 target_id: to,
                 kind,
                 created_at: req.event.at,
+                until,
             });
         }
         if added.is_empty() && removed.is_empty() && req.cancel.is_none() {
@@ -166,6 +188,7 @@ impl PostgresStore {
             return Ok(Related::Applied {
                 task,
                 added,
+                previous_until,
                 removed,
                 cancelled: None,
             });
@@ -196,7 +219,7 @@ impl PostgresStore {
             .map_err(StoreError::from)
             .and_then(|row| task_from(&row))?;
             let mut event = req.event.clone();
-            event.payload = Some(related_payload(req.task, &added, &removed));
+            event.payload = Some(related_payload(req.task, &added, &removed, &previous_until));
             insert_event(&mut tx, &event, req.token).await?;
         }
         let cancelled = match &req.cancel {
@@ -213,6 +236,7 @@ impl PostgresStore {
         Ok(Related::Applied {
             task,
             added,
+            previous_until,
             removed,
             cancelled,
         })
@@ -220,7 +244,7 @@ impl PostgresStore {
 
     pub(super) async fn task_links(&self, task: TaskId) -> StoreResult<Vec<TaskLink>> {
         sqlx::query(
-            "SELECT task_id, target_id, kind, created_at FROM task_links
+            "SELECT task_id, target_id, kind, created_at, until_stage FROM task_links
              WHERE task_id = $1 OR target_id = $1 ORDER BY created_at, task_id, target_id",
         )
         .bind(task.as_uuid())
@@ -233,6 +257,7 @@ impl PostgresStore {
                 target_id: row.try_get::<Uuid, _>("target_id")?.into(),
                 kind: parse_text(row.try_get("kind")?)?,
                 created_at: row.try_get("created_at")?,
+                until: until_of(row, "kind", "until_stage")?,
             })
         })
         .collect()

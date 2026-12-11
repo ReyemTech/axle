@@ -4405,3 +4405,97 @@ async fn revoking_from_another_store_handle_refuses_the_next_mcp_call() {
         "the very next call is refused"
     );
 }
+
+store_matrix!(
+    dependency_until_via_mcp,
+    |store: Arc<dyn Store>| async move {
+        let server = start(store).await;
+        let creator = server.agent("mac", "claude-code").await;
+        let a = ok(&creator, "task_create", json!({"title": "Lib", "body": ""})).await;
+        let a = a["id"].as_str().unwrap().to_string();
+        let a_id: TaskId = a.parse().unwrap();
+
+        // `blocked_until` round-trips, and the response says what each link waits for.
+        let b = ok(
+            &creator,
+            "task_create",
+            json!({"title": "App", "body": "", "blocked_by": [a], "blocked_until": "released"}),
+        )
+        .await;
+        assert_eq!(
+            b["blocked_until"],
+            json!([{"id": short_id(a_id), "until": "released"}]),
+            "{b}"
+        );
+        let b = b["id"].as_str().unwrap().to_string();
+        let detail = ok(&creator, "task_get", json!({"id": b})).await;
+        let dep = &detail["blocked_by"][0];
+        assert_eq!(dep["until"], "released", "{detail}");
+        assert_eq!(dep["blocker_stage"], Value::Null, "{detail}");
+        assert_eq!(
+            dep["label"],
+            format!(
+                "waits for {} to be released (now: not merged)",
+                short_id(a_id)
+            )
+        );
+        let detail = ok(&creator, "task_get", json!({"id": a})).await;
+        assert_eq!(detail["blocks"][0]["until"], "released", "{detail}");
+
+        // A link's `until` changes through `related`, and the response says so.
+        let v = ok(
+            &creator,
+            "task_update",
+            json!({"id": b, "related": [{"id": a, "kind": "blocked-by", "until": "done"}]}),
+        )
+        .await;
+        assert_eq!(
+            v["until"],
+            json!([{"id": short_id(a_id), "until": "done"}]),
+            "{v}"
+        );
+        let detail = ok(&creator, "task_get", json!({"id": b})).await;
+        assert_eq!(detail["blocked_by"][0]["until"], "done", "{detail}");
+
+        // `until` with a link that is not a dependency is refused, before anything is written.
+        let c = ok(&creator, "task_create", json!({"title": "Doc", "body": ""})).await;
+        let c = c["id"].as_str().unwrap().to_string();
+        let (is_error, text) = call(
+            &creator,
+            "task_update",
+            json!({"id": b, "related": [{"id": c, "kind": "relates", "until": "merged"}]}),
+        )
+        .await;
+        assert!(
+            is_error && text.contains("`until` goes only with"),
+            "{text}"
+        );
+        let detail = ok(&creator, "task_get", json!({"id": b})).await;
+        assert_eq!(detail["related"].as_array().unwrap().len(), 1, "{detail}");
+
+        // `waiting_on.until` round-trips; with anything but a task it is refused.
+        ok(&creator, "task_claim", json!({"id": c})).await;
+        let (is_error, text) = call(
+            &creator,
+            "task_update",
+            json!({"id": c, "status": "blocked", "reason": "x",
+               "waiting_on": {"human": true, "until": "merged"}}),
+        )
+        .await;
+        assert!(is_error && text.contains("`waiting_on.until`"), "{text}");
+        let v = ok(
+            &creator,
+            "task_update",
+            json!({"id": c, "status": "blocked", "reason": "needs the lib",
+               "waiting_on": {"task": a, "until": "deployed"}}),
+        )
+        .await;
+        assert_eq!(v["status"], "blocked", "{v}");
+        let detail = ok(&creator, "task_get", json!({"id": c})).await;
+        assert_eq!(
+            detail["task"]["blocked"]["waiting_on"],
+            json!({"task": a, "until": "deployed"}),
+            "{detail}"
+        );
+    }
+);

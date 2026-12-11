@@ -183,6 +183,7 @@ async fn seed() -> (Board, common::TempDb) {
                     reason: Some("needs a decision".into()),
                     waiting_on: Some(WaitingOn::Human),
                     unblock: Some("pick one".into()),
+                    until: None,
                 },
             )
             .await

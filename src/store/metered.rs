@@ -649,7 +649,7 @@ impl Store for MeteredStore {
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,
-        blocked_by: &[TaskId],
+        blocked_by: &[(TaskId, DependUntil)],
     ) -> StoreResult<TaskInsert> {
         self.timed(
             "insert_task",

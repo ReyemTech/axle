@@ -1,6 +1,8 @@
 //! Related links between tasks: the request, its outcome and its event payload.
 
-use crate::domain::{AgentId, LinkKind, SessionId, Task, TaskEvent, TaskId, TaskLink, TokenId};
+use crate::domain::{
+    AgentId, DependUntil, LinkKind, SessionId, Task, TaskEvent, TaskId, TaskLink, TokenId,
+};
 
 use super::{TransitionRequest, Transitioned};
 
@@ -12,6 +14,11 @@ pub struct RelateRequest<'a> {
     /// A `Blocks` kind is written reversed, as the target's `BlockedBy` link (see
     /// `LinkKind::stored`).
     pub add: &'a [(TaskId, LinkKind)],
+    /// The stage each `blocked-by` / `blocks` addition waits for, by target (resolved by the
+    /// caller); a target missing here waits for `merged`. Re-adding a `blocked-by` link with
+    /// another `until` replaces it: the link is written again (a new `created_at`), so a
+    /// release that covered the old link no longer covers it (see `release_dependents`).
+    pub until: &'a [(TaskId, DependUntil)],
     /// Tasks whose link with `task` (either way) is removed.
     pub remove: &'a [TaskId],
     /// `None`: the human; else the agent (allowed as creator) and its session (as holder).
@@ -47,6 +54,9 @@ pub enum Related {
         task: Task,
         /// The links written (empty when every addition was already there).
         added: Vec<TaskLink>,
+        /// For each added `blocked-by` link that replaced one of the same pair and direction
+        /// with another `until`: the other task and the replaced `until`.
+        previous_until: Vec<(TaskId, DependUntil)>,
         /// The tasks whose link was removed.
         removed: Vec<TaskId>,
         /// The duplicate's cancellation, when `cancel` applied.
@@ -69,9 +79,23 @@ pub struct Blocker {
     pub title: String,
 }
 
+/// The `until` an addition to `target` waits for, from a request's `until` list.
+pub fn until_for(until: &[(TaskId, DependUntil)], target: TaskId) -> DependUntil {
+    until
+        .iter()
+        .find(|(t, _)| *t == target)
+        .map_or(DependUntil::Merged, |(_, u)| *u)
+}
+
 /// The event payload for changed links of `task`, each as seen from it: the other task and
-/// the kind (`blocks` for a `blocked-by` link written from the other task).
-pub fn related_payload(task: TaskId, added: &[TaskLink], removed: &[TaskId]) -> serde_json::Value {
+/// the kind (`blocks` for a `blocked-by` link written from the other task), plus `until` for
+/// a `blocked-by` link and `previous_until` when it replaced the pair's link with another.
+pub fn related_payload(
+    task: TaskId,
+    added: &[TaskLink],
+    removed: &[TaskId],
+    previous_until: &[(TaskId, DependUntil)],
+) -> serde_json::Value {
     serde_json::json!({
         "added": added
             .iter()
@@ -81,7 +105,16 @@ pub fn related_payload(task: TaskId, added: &[TaskLink], removed: &[TaskId]) -> 
                 } else {
                     l.kind
                 };
-                serde_json::json!({ "id": l.other(task).to_string(), "kind": kind.as_str() })
+                let other = l.other(task);
+                let mut entry =
+                    serde_json::json!({ "id": other.to_string(), "kind": kind.as_str() });
+                if let Some(u) = l.until {
+                    entry["until"] = u.as_str().into();
+                }
+                if let Some((_, p)) = previous_until.iter().find(|(t, _)| *t == other) {
+                    entry["previous_until"] = p.as_str().into();
+                }
+                entry
             })
             .collect::<Vec<_>>(),
         "removed": removed.iter().map(|t| t.to_string()).collect::<Vec<_>>(),

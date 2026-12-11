@@ -730,6 +730,7 @@ impl Env {
                     reason: Some("needs the other one".into()),
                     waiting_on: Some(WaitingOn::Task(target)),
                     unblock: None,
+                    until: None,
                 },
             )
             .await

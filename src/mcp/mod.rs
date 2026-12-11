@@ -31,8 +31,8 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::domain::{
-    Actor, Address, AgentId, BlockDetail, Message, MessageKind, Project, ProjectId, SessionId,
-    Task, TaskEventKind, TaskId, TokenId, WaitingOn,
+    Actor, Address, AgentId, BlockDetail, DependUntil, Message, MessageKind, Project, ProjectId,
+    SessionId, Task, TaskEventKind, TaskId, TokenId, WaitingOn,
 };
 use crate::http::{AppState, AuthToken};
 use crate::service::delivery::DeliveryError;
@@ -735,6 +735,11 @@ impl<'a> Labels<'a> {
         let waiting_on = match &b.waiting_on {
             Some(WaitingOn::External(text)) => {
                 json!({ "external": self.wrap(author, Some(t.project_id), text).await? })
+            }
+            Some(w @ WaitingOn::Task(_)) => {
+                let mut v = w.to_json();
+                v["until"] = json!(b.until.unwrap_or(DependUntil::Merged).as_str());
+                v
             }
             Some(w) => w.to_json(),
             None => Value::Null,

@@ -2784,6 +2784,7 @@ store_matrix!(auto_parent_closing_unblocks_waiters, |store: Arc<
                 reason: Some("needs the api".into()),
                 waiting_on: Some(WaitingOn::Task(p)),
                 unblock: None,
+                until: None,
             },
         )
         .await
@@ -2837,6 +2838,7 @@ store_matrix!(
                     reason: Some("needs the api".into()),
                     waiting_on: Some(WaitingOn::Task(p)),
                     unblock: None,
+                    until: None,
                 },
             )
             .await
@@ -3677,6 +3679,7 @@ store_matrix!(human_mark_done_unblocks_dependents, |store: Arc<
                 reason: Some("needs the api".into()),
                 waiting_on: Some(WaitingOn::Task(p.id)),
                 unblock: None,
+                until: None,
             },
         )
         .await

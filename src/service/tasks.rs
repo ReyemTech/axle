@@ -12,10 +12,10 @@ use crate::clock::Clock;
 use crate::config::ServerConfig;
 use crate::delivery::links::{PrUrl, parse_pr_url};
 use crate::domain::{
-    Actor, Address, AgentId, DeliveryStage, Eligibility, Importance, LinkKind, Message, MessageId,
-    MessageKind, PlanState, PrLinkedBy, PrState, Priority, ProjectId, RequestState, SessionId,
-    Task, TaskEvent, TaskEventKind, TaskId, TaskLink, TaskStatus, TokenId, WaitingOn, WakeTrigger,
-    Workspace, short_id,
+    Actor, Address, AgentId, DeliveryStage, DependUntil, Eligibility, Importance, LinkKind,
+    Message, MessageId, MessageKind, PlanState, PrLinkedBy, PrState, Priority, ProjectId,
+    ReleaseSource, RequestState, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskLink,
+    TaskStatus, TokenId, WaitingOn, WakeTrigger, Workspace, short_id,
 };
 use crate::events::{Event, EventBus};
 use crate::service::announce::Notifier;
@@ -164,6 +164,9 @@ pub struct BlockInput {
     pub waiting_on: Option<WaitingOn>,
     /// What would unblock it (at most `UNBLOCK_MAX` characters).
     pub unblock: Option<String>,
+    /// With `waiting_on: Task`: the stage the awaited task must reach. `None` resolves the
+    /// default (see `TaskService::default_until`); refused with any other `waiting_on`.
+    pub until: Option<DependUntil>,
 }
 
 /// Who is calling a task operation that agents and the human may both perform.
@@ -210,9 +213,13 @@ pub struct NewTask {
     /// parent's. Only the human may ask for `urgent`.
     pub priority: Option<Priority>,
     /// Tasks this one is blocked by: a `blocked-by` link to each is written with the task, so
-    /// it is never claimable before they are satisfied (done, cancelled or merged). Validated
-    /// like `related`: existing tasks, at most `MAX_LINKS`; a repeated id counts once.
+    /// it is never claimable before they are satisfied (done, cancelled, or at the link's
+    /// `until` stage). Validated like `related`: existing tasks, at most `MAX_LINKS`; a
+    /// repeated id counts once.
     pub blocked_by: Vec<TaskId>,
+    /// The stage every `blocked_by` link waits for. `None` resolves each link's default
+    /// (`TaskService::default_until`), stored resolved.
+    pub blocked_until: Option<DependUntil>,
 }
 
 /// A work request: a task another agent asks for in `project_id` (see `TaskService::request`).
@@ -440,12 +447,33 @@ impl RelatedTask {
     }
 }
 
-/// One `blocked-by` link as `task_get` shows it: the task at the other end and whether the
-/// link's blocker is satisfied (done, cancelled, or its own stage `merged` or later).
+/// One `blocked-by` link as `task_get` shows it: the task at the other end, whether the
+/// link's blocker is satisfied (done, cancelled, or its own stage at or past `until`), the
+/// stage the link waits for and the blocker's own furthest stage now.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dependency {
     pub other: Task,
     pub satisfied: bool,
+    pub until: DependUntil,
+    /// The blocker's own furthest delivery stage (`None`: none yet).
+    pub blocker_stage: Option<DeliveryStage>,
+}
+
+impl Dependency {
+    /// "waits for axl-0d189b87 to be released (now: merged)", from the blocked task's side;
+    /// `blocker` is the blocking task (this link's `other` for `blocked_by`, the task itself
+    /// for `blocks`).
+    pub fn label(&self, blocker: &Task) -> String {
+        let now = match blocker.status {
+            TaskStatus::Done | TaskStatus::Cancelled => blocker.status.as_str(),
+            _ => self.blocker_stage.map_or("not merged", |s| s.as_str()),
+        };
+        format!(
+            "waits for {} to be {} (now: {now})",
+            short_id(blocker.id),
+            self.until.words()
+        )
+    }
 }
 
 /// A task's `blocked-by` links in both directions (see `TaskService::dependencies`).
@@ -491,10 +519,20 @@ pub enum TaskError {
     WaitTargetNotFound,
     #[error("cannot wait on a {0} task: it will never unblock this one")]
     WaitOnClosed(TaskStatus),
-    /// The awaited task's own delivery stage is already `merged` or later: what the wait
-    /// would wait for has happened.
-    #[error("{} has already merged; nothing to wait for", short_id(*.0))]
-    WaitOnMerged(TaskId),
+    /// The awaited task already meets the wait's `until` (its own delivery stage is at or
+    /// past it): what the wait would wait for has happened.
+    #[error(
+        "{} is already {} or further; nothing to wait for (wait for a later stage with `until`)",
+        short_id(*.0),
+        .1
+    )]
+    WaitAlreadySatisfied(TaskId, DependUntil),
+    /// `until` was given for something that is not a dependency on a task.
+    #[error(
+        "`until` applies only to a task dependency: `waiting_on.task`, or a `blocked-by` / \
+         `blocks` link"
+    )]
+    UntilWithoutDependency,
     #[error(
         "a subtask cannot wait on its own parent or ancestor: the parent finishes after its \
          subtasks, so neither would ever move"
@@ -630,8 +668,8 @@ fn link_cap(e: StoreError) -> TaskError {
 /// `blocked by axl-…, axl-…`: why a claim was refused.
 fn blocked_words(by: &[String]) -> String {
     format!(
-        "blocked by {}: it can be claimed once each is done, cancelled or merged (task_get \
-         lists them under blocked_by)",
+        "blocked by {}: it can be claimed once each is done, cancelled or at the stage its link \
+         waits for (task_get lists them under blocked_by, with `until`)",
         by.join(", ")
     )
 }
@@ -679,11 +717,30 @@ pub struct MoveContext {
 /// the removals and the duplicate targets, refusing self-links, more than `MAX_LINKS`
 /// additions and more than one duplicate target.
 #[allow(clippy::type_complexity)]
+/// Refuses an `until` for a target that is not a `blocked-by` / `blocks` addition.
+fn check_until(
+    adds: &[(TaskId, LinkKind)],
+    until: &[(TaskId, DependUntil)],
+) -> Result<(), TaskError> {
+    for (target, _) in until {
+        let dependency = adds
+            .iter()
+            .any(|(t, k)| t == target && k.stored().0 == LinkKind::BlockedBy);
+        if !dependency {
+            return Err(TaskError::UntilWithoutDependency);
+        }
+    }
+    Ok(())
+}
+
+/// `normalize_links`' additions, removals and duplicate targets.
+type NormalizedLinks = (Vec<(TaskId, LinkKind)>, Vec<TaskId>, Vec<TaskId>);
+
 fn normalize_links(
     id: TaskId,
     add: &[(TaskId, LinkKind)],
     remove: &[TaskId],
-) -> Result<(Vec<(TaskId, LinkKind)>, Vec<TaskId>, Vec<TaskId>), TaskError> {
+) -> Result<NormalizedLinks, TaskError> {
     let mut adds: Vec<(TaskId, LinkKind)> = Vec::with_capacity(add.len());
     for (target, kind) in add {
         if *target == id {
@@ -1132,6 +1189,9 @@ impl TaskService {
             }
         }
         new.blocked_by = blockers;
+        let blocked = self
+            .resolve_blockers(new.project_id, &new.blocked_by, new.blocked_until)
+            .await?;
         // The plan gate the caller asked for, else the project's default. A step subtask its
         // parent's holder creates under the covering rule needs no plan of its own (decided
         // below, once the parent is read); this is the value it falls back to when the store
@@ -1260,7 +1320,7 @@ impl TaskService {
                         by.token(),
                         &event,
                         &first,
-                        &new.blocked_by,
+                        &blocked,
                     )
                     .await
                     .map_err(link_cap)?
@@ -1315,6 +1375,7 @@ impl TaskService {
                             .insert_above(
                                 by,
                                 &new,
+                                &blocked,
                                 &running,
                                 Above {
                                     lease_ttl,
@@ -1484,6 +1545,7 @@ impl TaskService {
         &self,
         by: Caller<'_>,
         new: &NewTask,
+        blocked: &[(TaskId, DependUntil)],
         running: &Task,
         how: Above,
     ) -> Result<Option<Created>, TaskError> {
@@ -1608,7 +1670,7 @@ impl TaskService {
             parent_event: &parent_event,
             parent_claimed: &parent_claimed,
             child_event: &child_event,
-            child_blocked_by: &new.blocked_by,
+            child_blocked_by: blocked,
             moved_event: &moved_event,
             parent_first: &parent_first,
             child_first: &child_first,
@@ -2112,10 +2174,28 @@ impl TaskService {
             }
             other => other,
         };
-        if let Some(target) = waiting_on.as_ref().and_then(WaitingOn::task) {
-            self.check_wait(id, target).await?;
+        let wait_target = waiting_on.as_ref().and_then(WaitingOn::task);
+        if input.until.is_some() && wait_target.is_none() {
+            return Err(TaskError::UntilWithoutDependency);
         }
         let current = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        let until = match wait_target {
+            Some(target) => Some(match input.until {
+                Some(u) => u,
+                None => {
+                    let blocker = self
+                        .store
+                        .get_task(target)
+                        .await?
+                        .ok_or(TaskError::WaitTargetNotFound)?;
+                    self.default_until(current.project_id, &blocker).await?
+                }
+            }),
+            None => None,
+        };
+        if let (Some(target), Some(u)) = (wait_target, until) {
+            self.check_wait(id, target, u).await?;
+        }
         let updating = current.status == TaskStatus::Blocked;
         if !updating && reason.is_none() {
             return Err(TaskError::ReasonRequired);
@@ -2126,6 +2206,9 @@ impl TaskService {
         let mut detail = serde_json::Map::new();
         if let Some(w) = &waiting_on {
             detail.insert("waiting_on".into(), w.to_json());
+        }
+        if let Some(u) = until {
+            detail.insert("until".into(), u.as_str().into());
         }
         if let Some(u) = &unblock {
             detail.insert("unblock".into(), u.clone().into());
@@ -2159,6 +2242,7 @@ impl TaskService {
                         reason,
                         waiting_on: waiting_on.clone(),
                         unblock,
+                        until,
                         record_previous: updating,
                     }),
                     ..Guarded::new(kind)
@@ -2170,8 +2254,8 @@ impl TaskService {
             // The store's guard also misses when the awaited task closed or a wait cycle
             // appeared after the check above: say which.
             Err(e) => {
-                if let Some(target) = waiting_on.as_ref().and_then(WaitingOn::task) {
-                    self.check_wait(id, target).await?;
+                if let (Some(target), Some(u)) = (wait_target, until) {
+                    self.check_wait(id, target, u).await?;
                 }
                 Err(e)
             }
@@ -2179,8 +2263,69 @@ impl TaskService {
         }
     }
 
-    /// Why `task` may not wait on `target`, if it may not (the store enforces the same rule).
-    async fn check_wait(&self, task: TaskId, target: TaskId) -> Result<(), TaskError> {
+    /// The stage a new dependency of a task in `dependent` on `blocker` waits for when the
+    /// caller names none: `released` when the dependency crosses projects and the blocker's
+    /// project ships releases Axle can see (its `released` stage is enabled and its release
+    /// source is not `none`), else `merged`. Stored resolved, so a later settings change does
+    /// not move an existing dependency.
+    pub async fn default_until(
+        &self,
+        dependent: ProjectId,
+        blocker: &Task,
+    ) -> Result<DependUntil, TaskError> {
+        let blocker_project = self.live_project(blocker.project_id).await?;
+        if blocker_project == self.live_project(dependent).await? {
+            return Ok(DependUntil::Merged);
+        }
+        let releases = self
+            .store
+            .get_project_delivery(blocker_project)
+            .await?
+            .is_some_and(|d| {
+                d.stages.contains(&DeliveryStage::Released)
+                    && d.release_source != ReleaseSource::None
+            });
+        Ok(if releases {
+            DependUntil::Released
+        } else {
+            DependUntil::Merged
+        })
+    }
+
+    /// Each of `blockers` with the stage a new task in `project` waits for: `explicit`, else
+    /// its default (`default_until`).
+    async fn resolve_blockers(
+        &self,
+        project: ProjectId,
+        blockers: &[TaskId],
+        explicit: Option<DependUntil>,
+    ) -> Result<Vec<(TaskId, DependUntil)>, TaskError> {
+        let mut out = Vec::with_capacity(blockers.len());
+        for b in blockers {
+            let until = match explicit {
+                Some(u) => u,
+                None => {
+                    let blocker = self
+                        .store
+                        .get_task(*b)
+                        .await?
+                        .ok_or(TaskError::UnknownLinkTarget(*b))?;
+                    self.default_until(project, &blocker).await?
+                }
+            };
+            out.push((*b, until));
+        }
+        Ok(out)
+    }
+
+    /// Why `task` may not wait on `target` until it reaches `until`, if it may not (the store
+    /// enforces the same rule).
+    async fn check_wait(
+        &self,
+        task: TaskId,
+        target: TaskId,
+        until: DependUntil,
+    ) -> Result<(), TaskError> {
         if task == target {
             return Err(TaskError::WaitOnSelf);
         }
@@ -2192,16 +2337,18 @@ impl TaskService {
         if matches!(waited.status, TaskStatus::Done | TaskStatus::Cancelled) {
             return Err(TaskError::WaitOnClosed(waited.status));
         }
-        // Option C: a wait clears when its target merges, so a merged target is waited for
-        // already (refused like a done one; the store re-checks under the wait lock).
-        if self
+        // A wait clears when its target reaches `until`, so a target already there is
+        // waited for already (refused like a done one; the store re-checks under the wait
+        // lock).
+        let own = self
             .store
             .task_stages(target)
             .await?
             .iter()
-            .any(|s| s.stage >= DeliveryStage::Merged)
-        {
-            return Err(TaskError::WaitOnMerged(target));
+            .map(|s| s.stage)
+            .max();
+        if until.wait_satisfied(waited.status, own) {
+            return Err(TaskError::WaitAlreadySatisfied(target, until));
         }
         // Ancestors of `task`: a child waiting on its parent would never be unblocked.
         let mut cursor = self.store.get_task(task).await?.and_then(|t| t.parent_id);
@@ -2583,8 +2730,27 @@ impl TaskService {
         add: &[(TaskId, LinkKind)],
         remove: &[TaskId],
     ) -> Result<Task, TaskError> {
+        Ok(self.relate_with(by, id, add, remove, &[]).await?.0)
+    }
+
+    /// `relate`, with the stage each `blocked-by` / `blocks` addition waits for (`until`, by
+    /// target; refused for any other addition). An addition without one keeps the pair's
+    /// existing link's `until` when it is already there, else takes its default
+    /// (`default_until`). A new `until` on an existing link replaces it, re-arming the gate:
+    /// the dependent is released again once the blocker meets the new stage. Returns the
+    /// task and the `until` chosen for each dependency addition.
+    pub async fn relate_with(
+        &self,
+        by: Caller<'_>,
+        id: TaskId,
+        add: &[(TaskId, LinkKind)],
+        remove: &[TaskId],
+        until: &[(TaskId, DependUntil)],
+    ) -> Result<(Task, Vec<(TaskId, DependUntil)>), TaskError> {
         let (adds, removes, duplicates) = normalize_links(id, add, remove)?;
+        check_until(&adds, until)?;
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        let chosen = self.resolve_link_until(&task, &adds, until).await?;
         if !duplicates.is_empty() && task.status == TaskStatus::Done {
             return Err(TaskError::DuplicateOfDone);
         }
@@ -2636,6 +2802,7 @@ impl TaskService {
             },
             token: by.token(),
             max_links: MAX_LINKS,
+            until: &chosen,
             event: self.event(id, by.actor(), TaskEventKind::Related, None, None),
             cancel,
         };
@@ -2645,6 +2812,7 @@ impl TaskService {
                 added,
                 removed,
                 cancelled,
+                ..
             } => (task, added, removed, cancelled),
             Related::DuplicateOfDone => return Err(TaskError::DuplicateOfDone),
             Related::Denied => {
@@ -2676,7 +2844,57 @@ impl TaskService {
                 self.message_created(m).await;
             }
         }
-        Ok(task)
+        Ok((task, chosen))
+    }
+
+    /// The `until` each dependency addition of `task` waits for: the caller's, else the
+    /// pair's existing link's of the same direction, else the default.
+    async fn resolve_link_until(
+        &self,
+        task: &Task,
+        adds: &[(TaskId, LinkKind)],
+        until: &[(TaskId, DependUntil)],
+    ) -> Result<Vec<(TaskId, DependUntil)>, TaskError> {
+        let mut out = Vec::new();
+        let mut links: Option<Vec<TaskLink>> = None;
+        for (target, kind) in adds {
+            let (stored, reversed) = kind.stored();
+            if stored != LinkKind::BlockedBy {
+                continue;
+            }
+            if let Some((_, u)) = until.iter().find(|(t, _)| t == target) {
+                out.push((*target, *u));
+                continue;
+            }
+            let (from, to) = if reversed {
+                (*target, task.id)
+            } else {
+                (task.id, *target)
+            };
+            if links.is_none() {
+                links = Some(self.store.task_links(task.id).await?);
+            }
+            let existing = links
+                .iter()
+                .flatten()
+                .find(|l| l.kind == LinkKind::BlockedBy && l.task_id == from && l.target_id == to);
+            let chosen = match existing.and_then(|l| l.until) {
+                Some(u) => u,
+                None => {
+                    let Some(other) = self.store.get_task(*target).await? else {
+                        return Err(TaskError::UnknownLinkTarget(*target));
+                    };
+                    let (dependent, blocker) = if reversed {
+                        (other.project_id, task)
+                    } else {
+                        (task.project_id, &other)
+                    };
+                    self.default_until(dependent, blocker).await?
+                }
+            };
+            out.push((*target, chosen));
+        }
+        Ok(out)
     }
 
     /// Moves the top-level task `id` under `parent`. Allowed for the human, the creating agent
@@ -2842,8 +3060,10 @@ impl TaskService {
         id: TaskId,
         add: &[(TaskId, LinkKind)],
         remove: &[TaskId],
+        until: &[(TaskId, DependUntil)],
     ) -> Result<(), TaskError> {
         let (adds, removes, duplicates) = normalize_links(id, add, remove)?;
+        check_until(&adds, until)?;
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         if !may_change(by, &task) {
             return Err(TaskError::NotOwner);
@@ -2935,26 +3155,47 @@ impl TaskService {
     pub async fn dependencies(&self, id: TaskId) -> Result<Dependencies, TaskError> {
         let mut out = Dependencies::default();
         let mine = self.store.unsatisfied_blockers(id).await?;
+        let mut own: Option<Option<DeliveryStage>> = None;
         for r in self.related(id).await? {
             if r.link.kind != LinkKind::BlockedBy {
                 continue;
             }
+            let until = r.link.until.unwrap_or(DependUntil::Merged);
             if r.outgoing {
                 let satisfied = !mine.iter().any(|b| b.id == r.other.id);
+                let blocker_stage = self.own_stage(r.other.id).await?;
                 out.blocked_by.push(Dependency {
                     other: r.other,
                     satisfied,
+                    until,
+                    blocker_stage,
                 });
             } else {
                 let theirs = self.store.unsatisfied_blockers(r.other.id).await?;
                 let satisfied = !theirs.iter().any(|b| b.id == id);
+                if own.is_none() {
+                    own = Some(self.own_stage(id).await?);
+                }
                 out.blocks.push(Dependency {
                     other: r.other,
                     satisfied,
+                    until,
+                    blocker_stage: own.flatten(),
                 });
             }
         }
         Ok(out)
+    }
+
+    /// Task `id`'s own furthest delivery stage (its `task_stages`).
+    async fn own_stage(&self, id: TaskId) -> Result<Option<DeliveryStage>, TaskError> {
+        Ok(self
+            .store
+            .task_stages(id)
+            .await?
+            .iter()
+            .map(|s| s.stage)
+            .max())
     }
 
     /// Cancels a not-yet-closed task. Allowed for the human and for the creating agent.
@@ -3151,6 +3392,7 @@ impl TaskService {
                 reason: Some(reason),
                 waiting_on: Some(WaitingOn::Human),
                 unblock: Some(unblock),
+                until: None,
                 record_previous: false,
             }),
             unblock: Some(self.unblock_rule()),

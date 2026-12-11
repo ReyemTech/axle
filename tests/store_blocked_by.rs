@@ -10,8 +10,8 @@ use std::sync::Arc;
 use axle::clock::{Clock, TestClock};
 use axle::config::ServerConfig;
 use axle::domain::{
-    Actor, DeliveryStage, LinkKind, SessionId, Task, TaskEventKind, TaskId, TaskStatus, TurnState,
-    WaitingOn, WakeChannel, WakeKind, WakeOutcome, WakeTrigger, short_id,
+    Actor, DeliveryStage, DependUntil, LinkKind, SessionId, Task, TaskEventKind, TaskId,
+    TaskStatus, TurnState, WaitingOn, WakeChannel, WakeKind, WakeOutcome, WakeTrigger, short_id,
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{
@@ -890,13 +890,14 @@ store_matrix!(a_wait_on_a_merged_task_is_refused, |store: Arc<
         .await
         .unwrap_err();
     assert!(
-        matches!(err, TaskError::WaitOnMerged(t) if t == target.id),
+        matches!(err, TaskError::WaitAlreadySatisfied(t, DependUntil::Merged) if t == target.id),
         "{err:?}"
     );
     assert_eq!(
         err.to_string(),
         format!(
-            "{} has already merged; nothing to wait for",
+            "{} is already merged or further; nothing to wait for (wait for a later stage with \
+             `until`)",
             short_id(target.id)
         )
     );
@@ -935,7 +936,7 @@ store_matrix!(
         let (result, ()) = tokio::join!(block, merge);
         let err = result.unwrap_err();
         assert!(
-            matches!(err, TaskError::WaitOnMerged(t) if t == target.id),
+            matches!(err, TaskError::WaitAlreadySatisfied(t, _) if t == target.id),
             "{err:?}"
         );
         let t = env.store.get_task(waiter.id).await.unwrap().unwrap();

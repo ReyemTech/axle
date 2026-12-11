@@ -470,7 +470,7 @@ impl Store for PausingStore {
         token: Option<TokenId>,
         event: &TaskEvent,
         first_message: &Message,
-        blocked_by: &[TaskId],
+        blocked_by: &[(TaskId, DependUntil)],
     ) -> StoreResult<TaskInsert> {
         self.before("insert_task").await;
         self.inner
