@@ -265,7 +265,9 @@ async fn a_change_saves_in_place_and_undo_writes_the_previous_value_back() {
     let (status, _, body) = hx_post(&app, &cookie, "/ui/settings/set", save("20")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
-        body.contains("hx-swap-oob=\"outerHTML:[id='setting-ui.board_column_cap']\""),
+        body.contains(
+            "hx-swap-oob=\"outerHTML:[id='setting-ui.board_column_cap'][data-scope='user']\""
+        ),
         "{body}"
     );
     assert!(body.contains("Saved Board column cap: 20 cards."), "{body}");
@@ -380,6 +382,62 @@ async fn a_refused_value_in_place_is_a_toast_and_saves_nothing() {
             "{key}={value}"
         );
     }
+}
+
+/// The toast (and its Undo) outlives a switch of the Settings scope, so the row a write
+/// sends back out of band names its scope: a project's Undo must not replace the row of
+/// your defaults (or of another project) that is on screen by then.
+#[tokio::test]
+async fn the_row_swapped_after_a_write_targets_only_its_own_scope() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    // Each scope's page labels its rows with that scope.
+    let defaults = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert_eq!(
+        defaults.attrs(&row("review.max_rounds"), "data-scope"),
+        ["user"]
+    );
+    let tab = app
+        .get(&format!("/ui/settings?scope={id}"), Some(&cookie))
+        .await;
+    assert_eq!(
+        tab.attrs(&row("review.max_rounds"), "data-scope"),
+        [id.to_string()]
+    );
+    // A save in the project, then its Undo: both swap only the project's row.
+    let target =
+        format!("hx-swap-oob=\"outerHTML:[id='setting-review.max_rounds'][data-scope='{id}']\"");
+    let save = form(
+        &csrf,
+        &[
+            ("scope", &id.to_string()),
+            ("key", "review.max_rounds"),
+            ("review.max_rounds:value", "7"),
+        ],
+    );
+    let (status, _, body) = hx_post(&app, &cookie, "/ui/settings/set", save).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(&target), "{body}");
+    assert!(!body.contains("data-scope='user'"), "{body}");
+    let undo = form(
+        &csrf,
+        &[
+            ("scope", &id.to_string()),
+            ("key", "review.max_rounds"),
+            ("previous", ""),
+        ],
+    );
+    let (status, _, body) = hx_post(&app, &cookie, "/ui/settings/undo", undo).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(&target), "{body}");
+    assert!(!body.contains("data-scope='user'"), "{body}");
+    assert_eq!(
+        stored(&app, SettingScope::Project(id), "review.max_rounds").await,
+        None
+    );
 }
 
 #[tokio::test]

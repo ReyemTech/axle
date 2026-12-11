@@ -160,6 +160,9 @@ pub struct SettingRowView {
     token: String,
     /// Swap it in place of the row on the page (`hx-swap-oob`).
     oob: bool,
+    /// The scope the row shows (`user` or the project id): the out-of-band swap targets
+    /// only a row of that scope, so a write to one scope never replaces another's row.
+    scope: String,
 }
 
 impl askama::filters::HtmlSafe for SettingRowView {}
@@ -289,6 +292,7 @@ impl RowContext {
             r: row(e, self.scope, &self.all, &self.overridden_in),
             token: token.to_string(),
             oob,
+            scope: self.scope.db_key(),
         })
     }
 }

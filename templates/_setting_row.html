@@ -3,7 +3,7 @@
     back out of band); without script the section's Save button posts every row. Field
     names are `<key>:<field>` so one form holds a whole section. -#}
 {% import "components/ui.html" as ui %}
-<li class="row setting" id="setting-{{ r.key }}" data-source="{{ r.source_kind }}" data-nav tabindex="-1" data-search="{{ r.search }}"{% if r.editable && !token.is_empty() %} hx-post="/ui/settings/set" hx-trigger="change delay:400ms" hx-vals='{"key": "{{ r.key }}"}' hx-swap="none"{% endif %}{% if oob %} hx-swap-oob="outerHTML:[id='setting-{{ r.key }}']"{% endif %}>
+<li class="row setting" id="setting-{{ r.key }}" data-scope="{{ scope }}" data-source="{{ r.source_kind }}" data-nav tabindex="-1" data-search="{{ r.search }}"{% if r.editable && !token.is_empty() %} hx-post="/ui/settings/set" hx-trigger="change delay:400ms" hx-vals='{"key": "{{ r.key }}"}' hx-swap="none"{% endif %}{% if oob %} hx-swap-oob="outerHTML:[id='setting-{{ r.key }}'][data-scope='{{ scope }}']"{% endif %}>
   <div class="setting-main">
     <span class="row-title">{{ r.label }}</span>
     <code class="row-key">{{ r.key }}</code>
