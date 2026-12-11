@@ -186,6 +186,35 @@ async fn the_scope_is_remembered_and_the_url_wins() {
 }
 
 #[tokio::test]
+async fn changing_the_scope_restarts_history_pagination() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let b = app.agent(WEB_APP, "mac", "claude-code").await;
+    let t = app.task(&a, "Infra task", None).await;
+    let infra = a.agent.project_id.unwrap();
+    let web = b.agent.project_id.unwrap();
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    // A cursor from the old project would page the new one from the wrong place.
+    let (page, _) = post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &web.to_string())]),
+        &format!(
+            "http://localhost/ui/history?project={infra}&q=x&after={}",
+            t.id
+        ),
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER, "{}", page.body);
+    assert_eq!(
+        page.location.as_deref(),
+        Some(format!("/ui/history?q=x&project={web}").as_str())
+    );
+}
+
+#[tokio::test]
 async fn changing_the_scope_needs_the_csrf_token_and_a_real_project() {
     let app = app().await;
     let cookie = app.login().await;

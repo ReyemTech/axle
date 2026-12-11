@@ -103,8 +103,13 @@ pub async fn set_scope(
     Ok(res)
 }
 
+/// Pagination cursors (History's `after`, the feeds' `before`): an id from the old scope,
+/// so a new scope starts again from its first page.
+const CURSOR_PARAMS: [&str; 2] = ["after", "before"];
+
 /// `target` (a path and query) with its `project=` parameter, if any, set to `chosen`
-/// (dropped for All projects); a URL without one is returned as is.
+/// (dropped for All projects) and its pagination cursor dropped; a URL without one is
+/// returned as is.
 fn with_project(target: &str, chosen: Option<ProjectId>) -> String {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if !query
@@ -115,7 +120,10 @@ fn with_project(target: &str, chosen: Option<ProjectId>) -> String {
     }
     let mut kept: Vec<String> = query
         .split('&')
-        .filter(|kv| !kv.is_empty() && kv.split('=').next() != Some("project"))
+        .filter(|kv| {
+            let key = kv.split('=').next().unwrap_or_default();
+            !kv.is_empty() && key != "project" && !CURSOR_PARAMS.contains(&key)
+        })
         .map(str::to_string)
         .collect();
     if let Some(id) = chosen {
@@ -315,5 +323,13 @@ mod tests {
             format!("/ui/board?priority=high&project={id}")
         );
         assert_eq!(with_project("/ui/board?project=x", None), "/ui/board");
+        assert_eq!(
+            with_project("/ui/history?project=x&q=k&after=t1", Some(id)),
+            format!("/ui/history?q=k&project={id}")
+        );
+        assert_eq!(
+            with_project("/ui/inbox?before=m1&project=x", None),
+            "/ui/inbox"
+        );
     }
 }
