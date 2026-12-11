@@ -415,21 +415,21 @@ async fn store_calls_per_route() {
     budget("task page", &task, 46);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
-    budget("mcp whoami", &whoami, 6);
-    budget("mcp fetch_inbox", &fetch_inbox, 6);
-    budget("mcp task_list", &task_list, 10);
+    budget("mcp whoami", &whoami, 7);
+    budget("mcp fetch_inbox", &fetch_inbox, 7);
+    budget("mcp task_list", &task_list, 11);
     // Every authenticated call checks its token and grants in one read, and an MCP call
-    // resolves its caller with one more (its session); projects, agents and host aliases
-    // come from the cache.
+    // resolves its caller with two more (its machine alias and its session); projects and
+    // agents come from the cache.
     for cost in [&whoami, &fetch_inbox, &task_list] {
         assert_eq!(cost.by_method.get("check_token_scopes"), Some(&1));
         assert_eq!(cost.by_method.get("create_session"), Some(&1));
+        assert_eq!(cost.by_method.get("host_alias"), Some(&1));
         for cached in [
             "check_token",
             "token_scopes",
             "upsert_project",
             "upsert_agent",
-            "host_alias",
             "get_agent",
             "get_project",
         ] {

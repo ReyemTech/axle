@@ -314,7 +314,8 @@ store_matrix!(
             reached("host_alias"),
             reached("create_session"),
         );
-        // The same caller again: only its session is read (sessions are never cached).
+        // The same caller again: only its machine alias and its session are read (neither
+        // is ever cached).
         let again = IdentityService::resolve(
             &*f.cached,
             &*f.clock,
@@ -332,7 +333,7 @@ store_matrix!(
         assert_eq!(again, me);
         assert_eq!(reached("upsert_project"), projects);
         assert_eq!(reached("upsert_agent"), agents);
-        assert_eq!(reached("host_alias"), aliases);
+        assert_eq!(reached("host_alias"), aliases + 1);
         assert_eq!(reached("create_session"), sessions + 1);
 
         // Reads by id are served once.

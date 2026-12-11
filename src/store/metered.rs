@@ -9,7 +9,7 @@
 //! settings and per-host `account_limits` reads from the cache and clears it after the
 //! writes that change them. A cache hit is not a query, so it is not timed: the histogram
 //! counts only the reads that reached the database. The cache also holds the server settings
-//! and the identity rows (projects, agents, host aliases; see `store::cache`), cleared after
+//! and the identity rows (projects and agents; see `store::cache`), cleared after
 //! the writes that change them here.
 
 use std::future::Future;
@@ -63,7 +63,7 @@ impl MeteredStore {
         }
     }
 
-    /// After a write that can change an existing project, agent or host alias.
+    /// After a write that can change an existing project or agent.
     fn clear_identity(&self) {
         if let Some(c) = &self.cache {
             c.clear_identity();
@@ -624,25 +624,15 @@ impl Store for MeteredStore {
     }
 
     async fn host_alias(&self, token: TokenId, host: &str) -> StoreResult<Option<String>> {
-        // Its absence is kept too: only a rename or a release adds an alias, and both clear.
-        self.identity_read(
-            "host_alias",
-            IdentityKey::HostAlias {
-                token,
-                host: host.into(),
-            },
-            self.inner.host_alias(token, host),
-            |a: &Option<String>| Some(IdentityRow::Alias(a.clone())),
-            |row| match row {
-                IdentityRow::Alias(a) => Some(a),
-                _ => None,
-            },
-        )
-        .await
+        // Never cached: an alias follows the token's machine family, which a re-login or a
+        // rename in any process changes, and a stale one would resolve a caller as the
+        // wrong machine.
+        self.timed("host_alias", self.inner.host_alias(token, host))
+            .await
     }
 
     async fn replace_token(&self, old: TokenId, new_hash: &str) -> StoreResult<()> {
-        // A host alias is held by the token's machine family, which this changes.
+        // A machine rename or release that follows it may move agents; clear to be safe.
         let out = self
             .timed("replace_token", self.inner.replace_token(old, new_hash))
             .await;

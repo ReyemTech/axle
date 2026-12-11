@@ -1,5 +1,5 @@
 //! [`StoreCache`]: short-lived copies of the settings rows, the server settings, each host's
-//! `account_limits`, and the identity rows (projects, agents, host aliases), which nearly every
+//! `account_limits`, and the identity rows (projects and agents), which nearly every
 //! API call, page and background pass reads and which change rarely.
 //!
 //! `AppState::new` gives one to its [`MeteredStore`](super::metered::MeteredStore), so the
@@ -20,14 +20,14 @@
 
 //! The identity part ([`IdentityKey`]) holds what resolving a caller and labelling a page
 //! read over and over: projects by id, key and local folder, the project list, agents by id
-//! and by `(project, host, harness)`, and host aliases by `(token, host)`. Only rows that
-//! exist are kept (a host alias's absence too, since a rename is what adds one), so creating
+//! and by `(project, host, harness)`. Only rows that exist are kept, so creating
 //! a project or an agent never leaves a stale "not found" behind; creating one clears only
 //! the project list. Every write that can change an existing identity row in this process
 //! (a project rename, adoption or merge, a host rename or release, token replacement or
 //! revocation, an archive import) clears the whole identity part. Sessions are never cached:
-//! their turn, wake and presence fields change on every beat. Tokens are never cached either:
-//! a revocation must refuse the very next request.
+//! their turn, wake and presence fields change on every beat. Tokens and host aliases are never
+//! cached either: a revocation must refuse the very next request, and an alias follows the
+//! token's machine family, which a re-login in any process changes.
 //!
 //! Each map holds at most [`MAX_ENTRIES`]; past it the expired entries go, then all of them,
 //! so keys taken from request headers cannot grow it without bound.
@@ -40,7 +40,7 @@ use time::{Duration, OffsetDateTime};
 
 use super::AccountLimit;
 use crate::clock::Clock;
-use crate::domain::{Agent, AgentId, Project, ProjectId, ServerSettings, TokenId};
+use crate::domain::{Agent, AgentId, Project, ProjectId, ServerSettings};
 use crate::settings::{SettingScope, StoredSetting};
 
 /// How long a settings read is reused without a write from this process.
@@ -79,8 +79,6 @@ pub enum IdentityKey {
         host: String,
         harness: String,
     },
-    /// `host_alias(token, host)`, found or not.
-    HostAlias { token: TokenId, host: String },
 }
 
 /// An identity entry's value.
@@ -88,7 +86,6 @@ pub enum IdentityKey {
 pub enum IdentityRow {
     Project(Project),
     Agent(Agent),
-    Alias(Option<String>),
 }
 
 /// What a settings entry holds: one scope's rows, or every scope's (`all_settings`).
@@ -445,27 +442,28 @@ mod tests {
     fn a_full_map_drops_expired_entries_then_everything() {
         let clock = Arc::new(TestClock::new(T0));
         let cache = StoreCache::new(clock.clone());
-        let alias = |i: usize| IdentityKey::HostAlias {
-            token: crate::domain::TokenId::new(),
-            host: format!("h{i}"),
-        };
+        let alias = |_: usize| IdentityKey::Project(ProjectId::new());
         let first = alias(0);
         let t = cache.identity(&first).unwrap_err();
-        cache.put_identity(first.clone(), IdentityRow::Alias(None), t);
+        cache.put_identity(first.clone(), IdentityRow::Project(project("p")), t);
         clock.advance(IDENTITY_TTL);
         for i in 1..MAX_ENTRIES {
             let t = cache.identity(&first).unwrap_err();
-            cache.put_identity(alias(i), IdentityRow::Alias(None), t);
+            cache.put_identity(alias(i), IdentityRow::Project(project("p")), t);
         }
         let len = |c: &StoreCache| lock(&c.identity).entries.len();
         assert_eq!(len(&cache), MAX_ENTRIES);
         // Full: the expired first entry goes, the fresh ones stay.
         let t = cache.identity(&first).unwrap_err();
-        cache.put_identity(alias(MAX_ENTRIES), IdentityRow::Alias(None), t);
+        cache.put_identity(alias(MAX_ENTRIES), IdentityRow::Project(project("p")), t);
         assert_eq!(len(&cache), MAX_ENTRIES);
         // Full of fresh entries: all go.
         let t = cache.identity(&first).unwrap_err();
-        cache.put_identity(alias(MAX_ENTRIES + 1), IdentityRow::Alias(None), t);
+        cache.put_identity(
+            alias(MAX_ENTRIES + 1),
+            IdentityRow::Project(project("p")),
+            t,
+        );
         assert_eq!(len(&cache), 1);
     }
 
