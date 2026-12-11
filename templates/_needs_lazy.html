@@ -1,4 +1,4 @@
 {#- The Needs you strip on a boosted navigation: it loads its summary right after the page (and
     is pushed like the full strip), so the page does not wait for it. -#}
 <section id="needs-you" class="needs-you" aria-label="Needs you" data-keep-drafts aria-busy="true"
-         hx-get="/ui/needs-you" hx-trigger="load, axl:refresh" sse-swap="needs-strip" hx-swap="outerHTML"></section>
+         hx-get="/ui/needs-you" hx-trigger="load, axl:refresh" sse-swap="needs-strip" hx-swap="outerHTML settle:0ms"></section>
