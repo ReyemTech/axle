@@ -169,3 +169,37 @@ async fn every_page_loads_picker_js_and_it_is_served_as_javascript() {
     assert!(js.contains("select[data-picker]"));
     assert!(js.contains("role: \"combobox\""));
 }
+
+/// The shipped script keeps two guards the browser check exercised (PR #303 review): server
+/// hits are dropped as soon as the query changes and only the latest response for the
+/// current text is used; keys during an IME composition are left to the IME.
+#[test]
+fn picker_js_drops_stale_server_hits_and_leaves_ime_keys_alone() {
+    let js = include_str!("../../static/picker.js");
+    let search = js
+        .split("function search() {")
+        .nth(1)
+        .and_then(|rest| rest.split("function current(").next())
+        .expect("search()");
+    let cleared = search
+        .find("hits = null;")
+        .expect("hits cleared in search()");
+    let fetched = search.find("fetch(").expect("fetch in search()");
+    assert!(
+        cleared < fetched,
+        "hits cleared before the request goes out"
+    );
+    assert!(
+        search.contains("var mine = ++seq;"),
+        "each search is numbered"
+    );
+    assert_eq!(
+        search.matches("if (!current(mine, q)) return;").count(),
+        2,
+        "success and failure both ignore a stale response"
+    );
+    assert!(js.contains("return mine === seq && !list.hidden && query.trim() === q;"));
+    assert!(js.contains("if (e.isComposing || e.keyCode === 229) return;"));
+    assert!(js.contains("if (e && e.isComposing) return;"));
+    assert!(js.contains("addEventListener(\"compositionend\""));
+}

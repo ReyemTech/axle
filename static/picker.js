@@ -291,6 +291,7 @@
       failed = false;
       clearTimeout(timer);
       if (abort) abort.abort();
+      seq++;
       if (multi) input.value = "";
       else input.value = chosenLabel();
       paint();
@@ -358,22 +359,24 @@
       paint();
     }
 
+    // The server's hits belong to one query: they are dropped the moment the text changes,
+    // so a pending or failed request never leaves stale results choosable. Every call takes
+    // a new sequence number; a response is used only while it is still the latest request
+    // and its query is still what the field says.
     function search() {
       if (!src) return;
       clearTimeout(timer);
       if (abort) abort.abort();
+      abort = null;
+      var mine = ++seq;
       var q = query.trim();
+      hits = null;
       failed = false;
-      if (q === "") {
-        hits = null;
-        searching = false;
-        filter();
-        return;
-      }
-      searching = true;
-      say();
+      searching = q !== "";
+      filter();
+      if (q === "") return;
       timer = setTimeout(function () {
-        var mine = ++seq;
+        if (mine !== seq) return;
         abort = window.AbortController ? new AbortController() : null;
         fetch(src + encodeURIComponent(q), {
           credentials: "same-origin",
@@ -385,13 +388,13 @@
             return res.text();
           })
           .then(function (html) {
-            if (mine !== seq || list.hidden) return;
+            if (!current(mine, q)) return;
             searching = false;
             merge(html);
           })
           .catch(function (err) {
             if (err && err.name === "AbortError") return;
-            if (mine !== seq) return;
+            if (!current(mine, q)) return;
             searching = false;
             failed = true;
             filter();
@@ -399,14 +402,22 @@
       }, DEBOUNCE_MS);
     }
 
-    input.addEventListener("input", function () {
+    function current(mine, q) {
+      return mine === seq && !list.hidden && query.trim() === q;
+    }
+
+    // An IME composes text in steps; only the committed text filters and searches.
+    function typedText(e) {
+      if (e && e.isComposing) return;
       query = input.value;
       typed = true;
       openList();
       active = 0;
-      filter();
-      search();
-    });
+      if (src) search();
+      else filter();
+    }
+    input.addEventListener("input", typedText);
+    input.addEventListener("compositionend", function () { typedText(null); });
 
     input.addEventListener("focus", function () {
       if (!multi) input.select();
@@ -421,6 +432,9 @@
     });
 
     input.addEventListener("keydown", function (e) {
+      // Keys inside an IME composition (Enter commits, arrows pick a candidate) are the
+      // IME's, never the picker's.
+      if (e.isComposing || e.keyCode === 229) return;
       var isOpen = !list.hidden;
       switch (e.key) {
         case "ArrowDown":
