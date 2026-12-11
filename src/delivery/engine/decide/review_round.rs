@@ -236,7 +236,7 @@ impl crate::delivery::engine::registry::Rule for ReviewRound {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::json;
     use time::macros::datetime;
 
@@ -250,7 +250,7 @@ mod tests {
     const HEAD: &str = "bbbbbbbb2";
 
     /// Head `HEAD`; Codex reviewed `aaaaaaaa1` with findings at 10:00; one resolved thread.
-    fn due() -> PrSnapshot {
+    pub(crate) fn due() -> PrSnapshot {
         let mut s = snapshot(HEAD);
         s.reviews.items.push(review(
             codex(),

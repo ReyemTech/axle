@@ -995,6 +995,12 @@ ask it.
   restart never sends it twice; a failure is retried after 1, 2, 4 … minutes (at most an hour)
   and given up after 6 attempts, with its error class (a credential error keeps its own name,
   such as `installation_suspended` or `no_write_credential`) on the Engine page.
+- **Open PRs only:** review requests, the review-cap comment, retargets and the CI, findings,
+  conflict and review-wanted notes are about an open PR. The engine never decides one for a
+  merged or closed PR, and just before sending one it reads the PR's newest snapshot and
+  Axle's PR row again: if either shows the PR merged or closed, it records a skip ("not
+  sent: the PR is merged now") and sends nothing. Completing the task on merge and the
+  Merged, Released and Deployed stages still act on a merged PR.
 - **The switch:** after a rule moves to the engine, the engine only records it for two poller
   intervals (at least 2 minutes) while a poller cycle that read the old setting may still be
   acting. Then, before its first action on each PR, it backfills what the poller already did

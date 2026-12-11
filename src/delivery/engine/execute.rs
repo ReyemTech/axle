@@ -18,6 +18,11 @@
 //!   action's send is unfinished in the ledger, so an attempt that moved the stage and then
 //!   failed before its signal is finished by the next pass, though the rule now sees the
 //!   stage reached.
+//! - **Open PRs only:** before performing an action about an open PR
+//!   (`ActionKind::needs_open_pr`: a PR comment, a retarget, a review, CI or conflict note),
+//!   the executor reads the PR's stored snapshot and Axle's PR row again; if either now shows
+//!   the PR merged or closed (the snapshot the decision read was older), it records a live
+//!   skip and sends nothing. The send ledger is not touched, so a reopened PR can still act.
 //! - **Switching:** a (project, rule) the executor sees on the engine for the first time is
 //!   only recorded until `grace` has passed (a poller cycle that read the old setting may
 //!   still be acting); a rule that leaves the engine starts that wait again next time.
@@ -29,11 +34,11 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::decide::{Action, ActionKind, Decision};
-use super::model::PrSnapshot;
+use super::model::{CrState, PrSnapshot};
 use super::owners::Owner;
 use super::perform::{PerformTarget, Performed, Performer};
 use super::registry::ActionHandlers;
-use crate::domain::{ProjectId, Task, TaskPr};
+use crate::domain::{PrState, ProjectId, Task, TaskPr};
 use crate::store::{
     ActionMode, ActionOutcome, DecisionKind, EngineAction, EngineActionWrite, EngineSendClaim,
     EngineSendFinish, PrKey, SendClaim, SendState, Store, StoreError, StoreResult,
@@ -332,8 +337,49 @@ impl Executor {
             .is_some_and(|row| matches!(row.state, SendState::Sending | SendState::Failed)))
     }
 
-    /// One action of a rule the engine owns: wait out the switch, claim, perform, finish,
-    /// record.
+    /// Why an action about an open PR (`ActionKind::needs_open_pr`) must not be sent now: the
+    /// PR's newest stored snapshot or Axle's PR row, read again here, shows it merged or
+    /// closed. `None`: it may be sent (or the action is not about an open PR).
+    async fn pr_not_open(
+        &self,
+        d: &PrDecisions<'_>,
+        l: &LivePr<'_>,
+        a: &Action,
+    ) -> StoreResult<Option<String>> {
+        if !a.kind.needs_open_pr() {
+            return Ok(None);
+        }
+        let mut state = l.snapshot.change.state;
+        if let Some(stored) = self.store.pr_snapshot(d.key).await?
+            && let Ok(s) = PrSnapshot::from_stored(&stored)
+            && s.taken_at >= l.snapshot.taken_at
+        {
+            state = s.change.state;
+        }
+        if state != CrState::Open {
+            return Ok(Some(format!(
+                "not sent: the PR is {} now (its newest snapshot)",
+                state.as_str()
+            )));
+        }
+        let row = self
+            .store
+            .task_prs(&[l.task.id])
+            .await?
+            .into_iter()
+            .find(|p| p.number == l.pr.number && p.repo.eq_ignore_ascii_case(&l.pr.repo));
+        let row_state = row.map_or(l.pr.state, |p| p.state);
+        if row_state != PrState::Open {
+            return Ok(Some(format!(
+                "not sent: the PR is {} now (Axle's PR row)",
+                row_state.as_str()
+            )));
+        }
+        Ok(None)
+    }
+
+    /// One action of a rule the engine owns: wait out the switch, check the PR is still open
+    /// (`pr_not_open`), claim, perform, finish, record.
     async fn act(
         &self,
         d: &PrDecisions<'_>,
@@ -381,6 +427,9 @@ impl Executor {
                 ),
             )
             .await;
+        }
+        if let Some(why) = self.pr_not_open(d, l, a).await? {
+            return write(ActionMode::Live, ActionOutcome::Skipped, None, why).await;
         }
         let key = send_key(&a.idempotency_key);
         let claim = self

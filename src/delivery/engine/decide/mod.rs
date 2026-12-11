@@ -166,6 +166,25 @@ impl ActionKind {
         )
     }
 
+    /// Whether it is about an open PR: a comment on it, a retarget, or a note in the task's
+    /// thread about its review, CI or conflict state. None of these is sent once the PR is
+    /// merged or closed (`decide` turns such an action into a skip, and the live executor
+    /// checks again just before performing it). Task and stage changes (completing on
+    /// merge, the Merged, Released and Deployed stages, a reopen) and custom kinds are not.
+    pub fn needs_open_pr(&self) -> bool {
+        matches!(
+            self,
+            Self::NoteCiFailing { .. }
+                | Self::NoteFindings { .. }
+                | Self::RequestReview { .. }
+                | Self::NoteReviewWanted { .. }
+                | Self::NoteReviewCap { .. }
+                | Self::RetargetPr { .. }
+                | Self::NoteRetargetCommand { .. }
+                | Self::NoteConflict { .. }
+        )
+    }
+
     /// The `engine_actions.detail` JSON.
     pub fn detail(&self) -> serde_json::Value {
         match self {
@@ -470,7 +489,10 @@ pub fn open_skip(s: &PrSnapshot, ctx: &RuleContext) -> Option<String> {
         .map(|t| format!("task is {}", t.status.as_str()))
 }
 
-/// One decision per rule in `registry`, in its order. The common skip applies to every rule.
+/// One decision per rule in `registry`, in its order. The common skip applies to every rule,
+/// and so does the open-PR guard: an action about an open PR (`ActionKind::needs_open_pr`)
+/// decided on a merged or closed PR, or for a finished task, becomes the skip `open_skip`
+/// gives, whichever rule returned it.
 /// An action that does not write to the forge (a note in the task's thread, a task or stage
 /// change, an embedder's custom action) carries the task id in its idempotency key, so a PR
 /// moved to another task acts for that task too instead of reading as already done. A key
@@ -490,6 +512,12 @@ pub fn decide(
                 return Decision::skip(RuleId(rule.id()), reason);
             }
             let mut d = rule.decide(s, marks, ctx, now);
+            if let Decision::Act(a) = &d
+                && a.kind.needs_open_pr()
+                && let Some(reason) = open_skip(s, ctx)
+            {
+                return Decision::skip(a.rule, reason);
+            }
             if let (Decision::Act(a), Some(task)) = (&mut d, &ctx.task) {
                 let task_id = task.task_id.to_string();
                 if !a.kind.forge_write() && !a.idempotency_key.contains(&task_id) {
@@ -586,6 +614,184 @@ pub(crate) mod tests {
         for id in ["ci_note", "findings_note", "review_round"] {
             let d = out.iter().find(|d| d.rule().as_str() == id).unwrap();
             assert_eq!(d.reason(), "PR is merged");
+        }
+    }
+
+    /// For each rule that writes to a PR (a comment, a retarget, a note about its review,
+    /// CI or conflict state): a snapshot it acts on while the PR is open, and the parents.
+    fn pr_writers() -> Vec<(&'static str, PrSnapshot, Vec<PrSnapshot>)> {
+        use crate::delivery::engine::model::{CheckRollup, MergeState, Thread};
+        use crate::delivery::engine::review::tests::{comment, person};
+        let mut failing = snapshot("aaaaaaaa1");
+        failing.checks.rollup = CheckRollup::Failing;
+        let mut findings = snapshot("aaaaaaaa1");
+        findings.threads.items.push(Thread {
+            resolved: false,
+            outdated: false,
+            path: Some("src/a.rs".into()),
+            line: Some(1),
+            first: Some(comment(
+                "t1",
+                person("rev", false),
+                "please fix",
+                datetime!(2026-12-09 10:00 UTC),
+            )),
+        });
+        let mut conflict = snapshot("aaaaaaaa1");
+        conflict.change.merge_state = MergeState::Conflict;
+        let mut child = snapshot("aaaaaaaa1");
+        child.change.source_branch = "feat/child".into();
+        child.change.target_branch = "feat/parent".into();
+        let mut parent = snapshot("ppppppp1");
+        parent.change.number = 5;
+        parent.change.source_branch = "feat/parent".into();
+        parent.change.state = CrState::Merged;
+        vec![
+            ("ci_note", failing, vec![]),
+            ("findings_note", findings, vec![]),
+            ("review_round", review_round::tests::due(), vec![]),
+            ("conflict_note", conflict, vec![]),
+            ("stack_retarget", child, vec![parent]),
+        ]
+    }
+
+    #[test]
+    fn no_rule_writes_to_a_merged_or_closed_pr() {
+        let registry = RuleRegistry::builtin();
+        for (id, open, parents) in pr_writers() {
+            for can_write in [true, false] {
+                for status in [TaskStatus::Claimed, TaskStatus::Delivering] {
+                    let c = RuleContext {
+                        can_write,
+                        parents: &parents,
+                        ..ctx(status)
+                    };
+                    let of = |s: &PrSnapshot| {
+                        decide(&registry, s, &[], &c, NOW)
+                            .into_iter()
+                            .find(|d| d.rule().as_str() == id)
+                            .unwrap()
+                    };
+                    match of(&open) {
+                        Decision::Act(a) => assert!(a.kind.needs_open_pr(), "{id}: {a:?}"),
+                        d => panic!("{id} ({status:?}) should act on the open PR: {d:?}"),
+                    }
+                    for state in [CrState::Merged, CrState::Closed] {
+                        let mut s = open.clone();
+                        s.change.state = state;
+                        let d = of(&s);
+                        assert!(matches!(d, Decision::Skip { .. }), "{id} {state:?}: {d:?}");
+                        assert_eq!(d.reason(), format!("PR is {}", state.as_str()), "{id}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A rule that always returns `kind`, whatever the PR's state.
+    struct Always(ActionKind);
+
+    impl crate::delivery::engine::registry::Rule for Always {
+        fn id(&self) -> &'static str {
+            "acme.always"
+        }
+        fn label(&self) -> &'static str {
+            "Always"
+        }
+        fn decide(
+            &self,
+            _: &PrSnapshot,
+            _: &[EngineMark],
+            _: &RuleContext,
+            _: OffsetDateTime,
+        ) -> Decision {
+            Decision::Act(Action {
+                rule: RuleId("acme.always"),
+                kind: self.0.clone(),
+                idempotency_key: "k".into(),
+                reason: "due".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn decide_drops_pr_writes_on_a_merged_or_closed_pr_whatever_the_rule() {
+        let writes = [
+            ActionKind::NoteCiFailing { failing: vec![] },
+            ActionKind::NoteFindings {
+                items: 1,
+                changes_requested: false,
+            },
+            ActionKind::RequestReview {
+                service: "codex",
+                round: 2,
+            },
+            ActionKind::NoteReviewWanted { round: 2 },
+            ActionKind::NoteReviewCap { rounds: 3, max: 3 },
+            ActionKind::RetargetPr {
+                parent: 5,
+                base: "main".into(),
+            },
+            ActionKind::NoteRetargetCommand {
+                parent: 5,
+                base: "main".into(),
+            },
+            ActionKind::NoteConflict {
+                base: "main".into(),
+                parent: None,
+            },
+        ];
+        // What acts on a merged PR by design: the merge completes the task and moves stages.
+        let lifecycle = [
+            ActionKind::CompleteMerged {
+                number: 7,
+                merge_sha: Some("m".into()),
+            },
+            ActionKind::AdvanceMerged {
+                sha: Some("m".into()),
+            },
+            ActionKind::AdvanceReleased {
+                version: "v1".into(),
+                release: "release:1".into(),
+            },
+            ActionKind::AdvanceDeployed {
+                environment: "prod".into(),
+                deployment: "d1".into(),
+            },
+            ActionKind::Custom {
+                kind: "acme.ping".into(),
+                payload: json!({}),
+            },
+        ];
+        let c = ctx(TaskStatus::Delivering);
+        for (kind, guarded) in writes
+            .into_iter()
+            .map(|k| (k, true))
+            .chain(lifecycle.into_iter().map(|k| (k, false)))
+        {
+            assert_eq!(kind.needs_open_pr(), guarded, "{kind:?}");
+            let registry = RuleRegistry::new()
+                .with(std::sync::Arc::new(Always(kind.clone())))
+                .unwrap();
+            let open = snapshot("aaaaaaaa1");
+            assert!(matches!(
+                decide(&registry, &open, &[], &c, NOW)[0],
+                Decision::Act(_)
+            ));
+            for state in [CrState::Merged, CrState::Closed] {
+                let mut s = open.clone();
+                s.change.state = state;
+                let d = decide(&registry, &s, &[], &c, NOW).remove(0);
+                if guarded {
+                    assert_eq!(
+                        d,
+                        Decision::skip(RuleId("acme.always"), format!("PR is {}", state.as_str())),
+                        "{kind:?}"
+                    );
+                } else {
+                    assert!(matches!(d, Decision::Act(_)), "{kind:?} {state:?}: {d:?}");
+                }
+            }
         }
     }
 
