@@ -379,7 +379,7 @@ session when it ended).
 1. **Request.** The human presses **Run on fleet** on a task (choosing a harness, or the
    project's default), or autonomy dispatches (below). The service checks: the task is
    `open` (or a lapsed claim), **or**, for a follow-up run, still held by an *ended* fleet
-   session of this task's previous run, in `claimed`, `review`, `delivering` or `blocked` (a human reply to a run that blocked on a question starts the follow-up, which unblocks the task when it claims it). The guarded
+   session of this task's previous run, in `claimed`, `review`, `delivering`, `blocked` (a human reply to a run that blocked on a question starts the follow-up, which unblocks the task when it claims it) or `planning` (the human asked for plan changes: the follow-up gets purpose `plan`, so the plan gate below admits it, and it resubmits the revised plan). The guarded
    claim statement checks that the holder's session belongs to a settled run of the same
    task, so a follow-up never takes a task from a live or human session. The follow-up
    run's session then becomes the owner when it starts, keeping the task's status. It is
@@ -709,9 +709,15 @@ every 5 min while a harness is `needs_login`, and they spend no tokens).
     `DELETE /installation/token` with the exact token.
   - A token past `expires_at` needs no revoke and is pruned.
   - Without `AXL_SECRET_KEY` (no vault) fleets are off, so there's no unsealed fallback.
-- Runs ask the resolver for the repo's **write** credential, as the task page's Merge PR
-  does: an App installation, or a stored PAT when `delivery.write_credential = pat`. Only
-  when the resolver has none does a tenant node fall back to its own git credentials.
+- Runs get GitHub access **only** as a per-run App installation token. A run is never handed
+  a shared stored PAT: the resolver's `pat_tier` returns the decrypted PAT itself, and that
+  can't be revoked per run.
+  - When the repo's write credential is a PAT (`delivery.write_credential = pat`) or there is
+    no App installation, a **tenant node** falls back to its own machine git credentials. The
+    run says so in its events.
+  - A **hosted runner** refuses the run with "connect the GitHub App for this repository".
+  - The task page's Merge PR keeps using the resolver as today; this rule covers fleet runs
+    only.
 - The token is never written to `.git/config` or the clone's remote URL. `axl node
   git-credential` (a git credential helper) asks `POST /v1/fleet/runs/{id}/git-token`, which
   returns a cached token until 5 min before its 1-hour expiry, then a fresh one. Runs longer
