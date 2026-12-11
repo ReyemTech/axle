@@ -12,7 +12,7 @@
 //! Every tab follows the project scope (`?project=`, else the remembered one). The old
 //! `/ui/inbox` and `/ui/history` URLs redirect here with their query kept.
 
-use super::components::{Nav, ProjectPicker, Shell};
+use super::components::{Nav, PickerOptions, ProjectPicker, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Query, RawQuery, State};
@@ -115,6 +115,23 @@ pub struct Messages {
     pub reply: Option<ReplyTarget>,
     pub projects: Vec<ProjectOption>,
     pub agents: Vec<AgentOption>,
+}
+
+impl Messages {
+    /// The New message "To" picker's choices: every project, then the agents.
+    pub fn recipients(&self) -> PickerOptions {
+        let o = self.projects.iter().fold(PickerOptions::new(), |o, p| {
+            o.grouped(
+                "Everyone in a project",
+                format!("project:{}", p.id),
+                &p.name,
+                p.selected,
+            )
+        });
+        self.agents.iter().fold(o, |o, a| {
+            o.grouped("An agent", format!("agent:{}", a.id), &a.label, false)
+        })
+    }
 }
 
 /// One finished task, on the Finished tasks tab and in Home's Recent.

@@ -203,3 +203,101 @@ fn picker_js_drops_stale_server_hits_and_leaves_ime_keys_alone() {
     assert!(js.contains("if (e && e.isComposing) return;"));
     assert!(js.contains("addEventListener(\"compositionend\""));
 }
+
+#[tokio::test]
+async fn the_usage_host_filter_is_a_picker_with_all_hosts_first() {
+    let app = app().await;
+    app.agent(INFRA, "mbp", "claude-code").await;
+    app.agent(INFRA, "studio", "codex").await;
+    let cookie = app.login().await;
+
+    let page = app.get("/ui/usage?host=studio", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let doc = page.html();
+    let select = doc
+        .select(&sel("select#usage-host"))
+        .next()
+        .expect("the host select");
+    let v = select.value();
+    assert_eq!(v.attr("name"), Some("host"));
+    assert!(v.attr("data-picker").is_some(), "enhanced by picker.js");
+    assert_eq!(v.attr("data-picker-placeholder"), Some("Search hosts"));
+    assert!(v.attr("multiple").is_none(), "one host at a time");
+    assert_eq!(page.attrs("label#usage-host-label", "for"), ["usage-host"]);
+    assert_eq!(
+        option_pairs(&doc, "select#usage-host option"),
+        [
+            (String::new(), "All hosts".into(), false),
+            ("mbp".into(), "mbp".into(), false),
+            ("studio".into(), "studio".into(), true),
+        ]
+    );
+
+    // No host in the query selects All hosts; a host no agent has is still offered, selected.
+    let page = app.get("/ui/usage", Some(&cookie)).await;
+    let opts = option_pairs(&page.html(), "select#usage-host option");
+    assert_eq!(opts[0], (String::new(), "All hosts".into(), true));
+    assert!(opts[1..].iter().all(|(_, _, s)| !s));
+    let page = app.get("/ui/usage?host=gone", Some(&cookie)).await;
+    let opts = option_pairs(&page.html(), "select#usage-host option[selected]");
+    assert_eq!(opts, [("gone".into(), "gone".into(), true)]);
+}
+
+#[tokio::test]
+async fn the_new_message_recipient_is_a_required_picker_of_projects_then_agents() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mbp", "claude-code").await;
+    let pid = a.agent.project_id.unwrap();
+    let cookie = app.login().await;
+
+    let page = app
+        .get(&format!("/ui/activity?project={pid}"), Some(&cookie))
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let doc = page.html();
+    let select = doc
+        .select(&sel("details.compose form select#compose-to"))
+        .next()
+        .expect("the recipient select");
+    let v = select.value();
+    assert_eq!(v.attr("name"), Some("to"));
+    assert!(v.attr("data-picker").is_some(), "enhanced by picker.js");
+    assert!(v.attr("required").is_some(), "a message needs a recipient");
+    assert!(v.attr("multiple").is_none(), "one recipient");
+    assert_eq!(
+        v.attr("data-picker-placeholder"),
+        Some("Search projects and agents")
+    );
+    assert_eq!(page.attrs("label#compose-to-label", "for"), ["compose-to"]);
+    assert_eq!(
+        page.attrs("select#compose-to optgroup", "label"),
+        ["Everyone in a project", "An agent"]
+    );
+    // The scoped project is selected; the agent is offered by id.
+    assert_eq!(
+        option_pairs(
+            &doc,
+            "select#compose-to optgroup[label=\"Everyone in a project\"] option"
+        ),
+        [(format!("project:{pid}"), "acme/platform-infra".into(), true)]
+    );
+    let agents = option_pairs(
+        &doc,
+        "select#compose-to optgroup[label=\"An agent\"] option",
+    );
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].0, format!("agent:{}", a.agent.id));
+    assert!(
+        agents[0].1.starts_with("claude-code@mbp"),
+        "{:?}",
+        agents[0]
+    );
+    assert!(!agents[0].2);
+
+    // Unscoped, nothing is selected, so the browser submits the first project as before.
+    let page = app.get("/ui/activity", Some(&cookie)).await;
+    assert!(
+        page.attrs("select#compose-to option[selected]", "value")
+            .is_empty()
+    );
+}

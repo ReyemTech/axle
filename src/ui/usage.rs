@@ -538,7 +538,8 @@ struct UsagePage {
     /// The Agent filter's choices, grouped by project ("All agents" first).
     agents: PickerOptions,
     harnesses: Vec<Opt>,
-    hosts: Vec<Opt>,
+    /// The Host filter's choices ("All hosts" first).
+    hosts: PickerOptions,
     billings: Vec<Opt>,
     model: String,
     task: String,
@@ -851,6 +852,10 @@ pub async fn usage_page(
     let hosts = value_opts(
         agents.iter().map(|a| a.host.clone()).collect(),
         host.as_deref(),
+    );
+    let hosts = hosts.into_iter().fold(
+        PickerOptions::new().option("", "All hosts", host.is_none()),
+        |o, h| o.option(h.value, h.label, h.selected),
     );
     let range_value = Range::ALL
         .iter()
