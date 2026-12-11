@@ -21,3 +21,10 @@ pub struct OutboxRow {
     pub kind: String,
     pub payload: serde_json::Value,
 }
+
+/// A relay's startup position and the recent rows visible in the same database snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxCursor {
+    pub high_watermark: i64,
+    pub recent: Vec<i64>,
+}

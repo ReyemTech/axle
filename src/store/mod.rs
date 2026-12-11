@@ -275,6 +275,8 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<i64>;
     /// The greatest outbox sequence committed in this scope, or zero when empty.
     async fn outbox_high_watermark(&self) -> StoreResult<i64>;
+    /// A consistent startup watermark and the recent committed sequences at that snapshot.
+    async fn outbox_start_cursor(&self, lookback: i64) -> StoreResult<OutboxCursor>;
     /// This scope's outbox rows with `seq > after`, ascending and capped by `limit`.
     async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>>;
     /// A listener subscribed to this store's scoped event channel on PostgreSQL. SQLite has

@@ -4,7 +4,7 @@ use sqlx::Row;
 use time::OffsetDateTime;
 
 use crate::domain::{ProjectId, SessionId};
-use crate::store::{OutboxEvent, OutboxRow, StoreError, StoreResult};
+use crate::store::{OutboxCursor, OutboxEvent, OutboxRow, StoreError, StoreResult};
 
 use super::SqliteStore;
 use super::common::ts;
@@ -51,6 +51,38 @@ impl SqliteStore {
                 .fetch_one(&mut *self.db.read().await?)
                 .await?,
         )
+    }
+
+    pub(super) async fn outbox_start_cursor(&self, lookback: i64) -> StoreResult<OutboxCursor> {
+        let scope = self.db.scope();
+        let rows = sqlx::query(
+            "WITH high AS (
+                 SELECT COALESCE(MAX(seq), 0) AS seq FROM outbox WHERE scope_id = ?1
+             ), recent AS (
+                 SELECT outbox.seq FROM outbox, high
+                  WHERE outbox.scope_id = ?1
+                    AND outbox.seq > high.seq - ?2 AND outbox.seq <= high.seq
+             )
+             SELECT high.seq AS high, recent.seq AS recent
+               FROM high LEFT JOIN recent ON true ORDER BY recent.seq",
+        )
+        .bind(scope)
+        .bind(lookback.max(0))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        let high_watermark = rows
+            .first()
+            .map(|row| row.try_get::<i64, _>("high"))
+            .transpose()?
+            .unwrap_or(0);
+        let recent = rows
+            .iter()
+            .filter_map(|row| row.try_get::<Option<i64>, _>("recent").transpose())
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(OutboxCursor {
+            high_watermark,
+            recent,
+        })
     }
 
     pub(super) async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {

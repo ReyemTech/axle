@@ -291,6 +291,10 @@ impl Store for PausingStore {
         self.inner.outbox_high_watermark().await
     }
 
+    async fn outbox_start_cursor(&self, lookback: i64) -> StoreResult<OutboxCursor> {
+        self.inner.outbox_start_cursor(lookback).await
+    }
+
     async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
         self.inner.outbox_since(after, limit).await
     }

@@ -14,12 +14,12 @@ use super::{
     AddProjectsRequest, AttemptQuery, CiWrite, CiWritten, ClaimAttempt, ClaimRequest, Claimable,
     Claimant, CompleteRequest, Completed, DeliveryHook, EditRequest, InFlight, InboxFilter,
     InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest,
-    Moved, NewEnrollment, NewToken, OutboxRow, ParentInserted, PollOutcome, PrSnapshot, Priced,
-    Pricer, PriorityOutcome, PriorityRequest, ProjectsAdded, Recipient, RelateRequest, Related,
-    RepriceRow, RequestAdmission, RequestInsert, Reservation, ReviewMarkWrite, ReviewWrite,
-    SignalInsert, StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage,
-    TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter,
-    UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
+    Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow, ParentInserted, PollOutcome,
+    PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectsAdded, Recipient,
+    RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert, Reservation,
+    ReviewMarkWrite, ReviewWrite, SignalInsert, StageMove, StageMoved, StagesApplied, Store,
+    StoreResult, StoredUsage, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
+    UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -283,6 +283,10 @@ impl Store for PostgresStore {
 
     async fn outbox_high_watermark(&self) -> StoreResult<i64> {
         PostgresStore::outbox_high_watermark(self).await
+    }
+
+    async fn outbox_start_cursor(&self, lookback: i64) -> StoreResult<OutboxCursor> {
+        PostgresStore::outbox_start_cursor(self, lookback).await
     }
 
     async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {

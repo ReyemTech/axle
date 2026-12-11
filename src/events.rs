@@ -436,25 +436,13 @@ async fn relay_outbox(
             return;
         }
 
-        let mut listener = match store.outbox_listener().await {
-            Ok(listener) => listener,
-            Err(error) => {
-                eprintln!("axl: event listener connect failed: {error}");
-                announce_lag |= connected_once;
-                None
-            }
-        };
-
+        // Take the startup watermark before LISTEN. The immediate outbox poll below then
+        // catches rows committed between this snapshot and the listener subscription.
         if cursor.is_none() {
-            match store.outbox_high_watermark().await {
-                Ok(high) => {
-                    cursor = Some(high);
-                    if let Ok(rows) = store
-                        .outbox_since(high.saturating_sub(RELAY_LOOKBACK), RELAY_BATCH)
-                        .await
-                    {
-                        seen.extend(rows.into_iter().map(|row| row.seq));
-                    }
+            match store.outbox_start_cursor(RELAY_LOOKBACK).await {
+                Ok(start) => {
+                    cursor = Some(start.high_watermark);
+                    seen.extend(start.recent);
                     ready.send_replace(true);
                 }
                 Err(error) => {
@@ -464,6 +452,15 @@ async fn relay_outbox(
                 }
             }
         }
+
+        let mut listener = match store.outbox_listener().await {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!("axl: event listener connect failed: {error}");
+                announce_lag |= connected_once;
+                None
+            }
+        };
 
         connected_once |= listener.is_some();
         if announce_lag && listener.is_some() {
