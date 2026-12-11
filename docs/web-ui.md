@@ -837,7 +837,7 @@ The old addresses redirect here with their query kept: `/ui/inbox?…` opens the
   place; a reply to an agent's message goes to that agent or its task thread, and archives the
   original. For a direct reply, Axle tries an idle session first, then steers the agent's
   latest busy Codex/OpenCode session or queues an inbox wake until its session is free. In a
-  project scope it lists that project's mail and mail about no project. What still waits on
+  project scope it lists that project's mail (mail to you is about its sender's project). What still waits on
   you is also on [Needs you](#needs-you); For you keeps read and archived mail findable.
 - **All messages** is the feed of every message, 50 to a page (**Older messages**).
 - **Search** (the search box on a message tab) covers all history, newest first.

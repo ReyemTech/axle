@@ -371,8 +371,6 @@ async fn messages(
         pairs.extend_from_slice(extra);
         href(&pairs)
     };
-    // In a project scope, the human's mail about that project and mail about none.
-    let in_scope =
         |m: &Message| project.is_none() || m.project_id.is_none_or(|p| Some(p) == project);
 
     // The messages first, then their views: every thread title in one read.
@@ -384,6 +382,9 @@ async fn messages(
             let mut got = state
                 .messages
                 .human_inbox(InboxFilter {
+                    // In a project scope, that project's mail: filtered before the limit,
+                    // so other projects' mail never crowds it out.
+                    project,
                     limit: Some(INBOX_LIMIT),
                     ..InboxFilter::default()
                 })
@@ -391,7 +392,7 @@ async fn messages(
                 .map_err(internal)?;
             truncated = got.len() == INBOX_LIMIT as usize;
             got.reverse();
-            for item in got.into_iter().filter(|i| in_scope(&i.message)) {
+            for item in got {
                 let unread = item.read_at.is_none();
                 listed.push((item.message, unread));
             }

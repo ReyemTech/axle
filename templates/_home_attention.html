@@ -31,10 +31,8 @@
   {% for s in self.stuck_shown() %}
     <li class="row stuck-row" data-stuck="{{ s.what }}" data-nav tabindex="-1">
       <span class="stuck-what">{% call ui::state(s.aspect, s.what) %}{% endcall %}</span>
-      <a class="row-title" href="{{ s.href }}">{{ s.title }}</a>
-      {% if let Some(p) = s.project %}{% call ui::pill(p) %}{% endcall %}{% endif %}
-      {% if let Some(d) = s.detail %}<span class="muted stuck-detail">{{ d }}</span>{% endif %}
-      {% if !s.since.is_empty() %}<span class="muted">for <time datetime="{{ s.since }}" title="{{ s.since }}">{{ s.waited }}</time></span>{% endif %}
+      <a class="row-title" href="{{ s.href }}" title="{{ s.title }}">{{ s.title }}</a>
+      <span class="stuck-meta">{% if let Some(p) = s.project %}{% call ui::pill(p) %}{% endcall %}{% endif %}{% if let Some(d) = s.detail %}<span class="muted stuck-detail">{{ d }}</span>{% endif %}{% if !s.since.is_empty() %}<span class="muted">for <time datetime="{{ s.since }}" title="{{ s.since }}">{{ s.waited }}</time></span>{% endif %}</span>
       {% if let Some((href, label, external)) = s.action %}<a class="button-like stuck-action" href="{{ href }}"{% if *external %} rel="noopener noreferrer" target="_blank"{% endif %}>{{ label }}</a>{% endif %}
     </li>
   {% endfor %}

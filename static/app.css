@@ -519,18 +519,29 @@ body.bare { display: grid; min-height: 100vh; align-content: center; }
 .home-lede strong { color: var(--text); }
 .home-attention { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 0 20px; align-items: start; }
 .home-attention > .home-section > .section-head { margin-top: 8px; }
+.home-section .section-head { flex-wrap: wrap; row-gap: 2px; }
+.home-section .section-title { white-space: nowrap; }
 .home-section .section-title .count { margin-left: 4px; color: var(--muted); }
 .home-needs .need-rows { margin: 0; }
 .home-foot { margin: 6px 2px 0; font-size: 12.5px; }
 .home-foot a, .section-link { color: var(--text); font-weight: 600; }
 .section-link { margin-left: auto; font-size: 12.5px; }
-.stuck-row { justify-content: flex-start; gap: 4px 12px; padding: 6px 4px; }
-.stuck-what { display: inline-flex; gap: 6px; align-items: center; min-width: 8.5em; font-size: 12.5px; font-weight: 600; }
-.stuck-row .row-title { flex: 1 1 12em; min-width: 0; font-size: 13px; }
-.stuck-row .muted { font-size: 12px; }
-.stuck-action { margin-left: auto; height: 24px; font-size: 12px; }
+/* A stuck row: what is wrong, the title and the action on one line; project, detail and age
+   under the title. */
+.row.stuck-row {
+  display: grid;
+  grid-template-columns: 8.5em minmax(0, 1fr) auto;
+  grid-template-areas: "what title action" ". meta action";
+  gap: 0 12px;
+  align-items: baseline;
+  padding: 6px 4px;
+}
+.stuck-what { grid-area: what; display: inline-flex; gap: 6px; align-items: center; font-size: 12.5px; font-weight: 600; }
+.stuck-row .row-title { grid-area: title; display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.stuck-meta { grid-area: meta; display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; font-size: 12px; }
+.stuck-action { grid-area: action; align-self: center; height: 24px; font-size: 12px; }
 /* One line per project: name, counts by state (links), live agents, autonomy, delivery. */
-.project-row { display: grid; grid-template-columns: minmax(8em, 1fr) minmax(0, 3fr) 9em minmax(0, 1.4fr) minmax(0, 1.4fr); gap: 4px 14px; padding: 6px 4px; }
+.row.project-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2.8fr) minmax(0, .8fr) minmax(0, 1.3fr) minmax(0, 1.5fr); gap: 4px 14px; align-items: center; padding: 6px 4px; }
 .project-row-counts { display: flex; flex-wrap: wrap; gap: 2px 12px; }
 .project-count { display: inline-flex; gap: 5px; align-items: center; color: var(--text); text-decoration: none; font-size: 12.5px; }
 .project-count:hover { text-decoration: underline; }
@@ -542,7 +553,7 @@ body.bare { display: grid; min-height: 100vh; align-content: center; }
 .home-stale > summary { width: max-content; cursor: pointer; margin-bottom: 6px; height: 26px; }
 .chip[data-chip="delivery-problem"] { border-color: var(--warn); background: transparent; color: var(--warn); }
 .chip:is([data-chip="delivery"]) { border-color: var(--rule-strong); background: transparent; color: var(--muted); }
-.recent-row { justify-content: flex-start; gap: 4px 12px; padding: 6px 4px; }
+.row.recent-row { justify-content: flex-start; gap: 4px 12px; padding: 6px 4px; }
 .finished-outcome { display: inline-flex; gap: 6px; align-items: center; font-size: 12.5px; font-weight: 600; }
 /* One ruled line of label / value pairs. */
 .counters {
@@ -1378,7 +1389,7 @@ a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
 /* ---------------------------------------------------------------- narrow screens */
 @media (max-width: 1100px) {
   .home-attention { grid-template-columns: minmax(0, 1fr); }
-  .project-row { grid-template-columns: minmax(8em, 1fr) minmax(0, 3fr); }
+  .row.project-row { grid-template-columns: minmax(0, 1fr) minmax(0, 2.6fr); }
   .agent { grid-template-columns: 64px minmax(0, 1fr) minmax(0, 1fr) 70px; }
   .agent-task { grid-column: 2 / 4; grid-row: 2; }
 }
@@ -1413,7 +1424,8 @@ a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
   .agent-project { grid-column: 1 / -1; grid-row: 3; }
   .agent-task { grid-column: 1 / -1; grid-row: 4; }
   .keys { display: none; }
-  .project-row { grid-template-columns: minmax(0, 1fr); }
+  .row.project-row { grid-template-columns: minmax(0, 1fr); }
+  .row.stuck-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "what action" "title title" "meta meta"; }
   .counters { gap: 4px 18px; }
   .counter, .counter:first-child { padding: 0; }
   .counter + .counter::before { display: none; }
