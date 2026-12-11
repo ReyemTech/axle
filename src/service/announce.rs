@@ -107,19 +107,47 @@ impl Notifier {
         }
     }
 
-    /// Publishes the tasks a committed write unblocked: each change and its thread note. A
-    /// task released from its `blocked-by` blockers (`Unblocked::dependencies`) is new work
-    /// again, so it is announced as a new task (`WakeService::announce_new_task`, under
-    /// `work.wake_on_new_task`). The store wrote each release once, so this runs once.
+    /// Publishes the tasks a committed write unblocked: each change and its thread note, then
+    /// wakes whoever should act on it. The store wrote each release once, so this runs once.
+    ///
+    /// - A `waiting_on` dependent given back to its live owner (`claimed`): the owner is
+    ///   woken (`DependencyReady`, naming the blocker, its stage and version), now if idle,
+    ///   else when its turn ends.
+    /// - A `waiting_on` dependent reopened (its owner's session ended) and a task released
+    ///   from its `blocked-by` blockers (`Unblocked::dependencies`) are new work again: each
+    ///   is announced as a new task (`WakeService::announce_new_task`, under
+    ///   `work.wake_on_new_task`). When that woke and deferred nobody and the task is
+    ///   sanctioned, it is routed through the queue, so it is `queued` and placed on the next
+    ///   idle session, with a `not_routed` event saying why nobody took it now.
     pub(crate) async fn unblocked(&self, unblocked: &[Unblocked]) {
         for u in unblocked {
             self.changed(&u.task, TaskEventKind::Unblocked).await;
             self.message_created(&u.note).await;
-            if u.dependencies
-                && let Some(wake) = &self.wake
-                && let Err(e) = wake.announce_new_task(&u.task, None).await
-            {
-                eprintln!("axl: failed to announce unblocked task {}: {e}", u.task.id);
+            let Some(wake) = &self.wake else {
+                continue;
+            };
+            if !u.dependencies && u.task.status == TaskStatus::Claimed {
+                if let Err(e) = wake
+                    .wake_owner(&u.task, WakeTrigger::DependencyReady, None)
+                    .await
+                {
+                    eprintln!("axl: failed to wake the owner of task {}: {e}", u.task.id);
+                }
+                continue;
+            }
+            if u.task.status != TaskStatus::Open {
+                continue;
+            }
+            match wake.announce_new_task(&u.task, None).await {
+                Ok(announced) if !announced.reached() && u.task.sanctioned => {
+                    if let Err(e) = wake.route_queued(&u.task, WakeTrigger::Queue).await {
+                        eprintln!("axl: failed to route unblocked task {}: {e}", u.task.id);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("axl: failed to announce unblocked task {}: {e}", u.task.id);
+                }
             }
         }
     }

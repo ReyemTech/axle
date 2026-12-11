@@ -390,7 +390,22 @@ of these (below).
 | A change request or new review comments on the task's PR ([GitHub source](delivery.md#github)) | The owner session (or one idle session of the owner's agent), outside the peer-wake budget. Not when every new comment is the PR author's reply in an existing review thread. |
 | CI turns failing on the task's PR, once per head commit ([GitHub source](delivery.md#github)) | The owner session (or one idle session of the owner's agent), outside the peer-wake budget. |
 | A sanctioned task is released or force-released | Routed again, or queued. A lease that runs out is placed by the ticker. |
+| A task a blocked task waits on (`waiting_on`) reaches the stage the wait needs | The blocked task goes back to its live owner, who is woken (`dependency_ready`): now if idle, else when its turn ends. The prompt's `Next:` line names the blocker, its stage and the version it was released as. An owner whose session ended gets the task back `open`, announced as a new task. |
+| A task's last `blocked-by` blocker is satisfied | Announced as a new task. A sanctioned one nobody was woken for is routed through the queue (`queued`), placed on the next idle session. |
 | Project-wide mail (`send_message` to a project) | Nobody. Read at the next turn. |
+
+**Who a queued task is never routed to.** The queue, a released sanctioned task and an
+approved work request never go to the session that created the task or last released it.
+They also never go to the creator's agent when it asked from another project (a work
+request, or a home project other than the task's). An agent's task for its own project can
+go to another session of the same agent.
+
+**When nobody is woken.** A routable task that woke and reserved nobody (no session woken
+now, none given a pending wake) records a `not_routed` event once per routing episode. Its
+note gives the reasons in one line, for example "Not routed: no live session in
+github.com/acme/iac (2 live sessions on MacMini are registered under local/macmini/iac)".
+The task page and `task_get` show it while the task waits. See
+[Troubleshooting](troubleshooting.md#a-task-is-queued-but-nobody-is-woken).
 
 **Wakes the owner caused are skipped.** An agent is not woken by its own action echoed back:
 

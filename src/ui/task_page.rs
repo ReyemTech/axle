@@ -350,6 +350,8 @@ pub struct TaskView {
     pub owner: Option<String>,
     /// The lease, in words.
     pub lease: String,
+    /// Why nobody was woken for this waiting task (its current `not_routed` event's note).
+    pub not_routed: Option<String>,
     /// The running lease of a claimed task, drawn as a bar.
     pub lease_bar: Option<LeaseView>,
     pub eligibility: Option<String>,
@@ -1078,6 +1080,9 @@ pub(super) async fn render_task_page_with(
         created_at: Stamp::new(now, task.created_at),
         parent,
         lease: lease_text(now, &task, owner.as_deref()),
+        not_routed: crate::service::wake::current_not_routed(store, &task, now)
+            .await?
+            .and_then(|e| e.note),
         lease_bar: lease_view(now, state.config.lease_ttl, &task),
         owner,
         eligibility,

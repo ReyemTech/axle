@@ -1102,10 +1102,7 @@ impl TaskService {
                 None,
             )
             .await?;
-        let requester = task.created_by.ids().0;
-        let state = self
-            .route(&task, WakeTrigger::RequestApproved, requester)
-            .await;
+        let state = self.route_queued(&task, WakeTrigger::RequestApproved).await;
         let body = match state {
             RequestState::Routed => match self.reserved_agent(&task).await {
                 Some(label) => format!("routed to {label}"),
@@ -3944,11 +3941,28 @@ impl TaskService {
     }
 
     /// A sanctioned task given back (`open` again) is placed again, or queued, never to the
-    /// agent that created it (as `place_queued` does).
+    /// session that created or released it, nor to an agent that asked for it from another
+    /// project (as `place_queued` does: `WakeService::exclusion`).
     async fn reroute(&self, task: &Task) {
         if task.sanctioned && task.status == TaskStatus::Open {
-            let requester = task.created_by.ids().0;
-            self.route(task, WakeTrigger::Queue, requester).await;
+            self.route_queued(task, WakeTrigger::Queue).await;
+        }
+    }
+
+    /// [`Self::route`] through `WakeService::route_queued`: its creator exclusion.
+    async fn route_queued(&self, task: &Task, trigger: WakeTrigger) -> RequestState {
+        let Some(wake) = &self.wake else {
+            return RequestState::Queued;
+        };
+        match wake.route_queued(task, trigger).await {
+            Ok(RouteOutcome::Routed { .. }) => RequestState::Routed,
+            Ok(RouteOutcome::Queued | RouteOutcome::Paused | RouteOutcome::Quiet) => {
+                RequestState::Queued
+            }
+            Err(e) => {
+                eprintln!("axl: failed to route request {}: {e}", task.id);
+                RequestState::Queued
+            }
         }
     }
 

@@ -112,6 +112,7 @@
     </div>
     {% endif %}
     <p>{{ task.lease }}</p>
+    {% if let Some(n) = task.not_routed %}<p class="muted" data-not-routed>{{ n }}</p>{% endif %}
     {% if let Some(u) = task.usage %}<p class="usage-line"><a href="{{ u.href }}">{{ u.text }}</a></p>{% endif %}
     {% if let Some(e) = task.eligibility %}<p class="muted">Only for {{ e }}.</p>{% endif %}
     {% if let Some(w) = task.workspace %}

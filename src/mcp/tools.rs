@@ -1623,8 +1623,30 @@ impl AxleMcp {
                 })
             }
         };
+        // Axle's own words (project keys, hosts, counts): why nobody was woken for it.
+        let not_routed = match crate::service::wake::current_not_routed(
+            &*self.state.store,
+            &detail.task,
+            self.state.clock.now(),
+        )
+        .await
+        .map_err(ToolError::from)?
+        {
+            None => Value::Null,
+            Some(e) => {
+                let p = e.payload.unwrap_or(Value::Null);
+                json!({
+                    "at": timestamp(e.at),
+                    "summary": e.note,
+                    "reasons": p.get("reasons").cloned().unwrap_or(Value::Null),
+                    "held": p.get("held").cloned().unwrap_or(Value::Null),
+                    "hints": p.get("hints").cloned().unwrap_or(Value::Null),
+                })
+            }
+        };
         Ok(json!({
             "task": self.full(&mut labels, &detail.task).await?,
+            "not_routed": not_routed,
             "workspace": workspace,
             "progress": { "done": detail.progress.done, "total": detail.progress.total },
             "children": children,

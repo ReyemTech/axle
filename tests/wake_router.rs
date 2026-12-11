@@ -1795,6 +1795,7 @@ fn pickup_opts(now: OffsetDateTime) -> RouteOpts {
         allow: None,
         text: Some("PICKUP TEXT".into()),
         autonomy: Some("pickup"),
+        exclude_sessions: Vec::new(),
     }
 }
 
