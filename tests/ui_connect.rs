@@ -564,12 +564,12 @@ async fn unknown_user_code_says_so() {
 }
 
 #[tokio::test]
-async fn overview_empty_state_points_at_connect() {
+async fn home_empty_state_points_at_connect() {
     let app = app().await;
     let cookie = app.login().await;
     let page = app.get("/ui/", Some(&cookie)).await;
     assert!(
-        page.text().contains("No agents yet. Connect a machine"),
+        page.text().contains("No agents yet.") && page.text().contains("Connect a machine"),
         "{}",
         page.text()
     );
