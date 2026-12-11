@@ -335,3 +335,42 @@ async fn wake_ups_toggle_states_its_state_and_requires_a_confirm() {
         ["Resume wake-ups"]
     );
 }
+
+#[tokio::test]
+async fn the_needs_page_follows_the_scope() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let b = app.agent(WEB_APP, "mac", "claude-code").await;
+    for (who, title) in [(&a, "Infra needs a key"), (&b, "Web needs a key")] {
+        let t = app.task(who, title, None).await;
+        app.claim(who, t.id).await;
+        block(
+            &app,
+            who,
+            t.id,
+            "which key?",
+            WaitingOn::Human,
+            "say which key",
+        )
+        .await;
+    }
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let (_, cookies) = post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(
+            &csrf,
+            &[("project", &a.agent.project_id.unwrap().to_string())],
+        ),
+        "http://localhost/ui/needs",
+    )
+    .await;
+    let scoped = format!("{cookie}; {}", scope_pair(&cookies));
+    let page = app.get("/ui/needs", Some(&scoped)).await;
+    assert!(page.body.contains("Infra needs a key"));
+    assert!(!page.body.contains("Web needs a key"));
+    let all = app.get("/ui/needs?project=", Some(&scoped)).await;
+    assert!(all.body.contains("Infra needs a key") && all.body.contains("Web needs a key"));
+}

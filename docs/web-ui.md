@@ -26,7 +26,8 @@ your current session is still refused with "Missing or invalid CSRF token."
 Every page, Engine and Metrics included, shares one bar. From left to right:
 
 - **Project scope**: one picker for every page. Choosing a project (or **All projects**)
-  remembers it for this browser (a cookie, changed only by a signed POST), and the Board,
+  remembers it for this browser (a cookie, changed only by a signed POST), and Needs you
+  (that project's cards and those about no project), the Board,
   History and Usage show that project from then on. A page whose address names a project
   (`?project=`) shows that one instead, so a link can still widen a view to All projects.
 - **Home** (the overview), **Needs you** with its count, **Board** and **Activity** (the

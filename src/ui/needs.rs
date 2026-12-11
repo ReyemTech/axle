@@ -342,6 +342,19 @@ impl Needs {
         }
     }
 
+    /// Only the cards about project `key`, and those about no project (a message to you).
+    pub fn in_project(self, key: &str) -> Self {
+        let keep = |c: &NeedCard| c.project.as_ref().is_none_or(|p| p.key == key);
+        let mut scoped = Needs::new(self.cards.into_iter().filter(|c| keep(c)).collect());
+        scoped.snoozed = self.snoozed.into_iter().filter(|h| keep(&h.card)).collect();
+        scoped.dismissed = self
+            .dismissed
+            .into_iter()
+            .filter(|h| keep(&h.card))
+            .collect();
+        scoped
+    }
+
     pub fn len(&self) -> usize {
         self.cards.len()
     }
@@ -2032,20 +2045,42 @@ pub async fn needs_fragment(
     }
 }
 
+#[derive(serde::Deserialize, Default)]
+pub struct NeedsPageQuery {
+    /// A project id or key; blank is All projects. Absent: the remembered scope.
+    #[serde(default)]
+    project: Option<String>,
+}
+
 /// `GET /ui/needs`: everything waiting on the human as full cards (plan text, reply boxes,
-/// every action), grouped by kind.
+/// every action), grouped by kind; in a project scope, that project's cards and those about
+/// no project. The top bar's count stays every project's.
 pub async fn needs_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
+    axum::extract::Query(q): axum::extract::Query<NeedsPageQuery>,
 ) -> UiResult<Response> {
+    let project = super::nav::scoped_project(&state, &session, q.project).await?;
+    let scope = super::views::board_filter(
+        &*state.store,
+        &super::views::BoardQuery {
+            project,
+            expand: None,
+            priority: None,
+        },
+    )
+    .await?;
     let mut labels = Labels::load(&*state.store).await?;
-    let needs = Needs::load(&state, &mut labels).await?;
+    let mut needs = Needs::load(&state, &mut labels).await?;
     let shell = if session.partial {
         Shell::content_only(&session, Nav::Needs)
     } else {
         let pulse = super::views::pulse_with(&state, &mut labels, needs.len()).await?;
         Shell::with_pulse(&session, Nav::Needs, pulse)
     };
+    if let Some(p) = scope {
+        needs = needs.in_project(&p.key);
+    }
     html(&NeedsPage {
         shell,
         needs,
