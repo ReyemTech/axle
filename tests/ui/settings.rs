@@ -199,6 +199,15 @@ async fn overrides_show_from_both_scopes() {
     );
 }
 
+#[test]
+fn boosted_links_to_a_dotted_setting_id_scroll_by_get_element_by_id() {
+    // htmx scrolls to a boosted link's fragment with querySelector("#" + id), which reads the
+    // dot in setting-ui.theme as a class; app.js finds the row by id instead.
+    let js = include_str!("../../static/app.js");
+    assert!(js.contains("\"htmx:afterSettle\", scrollToBoostedAnchor") && js.contains("pathInfo"));
+    assert!(js.contains("document.getElementById(id)"));
+}
+
 #[tokio::test]
 async fn settings_follow_the_bar_scope_unless_the_url_names_one() {
     let app = app().await;

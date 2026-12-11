@@ -262,6 +262,20 @@
   followProjectAnchor();
   window.addEventListener("hashchange", followProjectAnchor);
 
+  // After a boosted link with a fragment, htmx looks the target up with querySelector("#" + id),
+  // so an id with a dot (setting-work.max_parallel_builds) never matches: find it by id here.
+  function scrollToBoostedAnchor(e) {
+    var info = e.detail && e.detail.boosted && e.detail.pathInfo;
+    if (!info || !info.anchor) return;
+    var id;
+    try { id = decodeURIComponent(info.anchor); } catch (err) { id = info.anchor; }
+    var target = document.getElementById(id);
+    if (!target) return;
+    target.scrollIntoView({ block: "start" });
+    if (target.getAttribute("tabindex") !== null) target.focus({ preventScroll: true });
+  }
+  document.addEventListener("htmx:afterSettle", scrollToBoostedAnchor);
+
   // Bulk-ack forms (Ack all, Ack these) post every rendered id; while the filter hides cards
   // they must only post the visible ones, and the button says how many that is.
   function visibleAckInputs(form) {
