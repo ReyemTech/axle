@@ -24,7 +24,6 @@ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Duration, Instant};
 
-use crate::events::Event;
 use crate::http::AppState;
 use crate::ui::needs::{Needs, NeedsFragment};
 use crate::ui::views::{Frames, Labels, PulseFragment, UiResult, pulse_with};
@@ -169,19 +168,6 @@ impl PulseHub {
     }
 }
 
-/// Events that cannot change a count.
-fn relevant(event: &Event) -> bool {
-    !matches!(
-        event,
-        Event::WakeRequested { .. }
-            | Event::AutonomyWakeRequested { .. }
-            | Event::WakeCancelled { .. }
-            | Event::WakeResult { .. }
-            | Event::ResetRequested { .. }
-            | Event::EnrollmentChanged { .. }
-    )
-}
-
 async fn run(state: AppState) {
     let hub = &state.ui.pulse;
     let mut rx = state.bus.subscribe();
@@ -190,7 +176,9 @@ async fn run(state: AppState) {
     loop {
         let trigger = tokio::select! {
             received = rx.recv() => match received {
-                Ok(event) => relevant(&event),
+                // Any event: the burst is computed at most once a second anyway, so none
+                // that might touch Needs you is missed.
+                Ok(_) => true,
                 Err(RecvError::Lagged(_)) => true,
                 Err(RecvError::Closed) => return,
             },
