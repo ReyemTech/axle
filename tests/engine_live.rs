@@ -527,9 +527,9 @@ store_matrix!(
             .await
             .unwrap();
         let fake = Arc::new(Fake::default());
-        let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::ZERO);
+        let ex = Executor::shadow(f.store.clone()).live(fake.clone());
         f.set("engine").await;
-        f.pass(&ex, &running(false)).await;
+        f.pass(&ex).await;
         assert_no_pr_writes(&f, &fake, "the PR is merged now (its newest snapshot)").await;
     }
 );
@@ -559,9 +559,9 @@ store_matrix!(
             .await
             .unwrap();
         let fake = Arc::new(Fake::default());
-        let ex = Executor::shadow(f.store.clone()).live(fake.clone(), Duration::ZERO);
+        let ex = Executor::shadow(f.store.clone()).live(fake.clone());
         f.set("engine").await;
-        f.pass(&ex, &running(false)).await;
+        f.pass(&ex).await;
         assert_no_pr_writes(&f, &fake, "the PR is closed now (Axle's PR row)").await;
     }
 );
