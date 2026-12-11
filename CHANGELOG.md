@@ -7,6 +7,78 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.1.16](https://github.com/ReyemTech/axle/compare/v0.1.15...v0.1.16) - 2026-12-11
+
+### Added
+
+- *(ui)* Board, Task page and remaining pages on components; shortcuts and help
+- *(ui)* Projects list and detail, grouped Settings with search and Undo
+- *(ui)* Home dashboard and Activity (Inbox and History merged)
+- *(ui)* the Needs you page follows the project scope
+- *(ui)* four primary nav items and More, global project scope, Cmd+K palette, Wake-ups toggle with confirm
+- notify dependents exactly once per stage, and tell related tasks
+- *(ui)* switch the Settings scope on change; phase 1 screenshots and docs
+- wake dependents when their dependency is ready, and say why a task was not routed
+- dependencies wait for the delivery stage they need
+- time every HTTP request by route and add Server-Timing to UI pages
+
+### Fixed
+
+- *(ui)* hold live refreshes while a confirm dialog is open
+- *(ui)* scroll to a setting row after boosted navigation
+- *(ui)* keep the board's View label with its choices; align the help list
+- *(ui)* scope the Undo row swap to the settings scope it saved
+- *(ui)* in-place project and settings searches are not boosted
+- *(ui)* keep the Activity and Home scope through send and handoff links
+- *(ui)* finished rows show the current PR; Archive keeps Activity's scope
+- *(ui)* Board finished links keep an explicit All projects; Home panel waits while a confirm or Show stale is open
+- *(ui)* For you in a project scope filters before its limit; Home rows on one line
+- *(ui)* card actions on a scoped Needs page keep its project
+- *(ui)* Enter in the palette acts on results for the current query
+- *(ui)* changing the project scope restarts History and feed pagination
+- *(ui)* an explicit All projects survives the board, History and Usage links
+- *(ui)* every confirm works without JavaScript; nav flows reload with a renewed session
+- *(ui)* choosing a scope on the search page goes Home
+- *(ui)* the Needs you page keeps its project scope on live re-fetch
+- *(ui)* More opens below the bar on a phone; phase 3 screenshots
+- *(handoff)* cancel a handoff its session worked past and ask again once
+- *(ui)* recompute the pushed counts on every event, at most once a second
+- *(ui)* open the snoozed lists after a boosted link to them
+- *(ui)* reload a page whose session was renewed under htmx; refetch every card for a kept filter after a boosted swap
+- *(ui)* keep expanded columns when switching board density
+- *(ui)* reload on theme changes; link the closed Needs strip to its cards without JavaScript
+- keep an existing dependency's until under the link write lock
+- read the session's own origin where git found it, so a relative GIT_DIR keeps its meaning
+- one deadline for every git call project detection makes
+- keep a literal # or ? in a file:// origin's path
+- percent-decode a file:// origin's path before following it
+- treat only an exact file://localhost authority as this machine
+- follow a local-path origin to the repository's own remote
+
+### Other
+
+- *(ui)* phase 5 screenshots; delivery form fits the project page and a phone
+- *(ui)* phase 4 screenshots; Home's scope keeps cards about no project
+- *(ui)* read the review-cap cards' tasks from the status lists, not one by one
+- *(ui)* share the Needs you counts, check one card on snooze, push needs-changed
+- *(store)* read Needs you's thread titles in one call; drive the board's blocker read from its links
+- index the human's unread and Needs-you lookups via send-time receipts
+- *(ui)* say why the pulse drain and the strip's once trigger are safe
+- *(ui)* boosted board and overview do not wait for the Needs you strip; keep style out of htmx settling
+- *(ui)* transport tests; strip rows load on open in existing tests
+- *(ui)* boosted content-only navigation, item actions, pushed top bar, lazy Needs strip
+- Merge pull request #280 from ReyemTech/feat/axl-c61c8d0b-ui-components
+- *(ui)* migrate pages to the component library
+- *(ui)* render every page through one Shell and TopBar component
+- say why an unblocked sanctioned task is routed whatever wake_on_new_task says
+- compress responses and serve hashed, immutable static assets
+- match the task and kind in SQLite's batch latest-row reads
+- stop caching host aliases
+- re-read a caller's agent when the identity cache may be stale
+- cut store calls per request with batch reads and an identity cache
+- page conflict events back to the episode start only
+- stop UI page reads from scanning whole task, PR and engine history
+
 ## [0.1.15](https://github.com/ReyemTech/axle/compare/v0.1.14...v0.1.15) - 2026-12-10
 
 ### Added
