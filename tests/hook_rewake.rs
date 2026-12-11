@@ -121,6 +121,8 @@ fn spawn(home: &Path, args: &[&str], stdin: &str, envs: &[(&str, &str)]) -> Chil
         .env_clear()
         .env("HOME", home)
         .env("AXL_TOKEN", "tok")
+        // Never the real release check: a test that wants it passes a local stub URL.
+        .env("AXL_RELEASES_URL", "off")
         .envs(envs.iter().copied())
         .stdin(Stdio::from(std::fs::File::open(&input).unwrap()))
         .stdout(Stdio::piped())
