@@ -3,10 +3,11 @@
 //! Two kinds, one rule: a page composes components and never writes their markup itself
 //! (`tests/ui/lint.rs` enforces it, with no exceptions).
 //!
-//! - **Macros** in `templates/components/{ui,forms,layout,pulse}.html` for small stateless
+//! - **Macros** in `templates/components/{ui,forms,layout,pulse,picker}.html` for small stateless
 //!   pieces: the CSRF field, the project pill, state marks, chips, short ids, empty, loading
 //!   and error lines, flashes, action forms, field rows, page heads, cards, lists and
-//!   settings sections.
+//!   settings sections; the searchable picker (`picker::select`, its options a
+//!   [`PickerOptions`]).
 //! - **Typed components** here, each a struct with its template under
 //!   `templates/components/`, for anything with data or logic: the page [`Shell`] and its
 //!   [`TopBar`], the [`ProjectPicker`], the [`DataTable`], the [`ConfirmDialog`] and the
@@ -18,12 +19,14 @@
 mod composer;
 mod dialog;
 pub mod gallery;
+mod picker;
 mod project_picker;
 mod shell;
 mod table;
 
 pub use composer::Composer;
 pub use dialog::ConfirmDialog;
+pub use picker::{PickerGroup, PickerItem, PickerOptions};
 pub use project_picker::{PickerOption, ProjectPicker};
 pub use shell::{GO_KEYS, GoKey, NAV_ITEMS, Nav, NavGroup, NavItem, Shell, TopBar, go_keys};
 pub use table::{Cell, Column, DataTable};

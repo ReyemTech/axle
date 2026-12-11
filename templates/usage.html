@@ -1,6 +1,7 @@
 {% extends "components/shell.html" %}
 {% import "components/layout.html" as layout %}
 {% import "components/ui.html" as ui %}
+{% import "components/picker.html" as picker %}
 {% block title %}Usage{% endblock %}
 {% block content %}
 {% call layout::page_head("Usage") %}
@@ -26,11 +27,7 @@
     {{ project_picker }}
   </div>
   <div class="field">
-    <label for="usage-agent">Agent</label>
-    <select id="usage-agent" name="agent">
-      <option value=""{% if agent_any %} selected{% endif %}>All agents</option>
-      {% for o in agents %}<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
-    </select>
+    {% call picker::select("usage-agent", "agent", "Agent", agents, placeholder = "Search agents") %}{% endcall %}
   </div>
   <div class="field">
     <label for="usage-harness">Harness</label>

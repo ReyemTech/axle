@@ -1,0 +1,171 @@
+//! The searchable picker (`picker::select`, `static/picker.js`): the macro renders a labelled
+//! native select that works without JavaScript, and every page loads the script that
+//! enhances it.
+
+use super::*;
+
+fn sel(css: &str) -> Selector {
+    Selector::parse(css).unwrap()
+}
+
+fn option_pairs(doc: &Html, css: &str) -> Vec<(String, String, bool)> {
+    doc.select(&sel(css))
+        .map(|o| {
+            (
+                o.value().attr("value").unwrap_or_default().to_string(),
+                o.text().collect::<String>(),
+                o.value().attr("selected").is_some(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_usage_agent_filter_is_a_picker_over_a_native_select() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mbp", "claude-code").await;
+    app.agent(INFRA, "studio", "codex").await;
+    let cookie = app.login().await;
+    let page = app
+        .get(&format!("/ui/usage?agent={}", a.agent.id), Some(&cookie))
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let doc = page.html();
+
+    let select = doc
+        .select(&sel("select#usage-agent"))
+        .next()
+        .expect("the agent select");
+    let v = select.value();
+    assert_eq!(v.attr("name"), Some("agent"));
+    assert!(v.attr("data-picker").is_some(), "enhanced by picker.js");
+    assert_eq!(v.attr("data-picker-placeholder"), Some("Search agents"));
+    assert!(v.attr("multiple").is_none(), "one agent at a time");
+    assert!(
+        v.attr("data-picker-src").is_none(),
+        "filters its own options"
+    );
+    assert_eq!(
+        page.attrs("label#usage-agent-label", "for"),
+        ["usage-agent"],
+        "a real label, for the select"
+    );
+
+    // "All agents" first, then each agent under its project's optgroup; the one in the
+    // query is selected.
+    let opts = option_pairs(&doc, "select#usage-agent option");
+    assert_eq!(opts[0], (String::new(), "All agents".into(), false));
+    assert_eq!(
+        opts[1..]
+            .iter()
+            .map(|(_, l, s)| (l.as_str(), *s))
+            .collect::<Vec<_>>(),
+        [("claude-code@mbp", true), ("codex@studio", false)]
+    );
+    assert_eq!(opts[1].0, a.agent.id.to_string());
+    assert_eq!(
+        page.attrs("select#usage-agent optgroup", "label").len(),
+        1,
+        "one project, one group"
+    );
+    assert_eq!(
+        doc.select(&sel("select#usage-agent optgroup option"))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn no_agent_in_the_query_selects_all_agents() {
+    let app = app().await;
+    app.agent(INFRA, "mbp", "claude-code").await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/usage", Some(&cookie)).await;
+    let opts = option_pairs(&page.html(), "select#usage-agent option");
+    assert_eq!(opts[0], (String::new(), "All agents".into(), true));
+    assert!(opts[1..].iter().all(|(_, _, s)| !s));
+}
+
+#[tokio::test]
+async fn the_gallery_shows_multiple_and_server_search_pickers() {
+    let app = app_with(|c| c.ui_gallery = true).await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/components", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let doc = page.html();
+    let many = doc
+        .select(&sel(
+            "[data-gallery=search-picker] select#gallery-pick-many",
+        ))
+        .next()
+        .expect("the multiple picker");
+    assert!(many.value().attr("multiple").is_some());
+    assert!(many.value().attr("data-picker").is_some());
+    assert_eq!(
+        page.attrs("select#gallery-pick-many optgroup", "label"),
+        ["web-app", "billing-api", "docs-site"]
+    );
+    assert_eq!(
+        page.attrs("select#gallery-pick-many option[selected]", "value"),
+        ["a1", "a3"],
+        "several values selected"
+    );
+    assert_eq!(
+        page.attrs("select#gallery-pick-search", "data-picker-src"),
+        ["/ui/components/picker-search?q="]
+    );
+
+    // The search answers with option elements only, escaped.
+    let found = app
+        .get("/ui/components/picker-search?q=AcMe%2Fd", Some(&cookie))
+        .await;
+    assert_eq!(found.status, StatusCode::OK);
+    assert_eq!(
+        found.body,
+        "<option value=\"acme/docs\">acme/docs</option>\
+         <option value=\"acme/design-system\">acme/design-system</option>"
+    );
+    let off = app_with(|_| {}).await;
+    let cookie = off.login().await;
+    assert_eq!(
+        off.get("/ui/components/picker-search?q=a", Some(&cookie))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn every_page_loads_picker_js_and_it_is_served_as_javascript() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/usage", Some(&cookie)).await;
+    let srcs = page.attrs("head script[src]", "src");
+    let picker = srcs
+        .iter()
+        .find(|s| s.starts_with("/ui/static/picker.") && s.ends_with(".js"))
+        .unwrap_or_else(|| panic!("picker.js in the layout: {srcs:?}"));
+    assert_eq!(picker, &axle::ui::assets::url("picker.js"));
+    let deferred = page.attrs(&format!("head script[src=\"{picker}\"]"), "defer");
+    assert_eq!(deferred.len(), 1, "deferred like the other scripts");
+
+    let res = app
+        .router
+        .clone()
+        .oneshot(Request::get(picker.as_str()).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()[header::CONTENT_TYPE],
+        "text/javascript; charset=utf-8"
+    );
+    assert_eq!(
+        res.headers()[header::CACHE_CONTROL],
+        axle::ui::assets::IMMUTABLE
+    );
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let js = String::from_utf8(body.to_vec()).unwrap();
+    assert!(js.contains("select[data-picker]"));
+    assert!(js.contains("role: \"combobox\""));
+}

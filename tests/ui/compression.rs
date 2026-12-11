@@ -113,13 +113,14 @@ async fn pages_link_hashed_immutable_assets() {
     let cookie = app.login().await;
     let page = app.get("/ui/", Some(&cookie)).await;
     let urls = asset_urls(&page);
-    assert_eq!(urls.len(), 5, "{urls:?}");
+    assert_eq!(urls.len(), 6, "{urls:?}");
     for (url, plain) in urls.iter().zip([
         "app.css",
         "htmx.min.js",
         "htmx-ext-sse.js",
         "htmx-ext-preload.js",
         "app.js",
+        "picker.js",
     ]) {
         assert_eq!(*url, axle::ui::assets::url(plain));
         let (stem, ext) = plain.rsplit_once('.').unwrap();
@@ -178,7 +179,8 @@ async fn pages_link_hashed_immutable_assets() {
             "htmx.min.js",
             "htmx-ext-sse.js",
             "htmx-ext-preload.js",
-            "app.js"
+            "app.js",
+            "picker.js"
         ]
         .map(axle::ui::assets::url),
         "{}",

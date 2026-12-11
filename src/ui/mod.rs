@@ -214,6 +214,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/home/panel", get(home::panel))
         .route("/ui/pulse", get(views::pulse))
         .route("/ui/components", get(components::gallery::gallery))
+        .route(
+            "/ui/components/picker-search",
+            get(components::gallery::picker_search),
+        )
         .route("/ui/board", get(views::board))
         .route("/ui/board/columns", get(views::board_columns))
         .route("/ui/board/autonomy", get(views::board_autonomy))
