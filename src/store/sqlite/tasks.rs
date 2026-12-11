@@ -937,7 +937,7 @@ impl SqliteStore {
                     e.payload, e.created_at
                FROM (SELECT DISTINCT value AS listed_id FROM json_each(?2)) j
                CROSS JOIN task_events e
-              WHERE e.scope_id = ?1
+              WHERE e.scope_id = ?1 AND e.task_id = j.listed_id AND e.kind = ?3
                 AND e.id = (SELECT b.id FROM task_events b
                              WHERE b.scope_id = ?1 AND b.task_id = j.listed_id AND b.kind = ?3
                              ORDER BY b.created_at DESC, b.id DESC LIMIT 1)",

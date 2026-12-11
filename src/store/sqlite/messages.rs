@@ -422,7 +422,7 @@ impl SqliteStore {
             message_cols!(),
             " FROM (SELECT DISTINCT value AS listed_id FROM json_each(?2)) j
               CROSS JOIN messages m
-             WHERE m.scope_id = ?1
+             WHERE m.scope_id = ?1 AND m.task_id = j.listed_id AND m.kind = ?3
                AND m.seq = (SELECT MAX(b.seq) FROM messages b
                              WHERE b.scope_id = ?1 AND b.task_id = j.listed_id AND b.kind = ?3)"
         ))

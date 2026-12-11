@@ -284,7 +284,7 @@ impl SqliteStore {
                     w.runner_id, w.run_id, w.outcome, w.detail, w.pr_url, w.created_at
                FROM (SELECT DISTINCT value AS listed_id FROM json_each(?2)) j
                CROSS JOIN wake_attempts w
-              WHERE w.scope_id = ?1
+              WHERE w.scope_id = ?1 AND w.session_id = j.listed_id
                 AND w.id = (SELECT b.id FROM wake_attempts b
                              WHERE b.scope_id = ?1 AND b.session_id = j.listed_id
                                AND b.kind = 'wake' AND b.outcome = 'sent'
