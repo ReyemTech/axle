@@ -79,9 +79,11 @@ pub fn detect(cwd: &Path, env: &Env, host: &str) -> Detected {
     if let Some(key) = pinned(cwd, env) {
         return Detected { key, folder: None };
     }
-    let root = project_root(cwd);
+    // One deadline for every git call detection makes, however many local hops it follows.
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let root = git_toplevel(cwd, deadline).unwrap_or_else(|| cwd.to_path_buf());
     let folder = Some(folder_hash(&root));
-    let key = origin_key(&root)
+    let key = origin_key(&root, deadline)
         .map(|o| o.key)
         .or_else(|| local_key(host, &root));
     Detected { key, folder }
@@ -104,26 +106,26 @@ struct OriginKey {
 /// repository seen twice (a cycle), a path that is not a repository, a repository without
 /// an `origin`, or any git error gives `None`, so the caller falls back to a local project.
 /// Linked worktrees share their repository's config, so they resolve like it.
-fn origin_key(root: &Path) -> Option<OriginKey> {
-    let mut url = git_origin(root, false)?;
+fn origin_key(root: &Path, deadline: Instant) -> Option<OriginKey> {
+    let mut url = git_origin(root, false, deadline)?;
     if let Some(key) = normalize_origin(&url) {
         return Some(OriginKey {
             key,
             clone_of: None,
         });
     }
-    let mut seen = vec![git_common_dir(root, false)?];
+    let mut seen = vec![git_common_dir(root, false, deadline)?];
     let mut dir = root.to_path_buf();
     let mut clone_of = None;
     for _ in 0..MAX_LOCAL_HOPS {
         let next = local_repository(&dir, &url)?;
-        let id = git_common_dir(&next, true)?;
+        let id = git_common_dir(&next, true, deadline)?;
         if seen.contains(&id) {
             return None;
         }
         seen.push(id);
         clone_of.get_or_insert_with(|| next.clone());
-        url = git_origin(&next, true)?;
+        url = git_origin(&next, true, deadline)?;
         if let Some(key) = normalize_origin(&url) {
             return Some(OriginKey { key, clone_of });
         }
@@ -213,7 +215,7 @@ fn local_path(url: &str) -> Option<PathBuf> {
 
 /// The folder a session's project belongs to: the git top level, else `cwd`.
 pub fn project_root(cwd: &Path) -> PathBuf {
-    git_toplevel(cwd).unwrap_or_else(|| cwd.to_path_buf())
+    git_toplevel(cwd, Instant::now() + GIT_TIMEOUT).unwrap_or_else(|| cwd.to_path_buf())
 }
 
 /// The pin for `cwd`: `Some(key)` when `AXL_PROJECT` or an `.axl` file decides it (`None`
@@ -279,7 +281,7 @@ pub fn describe(cwd: &Path, env: &Env, host: &str) -> String {
         };
     }
     let root = project_root(cwd);
-    match origin_key(&root) {
+    match origin_key(&root, Instant::now() + GIT_TIMEOUT) {
         Some(OriginKey {
             key,
             clone_of: Some(source),
@@ -358,12 +360,13 @@ pub fn is_folder_hash(value: &str) -> bool {
 }
 
 /// `git rev-parse --show-toplevel` in `cwd`, if git is installed and `cwd` is in a work tree.
-fn git_toplevel(cwd: &Path) -> Option<PathBuf> {
-    git_stdout(cwd, &["rev-parse", "--show-toplevel"], false).map(PathBuf::from)
+fn git_toplevel(cwd: &Path, deadline: Instant) -> Option<PathBuf> {
+    git_stdout(cwd, &["rev-parse", "--show-toplevel"], false, deadline).map(PathBuf::from)
 }
 
-/// The longest one `git` call may take before it is killed and treated as failed, so a
-/// hung filesystem never holds up a session start (the bridge and hooks are fail-open).
+/// The longest project detection's git calls may take together (one shared deadline, however
+/// many local hops are followed) before the running call is killed and treated as failed, so
+/// a hung filesystem never holds up a session start (the bridge and hooks are fail-open).
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Variables that would point `git -C <dir>` at another repository than `dir`.
@@ -375,9 +378,12 @@ const GIT_REPO_VARS: [&str; 4] = [
 ];
 
 /// The trimmed standard output of `git -C <dir> <args>`; `None` if git is missing, fails,
-/// prints nothing, or runs longer than `GIT_TIMEOUT`. `isolated` drops the variables that
+/// prints nothing, or is still running at `deadline`. `isolated` drops the variables that
 /// would redirect git elsewhere, for repositories other than the session's own.
-fn git_stdout(dir: &Path, args: &[&str], isolated: bool) -> Option<String> {
+fn git_stdout(dir: &Path, args: &[&str], isolated: bool, deadline: Instant) -> Option<String> {
+    if Instant::now() >= deadline {
+        return None;
+    }
     use std::io::Read;
     let mut cmd = Command::new("git");
     cmd.arg("-C")
@@ -392,7 +398,6 @@ fn git_stdout(dir: &Path, args: &[&str], isolated: bool) -> Option<String> {
         }
     }
     let mut child = cmd.spawn().ok()?;
-    let deadline = Instant::now() + GIT_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -415,11 +420,12 @@ fn git_stdout(dir: &Path, args: &[&str], isolated: bool) -> Option<String> {
 
 /// The canonical path of the repository's common git directory (shared by all its
 /// worktrees), which identifies a repository however it is reached.
-fn git_common_dir(dir: &Path, isolated: bool) -> Option<PathBuf> {
+fn git_common_dir(dir: &Path, isolated: bool, deadline: Instant) -> Option<PathBuf> {
     let common = PathBuf::from(git_stdout(
         dir,
         &["rev-parse", "--git-common-dir"],
         isolated,
+        deadline,
     )?);
     std::fs::canonicalize(dir.join(common)).ok()
 }
@@ -447,8 +453,13 @@ pub fn nearest_project_file(cwd: &Path) -> Option<PathBuf> {
 }
 
 /// `git config --get remote.origin.url` in `dir`, if git is installed and there is one.
-fn git_origin(dir: &Path, isolated: bool) -> Option<String> {
-    git_stdout(dir, &["config", "--get", "remote.origin.url"], isolated)
+fn git_origin(dir: &Path, isolated: bool, deadline: Instant) -> Option<String> {
+    git_stdout(
+        dir,
+        &["config", "--get", "remote.origin.url"],
+        isolated,
+        deadline,
+    )
 }
 
 /// A git remote URL as `host/path`: lowercase, no user, no port, no `.git` suffix. SSH
