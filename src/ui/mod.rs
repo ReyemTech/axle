@@ -466,11 +466,18 @@ async fn require_session(State(state): State<AppState>, req: Request, next: Next
         clear_notice = Some(ui_cookie(&state, &state.ui.notice_cookie, "", 0));
     }
     req.extensions_mut().insert(session);
+    // An htmx request that started a fresh session (an expired one, a restart): the page's
+    // CSRF token belongs to the old session, so its next POST would be refused. Reload it.
+    let renewed_under_htmx = new_cookie.is_some() && req.headers().contains_key("hx-request");
     let mut res = next.run(req).await;
     for cookie in [new_cookie, clear_notice].into_iter().flatten() {
         res.headers_mut().append(header::SET_COOKIE, cookie);
     }
     transport::finish_boosted(&mut res, boost);
+    if renewed_under_htmx {
+        res.headers_mut()
+            .insert("hx-refresh", HeaderValue::from_static("true"));
+    }
     res
 }
 

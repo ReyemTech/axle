@@ -491,7 +491,12 @@
     });
   }
   document.addEventListener("htmx:afterSettle", function (e) {
-    if (e.target && e.target.id === "main") markCurrentTab();
+    if (e.target && e.target.id === "main") {
+      markCurrentTab();
+      // A new page's columns arrive capped: a filter kept in the bar asks for every card.
+      fetchedAll = false;
+      if (searchQuery() !== "") refetchForSearch();
+    }
     if (e.target === document.body) markCurrentTab();
   });
 

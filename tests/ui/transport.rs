@@ -488,3 +488,56 @@ async fn density_links_are_not_boosted() {
     );
     assert!(select_texts(&board, "a[data-density-link]:not([hx-boost=\"false\"])").is_empty());
 }
+
+#[tokio::test]
+async fn an_htmx_request_that_starts_a_session_reloads_the_page() {
+    // No sign-in: an unknown cookie (a restart, an expiry) starts a fresh session whose token
+    // the open page does not have, so htmx is told to reload it.
+    let app = open_app(&[("AXL_UI_AUTH", "none")]).await;
+    let host = "127.0.0.1:7420";
+    for boosted in [true, false] {
+        let mut req = Request::get("/ui/board")
+            .header(header::HOST, host)
+            .header(header::COOKIE, "axl_ui_gone=stale")
+            .header("HX-Request", "true");
+        if boosted {
+            req = req.header("HX-Boosted", "true");
+        }
+        let (headers, page) = send_full(&app, req.body(Body::empty()).unwrap()).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(headers.contains_key(header::SET_COOKIE), "a fresh session");
+        assert_eq!(headers["hx-refresh"], "true", "boosted: {boosted}");
+    }
+    // A plain page load with a fresh session renders its own token: no reload needed.
+    let (headers, page) = send_full(&app, get_host("/ui/board", host, None)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(headers.get("hx-refresh").is_none());
+    // Nor does an htmx request in a session the server knows.
+    let cookie = cookie_pair(headers[header::SET_COOKIE].to_str().unwrap());
+    let req = Request::get("/ui/board")
+        .header(header::HOST, host)
+        .header(header::COOKIE, &cookie)
+        .header("HX-Request", "true")
+        .header("HX-Boosted", "true")
+        .body(Body::empty())
+        .unwrap();
+    let (headers, _) = send_full(&app, req).await;
+    assert!(headers.get("hx-refresh").is_none());
+}
+
+#[test]
+fn a_kept_filter_fetches_every_card_after_a_boosted_swap() {
+    // The top bar's filter survives boosted navigation; the new page's capped columns are
+    // refetched uncapped when it is in use (static/app.js, htmx:afterSettle on #main).
+    let js = include_str!("../../static/app.js");
+    let start = js
+        .find("document.addEventListener(\"htmx:afterSettle\", function")
+        .expect("afterSettle handler");
+    let handler = &js[start..start + js[start..].find("});").unwrap()];
+    assert!(handler.contains("e.target.id === \"main\""), "{handler}");
+    assert!(handler.contains("fetchedAll = false"), "{handler}");
+    assert!(
+        handler.contains("if (searchQuery() !== \"\") refetchForSearch();"),
+        "{handler}"
+    );
+}
