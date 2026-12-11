@@ -2736,9 +2736,11 @@ impl TaskService {
     /// `relate`, with the stage each `blocked-by` / `blocks` addition waits for (`until`, by
     /// target; refused for any other addition). An addition without one keeps the pair's
     /// existing link's `until` when it is already there, else takes its default
-    /// (`default_until`). A new `until` on an existing link replaces it, re-arming the gate:
-    /// the dependent is released again once the blocker meets the new stage. Returns the
-    /// task and the `until` chosen for each dependency addition.
+    /// (`default_until`); the store decides which under its write lock, so a concurrent
+    /// change of the link is never undone by a stale read. A new `until` on an existing link
+    /// replaces it, re-arming the gate: the dependent is released again once the blocker
+    /// meets the new stage. Returns the task and the `until` each dependency addition's link
+    /// holds after the write.
     pub async fn relate_with(
         &self,
         by: Caller<'_>,
@@ -2750,7 +2752,7 @@ impl TaskService {
         let (adds, removes, duplicates) = normalize_links(id, add, remove)?;
         check_until(&adds, until)?;
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
-        let chosen = self.resolve_link_until(&task, &adds, until).await?;
+        let defaults = self.link_defaults(&task, &adds, until).await?;
         if !duplicates.is_empty() && task.status == TaskStatus::Done {
             return Err(TaskError::DuplicateOfDone);
         }
@@ -2802,18 +2804,20 @@ impl TaskService {
             },
             token: by.token(),
             max_links: MAX_LINKS,
-            until: &chosen,
+            until,
+            default_until: &defaults,
             event: self.event(id, by.actor(), TaskEventKind::Related, None, None),
             cancel,
         };
-        let (task, added, removed, cancelled) = match self.store.relate_tasks(&req).await? {
+        let (task, added, removed, held, cancelled) = match self.store.relate_tasks(&req).await? {
             Related::Applied {
                 task,
                 added,
                 removed,
+                until: held,
                 cancelled,
                 ..
-            } => (task, added, removed, cancelled),
+            } => (task, added, removed, held, cancelled),
             Related::DuplicateOfDone => return Err(TaskError::DuplicateOfDone),
             Related::Denied => {
                 self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
@@ -2844,55 +2848,33 @@ impl TaskService {
                 self.message_created(m).await;
             }
         }
-        Ok((task, chosen))
+        Ok((task, held))
     }
 
-    /// The `until` each dependency addition of `task` waits for: the caller's, else the
-    /// pair's existing link's of the same direction, else the default.
-    async fn resolve_link_until(
+    /// The `until` each dependency addition of `task` without an explicit one would take if
+    /// its link is new (`default_until`). Whether the link is new, and so whether the default
+    /// applies, is decided by the store under its write lock: an existing link keeps its own.
+    async fn link_defaults(
         &self,
         task: &Task,
         adds: &[(TaskId, LinkKind)],
         until: &[(TaskId, DependUntil)],
     ) -> Result<Vec<(TaskId, DependUntil)>, TaskError> {
         let mut out = Vec::new();
-        let mut links: Option<Vec<TaskLink>> = None;
         for (target, kind) in adds {
             let (stored, reversed) = kind.stored();
-            if stored != LinkKind::BlockedBy {
+            if stored != LinkKind::BlockedBy || until.iter().any(|(t, _)| t == target) {
                 continue;
             }
-            if let Some((_, u)) = until.iter().find(|(t, _)| t == target) {
-                out.push((*target, *u));
-                continue;
-            }
-            let (from, to) = if reversed {
-                (*target, task.id)
+            let Some(other) = self.store.get_task(*target).await? else {
+                return Err(TaskError::UnknownLinkTarget(*target));
+            };
+            let (dependent, blocker) = if reversed {
+                (other.project_id, task)
             } else {
-                (task.id, *target)
+                (task.project_id, &other)
             };
-            if links.is_none() {
-                links = Some(self.store.task_links(task.id).await?);
-            }
-            let existing = links
-                .iter()
-                .flatten()
-                .find(|l| l.kind == LinkKind::BlockedBy && l.task_id == from && l.target_id == to);
-            let chosen = match existing.and_then(|l| l.until) {
-                Some(u) => u,
-                None => {
-                    let Some(other) = self.store.get_task(*target).await? else {
-                        return Err(TaskError::UnknownLinkTarget(*target));
-                    };
-                    let (dependent, blocker) = if reversed {
-                        (other.project_id, task)
-                    } else {
-                        (task.project_id, &other)
-                    };
-                    self.default_until(dependent, blocker).await?
-                }
-            };
-            out.push((*target, chosen));
+            out.push((*target, self.default_until(dependent, blocker).await?));
         }
         Ok(out)
     }

@@ -261,6 +261,7 @@ async fn cross_scope_reference_refused() {
                     token: None,
                     max_links: 10,
                     until: &[],
+                    default_until: &[],
                     cancel: None,
                     event: TaskEvent {
                         id: uuid::Uuid::now_v7(),

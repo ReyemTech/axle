@@ -28,6 +28,7 @@ pg_scope_matrix!(
                 token: None,
                 max_links: 10,
                 until: &[],
+                default_until: &[],
                 cancel: None,
                 event: w.event(TaskEventKind::Edited),
             })
@@ -47,6 +48,7 @@ pg_scope_matrix!(
                 token: None,
                 max_links: 10,
                 until: &[],
+                default_until: &[],
                 cancel: None,
                 event: w.event(TaskEventKind::Edited),
             })
@@ -83,6 +85,7 @@ pg_scope_matrix!(
                 token: None,
                 max_links: 10,
                 until: &until,
+                default_until: &[],
                 cancel: None,
                 event: w.event(TaskEventKind::Edited),
             })
@@ -112,6 +115,7 @@ pg_scope_matrix!(
                 token: None,
                 max_links: 10,
                 until: &until,
+                default_until: &[],
                 cancel: None,
                 event: w.event(TaskEventKind::Edited),
             })

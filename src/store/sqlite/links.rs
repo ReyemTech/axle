@@ -99,6 +99,7 @@ impl SqliteStore {
         }
         let mut added = Vec::new();
         let mut previous_until = Vec::new();
+        let mut until_held = Vec::new();
         for (target, asked) in req.add {
             let target_s = target.to_string();
             let exists: Option<i64> =
@@ -119,7 +120,13 @@ impl SqliteStore {
             } else {
                 (req.task, *target)
             };
-            let until = (kind == LinkKind::BlockedBy).then(|| until_for(req.until, *target));
+            let blocked_by = kind == LinkKind::BlockedBy;
+            // The caller's explicit `until`; `None` keeps an existing link's.
+            let explicit = if blocked_by {
+                until_for(req.until, *target)
+            } else {
+                None
+            };
             // The pair's link of this kind and direction, and its `until` (`NULL`: merged).
             let same: Option<Option<String>> = sqlx::query_scalar(
                 "SELECT until_stage FROM task_links WHERE scope_id = ?1 AND task_id = ?2
@@ -138,13 +145,24 @@ impl SqliteStore {
                         .map(parse_text::<DependUntil>)
                         .transpose()?
                         .unwrap_or(DependUntil::Merged);
-                    match until {
+                    match explicit {
                         Some(u) if u != stored => Some(stored),
-                        _ => continue,
+                        _ => {
+                            if blocked_by {
+                                until_held.push((*target, stored));
+                            }
+                            continue;
+                        }
                     }
                 }
                 None => None,
             };
+            // Written: the explicit `until`, else (a new link) the caller's default.
+            let until = blocked_by.then(|| {
+                explicit
+                    .or_else(|| until_for(req.default_until, *target))
+                    .unwrap_or(DependUntil::Merged)
+            });
             // Refused before the pair's old link is touched: a refusal writes nothing.
             if kind == LinkKind::BlockedBy && blocks_through(&mut tx, in_scope, to, from).await? {
                 tx.rollback().await?;
@@ -171,6 +189,9 @@ impl SqliteStore {
             if let Some(p) = replaced {
                 previous_until.push((*target, p));
             }
+            if let Some(u) = until {
+                until_held.push((*target, u));
+            }
             added.push(TaskLink {
                 task_id: from,
                 target_id: to,
@@ -186,6 +207,7 @@ impl SqliteStore {
                 added,
                 previous_until,
                 removed,
+                until: until_held,
                 cancelled: None,
             });
         }
@@ -243,6 +265,7 @@ impl SqliteStore {
             added,
             previous_until,
             removed,
+            until: until_held,
             cancelled,
         })
     }

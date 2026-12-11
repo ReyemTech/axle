@@ -14,11 +14,16 @@ pub struct RelateRequest<'a> {
     /// A `Blocks` kind is written reversed, as the target's `BlockedBy` link (see
     /// `LinkKind::stored`).
     pub add: &'a [(TaskId, LinkKind)],
-    /// The stage each `blocked-by` / `blocks` addition waits for, by target (resolved by the
-    /// caller); a target missing here waits for `merged`. Re-adding a `blocked-by` link with
-    /// another `until` replaces it: the link is written again (a new `created_at`), so a
-    /// release that covered the old link no longer covers it (see `release_dependents`).
+    /// The stage a `blocked-by` / `blocks` addition explicitly asks for, by target; a target
+    /// missing here asked for none. Re-adding a `blocked-by` link with another `until`
+    /// replaces it: the link is written again (a new `created_at`), so a release that covered
+    /// the old link no longer covers it (see `release_dependents`). Re-adding one without an
+    /// `until` keeps the pair's stored link as it is, read under the write's lock.
     pub until: &'a [(TaskId, DependUntil)],
+    /// The stage a new `blocked-by` / `blocks` link without an explicit `until` waits for, by
+    /// target (resolved by the caller); a target missing here waits for `merged`. Never
+    /// applied to a pair whose link of that kind and direction already exists.
+    pub default_until: &'a [(TaskId, DependUntil)],
     /// Tasks whose link with `task` (either way) is removed.
     pub remove: &'a [TaskId],
     /// `None`: the human; else the agent (allowed as creator) and its session (as holder).
@@ -59,6 +64,9 @@ pub enum Related {
         previous_until: Vec<(TaskId, DependUntil)>,
         /// The tasks whose link was removed.
         removed: Vec<TaskId>,
+        /// For each `blocked-by` / `blocks` addition: the other task and the `until` its link
+        /// holds after the write (the stored one when the link was kept as it was).
+        until: Vec<(TaskId, DependUntil)>,
         /// The duplicate's cancellation, when `cancel` applied.
         cancelled: Option<Transitioned>,
     },
@@ -79,12 +87,9 @@ pub struct Blocker {
     pub title: String,
 }
 
-/// The `until` an addition to `target` waits for, from a request's `until` list.
-pub fn until_for(until: &[(TaskId, DependUntil)], target: TaskId) -> DependUntil {
-    until
-        .iter()
-        .find(|(t, _)| *t == target)
-        .map_or(DependUntil::Merged, |(_, u)| *u)
+/// The `until` a request's list (`until` or `default_until`) names for `target`, if any.
+pub fn until_for(until: &[(TaskId, DependUntil)], target: TaskId) -> Option<DependUntil> {
+    until.iter().find(|(t, _)| *t == target).map(|(_, u)| *u)
 }
 
 /// The event payload for changed links of `task`, each as seen from it: the other task and

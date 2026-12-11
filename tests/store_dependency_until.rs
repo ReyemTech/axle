@@ -21,7 +21,8 @@ use axle::service::tasks::{
     BlockInput, Caller, ClaimOutcome, Completion, NewTask, TaskError, TaskService,
 };
 use axle::service::wake::WakeService;
-use axle::store::{ReachedDetail, StageMove, Store, UnblockRule};
+use axle::store::{ReachedDetail, RelateRequest, Related, StageMove, Store, UnblockRule};
+use common::pausing_store::PausingStore;
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -545,6 +546,173 @@ store_matrix!(
         let events = env.unblocked(dependent.id).await;
         assert_eq!(events.len(), 2, "released again for the new gate");
         assert_eq!(events[1].0["reached"], "released");
+    }
+);
+
+store_matrix!(an_omitted_until_keeps_the_stored_link, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store).await;
+    // Same project: the default would be `merged`.
+    let blocker = env.task(NIMBUS, "a").await;
+    let dependent = env
+        .task_until(NIMBUS, "b", &[blocker.id], Some(DependUntil::Released))
+        .await;
+    let before = env.store.task_links(dependent.id).await.unwrap();
+
+    // Re-adding it without `until` keeps `released` and writes nothing.
+    env.clock.advance(Duration::seconds(1));
+    let (_, held) = env
+        .tasks
+        .relate_with(
+            Caller::Human,
+            dependent.id,
+            &[(blocker.id, LinkKind::BlockedBy)],
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(held, [(blocker.id, DependUntil::Released)]);
+    assert_eq!(env.store.task_links(dependent.id).await.unwrap(), before);
+    env.stage(blocker.id, DeliveryStage::Merged).await;
+    assert_eq!(env.unsatisfied(dependent.id).await, [blocker.id]);
+
+    // An explicit value still overrides it.
+    env.clock.advance(Duration::seconds(1));
+    let (_, held) = env
+        .tasks
+        .relate_with(
+            Caller::Human,
+            dependent.id,
+            &[(blocker.id, LinkKind::BlockedBy)],
+            &[],
+            &[(blocker.id, DependUntil::Merged)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(held, [(blocker.id, DependUntil::Merged)]);
+    assert_eq!(
+        env.link_until(dependent.id, blocker.id).await,
+        Some(DependUntil::Merged)
+    );
+    assert!(env.unsatisfied(dependent.id).await.is_empty());
+});
+
+store_matrix!(
+    the_store_keeps_an_existing_link_over_a_stale_default,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store).await;
+        let blocker = env.task(NIMBUS, "a").await;
+        let dependent = env
+            .task_until(NIMBUS, "b", &[blocker.id], Some(DependUntil::Released))
+            .await;
+        let fresh = env.task(NIMBUS, "c").await;
+        // A caller's default (`merged`) applies only to the new link, never to the stored one.
+        let add = [
+            (blocker.id, LinkKind::BlockedBy),
+            (fresh.id, LinkKind::BlockedBy),
+        ];
+        let defaults = [
+            (blocker.id, DependUntil::Merged),
+            (fresh.id, DependUntil::Deployed),
+        ];
+        env.clock.advance(Duration::seconds(1));
+        let related = env
+            .store
+            .relate_tasks(&RelateRequest {
+                task: dependent.id,
+                add: &add,
+                remove: &[],
+                editor: None,
+                token: None,
+                max_links: 20,
+                until: &[],
+                default_until: &defaults,
+                cancel: None,
+                event: axle::domain::TaskEvent {
+                    id: uuid::Uuid::now_v7(),
+                    task_id: dependent.id,
+                    at: env.now(),
+                    actor: Actor::Human,
+                    kind: TaskEventKind::Related,
+                    note: None,
+                    payload: None,
+                },
+            })
+            .await
+            .unwrap();
+        let Related::Applied {
+            added,
+            previous_until,
+            until,
+            ..
+        } = related
+        else {
+            panic!("{related:?}");
+        };
+        assert_eq!(added.len(), 1, "only the new link is written");
+        assert_eq!(added[0].target_id, fresh.id);
+        assert!(previous_until.is_empty());
+        assert_eq!(
+            until,
+            [
+                (blocker.id, DependUntil::Released),
+                (fresh.id, DependUntil::Deployed)
+            ]
+        );
+        assert_eq!(
+            env.link_until(dependent.id, blocker.id).await,
+            Some(DependUntil::Released)
+        );
+    }
+);
+
+store_matrix!(
+    a_concurrent_until_change_survives_an_omitted_re_add,
+    |store: Arc<dyn Store>| async move {
+        let paused = PausingStore::new(store);
+        let env = Env::new(paused.clone()).await;
+        let blocker = env.task(NIMBUS, "a").await;
+        let dependent = env
+            .task_until(NIMBUS, "b", &[blocker.id], Some(DependUntil::Merged))
+            .await;
+
+        // A re-adds the link without `until` and is held after its reads, before the store
+        // write; B asks for `released` meanwhile; then A's write lands.
+        let mut hold = paused.pause_at("relate_tasks");
+        let add = [(blocker.id, LinkKind::BlockedBy)];
+        let a = env
+            .tasks
+            .relate_with(Caller::Human, dependent.id, &add, &[], &[]);
+        let b = async {
+            hold.reached().await;
+            env.clock.advance(Duration::seconds(1));
+            env.tasks
+                .relate_with(
+                    Caller::Human,
+                    dependent.id,
+                    &add,
+                    &[],
+                    &[(blocker.id, DependUntil::Released)],
+                )
+                .await
+                .unwrap();
+            hold.resume();
+        };
+        let (a, ()) = tokio::join!(a, b);
+        let (_, held) = a.unwrap();
+        assert_eq!(held, [(blocker.id, DependUntil::Released)]);
+        assert_eq!(
+            env.link_until(dependent.id, blocker.id).await,
+            Some(DependUntil::Released)
+        );
+        env.stage(blocker.id, DeliveryStage::Merged).await;
+        assert_eq!(
+            env.unsatisfied(dependent.id).await,
+            [blocker.id],
+            "not claimable before the release"
+        );
     }
 );
 

@@ -100,6 +100,7 @@ impl PostgresStore {
         }
         let mut added = Vec::new();
         let mut previous_until = Vec::new();
+        let mut until_held = Vec::new();
         for (target, asked) in req.add {
             let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM tasks WHERE id = $1")
                 .bind(target.as_uuid())
@@ -117,7 +118,13 @@ impl PostgresStore {
             } else {
                 (req.task, *target)
             };
-            let until = (kind == LinkKind::BlockedBy).then(|| until_for(req.until, *target));
+            let blocked_by = kind == LinkKind::BlockedBy;
+            // The caller's explicit `until`; `None` keeps an existing link's.
+            let explicit = if blocked_by {
+                until_for(req.until, *target)
+            } else {
+                None
+            };
             // The pair's link of this kind and direction, and its `until` (`NULL`: merged).
             let same: Option<Option<String>> = sqlx::query_scalar(
                 "SELECT until_stage FROM task_links WHERE task_id = $1 AND target_id = $2
@@ -135,13 +142,24 @@ impl PostgresStore {
                         .map(parse_text::<DependUntil>)
                         .transpose()?
                         .unwrap_or(DependUntil::Merged);
-                    match until {
+                    match explicit {
                         Some(u) if u != stored => Some(stored),
-                        _ => continue,
+                        _ => {
+                            if blocked_by {
+                                until_held.push((*target, stored));
+                            }
+                            continue;
+                        }
                     }
                 }
                 None => None,
             };
+            // Written: the explicit `until`, else (a new link) the caller's default.
+            let until = blocked_by.then(|| {
+                explicit
+                    .or_else(|| until_for(req.default_until, *target))
+                    .unwrap_or(DependUntil::Merged)
+            });
             if reversed {
                 // The blocked task's row, so a claim of it in flight either commits first or
                 // sees this link (its guard reads it after taking the same row lock). Under
@@ -175,6 +193,9 @@ impl PostgresStore {
             if let Some(p) = replaced {
                 previous_until.push((*target, p));
             }
+            if let Some(u) = until {
+                until_held.push((*target, u));
+            }
             added.push(TaskLink {
                 task_id: from,
                 target_id: to,
@@ -190,6 +211,7 @@ impl PostgresStore {
                 added,
                 previous_until,
                 removed,
+                until: until_held,
                 cancelled: None,
             });
         }
@@ -238,6 +260,7 @@ impl PostgresStore {
             added,
             previous_until,
             removed,
+            until: until_held,
             cancelled,
         })
     }
