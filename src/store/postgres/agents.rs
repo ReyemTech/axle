@@ -180,6 +180,21 @@ impl PostgresStore {
         Ok(())
     }
 
+    pub(super) async fn get_sessions(&self, ids: &[SessionId]) -> StoreResult<Vec<Session>> {
+        let ids: Vec<uuid::Uuid> = ids.iter().map(|i| i.as_uuid()).collect();
+        sqlx::query(concat!(
+            "SELECT ",
+            session_cols!(),
+            " FROM sessions s WHERE s.id = ANY($1)"
+        ))
+        .bind(&ids)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(session_from)
+        .collect()
+    }
+
     pub(super) async fn get_session(&self, id: SessionId) -> StoreResult<Option<Session>> {
         sqlx::query(concat!(
             "SELECT ",

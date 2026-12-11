@@ -21,7 +21,9 @@ use crate::domain::{
 use crate::service::messages::{MessageError, MessageService, NewMessage};
 use crate::service::settings::AllEffective;
 use crate::service::tasks::{TaskError, TaskService};
-use crate::store::{Delegation, StallKind, Store, StoreError, StoreResult, TaskFilter};
+use crate::store::{
+    Delegation, StallKind, Store, StoreError, StoreResult, TaskActivity, TaskFilter,
+};
 
 /// One stalled delegation or task.
 #[derive(Debug, Clone)]
@@ -45,6 +47,22 @@ pub async fn stalls(
     store: &dyn Store,
     all: &AllEffective,
     now: OffsetDateTime,
+) -> StoreResult<Vec<Stall>> {
+    let claimed = store
+        .list_tasks(&TaskFilter {
+            status: Some(TaskStatus::Claimed),
+            ..TaskFilter::default()
+        })
+        .await?;
+    stalls_among(store, all, now, claimed).await
+}
+
+/// `stalls`, with the claimed tasks (every project) already read.
+pub async fn stalls_among(
+    store: &dyn Store,
+    all: &AllEffective,
+    now: OffsetDateTime,
+    claimed: Vec<Task>,
 ) -> StoreResult<Vec<Stall>> {
     let limit = |project: Option<ProjectId>| all.get(project).stall_minutes();
     let mut out = Vec::new();
@@ -98,15 +116,21 @@ pub async fn stalls(
         });
     }
 
-    let claimed = store
-        .list_tasks(&TaskFilter {
-            status: Some(TaskStatus::Claimed),
-            ..TaskFilter::default()
-        })
-        .await?;
+    // Every claimed task's activity in one read, not three per task.
+    let ids: Vec<TaskId> = claimed.iter().map(|t| t.id).collect();
+    let activity: HashMap<TaskId, TaskActivity> = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        store
+            .task_activity(&ids)
+            .await?
+            .into_iter()
+            .map(|a| (a.task_id, a))
+            .collect()
+    };
     for t in claimed {
         let minutes = limit(Some(t.project_id));
-        let since = task_activity(store, &t).await?;
+        let since = task_activity(&t, activity.get(&t.id));
         if now - since < Duration::minutes(minutes) {
             continue;
         }
@@ -124,38 +148,17 @@ pub async fn stalls(
     Ok(out)
 }
 
-/// Events `task_activity` reads per page.
-const ACTIVITY_PAGE: u32 = 20;
-
 /// A claimed task's last activity: the latest of its owner session's last tool call, its last
-/// event and its last thread post (the task's own update time when it has none of these).
-async fn task_activity(store: &dyn Store, t: &Task) -> StoreResult<OffsetDateTime> {
-    let mut at = t.updated_at;
-    if let Some(s) = t.owner_session_id
-        && let Some(session) = store.get_session(s).await?
-    {
-        at = at.max(session.last_tool_call_at);
-    }
-    // Newest first, a page at a time: a long-held task has a renewal event per lease
-    // renewal, and only the latest one that is not a Needs you event counts.
-    let mut before = None;
-    loop {
-        let page = store
-            .task_events_page(t.id, None, before, ACTIVITY_PAGE)
-            .await?;
-        if let Some(e) = page.iter().find(|e| !e.kind.is_needs_you()) {
-            at = at.max(e.at);
-            break;
-        }
-        match page.last() {
-            Some(e) if page.len() == ACTIVITY_PAGE as usize => before = Some(e.id),
-            _ => break,
-        }
-    }
-    if let Some(m) = store.task_thread_page(t.id, None, 1).await?.first() {
-        at = at.max(m.created_at);
-    }
-    Ok(at)
+/// event that is not a Needs you event and its last thread post (the task's own update time
+/// when it has none of these), from what `Store::task_activity` read.
+fn task_activity(t: &Task, read: Option<&TaskActivity>) -> OffsetDateTime {
+    let Some(a) = read else {
+        return t.updated_at;
+    };
+    [a.owner_tool_call_at, a.last_event_at, a.last_post_at]
+        .into_iter()
+        .flatten()
+        .fold(t.updated_at, OffsetDateTime::max)
 }
 
 #[derive(Debug, thiserror::Error)]

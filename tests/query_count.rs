@@ -1,0 +1,439 @@
+//! Store calls per request, on a realistic board: 10 projects, 20 agent sessions, 50 active
+//! tasks (planning, claimed, blocked, delivering with PRs and stages). Every query is a round
+//! trip in production, so these budgets pin the query count of the pages and API calls that
+//! run most often. `cargo test --test query_count -- --nocapture` prints each route's calls
+//! by store method and its time.
+
+#[allow(unused_macros)]
+mod common;
+
+use std::collections::BTreeMap;
+use std::future::IntoFuture;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axle::config::ServerConfig;
+use axle::domain::{
+    Actor, Address, DeliveryStage, Importance, SessionId, TaskId, TaskStatus, WaitingOn,
+};
+use axle::http::{AppState, router};
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::messages::NewMessage;
+use axle::service::tasks::{BlockInput, Caller, Completion, NewTask};
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use serde_json::json;
+use time::macros::datetime;
+use tower::ServiceExt as _;
+
+/// Store calls by method, from the `axl_store_query_seconds` counts.
+fn store_counts(state: &AppState) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    for line in state.metrics.encode().lines() {
+        let Some(rest) = line.strip_prefix("axl_store_query_seconds_count{method=\"") else {
+            continue;
+        };
+        let Some((method, value)) = rest.split_once("\"} ") else {
+            continue;
+        };
+        out.insert(method.to_string(), value.trim().parse().unwrap_or(0));
+    }
+    out
+}
+
+/// What one request cost: total store calls, by method, and its wall time.
+struct Cost {
+    calls: u64,
+    by_method: BTreeMap<String, u64>,
+    millis: f64,
+}
+
+async fn measure<F: std::future::Future<Output = ()>>(state: &AppState, run: F) -> Cost {
+    let before = store_counts(state);
+    let started = Instant::now();
+    run.await;
+    let millis = started.elapsed().as_secs_f64() * 1000.0;
+    let after = store_counts(state);
+    let mut by_method = BTreeMap::new();
+    for (m, n) in after {
+        let d = n - before.get(&m).copied().unwrap_or(0);
+        if d > 0 {
+            by_method.insert(m, d);
+        }
+    }
+    Cost {
+        calls: by_method.values().sum(),
+        by_method,
+        millis,
+    }
+}
+
+struct Board {
+    state: AppState,
+    tokens: Vec<String>,
+    agents: Vec<Resolved>,
+    task: TaskId,
+    mcp_url: String,
+}
+
+const T0: time::OffsetDateTime = datetime!(2026-12-10 9:00 UTC);
+
+async fn seed() -> (Board, common::TempDb) {
+    let (store, db) = common::sqlite_store().await;
+    let clock = Arc::new(axle::clock::TestClock::new(T0));
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_UI_AUTH" => Some("none".into()),
+        _ => None,
+    })
+    .unwrap();
+    let state = AppState::new(store, clock.clone(), config);
+    let mut tokens = Vec::new();
+    let mut token_ids = Vec::new();
+    for host in ["mac", "linux"] {
+        let (id, plain) = state.auth.create(host).await.unwrap();
+        tokens.push(plain);
+        token_ids.push(id);
+    }
+    let mut agents = Vec::new();
+    for p in 0..10 {
+        for (h, host) in ["mac", "linux"].iter().enumerate() {
+            let r = IdentityService::resolve(
+                &*state.store,
+                &*state.clock,
+                IdentityInput {
+                    project_key: Some(format!("github.com/acme/p{p}")),
+                    folder: None,
+                    host: (*host).into(),
+                    harness: "claude-code".into(),
+                    session: SessionId::new(),
+                    token: token_ids[h],
+                },
+            )
+            .await
+            .unwrap();
+            agents.push(r);
+        }
+        let project = agents.last().unwrap().project.clone().unwrap();
+        state
+            .delivery
+            .set_stages(&project, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+            .await
+            .unwrap();
+    }
+    let mut first = None;
+    for p in 0..10 {
+        let a = agents[p * 2].clone();
+        let b = agents[p * 2 + 1].clone();
+        let new = |title: String, requires_plan: Option<bool>| NewTask {
+            project_id: a.agent.project_id.unwrap(),
+            title,
+            body: "body".into(),
+            requires_plan,
+            ..NewTask::default()
+        };
+        // Claimed with an open PR (review rounds).
+        let t = state
+            .tasks
+            .create(Caller::Agent(&a), new(format!("p{p} claimed"), None))
+            .await
+            .unwrap();
+        state.tasks.claim(&a, t.id).await.unwrap();
+        state
+            .delivery
+            .link_pr(
+                Caller::Agent(&a),
+                t.id,
+                &format!("https://github.com/acme/p{p}/pull/{}", 100 + p),
+            )
+            .await
+            .unwrap();
+        first.get_or_insert(t.id);
+        // Claimed, no PR.
+        let t = state
+            .tasks
+            .create(Caller::Agent(&b), new(format!("p{p} working"), None))
+            .await
+            .unwrap();
+        state.tasks.claim(&b, t.id).await.unwrap();
+        // Blocked on the human.
+        let t = state
+            .tasks
+            .create(Caller::Agent(&b), new(format!("p{p} blocked"), None))
+            .await
+            .unwrap();
+        state
+            .tasks
+            .create(Caller::Agent(&b), new(format!("p{p} queued"), None))
+            .await
+            .unwrap();
+        // b already holds one task; blocking is allowed on any held one.
+        state.tasks.claim(&b, t.id).await.unwrap();
+        state
+            .tasks
+            .block_with(
+                &b,
+                t.id,
+                BlockInput {
+                    reason: Some("needs a decision".into()),
+                    waiting_on: Some(WaitingOn::Human),
+                    unblock: Some("pick one".into()),
+                },
+            )
+            .await
+            .unwrap();
+        // Delivering: PR linked, completed.
+        let t = state
+            .tasks
+            .create(Caller::Agent(&a), new(format!("p{p} shipping"), None))
+            .await
+            .unwrap();
+        state.tasks.claim(&a, t.id).await.unwrap();
+        state
+            .delivery
+            .link_pr(
+                Caller::Agent(&a),
+                t.id,
+                &format!("https://github.com/acme/p{p}/pull/{}", 200 + p),
+            )
+            .await
+            .unwrap();
+        let done = state
+            .tasks
+            .complete(
+                &a,
+                t.id,
+                Completion {
+                    summary: "done".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.status, TaskStatus::Delivering);
+        // Planning: a gated task with a plan waiting for approval.
+        let t = state
+            .tasks
+            .create(Caller::Human, new(format!("p{p} planned"), Some(true)))
+            .await
+            .unwrap();
+        state.tasks.claim(&a, t.id).await.unwrap();
+        state
+            .tasks
+            .propose_plan(&a, t.id, "1. do it".into(), None)
+            .await
+            .unwrap();
+        // Mail for the human.
+        state
+            .messages
+            .send(
+                &Actor::Agent(a.agent.id, a.session.id),
+                NewMessage {
+                    to: Address::Human,
+                    subject: Some(format!("p{p} question")),
+                    body: "please look".into(),
+                    importance: Importance::Urgent,
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, router(state.clone())).into_future());
+    (
+        Board {
+            state,
+            tokens,
+            agents,
+            task: first.unwrap(),
+            mcp_url,
+        },
+        db,
+    )
+}
+
+impl Board {
+    async fn send(&self, req: Request<Body>) -> StatusCode {
+        let res = router(self.state.clone()).oneshot(req).await.unwrap();
+        let status = res.status();
+        let _ = res.into_body().collect().await.unwrap();
+        status
+    }
+
+    async fn ui(&self, path: &str) -> Cost {
+        let req = Request::get(path)
+            .header(header::HOST, "localhost")
+            .body(Body::empty())
+            .unwrap();
+        let mut status = StatusCode::OK;
+        let cost = measure(&self.state, async { status = self.send(req).await }).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        cost
+    }
+
+    async fn v1(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> Cost {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.tokens[0]));
+        if body.is_some() {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+        }
+        let req = req
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        let mut status = StatusCode::OK;
+        let cost = measure(&self.state, async { status = self.send(req).await }).await;
+        assert!(status.is_success(), "{path}: {status}");
+        cost
+    }
+}
+
+fn report(rows: &[(&str, &Cost)]) {
+    println!("\n{:<28} {:>6} {:>9}", "route", "calls", "ms");
+    for (route, c) in rows {
+        println!("{route:<28} {:>6} {:>9.1}", c.calls, c.millis);
+    }
+    for (route, c) in rows {
+        let methods: Vec<String> = c
+            .by_method
+            .iter()
+            .map(|(m, n)| format!("{m}={n}"))
+            .collect();
+        println!("  {route}: {}", methods.join(" "));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn store_calls_per_route() {
+    let (board, _db) = seed().await;
+    // Warm what is cached in process, as in a running server: the first render pays for it.
+    for path in ["/ui/", "/ui/board", "/ui/needs", "/ui/pulse"] {
+        board.ui(path).await;
+    }
+    let task_path = format!("/ui/tasks/{}", board.task);
+    let overview = board.ui("/ui/").await;
+    let pulse = board.ui("/ui/pulse").await;
+    let board_page = board.ui("/ui/board").await;
+    let needs = board.ui("/ui/needs").await;
+    let task = board.ui(&task_path).await;
+    let engine = board.ui("/ui/engine").await;
+
+    // A hook's calls, for the first agent (its token is `tokens[0]`, host mac).
+    let me = &board.agents[0];
+    let heartbeat_body = json!({ "session_id": me.session.id });
+    board
+        .v1("POST", "/v1/heartbeat", Some(heartbeat_body.clone()))
+        .await;
+    let heartbeat = board
+        .v1("POST", "/v1/heartbeat", Some(heartbeat_body))
+        .await;
+    let inbox_path = format!("/v1/inbox/summary?session={}", me.session.id);
+    let inbox = board.v1("GET", &inbox_path, None).await;
+    let whoami_v1 = board.v1("GET", "/v1/whoami", None).await;
+
+    // MCP tool calls over the real transport, for the same agent.
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(board.mcp_url.as_str())
+            .auth_header(board.tokens[0].clone())
+            .custom_headers(
+                [
+                    ("x-axl-project", "github.com/acme/p0"),
+                    ("x-axl-host", "mac"),
+                    ("x-axl-harness", "claude-code"),
+                    ("x-axl-session", &me.session.id.to_string()),
+                ]
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        axum::http::HeaderName::from_static(k),
+                        axum::http::HeaderValue::from_str(v).unwrap(),
+                    )
+                })
+                .collect(),
+            ),
+    );
+    let client = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("axle-test", "0"),
+    )
+    .serve(transport)
+    .await
+    .unwrap();
+    let call = |name: &'static str| {
+        let client = &client;
+        async move {
+            let r = client
+                .call_tool(CallToolRequestParams::new(name.to_string()))
+                .await
+                .unwrap();
+            assert_ne!(r.is_error, Some(true), "{name}: {r:?}");
+        }
+    };
+    // The first call registers the session's activity (throttled after that).
+    call("whoami").await;
+    let whoami = measure(&board.state, call("whoami")).await;
+    let fetch_inbox = measure(&board.state, call("fetch_inbox")).await;
+    let task_list = measure(&board.state, call("task_list")).await;
+
+    report(&[
+        ("GET /ui/ (overview)", &overview),
+        ("GET /ui/pulse (top bar)", &pulse),
+        ("GET /ui/board", &board_page),
+        ("GET /ui/needs", &needs),
+        ("GET /ui/tasks/{id}", &task),
+        ("GET /ui/engine", &engine),
+        ("POST /v1/heartbeat", &heartbeat),
+        ("GET /v1/inbox/summary", &inbox),
+        ("GET /v1/whoami", &whoami_v1),
+        ("mcp whoami", &whoami),
+        ("mcp fetch_inbox", &fetch_inbox),
+        ("mcp task_list", &task_list),
+    ]);
+
+    // Budgets: none of these grows with the number of tasks, agents or sessions (each was
+    // several reads per row before). Raise one only with a reason.
+    let budget = |route: &str, cost: &Cost, max: u64| {
+        assert!(
+            cost.calls <= max,
+            "{route}: {} store calls, budget {max}: {:?}",
+            cost.calls,
+            cost.by_method
+        );
+    };
+    budget("top bar", &pulse, 19);
+    budget("overview", &overview, 32);
+    budget("board", &board_page, 56);
+    budget("needs", &needs, 20);
+    budget("task page", &task, 46);
+    budget("heartbeat", &heartbeat, 4);
+    budget("inbox summary", &inbox, 3);
+    budget("mcp whoami", &whoami, 7);
+    budget("mcp fetch_inbox", &fetch_inbox, 7);
+    budget("mcp task_list", &task_list, 11);
+    // Every authenticated call checks its token and grants in one read, and an MCP call
+    // resolves its caller with two more (its machine alias and its session); projects and
+    // agents come from the cache.
+    for cost in [&whoami, &fetch_inbox, &task_list] {
+        assert_eq!(cost.by_method.get("check_token_scopes"), Some(&1));
+        assert_eq!(cost.by_method.get("create_session"), Some(&1));
+        assert_eq!(cost.by_method.get("host_alias"), Some(&1));
+        for cached in [
+            "check_token",
+            "token_scopes",
+            "upsert_project",
+            "upsert_agent",
+            "get_agent",
+            "get_project",
+        ] {
+            assert_eq!(cost.by_method.get(cached), None, "{cached}");
+        }
+    }
+}

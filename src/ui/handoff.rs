@@ -168,19 +168,20 @@ pub async fn context_chip(
     threshold: u32,
     now: OffsetDateTime,
 ) -> StoreResult<Option<ContextChip>> {
-    let Some(c) = state
-        .store
-        .session_runtime(&[session])
-        .await?
-        .into_iter()
-        .next()
-        .and_then(|r| r.context)
-    else {
-        return Ok(None);
-    };
+    let runtime = state.store.session_runtime(&[session]).await?;
+    Ok(context_chip_from(runtime.first(), threshold, now))
+}
+
+/// `context_chip` from the session's runtime row, already read.
+pub fn context_chip_from(
+    runtime: Option<&crate::store::SessionRuntime>,
+    threshold: u32,
+    now: OffsetDateTime,
+) -> Option<ContextChip> {
+    let c = runtime?.context.clone()?;
     let high = c.percent >= f64::from(threshold);
     let pct = c.percent.round();
-    Ok(Some(ContextChip {
+    Some(ContextChip {
         text: if high {
             format!("Context {pct}% · high")
         } else {
@@ -192,7 +193,7 @@ pub async fn context_chip(
             source_words(&c.source),
             ago(now, c.at)
         ),
-    }))
+    })
 }
 
 /// The handoff `session` shows (see [`HandoffPanel`]); `agent` names it in the lines.
@@ -236,17 +237,53 @@ pub async fn session_panel(
                 .max_by_key(|h| h.updated_at)
         }
     };
-    Ok(found.map(|h| {
-        let line = lines(&h, label).pop().map(|(_, l)| l).unwrap_or_default();
-        HandoffPanel {
-            id: h.id.to_string(),
-            chip: format!("Handoff: {}", state_word(h.state)),
-            why: reason(&h),
-            line,
-            live: h.state.is_live(),
-            viewable: h.body.is_some(),
+    Ok(found.map(|h| panel_of(&h, label)))
+}
+
+/// `session_panel` from `rows`, every handoff the session sent or received
+/// (`Store::handoffs_of_sessions`, newest first), so a page of agents reads them once. The
+/// handoff it received counts when the agent's own consumed handoff points at it, as in
+/// `session_panel` (which looks among the agent's latest 20 only).
+pub fn session_panel_from(
+    rows: &[Handoff],
+    agent: crate::domain::AgentId,
+    session: SessionId,
+    label: &str,
+    now: OffsetDateTime,
+) -> Option<HandoffPanel> {
+    let found = match rows
+        .iter()
+        .find(|h| h.session_id == session && h.state.is_live())
+    {
+        Some(h) => Some(h),
+        None => {
+            // Newest first: the first of this session's is the newest it sent.
+            let sent = rows.iter().find(|h| h.session_id == session);
+            let received = rows.iter().find(|h| {
+                h.agent_id == agent
+                    && h.state == HandoffState::Consumed
+                    && h.to_session_id == Some(session)
+                    && h.session_id != session
+            });
+            sent.into_iter()
+                .chain(received)
+                .filter(|h| now - h.updated_at <= ENDED_SHOWN)
+                .max_by_key(|h| h.updated_at)
         }
-    }))
+    };
+    found.map(|h| panel_of(h, label))
+}
+
+fn panel_of(h: &Handoff, label: &str) -> HandoffPanel {
+    let line = lines(h, label).pop().map(|(_, l)| l).unwrap_or_default();
+    HandoffPanel {
+        id: h.id.to_string(),
+        chip: format!("Handoff: {}", state_word(h.state)),
+        why: reason(h),
+        line,
+        live: h.state.is_live(),
+        viewable: h.body.is_some(),
+    }
 }
 
 pub struct LineView {

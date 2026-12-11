@@ -160,6 +160,20 @@ impl Store for PausingStore {
         self.inner.list_tokens().await
     }
 
+    async fn check_token_scopes(
+        &self,
+        hash: &str,
+    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>)>> {
+        self.before("check_token_scopes").await;
+        let Some((token, mut scopes)) = self.inner.check_token_scopes(hash).await? else {
+            return Ok(None);
+        };
+        if let Some(extra) = self.extra_scope.lock().unwrap().clone() {
+            scopes.push(extra);
+        }
+        Ok(Some((token, scopes)))
+    }
+
     async fn token_scopes(&self, token: TokenId) -> StoreResult<Vec<ScopeInfo>> {
         self.before("token_scopes").await;
         let mut scopes = self.inner.token_scopes(token).await?;
@@ -394,6 +408,11 @@ impl Store for PausingStore {
         self.inner.touch_tool_call(id, now).await
     }
 
+    async fn get_sessions(&self, ids: &[SessionId]) -> StoreResult<Vec<Session>> {
+        self.before("get_sessions").await;
+        self.inner.get_sessions(ids).await
+    }
+
     async fn get_session(&self, id: SessionId) -> StoreResult<Option<Session>> {
         self.before("get_session").await;
         self.inner.get_session(id).await
@@ -538,6 +557,11 @@ impl Store for PausingStore {
     async fn insert_wake_attempt(&self, a: &WakeAttempt) -> StoreResult<()> {
         self.before("insert_wake_attempt").await;
         self.inner.insert_wake_attempt(a).await
+    }
+
+    async fn last_wakes_sent(&self, sessions: &[SessionId]) -> StoreResult<Vec<WakeAttempt>> {
+        self.before("last_wakes_sent").await;
+        self.inner.last_wakes_sent(sessions).await
     }
 
     async fn last_wake_sent(&self, session: SessionId) -> StoreResult<Option<WakeAttempt>> {
@@ -801,6 +825,34 @@ impl Store for PausingStore {
         self.inner.task_events_page(id, kind, before, limit).await
     }
 
+    async fn latest_task_events(
+        &self,
+        ids: &[TaskId],
+        kind: TaskEventKind,
+    ) -> StoreResult<Vec<TaskEvent>> {
+        self.before("latest_task_events").await;
+        self.inner.latest_task_events(ids, kind).await
+    }
+
+    async fn task_events_of_kind(
+        &self,
+        ids: &[TaskId],
+        kind: TaskEventKind,
+    ) -> StoreResult<Vec<TaskEvent>> {
+        self.before("task_events_of_kind").await;
+        self.inner.task_events_of_kind(ids, kind).await
+    }
+
+    async fn children_of(&self, parents: &[TaskId]) -> StoreResult<Vec<Task>> {
+        self.before("children_of").await;
+        self.inner.children_of(parents).await
+    }
+
+    async fn task_activity(&self, ids: &[TaskId]) -> StoreResult<Vec<TaskActivity>> {
+        self.before("task_activity").await;
+        self.inner.task_activity(ids).await
+    }
+
     async fn claim_task(&self, task: TaskId, req: &ClaimRequest) -> StoreResult<ClaimAttempt> {
         self.before("claim_task").await;
         self.inner.claim_task(task, req).await
@@ -983,6 +1035,15 @@ impl Store for PausingStore {
     ) -> StoreResult<Vec<Message>> {
         self.before("task_thread_page").await;
         self.inner.task_thread_page(task, before, limit).await
+    }
+
+    async fn latest_thread_messages(
+        &self,
+        ids: &[TaskId],
+        kind: MessageKind,
+    ) -> StoreResult<Vec<Message>> {
+        self.before("latest_thread_messages").await;
+        self.inner.latest_thread_messages(ids, kind).await
     }
 
     async fn list_messages(
@@ -1169,6 +1230,10 @@ impl Store for PausingStore {
 
     fn observe_pool_acquire(&self, observer: AcquireObserver) {
         self.inner.observe_pool_acquire(observer);
+    }
+
+    fn forget_identity(&self) {
+        self.inner.forget_identity();
     }
 
     async fn archive_schema(&self) -> StoreResult<archive::ArchiveSchema> {
@@ -1813,6 +1878,11 @@ impl Store for PausingStore {
     async fn create_handoff(&self, h: &NewHandoff) -> StoreResult<Option<Handoff>> {
         self.before("create_handoff").await;
         self.inner.create_handoff(h).await
+    }
+
+    async fn handoffs_of_sessions(&self, sessions: &[SessionId]) -> StoreResult<Vec<Handoff>> {
+        self.before("handoffs_of_sessions").await;
+        self.inner.handoffs_of_sessions(sessions).await
     }
 
     async fn live_handoff(&self, session: SessionId) -> StoreResult<Option<Handoff>> {

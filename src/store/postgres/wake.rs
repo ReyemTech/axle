@@ -246,6 +246,27 @@ impl PostgresStore {
     // Every wake-log read names the scope as well as the row-level security policy: the
     // log's indexes lead with `scope_id`, and a role that bypasses the policy would
     // otherwise leave that column unbound and scan the log.
+    pub(super) async fn last_wakes_sent(
+        &self,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<WakeAttempt>> {
+        let ids: Vec<uuid::Uuid> = sessions.iter().map(|s| s.as_uuid()).collect();
+        sqlx::query(
+            "SELECT DISTINCT ON (session_id) id, kind, trigger, task_id, session_id,
+                    from_agent_id, runner_id, run_id, outcome, detail, pr_url, created_at
+               FROM wake_attempts
+              WHERE scope_id = axl_current_scope() AND session_id = ANY($1) AND kind = 'wake'
+                AND outcome = 'sent'
+              ORDER BY session_id, created_at DESC, id DESC",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(attempt_from)
+        .collect()
+    }
+
     pub(super) async fn last_wake_sent(
         &self,
         session: SessionId,

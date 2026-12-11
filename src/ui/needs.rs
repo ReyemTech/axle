@@ -41,7 +41,7 @@ use time::{Duration, OffsetDateTime};
 
 use super::SessionCtx;
 use super::inbox::{ReplyTarget, reply_target};
-use super::views::{Labels, ProjectLabel, Pulse, UiResult, html, pulse_counts};
+use super::views::{Labels, ProjectLabel, Pulse, UiResult, html};
 use crate::domain::ProjectId;
 use crate::domain::{
     Actor, Message, MessageKind, PlanState, Priority, Task, TaskId, TaskStatus, WaitingOn,
@@ -49,7 +49,7 @@ use crate::domain::{
 use crate::http::AppState;
 use crate::service::settings;
 use crate::settings::Effective;
-use crate::store::{StoreResult, TaskFilter};
+use crate::store::StoreResult;
 
 /// Most messages of each importance the strip looks at.
 const MESSAGE_LIMIT: u32 = 100;
@@ -301,7 +301,9 @@ impl Needs {
             .filter(|h| !used.contains(&h.card_key) && h.created_at < now)
             .cloned()
             .collect();
-        state.store.prune_needs_you_hides(&stale).await?;
+        if !stale.is_empty() {
+            state.store.prune_needs_you_hides(&stale).await?;
+        }
         snoozed.sort_by_key(|h| h.at);
         dismissed.sort_by_key(|h| std::cmp::Reverse(h.at));
         let mut needs = Self::new(shown);
@@ -530,13 +532,7 @@ pub(super) async fn needs_you(
     let since = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
     let mut cards = Vec::new();
 
-    let mut requests: Vec<Task> = state
-        .store
-        .list_tasks(&TaskFilter {
-            status: Some(TaskStatus::Requested),
-            ..TaskFilter::default()
-        })
-        .await?;
+    let mut requests: Vec<Task> = labels.tasks_in(TaskStatus::Requested).await?;
     requests.sort_by_key(|t| (t.created_at, t.id));
     for t in requests {
         let project = labels.project(t.project_id);
@@ -585,24 +581,32 @@ pub(super) async fn needs_you(
         });
     }
 
-    let planning: Vec<Task> = state
-        .store
-        .list_tasks(&TaskFilter {
-            status: Some(TaskStatus::Planning),
-            ..TaskFilter::default()
-        })
+    let planning: Vec<Task> = labels
+        .tasks_in(TaskStatus::Planning)
         .await?
         .into_iter()
         .filter(|t| t.plan_state == PlanState::Submitted)
         .collect();
+    // Every planning task's latest plan in one read.
+    let planning_ids: Vec<TaskId> = planning.iter().map(|t| t.id).collect();
+    let mut latest: std::collections::HashMap<TaskId, Message> = if planning_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        state
+            .store
+            .latest_thread_messages(&planning_ids, MessageKind::Plan)
+            .await?
+            .into_iter()
+            .filter_map(|m| Some((m.task_id?, m)))
+            .collect()
+    };
     let mut plans = Vec::with_capacity(planning.len());
     for t in planning {
-        let plan = latest_plan(state, t.id).await?;
-        let at = plan.as_ref().map_or(t.updated_at, |p| p.created_at);
-        if plan.is_none() {
+        let Some(plan) = latest.remove(&t.id) else {
             continue;
-        }
-        plans.push((t, plan, at));
+        };
+        let at = plan.created_at;
+        plans.push((t, Some(plan), at));
     }
     plans.sort_by_key(|(_, _, at)| *at);
     for (t, plan, at) in plans {
@@ -656,15 +660,10 @@ pub(super) async fn needs_you(
     // has lasted the grace period from when the task entered `review`; one the human asked
     // for (a task the human created) is a Decision, shown at once.
     let mut reviews = Vec::new();
-    for t in state
-        .store
-        .list_tasks(&TaskFilter {
-            status: Some(TaskStatus::Review),
-            ..TaskFilter::default()
-        })
-        .await?
-    {
-        let at = review_start(state, &t).await?;
+    let in_review = labels.tasks_in(TaskStatus::Review).await?;
+    let starts = review_starts(state, &in_review).await?;
+    for t in in_review {
+        let at = starts.get(&t.id).copied().unwrap_or(t.created_at);
         let human = t.created_by == Actor::Human;
         if human || escalated(&all, t.project_id, Need::Review, at, now) {
             reviews.push((t, at, human));
@@ -716,6 +715,14 @@ pub(super) async fn needs_you(
         });
     }
 
+    // The delivery and conflict cards read the PRs of claimed and delivering tasks: one read.
+    let mut active: Vec<TaskId> = Vec::new();
+    for status in [TaskStatus::Claimed, TaskStatus::Delivering] {
+        active.extend(labels.tasks_in(status).await?.iter().map(|t| t.id));
+    }
+    if !active.is_empty() {
+        labels.task_prs(&active).await?;
+    }
     cards.extend(delivery_needs(state, labels, &all, now).await?);
     cards.extend(conflict_needs(state, labels, &all, now).await?);
     cards.extend(overlap_needs(state, labels, &all, now).await?);
@@ -785,7 +792,7 @@ pub(super) async fn needs_you(
             priority: None,
         });
     }
-    fold_waiting(state, &mut cards).await?;
+    fold_waiting(labels, &mut cards).await?;
     // Within each run of one kind, higher priority first; ties keep the kind's own order.
     for run in cards.chunk_by_mut(|a, b| a.need == b.need) {
         run.sort_by_key(|c| std::cmp::Reverse(c.priority.unwrap_or_default().rank()));
@@ -793,30 +800,35 @@ pub(super) async fn needs_you(
     Ok(cards)
 }
 
-/// When `task` (now in `review`) entered review: the latest event that moves a task there,
+/// When each task (now in `review`) entered review: the latest event that moves a task there,
 /// `review` (its owner sent it) or `children_complete` (its last subtask finished and the
 /// parent rule moved it). Never `updated_at`, which an edit or a priority change moves; a
-/// task with neither event counts from its creation.
-async fn review_start(state: &AppState, task: &Task) -> StoreResult<OffsetDateTime> {
+/// task with neither event is absent (it counts from its creation). Two reads for all the
+/// tasks.
+async fn review_starts(
+    state: &AppState,
+    tasks: &[Task],
+) -> StoreResult<std::collections::HashMap<TaskId, OffsetDateTime>> {
     use crate::domain::TaskEventKind;
-    let mut at = None;
+    let mut at: std::collections::HashMap<TaskId, OffsetDateTime> =
+        std::collections::HashMap::new();
+    if tasks.is_empty() {
+        return Ok(at);
+    }
+    let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
     for kind in [TaskEventKind::Review, TaskEventKind::ChildrenComplete] {
-        if let Some(e) = state
-            .store
-            .task_events_page(task.id, Some(kind), None, 1)
-            .await?
-            .first()
-        {
-            at = at.max(Some(e.at));
+        for e in state.store.latest_task_events(&ids, kind).await? {
+            let slot = at.entry(e.task_id).or_insert(e.at);
+            *slot = (*slot).max(e.at);
         }
     }
-    Ok(at.unwrap_or(task.created_at))
+    Ok(at)
 }
 
 /// Fold duplicates: a blocked task that waits on another task (`waiting_on.task`) whose
 /// Decision card is in the strip is not a card of its own; that card gets "Also unblocks:
 /// <title>" instead, longest-blocked first. The card's decision is what unblocks both.
-async fn fold_waiting(state: &AppState, cards: &mut [NeedCard]) -> StoreResult<()> {
+async fn fold_waiting(labels: &mut Labels<'_>, cards: &mut [NeedCard]) -> StoreResult<()> {
     let decisions: std::collections::HashSet<TaskId> = cards
         .iter()
         .filter(|c| c.class == Class::Decision)
@@ -825,12 +837,8 @@ async fn fold_waiting(state: &AppState, cards: &mut [NeedCard]) -> StoreResult<(
     if decisions.is_empty() {
         return Ok(());
     }
-    let mut waiting: Vec<(TaskId, OffsetDateTime, String)> = state
-        .store
-        .list_tasks(&TaskFilter {
-            status: Some(TaskStatus::Blocked),
-            ..TaskFilter::default()
-        })
+    let mut waiting: Vec<(TaskId, OffsetDateTime, String)> = labels
+        .tasks_in(TaskStatus::Blocked)
         .await?
         .into_iter()
         .filter_map(|t| {
@@ -907,20 +915,14 @@ async fn delivery_needs(
 ) -> StoreResult<Vec<NeedCard>> {
     use crate::domain::{CiState, PrState};
     use crate::service::delivery::github::{Stall, stack_stall};
-    let mut delivering = state
-        .store
-        .list_tasks(&TaskFilter {
-            status: Some(TaskStatus::Delivering),
-            ..TaskFilter::default()
-        })
-        .await?;
+    let mut delivering = labels.tasks_in(TaskStatus::Delivering).await?;
     delivering.sort_by_key(|t| t.updated_at);
     let ids: Vec<TaskId> = delivering.iter().map(|t| t.id).collect();
     // A stall reads every PR of the task's stack (`stack_stall`): its current PR
     // (`current_pr`), and any other merged PR that sits in a stack closed unmerged.
     let mut stacks: std::collections::HashMap<TaskId, Vec<crate::domain::TaskPr>> =
         std::collections::HashMap::new();
-    for p in state.store.task_prs(&ids).await? {
+    for p in labels.task_prs(&ids).await? {
         stacks.entry(p.task_id).or_default().push(p);
     }
     // Merged PRs' stack parents: a merge into the default branch, or into a parent's branch
@@ -1055,23 +1057,15 @@ async fn conflict_needs(
     let mut tasks = Vec::new();
     for status in [TaskStatus::Claimed, TaskStatus::Delivering] {
         tasks.extend(
-            state
-                .store
-                .list_tasks(&TaskFilter {
-                    status: Some(status),
-                    ..TaskFilter::default()
-                })
-                .await?
-                .into_iter()
-                .filter(|t| {
-                    escalate_after(all.get(Some(t.project_id)), Need::PrConflict).is_some()
-                }),
+            labels.tasks_in(status).await?.into_iter().filter(|t| {
+                escalate_after(all.get(Some(t.project_id)), Need::PrConflict).is_some()
+            }),
         );
     }
     let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
     // The task's current PR (`current_pr`), the one conflicts are tracked for.
     let prs: std::collections::HashMap<TaskId, crate::domain::TaskPr> =
-        crate::store::current_by_task(&state.store.task_prs(&ids).await?)
+        crate::store::current_by_task(&labels.task_prs(&ids).await?)
             .into_iter()
             // A known word other than `dirty` was recorded as cleared when it was read: no
             // history to look at.
@@ -1081,11 +1075,36 @@ async fn conflict_needs(
                     && conflict_word(p.mergeable.as_deref()) != Some(false)
             })
             .collect();
+    // Each task's newest conflict event, in one read: most tasks have none, or their PR's
+    // newest one says the conflict cleared, and need no more reads.
+    let with_pr: Vec<TaskId> = prs.keys().copied().collect();
+    let newest: std::collections::HashMap<TaskId, crate::domain::TaskEvent> = if with_pr.is_empty()
+    {
+        std::collections::HashMap::new()
+    } else {
+        state
+            .store
+            .latest_task_events(&with_pr, TaskEventKind::PrConflict)
+            .await?
+            .into_iter()
+            .map(|e| (e.task_id, e))
+            .collect()
+    };
     let mut long = Vec::new();
     for t in tasks {
         let Some(pr) = prs.get(&t.id) else {
             continue;
         };
+        let Some(latest) = newest.get(&t.id) else {
+            continue;
+        };
+        // The newest is this PR's and not a conflict: the episode below would be empty.
+        if let Some(p) = latest.payload.as_ref()
+            && p["number"].as_i64() == pr.number
+            && p["conflicting"] != true
+        {
+            continue;
+        }
         // The episode: the run of `conflicting: true` events for this PR up to the latest
         // one. A push that still conflicts records another start, which must not reset it.
         // Read newest first, a page of conflict events at a time, back to the episode's
@@ -1502,10 +1521,11 @@ async fn stalled_needs(
     all: &settings::AllEffective,
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
-    use crate::service::stalls::stalls;
+    use crate::service::stalls::stalls_among;
     use crate::store::StallKind;
     let mut cards = Vec::new();
-    for st in stalls(&*state.store, all, now).await? {
+    let claimed = labels.tasks_in(TaskStatus::Claimed).await?;
+    for st in stalls_among(&*state.store, all, now, claimed).await? {
         let quiet = format!(
             "No activity for {} (stall after {}m)",
             waited(now, st.since),
@@ -1612,10 +1632,14 @@ async fn handoff_needs(
         })
         .await?;
     ready.reverse();
-    let runtime = state
-        .store
-        .session_runtime(&ready.iter().map(|h| h.session_id).collect::<Vec<_>>())
-        .await?;
+    let runtime = if ready.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .store
+            .session_runtime(&ready.iter().map(|h| h.session_id).collect::<Vec<_>>())
+            .await?
+    };
     let mut cards = Vec::with_capacity(ready.len());
     for h in ready {
         let agent = labels.agent_label(h.agent_id).await?;
@@ -1733,12 +1757,8 @@ async fn blocked_on_you(
     labels: &mut Labels<'_>,
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
-    let mut blocked: Vec<(Task, OffsetDateTime)> = state
-        .store
-        .list_tasks(&TaskFilter {
-            status: Some(TaskStatus::Blocked),
-            ..TaskFilter::default()
-        })
+    let mut blocked: Vec<(Task, OffsetDateTime)> = labels
+        .tasks_in(TaskStatus::Blocked)
         .await?
         .into_iter()
         .filter_map(|t| {
@@ -1751,6 +1771,20 @@ async fn blocked_on_you(
         })
         .collect();
     blocked.sort_by_key(|(_, at)| *at);
+    // Every blocked task's newest `blocked` event in one read.
+    let ids: Vec<TaskId> = blocked.iter().map(|(t, _)| t.id).collect();
+    let mut last_blocked: std::collections::HashMap<TaskId, crate::domain::TaskEvent> =
+        if ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            state
+                .store
+                .latest_task_events(&ids, crate::domain::TaskEventKind::Blocked)
+                .await?
+                .into_iter()
+                .map(|e| (e.task_id, e))
+                .collect()
+        };
     let mut cards = Vec::with_capacity(blocked.len());
     for (t, at) in blocked {
         let agent = match t.owner_agent_id {
@@ -1758,7 +1792,7 @@ async fn blocked_on_you(
             None => None,
         };
         let block = t.block.as_ref().expect("filtered on its block");
-        let stopped = autonomy_stop(state, &t).await?;
+        let stopped = autonomy_stop(state, last_blocked.remove(&t.id));
         let preview = match (&stopped, &block.unblock) {
             (Some(text), _) => text.clone(),
             (None, Some(u)) => format!("Needs: {}", clip(u)),
@@ -1866,30 +1900,17 @@ async fn planning_stops(
     Ok(cards)
 }
 
-/// When autonomy blocked `task` (its newest `blocked` event says `by: autonomy`): "Axle
-/// nudged this task 3 times since 10:12 with no status change, declared paths or push to its
-/// PR. Autonomy stopped for this task." Axle's own words, not the agent's.
-async fn autonomy_stop(state: &AppState, task: &Task) -> StoreResult<Option<String>> {
-    let Some(e) = state
-        .store
-        .task_events_page(
-            task.id,
-            Some(crate::domain::TaskEventKind::Blocked),
-            None,
-            1,
-        )
-        .await?
-        .into_iter()
-        .next()
-    else {
-        return Ok(None);
-    };
-    let Some(p) = e
+/// When autonomy blocked a task (its newest `blocked` event, `last_blocked`, says `by:
+/// autonomy`): "Axle nudged this task 3 times since 10:12 with no status change, declared
+/// paths or push to its PR. Autonomy stopped for this task." Axle's own words, not the
+/// agent's.
+fn autonomy_stop(
+    state: &AppState,
+    last_blocked: Option<crate::domain::TaskEvent>,
+) -> Option<String> {
+    let p = last_blocked?
         .payload
-        .filter(|p| p.get("by").and_then(|b| b.as_str()) == Some("autonomy"))
-    else {
-        return Ok(None);
-    };
+        .filter(|p| p.get("by").and_then(|b| b.as_str()) == Some("autonomy"))?;
     let nudges = p.get("nudges").and_then(|n| n.as_u64()).unwrap_or(0);
     let since = p
         .get("since")
@@ -1900,11 +1921,11 @@ async fn autonomy_stop(state: &AppState, task: &Task) -> StoreResult<Option<Stri
             format!(" since {:02}:{:02}", t.hour(), t.minute())
         })
         .unwrap_or_default();
-    Ok(Some(format!(
+    Some(format!(
         "Axle nudged this task {nudges} time{}{since} with no status change, declared paths or \
          push to its PR. Autonomy stopped for this task.",
         if nudges == 1 { "" } else { "s" }
-    )))
+    ))
 }
 
 #[derive(Template)]
@@ -1986,11 +2007,12 @@ pub async fn needs_page(
 ) -> UiResult<Response> {
     let mut labels = Labels::load(&*state.store).await?;
     let needs = Needs::load(&state, &mut labels).await?;
+    let pulse = super::views::pulse_with(&state, &mut labels, needs.len()).await?;
     html(&NeedsPage {
         logout: session.logout,
         notice: session.notice,
         csrf: Some(session.csrf),
-        pulse: Some(pulse_counts(&state).await?),
+        pulse: Some(pulse),
         nav: "needs",
         needs,
         back: NEEDS_PAGE,

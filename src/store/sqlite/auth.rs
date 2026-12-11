@@ -463,6 +463,36 @@ impl SqliteStore {
         Ok(out)
     }
 
+    pub(super) async fn check_token_scopes(
+        &self,
+        hash: &str,
+    ) -> StoreResult<Option<(TokenId, Vec<ScopeInfo>)>> {
+        // `check_token`'s conditions, joined to every active grant: when the token passes,
+        // this handle's scope is one of the rows, so no rows means `check_token`'s `None`.
+        let rows = sqlx::query(
+            "SELECT t.id AS token_id, s.id, s.name, s.state, s.created_at
+               FROM tokens t /* unscoped: server-level, checked where granted */
+               JOIN token_grants g /* unscoped: grants */ ON g.token_id = t.id
+               JOIN scopes s /* unscoped: the scopes */ ON s.id = g.scope_id
+              WHERE t.hash = ?2 AND t.revoked_at IS NULL AND s.state = 'active'
+                AND EXISTS (SELECT 1 FROM token_grants h /* unscoped: grants */
+                             WHERE h.token_id = t.id AND h.scope_id = ?1)
+                AND EXISTS (SELECT 1 FROM scopes c /* unscoped: the scopes */
+                             WHERE c.id = ?1 AND c.state = 'active')
+              ORDER BY s.name",
+        )
+        .bind(self.db.scope())
+        .bind(hash)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        let token: TokenId = uuid_of(first.try_get("token_id")?)?;
+        let scopes = rows.iter().map(scope_from).collect::<StoreResult<_>>()?;
+        Ok(Some((token, scopes)))
+    }
+
     pub(super) async fn grant_token_scope(
         &self,
         token: TokenId,

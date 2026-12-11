@@ -65,6 +65,15 @@ next request. A change the server does not make itself, such as an edit of the `
 table in the database or a write by another server process on the same database, takes
 effect within 30 seconds, with no restart.
 
+**Projects and agents are cached for up to 30 seconds too.** Every agent call names its
+project and agent, and every page labels cards with them, so the server keeps those rows for
+30 seconds instead of reading them on each request. A change made through the server
+(renaming or moving a project, renaming or releasing a machine, replacing or revoking a
+token, importing an archive) clears that cache at once. A change made directly in the
+database, or by another server process, shows within 30 seconds. Sessions, tokens and
+machine aliases are never cached: a revoked token is refused on its very next request. The
+server-wide switches (the wake pause) follow the settings cache above.
+
 **Quiet hours use the server's local time.** The `work.quiet_hours` ranges are read in the
 time zone of the machine `axl serve` runs on, daylight saving included: set `TZ` (for example
 `TZ=Europe/Berlin`) in the server's environment to choose it. With `TZ` unset a container

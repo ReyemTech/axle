@@ -595,12 +595,32 @@ impl<'a> Labels<'a> {
         if let Some(e) = self.editors.get(&t.id) {
             return Ok(*e);
         }
-        let mut editors = Editors::default();
-        for e in self.store.task_events(t.id).await? {
-            if e.kind != TaskEventKind::Edited {
-                continue;
-            }
+        self.prefetch_editors(std::slice::from_ref(t)).await?;
+        Ok(self.editors.get(&t.id).copied().unwrap_or_default())
+    }
+
+    /// Reads who last replaced the title and body of each of `tasks` not read yet, from one
+    /// read of their `edited` events (not each task's whole history).
+    pub async fn prefetch_editors(&mut self, tasks: &[Task]) -> Result<(), ToolError> {
+        let missing: Vec<TaskId> = tasks
+            .iter()
+            .map(|t| t.id)
+            .filter(|id| !self.editors.contains_key(id))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let edits = self
+            .store
+            .task_events_of_kind(&missing, TaskEventKind::Edited)
+            .await?;
+        for id in &missing {
+            self.editors.insert(*id, Editors::default());
+        }
+        // Oldest first, so the last that replaced a field wins.
+        for e in edits {
             let replaced = |field: &str| e.payload.as_ref().is_some_and(|p| p.get(field).is_some());
+            let editors = self.editors.entry(e.task_id).or_default();
             if replaced("previous_title") {
                 editors.title = Some(e.actor);
             }
@@ -608,8 +628,7 @@ impl<'a> Labels<'a> {
                 editors.body = Some(e.actor);
             }
         }
-        self.editors.insert(t.id, editors);
-        Ok(editors)
+        Ok(())
     }
 
     /// What `task_title` frames a title with, for clients that frame it themselves (the

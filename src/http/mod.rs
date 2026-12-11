@@ -601,12 +601,13 @@ pub async fn require_token(
     let Some(presented) = presented else {
         return unauthorized();
     };
-    match state.auth.verify(presented, state.clock.now()).await {
-        Ok(Some(token)) => {
+    // The token and its grants in one read: every request pays for this.
+    match state.auth.verify_scoped(presented, state.clock.now()).await {
+        Ok(Some((token, granted))) => {
             if let Err(retry_after) = state.rate_limit.check(token, state.clock.now()) {
                 return rate_limited(retry_after);
             }
-            if let Some(refused) = scope::admit(&state, token, &mut req).await {
+            if let Some(refused) = scope::admit_granted(granted, &mut req) {
                 return refused;
             }
             req.extensions_mut().insert(AuthToken(token));

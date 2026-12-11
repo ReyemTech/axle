@@ -82,13 +82,35 @@ impl AuthService {
         let Some(id) = self.store.check_token(&hash(plaintext)).await? else {
             return Ok(None);
         };
+        self.stamp(id, now).await;
+        Ok(Some(id))
+    }
+
+    /// `verify`, with the active scopes the token is granted (`scopes`), from one read: what
+    /// every authenticated request needs. Never cached, like `verify`.
+    pub async fn verify_scoped(
+        &self,
+        plaintext: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<(TokenId, Vec<ScopeInfo>)>, AuthError> {
+        if !plaintext.starts_with(TOKEN_PREFIX) {
+            return Ok(None);
+        }
+        let Some((id, scopes)) = self.store.check_token_scopes(&hash(plaintext)).await? else {
+            return Ok(None);
+        };
+        self.stamp(id, now).await;
+        Ok(Some((id, scopes)))
+    }
+
+    /// Records that `id` was used at `now`, when its stamp is due; a failure is logged.
+    async fn stamp(&self, id: TokenId, now: OffsetDateTime) {
         if self.stamp_due(id, now)
             && let Err(e) = self.store.stamp_token_used(id, now).await
         {
             self.stamps().remove(&id);
             eprintln!("axl: recording the use of token {id} failed: {e}");
         }
-        Ok(Some(id))
     }
 
     /// Whether `id`'s last-use stamp is due at `now`; recorded as done when it is.

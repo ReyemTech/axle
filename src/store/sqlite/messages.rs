@@ -5,7 +5,8 @@ use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
 use crate::domain::{
-    Actor, Address, Importance, InboxItem, Message, MessageId, ProjectId, TaskId, TokenId,
+    Actor, Address, Importance, InboxItem, Message, MessageId, MessageKind, ProjectId, TaskId,
+    TokenId,
 };
 use crate::store::{
     AttentionThresholds, InboxFilter, MessageReceipt, Recipient, StoreError, StoreResult,
@@ -403,6 +404,31 @@ impl SqliteStore {
         ))
         .bind(in_scope)
         .bind(task.to_string())
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(message_from)
+        .collect()
+    }
+
+    pub(super) async fn latest_thread_messages(
+        &self,
+        ids: &[TaskId],
+        kind: MessageKind,
+    ) -> StoreResult<Vec<Message>> {
+        let in_scope = self.db.scope();
+        sqlx::query(concat!(
+            "SELECT ",
+            message_cols!(),
+            " FROM (SELECT DISTINCT value AS listed_id FROM json_each(?2)) j
+              CROSS JOIN messages m
+             WHERE m.scope_id = ?1 AND m.task_id = j.listed_id AND m.kind = ?3
+               AND m.seq = (SELECT MAX(b.seq) FROM messages b
+                             WHERE b.scope_id = ?1 AND b.task_id = j.listed_id AND b.kind = ?3)"
+        ))
+        .bind(in_scope)
+        .bind(super::tasks::listed(ids))
+        .bind(kind.as_str())
         .fetch_all(&mut *self.db.read().await?)
         .await?
         .iter()
