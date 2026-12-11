@@ -1864,7 +1864,7 @@ async fn landing_reads_compare_with_the_default_branch_and_merged_prs_from_a_bra
     );
     stub.on(
         "GET",
-        "/repos/acme/web/pulls?state=closed&head=acme%3Apr%2Fartifacthub-fork&base=main&per_page=10",
+        "/repos/acme/web/pulls?state=closed&head=acme%3Apr%2Fartifacthub-fork&base=main&per_page=100&page=1",
         vec![StubResponse::ok(json!([
             { "number": 17, "merged_at": "2026-12-08T13:50:37Z", "merge_commit_sha": "m17" },
             // Closed without merging: not a landing.

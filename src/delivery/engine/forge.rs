@@ -224,8 +224,9 @@ pub trait Forge: Send + Sync {
         Ok(None)
     }
 
-    /// Change requests from `branch` (in `repo` itself) merged into `base`, at most
-    /// `MERGED_FROM` of them, in any order. `Ok(None)`: not supported.
+    /// Every change request from `branch` (in `repo` itself) merged into `base`, in any
+    /// order; an error rather than a partial list when there are more than the adapter
+    /// reads (`MERGED_FROM` per page, `MERGED_FROM_PAGES` pages). `Ok(None)`: not supported.
     async fn merged_from(
         &self,
         _repo: &ForgeRepo,
@@ -236,8 +237,10 @@ pub trait Forge: Send + Sync {
     }
 }
 
-/// How many merged change requests `Forge::merged_from` reads.
-pub const MERGED_FROM: usize = 10;
+/// Change requests `Forge::merged_from` reads per page.
+pub const MERGED_FROM: usize = 100;
+/// Pages `Forge::merged_from` reads before it gives up.
+pub const MERGED_FROM_PAGES: u32 = 3;
 
 /// A recently updated change request in any state, for the fallback match by short id.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::GithubForge;
-use crate::delivery::engine::forge::{MERGED_FROM, ObserveError, ReleaseList};
+use crate::delivery::engine::forge::{MERGED_FROM, MERGED_FROM_PAGES, ObserveError, ReleaseList};
 use crate::delivery::engine::model::{
     DeployState, DeploymentSeen, ForgeRepo, LandedVia, ReleaseSeen,
 };
@@ -254,8 +254,10 @@ impl GithubForge {
         }
     }
 
-    /// `GET /pulls?state=closed&head={owner}:{branch}&base={base}`: the merged ones (a
-    /// closed PR without `merged_at` never merged).
+    /// `GET /pulls?state=closed&head={owner}:{branch}&base={base}`, every page up to
+    /// `MERGED_FROM_PAGES`: the merged ones (a closed PR without `merged_at` never merged).
+    /// A list longer than that is an error, never a partial answer: the PR that carried the
+    /// work could be on a page not read.
     pub(super) async fn read_merged_from(
         &self,
         repo: &ForgeRepo,
@@ -266,24 +268,40 @@ impl GithubForge {
         if !plain_ref(branch) || !plain_ref(base) {
             return Ok(Some(Vec::new()));
         }
-        let query: String = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("state", "closed")
-            .append_pair("head", &format!("{}:{branch}", r.owner))
-            .append_pair("base", base)
-            .append_pair("per_page", &MERGED_FROM.to_string())
-            .finish();
-        let path = format!("/repos/{}/{}/pulls?{query}", r.owner, r.name);
-        let (rows, _): (Vec<Pull>, _) = self.transport.rest_get(&r, &path).await?;
-        Ok(Some(
-            rows.into_iter()
-                .filter(|p| p.merged_at.is_some())
-                .map(|p| LandedVia {
-                    number: p.number,
-                    merge_commit_sha: p.merge_commit_sha,
-                    merged_at: parse(p.merged_at.as_deref()),
-                })
-                .collect(),
-        ))
+        let mut out = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let query: String = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("state", "closed")
+                .append_pair("head", &format!("{}:{branch}", r.owner))
+                .append_pair("base", base)
+                .append_pair("per_page", &MERGED_FROM.to_string())
+                .append_pair("page", &page.to_string())
+                .finish();
+            let path = format!("/repos/{}/{}/pulls?{query}", r.owner, r.name);
+            let (rows, next): (Vec<Pull>, _) = self.transport.rest_get(&r, &path).await?;
+            out.extend(
+                rows.into_iter()
+                    .filter(|p| p.merged_at.is_some())
+                    .map(|p| LandedVia {
+                        number: p.number,
+                        merge_commit_sha: p.merge_commit_sha,
+                        merged_at: parse(p.merged_at.as_deref()),
+                    }),
+            );
+            match next {
+                None => return Ok(Some(out)),
+                Some(_) if page >= MERGED_FROM_PAGES => {
+                    return Err(ObserveError::Query {
+                        messages: vec![format!(
+                            "more than {} closed PRs from one branch",
+                            MERGED_FROM * MERGED_FROM_PAGES as usize
+                        )],
+                    });
+                }
+                Some(n) => page = n.max(page + 1),
+            }
+        }
     }
 }
 
