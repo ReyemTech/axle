@@ -2,6 +2,7 @@
 //! strings are never marked safe). Projects are labelled by display name; the key is only
 //! ever a `title` (hover) attribute.
 
+use super::components::{Nav, Shell};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
@@ -96,12 +97,18 @@ pub(super) type UiResult<T> = Result<T, UiError>;
 #[derive(Template)]
 #[template(path = "error.html")]
 struct ErrorPage<'a> {
+    shell: Shell,
     message: &'a str,
 }
 
 /// A minimal page for errors (`message` is escaped like everything else).
 pub fn error_page(status: StatusCode, message: &str) -> Response {
-    match (ErrorPage { message }).render() {
+    match (ErrorPage {
+        shell: Shell::bare(),
+        message,
+    })
+    .render()
+    {
         Ok(html) => (status, Html(html)).into_response(),
         Err(_) => status.into_response(),
     }
@@ -116,13 +123,7 @@ pub(super) fn html(t: &impl Template) -> UiResult<Response> {
 #[derive(Template)]
 #[template(path = "login.html")]
 struct LoginPage<'a> {
-    csrf: Option<String>,
-    logout: bool,
-    /// A one-line notice above the page (after a session refresh).
-    notice: Option<&'static str>,
-    /// The top bar's counts (`None` when signed out).
-    pulse: Option<Pulse>,
-    nav: &'static str,
+    shell: Shell,
     error: Option<&'a str>,
     /// Where to return after signing in (only ever `/ui/connect`).
     next: Option<&'static str>,
@@ -131,11 +132,7 @@ struct LoginPage<'a> {
 pub fn login_page(status: StatusCode, error: Option<&str>, next: Option<&'static str>) -> Response {
     let page = LoginPage {
         next,
-        csrf: None,
-        logout: false,
-        notice: None,
-        pulse: None,
-        nav: "",
+        shell: Shell::bare(),
         error,
     };
     match page.render() {
@@ -1253,13 +1250,7 @@ pub struct ProjectOption {
 #[derive(Template)]
 #[template(path = "board.html")]
 struct BoardPage {
-    csrf: Option<String>,
-    logout: bool,
-    /// A one-line notice above the page (after a session refresh).
-    notice: Option<&'static str>,
-    /// The top bar's counts (`None` when signed out).
-    pulse: Option<Pulse>,
-    nav: &'static str,
+    shell: Shell,
     /// Projects represented by unacknowledged board work, plus the selected empty project.
     board_projects: Vec<ProjectOption>,
     /// Whether htmx should replace the existing switcher out of band.
@@ -2142,11 +2133,7 @@ pub async fn board(
     let needs = Needs::load(&state, &mut labels).await?;
     let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
     html(&BoardPage {
-        logout: session.logout,
-        notice: session.notice,
-        csrf: Some(session.csrf),
-        pulse: Some(pulse),
-        nav: "board",
+        shell: Shell::with_pulse(&session, Nav::Board, pulse),
         board_projects,
         project_switcher_oob: false,
         projects,
@@ -2282,13 +2269,7 @@ impl AgentCard {
 #[derive(Template)]
 #[template(path = "overview.html")]
 struct OverviewPage {
-    csrf: Option<String>,
-    logout: bool,
-    /// A one-line notice above the page (after a session refresh).
-    notice: Option<&'static str>,
-    /// The top bar's counts (`None` when signed out).
-    pulse: Option<Pulse>,
-    nav: &'static str,
+    shell: Shell,
     counters: Counters,
     agents: Vec<AgentCard>,
     needs: Needs,
@@ -2491,11 +2472,7 @@ pub async fn overview(
     let needs = Needs::load(&state, &mut labels).await?;
     let pulse = pulse_with(&state, &mut labels, needs.len()).await?;
     html(&OverviewPage {
-        logout: session.logout,
-        notice: session.notice,
-        csrf: Some(session.csrf),
-        pulse: Some(pulse),
-        nav: "overview",
+        shell: Shell::with_pulse(&session, Nav::Overview, pulse),
         counters,
         agents,
         needs,

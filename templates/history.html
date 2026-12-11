@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
 {% block title %}History{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -23,7 +23,7 @@
 {% if rows.is_empty() %}
 <p class="empty">{% if auto %}No auto-acked, unseen tasks.{% else %}No finished tasks match.{% endif %}</p>
 {% else %}
-{% if auto %}{% if let Some(token) = csrf %}
+{% if auto %}{% if let Some(token) = shell.csrf %}
 <form class="ack-these" data-bulk-ack method="post" action="/ui/done/ack">
   <input type="hidden" name="csrf" value="{{ token }}">
   <input type="hidden" name="back" value="{{ back }}">

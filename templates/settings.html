@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
 {% block title %}Settings{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -23,7 +23,7 @@
       <span class="setting-value">{{ r.value }}</span>
       <span class="setting-source">{{ r.source }}</span>
     </div>
-    {% if let Some(token) = csrf %}
+    {% if let Some(token) = shell.csrf %}
     <div class="setting-actions">
       {% if r.editable %}
       <form class="setting-form" method="post" action="/ui/settings/set">

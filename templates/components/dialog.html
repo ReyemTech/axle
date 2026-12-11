@@ -1,0 +1,11 @@
+{% import "components/ui.html" as ui %}
+<button type="button" class="{% if danger %}danger{% else %}secondary{% endif %}" data-dialog-open="{{ id }}" aria-haspopup="dialog">{{ opener }}</button>
+<dialog id="{{ id }}" class="dialog" aria-labelledby="{{ id }}-title" data-component="dialog" data-kind="confirm">
+  <h2 id="{{ id }}-title" class="dialog-title">{{ title }}</h2>
+  <p class="dialog-consequence">{{ consequence }}</p>
+  <form method="post" action="{{ action }}" class="button-row">
+    {% call ui::csrf(token) %}{% endcall %}
+    <button type="submit"{% if danger %} class="danger"{% endif %}>{{ verb }}</button>
+    <button type="button" class="secondary" data-dialog-close>Cancel</button>
+  </form>
+</dialog>

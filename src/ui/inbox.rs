@@ -2,6 +2,7 @@
 //! message cursor) and search, as a list beside a reader, with receipts on every message.
 //! Opening a message addressed to the human marks it read.
 
+use super::components::{Nav, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Query, State};
@@ -10,9 +11,7 @@ use serde::Deserialize;
 
 use super::SessionCtx;
 use super::task_page::{MessageView, message_view};
-use super::views::{
-    Labels, ProjectOption, Pulse, UiError, UiResult, html, project_options, pulse_counts,
-};
+use super::views::{Labels, ProjectOption, UiError, UiResult, html, project_options};
 use crate::domain::{Actor, Address, Message, MessageId};
 use crate::http::AppState;
 use crate::service::messages::InboxFilter;
@@ -59,13 +58,7 @@ pub struct AgentOption {
 #[derive(Template)]
 #[template(path = "inbox.html")]
 struct InboxPage {
-    csrf: Option<String>,
-    logout: bool,
-    /// A one-line notice above the page (after a session refresh).
-    notice: Option<&'static str>,
-    /// The top bar's counts (`None` when signed out).
-    pulse: Option<Pulse>,
-    nav: &'static str,
+    shell: Shell,
     /// `inbox`, `all` or `search`.
     view: &'static str,
     q: String,
@@ -254,11 +247,7 @@ pub async fn inbox(
     agents.sort_by(|a, b| a.label.cmp(&b.label));
 
     html(&InboxPage {
-        logout: session.logout,
-        notice: session.notice,
-        csrf: Some(session.csrf),
-        pulse: Some(pulse_counts(&state).await?),
-        nav: "inbox",
+        shell: Shell::load(&state, &session, Nav::Inbox).await?,
         view,
         list_href: base(&selected_id.map(|m| format!("m={m}")).unwrap_or_default()),
         q: search.clone(),

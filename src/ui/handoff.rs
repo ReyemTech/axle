@@ -2,6 +2,7 @@
 //! lines read from a handoff's row, the per-session state panel (overview agent row and task
 //! page) and the handoff page (`GET /ui/handoffs/{id}`).
 
+use super::components::{Nav, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Path, State};
@@ -10,7 +11,7 @@ use time::{Duration, OffsetDateTime};
 
 use super::SessionCtx;
 use super::task_page::Stamp;
-use super::views::{Labels, ProjectLabel, Pulse, UiError, UiResult, ago, html, pulse_counts};
+use super::views::{Labels, ProjectLabel, UiError, UiResult, ago, html};
 use crate::domain::{HandoffBy, HandoffId, HandoffState, HandoffTrigger, ResetMode, SessionId};
 use crate::http::AppState;
 use crate::service::handoff::rules::CONTINUE_WINDOW;
@@ -294,11 +295,7 @@ pub struct LineView {
 #[derive(Template)]
 #[template(path = "handoff.html")]
 struct HandoffPage {
-    csrf: Option<String>,
-    logout: bool,
-    notice: Option<&'static str>,
-    pulse: Option<Pulse>,
-    nav: &'static str,
+    shell: Shell,
     id: String,
     agent: String,
     project: ProjectLabel,
@@ -346,11 +343,7 @@ pub async fn handoff_page(
         None => None,
     };
     let page = HandoffPage {
-        csrf: Some(session.csrf.clone()),
-        logout: session.logout,
-        notice: session.notice,
-        pulse: Some(pulse_counts(&state).await?),
-        nav: "overview",
+        shell: Shell::load(&state, &session, Nav::Overview).await?,
         id: h.id.to_string(),
         project: labels.project(h.project_id),
         chip: format!("Handoff: {}", state_word(h.state)),

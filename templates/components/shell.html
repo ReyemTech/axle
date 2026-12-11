@@ -1,0 +1,38 @@
+<!doctype html>
+{#- The one page layout (Shell, src/ui/components/shell.rs). Every page extends it and holds
+    a `shell` field. Signed in: the top bar, the delivery banner, the notice and `content`,
+    with the CSRF token bound as `token` for the page's forms. Signed out (`shell.csrf` is
+    None): the bare variant around `bare`. -#}
+{% import "components/ui.html" as ui %}
+<html lang="en"{% if let Some(theme) = shell.theme() %} data-theme="{{ theme }}"{% endif %}>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'>
+{% if let Some(token) = shell.csrf %}<meta name="csrf-token" content="{{ token }}">{% endif %}
+<title>{% block title %}axle{% endblock %} · axle</title>
+<link rel="stylesheet" href="{{ crate::ui::assets::url("app.css") }}">
+<script src="{{ crate::ui::assets::url("htmx.min.js") }}" defer></script>
+<script src="{{ crate::ui::assets::url("htmx-ext-sse.js") }}" defer></script>
+<script src="{{ crate::ui::assets::url("app.js") }}" defer></script>
+</head>
+{% if let Some(token) = shell.csrf %}
+<body hx-ext="sse" sse-connect="/ui/live">
+{{ shell.topbar() }}
+<div id="delivery-banner" hx-get="/ui/delivery/banner" hx-trigger="load, sse:delivery-health, every 60s" hx-swap="innerHTML" aria-live="polite"></div>
+<main class="page">
+{% if let Some(n) = shell.notice %}{% call ui::flash(n, "warn") %}{% endcall %}{% endif %}
+{% block content %}{% endblock %}
+</main>
+{% call ui::toasts() %}{% endcall %}
+<footer class="keys" aria-hidden="true"><kbd>j</kbd> <kbd>k</kbd> move <span class="sep"></span> <kbd>Enter</kbd> expand <span class="sep"></span> <kbd>/</kbd> filter</footer>
+</body>
+{% else %}
+<body class="bare">
+<main class="page narrow">
+{% block bare %}{% endblock %}
+</main>
+</body>
+{% endif %}
+</html>

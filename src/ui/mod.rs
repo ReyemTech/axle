@@ -16,6 +16,7 @@
 pub mod actions;
 pub mod admin;
 pub mod assets;
+pub mod components;
 pub mod connect;
 pub mod delivery;
 mod engine;
@@ -193,6 +194,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/", get(views::overview))
         .route("/ui/overview/panel", get(views::overview_panel))
         .route("/ui/pulse", get(views::pulse))
+        .route("/ui/components", get(components::gallery::gallery))
         .route("/ui/board", get(views::board))
         .route("/ui/board/columns", get(views::board_columns))
         .route("/ui/board/autonomy", get(views::board_autonomy))

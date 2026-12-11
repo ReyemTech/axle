@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
 {% block title %}Handoff · {{ agent }}{% endblock %}
 {% block content %}
 <div class="task-page handoff-page">
@@ -14,7 +14,7 @@
       <span class="muted">asked <time datetime="{{ created.iso }}" title="{{ created.text }}">{{ created.ago }}</time></span>
       {% if let Some((tid, title)) = task %}<a href="/ui/tasks/{{ tid }}">{{ title }}</a>{% endif %}
     </div>
-    {% if live %}{% if let Some(token) = csrf %}
+    {% if live %}{% if let Some(token) = shell.csrf %}
     <div class="handoff-actions">
       <form method="post" action="/ui/handoffs/{{ id }}/cancel" data-confirm="Cancel this handoff? The session keeps its context.">
         <input type="hidden" name="csrf" value="{{ token }}">

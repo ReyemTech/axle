@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
 {% block title %}Inbox{% endblock %}
 {% block content %}
 <div class="inbox-bar">
@@ -57,7 +57,7 @@
       {% if let Some((tid, ttitle)) = m.task %}<p class="muted">In the thread of <a href="/ui/tasks/{{ tid }}">{{ ttitle }}</a></p>{% endif %}
     </header>
     <div class="peer-text md">{{ m.body_html()|safe }}</div>
-    {% if let Some(token) = csrf %}
+    {% if let Some(token) = shell.csrf %}
     {% if let Some(r) = reply %}
     <form class="stack reply" method="post" action="/ui/messages">
       <input type="hidden" name="csrf" value="{{ token }}">
@@ -94,7 +94,7 @@
   {% else %}
     <p class="empty">Select a message to read it, or write a new one below.</p>
   {% endif %}
-  {% if let Some(token) = csrf %}
+  {% if let Some(token) = shell.csrf %}
     <details class="compose"{% if selected.is_none() %} open{% endif %}>
       <summary>New message</summary>
       <form class="stack" method="post" action="/ui/messages">

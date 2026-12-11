@@ -32,6 +32,7 @@
 //! no count includes them. A blocked task that waits on a task with a Decision card folds
 //! into that card ("Also unblocks").
 
+use super::components::{Nav, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::State;
@@ -41,7 +42,7 @@ use time::{Duration, OffsetDateTime};
 
 use super::SessionCtx;
 use super::inbox::{ReplyTarget, reply_target};
-use super::views::{Labels, ProjectLabel, Pulse, UiResult, html};
+use super::views::{Labels, ProjectLabel, UiResult, html};
 use crate::domain::ProjectId;
 use crate::domain::{
     Actor, Message, MessageKind, PlanState, Priority, Task, TaskId, TaskStatus, WaitingOn,
@@ -1949,13 +1950,7 @@ struct NeedsFullFragment {
 #[derive(Template)]
 #[template(path = "needs.html")]
 struct NeedsPage {
-    csrf: Option<String>,
-    logout: bool,
-    /// A one-line notice above the page (after a session refresh).
-    notice: Option<&'static str>,
-    /// The top bar's counts (`None` when signed out).
-    pulse: Option<Pulse>,
-    nav: &'static str,
+    shell: Shell,
     needs: Needs,
     back: &'static str,
 }
@@ -2009,11 +2004,7 @@ pub async fn needs_page(
     let needs = Needs::load(&state, &mut labels).await?;
     let pulse = super::views::pulse_with(&state, &mut labels, needs.len()).await?;
     html(&NeedsPage {
-        logout: session.logout,
-        notice: session.notice,
-        csrf: Some(session.csrf),
-        pulse: Some(pulse),
-        nav: "needs",
+        shell: Shell::with_pulse(&session, Nav::Needs, pulse),
         needs,
         back: NEEDS_PAGE,
     })

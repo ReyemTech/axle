@@ -1,0 +1,5 @@
+<label {% if label_hidden %}class="visually-hidden" {% endif %}for="{{ id }}">{{ label }}</label>
+<select id="{{ id }}" name="{{ name }}" class="picker" data-component="project-picker"{% if autosubmit %} data-autosubmit{% endif %}{% if required %} required{% endif %}>
+  {% if let Some(a) = all %}<option value=""{% if self.all_selected() %} selected{% endif %}>{{ a }}</option>
+  {% endif %}{% for o in options %}<option value="{{ o.value }}"{% if let Some(k) = o.key %} title="{{ k }}"{% endif %}{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+</select>

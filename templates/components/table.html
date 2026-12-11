@@ -1,0 +1,12 @@
+{% import "components/ui.html" as ui %}
+{%- if rows.is_empty() %}{% call ui::empty(empty) %}{% endcall %}{% else -%}
+<div class="usage-scroll" data-component="data-table">
+<table class="usage-table">
+  <caption class="visually-hidden">{{ caption }}</caption>
+  <thead><tr>{% for c in columns %}<th scope="col"{% if c.num %} class="num"{% endif %}>{{ c.label }}</th>{% endfor %}</tr></thead>
+  <tbody>
+  {% for r in rows %}<tr>{% for c in r %}<td{% if !self.class_of(loop.index0).is_empty() %} class="{{ self.class_of(loop.index0) }}"{% endif %}>{% if let Some(h) = c.href %}<a href="{{ h }}">{{ c.text }}</a>{% else %}{{ c.text }}{% endif %}</td>{% endfor %}</tr>
+  {% endfor %}</tbody>
+</table>
+</div>
+{%- endif %}

@@ -373,6 +373,9 @@ pub struct ServerConfig {
     /// Where the unauthenticated Prometheus listener serves `GET /metrics`
     /// (`AXL_METRICS_BIND`); unset or blank: no metrics listener.
     pub metrics_bind: Option<SocketAddr>,
+    /// Serve the UI component gallery at `/ui/components` (`AXL_UI_GALLERY`, default off): a
+    /// development page that renders every component in every state, for visual review.
+    pub ui_gallery: bool,
 }
 
 /// The server cannot tell clients its own address: it is bound beyond loopback and
@@ -587,6 +590,7 @@ impl ServerConfig {
                 _ => None,
             },
             metrics_bind,
+            ui_gallery: boolean(&get, "AXL_UI_GALLERY", false)?,
         })
     }
 

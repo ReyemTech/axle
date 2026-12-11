@@ -1,6 +1,8 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
 {% block title %}Tokens{% endblock %}
 {% block content %}
+{#- The included partials read the token as `csrf`, as their fragment structs do. -#}
+{% let csrf = shell.csrf %}
 <div class="page-head">
   <h1 class="page-title">Tokens</h1>
   <p class="muted">One bearer token per host and harness. Connect a machine below, or create one with <code>axl token create --label &lt;name&gt;</code>; the secret is shown only once.</p>
@@ -12,7 +14,7 @@
 {% else %}
 {% include "_connect_result.html" %}
   <form class="stack" method="post" action="/ui/tokens/connect">
-    {% if let Some(token) = csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
+    {% if let Some(token) = shell.csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
     <label for="connect-label">Name this machine</label>
     <input id="connect-label" name="label" type="text" maxlength="64" value="{{ connect.label }}" placeholder="work laptop" autocomplete="off" required>
     {% if let Some(message) = connect.error %}<p class="error" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>{{ message }}</p>{% endif %}
@@ -41,7 +43,7 @@
       {% if !t.hosts.is_empty() %}<span class="muted">host {% for h in t.hosts %}{% if !loop.first %}, {% endif %}<strong>{{ h.name }}</strong> (seen <time datetime="{{ h.seen.iso }}" title="{{ h.seen.text }}">{{ h.seen.ago }}</time>){% endfor %}</span>{% endif %}
     </div>
     {% for c in t.clashes %}<p class="hint" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span><strong>Same host name:</strong> {{ c }}</p>{% endfor %}
-    {% if t.revoked.is_none() && !t.hosts.is_empty() %}{% if let Some(token) = csrf %}
+    {% if t.revoked.is_none() && !t.hosts.is_empty() %}{% if let Some(token) = shell.csrf %}
     <form class="inline-form" method="post" action="/ui/tokens/{{ t.id }}/rename-host">
       <input type="hidden" name="csrf" value="{{ token }}">
       <label for="rename-{{ t.id }}">New host name</label>
@@ -49,13 +51,13 @@
       <button type="submit">Rename host</button>
     </form>
     {% endif %}{% endif %}
-    {% if t.revoked.is_none() %}{% if let Some(token) = csrf %}
+    {% if t.revoked.is_none() %}{% if let Some(token) = shell.csrf %}
     <form method="post" action="/ui/tokens/{{ t.id }}/revoke" data-confirm="Revoke {{ t.label }}? Agents using it stop working at once.">
       <input type="hidden" name="csrf" value="{{ token }}">
       <button type="submit" class="danger">Revoke</button>
     </form>
     {% endif %}{% endif %}
-    {% if t.revoked.is_none() && t.scopes.len() > 1 %}{% if let Some(token) = csrf %}
+    {% if t.revoked.is_none() && t.scopes.len() > 1 %}{% if let Some(token) = shell.csrf %}
     <div class="row-main button-row" role="group" aria-label="Scopes for {{ t.label }}">
       <span class="muted">Scopes</span>
       {% for scope in t.scopes %}

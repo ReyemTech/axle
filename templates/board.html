@@ -1,6 +1,8 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
 {% block title %}Board{% endblock %}
 {% block content %}
+{#- The included partials read the token as `csrf`, as their fragment structs do. -#}
+{% let csrf = shell.csrf %}
 {% include "_needs_you.html" %}
 <div class="board-bar">
   {% include "_board_project_switcher.html" %}
@@ -41,7 +43,7 @@
       <div><dt><span class="line-swatch" data-line="1" aria-hidden="true"></span>line</dt><dd>Each project has its own colour.</dd></div>
     </dl>
   </details>
-  {% if let Some(token) = csrf %}{% if !projects.is_empty() %}
+  {% if let Some(token) = shell.csrf %}{% if !projects.is_empty() %}
   <details class="new-task">
     <summary class="button-like">New task</summary>
     <form class="stack" method="post" action="/ui/tasks">

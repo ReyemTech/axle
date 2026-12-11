@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
 {% block title %}Mark done · {{ title }}{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -21,13 +21,13 @@
   <p class="muted">Marking only this task done leaves its subtasks open with their owners. Marking them all done records each one as done by you, with the same note, and takes it away from its owner.</p>
   <div class="button-row">
     <form method="post" action="/ui/tasks/{{ id }}/mark-done">
-      {% if let Some(token) = csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
+      {% if let Some(token) = shell.csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
       <input type="hidden" name="note" value="{{ note }}">
       <input type="hidden" name="scope" value="only">
       <button type="submit" class="secondary">Mark only this task done</button>
     </form>
     <form method="post" action="/ui/tasks/{{ id }}/mark-done">
-      {% if let Some(token) = csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
+      {% if let Some(token) = shell.csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
       <input type="hidden" name="note" value="{{ note }}">
       <input type="hidden" name="scope" value="subtree">
       <button type="submit">Mark this task and its {{ open.len() }} open {% if open.len() == 1 %}subtask{% else %}subtasks{% endif %} done</button>

@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
 {% block title %}Connect a machine{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -26,11 +26,11 @@
   <p class="muted">Approve only if you started this sign-in yourself, on the host shown. Approving gives that machine a token.</p>
   <div class="button-row">
     <form method="post" action="/ui/connect/{{ r.id }}/approve">
-      {% if let Some(token) = csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
+      {% if let Some(token) = shell.csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
       <button type="submit">Approve</button>
     </form>
     <form method="post" action="/ui/connect/{{ r.id }}/deny">
-      {% if let Some(token) = csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
+      {% if let Some(token) = shell.csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
       <button type="submit" class="danger">Deny</button>
     </form>
   </div>
@@ -39,7 +39,7 @@
 <section class="panel">
   {% if stale %}<p class="error" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>That request is no longer pending. It expired, or was already approved or denied.</p>{% endif %}
   <form class="stack" method="post" action="/ui/connect/lookup">
-    {% if let Some(token) = csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
+    {% if let Some(token) = shell.csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
     <label for="user-code">Code shown on the machine</label>
     <input id="user-code" name="user_code" type="text" placeholder="WXYZ-1234" autocomplete="off" autocapitalize="characters" spellcheck="false" required autofocus>
     {% if let Some(message) = error %}<p class="error" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>{{ message }}</p>{% endif %}

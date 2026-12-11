@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
 {% block title %}{{ task.title }}{% endblock %}
 {% block content %}
 <div class="task-page">
@@ -18,7 +18,7 @@
       {% if let Some(o) = task.owner %}<span class="owner">{{ o }}</span>{% endif %}
       {% if let Some(oh) = owner_handoff %}<span class="owner-handoff">
         {% if let Some(h) = oh.panel %}<span class="agent-handoff">{{ h.chip }}</span> <span class="agent-handoff-why muted">{{ h.why }}</span>{% if h.viewable %} <a class="agent-handoff-view" href="/ui/handoffs/{{ h.id }}">View handoff</a>{% endif %}{% endif %}
-        {% if let Some(token) = csrf %}{% if let Some(hid) = oh.live_handoff() %}
+        {% if let Some(token) = shell.csrf %}{% if let Some(hid) = oh.live_handoff() %}
         <form class="agent-action" method="post" action="/ui/handoffs/{{ hid }}/cancel" data-confirm="Cancel this handoff? The session keeps its context.">
           <input type="hidden" name="csrf" value="{{ token }}">
           <input type="hidden" name="back" value="/ui/tasks/{{ task.id }}">
@@ -47,7 +47,7 @@
       <dt>What unblocks it</dt>
       <dd>{% if let Some(u) = b.unblock %}<span class="peer-text">{{ u }}</span>{% else %}<span class="muted">Not stated.</span>{% endif %}</dd>
     </dl>
-    {% if b.waiting_kind == "human" %}{% if let Some(token) = csrf %}
+    {% if b.waiting_kind == "human" %}{% if let Some(token) = shell.csrf %}
     <form class="stack blocked-reply" method="post" action="/ui/tasks/{{ task.id }}/post">
       <input type="hidden" name="csrf" value="{{ token }}">
       <input type="hidden" name="importance" value="high">
@@ -70,7 +70,7 @@
     {% else %}
     <p class="empty">{% if task.status == "planning" %}The agent is writing the plan. It will appear here for you to approve.{% else %}No plan yet. The agent that claims this task writes one first.{% endif %}</p>
     {% endif %}
-    {% if task.can_decide %}{% if let Some(token) = csrf %}{% if let Some(p) = plan %}
+    {% if task.can_decide %}{% if let Some(token) = shell.csrf %}{% if let Some(p) = plan %}
     <div class="plan-actions">
       {% if !p.options.is_empty() %}
       <form class="stack quick-form plan-quick" method="post" action="/ui/tasks/{{ task.id }}/plan/approve">
@@ -142,7 +142,7 @@
     {% if let Some(q) = delivery.queue_state %}<p class="merge-queue-state" role="status">Merge queue: <span>{{ q }}</span></p>{% endif %}
     {% if let Some(m) = delivery.merge %}
     <div class="merge-pr" data-merge="{% if m.not_ready.is_empty() %}ready{% else %}not-ready{% endif %}">
-      {% if let Some(token) = csrf %}
+      {% if let Some(token) = shell.csrf %}
       <form method="post" action="/ui/tasks/{{ task.id }}/merge">
         <input type="hidden" name="csrf" value="{{ token }}">
         <button type="submit"{% if !m.not_ready.is_empty() %} disabled aria-describedby="merge-why"{% endif %}>Merge PR</button>
@@ -182,7 +182,7 @@
     <ul class="candidates">
     {% for c in delivery.candidates %}
       <li><a class="pr-chip" href="{{ c.url }}" rel="noopener noreferrer" target="_blank">PR #{{ c.number }}</a> <span class="peer-text">{{ c.title }}</span>
-      {% if let Some(token) = csrf %}<form method="post" action="/ui/tasks/{{ task.id }}/pr"><input type="hidden" name="csrf" value="{{ token }}"><input type="hidden" name="url" value="{{ c.url }}"><button type="submit" class="secondary">Link</button></form>{% endif %}</li>
+      {% if let Some(token) = shell.csrf %}<form method="post" action="/ui/tasks/{{ task.id }}/pr"><input type="hidden" name="csrf" value="{{ token }}"><input type="hidden" name="url" value="{{ c.url }}"><button type="submit" class="secondary">Link</button></form>{% endif %}</li>
     {% endfor %}
     </ul>
     {% endif %}
@@ -217,7 +217,7 @@
       </table>
     </div>
     {% endif %}
-    {% if let Some(token) = csrf %}
+    {% if let Some(token) = shell.csrf %}
     {% if delivery.can_link %}
     <form class="stack" method="post" action="/ui/tasks/{{ task.id }}/pr">
       <input type="hidden" name="csrf" value="{{ token }}">
@@ -317,7 +317,7 @@
         <a class="child-title" href="/ui/tasks/{{ d.id }}"><span class="short-id" title="Task id">{{ d.short_id }}</span> <span class="project" data-line="{{ d.project.line }}" title="{{ d.project.key }}">{{ d.project.name }}</span> {{ d.title }}</a>
         <span class="child-owner"><span class="child-state">{{ d.status }}</span></span>
         <span class="dep-until muted" data-until="{{ d.until }}">{{ d.label }}</span>
-        {% if let Some(token) = csrf %}
+        {% if let Some(token) = shell.csrf %}
         <form class="related-remove" method="post" action="/ui/tasks/{{ task.id }}/related/{{ d.id }}/remove" data-confirm="Remove this dependency?">
           <input type="hidden" name="csrf" value="{{ token }}">
           <button type="submit" class="link" title="Remove this dependency (both tasks stop showing it)">Unlink</button>
@@ -340,7 +340,7 @@
         <span class="related-kind">{{ r.label }}</span>
         <a class="child-title" href="/ui/tasks/{{ r.id }}"><span class="project" data-line="{{ r.project.line }}" title="{{ r.project.key }}">{{ r.project.name }}</span> {{ r.title }}</a>
         <span class="child-owner"><span class="child-state">{{ r.status }}</span></span>
-        {% if let Some(token) = csrf %}
+        {% if let Some(token) = shell.csrf %}
         <form class="related-remove" method="post" action="/ui/tasks/{{ task.id }}/related/{{ r.id }}/remove" data-confirm="Remove the link to this task?">
           <input type="hidden" name="csrf" value="{{ token }}">
           <button type="submit" class="link" title="Remove this link (both tasks stop showing it)">Unlink</button>
@@ -412,7 +412,7 @@
 </section>
 
 <aside id="task-actions" class="task-actions" aria-label="Actions">
-  {% if let Some(token) = csrf %}
+  {% if let Some(token) = shell.csrf %}
   <section class="panel">
     <h2 class="panel-title">Post to the thread</h2>
     <form class="stack" method="post" action="/ui/tasks/{{ task.id }}/post">

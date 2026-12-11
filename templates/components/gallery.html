@@ -1,0 +1,88 @@
+{% extends "components/shell.html" %}
+{% import "components/ui.html" as ui %}
+{% import "components/forms.html" as forms %}
+{% import "components/layout.html" as layout %}
+{% block title %}Components{% endblock %}
+{% block content %}
+{% call layout::page_head("Components") %}<p class="muted">Every UI component in every state. Switch the theme in Settings (ui.theme) or the system to review dark. Forms here post nowhere useful.</p>{% endcall %}
+
+<section class="gallery-group" id="gallery-pill" data-gallery="pill">
+  {% call layout::section_head("g-pill", "Project pill", "ui::pill") %}{% endcall %}
+  <p>{% for p in projects %}{% call ui::pill(p) %}{% endcall %} {% endfor %}</p>
+</section>
+
+<section class="gallery-group" id="gallery-state" data-gallery="state">
+  {% call layout::section_head("g-state", "State marks", "ui::state: the glyph and its word, always") %}{% endcall %}
+  <p class="gallery-row">{% for (aspect, word) in states %}<span class="state" data-aspect="{{ aspect }}">{% call ui::state(aspect, word) %}{% endcall %}</span> {% endfor %}</p>
+</section>
+
+<section class="gallery-group" id="gallery-chip" data-gallery="chip">
+  {% call layout::section_head("g-chip", "Chips", "ui::chip, ui::chip_link, ui::chip_quiet") %}{% endcall %}
+  <p class="card-chips">{% for (kind, word) in chips %}{% call ui::chip(kind, word) %}{% endcall %} {% endfor %}{% call ui::chip_link("ci-ok", "CI passing", "https://github.com/", "Open the PR's checks") %}{% endcall %} {% call ui::chip_quiet("follows", "merged into feat/base") %}{% endcall %} {% call ui::short_id("axl-0000005d") %}{% endcall %}</p>
+</section>
+
+<section class="gallery-group" id="gallery-picker" data-gallery="picker">
+  {% call layout::section_head("g-picker", "Project picker", "ProjectPicker") %}{% endcall %}
+  <form class="board-project-switcher" method="get" action="/ui/components">{{ picker }} <button class="secondary" type="submit">Go</button></form>
+  <form class="stack gallery-narrow" method="get" action="/ui/components">{{ picker_required }}</form>
+</section>
+
+<section class="gallery-group" id="gallery-table" data-gallery="table">
+  {% call layout::section_head("g-table", "Table", "DataTable, with rows and empty") %}{% endcall %}
+  {{ table }}
+  {{ table_empty }}
+</section>
+
+<section class="gallery-group" id="gallery-list" data-gallery="list">
+  {% call layout::section_head("g-list", "List", "layout::list: card-filled rows, 1px dividers, j/k") %}{% endcall %}
+  {% call layout::list("Projects") %}
+    <li class="row" data-nav tabindex="-1"><span class="row-title">web-app</span> <span class="muted">3 live</span></li>
+    <li class="row" data-nav tabindex="-1"><span class="row-title">billing-api</span> <span class="muted">0 live</span></li>
+  {% endcall %}
+</section>
+
+<section class="gallery-group" id="gallery-card" data-gallery="card">
+  {% call layout::section_head("g-card", "Card", "layout::card: one level, never nested") %}{% endcall %}
+  <div class="gallery-narrow">{% call layout::card("Projects") %}<p><span class="muted">Lead</span> {% for p in projects %}{% if loop.first %}{% call ui::pill(p) %}{% endcall %}{% endif %}{% endfor %}</p>{% endcall %}</div>
+</section>
+
+<section class="gallery-group" id="gallery-dialog" data-gallery="dialog">
+  {% call layout::section_head("g-dialog", "Confirm dialog", "ConfirmDialog: the act, its consequence, a verb") %}{% endcall %}
+  <div class="button-row">{{ confirm }} {{ confirm_danger }}</div>
+</section>
+
+<section class="gallery-group" id="gallery-form" data-gallery="form">
+  {% call layout::section_head("g-form", "Forms", "forms::field_row, forms::check, forms::action_form") %}{% endcall %}
+  <div class="stack gallery-narrow">
+    {% call forms::field_row("g-title", "Title", "A hint is muted text, never a warning box.") %}<input id="g-title" name="title">{% endcall %}
+    {% call forms::check("plan_first", "on", "Plan first — I approve before work starts", true) %}{% endcall %}
+  </div>
+  <div class="button-row">{% call forms::action_form("/ui/components", token, "Approve plan") %}{% endcall %} {% call forms::action_form("/ui/components", token, "Archive", "secondary") %}{% endcall %} {% call forms::action_form("/ui/components", token, "Cancel task", "danger") %}{% endcall %}</div>
+</section>
+
+<section class="gallery-group" id="gallery-settings" data-gallery="settings">
+  {% call layout::section_head("g-settings", "Settings section", "layout::settings_section") %}{% endcall %}
+  {% call layout::settings_section("g-work", "Work & wake-ups", 2) %}<ul class="rows settings"><li class="row setting"><div class="setting-main"><span class="row-title">Quiet hours</span> <code class="row-key">work.quiet_hours</code><p class="setting-help">No wake-ups inside the ranges, server time.</p></div><div class="setting-state"><span class="setting-value">off</span> <span class="setting-source">Built-in default</span></div></li></ul>{% endcall %}
+</section>
+
+<section class="gallery-group" id="gallery-states" data-gallery="states">
+  {% call layout::section_head("g-states", "Empty, loading, error", "ui::empty, ui::loading, ui::error_line") %}{% endcall %}
+  {% call ui::empty("Nothing waits on you.") %}{% endcall %}
+  {% call ui::empty("No agents yet.", "/ui/connect", "Connect a machine") %}{% endcall %}
+  {% call ui::loading("Loading subtasks…") %}{% endcall %}
+  {% call ui::error_line("GitHub could not merge this PR.") %}{% endcall %}
+</section>
+
+<section class="gallery-group" id="gallery-flash" data-gallery="flash">
+  {% call layout::section_head("g-flash", "Flash and toast", "ui::flash (warn, ok); toasts in the shell") %}{% endcall %}
+  {% call ui::flash("Your session was refreshed, please try again.") %}{% endcall %}
+  {% call ui::flash("Merged on GitHub. The poller records the Merged stage on its next turn.", "ok") %}{% endcall %}
+  <p class="toast" data-tone="ok" role="status">Saved. <button type="button" class="link">Undo</button></p>
+</section>
+
+<section class="gallery-group" id="gallery-composer" data-gallery="composer">
+  {% call layout::section_head("g-composer", "Composer", "Composer: post, reply with quick replies") %}{% endcall %}
+  <div class="gallery-narrow">{{ composer }}</div>
+  <div class="gallery-narrow">{{ composer_quick }}</div>
+</section>
+{% endblock %}

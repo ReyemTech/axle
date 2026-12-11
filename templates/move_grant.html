@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
 {% block title %}Approve an owner request{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -34,11 +34,11 @@
   {% endif %}
   <div class="button-row">
     <form method="post" action="/ui/move-grant/{{ r.id }}/approve">
-      {% if let Some(token) = csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
+      {% if let Some(token) = shell.csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
       <button type="submit">Approve</button>
     </form>
     <form method="post" action="/ui/move-grant/{{ r.id }}/deny">
-      {% if let Some(token) = csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
+      {% if let Some(token) = shell.csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
       <button type="submit" class="danger">Deny</button>
     </form>
   </div>
@@ -47,7 +47,7 @@
 <section class="panel">
   {% if stale %}<p class="error" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>That request is no longer pending. It expired, or was already approved or denied.</p>{% endif %}
   <form class="stack" method="post" action="/ui/move-grant/lookup">
-    {% if let Some(token) = csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
+    {% if let Some(token) = shell.csrf %}<input type="hidden" name="csrf" value="{{ token }}">{% endif %}
     <label for="user-code">Code shown by axl move, axl db backup, axl host rename or axl github</label>
     <input id="user-code" name="user_code" type="text" placeholder="WXYZ-2345" autocomplete="off" autocapitalize="characters" spellcheck="false" required autofocus>
     {% if let Some(message) = error %}<p class="error" role="alert"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span>{{ message }}</p>{% endif %}

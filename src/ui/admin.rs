@@ -1,5 +1,6 @@
 //! Projects (editable display names) and tokens (last use, revoke), spec §12 / §7.
 
+use super::components::{Nav, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::State;
@@ -9,7 +10,7 @@ use axum::response::Response;
 use super::SessionCtx;
 use super::connect::{self, ConnectPanel, PendingRow};
 use super::task_page::Stamp;
-use super::views::{Pulse, UiError, UiResult, html, line_colours, pulse_counts};
+use super::views::{UiError, UiResult, html, line_colours};
 use crate::domain::{DISPLAY_NAME_MAX, DeliveryStage, ScopeInfo};
 use crate::http::AppState;
 
@@ -219,13 +220,7 @@ pub struct StageBox {
 #[derive(Template)]
 #[template(path = "projects.html")]
 struct ProjectsPage {
-    csrf: Option<String>,
-    logout: bool,
-    /// A one-line notice above the page (after a session refresh).
-    notice: Option<&'static str>,
-    /// The top bar's counts (`None` when signed out).
-    pulse: Option<Pulse>,
-    nav: &'static str,
+    shell: Shell,
     projects: Vec<ProjectRow>,
     max: usize,
     /// "token expires 2026-12-31" and whether that is within 7 days.
@@ -457,11 +452,7 @@ pub async fn render_projects(
     }
     projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
     html(&ProjectsPage {
-        logout: session.logout,
-        notice: session.notice,
-        csrf: Some(session.csrf),
-        pulse: Some(pulse_counts(&state).await?),
-        nav: "projects",
+        shell: Shell::load(&state, &session, Nav::Projects).await?,
         projects,
         max: DISPLAY_NAME_MAX,
         token_expiry,
@@ -530,13 +521,7 @@ pub struct HostCell {
 #[derive(Template)]
 #[template(path = "tokens.html")]
 struct TokensPage {
-    csrf: Option<String>,
-    logout: bool,
-    /// A one-line notice above the page (after a session refresh).
-    notice: Option<&'static str>,
-    /// The top bar's counts (`None` when signed out).
-    pulse: Option<Pulse>,
-    nav: &'static str,
+    shell: Shell,
     tokens: Vec<TokenRow>,
     /// Enrollments waiting to be used or approved.
     pending: Vec<PendingRow>,
@@ -625,11 +610,7 @@ pub(super) async fn tokens_page(
     tokens.reverse();
     tokens.sort_by_key(|t| t.revoked.is_some());
     let mut res = html(&TokensPage {
-        logout: session.logout,
-        notice: session.notice,
-        csrf: Some(session.csrf),
-        pulse: Some(pulse_counts(state).await?),
-        nav: "tokens",
+        shell: Shell::load(state, &session, Nav::Tokens).await?,
         tokens,
         pending: connect::pending_rows(state).await?,
         connect,

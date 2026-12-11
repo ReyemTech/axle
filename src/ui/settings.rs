@@ -4,6 +4,7 @@
 //! (`crate::settings`), take effect on the next request, and are recorded in the settings
 //! change log. Also `GET /ui`, which lands where `ui.default_view` says.
 
+use super::components::{Nav, Shell};
 use std::collections::HashMap;
 
 use askama::Template;
@@ -14,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::SessionCtx;
-use super::views::{Pulse, UiError, UiResult, html, line_colours, pulse_counts};
+use super::views::{UiError, UiResult, html, line_colours};
 use crate::domain::{Project, ProjectId};
 use crate::events::Event;
 use crate::http::AppState;
@@ -114,12 +115,7 @@ pub struct SettingRow {
 #[derive(Template)]
 #[template(path = "settings.html")]
 struct SettingsPage {
-    csrf: Option<String>,
-    logout: bool,
-    /// A one-line notice above the page (after a session refresh).
-    notice: Option<&'static str>,
-    pulse: Option<Pulse>,
-    nav: &'static str,
+    shell: Shell,
     tabs: Vec<ScopeTab>,
     /// The scope the forms write: `user` or the project id.
     scope: String,
@@ -186,11 +182,7 @@ pub async fn settings_page(
         .map(|e| row(e, scope, &all))
         .collect();
     html(&SettingsPage {
-        logout: session.logout,
-        notice: session.notice,
-        csrf: Some(session.csrf),
-        pulse: Some(pulse_counts(&state).await?),
-        nav: "settings",
+        shell: Shell::load(&state, &session, Nav::Settings).await?,
         tabs,
         scope: scope.db_key(),
         project: project.map(|p| p.display_name),

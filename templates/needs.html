@@ -1,6 +1,8 @@
-{% extends "base.html" %}
+{% extends "components/shell.html" %}
 {% block title %}Needs you{% endblock %}
 {% block content %}
+{#- The included partials read the token as `csrf`, as their fragment structs do. -#}
+{% let csrf = shell.csrf %}
 <header class="page-head">
   <h1 class="page-title">Needs you</h1>
   <p class="muted">Everything waiting on you, not on an agent, grouped by kind. Highest priority, then oldest first.</p>

@@ -1,0 +1,23 @@
+{#- Forms. Import with {% import "components/forms.html" as forms %}. Every POST form carries
+    the CSRF field (ui::csrf); action_form adds it for you. -#}
+{% import "components/ui.html" as ui %}
+
+{#- A POST form with one labelled button: the CSRF field, an optional `back`, the verb. -#}
+{% macro action_form(action, token, label, variant = "", back = "") -%}
+<form method="post" action="{{ action }}" data-component="action-form">{% call ui::csrf(token) %}{% endcall %}{% if !back.is_empty() %}<input type="hidden" name="back" value="{{ back }}">{% endif %}<button type="submit"{% if !variant.is_empty() %} class="{{ variant }}"{% endif %}>{{ label }}</button></form>
+{%- endmacro %}
+
+{#- A field row: the label above the control (the call's body), then an optional hint as
+    muted text, never a warning box. -#}
+{% macro field_row(id, label, hint = "") -%}
+<div class="field" data-component="field-row">
+  <label for="{{ id }}">{{ label }}</label>
+  {{ caller() }}{% if !hint.is_empty() %}
+  <p class="hint">{{ hint }}</p>{% endif %}
+</div>
+{%- endmacro %}
+
+{#- A labelled checkbox. -#}
+{% macro check(name, value, label, checked = false) -%}
+<label class="check"><input type="checkbox" name="{{ name }}" value="{{ value }}"{% if checked %} checked{% endif %}> {{ label }}</label>
+{%- endmacro %}
