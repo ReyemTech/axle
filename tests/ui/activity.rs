@@ -813,3 +813,98 @@ async fn archiving_a_message_keeps_the_activity_scope() {
         assert_eq!(done.location.as_deref(), Some("/ui/activity"));
     }
 }
+
+#[tokio::test]
+async fn sending_from_activity_keeps_the_activity_scope() {
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent(WEB_APP, "mini", "codex").await;
+    let note = to_human(&app, &web, "web note").await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let pid = infra.agent.project_id.unwrap();
+    let web_pid = web.agent.project_id.unwrap();
+    // A remembered scope (infra) that the Activity URL overrides.
+    let (_, cookies) = super::nav::post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &pid.to_string())]),
+        "http://localhost/ui/activity",
+    )
+    .await;
+    let scoped = format!("{cookie}; {}", super::nav::scope_pair(&cookies));
+    for scope in [String::new(), web_pid.to_string()] {
+        let page = app
+            .get(
+                &format!("/ui/activity?project={scope}&m={}", note.id),
+                Some(&scoped),
+            )
+            .await;
+        // Both send forms carry the scope.
+        assert_eq!(
+            hidden_values(&page, "form.reply input[name=project]"),
+            [scope.as_str()]
+        );
+        assert_eq!(
+            hidden_values(&page, "details.compose form input[name=project]"),
+            [scope.as_str()]
+        );
+        let q = serde_urlencoded::to_string([("project", scope.as_str())]).unwrap();
+        // A reply returns to the message in that scope.
+        let reply = app
+            .post_form(
+                "/ui/messages",
+                Some(&scoped),
+                &form(
+                    &csrf,
+                    &[
+                        ("to", &format!("agent:{}", web.agent.id)),
+                        ("reply_to", &note.id.to_string()),
+                        ("body", "ok"),
+                        ("project", &scope),
+                    ],
+                ),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.body);
+        assert_eq!(
+            reply.location,
+            Some(format!("/ui/activity?m={}&{q}", note.id))
+        );
+        // A new message opens in All messages in that scope.
+        let sent = app
+            .post_form(
+                "/ui/messages",
+                Some(&scoped),
+                &form(
+                    &csrf,
+                    &[
+                        ("to", &format!("project:{web_pid}")),
+                        ("body", "hello"),
+                        ("project", &scope),
+                    ],
+                ),
+            )
+            .await;
+        let at = sent.location.unwrap();
+        assert!(
+            at.starts_with("/ui/activity?view=all&m=") && at.ends_with(&format!("&{q}")),
+            "{at}"
+        );
+    }
+    // No scope field, or a bad one: the redirects stay as they were.
+    for fields in [vec![], vec![("project", "//evil.example/x?y")]] {
+        let mut f = vec![
+            ("to", format!("agent:{}", web.agent.id)),
+            ("reply_to", note.id.to_string()),
+            ("body", "ok".to_string()),
+        ];
+        f.extend(fields.iter().map(|(k, v)| (*k, v.to_string())));
+        let f: Vec<(&str, &str)> = f.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let reply = app
+            .post_form("/ui/messages", Some(&scoped), &form(&csrf, &f))
+            .await;
+        assert_eq!(reply.location, Some(format!("/ui/activity?m={}", note.id)));
+    }
+}

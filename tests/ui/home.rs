@@ -318,3 +318,75 @@ fn app_js_holds_a_kept_region_while_a_confirm_dialog_is_open() {
     assert!(js.contains("dialog[open]"));
     assert!(js.contains(r#"["focusout", "input", "toggle", "close"]"#));
 }
+
+#[tokio::test]
+async fn home_handoff_steps_open_needs_you_in_homes_scope() {
+    use axle::clock::Clock;
+    use axle::domain::{HandoffBy, HandoffState, HandoffTrigger};
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent(WEB_APP, "mini", "claude-code").await;
+    // An infra decision first, so the handoff's number differs between scopes.
+    submitted_plan(&app, &infra, "Plan the bucket").await;
+    let h = app
+        .state
+        .handoff
+        .request(
+            web.session.id,
+            HandoffTrigger::Human,
+            HandoffBy::Human,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .handoff
+        .save(web.session.id, "## Goal")
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .store
+        .transition_handoff(
+            h.id,
+            &[HandoffState::Saved],
+            &axle::store::HandoffChange::to(HandoffState::AwaitingClear, app.clock.now()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    // A remembered scope (infra) that a Home URL overrides.
+    let infra_id = infra.agent.project_id.unwrap();
+    let set = app
+        .post_form(
+            "/ui/scope",
+            Some(&cookie),
+            &form(&csrf, &[("project", &infra_id.to_string())]),
+        )
+        .await;
+    let both = format!(
+        "{cookie}; {}",
+        cookie_pair(set.set_cookie.as_deref().unwrap())
+    );
+    let web_id = web.agent.project_id.unwrap().to_string();
+    for (scope, param) in [(Some(web_id.as_str()), web_id.as_str()), (Some(""), "")] {
+        let home = app
+            .get(&format!("/ui/?project={}", scope.unwrap()), Some(&both))
+            .await;
+        let steps = home.attrs("#needs-you [data-need=handoff-ready] a.button-like", "href");
+        assert_eq!(steps.len(), 1, "{}", home.body);
+        let (path, anchor) = steps[0].split_once('#').unwrap();
+        assert_eq!(path, format!("/ui/needs?project={param}"));
+        // Needs you numbers its cards as Home did: the anchor is the handoff card.
+        let needs = app.get(path, Some(&both)).await;
+        assert_eq!(
+            needs.attrs(&format!("#{anchor}"), "data-need"),
+            ["handoff-ready"],
+            "{anchor}: {}",
+            needs.body
+        );
+    }
+}

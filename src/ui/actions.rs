@@ -1017,6 +1017,9 @@ pub struct MessageForm {
     /// A Needs-you card's page (`/ui/`, `/ui/board` or `/ui/needs`) to return to.
     #[serde(default)]
     back: String,
+    /// Activity's scope when it was sent from there: a project, or blank for All projects.
+    #[serde(default)]
+    project: Option<String>,
 }
 
 /// The reply body: a clicked quick reply, then (after a blank line) whatever was typed.
@@ -1054,6 +1057,7 @@ pub async fn send_message(
         kind => address(kind, &form.to)?,
     };
     let reply_to = opt_id::<MessageId>(&form.reply_to, "message id")?;
+    let project = form.project.as_deref();
     // A reply to the human's mail archives the human's copy of it in the same write.
     let sent = state
         .messages
@@ -1068,8 +1072,8 @@ pub async fn send_message(
         .map_err(message_error)?;
     Ok(see_other(&match (needs_return(&form.back), reply_to) {
         (Some(page), Some(_)) => page,
-        (None, Some(original)) => format!("/ui/activity?m={original}"),
-        (_, None) => format!("/ui/activity?view=all&m={}", sent.id),
+        (None, Some(original)) => activity_return(&format!("m={original}"), project),
+        (_, None) => activity_return(&format!("view=all&m={}", sent.id), project),
     }))
 }
 
@@ -1132,19 +1136,25 @@ pub async fn archive(
         .ack(Caller::Human, &[id])
         .await
         .map_err(message_error)?;
-    Ok(see_other(&activity_return(form.project.as_deref())))
+    Ok(see_other(&activity_return("", form.project.as_deref())))
 }
 
-/// Activity in `project`'s scope (a checked project label, or blank for All projects), else
-/// plain Activity.
-fn activity_return(project: Option<&str>) -> String {
-    project
+/// Activity with `query` (already encoded; may be blank) in `project`'s scope (a checked
+/// project label, or blank for All projects), else without one.
+fn activity_return(query: &str, project: Option<&str>) -> String {
+    let scope = project
         .and_then(|p| serde_urlencoded::to_string([("project", p)]).ok())
-        .and_then(|q| scope_query(&q))
-        .map_or_else(
-            || "/ui/activity".to_string(),
-            |q| format!("/ui/activity?{q}"),
-        )
+        .and_then(|q| scope_query(&q));
+    let all: Vec<&str> = [Some(query), scope.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|q| !q.is_empty())
+        .collect();
+    if all.is_empty() {
+        "/ui/activity".to_string()
+    } else {
+        format!("/ui/activity?{}", all.join("&"))
+    }
 }
 
 // ---------------------------------------------------------------- projects and tokens

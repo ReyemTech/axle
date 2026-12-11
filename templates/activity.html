@@ -109,6 +109,7 @@
       <input type="hidden" name="to" value="{{ r.to }}">
       <input type="hidden" name="reply_to" value="{{ m.id }}">
       <input type="hidden" name="subject" value="{{ r.subject }}">
+      {% if let Some(p) = msgs.scope %}<input type="hidden" name="project" value="{{ p }}">{% endif %}
       {% if !m.options.is_empty() %}
       <div class="quick-replies" role="group" aria-labelledby="quick-label">
         <span id="quick-label" class="quick-label">Quick reply:</span>
@@ -144,6 +145,7 @@
       <summary>New message</summary>
       <form class="stack" method="post" action="/ui/messages">
         {% call ui::csrf(token) %}{% endcall %}
+        {% if let Some(p) = msgs.scope %}<input type="hidden" name="project" value="{{ p }}">{% endif %}
         <label for="compose-to">To</label>
         <select id="compose-to" name="to" required>
           <optgroup label="Everyone in a project">

@@ -2191,6 +2191,8 @@ struct NeedsRows {
     csrf: Option<String>,
     needs: Needs,
     back: String,
+    /// Where a row's "See the steps" opens: the Needs you page.
+    needs_href: String,
 }
 
 /// The page the strip is on, from htmx's `HX-Current-URL`: its forms send the human back
@@ -2240,6 +2242,7 @@ pub async fn needs_rows(
         csrf: Some(session.csrf),
         needs,
         back: strip_back(&headers),
+        needs_href: NEEDS_PAGE.into(),
     })
 }
 

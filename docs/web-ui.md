@@ -764,7 +764,7 @@ All projects) overrides it for one view. The scope is named under the heading.
 - **Needs you** shows the decisions waiting on you (plans, work requests, replies, blocked on
   you, handoffs, review caps), the first five as rows with their one primary action, Snooze
   and Dismiss, then "… N more" and **Open Needs you (N in all)**. An action returns to Home in
-  the same scope. In a project scope, cards about no project show too, as on the Needs you
+  the same scope, and a handoff's **See the steps** opens its card on Needs you in that scope. In a project scope, cards about no project show too, as on the Needs you
   page. With nothing to decide it says **Nothing waits on you.**
 - **Stuck** lists what is stuck or broken and not your decision, longest first, each with its
   kind in words, how long, and one action: Needs you's problems (CI failing, PR conflict or
@@ -840,7 +840,7 @@ The old addresses redirect here with their query kept: `/ui/inbox?…` opens the
   latest busy Codex/OpenCode session or queues an inbox wake until its session is free. In a
   project scope it lists that project's mail (mail to you is about its sender's project). What still waits on
   you is also on [Needs you](#needs-you); For you keeps read and archived mail findable.
-  **Archive** on an open message keeps the project scope you opened Activity in.
+  **Archive**, **Send reply** and **Send as you** keep the project scope you opened Activity in.
 - **All messages** is the feed of every message, 50 to a page (**Older messages**).
 - **Search** (the search box on a message tab) covers all history, newest first.
 - Every message shows a receipt: sent, delivered, read or acknowledged.

@@ -90,7 +90,7 @@
       {% else if n.need.key() == "handoff-loaded" %}
         <a class="button-like" href="{{ n.href }}">View handoff</a>
       {% else if n.need.key() == "handoff-ready" %}
-        <a class="button-like" href="/ui/needs#need-{{ idx }}">See the steps</a>
+        <a class="button-like" href="{{ needs_href }}#need-{{ idx }}">See the steps</a>
       {% else %}
         <a class="button-like" href="{{ n.href }}">Open the task</a>
       {% endif %}

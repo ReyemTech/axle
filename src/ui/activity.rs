@@ -109,7 +109,8 @@ pub struct Messages {
     pub selected: Option<MessageView>,
     /// The open message is in the human's mail (so it can be archived).
     pub archivable: bool,
-    /// The scope Archive returns to: the project, or blank for an explicit All projects.
+    /// The scope Archive, Reply and New message return to: the project, or blank for an
+    /// explicit All projects.
     pub scope: Option<String>,
     pub reply: Option<ReplyTarget>,
     pub projects: Vec<ProjectOption>,
