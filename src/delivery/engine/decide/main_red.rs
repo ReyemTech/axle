@@ -28,6 +28,9 @@ pub const FAILING: &str = "failing";
 /// Whether the same-head hold is still active. Missing on historical marks, which remain
 /// active until their normal six-hour expiry.
 pub const ACTIVE: &str = "active";
+/// When the hold first became active and its fixed expiry, both RFC3339 strings.
+pub const SINCE: &str = "since";
+pub const EXPIRES_AT: &str = "expires_at";
 pub const STOPPED_AT: &str = "stopped_at";
 pub const STOP_REASON: &str = "stop_reason";
 pub const MAIN_FIXED: &str = "main_fixed";
@@ -117,8 +120,20 @@ fn extend_hold(
 }
 
 /// The hold mark's detail for a hold on main head `main_sha` of `branch`.
-pub fn mark_detail(branch: &str, main_sha: &str, failing: &[String]) -> serde_json::Value {
-    json!({ MAIN_RED: main_sha, BRANCH: branch, FAILING: failing, ACTIVE: true })
+pub fn mark_detail(
+    branch: &str,
+    main_sha: &str,
+    failing: &[String],
+    since: time::OffsetDateTime,
+) -> serde_json::Value {
+    let format = time::format_description::well_known::Rfc3339;
+    let since_text = since.format(format).unwrap_or_else(|_| since.to_string());
+    let expires = since + MAX_HOLD;
+    let expires_text = expires
+        .format(format)
+        .unwrap_or_else(|_| expires.to_string());
+    json!({ MAIN_RED: main_sha, BRANCH: branch, FAILING: failing, ACTIVE: true,
+        SINCE: since_text, EXPIRES_AT: expires_text })
 }
 
 /// Detail for a stopped hold, retaining its original hold evidence for the UI and history.
@@ -408,7 +423,12 @@ mod tests {
             key: s.key(),
             head_sha: head.into(),
             rule: MARK_RULE.into(),
-            detail: mark_detail("main", main_sha, &["test".into()]),
+            detail: mark_detail(
+                "main",
+                main_sha,
+                &["test".into()],
+                datetime!(2026-12-09 11:00 UTC),
+            ),
             created_at: datetime!(2026-12-09 11:00 UTC),
         }
     }
@@ -498,7 +518,7 @@ mod tests {
         // Main is not fixed while a held check past the first few has not reported there.
         let s = pr(&names, None);
         let mark = EngineMark {
-            detail: mark_detail("main", "mmmmmmmm1", failing),
+            detail: mark_detail("main", "mmmmmmmm1", failing, NOW),
             ..hold_mark(&s, HEAD, "mmmmmmmm1")
         };
         let partial = main_at(
@@ -709,7 +729,7 @@ mod tests {
         );
         // Once grown, the same reads add nothing.
         let grown = [EngineMark {
-            detail: mark_detail("main", "mmmmmmmm1", &["test".into(), "lint".into()]),
+            detail: mark_detail("main", "mmmmmmmm1", &["test".into(), "lint".into()], NOW),
             ..hold_mark(&s, HEAD, "mmmmmmmm1")
         }];
         assert!(matches!(

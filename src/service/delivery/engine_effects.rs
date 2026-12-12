@@ -151,13 +151,31 @@ impl DeliveryService {
         failing: &[String],
     ) -> Result<Effect, DeliveryError> {
         use crate::delivery::engine::decide::main_red;
-        let detail = main_red::mark_detail(branch, main_sha, failing);
+        let now = self.clock.now();
+        let since = self
+            .store
+            .engine_marks(key)
+            .await?
+            .into_iter()
+            .find(|mark| {
+                mark.rule == main_red::MARK_RULE
+                    && mark.head_sha.eq_ignore_ascii_case(head)
+                    && mark
+                        .detail
+                        .get(main_red::MAIN_RED)
+                        .and_then(|v| v.as_str())
+                        .is_some()
+                    && mark.detail.get(main_red::ACTIVE).and_then(|v| v.as_bool()) != Some(false)
+            })
+            .map(|mark| mark.created_at)
+            .unwrap_or(now);
+        let detail = main_red::mark_detail(branch, main_sha, failing, since);
         let mark = crate::store::EngineMarkWrite {
             key,
             head_sha: head,
             rule: main_red::MARK_RULE,
             detail: &detail,
-            now: self.clock.now(),
+            now,
         };
         let short = &main_sha[..main_sha.len().min(7)];
         if self.store.put_engine_mark(&mark).await? {
