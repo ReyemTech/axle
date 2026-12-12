@@ -175,6 +175,47 @@ impl DeliveryService {
         })
     }
 
+    /// Stop a same-head main-red hold while keeping its original evidence for the UI and
+    /// history. Repeating the write is harmless and leaves the first stop timestamp intact.
+    pub async fn engine_stop_main_red(
+        &self,
+        key: &crate::store::PrKey,
+        head: &str,
+        reason: &str,
+    ) -> Result<Effect, DeliveryError> {
+        use crate::delivery::engine::decide::main_red;
+        let Some(mark) = self.store.engine_marks(key).await?.into_iter().find(|m| {
+            m.rule == main_red::MARK_RULE
+                && m.head_sha.eq_ignore_ascii_case(head)
+                && m.detail
+                    .get(main_red::MAIN_RED)
+                    .and_then(|v| v.as_str())
+                    .is_some()
+        }) else {
+            return Ok(Effect::Already(
+                "main-red hold mark is no longer present".into(),
+            ));
+        };
+        if mark.detail.get(main_red::ACTIVE).and_then(|v| v.as_bool()) == Some(false) {
+            return Ok(Effect::Already("main-red hold is already stopped".into()));
+        }
+        let detail = main_red::stopped_detail(mark.detail, reason, self.clock.now());
+        let write = crate::store::EngineMarkWrite {
+            key,
+            head_sha: head,
+            rule: main_red::MARK_RULE,
+            detail: &detail,
+            now: self.clock.now(),
+        };
+        if self.store.update_engine_mark(&write).await? {
+            Ok(Effect::Done(format!("main-red hold stopped ({reason})")))
+        } else {
+            Ok(Effect::Already(
+                "main-red hold mark is no longer present".into(),
+            ))
+        }
+    }
+
     /// The "main is fixed" note and wake for a PR whose CI failure was held while main was
     /// red: update the branch from `fixed.branch` and run CI again. A PR stacked on an open
     /// parent (`fixed.parent`) is told to restack onto the parent's branch, never onto main.

@@ -48,8 +48,9 @@ macro_rules! fragment {
     };
 }
 
-/// The default branch's head commit, checks, and required checks from branch protection and
-/// active rulesets, read with every PR query so a snapshot's `main` is as old as its PR.
+/// The default branch's head commit and branch protection rule, read with every PR query
+/// so a snapshot's `main` is as old as its PR. Rulesets live on Repository and are selected
+/// alongside this ref by `repository_rulesets!` below.
 macro_rules! main_ref {
     () => {
         concat!(
@@ -57,7 +58,15 @@ macro_rules! main_ref {
             "contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ",
             "... on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } } ",
             "... on StatusContext { context state targetUrl } } } } } } ",
-            "branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } } ",
+            "branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } } "
+        )
+    };
+}
+
+/// Active branch rulesets are a Repository field, not a Ref field.
+macro_rules! repository_rulesets {
+    () => {
+        concat!(
             "rulesets(first: 100, includeParents: true, targets: [BRANCH]) { totalCount pageInfo { hasNextPage } ",
             "nodes { enforcement conditions { refName { include exclude } } ",
             "rules(first: 100, type: REQUIRED_STATUS_CHECKS) { totalCount pageInfo { hasNextPage } ",
@@ -75,6 +84,7 @@ pub const OPEN_PRS_QUERY: &str = concat!(
     "repository(owner: $owner, name: $name) { defaultBranchRef { name ",
     main_ref!(),
     "} ",
+    repository_rulesets!(),
     "pullRequests(states: OPEN, first: $first, after: $after, ",
     "orderBy: {field: CREATED_AT, direction: DESC}) { ",
     "pageInfo { hasNextPage endCursor } nodes { ...Cr } } } } ",
@@ -88,6 +98,7 @@ pub const ONE_PR_QUERY: &str = concat!(
     "repository(owner: $owner, name: $name) { defaultBranchRef { name ",
     main_ref!(),
     "} ",
+    repository_rulesets!(),
     "pullRequest(number: $n) { ...Cr } } } ",
     fragment!()
 );
@@ -114,6 +125,7 @@ pub const OPEN_PRS_QUEUE_QUERY: &str = concat!(
     "repository(owner: $owner, name: $name) { defaultBranchRef { name ",
     main_ref!(),
     "} ",
+    repository_rulesets!(),
     "pullRequests(states: OPEN, first: $first, after: $after, ",
     "orderBy: {field: CREATED_AT, direction: DESC}) { ",
     "pageInfo { hasNextPage endCursor } nodes { ...Cr ...Mq } } } } ",
@@ -129,6 +141,7 @@ pub const ONE_PR_QUEUE_QUERY: &str = concat!(
     "repository(owner: $owner, name: $name) { defaultBranchRef { name ",
     main_ref!(),
     "} ",
+    repository_rulesets!(),
     "pullRequest(number: $n) { ...Cr ...Mq } } } ",
     fragment!(),
     " ",
@@ -182,6 +195,8 @@ pub(crate) struct OpenData {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OpenRepo {
     pub default_branch_ref: Option<Named>,
+    #[serde(default)]
+    pub rulesets: Option<Conn<GqlRuleset>>,
     pub pull_requests: PrPage,
 }
 
@@ -210,6 +225,8 @@ pub(crate) struct OneData {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OneRepo {
     pub default_branch_ref: Option<Named>,
+    #[serde(default)]
+    pub rulesets: Option<Conn<GqlRuleset>>,
     pub pull_request: Option<GqlPr>,
 }
 
@@ -221,9 +238,6 @@ pub(crate) struct Named {
     pub target: Option<GqlMainCommit>,
     #[serde(default, rename = "branchProtectionRule")]
     pub branch_protection_rule: Option<GqlProtection>,
-    /// Active branch rulesets, including inherited organization rulesets.
-    #[serde(default)]
-    pub rulesets: Option<Conn<GqlRuleset>>,
 }
 
 #[derive(Debug, Deserialize)]

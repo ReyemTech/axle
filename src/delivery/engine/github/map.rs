@@ -104,12 +104,15 @@ fn ruleset_applies(ruleset: &super::query::GqlRuleset, branch: &str) -> Option<b
 
 /// Required checks from the branch protection rule and all active rulesets matching the
 /// default branch. The completeness flag prevents a partial ruleset read from looking green.
-fn main_required_names(r: &Named) -> (HashSet<String>, bool) {
+fn main_required_names(
+    r: &Named,
+    rulesets: Option<&super::query::Conn<super::query::GqlRuleset>>,
+) -> (HashSet<String>, bool) {
     let mut names: HashSet<String> = protection_names(r.branch_protection_rule.as_ref())
         .into_iter()
         .map(str::to_string)
         .collect();
-    let Some(rulesets) = r.rulesets.as_ref() else {
+    let Some(rulesets) = rulesets else {
         return (names, false);
     };
     let mut complete = rulesets.is_complete();
@@ -202,9 +205,12 @@ fn rollup_checks(rollup_node: Option<&GqlRollup>, required: &HashSet<&str>) -> C
 
 /// The default branch's head and its checks from the repository's `defaultBranchRef`
 /// (`main_ref!`); `None` when the ref did not name a commit.
-pub(crate) fn main_view(r: &Named) -> Option<MainView> {
+pub(crate) fn main_view(
+    r: &Named,
+    rulesets: Option<&super::query::Conn<super::query::GqlRuleset>>,
+) -> Option<MainView> {
     let commit = r.target.as_ref().filter(|c| !c.oid.is_empty())?;
-    let (required, rulesets_complete) = main_required_names(r);
+    let (required, rulesets_complete) = main_required_names(r, rulesets);
     let required_refs: HashSet<&str> = required.iter().map(String::as_str).collect();
     let mut checks = rollup_checks(commit.status_check_rollup.as_ref(), &required_refs);
     checks.complete &= rulesets_complete;
@@ -797,7 +803,8 @@ mod main_view_tests {
             "branchProtectionRule": {"requiredStatusCheckContexts": [],
                 "requiredStatusChecks": [{"context": "test"}, {"context": "e2e"}]}
         }));
-        let m = main_view(&r).expect("a commit target maps");
+        let rulesets = serde_json::from_value(json!({"totalCount": 0, "nodes": []})).unwrap();
+        let m = main_view(&r, Some(&rulesets)).expect("a commit target maps");
         // Every required name, including `e2e`, which has not reported on this head.
         assert_eq!(m.required, vec!["e2e".to_string(), "test".to_string()]);
         assert_eq!((m.branch.as_str(), m.sha.as_str()), ("main", "mmm1"));
@@ -813,13 +820,24 @@ mod main_view_tests {
 
     #[test]
     fn a_ref_without_a_commit_has_no_main_view() {
-        assert_eq!(main_view(&named(json!({"name": "main"}))), None);
+        let rulesets = serde_json::from_value(json!({"totalCount": 0, "nodes": []})).unwrap();
         assert_eq!(
-            main_view(&named(json!({"name": "main", "target": {}}))),
+            main_view(&named(json!({"name": "main"})), Some(&rulesets)),
+            None
+        );
+        assert_eq!(
+            main_view(
+                &named(json!({"name": "main", "target": {}})),
+                Some(&rulesets)
+            ),
             None
         );
         // No checks on main's head yet: neither red nor green (CI has not reported).
-        let m = main_view(&named(json!({"name": "main", "target": {"oid": "m"}}))).unwrap();
+        let m = main_view(
+            &named(json!({"name": "main", "target": {"oid": "m"}})),
+            Some(&rulesets),
+        )
+        .unwrap();
         assert_eq!(m.checks.rollup, CheckRollup::None);
         assert!(!m.is_red() && !m.is_green());
     }

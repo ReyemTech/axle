@@ -393,9 +393,10 @@ impl MainView {
     /// or the protection rule requires checks and every one of them reported on this head,
     /// read in full, and finished without failing. A head whose CI has not reported (no
     /// rollup, no checks), or whose required checks have not all reported or still run, is
-    /// not green.
+    /// not green. Incomplete check or ruleset evidence cannot establish a green state even
+    /// when the reported rollup passes.
     pub fn is_green(&self) -> bool {
-        if self.checks.rollup == CheckRollup::Passing {
+        if self.checks.complete && self.checks.rollup == CheckRollup::Passing {
             return true;
         }
         self.checks.complete && !self.required.is_empty() && self.required_settled_ok()

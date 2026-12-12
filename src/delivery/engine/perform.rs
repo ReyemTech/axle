@@ -177,6 +177,7 @@ impl ServicePerformer {
                 | ActionKind::NoteReviewCap { .. }
                 | ActionKind::ReopenTask { .. }
                 | ActionKind::NoteDequeued { .. }
+                | ActionKind::StopCiMainRed { .. }
                 | ActionKind::NoteMainFixed { .. }
         );
         if row_behind && head_bound {
@@ -300,6 +301,9 @@ impl ServicePerformer {
                 d.engine_hold_main_red(t.key, head, branch, main_sha, failing)
                     .await?
             }
+            ActionKind::StopCiMainRed { stop_reason } => {
+                d.engine_stop_main_red(t.key, head, stop_reason).await?
+            }
             ActionKind::NoteMainFixed {
                 branch,
                 main_sha,
@@ -314,8 +318,16 @@ impl ServicePerformer {
                     base,
                     parent: *parent,
                 };
-                d.engine_main_fixed_note(task, pr, head, &fixed, since)
-                    .await?
+                let effect = d
+                    .engine_main_fixed_note(task, pr, head, &fixed, since)
+                    .await?;
+                d.engine_stop_main_red(
+                    t.key,
+                    head,
+                    crate::delivery::engine::decide::main_red::MAIN_FIXED,
+                )
+                .await?;
+                effect
             }
             ActionKind::Custom { .. } => unreachable!("custom kinds go to their handler"),
         }))

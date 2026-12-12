@@ -20,10 +20,19 @@ use crate::store::EngineMark;
 /// The mark rule a hold is recorded under (the `ci_note` rule's own word).
 pub const MARK_RULE: &str = "ci_note";
 /// The hold mark's detail: the main head that was red, its branch, and the PR's failing
-/// checks then. `{"main_red": sha, "branch": name, "failing": [..]}`.
+/// checks then. Active details also carry `active: true`; stopped details retain the same
+/// fields plus `active: false`, `stopped_at`, and `stop_reason`.
 pub const MAIN_RED: &str = "main_red";
 pub const BRANCH: &str = "branch";
 pub const FAILING: &str = "failing";
+/// Whether the same-head hold is still active. Missing on historical marks, which remain
+/// active until their normal six-hour expiry.
+pub const ACTIVE: &str = "active";
+pub const STOPPED_AT: &str = "stopped_at";
+pub const STOP_REASON: &str = "stop_reason";
+pub const MAIN_FIXED: &str = "main_fixed";
+pub const FAILURE_DIVERGED: &str = "failure_diverged";
+pub const HOLD_EXPIRED: &str = "expired";
 /// Return held PR failures to normal CI escalation if main has not settled in this window.
 pub const MAX_HOLD: time::Duration = time::Duration::hours(6);
 
@@ -33,6 +42,7 @@ pub fn held_on<'a>(marks: &'a [EngineMark], head: &str) -> Option<&'a EngineMark
         m.rule == MARK_RULE
             && m.head_sha.eq_ignore_ascii_case(head)
             && m.detail.get(MAIN_RED).and_then(|v| v.as_str()).is_some()
+            && m.detail.get(ACTIVE).and_then(|v| v.as_bool()) != Some(false)
     })
 }
 
@@ -99,7 +109,39 @@ fn extend_hold(
 
 /// The hold mark's detail for a hold on main head `main_sha` of `branch`.
 pub fn mark_detail(branch: &str, main_sha: &str, failing: &[String]) -> serde_json::Value {
-    json!({ MAIN_RED: main_sha, BRANCH: branch, FAILING: failing })
+    json!({ MAIN_RED: main_sha, BRANCH: branch, FAILING: failing, ACTIVE: true })
+}
+
+/// Detail for a stopped hold, retaining its original hold evidence for the UI and history.
+pub fn stopped_detail(
+    mut detail: serde_json::Value,
+    reason: &str,
+    at: time::OffsetDateTime,
+) -> serde_json::Value {
+    let at = at
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| at.to_string());
+    if let Some(object) = detail.as_object_mut() {
+        object.insert(ACTIVE.into(), json!(false));
+        object.insert(STOPPED_AT.into(), json!(at));
+        object.insert(STOP_REASON.into(), json!(reason));
+    }
+    detail
+}
+
+fn stop_hold(s: &PrSnapshot, held_main: &str, reason: &str) -> Decision {
+    let head = &s.change.head_sha;
+    Decision::Act(Action {
+        rule: RuleId::CI_NOTE,
+        idempotency_key: format!(
+            "ci_note:main_red:{}@{head}:main:{held_main}:stop:{reason}",
+            pr_label(s)
+        ),
+        reason: format!("stopped main-red hold on head {head}: {reason}"),
+        kind: ActionKind::StopCiMainRed {
+            stop_reason: reason.to_string(),
+        },
+    })
 }
 
 /// Time-neutral adapter used by the inline pure-decision tests.
@@ -120,17 +162,26 @@ pub fn decide_at(
     parent: Option<i64>,
     now: time::OffsetDateTime,
 ) -> Option<Decision> {
-    if s.checks.rollup != CheckRollup::Failing {
-        return None;
-    }
     let head = &s.change.head_sha;
-    let main = s.main.as_ref()?;
+    if s.checks.rollup != CheckRollup::Failing {
+        let m = held_on(marks, head)?;
+        return Some(stop_hold(
+            s,
+            mark_str(m, MAIN_RED).unwrap_or_default(),
+            FAILURE_DIVERGED,
+        ));
+    }
     let held = held_on(marks, head);
     // A hold is a short grace period for a transient main failure, not a permanent way to
-    // suppress CI escalation. Returning `None` delegates to the ordinary CI-failing rule.
-    if held.is_some_and(|mark| now - mark.created_at >= MAX_HOLD) {
-        return None;
+    // suppress CI escalation. Persist its stop before normal CI escalation resumes.
+    if let Some(mark) = held.filter(|mark| now - mark.created_at >= MAX_HOLD) {
+        return Some(stop_hold(
+            s,
+            mark_str(mark, MAIN_RED).unwrap_or_default(),
+            HOLD_EXPIRED,
+        ));
     }
+    let main = s.main.as_ref()?;
     let failing: Vec<String> = s
         .checks
         .items
@@ -188,7 +239,11 @@ pub fn decide_at(
         // its own failure. A check main has not reported, or is still running, is no
         // evidence either way, so the hold stays.
         if all_failing.iter().any(|f| main.settled_ok(f)) {
-            return None;
+            return Some(stop_hold(
+                s,
+                mark_str(m, MAIN_RED).unwrap_or_default(),
+                FAILURE_DIVERGED,
+            ));
         }
         if let Some(d) = extend_hold(s, m, &all_failing, &red_on_main) {
             return Some(d);
@@ -212,7 +267,7 @@ pub fn decide_at(
         .iter()
         .any(|f| !held_names.contains(&f.as_str()) && main.settled_ok(f))
     {
-        return None;
+        return Some(stop_hold(s, held_main, FAILURE_DIVERGED));
     }
     if !main.is_fixed(&held_names) {
         return Some(Decision::skip(
@@ -474,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_short_main_check_list_is_not_green_unless_its_rollup_passes() {
+    fn incomplete_main_check_or_ruleset_evidence_is_not_green_even_if_rollup_passes() {
         let s = pr(&["test"], None);
         let marks = [hold_mark(&s, HEAD, "mmmmmmmm1")];
         let mut cut = main_at(
@@ -487,7 +542,7 @@ mod tests {
         let d = decide(&pr(&["test"], Some(cut.clone())), &marks).unwrap();
         assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
         cut.checks.rollup = CheckRollup::Passing;
-        assert!(cut.is_green());
+        assert!(!cut.is_green());
     }
 
     #[test]
@@ -591,10 +646,16 @@ mod tests {
             ],
         );
         let s = pr(&["test", "lint"], Some(pending.clone()));
-        assert_eq!(decide(&s, &marks), None);
+        assert!(matches!(
+            decide(&s, &marks),
+            Some(Decision::Act(Action {
+                kind: ActionKind::StopCiMainRed { .. },
+                ..
+            }))
+        ));
         let d = ci_note(&s, &marks, &ctx(TaskStatus::Claimed));
         assert!(
-            matches!(&d, Decision::Act(a) if a.kind.word() == "note_ci_failing"),
+            matches!(&d, Decision::Act(a) if a.kind.word() == "stop_ci_main_red"),
             "{d:?}"
         );
         // Only shared or still-running failures: held.
@@ -690,7 +751,13 @@ mod tests {
         assert!(d.reason().contains("waiting for CI on main"), "{d:?}");
         // Main still red, but the PR now fails a check main passes: its own note.
         let s = pr(&["test", "lint"], Some(red_main()));
-        assert_eq!(decide(&s, &marks), None);
+        assert!(matches!(
+            decide(&s, &marks),
+            Some(Decision::Act(Action {
+                kind: ActionKind::StopCiMainRed { .. },
+                ..
+            }))
+        ));
         // ... but not a check main has not reported or is still running: still held.
         let s = pr(&["test", "e2e"], Some(red_main()));
         let d = decide(&s, &marks).unwrap();

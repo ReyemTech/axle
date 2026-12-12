@@ -488,7 +488,7 @@ impl Forge for GithubForge {
                 let main = repo_data
                     .default_branch_ref
                     .as_ref()
-                    .and_then(map::main_view);
+                    .and_then(|branch_ref| map::main_view(branch_ref, repo_data.rulesets.as_ref()));
                 let default_branch = repo_data.default_branch_ref.map(|b| b.name);
                 let query::PrPage { page_info, nodes } = repo_data.pull_requests;
                 for pr in nodes.into_iter().flatten() {
@@ -554,7 +554,7 @@ impl Forge for GithubForge {
         let main = repo_data
             .default_branch_ref
             .as_ref()
-            .and_then(map::main_view);
+            .and_then(|branch_ref| map::main_view(branch_ref, repo_data.rulesets.as_ref()));
         let default_branch = repo_data.default_branch_ref.map(|b| b.name);
         match repo_data.pull_request {
             None => Ok(None),
