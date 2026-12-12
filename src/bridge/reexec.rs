@@ -733,6 +733,10 @@ pub struct WakeBook {
     /// Cancels that arrived before their wake.
     #[serde(default)]
     pub cancelled: Vec<String>,
+    /// The last position the session's stream reached (a `Cursor` event's `at`, Unix
+    /// milliseconds by the server's clock): the next process asks to replay from it.
+    #[serde(default)]
+    pub cursor: Option<u64>,
 }
 
 /// Reads a session's current [`WakeBook`].
@@ -760,19 +764,32 @@ struct BusyState {
     /// a replay since then (once).
     replay_from: Option<SystemTime>,
     replayed: HashSet<SessionId>,
+    /// Each session's last stream position (`Cursor`), by the server's clock.
+    cursors: std::collections::HashMap<SessionId, u64>,
     /// Wake and reset ids taken off a stream recently, newest last.
     seen: VecDeque<(SystemTime, String)>,
     /// The ids in `seen`, to look them up.
     seen_set: HashSet<String>,
 }
 
-/// How long a seen wake or reset id is remembered: as long as any replay can reach back
-/// (the server replays at most 10 minutes), plus a minute. Ids are dropped by age only,
-/// never to make room, so an id a replay can still send is always recognised.
+/// How long a seen wake or reset id is remembered: as long as a replay usually reaches back
+/// (a stream's position is at most `CURSOR_EVERY` old when it stops, plus the switch, and a
+/// window replays at most 10 minutes), plus a minute. Ids are dropped by age only, never to
+/// make room.
 const SEEN_KEEP: Duration = Duration::from_secs(11 * 60);
-/// Added to a replay window, for the time between a listener stopping and the server
-/// reading the request (and clock reads on either side).
-const REPLAY_SLACK: Duration = Duration::from_secs(2);
+/// Added to a window replay (no stream position known), which the server counts back from
+/// when it reads the request: generous, for a slow request and clocks that differ.
+const REPLAY_SLACK: Duration = Duration::from_secs(60);
+
+/// What a stream asks the server to replay after a switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replay {
+    /// From the session's last stream position (`replay_from`, server Unix ms).
+    From(u64),
+    /// No position known: this many milliseconds back from when the server reads the
+    /// request (`replay_ms`).
+    Window(u64),
+}
 
 impl Default for Busy {
     fn default() -> Self {
@@ -840,17 +857,29 @@ impl Busy {
         lock(&self.0.state).replay_from
     }
 
-    /// The replay `session`'s next stream asks for (`replay_ms`): from when the listeners
-    /// stopped, plus `REPLAY_SLACK`, until a stream that asked for it received the whole
-    /// replay (its `ReplayDone`, [`Busy::replayed`]).
-    pub fn replay_for(&self, session: SessionId) -> Option<u64> {
+    /// The replay `session`'s next stream asks for after the listeners stopped, until a
+    /// stream that asked for it received the whole replay (its `ReplayDone`, or
+    /// `ReplayGone`; [`Busy::replayed`]): from the session's last stream position when it
+    /// has one, which no request latency moves; otherwise a window back to when the
+    /// listeners stopped, plus a generous `REPLAY_SLACK`.
+    pub fn replay_for(&self, session: SessionId) -> Option<Replay> {
         let state = lock(&self.0.state);
         let from = state.replay_from?;
         if state.replayed.contains(&session) {
             return None;
         }
+        if let Some(at) = state.cursors.get(&session) {
+            return Some(Replay::From(*at));
+        }
         let gap = from.elapsed().unwrap_or(Duration::ZERO) + REPLAY_SLACK;
-        Some(u64::try_from(gap.as_millis()).unwrap_or(u64::MAX))
+        Some(Replay::Window(
+            u64::try_from(gap.as_millis()).unwrap_or(u64::MAX),
+        ))
+    }
+
+    /// `session`'s stream reached the server's position `at` (a `Cursor` event).
+    pub fn cursor(&self, session: SessionId, at: u64) {
+        lock(&self.0.state).cursors.insert(session, at);
     }
 
     /// `session`'s stream opened with its replay: none again until the next stop.
@@ -931,6 +960,7 @@ impl Busy {
 
     /// Every session's wake book, for the resume file; empty books are left out.
     pub fn wake_books(&self) -> Vec<(SessionId, WakeBook)> {
+        let cursors = lock(&self.0.state).cursors.clone();
         let mut books: Vec<_> = lock(&self.0.books)
             .iter()
             .map(|(s, read)| (*s, read()))
@@ -939,6 +969,10 @@ impl Busy {
                     .iter()
                     .map(|(s, b)| (*s, b.clone())),
             )
+            .map(|(s, mut b)| {
+                b.cursor = cursors.get(&s).copied().or(b.cursor);
+                (s, b)
+            })
             .filter(|(_, b)| *b != WakeBook::default())
             .collect();
         books.sort_by_key(|(s, _)| *s);
@@ -947,6 +981,14 @@ impl Busy {
 
     /// The books the process before this one left (from its resume file).
     pub fn restore_wake_books(&self, books: Vec<(SessionId, WakeBook)>) {
+        {
+            let mut state = lock(&self.0.state);
+            for (s, b) in &books {
+                if let Some(at) = b.cursor {
+                    state.cursors.insert(*s, at);
+                }
+            }
+        }
         lock(&self.0.restored_books).extend(books);
     }
 
@@ -1402,6 +1444,7 @@ mod tests {
                 WakeBook {
                     settled_cleanup: vec!["wake-9".into()],
                     cancelled: vec!["wake-8".into()],
+                    cursor: None,
                 },
             )],
         }
@@ -1513,7 +1556,9 @@ mod tests {
         assert!(busy.saw("wake-1"));
         assert!(!busy.saw("wake-1"), "the same id twice is a duplicate");
         assert!(busy.begin_switch());
-        let ms = busy.replay_for(a).unwrap();
+        let Some(Replay::Window(ms)) = busy.replay_for(a) else {
+            panic!("no position known: a window");
+        };
         assert!(ms >= u64::try_from(REPLAY_SLACK.as_millis()).unwrap());
         assert!(
             busy.replay_for(a).is_some(),
@@ -1528,8 +1573,10 @@ mod tests {
         let next = Busy::default();
         let stopped = unix_ms(SystemTime::now()) - 5000;
         next.resume_from(Some(stopped), &busy.seen_ids());
-        let ms = next.replay_for(a).unwrap();
-        assert!((7000..9000).contains(&ms), "{ms}");
+        let Some(Replay::Window(ms)) = next.replay_for(a) else {
+            panic!("no position known: a window");
+        };
+        assert!((65_000..67_000).contains(&ms), "{ms}");
         assert!(!next.saw("wake-1"), "taken by the old process: not again");
         assert!(next.saw("wake-2"), "published in the gap: delivered");
 
@@ -1539,6 +1586,41 @@ mod tests {
         }
         assert!(!next.saw("wake-1"));
         assert!(!next.saw("many-0"));
+    }
+
+    // A session whose stream reached a position replays from it, by the server's clock,
+    // and the position crosses the exec in the session's wake book.
+    #[test]
+    fn a_known_position_is_replayed_from_and_carried_across_the_switch() {
+        let busy = Busy::default();
+        let (a, b) = (SessionId::new(), SessionId::new());
+        busy.cursor(a, 1_700_000_000_000);
+        busy.cursor(a, 1_700_000_030_000);
+        busy.track_wakes(a, Arc::new(WakeBook::default));
+        assert_eq!(busy.replay_for(a), None, "nothing stopped yet");
+        assert!(busy.begin_switch());
+        assert_eq!(busy.replay_for(a), Some(Replay::From(1_700_000_030_000)));
+        assert!(matches!(busy.replay_for(b), Some(Replay::Window(_))));
+        let books = busy.wake_books();
+        assert_eq!(
+            books,
+            [(
+                a,
+                WakeBook {
+                    cursor: Some(1_700_000_030_000),
+                    ..WakeBook::default()
+                }
+            )]
+        );
+
+        let next = Busy::default();
+        next.resume_from(Some(unix_ms(SystemTime::now())), &[]);
+        next.restore_wake_books(
+            serde_json::from_value(serde_json::to_value(&books).unwrap()).unwrap(),
+        );
+        assert_eq!(next.replay_for(a), Some(Replay::From(1_700_000_030_000)));
+        next.replayed(a);
+        assert_eq!(next.replay_for(a), None);
     }
 
     #[tokio::test]

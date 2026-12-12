@@ -96,8 +96,8 @@ pub enum EventsReply {
     BadRequest(String),
 }
 
-/// Opens `session`'s `/v1/events` stream on `server_url` (no trailing `/`), replaying the
-/// last `replay_ms` first when asked. The session goes in the `X-Axl-Session` header, never
+/// Opens `session`'s `/v1/events` stream on `server_url` (no trailing `/`), with the
+/// replay asked for first, if any. The session goes in the `X-Axl-Session` header, never
 /// in the URL; a server too old to read it is told apart by its 400 ([`EventsReply::TooOld`]).
 /// A send error never carries the URL.
 pub async fn open_events(
@@ -105,10 +105,12 @@ pub async fn open_events(
     server_url: &str,
     token: &str,
     session: SessionId,
-    replay_ms: Option<u64>,
+    replay: Option<super::reexec::Replay>,
 ) -> Result<EventsReply, reqwest::Error> {
-    let url = match replay_ms {
-        Some(ms) => format!("{server_url}/v1/events?replay_ms={ms}"),
+    use super::reexec::Replay;
+    let url = match replay {
+        Some(Replay::From(at)) => format!("{server_url}/v1/events?replay_from={at}"),
+        Some(Replay::Window(ms)) => format!("{server_url}/v1/events?replay_ms={ms}"),
         None => format!("{server_url}/v1/events"),
     };
     let res = stream_http

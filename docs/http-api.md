@@ -1082,16 +1082,26 @@ logs one warning to upgrade the server to the same version (or later) and stops 
 for the rest of the process (its tools and everything else keep working), and `axl watch`
 exits with the same error. Upgrade the server before the agents.
 
-`replay_ms=<n>` (optional) first replays this session's `WakeRequested`,
-`AutonomyWakeRequested`, `WakeCancelled` and `ResetRequested` events published in the last
-`n` milliseconds (from the outbox, read and sent one page at a time, however many there
-are; at most 10 minutes), then sends `event: ReplayDone` (data `{}`) once all of them were
-sent (a replay that cannot finish ends the stream without it), then streams live events,
-skipping a
+Each stream sends `event: Cursor` with `{"at": <Unix ms>}`, the server's clock: once when it
+opens (after any replay) and then every 30 seconds while it has nothing older to send.
+Everything the stream carries from before that position, less 2 seconds, was sent ahead of
+it. A client keeps the last one it read.
+
+`replay_from=<at>` (optional) first replays this session's `WakeRequested`,
+`AutonomyWakeRequested`, `WakeCancelled` and `ResetRequested` events published from that
+position (less the same 2 seconds) on, counted by the server's clock, so a slow request does
+not move it. They come from the outbox, read and sent one page at a time, however many there
+are; then `event: ReplayDone` (data `{}`) once all of them were sent (a replay that cannot
+finish ends the stream without it). A position older than the outbox keeps
+(`AXL_OUTBOX_RETENTION_DAYS`) gets `event: ReplayGone` instead: those events may be gone, so
+the client falls back on durable state (the inbox and the tasks). `replay_ms=<n>`
+(optional, without `replay_from`) replays the last `n` milliseconds instead, at most 10
+minutes, for a client that has no position. After either, live events follow, skipping a
 live wake or reset whose `id` was already replayed. A bridge that
-[switched to a new `axl` in place](cli.md#the-bridge-switches-to-a-new-axl-in-place) asks for
-the time its listener was stopped and skips the ids it had already taken; a stream that ends
-before `ReplayDone` asks for the replay again.
+[switched to a new `axl` in place](cli.md#the-bridge-switches-to-a-new-axl-in-place) asks
+from each session's last position (or, with none, for the time its listener was stopped
+plus a minute) and skips the ids it had already taken; a stream that ends before
+`ReplayDone` asks for the replay again.
 
 Behind a proxy, turn off response buffering and allow long idle connections; see
 [Kubernetes](deploy/kubernetes.md#ingress).

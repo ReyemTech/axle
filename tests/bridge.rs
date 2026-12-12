@@ -1697,6 +1697,224 @@ store_matrix!(a_long_replay_is_paged_and_then_marked_done, |store: Arc<
     assert!(live.contains("wake-live"), "{live}");
 });
 
+/// The events of one `/v1/events` stream, as (name, data), until `until` names one or 10 s
+/// pass.
+async fn read_events(res: &mut reqwest::Response, until: &str) -> Vec<(String, String)> {
+    let mut parser = axle::bridge::sse::SseParser::default();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(chunk) = res.chunk().await.unwrap() {
+            for (event, data) in parser.push(&chunk) {
+                let done = event == until;
+                out.push((event, data));
+                if done {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    out
+}
+
+/// A `/v1/events` request for `session`, named by its header, with `query`.
+async fn open_stream(
+    server: &str,
+    token: &str,
+    session: axle::domain::SessionId,
+    query: &str,
+) -> reqwest::Response {
+    let res = reqwest::Client::new()
+        .get(format!("{server}/v1/events{query}"))
+        .bearer_auth(token)
+        .header("x-axl-session", session.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "{}", res.status());
+    res
+}
+
+// A replay from the stream's last position (its `Cursor`) is counted by the server's clock
+// from that position, so a request that takes longer than any allowance to arrive still
+// gets the events published early in the gap; a window counted back from when the request
+// arrives does not.
+store_matrix!(
+    a_slow_replay_request_still_gets_the_whole_gap,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(axle::clock::TestClock::new(time::OffsetDateTime::now_utc()));
+        let config = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+            _ => None,
+        })
+        .unwrap();
+        let state = AppState::new(store, clock.clone(), config);
+        let token = state.auth.create("wake").await.unwrap().1;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let _srv = serve(state.clone(), listener);
+        let cfg = wake_config(&server, &token);
+        register(&server, &token, &cfg).await;
+        let session = cfg.session_id;
+
+        // The old listener's stream: its position is the last thing it read.
+        let mut res = open_stream(&server, &token, session, "").await;
+        let seen = read_events(&mut res, "Cursor").await;
+        let cursor: Value = serde_json::from_str(&seen.last().unwrap().1).unwrap();
+        let at = cursor["at"].as_u64().unwrap();
+        drop(res);
+
+        // Published one second into the gap; the new listener's request then takes 5 s.
+        clock.advance(time::Duration::seconds(1));
+        state
+            .bus
+            .publish(Event::WakeRequested {
+                session,
+                task: None,
+                trigger: WakeTrigger::HumanPost,
+                text: "early in the gap".into(),
+                steer_ok: false,
+                id: Some("wake-gap".into()),
+            })
+            .await
+            .unwrap();
+        clock.advance(time::Duration::seconds(5));
+
+        // The old way: the client's window (its own gap plus a 2 s allowance) counted back from
+        // when the server reads the request misses it.
+        let mut res = open_stream(&server, &token, session, "?replay_ms=3000").await;
+        let old = read_events(&mut res, "ReplayDone").await;
+        assert!(
+            !old.iter().any(|(e, _)| e == "WakeRequested"),
+            "the window misses it: {old:?}"
+        );
+        drop(res);
+
+        let mut res = open_stream(&server, &token, session, &format!("?replay_from={at}")).await;
+        let got = read_events(&mut res, "Cursor").await;
+        let names: Vec<&str> = got.iter().map(|(e, _)| e.as_str()).collect();
+        assert_eq!(names, ["WakeRequested", "ReplayDone", "Cursor"], "{got:?}");
+        assert!(got[0].1.contains("wake-gap"));
+        let next: Value = serde_json::from_str(&got[2].1).unwrap();
+        assert!(
+            next["at"].as_u64().unwrap() >= at + 6000,
+            "a fresh position: {got:?}"
+        );
+    }
+);
+
+// A position older than the outbox keeps is not replayed as if nothing were missing: the
+// server says `ReplayGone`, so the client reconciles instead.
+store_matrix!(a_position_past_retention_is_reported_gone, |store: Arc<
+    dyn Store,
+>| async move {
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        "AXL_OUTBOX_RETENTION_DAYS" => Some("1".into()),
+        _ => None,
+    })
+    .unwrap();
+    let state = AppState::new(store, Arc::new(SystemClock), config);
+    let token = state.auth.create("wake").await.unwrap().1;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let _srv = serve(state.clone(), listener);
+    let cfg = wake_config(&server, &token);
+    register(&server, &token, &cfg).await;
+    let two_days_ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        - 2 * 24 * 3600 * 1000;
+    let mut res = open_stream(
+        &server,
+        &token,
+        cfg.session_id,
+        &format!("?replay_from={two_days_ago}"),
+    )
+    .await;
+    let got = read_events(&mut res, "Cursor").await;
+    let names: Vec<&str> = got.iter().map(|(e, _)| e.as_str()).collect();
+    assert_eq!(names, ["ReplayGone", "Cursor"], "{got:?}");
+});
+
+/// A fake `/v1/events` whose first stream answers a replay with `ReplayGone`, then idles;
+/// later ones idle. Records what each request asked.
+async fn fake_gone_events(asked: Asked) -> String {
+    use axum::extract::Query;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, post};
+
+    let app = axum::Router::new()
+        .route(
+            "/v1/events",
+            get(
+                move |headers: HeaderMap,
+                      Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    let n = {
+                        let mut a = asked.lock().unwrap();
+                        a.push((
+                            q.get("replay_from").or(q.get("replay_ms")).cloned(),
+                            q.get("session").cloned(),
+                            headers
+                                .get("x-axl-session")
+                                .map(|v| v.to_str().unwrap().to_string()),
+                        ));
+                        a.len()
+                    };
+                    let body = if n == 1 {
+                        "event: ReplayGone\ndata: {}\n\nevent: Cursor\ndata: {\"at\": 5}\n\n"
+                    } else {
+                        ": nothing new\n\n"
+                    };
+                    ([("content-type", "text/event-stream")], body)
+                },
+            ),
+        )
+        .route("/v1/wake/result", post(|| async { StatusCode::NO_CONTENT }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+// `ReplayGone` ends the replay for good (the bridge falls back to durable state: the inbox
+// on the next turn) instead of asking for the same lost gap again.
+#[tokio::test]
+async fn a_gone_replay_is_not_asked_for_again() {
+    let asked: Asked = Arc::default();
+    let server = fake_gone_events(asked.clone()).await;
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    let adapter = Arc::new(Recording {
+        steers: Mutex::default(),
+        pokes: Mutex::default(),
+        outcome: PokeOutcome::Sent,
+    });
+    let bridge = axle::bridge::Bridge::new(cfg.clone());
+    let stopped = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    bridge.resume_listeners(Some(stopped), &[]);
+    let looped = tokio::spawn(wake_loop(bridge, adapter, cfg.session_id));
+    wait_for("a stream after the gone replay", || {
+        asked.lock().unwrap().len() >= 3
+    })
+    .await;
+    looped.abort();
+    let asked = asked.lock().unwrap().clone();
+    assert!(
+        asked[0].0.is_some(),
+        "the first asks for a replay: {asked:?}"
+    );
+    for (i, a) in asked.iter().enumerate().skip(1) {
+        assert_eq!(a.0, None, "request {i}: no replay again: {asked:?}");
+    }
+}
+
 /// The session a bridge's `/v1/events` request names (its `X-Axl-Session` header).
 fn session_of(h: &axum::http::HeaderMap) -> String {
     h.get("x-axl-session")

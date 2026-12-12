@@ -349,8 +349,12 @@ pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>, session: S
     }
 }
 
-/// The server's marker after a replay (`/v1/events?replay_ms=`).
+/// The server's marker after a replay (`/v1/events?replay_from=` or `?replay_ms=`).
 const REPLAY_DONE: &str = "ReplayDone";
+/// The server's answer to a `replay_from` older than its outbox keeps.
+const REPLAY_GONE: &str = "ReplayGone";
+/// The stream's position by the server's clock (`{"at": <Unix ms>}`).
+const CURSOR: &str = "Cursor";
 
 /// The `id` of a wake or reset event's data.
 fn event_id(data: &str) -> Option<String> {
@@ -474,6 +478,28 @@ async fn wake_round(
                     busy.replayed(session);
                     continue;
                 }
+                // The switch gap is older than the server keeps events: what it held is
+                // gone. Durable state is what is left: the session's mail stays in its
+                // inbox for the next turn (the hooks show it), and its tasks are unchanged.
+                if event == REPLAY_GONE {
+                    busy.replayed(session);
+                    bridge.problem(
+                        "wake stream: the server no longer has the events from before this \
+                         bridge switched in place; wake-ups from that gap are lost, unread \
+                         mail waits in the inbox for the next turn",
+                    );
+                    continue;
+                }
+                // Every event before this position has been taken (see `ReplayDone`).
+                if event == CURSOR {
+                    if let Some(at) = serde_json::from_str::<serde_json::Value>(&data)
+                        .ok()
+                        .and_then(|v| v.get("at")?.as_u64())
+                    {
+                        busy.cursor(session, at);
+                    }
+                    continue;
+                }
                 // A wake or reset this process (or the one before it) already took: a
                 // replay overlapping the live stream.
                 if matches!(
@@ -578,6 +604,7 @@ impl Pending {
         crate::bridge::reexec::WakeBook {
             settled_cleanup: state.settled_cleanup.order.iter().cloned().collect(),
             cancelled: state.cancelled.order.iter().cloned().collect(),
+            cursor: None,
         }
     }
 
@@ -1114,6 +1141,7 @@ mod tests {
                 WakeBook {
                     settled_cleanup: vec!["wake-2".into()],
                     cancelled: vec!["wake-3".into()],
+                    cursor: None,
                 }
             )]
         );
