@@ -107,7 +107,7 @@ fn service(state: &AppState) -> Result<ForgeCredentialService, Response> {
 
 /// A service over an empty resolver (no env token, App or key), for checking a token on a
 /// server where no GitHub credential can be stored.
-fn checker(state: &AppState) -> ForgeCredentialService {
+pub(crate) fn checker(state: &AppState) -> ForgeCredentialService {
     use crate::delivery::github::credentials::PurposeTokens;
     use crate::delivery::github::resolver::CredentialResolver;
     let resolver = CredentialResolver::new(
@@ -136,7 +136,7 @@ fn source_on(state: &AppState) -> bool {
 
 /// Whether a credential stored now is used only after a restart: the source is off, or it
 /// writes and the server started without a write provider.
-fn restart_needed(state: &AppState, writes: bool) -> bool {
+pub(crate) fn restart_needed(state: &AppState, writes: bool) -> bool {
     match &state.github {
         None => true,
         Some(g) => writes && g.merge.is_none(),
