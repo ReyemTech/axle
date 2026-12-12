@@ -192,6 +192,52 @@ pub fn carry_from(s: &PrSnapshot, rounds: &[Round], marks: &[EngineMark]) -> Opt
     })
 }
 
+/// A request for an earlier head still applies to this head when both heads have the same
+/// known patch. Keep waiting for the reviewer while that request is within its normal
+/// timeout. Every part of the link must be explicit: the request mark names its head and
+/// time, and that head has a patch context recorded before the request. Missing or ambiguous
+/// context falls through to the usual request decision.
+fn pending_request_on_same_patch(
+    s: &PrSnapshot,
+    marks: &[EngineMark],
+    rounds: &[Round],
+    now: OffsetDateTime,
+    timeout: time::Duration,
+) -> Option<(String, OffsetDateTime)> {
+    let head = s.change.head_sha.as_str();
+    let hash = s.change.patch_hash.as_deref().filter(|h| !h.is_empty())?;
+    let last = rounds.last()?;
+    marks.iter().find_map(|m| {
+        let requested_head = mark_str(m, REQUESTED_HEAD)?;
+        if same(requested_head, head) {
+            return None;
+        }
+        let asked = OffsetDateTime::parse(mark_str(m, AT)?, &Rfc3339).ok()?;
+        if now < asked || now - asked >= timeout || last.at.is_some_and(|at| asked <= at) {
+            return None;
+        }
+        let contexts = patch_contexts(marks, requested_head);
+        let requested_hash = contexts
+            .iter()
+            .filter(|context| context.at <= asked)
+            .next_back()?
+            .hash
+            .as_deref()?;
+        if requested_hash != hash {
+            return None;
+        }
+        // If we cannot order a review of the requested head against the request, don't
+        // infer that the request is still pending.
+        if rounds
+            .iter()
+            .any(|round| same(&round.sha, requested_head) && round.at.is_none_or(|at| at >= asked))
+        {
+            return None;
+        }
+        Some((requested_head.to_string(), asked))
+    })
+}
+
 pub fn rule(
     s: &PrSnapshot,
     marks: &[EngineMark],
@@ -260,6 +306,15 @@ pub fn rule(
              forward",
             short(head),
             short(&c.from)
+        ));
+    }
+    if let Some((from, at)) =
+        pending_request_on_same_patch(s, marks, &rounds, now, ctx.review_timeout)
+    {
+        return skip(format!(
+            "a review request at {} is pending on head {} with the same patch; waiting for {name}",
+            when(at),
+            short(&from)
         ));
     }
     let Some(last) = rounds.last() else {
