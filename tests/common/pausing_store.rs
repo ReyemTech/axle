@@ -1596,6 +1596,11 @@ impl Store for PausingStore {
         self.inner.set_pr_stack_parent(url, task, number).await
     }
 
+    async fn set_pr_queue(&self, w: &PrQueueWrite) -> StoreResult<Option<bool>> {
+        self.before("set_pr_queue").await;
+        self.inner.set_pr_queue(w).await
+    }
+
     async fn enqueue_review_job(&self, j: &NewReviewJob<'_>) -> StoreResult<ReviewJob> {
         self.before("enqueue_review_job").await;
         self.inner.enqueue_review_job(j).await

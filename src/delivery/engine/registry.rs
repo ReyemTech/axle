@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::decide::DequeueNote;
 use super::decide::{
     Action, AutoComplete, CiNote, ConflictNote, Decision, DeployStage, FindingsNote, ReleaseStage,
     ReviewRound, RuleContext, StackRetarget, StageMerged, builtin_kind,
@@ -58,7 +59,7 @@ impl RuleRegistry {
     /// The built-in rules, in the order `decide` runs them.
     pub fn builtin() -> Self {
         let mut r = Self::new();
-        let rules: [Arc<dyn Rule>; 9] = [
+        let rules: [Arc<dyn Rule>; 10] = [
             Arc::new(CiNote),
             Arc::new(FindingsNote),
             Arc::new(ReviewRound),
@@ -68,6 +69,7 @@ impl RuleRegistry {
             Arc::new(StageMerged),
             Arc::new(ReleaseStage),
             Arc::new(DeployStage),
+            Arc::new(DequeueNote),
         ];
         for rule in rules {
             r.register(rule).expect("built-in rule ids are unique");
@@ -266,6 +268,7 @@ mod tests {
                 "stage_merged",
                 "release_stage",
                 "deploy_stage",
+                "dequeue_note",
             ]
         );
     }

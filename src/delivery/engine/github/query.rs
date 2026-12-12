@@ -70,6 +70,54 @@ pub const ONE_PR_QUERY: &str = concat!(
     fragment!()
 );
 
+/// The `Mq` fragment: the PR's merge-queue entry and its latest merge-queue event. Kept out
+/// of `Cr` so a credential that cannot read merge queues still reads everything else: the
+/// observer sends the `*_QUEUE_QUERY` variants and falls back to the plain ones when GitHub
+/// refuses these fields (`GithubForge::queue_refused`).
+macro_rules! queue_fragment {
+    () => {
+        concat!(
+    "fragment Mq on PullRequest { mergeQueueEntry { state position enqueuedAt } ",
+    "queueEvents: timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) { ",
+    "nodes { __typename ... on RemovedFromMergeQueueEvent { id createdAt reason beforeCommit { oid } } ",
+    "... on AddedToMergeQueueEvent { id createdAt } } } }"
+        )
+    };
+}
+
+/// `OPEN_PRS_QUERY` with the merge-queue fields (`Mq`).
+pub const OPEN_PRS_QUEUE_QUERY: &str = concat!(
+    "query($owner: String!, $name: String!, $first: Int!, $after: String) { ",
+    "rateLimit { cost remaining resetAt } ",
+    "repository(owner: $owner, name: $name) { defaultBranchRef { name } ",
+    "pullRequests(states: OPEN, first: $first, after: $after, ",
+    "orderBy: {field: CREATED_AT, direction: DESC}) { ",
+    "pageInfo { hasNextPage endCursor } nodes { ...Cr ...Mq } } } } ",
+    fragment!(),
+    " ",
+    queue_fragment!()
+);
+
+/// `ONE_PR_QUERY` with the merge-queue fields (`Mq`).
+pub const ONE_PR_QUEUE_QUERY: &str = concat!(
+    "query($owner: String!, $name: String!, $n: Int!) { ",
+    "rateLimit { cost remaining resetAt } ",
+    "repository(owner: $owner, name: $name) { defaultBranchRef { name } ",
+    "pullRequest(number: $n) { ...Cr ...Mq } } } ",
+    fragment!(),
+    " ",
+    queue_fragment!()
+);
+
+/// Words in a GraphQL error that name the `Mq` fragment's fields: GitHub refusing them (a
+/// credential without merge-queue access, or a server without merge queues).
+pub(crate) const QUEUE_FIELD_WORDS: &[&str] = &[
+    "mergeQueueEntry",
+    "queueEvents",
+    "MergeQueue",
+    "MERGE_QUEUE",
+];
+
 /// The review threads of one pull request after `$after`: the pages past the fragment's
 /// first, read by `GithubForge::read_threads` while `hasNextPage` holds.
 pub const THREADS_QUERY: &str = concat!(
@@ -222,6 +270,33 @@ pub(crate) struct GqlPr {
     pub comments: Conn<GqlComment>,
     #[serde(default)]
     pub files: Conn<GqlFile>,
+    /// The `Mq` fragment's fields: absent when the plain query was sent.
+    #[serde(default)]
+    pub merge_queue_entry: Option<GqlQueueEntry>,
+    #[serde(default)]
+    pub queue_events: Option<Conn<GqlQueueEvent>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlQueueEntry {
+    pub state: Option<String>,
+    #[serde(default)]
+    pub position: i64,
+    pub enqueued_at: Option<String>,
+}
+
+/// An `AddedToMergeQueueEvent` or a `RemovedFromMergeQueueEvent`: one flat shape.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlQueueEvent {
+    #[serde(rename = "__typename", default)]
+    pub typename: String,
+    #[serde(default)]
+    pub id: String,
+    pub created_at: Option<String>,
+    pub reason: Option<String>,
+    pub before_commit: Option<GqlOid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -433,8 +508,33 @@ mod tests {
     /// Every `{` the queries open is closed.
     #[test]
     fn queries_balance_their_braces() {
-        for q in [OPEN_PRS_QUERY, ONE_PR_QUERY, THREADS_QUERY] {
+        for q in [
+            OPEN_PRS_QUERY,
+            ONE_PR_QUERY,
+            THREADS_QUERY,
+            OPEN_PRS_QUEUE_QUERY,
+            ONE_PR_QUEUE_QUERY,
+        ] {
             assert_eq!(q.matches('{').count(), q.matches('}').count(), "{q}");
+        }
+    }
+
+    #[test]
+    fn queue_variants_add_only_the_mq_fragment() {
+        for (plain, queue) in [
+            (OPEN_PRS_QUERY, OPEN_PRS_QUEUE_QUERY),
+            (ONE_PR_QUERY, ONE_PR_QUEUE_QUERY),
+        ] {
+            assert!(!plain.contains("mergeQueueEntry") && !plain.contains("...Mq"));
+            assert!(queue.contains("...Cr ...Mq"));
+            assert!(queue.contains("mergeQueueEntry { state position enqueuedAt }"));
+            assert!(queue.contains("RemovedFromMergeQueueEvent { id createdAt reason"));
+            assert_eq!(
+                queue
+                    .replace(" ...Mq", "")
+                    .replace(&format!(" {}", queue_fragment!()), ""),
+                plain
+            );
         }
     }
 }

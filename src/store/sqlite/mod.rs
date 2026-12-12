@@ -645,6 +645,10 @@ impl Store for SqliteStore {
         SqliteStore::set_pr_stack_parent(self, url, task, number).await
     }
 
+    async fn set_pr_queue(&self, w: &super::PrQueueWrite) -> StoreResult<Option<bool>> {
+        SqliteStore::set_pr_queue(self, w).await
+    }
+
     async fn enqueue_review_job(
         &self,
         j: &super::NewReviewJob<'_>,

@@ -260,7 +260,26 @@ pub fn pr_chip(
         stack_stalled,
         follows,
         source: problem.filter(|_| stage.is_none_or(|s| s < DeliveryStage::Deployed)),
+        queued: queue_words(pr).map(|(text, state)| {
+            (
+                text,
+                format!(
+                    "In the merge queue: {state}. GitHub merges it once the queue's checks pass"
+                ),
+            )
+        }),
     })
+}
+
+/// "Queued #2" and the entry's state in words ("awaiting checks") while the open PR is in
+/// its merge queue, as the delivery engine last read it (`TaskPr::merge_queue`).
+pub fn queue_words(pr: &TaskPr) -> Option<(String, &'static str)> {
+    let q = pr
+        .merge_queue
+        .as_ref()
+        .filter(|_| pr.state == crate::domain::PrState::Open)?;
+    let state = crate::delivery::engine::merge_queue::QueueState::from_word(&q.state);
+    Some((format!("Queued #{}", q.position), state.label()))
 }
 
 /// The merged PRs among `prs` with the rows of their stack parents (`landing::lineage`); empty

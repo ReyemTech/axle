@@ -155,7 +155,9 @@ autonomy chip, **Key** and **New task**. The **New task** form lists every proje
 lead and **Also involves** choices. Every card also shows its short id (`axl-…`) and,
 once a pull request is linked, a `PR #123` link. With the [GitHub source](delivery.md#github)
 on, the card adds, as labelled chips: `CI passing`, `CI failing`, `CI pending` or `no CI`
-(while the task is in PR or earlier, each linking to the PR's checks), `merged 2h ago`
+(while the task is in PR or earlier, each linking to the PR's checks), `Queued #2` (the open
+PR's place in its merge queue, as the delivery engine last read it; its tooltip gives the
+entry's state), `merged 2h ago`
 (linking to the merge commit), `PR closed unmerged`, `merged into <branch>` or
 `stack closed at #12`, `follows #12` (merged into a stack parent's branch, waiting for that
 parent to merge), `PR #30: stack closed at #20` (another PR of the task's stack is stuck,
@@ -720,8 +722,9 @@ The task page shows, top to bottom:
   with the reasons listed in words. It checks again and merges on GitHub, guarded by the
   head commit ([merging from the task page](delivery.md#merging-from-the-task-page)); a
   refusal is shown above the panel. GitHub applies its branch rules and may add the PR to
-  the merge queue. The panel reports a queued or pending request and shows any known
-  queue state. While a request is pending, **Merge PR** checks that request, including
+  the merge queue. The panel reports a queued or pending request and, while the PR is in
+  its merge queue, "Merge queue: Queued #2 · awaiting checks" from the delivery engine's
+  last read (no separate GitHub read). While a request is pending, **Merge PR** checks that request, including
   after a reload. **Recheck now** asks the delivery engine to read the repository immediately. When
   several PRs mention the task's short id, each is listed with a **Link** button.
   [Merge queue state](delivery.md#merge-queue-state)

@@ -1563,7 +1563,7 @@ a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
 /* GitHub delivery source: CI, merge and stall chips, the source banner, review status. */
 .chip[data-chip="ci-danger"] { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
 .chip[data-chip="ci-ok"] { border-color: var(--ok); background: transparent; color: var(--ok); }
-.chip:is([data-chip="ci-quiet"], [data-chip="merged"], [data-chip="follows"]) { border-color: var(--rule); background: transparent; color: var(--muted); }
+.chip:is([data-chip="ci-quiet"], [data-chip="merged"], [data-chip="follows"], [data-chip="queued"]) { border-color: var(--rule); background: transparent; color: var(--muted); }
 /* Generic delivery signals: release and deploy chips (text carries the meaning). */
 .chip:is([data-chip="release"], [data-chip="subtask-release"], [data-chip="deployed-other"]) { border-color: var(--rule); background: transparent; color: var(--muted); }
 .chip[data-chip="deployed"] { border-color: var(--ok); background: transparent; color: var(--ok); }

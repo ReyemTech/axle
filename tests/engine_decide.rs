@@ -330,7 +330,10 @@ store_matrix!(pass_records_ci_note_for_linked_failing_pr, |store: Arc<
     let task = linked(&store, &clock).await;
     store_snapshot(&store, &snapshot("failing")).await;
     let r = pass(&store, &clock).run().await;
-    assert_eq!((r.prs, r.decisions), (1, 9));
+    assert_eq!(
+        (r.prs, r.decisions),
+        (1, axle::delivery::engine::owners::BUILTIN_RULES.len())
+    );
     let rows = store
         .list_engine_actions(&EngineActionFilter {
             rule: Some("ci_note".into()),
@@ -501,7 +504,11 @@ store_matrix_raw!(
             count("engine_marks").await,
         );
         assert_eq!(before, after);
-        assert_eq!(count("engine_actions").await, 9, "repeats only count");
+        assert_eq!(
+            count("engine_actions").await,
+            axle::delivery::engine::owners::BUILTIN_RULES.len() as i64,
+            "repeats only count"
+        );
     }
 );
 

@@ -545,6 +545,38 @@ impl DeliveryService {
         Ok(())
     }
 
+    /// Records `pr`'s merge-queue entry at `head_sha` as the engine read it at `observed_at`
+    /// (`None`: not queued), and refreshes the boards when it changed.
+    pub async fn record_queue(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        head_sha: &str,
+        queue: Option<crate::domain::PrQueue>,
+        observed_at: time::OffsetDateTime,
+    ) -> Result<(), DeliveryError> {
+        let Some(number) = pr.number else {
+            return Ok(());
+        };
+        let written = self
+            .store
+            .set_pr_queue(&crate::store::PrQueueWrite {
+                task: task.id,
+                repo: pr.repo.clone(),
+                number,
+                head_sha: head_sha.to_string(),
+                queue,
+                observed_at,
+            })
+            .await?;
+        if written == Some(true) {
+            self.notifier()
+                .changed(task, TaskEventKind::CiChanged)
+                .await;
+        }
+        Ok(())
+    }
+
     /// Records the files `pr` changes at `head_sha` (names as GitHub lists them, `truncated`
     /// when the list was cut at `MAX_PR_FILES`, `listed` when it is the forge's own file list
     /// rather than a stand-in, see `PrPathsWrite::listed`) as the task's `pr` reservations.

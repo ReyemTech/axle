@@ -130,6 +130,10 @@ fn kind(rule: &str) -> ActionKind {
             environment: "prod".into(),
             deployment: "deployment:1".into(),
         },
+        "dequeue_note" => ActionKind::NoteDequeued {
+            reason: Some("CI_FAILURE".into()),
+            at: T0,
+        },
         _ => ActionKind::Custom {
             kind: CUSTOM.into(),
             payload: serde_json::json!({}),
@@ -471,12 +475,13 @@ store_matrix!(
 );
 
 /// The PR-writing rules (`ActionKind::needs_open_pr`); the rest act on a merged PR too.
-const PR_WRITERS: [&str; 5] = [
+const PR_WRITERS: [&str; 6] = [
     "ci_note",
     "findings_note",
     "review_round",
     "stack_retarget",
     "conflict_note",
+    "dequeue_note",
 ];
 
 /// After a pass on the engine whose decisions came from a stale open snapshot: no PR-writing

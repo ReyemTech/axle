@@ -123,7 +123,7 @@ figures and the event bus live in the process.
 
 ## The rules
 
-Nine built-in rules. Each runs on every pass for every in-flight PR and records an action or
+Ten built-in rules. Each runs on every pass for every in-flight PR and records an action or
 a skip. The details of when each acts are in
 [The delivery engine](delivery.md#the-delivery-engine).
 
@@ -134,6 +134,7 @@ a skip. The details of when each acts are in
 | `review_round` | another review round is due (from `review.reviewer_login`, Codex by default), or the cap is reached | `review.request_message` comment on the PR (`@codex review` by default, with Axle's attribution line and `<!-- axl:review-request -->` marker, posted as `review.request_as` says) (no write credential, or Codex left Axle's request unanswered: a note asking the owner's agent to post it, once per head); at `review.max_rounds`, the cap comment |
 | `stack_retarget` | the PR's stacked parent merged | retarget the PR's base (with `delivery.retarget_stacked` and a write credential), else a note with the command |
 | `conflict_note` | the PR conflicts with its base while the task is `claimed` or `delivering` | note and a wake, once per head |
+| `dequeue_note` | the open PR was removed from its merge queue (at its current head, within 24 hours) while the task is `claimed` or `delivering` | note with GitHub's reason and a wake, once per removal |
 | `auto_complete` | with `delivery.auto_complete`: the stack is clean, or merged, or got new findings after completion | complete the task, or send it back to `claimed` |
 | `stage_merged` | the PR's work landed on the default branch ([how](#guarantees)) and no PR of the stack is open | stage move to Merged |
 | `release_stage` | a GitHub release or tag contains the merge commit | stage move to Released, with the version |
