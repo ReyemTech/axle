@@ -18,8 +18,10 @@
     {% if view != "for-you" %}<input type="hidden" name="view" value="{{ view }}">{% endif %}
     {% if let Some(f) = finished %}{% if f.auto %}<input type="hidden" name="unseen" value="auto">{% endif %}{% endif %}
     {{ project_picker }}
+    {% if view != "events" %}
     <label for="activity-q" class="visually-hidden">{% if view == "finished" %}Search finished task titles{% else %}Search messages{% endif %}</label>
     <input id="activity-q" class="search-field" type="search" name="q" value="{{ q }}" placeholder="{% if view == "finished" %}Search titles{% else %}Search messages{% endif %}">
+    {% endif %}
     <button type="submit" class="secondary">Show</button>
   </form>
 </div>
@@ -56,6 +58,28 @@
 </ul>
 {% if let Some(n) = f.next %}<p class="history-next"><a rel="next" href="{{ n }}">Older finished tasks</a></p>{% endif %}
 {% endif %}
+</section>
+{% endif %}
+{% if let Some(events) = events %}
+<section id="activity-list" aria-label="Task events" hx-get="{{ events_href }}" hx-select="#activity-list" hx-swap="outerHTML" hx-trigger="sse:board delay:500ms">
+{% if events.rows.is_empty() %}{% call ui::empty("No task events yet. Events appear here across projects.") %}{% endcall %}
+{% else %}
+<ul class="rows" aria-label="Task events, newest first">
+{% for e in events.rows %}
+  <li class="row history-row" id="event-{{ e.id }}" data-nav tabindex="-1">
+    <div class="row-main">
+      <span class="finished-outcome">{{ e.kind }}</span>
+      <a class="title row-title" href="/ui/tasks/{{ e.task_id }}">{{ e.task_title }}</a>
+      {% call ui::pill(e.project) %}{% endcall %}
+      <span class="muted">by <span class="owner">{{ e.actor }}</span></span>
+      <time class="muted" datetime="{{ e.at }}" title="{{ e.at }}">{{ e.ago }}</time>
+      {% if let Some(note) = e.note %}<span class="muted">{{ note }}</span>{% endif %}
+    </div>
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if let Some(n) = events.older %}<p class="history-next"><a rel="next" href="{{ n }}">Older events</a></p>{% endif %}
 </section>
 {% endif %}
 {% if let Some(msgs) = messages %}

@@ -1290,6 +1290,14 @@ pub trait Store: Send + Sync {
         before: Option<uuid::Uuid>,
         limit: u32,
     ) -> StoreResult<Vec<TaskEvent>>;
+    /// Cross-project task event feed, newest first. When `project` is set, includes tasks
+    /// led by or involving that project. `before` is the last event id from the prior page.
+    async fn task_events_activity_page(
+        &self,
+        project: Option<ProjectId>,
+        before: Option<uuid::Uuid>,
+        limit: u32,
+    ) -> StoreResult<Vec<TaskEventActivity>>;
     /// For each listed task that has one, its newest event of `kind`: the first that
     /// `task_events_page(id, Some(kind), None, 1)` gives, for all the tasks in one read.
     async fn latest_task_events(

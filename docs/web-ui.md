@@ -944,7 +944,7 @@ re-renders in place whenever the handoff moves on.
 
 ## Activity
 
-Activity (`/ui/activity`) is one log of what happened, with one filter bar and three tabs that
+Activity (`/ui/activity`) is one log of what happened, with one filter bar and four tabs that
 are views of it. It follows the [project scope](#the-top-bar) (`?project=`, blank for All
 projects, overrides it), and every tab, link and page keeps the scope. The filter bar is a
 plain form: the project, a search box, and **Show**.
@@ -966,6 +966,9 @@ The old addresses redirect here with their query kept: `/ui/inbox?…` opens the
 - **New message** sends to a project, an agent or a task, as you. **To** offers every project
   and the 20 most recently active agents; typing searches every agent on the server.
 - **Finished tasks**: see below.
+- **Events** lists task events across projects, newest first, 50 to a page. **Older events**
+  loads the next page. In a project scope it includes tasks led by or involving that project;
+  with All projects selected it shows the whole server scope.
 
 The message list re-renders when mail arrives or is archived; the Finished tasks list when a
 task changes state.

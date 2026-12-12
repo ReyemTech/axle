@@ -1267,6 +1267,15 @@ impl Store for SqliteStore {
         SqliteStore::task_events_page(self, id, kind, before, limit).await
     }
 
+    async fn task_events_activity_page(
+        &self,
+        project: Option<ProjectId>,
+        before: Option<uuid::Uuid>,
+        limit: u32,
+    ) -> StoreResult<Vec<super::TaskEventActivity>> {
+        SqliteStore::task_events_activity_page(self, project, before, limit).await
+    }
+
     async fn latest_task_events(
         &self,
         ids: &[TaskId],
