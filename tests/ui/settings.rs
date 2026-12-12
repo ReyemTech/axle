@@ -133,7 +133,7 @@ async fn the_review_request_settings_render_with_the_tooltip_and_save() {
             &format!("{} select option", row("review.request_as")),
             "value"
         ),
-        ["app", "pat"]
+        ["app", "pat", "none"]
     );
     let tip = "Some review bots, Codex among them, ignore requests posted by an app or bot \
                account. Posting with your own token makes them answer.";

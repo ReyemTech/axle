@@ -188,7 +188,7 @@ pub const SEVERITIES: &[&str] = &["P1", "P2", "P3"];
 /// `review.local_reviewer`: `auto` picks the other vendor first.
 pub const LOCAL_REVIEWERS: &[&str] = &["auto", "codex", "claude"];
 /// `review.request_as`: who posts Axle's review request.
-pub const REVIEW_REQUEST_AS: &[&str] = &["app", "pat"];
+pub const REVIEW_REQUEST_AS: &[&str] = &["app", "pat", "none"];
 /// `review.request_message` when nothing sets it.
 pub const DEFAULT_REVIEW_REQUEST_MESSAGE: &str = "@codex review";
 /// `review.reviewer_login` when nothing sets it: the Codex connector's account.
@@ -291,10 +291,11 @@ pub static KEYS: [KeySpec; 39] = [
         key: "review.request_as",
         label: "Post review requests as",
         help: "Who posts the review request: app (the GitHub App, or the write token where \
-               there is no App) or pat (your own stored token, else AXL_GITHUB_MERGE_TOKEN). \
-               Some review bots, Codex among them, ignore requests posted by an app or bot \
-               account. Posting with your own token makes them answer. With pat and no token, \
-               Axle posts with the App and says so in the comment.",
+               there is no App), pat (your own stored token, else AXL_GITHUB_MERGE_TOKEN), or \
+               none (turn off review requests and prompts to post them). Some review bots, \
+               Codex among them, ignore requests posted by an app or bot account. Posting with \
+               your own token makes them answer. With pat and no token, Axle posts with the App \
+               and says so in the comment.",
         kind: Kind::Choice(REVIEW_REQUEST_AS),
         per_project: true,
         enforced: true,
@@ -1189,7 +1190,7 @@ impl Effective {
             .to_string()
     }
 
-    /// `review.request_as`: `app` or `pat`.
+    /// `review.request_as`: `app`, `pat` or `none`.
     pub fn review_request_as(&self) -> &'static str {
         let v = self.value("review.request_as");
         REVIEW_REQUEST_AS
@@ -1373,6 +1374,7 @@ mod tests {
         );
         // Who posts it.
         assert!(check(project, "review.request_as", &json!("pat")).is_ok());
+        assert!(check(project, "review.request_as", &json!("none")).is_ok());
         assert!(check(project, "review.request_as", &json!("bot")).is_err());
         // The reviewer's login, with or without [bot].
         for ok in ["coderabbitai[bot]", "octo-cat", "gemini-code-assist"] {
@@ -1396,6 +1398,11 @@ mod tests {
         assert_eq!(e.review_request_message(), "@coderabbitai review");
         assert_eq!(e.review_request_as(), "pat");
         assert_eq!(e.reviewer_login(), "coderabbitai[bot]");
+        let none = [row("review.request_as", json!("none"))];
+        assert_eq!(
+            Effective::resolve(&[], Some(&none)).review_request_as(),
+            "none"
+        );
         // The tooltip's words are the help's too.
         assert!(
             spec("review.request_as")

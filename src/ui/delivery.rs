@@ -333,7 +333,9 @@ pub fn review_status(pr: &TaskPr, max_rounds: i64) -> Option<ReviewStatus> {
         ReviewState::Commented => "reviewed, no decision",
         ReviewState::None => "no reviews yet",
     };
-    let rounds = if pr.review_rounds >= max_rounds {
+    let rounds = if max_rounds <= 0 {
+        format!("{} review rounds", pr.review_rounds)
+    } else if pr.review_rounds >= max_rounds {
         format!(
             "review cap reached ({} of {max_rounds} rounds)",
             pr.review_rounds

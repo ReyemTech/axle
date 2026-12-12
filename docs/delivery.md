@@ -772,6 +772,13 @@ Codex by default; `review.reviewer_login`, `review.request_message` and `review.
 [`review.blocking_severity`](web-ui.md#settings) is applied by agents through the installed
 rules; the server counts and shows what they act on.
 
+With `review.request_as = none`, the `review_round` rule records the skip reason
+`review requests are off (review.request_as = none)`. Axle posts no review request and sends
+no agent or **Needs you** prompt asking someone to post one. Reviews already initiated
+externally are still observed. Auto-complete keeps its existing safety gate: an eligible clean
+review and resolved or outdated review threads are still required. `review.max_rounds` has no
+effect while requests are off; its saved value is retained for when requests are enabled again.
+
 - **Rounds.** A round is one commit the reviewer (`review.reviewer_login`, Codex by default)
   reviewed: the commit of one of its reviews, or one its receipt or summary in the
   conversation names. Reviews and receipts from any other account are not rounds. A request Axle posted that Codex has
@@ -797,7 +804,8 @@ rules; the server counts and shows what they act on.
   or with the old `@codex review`, is a request too. It is posted with the write credential,
   or with `review.request_as = pat` with your own token (the stored merge token, else
   `AXL_GITHUB_MERGE_TOKEN`); with `pat` and no usable token the App posts it and the comment
-  says so. A request Codex has not answered after 30 minutes lapses. A lapsed
+  says so. `review.request_as = none` disables this outbound request path and the fallback
+  prompt described below. A request Codex has not answered after 30 minutes lapses. A lapsed
   request from a person is asked again, and the engine says why. Codex answers
   `@codex review` only from people, not from a bot account such as Axle's GitHub App
   (`axle-engine[bot]`): when the lapsed request is Axle's own for this head and a bot posted
@@ -839,14 +847,17 @@ rules; the server counts and shows what they act on.
   next read). A head with a file GitHub
   sends no patch for (binary, too large, cut at GitHub's limits, or a rename), or with more files than Axle reads, has no hash
   and always gets its round.
-- **No write token, or Codex ignored Axle.** Without `AXL_GITHUB_MERGE_TOKEN` nothing is
-  posted, and after Codex left Axle's request for the head unanswered nothing is posted
-  again: the owner's agent gets a high-importance note "Review round needed on PR #12" and
+- **No write token, or Codex ignored Axle.** When requests are enabled, without
+  `AXL_GITHUB_MERGE_TOKEN` nothing is posted, and after Codex left Axle's request for the head
+  unanswered nothing is posted again: the owner's agent gets a high-importance note
+  "Review round needed on PR #12" and
   a wake asking it to comment `review.request_message` itself, as the owner (once per head), and
   **Needs you** shows "Review round needed" until Codex reviews the head. The Projects page says so under each project that
-  uses GitHub ("Review rounds not requested"). The engine writes only with the merge
-  token, never with `AXL_GITHUB_TOKEN`, so a read-only `AXL_GITHUB_TOKEN` is enough.
-- **The cap.** When a round would be due at `review.max_rounds` rounds, Axle stops and
+  uses GitHub ("Review rounds not requested"). With `review.request_as = none`, no such note
+  or **Needs you** card is generated. The engine writes only with the merge token, never with
+  `AXL_GITHUB_TOKEN`, so a read-only `AXL_GITHUB_TOKEN` is enough.
+- **The cap.** When requests are enabled and a round would be due at `review.max_rounds`
+  rounds, Axle stops and
   never auto-completes the task (with or without a write token): the owner decides. With
   `AXL_GITHUB_MERGE_TOKEN` it also posts one comment on the PR, "Review cap reached (5 of 5
   rounds): Axle stops requesting reviews; the owner decides."

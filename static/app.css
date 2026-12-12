@@ -1756,6 +1756,8 @@ html:not(.js) [data-js-only] { display: none; }
 .settings-bar .list-search, .settings-bar .settings-scope-picker { margin-bottom: 8px; }
 .settings-sections .settings-section { margin-bottom: 16px; }
 .settings-form { margin: 0; }
+.setting[aria-disabled="true"] .setting-form { cursor: not-allowed; }
+.setting-disabled-reason { margin: 6px 0 0; font-size: 12.5px; font-weight: 600; }
 .setting-more { font-size: 12.5px; color: var(--muted); }
 .setting-more > summary { cursor: pointer; width: max-content; }
 .setting-overridden-in { font-size: 12.5px; }

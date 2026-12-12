@@ -15,6 +15,9 @@
 //!   never auto-completes (the owner decides) and, with a write token, posts one "review
 //!   cap reached" comment instead.
 //!
+//! With `review.request_as = none`, review rounds are not requested or handed back to an
+//! agent. Review observation and the auto-complete clean-review gate still run.
+//!
 //! A rebase-only push changes no patch: the engine hashes each head's changed files with
 //! their hunk headers stripped (`file_digest`, `patch_hash`), and a head whose hash equals
 //! the last reviewed head's carries that review forward (`ReviewMark::Diff`) instead,
@@ -122,6 +125,13 @@ impl DeliveryService {
         head: &str,
         rounds: i64,
     ) -> Result<Requested, DeliveryError> {
+        if crate::service::settings::effective_or_defaults(&*self.store, Some(task.project_id))
+            .await
+            .review_request_as()
+            == "none"
+        {
+            return Ok(Requested::Lost);
+        }
         let (Some(number), Some(repo)) = (pr.number, RepoRef::parse(&pr.repo)) else {
             return Ok(Requested::Lost);
         };
@@ -167,6 +177,13 @@ impl DeliveryService {
         head: &str,
         rounds: i64,
     ) -> Result<Requested, DeliveryError> {
+        if crate::service::settings::effective_or_defaults(&*self.store, Some(task.project_id))
+            .await
+            .review_request_as()
+            == "none"
+        {
+            return Ok(Requested::Lost);
+        }
         let (Some(number), Some(repo)) = (pr.number, RepoRef::parse(&pr.repo)) else {
             return Ok(Requested::Lost);
         };
@@ -204,6 +221,9 @@ impl DeliveryService {
         let settings =
             crate::service::settings::effective_or_defaults(&*self.store, Some(task.project_id))
                 .await;
+        if settings.review_request_as() == "none" {
+            return Requested::Lost;
+        }
         let (poster, fallback) = if settings.review_request_as() == "pat" {
             match client.pat_source(repo).await {
                 Ok(Some(_)) => (Poster::Pat, None),
@@ -372,6 +392,9 @@ impl DeliveryService {
         let settings =
             crate::service::settings::effective_or_defaults(&*self.store, Some(task.project_id))
                 .await;
+        if settings.review_request_as() == "none" {
+            return Ok(false);
+        }
         let message = settings.review_request_message();
         let at = super::auto_complete::place(pr);
         let why = match ignored_at {

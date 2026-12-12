@@ -707,7 +707,12 @@ impl AutonomyService {
                 continue;
             }
             let pr = self.store.task_pr(task.id).await?;
-            if let Some(hold) = rules::task_hold(pr.as_ref(), eff.review_max_rounds()) {
+            let review_cap = if eff.review_request_as() == "none" {
+                0
+            } else {
+                eff.review_max_rounds()
+            };
+            if let Some(hold) = rules::task_hold(pr.as_ref(), review_cap) {
                 count_held(held, &hold, 1);
                 continue;
             }

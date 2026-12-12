@@ -1680,9 +1680,10 @@ fn github_app_need(state: &AppState, now: OffsetDateTime) -> Option<NeedCard> {
 
 /// "Review cap reached" cards: open tasks whose open PR has as many review rounds as its
 /// project's `review.max_rounds`, or more. Derived on each read, so a card shows once per PR
-/// and goes away when the cap is raised above the count, the PR closes or merges, or the
-/// task ends. Oldest first. Then "Review round needed" cards: open PRs under the cap whose
-/// head needs a round Axle could not request (no write token), until Codex reviews it.
+/// and goes away when the cap is raised above the count, requests are turned off, the PR
+/// closes or merges, or the task ends. Oldest first. Then "Review round needed" cards: open
+/// PRs under the cap whose head needs a round Axle could not request (no write token), until
+/// Codex reviews it. Neither card is shown when `review.request_as = none`.
 async fn review_cap_needs(
     state: &AppState,
     labels: &mut Labels<'_>,
@@ -1724,7 +1725,11 @@ async fn review_cap_needs(
         let Some(task) = live.get(&pr.task_id).cloned() else {
             continue;
         };
-        let cap = all.get(Some(task.project_id)).review_max_rounds();
+        let effective = all.get(Some(task.project_id));
+        if effective.review_request_as() == "none" {
+            continue;
+        }
+        let cap = effective.review_max_rounds();
         let at = pr.checked_at.unwrap_or(task.updated_at);
         if pr.review_rounds >= cap {
             capped.push((task, pr, cap, at));

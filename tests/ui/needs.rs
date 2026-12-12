@@ -73,6 +73,113 @@ async fn conflict_of(app: &App, task: &Task, n: i64, conflicting: bool, sha: &st
         .unwrap();
 }
 
+#[tokio::test]
+async fn review_cap_and_round_cards_are_hidden_when_requests_are_off() {
+    use axle::domain::{PrState, ReviewState};
+    use axle::store::{PrSnapshot, ReviewMark, ReviewMarkWrite, ReviewWrite};
+
+    let app = app().await;
+    let cookie = app.login().await;
+    let agent = app.agent(WEB_APP, "mac", "claude-code").await;
+    let project = agent.agent.project_id.unwrap();
+    let capped = claimed_with(&app, &agent, "Capped review", 12).await;
+    let wanted = claimed_with(&app, &agent, "Requested review", 13).await;
+    for (task, number, head, rounds) in [(&capped, 12, "aa1", 5), (&wanted, 13, "bb2", 1)] {
+        app.state
+            .store
+            .update_pr_snapshot(
+                &PrSnapshot {
+                    repo: "acme/web-app".into(),
+                    number,
+                    state: PrState::Open,
+                    title: task.title.clone(),
+                    head_ref: "feat/review".into(),
+                    head_sha: head.into(),
+                    base_ref: "main".into(),
+                    default_branch: Some("main".into()),
+                    merged_at: None,
+                    merge_commit_sha: None,
+                    mergeable: Some("clean".into()),
+                },
+                app.clock.now(),
+            )
+            .await
+            .unwrap();
+        app.state
+            .store
+            .record_review(&ReviewWrite {
+                task: task.id,
+                number,
+                review_state: ReviewState::Commented,
+                comment_cursor: 0,
+                review_cursor: 0,
+                rounds: Some(rounds),
+                repo: "acme/web-app".into(),
+                codex_commits: Vec::new(),
+                findings: Vec::new(),
+                settled: Vec::new(),
+                note: None,
+                now: app.clock.now(),
+            })
+            .await
+            .unwrap();
+    }
+    assert!(
+        app.state
+            .store
+            .mark_review(&ReviewMarkWrite {
+                task: wanted.id,
+                number: 13,
+                mark: ReviewMark::Wanted { head: "bb2".into() },
+                note: None,
+            })
+            .await
+            .unwrap()
+    );
+    setting(
+        &app,
+        SettingScope::Project(project),
+        "review.request_as",
+        serde_json::json!("none"),
+    )
+    .await;
+
+    let board = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(
+        select_texts(&board, "#needs-you .need-card[data-need=review-cap]").is_empty(),
+        "{}",
+        board.body
+    );
+    assert!(
+        select_texts(&board, "#needs-you .need-card[data-need=review-round]").is_empty(),
+        "{}",
+        board.body
+    );
+
+    setting(
+        &app,
+        SettingScope::Project(project),
+        "review.request_as",
+        serde_json::json!("app"),
+    )
+    .await;
+    let board = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(
+            &board,
+            "#needs-you .need-card[data-need=review-cap] .card-title"
+        ),
+        ["Capped review"]
+    );
+    assert_eq!(
+        select_texts(
+            &board,
+            "#needs-you .need-card[data-need=review-round] .card-title"
+        ),
+        ["Requested review"]
+    );
+}
+
 /// A note like the ones the GitHub source writes into a task's thread for its agent.
 async fn axle_note(app: &App, task: &Task, subject: &str) {
     let note = Message {

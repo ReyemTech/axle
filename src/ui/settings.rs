@@ -134,6 +134,8 @@ pub struct SettingRow {
     pub more_link: (&'static str, &'static str),
     /// Stored and shown, not acted on yet.
     pub later: bool,
+    /// A dependent setting is disabled because review requests are off.
+    pub disabled_reason: Option<&'static str>,
     /// The effective value in words.
     pub value: String,
     /// Where it comes from, in words.
@@ -295,7 +297,13 @@ impl RowContext {
     fn view(&self, key: &str, token: &str, oob: bool) -> Option<SettingRowView> {
         let e = self.effective.entries.iter().find(|e| e.spec.key == key)?;
         Some(SettingRowView {
-            r: row(e, self.scope, &self.all, &self.overridden_in),
+            r: row(
+                e,
+                self.scope,
+                &self.all,
+                &self.overridden_in,
+                self.effective.review_request_as() == "none",
+            ),
             token: token.to_string(),
             oob,
             scope: self.scope.db_key(),
@@ -728,9 +736,16 @@ fn row(
     scope: SettingScope,
     all: &[Project],
     overridden_in: &HashMap<String, Vec<(String, String)>>,
+    review_requests_off: bool,
 ) -> SettingRow {
     let on_project = matches!(scope, SettingScope::Project(_));
     let editable = !on_project || e.spec.per_project;
+    let disabled_reason = (review_requests_off
+        && matches!(
+            e.spec.key,
+            "review.request_message" | "review.reviewer_login" | "review.max_rounds"
+        ))
+    .then_some("Off because Post review requests is None");
     let source = match (e.source, on_project) {
         (_, true) if !e.spec.per_project => "Set in your defaults only".to_string(),
         (Source::Project, _) => "Overridden for this project".to_string(),
@@ -753,6 +768,7 @@ fn row(
         tip: tip_of(e.spec.key),
         more_link: more_link_of(e.spec.key),
         later: !e.spec.enforced,
+        disabled_reason,
         value: value_text(e, all),
         source,
         source_kind: e.source.as_str(),
