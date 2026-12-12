@@ -560,8 +560,8 @@ impl Observer {
     /// that merged the branch it merged into into the default branch (`Forge::merged_from`,
     /// for a parent the engine never observed, or one squashed or rebased).
     ///
-    /// At most `MAX_LANDING_CHECKS` PRs per item, each read again only once its last check is
-    /// `LANDING_RECHECK` old, never once it shows the PR landed, and never for a PR merged
+    /// At most `MAX_LANDING_CHECKS` PRs per item, the least recently checked first (never
+    /// checked before any), each read again only once its last check is `LANDING_RECHECK` old, never once it shows the PR landed, and never for a PR merged
     /// more than `LANDING_MAX_AGE` ago. A failed read is logged and recorded on that PR's
     /// view as its error class (the rule then skips with "couldn't verify landing"); the
     /// other PRs carry on. A PR observed in this item (`snaps`) is updated in place; any
@@ -574,7 +574,6 @@ impl Observer {
         stored: &[StoredSnapshot],
     ) -> Vec<PrSnapshot> {
         let mut out: Vec<PrSnapshot> = Vec::new();
-        let mut checks = 0usize;
         let mut seen: HashSet<i64> = HashSet::new();
         let now = self.clock.now();
         let candidates: Vec<PrSnapshot> = snaps
@@ -601,13 +600,16 @@ impl Observer {
                 e.class()
             ));
         };
+        // Every PR due a check, then the least recently checked first (never checked before
+        // any), so PRs that keep failing cannot hold the allowance from the rest.
+        let mut due = Vec::new();
         for f in linked {
             let Some(n) = f.pr.number else { continue };
             if !seen.insert(n) {
                 continue;
             }
             let in_item = snaps.iter().position(|s| s.change.number == n);
-            let mut snap = match in_item {
+            let snap = match in_item {
                 Some(i) => snaps[i].clone(),
                 None => match stored
                     .iter()
@@ -634,16 +636,14 @@ impl Observer {
             {
                 continue;
             }
-            if snap
-                .current_landing()
-                .is_some_and(|v| now - v.read_at < LANDING_RECHECK)
-            {
+            let last = snap.current_landing().map(|v| v.read_at);
+            if last.is_some_and(|at| now - at < LANDING_RECHECK) {
                 continue;
             }
-            if checks >= MAX_LANDING_CHECKS {
-                continue;
-            }
-            checks += 1;
+            due.push((last, n, in_item, snap, commit, default));
+        }
+        due.sort_by_key(|(last, ..)| *last);
+        for (_, n, in_item, mut snap, commit, default) in due.into_iter().take(MAX_LANDING_CHECKS) {
             let mut view = LandingView {
                 read_at: now,
                 commit: commit.clone(),

@@ -1607,3 +1607,83 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(
+    landing_checks_go_to_the_least_recently_checked_prs_first,
+    |store: Arc<dyn Store>| async move {
+        // 15 merged PRs need a landing check, more than the 10 an item may read, and every
+        // check keeps failing. The 5 left out of the first pass must be checked on the next.
+        let numbers: Vec<i64> = (1..=15).collect();
+        linked_task(
+            &store,
+            vec![DeliveryStage::InPr, DeliveryStage::Merged],
+            &numbers,
+        )
+        .await;
+        let f = fx(store.clone());
+        let at = T0 - Duration::minutes(5);
+        for n in 1..=15 {
+            f.forge.ones.lock().unwrap().insert(
+                n,
+                merged_into(
+                    n,
+                    &format!("feat/{n}"),
+                    &format!("feat/base-{n}"),
+                    &format!("c{n}"),
+                    at,
+                ),
+            );
+            f.forge.landing.lock().unwrap().insert(
+                format!("c{n}"),
+                Err(ObserveError::Transient("compare reset".into())),
+            );
+        }
+        let asked = |range: std::ops::Range<usize>| {
+            let mut a = f.forge.landing_asked.lock().unwrap()[range].to_vec();
+            a.sort();
+            a
+        };
+
+        enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        let first = asked(0..10);
+        assert_eq!(first.len(), 10);
+        let mut left: Vec<String> = (1..=15)
+            .map(|n| format!("c{n}"))
+            .filter(|c| !first.contains(c))
+            .collect();
+        left.sort();
+        assert_eq!(left.len(), 5);
+
+        // The next reconcile: every earlier check has expired, yet the 5 never checked go
+        // first; the rest of the allowance goes to the failures checked longest ago.
+        f.clock.advance(Duration::minutes(10));
+        enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+            .await
+            .unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        assert_eq!(f.forge.landing_asked.lock().unwrap().len(), 20);
+        assert_eq!(asked(10..15), left);
+        for c in &left {
+            let n: i64 = c[1..].parse().unwrap();
+            let v = stored_landing(&store, n).await.expect("checked");
+            assert_eq!(v.read_at, f.clock_now());
+            assert_eq!(v.error.as_deref(), Some("transient"));
+        }
+
+        // And the pass after: the 5 the second pass left out come before the 10 it read.
+        let second_rest = asked(15..20);
+        f.clock.advance(Duration::minutes(10));
+        enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+            .await
+            .unwrap();
+        assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+        let mut third_first: Vec<String> = first
+            .iter()
+            .filter(|c| !second_rest.contains(c))
+            .cloned()
+            .collect();
+        third_first.sort();
+        assert_eq!(asked(20..25), third_first);
+    }
+);
