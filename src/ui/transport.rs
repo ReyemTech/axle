@@ -415,6 +415,13 @@ fn current_page(headers: &HeaderMap) -> (CounterPage, Option<String>) {
         .map_or(url, |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
     let path = path.split('#').next().unwrap_or_default();
     let (page, query) = path.split_once('?').unwrap_or((path, ""));
+    // Behind a proxy that mounts the UI under a prefix (`/axle/ui/needs`), the page is what
+    // follows it.
+    let page = match page.find("/ui/") {
+        Some(i) => &page[i..],
+        None if page.ends_with("/ui") => "/ui",
+        None => page,
+    };
     let page = match page.trim_end_matches('/') {
         "/ui" => CounterPage::Home,
         "/ui/needs" => CounterPage::Needs,
@@ -430,16 +437,20 @@ fn current_page(headers: &HeaderMap) -> (CounterPage, Option<String>) {
 }
 
 /// The project key a page is scoped to, resolved from the snapshot's projects (no store
-/// read): the URL's `?project=` (an id or a key; blank is All projects), else the remembered
-/// scope. `None`: All projects.
+/// read): the URL's `?project=` (an id or a key; blank is All projects; an unknown one matches
+/// no project), else the remembered scope. `None`: All projects.
 fn scope_key(snap: &Snapshot, url: Option<&str>, remembered: Option<ProjectId>) -> Option<String> {
     let projects = &snap.pulse.projects;
     match url.map(str::trim) {
         Some("") => None,
-        Some(raw) => projects
-            .iter()
-            .find(|p| p.key == raw || p.id.to_string() == raw)
-            .map(|p| p.key.clone()),
+        // A project no longer known keeps a scope of its own (only the cards about no
+        // project), never All projects.
+        Some(raw) => Some(
+            projects
+                .iter()
+                .find(|p| p.key == raw || p.id.to_string() == raw)
+                .map_or_else(|| raw.to_string(), |p| p.key.clone()),
+        ),
         None => remembered
             .and_then(|id| projects.iter().find(|p| p.id == id))
             .map(|p| p.key.clone()),

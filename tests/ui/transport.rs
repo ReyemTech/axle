@@ -720,6 +720,12 @@ async fn the_counters_follow_the_page_and_its_scope() {
     }
     let c = counters_from(&app, &cookie, "/ui/needs").await;
     assert_eq!(oob(&c, "needs-count-blocked").as_deref(), Some("3"));
+    // Behind a prefix too; and a project no longer known is not All projects.
+    let c = counters_from(&app, &cookie, "/axle/ui/needs").await;
+    assert_eq!(oob(&c, "needs-count-blocked").as_deref(), Some("3"));
+    let c = counters_from(&app, &cookie, "/ui/needs?project=gone").await;
+    assert!(oob(&c, "needs-count-blocked").is_none(), "{}", c.body);
+    assert_eq!(oob(&c, "needs-count-snoozed").as_deref(), Some("0"));
     // The board: the strip's count (every project, as the strip shows it).
     let c = counters_from(&app, &cookie, &format!("/ui/board?project={pid}")).await;
     assert_eq!(oob(&c, "needs-strip-count").as_deref(), Some("3"));
