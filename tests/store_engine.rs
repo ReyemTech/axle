@@ -787,6 +787,49 @@ store_matrix!(
     }
 );
 
+store_matrix!(engine_marks_update_their_detail_in_place, |store: Arc<
+    dyn Store,
+>| async move {
+    let k = key(7);
+    let d1 = serde_json::json!({"failing": ["test"]});
+    let d2 = serde_json::json!({"failing": ["test", "lint"]});
+    let mark = |head, detail, at| EngineMarkWrite {
+        key: &k,
+        head_sha: head,
+        rule: "ci_note",
+        detail,
+        now: at,
+    };
+    // No mark yet: nothing to update.
+    assert!(
+        !store
+            .update_engine_mark(&mark("aaa", &d2, T0))
+            .await
+            .unwrap()
+    );
+    assert!(store.put_engine_mark(&mark("aaa", &d1, T0)).await.unwrap());
+    let later = T0 + Duration::minutes(5);
+    assert!(
+        store
+            .update_engine_mark(&mark("aaa", &d2, later))
+            .await
+            .unwrap()
+    );
+    // The same detail again changes nothing.
+    assert!(
+        !store
+            .update_engine_mark(&mark("aaa", &d2, later))
+            .await
+            .unwrap()
+    );
+    let marks = store.engine_marks(&k).await.unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].detail, d2);
+    assert_eq!(marks[0].created_at, T0, "the mark keeps its creation time");
+    // Another PR's mark at the same head is untouched.
+    assert!(store.engine_marks(&key(8)).await.unwrap().is_empty());
+});
+
 fn diff<'a>(
     k: &'a PrKey,
     verdict: ShadowVerdict,

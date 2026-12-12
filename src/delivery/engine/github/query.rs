@@ -107,7 +107,9 @@ macro_rules! queue_fragment {
 pub const OPEN_PRS_QUEUE_QUERY: &str = concat!(
     "query($owner: String!, $name: String!, $first: Int!, $after: String) { ",
     "rateLimit { cost remaining resetAt } ",
-    "repository(owner: $owner, name: $name) { defaultBranchRef { name } ",
+    "repository(owner: $owner, name: $name) { defaultBranchRef { name ",
+    main_ref!(),
+    "} ",
     "pullRequests(states: OPEN, first: $first, after: $after, ",
     "orderBy: {field: CREATED_AT, direction: DESC}) { ",
     "pageInfo { hasNextPage endCursor } nodes { ...Cr ...Mq } } } } ",
@@ -120,7 +122,9 @@ pub const OPEN_PRS_QUEUE_QUERY: &str = concat!(
 pub const ONE_PR_QUEUE_QUERY: &str = concat!(
     "query($owner: String!, $name: String!, $n: Int!) { ",
     "rateLimit { cost remaining resetAt } ",
-    "repository(owner: $owner, name: $name) { defaultBranchRef { name } ",
+    "repository(owner: $owner, name: $name) { defaultBranchRef { name ",
+    main_ref!(),
+    "} ",
     "pullRequest(number: $n) { ...Cr ...Mq } } } ",
     fragment!(),
     " ",
@@ -539,7 +543,12 @@ mod tests {
 
     #[test]
     fn queries_read_the_default_branch_head_and_its_checks() {
-        for q in [OPEN_PRS_QUERY, ONE_PR_QUERY] {
+        for q in [
+            OPEN_PRS_QUERY,
+            ONE_PR_QUERY,
+            OPEN_PRS_QUEUE_QUERY,
+            ONE_PR_QUEUE_QUERY,
+        ] {
             assert!(q.contains(
                 "defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { state "
             ));

@@ -10,7 +10,9 @@
 
 use serde_json::json;
 
-use super::{Action, ActionKind, Decision, MAX_FAILING_NAMES, RuleId, pr_label, short};
+use super::{
+    Action, ActionKind, Decision, MAX_FAILING_NAMES, RuleId, fingerprint, pr_label, short,
+};
 use crate::delivery::engine::model::{CheckRollup, CheckState, PrSnapshot};
 use crate::store::EngineMark;
 
@@ -33,6 +35,63 @@ pub fn held_on<'a>(marks: &'a [EngineMark], head: &str) -> Option<&'a EngineMark
 
 fn mark_str<'a>(m: &'a EngineMark, field: &str) -> Option<&'a str> {
     m.detail.get(field).and_then(|v| v.as_str())
+}
+
+/// The check names a hold mark holds.
+fn held_names(m: &EngineMark) -> Vec<&str> {
+    m.detail
+        .get(FAILING)
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default()
+}
+
+/// On a held head, failures the hold does not cover yet that fail on main too (a rerun
+/// added them) join the hold, so main counts as fixed only once they pass there as well.
+/// `None`: nothing new to add.
+fn extend_hold(
+    s: &PrSnapshot,
+    m: &EngineMark,
+    failing: &[String],
+    red_on_main: &[&str],
+) -> Option<Decision> {
+    let held = held_names(m);
+    let added: Vec<&str> = failing
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !held.contains(f) && red_on_main.contains(f))
+        .collect();
+    if added.is_empty() {
+        return None;
+    }
+    let merged: Vec<String> = held
+        .iter()
+        .chain(added.iter())
+        .map(|n| n.to_string())
+        .collect();
+    let branch = mark_str(m, BRANCH).unwrap_or_default();
+    let held_main = mark_str(m, MAIN_RED).unwrap_or_default();
+    let head = &s.change.head_sha;
+    let shown: Vec<&str> = added.iter().copied().take(MAX_FAILING_NAMES).collect();
+    Some(Decision::Act(Action {
+        rule: RuleId::CI_NOTE,
+        idempotency_key: format!(
+            "ci_note:main_red:{}@{head}:main:{held_main}:holds:{}",
+            pr_label(s),
+            fingerprint(merged.iter().map(String::as_str))
+        ),
+        reason: format!(
+            "held: main is red; {} also fails there now, added to the hold (held since {} at {})",
+            shown.join(", "),
+            branch,
+            short(held_main)
+        ),
+        kind: ActionKind::HoldCiMainRed {
+            branch: branch.to_string(),
+            main_sha: held_main.to_string(),
+            failing: merged,
+        },
+    }))
 }
 
 /// The hold mark's detail for a hold on main head `main_sha` of `branch`.
@@ -70,6 +129,9 @@ pub fn decide(s: &PrSnapshot, marks: &[EngineMark], parent: Option<i64>) -> Opti
     if main.is_red() && all_main {
         let names = failing.join(", ");
         if let Some(m) = held {
+            if let Some(d) = extend_hold(s, m, &all_failing, &red_on_main) {
+                return Some(d);
+            }
             return Some(Decision::satisfied(
                 RuleId::CI_NOTE,
                 format!(
@@ -98,18 +160,16 @@ pub fn decide(s: &PrSnapshot, marks: &[EngineMark], parent: Option<i64>) -> Opti
     }
     let m = held?;
     let held_main = mark_str(m, MAIN_RED).unwrap_or_default();
-    let held_names: Vec<&str> = m
-        .detail
-        .get(FAILING)
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-        .unwrap_or_default();
+    let held_names = held_names(m);
     if main.is_red() {
         // Main is still red, but the PR now fails a check main settled without failing:
         // its own failure. A check main has not reported, or is still running, is no
         // evidence either way, so the hold stays.
         if all_failing.iter().any(|f| main.settled_ok(f)) {
             return None;
+        }
+        if let Some(d) = extend_hold(s, m, &all_failing, &red_on_main) {
+            return Some(d);
         }
         return Some(Decision::satisfied(
             RuleId::CI_NOTE,
@@ -518,6 +578,75 @@ mod tests {
         // Only shared or still-running failures: held.
         let s = pr(&["test"], Some(pending));
         assert!(matches!(decide(&s, &marks), Some(Decision::Skip { .. })));
+    }
+
+    #[test]
+    fn newly_shared_failures_join_an_existing_hold() {
+        // `test` is held; a rerun on the same head also fails `lint`, which main fails too.
+        let both = |sha: &str, test: CheckState, lint: CheckState, rollup| {
+            main_at(
+                sha,
+                rollup,
+                vec![check("test", test, false), check("lint", lint, false)],
+            )
+        };
+        let red = both(
+            "mmmmmmmm2",
+            CheckState::Failing,
+            CheckState::Failing,
+            CheckRollup::Failing,
+        );
+        let s = pr(&["test", "lint"], Some(red));
+        let marks = [hold_mark(&s, HEAD, "mmmmmmmm1")];
+        let Some(Decision::Act(a)) = decide(&s, &marks) else {
+            panic!("expected the hold to grow")
+        };
+        assert_eq!(
+            a.kind,
+            ActionKind::HoldCiMainRed {
+                branch: "main".into(),
+                main_sha: "mmmmmmmm1".into(),
+                failing: vec!["test".into(), "lint".into()],
+            },
+            "keeps the original main head, adds `lint`"
+        );
+        assert!(
+            a.reason.contains("lint also fails there now"),
+            "{}",
+            a.reason
+        );
+        // Once grown, the same reads add nothing.
+        let grown = [EngineMark {
+            detail: mark_detail("main", "mmmmmmmm1", &["test".into(), "lint".into()]),
+            ..hold_mark(&s, HEAD, "mmmmmmmm1")
+        }];
+        assert!(matches!(
+            decide(&s, &grown),
+            Some(Decision::Satisfied { .. })
+        ));
+        // Main passes `test` but `lint` still runs: not fixed while `lint` is held.
+        let half = both(
+            "mmmmmmmm3",
+            CheckState::Passing,
+            CheckState::Pending,
+            CheckRollup::Pending,
+        );
+        let d = decide(&pr(&["test", "lint"], Some(half)), &grown).unwrap();
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        // Both pass: the nudge.
+        let fixed = both(
+            "mmmmmmmm3",
+            CheckState::Passing,
+            CheckState::Passing,
+            CheckRollup::Passing,
+        );
+        assert!(matches!(
+            decide(&pr(&["test", "lint"], Some(fixed)), &grown),
+            Some(Decision::Act(Action {
+                kind: ActionKind::NoteMainFixed { .. },
+                ..
+            }))
+        ));
     }
 
     #[test]

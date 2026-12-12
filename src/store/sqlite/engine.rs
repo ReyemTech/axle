@@ -684,6 +684,30 @@ impl SqliteStore {
         Ok(n == 1)
     }
 
+    pub(super) async fn update_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let detail = m.detail.to_string();
+        let mut tx = self.db.write().await?;
+        let n = sqlx::query(
+            "UPDATE engine_marks SET detail = ?1
+              WHERE scope_id = ?2 AND forge = ?3 AND host = ?4 AND repo_path = ?5
+                AND number = ?6 AND head_sha = ?7 AND rule = ?8 AND detail <> ?1",
+        )
+        .bind(&detail)
+        .bind(in_scope)
+        .bind(&m.key.forge)
+        .bind(&m.key.host)
+        .bind(&m.key.repo_path)
+        .bind(m.key.number)
+        .bind(m.head_sha)
+        .bind(m.rule)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
     pub(super) async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>> {
         let in_scope = self.db.scope();
         let rows = sqlx::query(

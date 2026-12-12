@@ -139,7 +139,9 @@ impl DeliveryService {
     /// Holds a CI failure that main also has ("main is red"): no note and no wake, only the
     /// hold mark on the PR's head (`main_red::MAIN_RED`), which the "main is fixed" nudge
     /// reads once main is green. The mark is one guarded insert per PR head, so a retry or a
-    /// second caller finds it there and writes nothing.
+    /// second caller finds it there and writes nothing. When the head is held already, the
+    /// mark's detail is replaced by this one (a hold extended by newly shared failures);
+    /// the same detail again writes nothing.
     pub async fn engine_hold_main_red(
         &self,
         key: &crate::store::PrKey,
@@ -150,19 +152,24 @@ impl DeliveryService {
     ) -> Result<Effect, DeliveryError> {
         use crate::delivery::engine::decide::main_red;
         let detail = main_red::mark_detail(branch, main_sha, failing);
-        let written = self
-            .store
-            .put_engine_mark(&crate::store::EngineMarkWrite {
-                key,
-                head_sha: head,
-                rule: main_red::MARK_RULE,
-                detail: &detail,
-                now: self.clock.now(),
-            })
-            .await?;
+        let mark = crate::store::EngineMarkWrite {
+            key,
+            head_sha: head,
+            rule: main_red::MARK_RULE,
+            detail: &detail,
+            now: self.clock.now(),
+        };
         let short = &main_sha[..main_sha.len().min(7)];
-        Ok(if written {
-            Effect::Done(format!("held: main is red ({branch} at {short})"))
+        if self.store.put_engine_mark(&mark).await? {
+            return Ok(Effect::Done(format!(
+                "held: main is red ({branch} at {short})"
+            )));
+        }
+        Ok(if self.store.update_engine_mark(&mark).await? {
+            Effect::Done(format!(
+                "hold extended: main is red ({branch} at {short}); holds {} check(s)",
+                failing.len()
+            ))
         } else {
             Effect::Already("the head is already held for a red main".into())
         })

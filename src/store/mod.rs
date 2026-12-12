@@ -1887,6 +1887,9 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<EngineAction>>;
     /// Stores a mark; `false` when (PR, head, rule) has one already (it is kept).
     async fn put_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool>;
+    /// Replaces the detail of the (PR, head, rule) mark, keeping its `created_at`; `false`
+    /// when there is no such mark or it already holds that detail.
+    async fn update_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool>;
     /// Every mark of the PR, oldest first.
     async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>>;
     /// Claims `c.send_key` in one guarded write (see `SendClaim`): a new key, a failed one
