@@ -740,7 +740,10 @@ pub(crate) mod tests {
                 service: "codex",
                 round: 2,
             },
-            ActionKind::NoteReviewWanted { round: 2 },
+            ActionKind::NoteReviewWanted {
+                round: 2,
+                ignored_at: None,
+            },
             ActionKind::NoteReviewCap { rounds: 3, max: 3 },
             ActionKind::RetargetPr {
                 parent: 5,
