@@ -1113,3 +1113,107 @@ mod github_credentials {
         no_secret(&r, &[READ_TOKEN]);
     }
 }
+
+#[tokio::test]
+async fn a_token_stored_for_another_host_is_listed_apart_and_not_counted() {
+    use axle::clock::Clock;
+    use axle::store::{CredentialPurpose, ForgeCredentialKind, NewForgeCredential};
+    let stub = crate::github_stub::GithubStub::start().await;
+    let url = stub.url.clone();
+    let app = app_with(move |c| {
+        *c = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some(SECRET.into()),
+            "AXL_GITHUB_API_URL" => Some(url.clone()),
+            "AXL_SECRET_KEY" => Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=".into()),
+            "AXL_GITHUB_MERGE_TOKEN" => Some("ghp_envMergeSecretLMNO".into()),
+            _ => None,
+        })
+        .unwrap();
+    })
+    .await;
+    // A write token stored while the server talked to another GitHub.
+    let old = app
+        .state
+        .store
+        .put_forge_credential(&NewForgeCredential {
+            forge: "github",
+            host: "ghe.example.com",
+            kind: ForgeCredentialKind::Pat,
+            purpose: CredentialPurpose::Merge,
+            sealed: "sealed-elsewhere",
+            key_id: "k1",
+            last4: Some("OLD4"),
+            account_login: Some("mario-ghe"),
+            permissions: None,
+            expires_at: None,
+            created_by: "owner",
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    axle::service::settings::set(
+        &*app.state.store,
+        app.clock.now(),
+        SettingScope::User,
+        "review.request_as",
+        &json!("pat"),
+    )
+    .await
+    .unwrap();
+    let cookie = app.login().await;
+    let page = app.get("/ui/settings", Some(&cookie)).await;
+    // The current list has only the env merge token, and it is in use.
+    assert_eq!(
+        select_texts(
+            &page,
+            "#github-credentials .cred-list:not(.cred-others) .cred-last4"
+        ),
+        ["LMNO"]
+    );
+    let uses = select_texts(
+        &page,
+        "#github-credentials li[id=github-env-merge] .cred-uses li",
+    );
+    assert!(uses[0].starts_with("Writing and merging"), "{uses:?}");
+    // The other host's token is apart, names its host, and can be removed.
+    assert_eq!(
+        select_texts(&page, "#github-credentials-other"),
+        ["Other hosts (not used)"]
+    );
+    let other = format!(
+        "#github-credentials .cred-others li[id=github-cred-{}]",
+        old.id
+    );
+    assert_eq!(
+        select_texts(&page, &format!("{other} .cred-last4")),
+        ["OLD4"]
+    );
+    assert!(select_texts(&page, &format!("{other} .cred-origin"))[0].contains("ghe.example.com"));
+    assert_eq!(
+        page.attrs(&format!("{other} dialog form"), "action"),
+        [format!("/ui/settings/github/credentials/{}/remove", old.id)]
+    );
+    // The env merge token, not the other host's token, serves review requests: no warning.
+    assert!(
+        select_texts(&page, "#github-credentials .notice").is_empty(),
+        "the env merge token still serves review requests"
+    );
+    let csrf = csrf_for(&app, &cookie).await;
+    let r = app
+        .post_form(
+            &format!("/ui/settings/github/credentials/{}/remove", old.id),
+            Some(&cookie),
+            &form(&csrf, &[]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(
+        app.state
+            .store
+            .list_forge_credentials()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

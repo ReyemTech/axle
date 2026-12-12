@@ -24,6 +24,7 @@ use super::SessionCtx;
 use super::task_page::Stamp;
 use super::views::{UiError, UiResult};
 use crate::delivery::github::credentials::TokenPurpose;
+use crate::delivery::github::resolver::FORGE;
 use crate::delivery::github::verify::RepoCheck;
 use crate::http::AppState;
 use crate::http::forge_admin::{checker, restart_needed};
@@ -132,6 +133,10 @@ pub struct CheckResult {
 pub struct GithubCredentialsView {
     pub anchor: &'static str,
     pub rows: Vec<CredentialRow>,
+    /// Credentials stored for another forge or host, which this server does not use.
+    pub others: Vec<CredentialRow>,
+    /// This server's GitHub host (`AXL_GITHUB_API_URL`).
+    pub host: String,
     /// The session's CSRF token.
     pub token: String,
     /// Whether a token can be stored (`AXL_SECRET_KEY` is set).
@@ -216,10 +221,16 @@ pub async fn load(
 ) -> UiResult<GithubCredentialsView> {
     let svc = service(state);
     let now = state.clock.now();
-    let stored = svc
+    let listed = svc
         .list()
         .await
         .map_err(|e| UiError::Internal(format!("github credentials: {}", error_class(&e))))?;
+    // The resolver reads only its own forge and host (`AXL_GITHUB_API_URL`): a credential
+    // stored for another host serves nothing, so it never counts as current.
+    let host = svc.resolver().host().to_string();
+    let (stored, elsewhere): (Vec<ForgeCredentialInfo>, Vec<ForgeCredentialInfo>) = listed
+        .into_iter()
+        .partition(|c| c.forge == FORGE && c.host == host);
     let env = state.credentials.as_ref().map(|r| r.env_tokens().clone());
     let env_read = env.as_ref().and_then(|e| e.read.clone());
     let env_merge = env.as_ref().and_then(|e| e.merge.clone());
@@ -387,6 +398,45 @@ pub async fn load(
         });
     }
 
+    // Credentials stored for another forge or host: listed apart, removable, never used.
+    let others = elsewhere
+        .iter()
+        .map(|c| {
+            let title = purpose_title(c.purpose);
+            let last4 = c.last4.clone();
+            let label = match &last4 {
+                Some(l) => format!("the {} for {} ending {l}", title.to_lowercase(), c.host),
+                None => format!("the {} for {}", title.to_lowercase(), c.host),
+            };
+            CredentialRow {
+                anchor: format!("github-cred-{}", c.id),
+                title,
+                origin: format!(
+                    "Stored for {} ({}), not this server's GitHub ({host}).",
+                    c.host, c.forge
+                ),
+                env: false,
+                login: c.account_login.clone().unwrap_or_else(|| "unknown".into()),
+                last4,
+                expires: c.expires_at.map(|t| Stamp::new(now, t)),
+                checked: None,
+                repos: Vec::new(),
+                uses: vec![format!(
+                    "Not used: this server talks to {host} (AXL_GITHUB_API_URL)"
+                )],
+                status: None,
+                removal: (c.kind == ForgeCredentialKind::Pat).then(|| Removal {
+                    id: c.id.to_string(),
+                    title: format!("Remove {label}?"),
+                    consequence: format!(
+                        "Nothing changes on {host}: Axle does not use it. Its sealed value is \
+                         wiped."
+                    ),
+                }),
+            }
+        })
+        .collect();
+
     let can_store = state
         .credentials
         .as_ref()
@@ -394,6 +444,8 @@ pub async fn load(
     Ok(GithubCredentialsView {
         anchor: ANCHOR,
         rows,
+        others,
+        host,
         token: csrf.to_string(),
         can_store,
         result,

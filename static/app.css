@@ -1412,6 +1412,7 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 
 /* ---------------------------------------------------------------- settings: GitHub credentials */
 .cred { align-items: flex-start; }
+.cred-group-title { margin: 16px 0 4px; font-size: 14px; font-weight: 600; }
 .cred-facts { display: grid; gap: 2px; margin: 4px 0 0; font-size: 12.5px; }
 .cred-facts > div { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; }
 .cred-facts dt { min-width: 8em; color: var(--muted); font-weight: 600; }
