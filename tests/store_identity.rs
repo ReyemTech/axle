@@ -457,3 +457,75 @@ store_matrix!(
         assert_eq!(store.list_sessions(Some(project)).await.unwrap().len(), 5);
     }
 );
+
+// `list_live_sessions(since)` is `list_sessions(None)` filtered to `last_heartbeat_at >=
+// since`, in the same order, with hidden sessions left out as before.
+store_matrix!(list_live_sessions_is_the_heartbeat_filter, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = TestClock::new(datetime!(2026-11-27 8:00 UTC));
+    let token = common::token(&*store).await;
+    // One session left at 8:00 and hidden by the prune, the others heard from later.
+    let hidden = IdentityService::resolve(
+        &*store,
+        &clock,
+        input(token, Some("h/o/a"), SessionId::new()),
+    )
+    .await
+    .unwrap();
+    clock.advance(time::Duration::hours(1));
+    let mut ids = Vec::new();
+    for key in [Some("h/o/a"), Some("h/o/b"), None, Some("h/o/a")] {
+        let r = IdentityService::resolve(&*store, &clock, input(token, key, SessionId::new()))
+            .await
+            .unwrap();
+        ids.push(r.session.id);
+    }
+    store
+        .touch_heartbeat(ids[1], datetime!(2026-11-27 9:30 UTC))
+        .await
+        .unwrap();
+    store
+        .touch_heartbeat(ids[2], datetime!(2026-11-27 10:00 UTC))
+        .await
+        .unwrap();
+    let pruned = store
+        .prune_idle_sessions(
+            datetime!(2026-11-27 8:30 UTC),
+            datetime!(2026-11-20 0:00 UTC),
+            datetime!(2026-11-27 10:00 UTC),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pruned.hidden, 1);
+
+    let all = store.list_sessions(None).await.unwrap();
+    assert!(!all.iter().any(|(_, s)| s.id == hidden.session.id));
+    for since in [
+        datetime!(2026-11-27 7:00 UTC),
+        datetime!(2026-11-27 9:00 UTC),
+        datetime!(2026-11-27 9:15 UTC),
+        datetime!(2026-11-27 9:30 UTC),
+        datetime!(2026-11-27 10:00 UTC),
+        datetime!(2026-11-27 10:01 UTC),
+    ] {
+        let want: Vec<_> = all
+            .iter()
+            .filter(|(_, s)| s.last_heartbeat_at >= since)
+            .cloned()
+            .collect();
+        assert_eq!(
+            store.list_live_sessions(since).await.unwrap(),
+            want,
+            "since {since}"
+        );
+    }
+    assert_eq!(
+        store
+            .list_live_sessions(datetime!(2026-11-27 9:15 UTC))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+});

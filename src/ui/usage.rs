@@ -783,37 +783,35 @@ pub async fn usage_page(
     };
 
     let hourly = range == Range::Today;
-    let (total, mut rows, time) = if matches {
-        let total = state
-            .usage
-            .summary(&filter, UsageGroup::Total)
-            .await?
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        let rows = state.usage.summary(&filter, group).await?;
+    // The heatmap ignores the range: the last 53 weeks, through today, with the other filters.
+    // Each day is the whole UTC day, as the From/To range its cell links to counts it.
+    let (heat_first, _) = heat_days(now.date());
+    // The four sums are independent reads, so they run at once.
+    let (total, mut rows, time, heat_rows) = if matches {
         let over = if hourly {
             UsageGroup::Hour
         } else {
             UsageGroup::Day
         };
-        let time = state.usage.summary(&filter, over).await?;
-        (total, rows, time)
-    } else {
-        (UsageRow::default(), Vec::new(), Vec::new())
-    };
-    // The heatmap ignores the range: the last 53 weeks, through today, with the other filters.
-    // Each day is the whole UTC day, as the From/To range its cell links to counts it.
-    let (heat_first, _) = heat_days(now.date());
-    let heat_rows = if matches {
         let heat_filter = UsageFilter {
             from: Some(midnight(heat_first)),
             to: now.date().next_day().map(midnight),
             ..filter.clone()
         };
-        state.usage.summary(&heat_filter, UsageGroup::Day).await?
+        let (total, rows, time, heat) = tokio::try_join!(
+            state.usage.summary(&filter, UsageGroup::Total),
+            state.usage.summary(&filter, group),
+            state.usage.summary(&filter, over),
+            state.usage.summary(&heat_filter, UsageGroup::Day),
+        )?;
+        (
+            total.into_iter().next().unwrap_or_default(),
+            rows,
+            time,
+            heat,
+        )
     } else {
-        Vec::new()
+        (UsageRow::default(), Vec::new(), Vec::new(), Vec::new())
     };
     // The filters in the form's order; a repeated filter repeats its key.
     let lists =

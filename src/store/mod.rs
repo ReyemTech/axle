@@ -846,6 +846,11 @@ pub trait Store: Send + Sync {
     /// out.
     async fn list_sessions(&self, project: Option<ProjectId>)
     -> StoreResult<Vec<(Agent, Session)>>;
+    /// `list_sessions(None)` narrowed to the sessions with `last_heartbeat_at >= since` (the
+    /// live ones, for `since = now - presence_stale`), read through the sessions'
+    /// `(scope_id, last_heartbeat_at)` index instead of every session ever kept.
+    async fn list_live_sessions(&self, since: OffsetDateTime)
+    -> StoreResult<Vec<(Agent, Session)>>;
     /// The session prune (`sessions::SessionPrune`): hides every session that is empty
     /// (`sessions` module docs) and has not been heard from since `hide_before` (stamping
     /// `hidden_at = now`), then purges the hidden ones not heard from since `purge_before`

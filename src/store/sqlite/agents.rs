@@ -268,6 +268,30 @@ impl SqliteStore {
             .collect()
     }
 
+    pub(super) async fn list_live_sessions(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<(Agent, Session)>> {
+        let sql = concat!(
+            "SELECT ",
+            session_cols!(),
+            ", a.id AS a_id, a.project_id AS a_project_id, a.host AS a_host,
+                    a.harness AS a_harness, a.created_at AS a_created_at
+             FROM sessions s JOIN agents a ON a.scope_id = ?1 AND a.id = s.agent_id
+             WHERE s.scope_id = ?1 AND s.last_heartbeat_at >= ?2
+               AND a.merged_into IS NULL AND s.hidden_at IS NULL
+             ORDER BY s.started_at, s.id"
+        );
+        sqlx::query(sql)
+            .bind(self.db.scope())
+            .bind(ts::enc(since))
+            .fetch_all(&mut *self.db.read().await?)
+            .await?
+            .iter()
+            .map(|row| Ok((agent_from(row, "a_")?, session_from(row)?)))
+            .collect()
+    }
+
     pub(super) async fn prune_idle_sessions(
         &self,
         hide_before: OffsetDateTime,

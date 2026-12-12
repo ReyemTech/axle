@@ -472,6 +472,14 @@ impl Store for PausingStore {
         self.inner.list_sessions(project).await
     }
 
+    async fn list_live_sessions(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<(Agent, Session)>> {
+        self.before("list_live_sessions").await;
+        self.inner.list_live_sessions(since).await
+    }
+
     async fn prune_idle_sessions(
         &self,
         hide_before: OffsetDateTime,

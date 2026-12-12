@@ -863,6 +863,13 @@ impl Store for PostgresStore {
         PostgresStore::list_sessions(self, project).await
     }
 
+    async fn list_live_sessions(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<(Agent, Session)>> {
+        PostgresStore::list_live_sessions(self, since).await
+    }
+
     async fn prune_idle_sessions(
         &self,
         hide_before: OffsetDateTime,

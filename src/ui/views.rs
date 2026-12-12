@@ -2439,10 +2439,9 @@ pub(super) async fn pulse_with(
     let live_since = state.clock.now() - state.config.presence_stale;
     let live: HashSet<AgentId> = state
         .store
-        .list_sessions(None)
+        .list_live_sessions(live_since)
         .await?
         .iter()
-        .filter(|(_, s)| s.last_heartbeat_at >= live_since)
         .map(|(a, _)| a.id)
         .collect();
     let blocked = labels.tasks_in(TaskStatus::Blocked).await?.len();
