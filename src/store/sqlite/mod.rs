@@ -1095,6 +1095,20 @@ impl Store for SqliteStore {
         SqliteStore::reserve_session(self, r).await
     }
 
+    async fn reserve_session_steer(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        live_since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::reserve_session_steer(self, session, now, live_since, until).await
+    }
+
+    async fn clear_session_steer(&self, session: SessionId) -> StoreResult<bool> {
+        SqliteStore::clear_session_steer(self, session).await
+    }
+
     async fn clear_session_reservation(
         &self,
         session: SessionId,

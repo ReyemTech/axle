@@ -11,6 +11,42 @@ use super::PostgresStore;
 use super::common::{agent_from, begin, parse_text, session_from, task_from, task_lock};
 
 impl PostgresStore {
+    pub(super) async fn reserve_session_steer(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        live_since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        Ok(sqlx::query(
+            "UPDATE sessions SET steer_until = $3
+              WHERE id = $1 AND turn_state = 'busy' AND wake_channel IN ($4, $5)
+                AND last_heartbeat_at >= $6
+                AND (steer_until IS NULL OR steer_until <= $2)",
+        )
+        .bind(session.as_uuid())
+        .bind(now)
+        .bind(until)
+        .bind(WakeChannel::CodexAppServer.as_str())
+        .bind(WakeChannel::OpencodeApi.as_str())
+        .bind(live_since)
+        .execute(&mut *self.db.write().await?)
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
+    pub(super) async fn clear_session_steer(&self, session: SessionId) -> StoreResult<bool> {
+        Ok(sqlx::query(
+            "UPDATE sessions SET steer_until = NULL WHERE id = $1 AND steer_until IS NOT NULL",
+        )
+        .bind(session.as_uuid())
+        .execute(&mut *self.db.write().await?)
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
     pub(super) async fn report_turn_at(
         &self,
         session: SessionId,

@@ -1111,6 +1111,20 @@ impl Store for PostgresStore {
         PostgresStore::reserve_session(self, r).await
     }
 
+    async fn reserve_session_steer(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        live_since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::reserve_session_steer(self, session, now, live_since, until).await
+    }
+
+    async fn clear_session_steer(&self, session: SessionId) -> StoreResult<bool> {
+        PostgresStore::clear_session_steer(self, session).await
+    }
+
     async fn clear_session_reservation(
         &self,
         session: SessionId,

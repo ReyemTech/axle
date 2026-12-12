@@ -1156,6 +1156,17 @@ pub trait Store: Send + Sync {
     /// Reserves the session for one wake with a single guarded write; `false` when the
     /// session is not free (see `Reservation`) or another reserver won the race.
     async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool>;
+    /// Reserves a busy session for a steer until `until`. A single guarded write makes
+    /// concurrent API replicas agree on the outstanding steer.
+    async fn reserve_session_steer(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        live_since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Clears the outstanding steer after the session's bridge reports its result.
+    async fn clear_session_steer(&self, session: SessionId) -> StoreResult<bool>;
     /// Clears every reservation pointing at `task` and returns those sessions.
     async fn clear_task_reservations(&self, task: TaskId) -> StoreResult<Vec<SessionId>>;
     /// Clears `session`'s own reservation when it carries no task or carries `task`, with one

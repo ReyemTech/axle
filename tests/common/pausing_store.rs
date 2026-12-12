@@ -732,6 +732,24 @@ impl Store for PausingStore {
         self.inner.reserve_session(r).await
     }
 
+    async fn reserve_session_steer(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        live_since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("reserve_session_steer").await;
+        self.inner
+            .reserve_session_steer(session, now, live_since, until)
+            .await
+    }
+
+    async fn clear_session_steer(&self, session: SessionId) -> StoreResult<bool> {
+        self.before("clear_session_steer").await;
+        self.inner.clear_session_steer(session).await
+    }
+
     async fn clear_task_reservations(&self, task: TaskId) -> StoreResult<Vec<SessionId>> {
         self.before("clear_task_reservations").await;
         self.inner.clear_task_reservations(task).await

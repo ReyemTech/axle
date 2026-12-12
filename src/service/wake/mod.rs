@@ -216,10 +216,6 @@ pub struct WakeService {
     /// Serializes routing by project; a task that spans projects acquires every participating
     /// project lock in ID order. The Store remains the guarded authority for reservations.
     routing: RoutingLocks,
-    /// Steer reservations: a busy session with an outstanding steer, until when. In memory
-    /// (single replica), checked and set under the session's project lock; at most one per
-    /// session.
-    steers: std::sync::Mutex<std::collections::HashMap<SessionId, OffsetDateTime>>,
     /// Signalled when a session reports its turn ended with deferred wakes still pending
     /// (only the settle held them): the ticker sends them once the settle has passed instead
     /// of at its next regular tick.
@@ -325,7 +321,6 @@ impl WakeService {
             events: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
             routing: RoutingLocks::default(),
-            steers: std::sync::Mutex::new(std::collections::HashMap::new()),
             settled: tokio::sync::Notify::new(),
             settled_turns: StdMutex::default(),
         }
@@ -1399,28 +1394,32 @@ impl WakeService {
         {
             return Ok(None);
         }
+        if !self
+            .store
+            .reserve_session_steer(session, now, now - self.presence_stale, now + RESERVATION)
+            .await?
         {
-            let mut steers = self.steers.lock().expect("steer lock");
-            steers.retain(|_, until| *until > now);
-            if steers.contains_key(&session) {
-                return Ok(None);
-            }
-            steers.insert(session, now + RESERVATION);
+            return Ok(None);
         }
-        self.log(Attempt {
-            trigger,
-            task: Some(task.id),
-            session: Some(session),
-            from,
-            outcome: WakeOutcome::Sent,
-            detail: Some(if trigger == WakeTrigger::Restack {
-                restack_id.unwrap_or("restack").to_string()
-            } else {
-                "steer".into()
-            }),
-            at: now,
-        })
-        .await?;
+        if let Err(error) = self
+            .log(Attempt {
+                trigger,
+                task: Some(task.id),
+                session: Some(session),
+                from,
+                outcome: WakeOutcome::Sent,
+                detail: Some(if trigger == WakeTrigger::Restack {
+                    restack_id.unwrap_or("restack").to_string()
+                } else {
+                    "steer".into()
+                }),
+                at: now,
+            })
+            .await
+        {
+            let _ = self.store.clear_session_steer(session).await;
+            return Err(error);
+        }
         if trigger == WakeTrigger::Restack {
             self.publish_restack_wake(session, task, restack_id.unwrap_or("restack"))
                 .await?;
@@ -1677,34 +1676,31 @@ impl WakeService {
         if !steerable {
             return Ok(SteerResult::NotSteerable);
         }
-        {
-            let mut steers = self.steers.lock().expect("steer lock");
-            steers.retain(|_, until| *until > now);
-            if steers.contains_key(&session) {
-                return Ok(SteerResult::Reserved);
-            }
-        }
         if let Some(why) = self.session_cap(session, trigger, now).await? {
             return Ok(SteerResult::Capped(why));
         }
+        if !self
+            .store
+            .reserve_session_steer(session, now, now - self.presence_stale, now + RESERVATION)
+            .await?
         {
-            let mut steers = self.steers.lock().expect("steer lock");
-            steers.retain(|_, until| *until > now);
-            if steers.contains_key(&session) {
-                return Ok(SteerResult::Reserved);
-            }
-            steers.insert(session, now + RESERVATION);
+            return Ok(SteerResult::Reserved);
         }
-        self.log(Attempt {
-            trigger,
-            task: None,
-            session: Some(session),
-            from: None,
-            outcome: WakeOutcome::Sent,
-            detail: Some("steer".into()),
-            at: now,
-        })
-        .await?;
+        if let Err(error) = self
+            .log(Attempt {
+                trigger,
+                task: None,
+                session: Some(session),
+                from: None,
+                outcome: WakeOutcome::Sent,
+                detail: Some("steer".into()),
+                at: now,
+            })
+            .await
+        {
+            let _ = self.store.clear_session_steer(session).await;
+            return Err(error);
+        }
         self.store.drop_pending_wake(session, None).await?;
         self.request_wake(session, None, trigger, false).await;
         Ok(SteerResult::Sent)
@@ -2321,8 +2317,6 @@ impl WakeService {
         let project = self.project_for_session(session).await?;
         let _routing = self.lock_projects([project]).await;
         let now = self.clock.now();
-        // The bridge answered: any outstanding steer for the session is settled.
-        self.steers.lock().expect("steer lock").remove(&session);
         if let Some(t) = task {
             let reserved = self
                 .store
@@ -2341,6 +2335,8 @@ impl WakeService {
                 return Ok(false);
             }
         }
+        // The bridge answered: clear the shared reservation only after validating the task.
+        self.store.clear_session_steer(session).await?;
         match outcome {
             WakeOutcome::Failed | WakeOutcome::Held | WakeOutcome::Refused => {
                 // The session's own reservation: task-less (`wake_owner`, `wake_agent`) or

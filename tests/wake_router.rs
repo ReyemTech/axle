@@ -763,6 +763,51 @@ async fn wake_agent_steers_the_most_recent_busy_codex_session() {
 }
 
 #[tokio::test]
+async fn steer_reservation_and_ack_are_shared_across_wake_services() {
+    let mut env = Env::new().await;
+    let session = env.session_of(PROJECT, "shared-agent", "codex").await;
+    busy_on(&env, &session, WakeChannel::CodexAppServer).await;
+
+    let second_bus = EventBus::new(env.store.clone(), env.clock.clone());
+    let second =
+        WakeService::new(env.store.clone(), env.clock.clone(), &config()).with_events(second_bus);
+    assert_eq!(
+        env.wake
+            .wake_agent(session.agent.id, WakeTrigger::HumanReply)
+            .await
+            .unwrap(),
+        Some(session.session.id)
+    );
+
+    // The per-minute wake cap has elapsed, but the first service's two-minute steer lease
+    // is still live. A second API replica cannot issue a duplicate steer.
+    env.advance(Duration::seconds(61));
+    assert_eq!(
+        second
+            .wake_agent(session.agent.id, WakeTrigger::HumanReply)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // The acknowledgement reaches a different API replica. Its shared clear lets the
+    // original replica steer the next human message without waiting for the lease timeout.
+    assert!(
+        second
+            .report(session.session.id, None, WakeOutcome::Sent, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        env.wake
+            .wake_agent(session.agent.id, WakeTrigger::HumanReply)
+            .await
+            .unwrap(),
+        Some(session.session.id)
+    );
+}
+
+#[tokio::test]
 async fn wake_agent_later_steer_clears_covered_taskless_pending_wake() {
     let env = Env::new().await;
     let session = env.session_of(PROJECT, "shared-agent", "codex").await;

@@ -978,6 +978,29 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn reserve_session_steer(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        live_since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "reserve_session_steer",
+            self.inner
+                .reserve_session_steer(session, now, live_since, until),
+        )
+        .await
+    }
+
+    async fn clear_session_steer(&self, session: SessionId) -> StoreResult<bool> {
+        self.timed(
+            "clear_session_steer",
+            self.inner.clear_session_steer(session),
+        )
+        .await
+    }
+
     async fn clear_task_reservations(&self, task: TaskId) -> StoreResult<Vec<SessionId>> {
         self.timed(
             "clear_task_reservations",

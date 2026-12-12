@@ -772,6 +772,79 @@ store_matrix!(
 );
 
 store_matrix!(
+    steer_reservation_is_atomic_fresh_and_acknowledged,
+    |store: Arc<dyn Store>| async move {
+        let s = session(&store).await;
+        let id = s.session.id;
+        let until = T0 + Duration::minutes(2);
+        let live_since = T0 - Duration::seconds(90);
+
+        // An idle session on a non-steerable channel cannot be reserved.
+        store
+            .report_turn(
+                id,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                T0,
+            )
+            .await
+            .unwrap();
+        store.touch_heartbeat(id, T0).await.unwrap();
+        assert!(
+            !store
+                .reserve_session_steer(id, T0, live_since, until)
+                .await
+                .unwrap()
+        );
+        store
+            .report_turn(
+                id,
+                Some(TurnState::Busy),
+                Some(WakeChannel::CodexAppServer),
+                T0,
+            )
+            .await
+            .unwrap();
+        store.touch_heartbeat(id, T0).await.unwrap();
+
+        // Concurrent API instances have one winner for the shared session row.
+        let (first, second) = tokio::join!(
+            store.reserve_session_steer(id, T0, live_since, until),
+            store.reserve_session_steer(id, T0, live_since, until),
+        );
+        assert_ne!(first.unwrap(), second.unwrap());
+        assert!(
+            !store
+                .reserve_session_steer(id, T0 + Duration::seconds(1), live_since, until)
+                .await
+                .unwrap(),
+            "a live reservation is not taken over"
+        );
+
+        assert!(store.clear_session_steer(id).await.unwrap());
+        assert!(!store.clear_session_steer(id).await.unwrap());
+        assert!(
+            !store
+                .reserve_session_steer(
+                    id,
+                    T0 + Duration::seconds(1),
+                    T0 + Duration::seconds(1),
+                    until,
+                )
+                .await
+                .unwrap(),
+            "a stale heartbeat cannot be steered"
+        );
+        assert!(
+            store
+                .reserve_session_steer(id, T0 + Duration::seconds(1), live_since, until)
+                .await
+                .unwrap()
+        );
+    }
+);
+
+store_matrix!(
     turn_report_older_than_the_stored_one_is_ignored,
     |store: Arc<dyn Store>| async move {
         let s = session(&store).await;
