@@ -80,8 +80,25 @@ expect "$(env_val AXL_UI_AUTH --set ui.auth.mode=none)" none "none mode"
 expect "$(has_env AXL_ADMIN_SECRET --set ui.auth.mode=none)" 0 "no admin secret in none mode"
 expect "$(has_env AXL_TRUSTED_HEADER --set ui.auth.mode=none)" 0 "no trusted header in none mode"
 expect "$(count Secret -f "$S" --set ui.auth.mode=none)" 0 "no Secret in none mode"
-# Capture each dry run in a standalone assignment so errexit preserves Helm's status.
-notes() { helm install t "$CHART" --dry-run=client -f "$S" "$@"; }
+# Helm's install dry-run still probes localhost for cluster capabilities on recent versions.
+# Render NOTES.txt through an ordinary temporary template instead, keeping this chart test
+# fully client-side while exercising the same note content and values.
+NOTES_DIR="$(mktemp -d)"
+trap 'rm -rf "$NOTES_DIR"' EXIT
+NOTES_CHART="$NOTES_DIR/axle"
+cp -R "$CHART" "$NOTES_CHART"
+mkdir -p "$NOTES_CHART/files"
+mv "$NOTES_CHART/templates/NOTES.txt" "$NOTES_CHART/files/NOTES.txt"
+cat > "$NOTES_CHART/templates/notes-test.yaml" <<'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: notes-test
+data:
+  notes: |-
+{{ tpl (.Files.Get "files/NOTES.txt") . | indent 4 }}
+EOF
+notes() { helm template t "$NOTES_CHART" -f "$S" "$@" | yq '.data.notes'; }
 has() { [[ "$1" == *"$2"* ]]; }
 notes_output="$(notes --set ui.auth.mode=none)"
 has "$notes_output" "WARNING: ui.auth.mode=none" || fail "none mode warning missing from NOTES"
