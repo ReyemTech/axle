@@ -188,3 +188,94 @@ async fn untracked_repo_is_ignored() {
     let none = fx(&[]).await;
     assert_eq!(none.run(&[WebhookHint::Pr(1)]).await, HintReport::default());
 }
+
+impl Fx {
+    /// A stored snapshot of #`number` into `target`, in the merge queue when `queued`.
+    async fn queued_snapshot(&self, number: i64, state: &str, target: &str, queued: bool) {
+        let key = web().key(number);
+        let entry = if queued {
+            json!({ "state": "queued", "position": 1, "enqueued_at": null })
+        } else {
+            serde_json::Value::Null
+        };
+        let snap = json!({
+            "change": { "source_branch": format!("feat/{number}"), "target_branch": target },
+            "merge_queue": { "entry": entry }
+        });
+        self.store
+            .upsert_pr_snapshot(&SnapshotWrite {
+                key: &key,
+                head_sha: "h",
+                base_sha: "b",
+                state,
+                draft: false,
+                ci: "passing",
+                merge_state: "clean",
+                patch_hash: None,
+                snapshot: &snap,
+                credential: "env:AXL_GITHUB_TOKEN",
+                taken_at: T0,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn queue_hint_rereads_the_open_prs_queued_into_the_base() {
+    let f = fx(&["acme/web"]).await;
+    f.queued_snapshot(1, "open", "main", true).await;
+    f.queued_snapshot(2, "open", "main", true).await;
+    f.queued_snapshot(3, "open", "main", false).await; // not queued
+    f.queued_snapshot(4, "open", "release", true).await; // another base
+    f.queued_snapshot(5, "merged", "main", true).await; // not open
+    f.snapshot(6, "x", "open", "feat/6", "main").await; // no queue view
+    let r = f
+        .run(&[WebhookHint::Queue("main".into()), WebhookHint::Pr(7)])
+        .await;
+    assert_eq!(r.enqueued, 3);
+    assert_eq!(f.queued().await, vec![1, 2, 7]);
+}
+
+#[tokio::test]
+async fn queue_hint_matching_nothing_reads_the_repo_only_without_a_pr() {
+    let f = fx(&["acme/web"]).await;
+    f.run(&[WebhookHint::Queue("main".into()), WebhookHint::Pr(7)])
+        .await;
+    assert_eq!(f.queued().await, vec![7], "the named PR is enough");
+    let g = fx(&["acme/web"]).await;
+    g.run(&[WebhookHint::Queue("main".into())]).await;
+    assert_eq!(g.queued().await, vec![REPO_WORK]);
+}
+
+/// A merge group of acme/web never touches acme/api's PRs with the same numbers.
+#[tokio::test]
+async fn queue_hint_stays_in_its_repository() {
+    let f = fx(&["acme/web", "acme/api"]).await;
+    let api = ForgeRepo {
+        path: "acme/api".into(),
+        ..web()
+    };
+    let snap = json!({ "change": { "source_branch": "feat/1", "target_branch": "main" },
+                       "merge_queue": { "entry": { "state": "queued", "position": 1 } } });
+    f.store
+        .upsert_pr_snapshot(&SnapshotWrite {
+            key: &api.key(1),
+            head_sha: "h",
+            base_sha: "b",
+            state: "open",
+            draft: false,
+            ci: "passing",
+            merge_state: "clean",
+            patch_hash: None,
+            snapshot: &snap,
+            credential: "env:AXL_GITHUB_TOKEN",
+            taken_at: T0,
+        })
+        .await
+        .unwrap();
+    f.run(&[WebhookHint::Queue("main".into()), WebhookHint::Pr(7)])
+        .await;
+    assert_eq!(f.queued().await, vec![7]);
+    assert!(f.store.engine_work(&api.key(1)).await.unwrap().is_none());
+}

@@ -1,0 +1,50 @@
+{
+  "action": "destroyed",
+  "merge_group": {
+    "head_sha": "ec26c3e57ca3a959ca5aad62de7213c562f8c821",
+    "head_ref": "refs/heads/gh-readonly-queue/main/pr-7-0b5b4b6ba7f3ab1a7c9b2b9a1d1e5f7b8b9c0d1e",
+    "base_sha": "0b5b4b6ba7f3ab1a7c9b2b9a1d1e5f7b8b9c0d1e",
+    "base_ref": "refs/heads/main",
+    "head_commit": {
+      "id": "ec26c3e57ca3a959ca5aad62de7213c562f8c821",
+      "tree_id": "31b122c26a97cf9af023e9ddab94a82c6e77b0ea",
+      "message": "Merge pull request #7 from acme/feat/thing\n\nAdd thing",
+      "timestamp": "2026-12-09T09:00:00Z",
+      "author": {
+        "name": "Octo Cat",
+        "email": "octo@example.com"
+      },
+      "committer": {
+        "name": "GitHub",
+        "email": "noreply@github.com"
+      }
+    }
+  },
+  "repository": {
+    "id": 186853002,
+    "node_id": "MDEwOlJlcG9zaXRvcnkxODY4NTMwMDI=",
+    "name": "Web",
+    "full_name": "Acme/Web",
+    "private": true,
+    "owner": {
+      "login": "Acme",
+      "id": 21031067,
+      "type": "Organization"
+    },
+    "default_branch": "main"
+  },
+  "organization": {
+    "login": "Acme",
+    "id": 21031067
+  },
+  "installation": {
+    "id": 77,
+    "node_id": "MDIzOkludGVncmF0aW9uSW5zdGFsbGF0aW9uNzc="
+  },
+  "sender": {
+    "login": "octo",
+    "id": 1,
+    "type": "User"
+  },
+  "reason": "dequeued"
+}

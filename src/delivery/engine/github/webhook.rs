@@ -123,6 +123,30 @@ struct Create {
     ref_type: String,
 }
 
+#[derive(Deserialize)]
+struct MergeGroupEvent {
+    action: Option<String>,
+    merge_group: MergeGroup,
+}
+
+#[derive(Deserialize)]
+struct MergeGroup {
+    head_ref: String,
+    base_ref: String,
+}
+
+/// The prefix of a merge group's head branch: `gh-readonly-queue/<base>/pr-<n>-<sha>`.
+const QUEUE_REF_PREFIX: &str = "refs/heads/gh-readonly-queue/";
+
+/// The PR a merge group's head branch was built for (the last PR of the group), from
+/// `refs/heads/gh-readonly-queue/<base>/pr-<n>-<sha>`; `None` for any other shape.
+fn queue_ref_pr(head_ref: &str) -> Option<i64> {
+    let rest = head_ref.strip_prefix(QUEUE_REF_PREFIX)?;
+    let tail = &rest[rest.rfind("/pr-")? + "/pr-".len()..];
+    let digits = tail.split('-').next()?;
+    digits.parse::<i64>().ok().filter(|n| *n > 0)
+}
+
 /// A serde error in words, without any of the body's text (serde quotes values).
 fn parse_error(e: &serde_json::Error) -> WebhookError {
     let what = match e.classify() {
@@ -214,6 +238,28 @@ pub fn parse(event: &str, bytes: &[u8], host: &str) -> Result<WebhookDelivery, W
             vec![WebhookHint::Releases]
         }
         "release" | "deployment_status" => vec![WebhookHint::Releases],
+        // A merge group was formed (`checks_requested`) or destroyed (merged, invalidated
+        // or dequeued): re-read the PRs queued into its base, and the PR its head branch
+        // names, so a dequeue is seen in seconds.
+        "merge_group" => {
+            let e: MergeGroupEvent = body(bytes)?;
+            if !matches!(e.action.as_deref(), Some("checks_requested" | "destroyed")) {
+                return done(WebhookKind::Ignored);
+            }
+            let g = e.merge_group;
+            let base = g
+                .base_ref
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&g.base_ref);
+            if base.is_empty() {
+                return Err(WebhookError::Parse(
+                    "a merge_group names no base branch".into(),
+                ));
+            }
+            let mut hints = vec![WebhookHint::Queue(base.to_string())];
+            hints.extend(queue_ref_pr(&g.head_ref).map(WebhookHint::Pr));
+            hints
+        }
         _ => return done(WebhookKind::Ignored),
     };
     let repo = env
@@ -457,5 +503,84 @@ mod tests {
         )
         .unwrap_err();
         assert!(!e.to_string().contains("SECRET"), "{e}");
+    }
+
+    /// Recorded `merge_group` payloads (GitHub's shape, `tests/fixtures/github`).
+    fn fixture(name: &str) -> serde_json::Value {
+        let path = format!(
+            "{}/tests/fixtures/github/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn merge_group_rereads_the_queue_and_its_pr() {
+        for f in [
+            "merge_group_checks_requested.json",
+            "merge_group_destroyed.json",
+        ] {
+            let d = p("merge_group", fixture(f)).unwrap();
+            assert_eq!(d.installation.as_deref(), Some("77"), "{f}");
+            assert_eq!(
+                hints("merge_group", fixture(f)),
+                vec![WebhookHint::Queue("main".into()), WebhookHint::Pr(7)],
+                "{f}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_group_other_actions_are_ignored() {
+        let mut v = fixture("merge_group_checks_requested.json");
+        v["action"] = json!("something_new");
+        assert_eq!(p("merge_group", v).unwrap().kind, WebhookKind::Ignored);
+    }
+
+    #[test]
+    fn merge_group_base_may_hold_slashes_and_the_ref_may_be_odd() {
+        let mut v = fixture("merge_group_destroyed.json");
+        v["merge_group"]["base_ref"] = json!("refs/heads/release/1.4");
+        v["merge_group"]["head_ref"] =
+            json!("refs/heads/gh-readonly-queue/release/1.4/pr-123-abcdef0123");
+        assert_eq!(
+            hints("merge_group", v.clone()),
+            vec![
+                WebhookHint::Queue("release/1.4".into()),
+                WebhookHint::Pr(123)
+            ]
+        );
+        // A head branch of another shape names no PR: the queue hint alone.
+        v["merge_group"]["head_ref"] = json!("refs/heads/some-branch");
+        assert_eq!(
+            hints("merge_group", v),
+            vec![WebhookHint::Queue("release/1.4".into())]
+        );
+        assert_eq!(
+            queue_ref_pr("refs/heads/gh-readonly-queue/main/pr-0-ab"),
+            None
+        );
+        assert_eq!(
+            queue_ref_pr("refs/heads/gh-readonly-queue/main/pr-x-ab"),
+            None
+        );
+        assert_eq!(
+            queue_ref_pr("refs/heads/gh-readonly-queue/main/pr-42-ab"),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn merge_group_without_its_group_is_a_parse_error() {
+        assert!(matches!(
+            p(
+                "merge_group",
+                json!({ "action": "destroyed", "repository": repo() })
+            ),
+            Err(WebhookError::Parse(_))
+        ));
+        let mut v = fixture("merge_group_destroyed.json");
+        v["merge_group"]["base_ref"] = json!("refs/heads/");
+        assert!(matches!(p("merge_group", v), Err(WebhookError::Parse(_))));
     }
 }

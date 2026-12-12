@@ -962,3 +962,50 @@ async fn a_claim_left_processing_is_reprocessed_after_the_window() {
     let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
     assert_eq!(r.body["outcome"], "duplicate");
 }
+
+fn merge_group_fixture(name: &str) -> Value {
+    let path = format!(
+        "{}/tests/fixtures/github/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// A signed `merge_group` delivery (recorded payload) re-reads the PR it names; a forged one
+/// is refused before anything runs; a redelivery of the same id is a duplicate and enqueues
+/// nothing more.
+#[tokio::test]
+async fn merge_group_is_verified_and_idempotent() {
+    let a = app().await;
+    a.auto();
+    let mut body = merge_group_fixture("merge_group_destroyed.json");
+    body["repository"]["full_name"] = json!("acme/web");
+    let bytes = serde_json::to_vec(&body).unwrap();
+    let forged = send_to(
+        a.router(),
+        URL,
+        "merge_group",
+        Some("mg-1"),
+        &bytes,
+        Some(sign(b"attacker", &bytes)),
+    )
+    .await;
+    assert_eq!(forged.status, StatusCode::UNAUTHORIZED);
+    assert!(!a.queued(7).await);
+
+    let r = send(&a, "merge_group", Some("mg-1"), &body).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    assert_eq!(r.body, json!({ "outcome": "accepted", "enqueued": 1 }));
+    assert!(a.queued(7).await);
+    let rows = a.health().await;
+    let row = rows
+        .iter()
+        .find(|r| r.source == "77")
+        .expect("the App's row");
+    assert_eq!(row.last_event.as_deref(), Some("merge_group"));
+    assert_eq!(a.count(|r| r.bad_signature).await, 1);
+
+    let again = send(&a, "merge_group", Some("mg-1"), &body).await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(again.body["outcome"], "duplicate");
+}
