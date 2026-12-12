@@ -156,6 +156,115 @@ pub fn stale_by(
     (snap.change.state == CrState::Open && age > max).then_some(age)
 }
 
+/// Records what `review_round` needs to carry a review across a rebase or restack, before
+/// the PR is decided: `snap`'s head's patch context (`PATCH_MARK`, a new one whenever its
+/// target branch or patch hash changes, `patch_mark_due`) and, when the reviewer's newest
+/// round carries forward to the head (`carry_from`), the carry (`CARRY_MARK`, a
+/// reviewed-head mark that auto-complete and the stack read). A mark is added to `marks`
+/// as stored: this call's, or the row a concurrent pass wrote first under the same key. A failed
+/// write is logged and left out, so the PR is decided as if nothing carried (a round is
+/// spent, as before). Only an open PR's head is recorded.
+pub async fn record_review_carry(
+    store: &dyn Store,
+    key: &PrKey,
+    snap: &PrSnapshot,
+    reviewer: &dyn ReviewService,
+    marks: &mut Vec<EngineMark>,
+    now: time::OffsetDateTime,
+    log: &LogSink,
+) {
+    use super::decide::marks::CARRIED_AT;
+    use super::decide::review_round::{
+        CARRIED_FROM, CARRIED_HASH, CARRIED_TARGET, CARRY_MARK, carry_from, carry_holds,
+        patch_contexts, patch_mark_due,
+    };
+    if snap.change.state != CrState::Open {
+        return;
+    }
+    let head = snap.change.head_sha.as_str();
+    let put = |rule: String, detail: serde_json::Value, what: &'static str| async move {
+        let wrote = store
+            .put_engine_mark(&crate::store::EngineMarkWrite {
+                key,
+                head_sha: head,
+                rule: &rule,
+                detail: &detail,
+                now,
+            })
+            .await;
+        match wrote {
+            Ok(true) => Some(EngineMark {
+                key: key.clone(),
+                head_sha: head.to_string(),
+                rule,
+                detail,
+                created_at: now,
+            }),
+            // A concurrent pass wrote this head's mark first: decide with its row.
+            Ok(false) => match store.engine_marks(key).await {
+                Ok(stored) => stored
+                    .into_iter()
+                    .find(|m| m.rule == rule && m.head_sha.eq_ignore_ascii_case(head)),
+                Err(e) => {
+                    log(format!(
+                        "engine: rule pass {}#{}: {what} mark: {e}",
+                        key.repo_path, key.number
+                    ));
+                    None
+                }
+            },
+            Err(e) => {
+                log(format!(
+                    "engine: rule pass {}#{}: {what} mark: {e}",
+                    key.repo_path, key.number
+                ));
+                None
+            }
+        }
+    };
+    if let Some((rule, detail)) = patch_mark_due(snap, marks)
+        && let Some(m) = put(rule, detail, "patch").await
+    {
+        marks.push(m);
+    }
+    // A review already carried to this head (this engine's `CARRY_MARK`, or the old
+    // poller's reviewed-head mark).
+    // A carry from another patch context (a retarget since) no longer holds.
+    let carried = marks.iter().filter(|m| carry_holds(m, snap)).any(|m| {
+        m.detail
+            .get(REVIEWED_HEAD)
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| h.eq_ignore_ascii_case(head))
+    });
+    if carried {
+        return;
+    }
+    let Some(c) = carry_from(snap, &reviewer.rounds(snap), marks) else {
+        return;
+    };
+    let at = now
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    // Bound to the head's current patch context (its `seq` names the mark, so a later
+    // context that carries again gets its own).
+    let target = snap.change.target_branch.as_str();
+    let Some(ctx) = patch_contexts(marks, head).pop().filter(|p| {
+        p.target.as_deref() == Some(target) && p.hash.as_deref() == Some(c.hash.as_str())
+    }) else {
+        return;
+    };
+    let detail = json!({
+        REVIEWED_HEAD: head,
+        CARRIED_FROM: c.from,
+        CARRIED_AT: at,
+        CARRIED_TARGET: target,
+        CARRIED_HASH: c.hash,
+    });
+    if let Some(m) = put(format!("{CARRY_MARK}#{}", ctx.seq), detail, "carry").await {
+        marks.push(m);
+    }
+}
+
 /// The review-cap comment on `s`'s PR, as the comparator's `CAP_COMMENT` evidence entry.
 fn cap_comment(s: &PrSnapshot, reviewer: &dyn ReviewService) -> Option<NoteSeen> {
     s.conversation
@@ -481,6 +590,16 @@ impl RulePass {
         let credential = self.write_key(&repo).await;
         let mut marks = self.store.engine_marks(&key).await?;
         marks.extend(virtual_marks(&key, &f.pr, now));
+        record_review_carry(
+            &*self.store,
+            &key,
+            &snap,
+            reviewer,
+            &mut marks,
+            now,
+            &self.log,
+        )
+        .await;
         let task_id: Uuid = f.task.id.as_uuid();
         let ctx = RuleContext {
             task: Some(TaskLink {
