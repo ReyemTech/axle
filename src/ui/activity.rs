@@ -403,6 +403,14 @@ pub async fn activity(
             if let Some(p) = project_param.as_deref() {
                 pairs.push(("project", p));
             }
+            if let Some(cursor) = q
+                .event_before
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                pairs.push(("event_before", cursor));
+            }
             href(&pairs)
         },
     })

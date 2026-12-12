@@ -845,7 +845,7 @@ impl PostgresStore {
         before: Option<Uuid>,
         limit: u32,
     ) -> StoreResult<Vec<crate::store::TaskEventActivity>> {
-        let in_scope = self.db.scope();
+        let in_scope = self.db.scope_id();
         let rows = sqlx::query(
             "SELECT e.id, e.task_id, e.kind, e.actor_agent_id, e.actor_session_id, e.note,
                     e.payload::text AS payload, e.created_at, t.title AS task_title,
@@ -862,7 +862,7 @@ impl PostgresStore {
                      WHERE b.scope_id = e.scope_id AND b.id = $3))
               ORDER BY e.created_at DESC, e.id DESC LIMIT $4",
         )
-        .bind(in_scope)
+        .bind(in_scope.as_uuid())
         .bind(project.map(|id| id.as_uuid()))
         .bind(before)
         .bind(i64::from(limit))
@@ -873,7 +873,7 @@ impl PostgresStore {
                 Ok(crate::store::TaskEventActivity {
                     event: event_from(row)?,
                     task_title: row.try_get("task_title")?,
-                    project_id: row.try_get::<Uuid, _>("event_project_id")?.into(),
+                    project_id: ProjectId::from(row.try_get::<Uuid, _>("event_project_id")?),
                 })
             })
             .collect()

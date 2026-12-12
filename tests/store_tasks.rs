@@ -1755,6 +1755,104 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    task_events_activity_filters_projects_and_pages_tied_timestamps,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store.clone());
+        let lead = env.session("lead-host", "codex").await;
+        let participating = env
+            .session_in(
+                Some("github.com/other/project"),
+                "participant-host",
+                "claude-code",
+            )
+            .await;
+        let unrelated = env
+            .session_in(
+                Some("github.com/unrelated/project"),
+                "other-host",
+                "opencode",
+            )
+            .await;
+
+        let lead_task = env.task(&lead, Eligibility::default()).await;
+        let spanning_task = env
+            .svc
+            .create(
+                Caller::Agent(&lead),
+                NewTask {
+                    project_id: project_of(&lead),
+                    title: "spans another project".into(),
+                    extra_projects: vec![project_of(&participating)],
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Task creation events share T0, so the cursor must use the id tie-breaker too.
+        let lead_rows = store
+            .task_events_activity_page(Some(project_of(&lead)), None, 20)
+            .await
+            .unwrap();
+        let lead_ids: Vec<_> = lead_rows.iter().map(|row| row.event.task_id).collect();
+        assert!(lead_ids.contains(&lead_task.id));
+        assert!(lead_ids.contains(&spanning_task.id));
+
+        let participating_rows = store
+            .task_events_activity_page(Some(project_of(&participating)), None, 20)
+            .await
+            .unwrap();
+        assert!(!participating_rows.is_empty());
+        assert!(
+            participating_rows
+                .iter()
+                .all(|row| row.event.task_id == spanning_task.id)
+        );
+
+        let unrelated_rows = store
+            .task_events_activity_page(Some(project_of(&unrelated)), None, 20)
+            .await
+            .unwrap();
+        assert!(unrelated_rows.is_empty());
+
+        let first = store
+            .task_events_activity_page(None, None, 1)
+            .await
+            .unwrap();
+        let second = store
+            .task_events_activity_page(None, Some(first[0].event.id), 1)
+            .await
+            .unwrap();
+        assert_eq!(first[0].event.at, second[0].event.at);
+        assert!(second[0].event.id < first[0].event.id);
+    }
+);
+
+pg_scope_matrix!(task_events_activity_isolated_by_scope, |a: Arc<
+    dyn Store,
+>,
+                                                          b: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(a.clone());
+    let actor = env.session("scope-host", "codex").await;
+    env.task(&actor, Eligibility::default()).await;
+
+    assert!(
+        !a.task_events_activity_page(None, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        b.task_events_activity_page(None, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+});
+
 // ---------------------------------------------------------------- a parent above a running task
 
 /// `by` creates and claims a task, with no work of its own yet.
