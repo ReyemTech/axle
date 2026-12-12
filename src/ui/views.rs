@@ -730,6 +730,8 @@ pub struct PrChip {
     pub follows: Option<String>,
     /// What stalls the project's GitHub source ("GitHub token rejected").
     pub source: Option<String>,
+    /// "Queued #2" while the open PR is in its merge queue, and its state in words.
+    pub queued: Option<(String, String)>,
 }
 
 /// A stuck PR of a task's stack other than the one its card shows: its number, link, and

@@ -347,7 +347,8 @@ pub const TABLES: &[TableSpec] = &[
         "restack_sha" => Text, "default_branch" => Text, "ci_failing_since" => Ts,
         "closed_at" => Ts, "codex_commits" => Text, "review_requested_head" => Text,
         "review_wanted_head" => Text, "review_cap_reached" => Bool, "review_cap_noted" => Bool, "review_diff_head" => Text,
-        "review_diff_hash" => Text,
+        "review_diff_hash" => Text, "merge_queue_state" => Text, "merge_queue_position" => Int,
+        "merge_queue_head" => Text, "merge_queue_at" => Ts,
     ]),
     export!("pending_pr_merges", key: ["task_id"], order: "task_id", deferred: [],
         identity: None, columns: [

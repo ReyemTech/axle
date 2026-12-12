@@ -1179,3 +1179,45 @@ store_matrix!(
         assert_eq!(f.pr().await.head_sha.as_deref(), Some("aaaa1111"));
     }
 );
+
+store_matrix!(projects_the_merge_queue_entry, |store| async move {
+    use axle::delivery::engine::merge_queue::{MergeQueueView, QueueEntry, QueueState};
+    use axle::domain::PrQueue;
+    let f = fx(store).await;
+    let mut s = snap(9, "aaaa1111");
+    s.merge_queue = Some(MergeQueueView {
+        entry: Some(QueueEntry {
+            state: QueueState::AwaitingChecks,
+            position: 2,
+            enqueued_at: None,
+        }),
+        removed: None,
+    });
+    f.projector().project(&s, None).await.unwrap();
+    assert_eq!(
+        f.pr().await.merge_queue,
+        Some(PrQueue {
+            state: "awaiting_checks".into(),
+            position: 2,
+        })
+    );
+    // A later snapshot that did not read the queue leaves it.
+    let mut unread = snap(9, "aaaa1111");
+    unread.taken_at = s.taken_at + Duration::seconds(30);
+    f.projector().project(&unread, Some(&s)).await.unwrap();
+    assert_eq!(f.pr().await.merge_queue.map(|q| q.position), Some(2));
+    // An older snapshot projected late does not overwrite it.
+    let mut older = snap(9, "aaaa1111");
+    older.taken_at = s.taken_at - Duration::minutes(5);
+    older.merge_queue = Some(MergeQueueView {
+        entry: None,
+        removed: None,
+    });
+    f.projector().project(&older, None).await.unwrap();
+    assert_eq!(f.pr().await.merge_queue.map(|q| q.position), Some(2));
+    // Dequeued in a later read: cleared.
+    let mut later = older.clone();
+    later.taken_at = s.taken_at + Duration::minutes(1);
+    f.projector().project(&later, Some(&s)).await.unwrap();
+    assert_eq!(f.pr().await.merge_queue, None);
+});

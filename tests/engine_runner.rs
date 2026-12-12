@@ -188,7 +188,10 @@ async fn engine_tick_observes_projects_and_decides() {
     assert_eq!((r.enqueued, r.finished, r.failed), (1, 1, 0));
     // The linked PR #7 went through the rules: one decision per rule.
     assert_eq!(r.decided, 1);
-    assert_eq!(f.raw.count("SELECT count(*) FROM engine_actions").await, 9);
+    assert_eq!(
+        f.raw.count("SELECT count(*) FROM engine_actions").await,
+        axle::delivery::engine::owners::BUILTIN_RULES.len() as i64
+    );
     assert!(
         f.store
             .pr_snapshot(&key7(&host_of(&f)))
