@@ -655,6 +655,12 @@ only after a yes, to run `axl upgrade --yes`. Where the bridge
 `AXL_BRIDGE_AUTO_REEXEC=off`), it adds that no restart is needed unless Axle's tools still look
 stale afterwards; elsewhere it asks for a restart. Hooks write one stderr line naming `axl upgrade` and still exit 0.
 
+The bridge, the hooks, `axl watch` and `axl status` name the session in the `X-Axl-Session`
+header, never in a URL. A server older than that header refuses those reads; the hooks then
+write one stderr line saying the server is older than this `axl` and still exit 0, and
+`axl status` shows the same reason. Upgrade the server before the agents (see
+[Naming the session](http-api.md#naming-the-session)).
+
 ## `axl host`
 
 ```sh
