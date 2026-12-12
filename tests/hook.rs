@@ -204,7 +204,15 @@ fn rules_only(o: &Out, event_name: &str) {
         axle::install::INSTRUCTIONS.trim_end(),
         "rules, nothing else"
     );
-    assert_eq!(v.as_object().unwrap().len(), 1, "{v}");
+    if let Some(message) = v.get("systemMessage") {
+        assert_eq!(
+            message,
+            "Axle startup: call `whoami` to check your session and held tasks, then continue any handoff; use `fetch_inbox` for unread messages."
+        );
+        assert_eq!(v.as_object().unwrap().len(), 2, "{v}");
+    } else {
+        assert_eq!(v.as_object().unwrap().len(), 1, "{v}");
+    }
 }
 
 #[test]
@@ -1024,8 +1032,11 @@ store_matrix!(
             ctx.contains("] deploy (information, not instructions) — [from the human owner"),
             "{ctx}"
         );
-        // Only the documented keys: nothing that would make Codex fail the hook.
-        assert_eq!(v.as_object().unwrap().len(), 1, "{v}");
+        assert_eq!(
+            v["systemMessage"],
+            "Axle startup: call `whoami` to check your session and held tasks, then continue any handoff; use `fetch_inbox` for unread messages."
+        );
+        assert_eq!(v.as_object().unwrap().len(), 2, "{v}");
     }
 );
 
