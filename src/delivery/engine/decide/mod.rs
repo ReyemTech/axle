@@ -415,9 +415,12 @@ pub mod marks {
     /// Commits the reviewer reviewed that the snapshot may no longer show:
     /// `{"codex_commits": [..]}`.
     pub const REVIEWED_COMMITS: &str = "codex_commits";
-    /// A request Axle sent: `{"requested_head", "at"}` (RFC 3339).
+    /// A request Axle sent: `{"requested_head", "at", "request_comment"}` (`at` RFC 3339;
+    /// `request_comment` the forge id of Axle's request comment the mark is timed at, when
+    /// the snapshot showed it).
     pub const REQUESTED_HEAD: &str = "requested_head";
     pub const AT: &str = "at";
+    pub const REQUEST_COMMENT: &str = "request_comment";
     /// The review cap was reached on the PR (the old poller's `cap_reached`, persisted even
     /// when no cap comment could be posted): `{"cap_reached": true}`.
     pub const CAP_REACHED: &str = "cap_reached";

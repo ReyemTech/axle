@@ -13,7 +13,9 @@
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::marks::{AT, PATCH_HASH, REQUESTED_HEAD, REVIEWED_COMMITS, REVIEWED_HEAD};
+use super::marks::{
+    AT, PATCH_HASH, REQUEST_COMMENT, REQUESTED_HEAD, REVIEWED_COMMITS, REVIEWED_HEAD,
+};
 use super::{Action, ActionKind, Decision, RuleContext, RuleId, pr_label, short};
 use crate::delivery::engine::model::{CheckRollup, PrSnapshot};
 use crate::delivery::engine::review::{distinct_rounds, reviewed};
@@ -131,17 +133,26 @@ pub fn rule(
         })
         .filter(|c| ctx.reviewer.is_request(&c.body) && after_last(c.created_at))
         .collect();
-    // A timed mark is Axle's own request, made by its credential, and is timed at its own
-    // request comment: its author is the author of Axle's request comment nearest that time
-    // (a person's when the merge token is a person's), and a bot's when no such comment is
-    // in the snapshot. Neither an older request made with a person's token nor a newer one
-    // for another head decides it.
-    let marked_by_bot = |t: OffsetDateTime| {
-        requests
+    // A timed mark is Axle's own request, made by its credential. Its author is the author
+    // of that request's own comment: the one the mark names (`request_comment`). A mark that
+    // names none (written before marks recorded it) is paired with the newest marker comment
+    // posted at or before its time, never a later one: a mark is written once its comment
+    // is posted. A person's when the merge token is a person's; a bot's when that comment is
+    // not in the snapshot. A request nearer in time that is not its own (another head's)
+    // does not decide it.
+    let marked_by_bot = |m: &EngineMark, t: OffsetDateTime| {
+        let mut marked = s
+            .conversation
+            .comments
             .iter()
-            .filter(|c| c.body.contains(REQUEST_MARKER))
-            .min_by_key(|c| (c.created_at - t).abs())
-            .is_none_or(|c| c.author.as_ref().is_some_and(|a| a.bot))
+            .filter(|c| c.body.contains(REQUEST_MARKER));
+        let own = match mark_str(m, REQUEST_COMMENT) {
+            Some(id) => marked.find(|c| c.id == id),
+            None => marked
+                .filter(|c| c.created_at <= t)
+                .max_by_key(|c| c.created_at),
+        };
+        own.is_none_or(|c| c.author.as_ref().is_some_and(|a| a.bot))
     };
     let asked = requests
         .iter()
@@ -150,10 +161,12 @@ pub fn rule(
             marks
                 .iter()
                 .filter(|m| mark_str(m, REQUESTED_HEAD).is_some_and(|h| same(h, head)))
-                .filter_map(|m| mark_str(m, AT))
-                .filter_map(|t| OffsetDateTime::parse(t, &Rfc3339).ok())
-                .filter(|t| after_last(*t))
-                .map(|t| (t, marked_by_bot(t))),
+                .filter_map(|m| {
+                    let t = OffsetDateTime::parse(mark_str(m, AT)?, &Rfc3339).ok()?;
+                    Some((m, t))
+                })
+                .filter(|(_, t)| after_last(*t))
+                .map(|(m, t)| (t, marked_by_bot(m, t))),
         )
         .max_by_key(|(t, _)| *t);
     let mut lapsed = None;
@@ -702,6 +715,49 @@ pub(crate) mod tests {
         // The person's request at 12:10 is the newest and lapsed at 12:40: Codex ignored a
         // person, not the bot, so the engine asks again instead of telling the owner.
         assert!(matches!(act(r).kind, ActionKind::RequestReview { .. }));
+    }
+
+    #[test]
+    fn review_round_pairs_a_mark_with_the_request_comment_it_names() {
+        // Two heads' requests seconds apart: Axle's GitHub App asked for this head, and a
+        // person's marker request for the earlier head sits nearer the mark's time. The mark
+        // names its own comment, so the person's request does not make it a person's: the
+        // lapse tells the owner instead of asking the bot's ignored way again.
+        let c = ctx(TaskStatus::Claimed);
+        let asked = datetime!(2026-12-09 11:50 UTC);
+        let mut s = due();
+        s.conversation
+            .comments
+            .push(bot_request(asked - time::Duration::seconds(3)));
+        s.conversation.comments.push(comment(
+            "c-pat",
+            person("octo", false),
+            &format!("@codex review\n\n{REQUEST_MARKER}"),
+            asked - time::Duration::seconds(1),
+        ));
+        let timed = mark(json!({
+            "requested_head": HEAD,
+            "at": "2026-12-09T11:50:00Z",
+            "request_comment": "c-bot",
+        }));
+        let later = asked + time::Duration::minutes(31);
+        assert_eq!(
+            act(rule(&s, &[timed], &c, later)).kind,
+            ActionKind::NoteReviewWanted {
+                round: 2,
+                ignored_at: Some(asked)
+            }
+        );
+        // The same mark naming the person's comment is a person's request: ask again.
+        let theirs = mark(json!({
+            "requested_head": HEAD,
+            "at": "2026-12-09T11:50:00Z",
+            "request_comment": "c-pat",
+        }));
+        assert!(matches!(
+            act(rule(&s, &[theirs], &c, later)).kind,
+            ActionKind::RequestReview { .. }
+        ));
     }
 
     #[test]

@@ -22,7 +22,9 @@ use super::compare::{
     payload_repo_is,
 };
 use super::decide::findings_note;
-use super::decide::marks::{AT, PATCH_HASH, REQUESTED_HEAD, REVIEWED_COMMITS, REVIEWED_HEAD};
+use super::decide::marks::{
+    AT, PATCH_HASH, REQUEST_COMMENT, REQUESTED_HEAD, REVIEWED_COMMITS, REVIEWED_HEAD,
+};
 use super::decide::{Action, ActionKind, Decision};
 use super::execute::send_key;
 use super::model::PrSnapshot;
@@ -74,23 +76,23 @@ fn review_marks(b: &BackfillPr<'_>) -> Vec<(String, &'static str, serde_json::Va
         // When it was asked: Axle's request comment on the PR if the snapshot shows it, else
         // now (a request the poller made is at least this recent as far as the engine knows).
         use crate::service::delivery::review_rounds::REQUEST_MARKER;
-        let at = b
+        // The mark names that comment, so its author is read from exactly that comment.
+        let comment = b
             .snapshot
             .conversation
             .comments
             .iter()
             .filter(|c| c.body.contains(REQUEST_MARKER))
-            .map(|c| c.created_at)
-            .max()
-            .unwrap_or(b.now);
-        let at = at
+            .max_by_key(|c| c.created_at);
+        let at = comment
+            .map_or(b.now, |c| c.created_at)
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default();
-        out.push((
-            h.clone(),
-            "review_round.backfill.request",
-            json!({ REQUESTED_HEAD: h, AT: at }),
-        ));
+        let detail = match comment {
+            Some(c) => json!({ REQUESTED_HEAD: h, AT: at, REQUEST_COMMENT: c.id }),
+            None => json!({ REQUESTED_HEAD: h, AT: at }),
+        };
+        out.push((h.clone(), "review_round.backfill.request", detail));
     }
     out
 }
