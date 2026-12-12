@@ -110,7 +110,14 @@ pub async fn app_sync(
             }
         }));
     }
-    sync_with(env, &client, args).await
+    let out = sync_with(env, &client, args).await?;
+    crate::cli::flow::current().say(
+        env.out,
+        Level::Info,
+        "This syncs the App's settings; to import its repositories as projects, run \
+         axl github repos sync",
+    );
+    Ok(out)
 }
 
 /// The sync, over a connected owner client (`app create` hands off here).

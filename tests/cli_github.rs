@@ -1092,6 +1092,7 @@ async fn app_sync_in_sync_changes_nothing() {
     assert!(got.in_sync(), "{:?}", got.report);
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("GitHub App axle-acme is in sync"), "{text}");
+    assert!(text.contains("axl github repos sync"), "{text}");
     assert!(hooks.opened().is_empty());
     assert!(
         !methods(&s.stub).iter().any(|m| m.starts_with("PATCH")),
@@ -1436,4 +1437,122 @@ async fn server_check_records_drift_once_and_clears_in_sync() {
     run().await;
     assert!(s.state.app_drift.drift().is_none(), "in sync clears it");
     assert_eq!(s.state.app_drift.summary().map(|(_, n)| n), Some(0));
+}
+
+fn repos_args(installation: Option<&str>, json: bool) -> axle::cli::github::ReposSyncArgs {
+    axle::cli::github::ReposSyncArgs {
+        installation: installation.map(str::to_string),
+        json,
+        no_browser: true,
+    }
+}
+
+/// Installation 77's token and its first page of repositories.
+fn repos_page(s: &Server, page: StubResponse) {
+    s.stub.on(
+        "POST",
+        "/app/installations/77/access_tokens",
+        vec![StubResponse::json(
+            201,
+            json!({ "token": "ghs_77", "expires_at": "2099-01-01T00:00:00Z" }),
+        )],
+    );
+    s.stub.on(
+        "GET",
+        "/installation/repositories?per_page=100&page=1",
+        vec![page],
+    );
+}
+
+#[tokio::test]
+async fn repos_sync_imports_and_prints_each_installation() {
+    let s = server_with_app(installations_json(&full_perms(), &full_events())).await;
+    repos_page(
+        &s,
+        StubResponse::ok(json!({ "repositories": [
+            { "id": 1, "full_name": "acme/web" }, { "id": 2, "full_name": "acme/api" }
+        ]})),
+    );
+    let home = TempHome::new();
+    let hooks = Hooks::owner();
+    let mut out = Vec::new();
+    let got = axle::cli::github::repos_sync(
+        &mut env(&home, &s, &mut out, &hooks),
+        repos_args(None, false),
+    )
+    .await
+    .unwrap();
+    assert!(got.complete());
+    assert_eq!(got.accounts.len(), 1);
+    assert_eq!(got.accounts[0].installation, "77");
+    assert_eq!(got.accounts[0].created, 2);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("acme") && text.contains("complete"), "{text}");
+    let imported = s
+        .state
+        .store
+        .list_projects()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.app_visible == Some(true))
+        .count();
+    assert_eq!(imported, 2);
+}
+
+#[tokio::test]
+async fn repos_sync_flags_an_incomplete_listing() {
+    let s = server_with_app(installations_json(&full_perms(), &full_events())).await;
+    let next = format!(
+        "<{}/installation/repositories?per_page=100&page=2>; rel=\"next\"",
+        s.stub.url
+    );
+    repos_page(
+        &s,
+        StubResponse::ok(json!({ "repositories": [ { "id": 1, "full_name": "acme/web" } ]}))
+            .header("link", &next)
+            .header("x-ratelimit-remaining", "0"),
+    );
+    let home = TempHome::new();
+    let hooks = Hooks::owner();
+    let mut out = Vec::new();
+    let got = axle::cli::github::repos_sync(
+        &mut env(&home, &s, &mut out, &hooks),
+        repos_args(Some("77"), false),
+    )
+    .await
+    .unwrap();
+    assert!(!got.complete());
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("INCOMPLETE"), "{text}");
+}
+
+#[tokio::test]
+async fn repos_sync_json_and_unknown_installation() {
+    let s = server_with_app(installations_json(&full_perms(), &full_events())).await;
+    repos_page(
+        &s,
+        StubResponse::ok(json!({ "repositories": [ { "id": 1, "full_name": "acme/web" } ]})),
+    );
+    let home = TempHome::new();
+    let hooks = Hooks::owner();
+    let mut out = Vec::new();
+    axle::cli::github::repos_sync(
+        &mut env(&home, &s, &mut out, &hooks),
+        repos_args(None, true),
+    )
+    .await
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["accounts"][0]["created"], 1);
+    assert_eq!(v["accounts"][0]["complete"], true);
+    assert_eq!(v["accounts"][0]["renamed"], 0);
+
+    let mut out = Vec::new();
+    let err = axle::cli::github::repos_sync(
+        &mut env(&home, &s, &mut out, &hooks),
+        repos_args(Some("999"), false),
+    )
+    .await;
+    assert!(err.is_err());
 }

@@ -527,9 +527,32 @@ enum GithubCommand {
         no_browser: bool,
     },
     /// Revoke a stored GitHub credential by id (see `axl github status`)
+    /// The repositories of the GitHub App's installations, as projects.
+    Repos {
+        #[command(subcommand)]
+        command: GithubReposCommand,
+    },
     Revoke {
         id: uuid::Uuid,
         /// Print the owner-approval URL instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GithubReposCommand {
+    /// List every bound installation's repositories and record them as projects: new
+    /// repositories become projects, an agent's project of the same repository is linked,
+    /// and repositories no longer listed are marked no longer visible (never deleted).
+    Sync {
+        /// Only this installation (its id).
+        #[arg(long, value_name = "ID")]
+        installation: Option<String>,
+        /// Print the server's JSON answer.
+        #[arg(long)]
+        json: bool,
+        /// Print the approval page instead of opening a browser.
         #[arg(long)]
         no_browser: bool,
     },
@@ -1384,6 +1407,31 @@ async fn github(command: GithubCommand) -> CliResult {
                 flow.outro("Out of sync");
                 std::process::exit(i32::from(axle::cli::github::DRIFT_EXIT));
             }
+        }
+        GithubCommand::Repos {
+            command:
+                GithubReposCommand::Sync {
+                    installation,
+                    json,
+                    no_browser,
+                },
+        } => {
+            let flow = axle::cli::flow::select(axle::cli::flow::process_flow_kind(json));
+            flow.intro("axl github repos sync");
+            let got = axle::cli::github::repos_sync(
+                &mut env,
+                axle::cli::github::ReposSyncArgs {
+                    installation,
+                    json,
+                    no_browser,
+                },
+            )
+            .await?;
+            flow.outro(if got.complete() {
+                "Projects in sync"
+            } else {
+                "Some listings incomplete"
+            });
         }
         GithubCommand::Status { json, no_browser } => {
             axle::cli::github::status(
