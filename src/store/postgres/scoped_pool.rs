@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use sqlx::postgres::{PgListener, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool, Postgres, SqlSafeStr, Transaction};
 
 use crate::domain::ScopeId;
@@ -22,6 +23,9 @@ use crate::store::{AcquireObserver, AcquireSlot, StoreResult};
 
 pub(super) struct ScopedPool {
     pool: PgPool,
+    /// LISTEN retains one connection for its lifetime, so it cannot use the runtime pool:
+    /// with `AXL_DB_POOL_SIZE=1` it would starve every scoped query.
+    listener_pool: PgPool,
     scope: ScopeId,
     /// Shared by every handle on this pool (`rebound`).
     acquire: Arc<AcquireSlot>,
@@ -29,8 +33,12 @@ pub(super) struct ScopedPool {
 
 impl ScopedPool {
     pub(super) fn new(pool: PgPool, scope: ScopeId) -> Self {
+        let listener_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with((*pool.connect_options()).clone());
         Self {
             pool,
+            listener_pool,
             scope,
             acquire: Arc::default(),
         }
@@ -40,6 +48,7 @@ impl ScopedPool {
     pub(super) fn rebound(&self, scope: ScopeId) -> Self {
         Self {
             pool: self.pool.clone(),
+            listener_pool: self.listener_pool.clone(),
             scope,
             acquire: self.acquire.clone(),
         }
@@ -58,6 +67,12 @@ impl ScopedPool {
 
     pub(super) fn scope_id(&self) -> ScopeId {
         self.scope
+    }
+
+    /// Opens the dedicated connection used to receive this scope's notifications. Outbox
+    /// rows are still read through `read()` so row-level security is bound per transaction.
+    pub(super) async fn listener(&self) -> Result<PgListener, sqlx::Error> {
+        PgListener::connect_with(&self.listener_pool).await
     }
 
     /// A read-only transaction bound to the scope. A read needs no commit: dropping it

@@ -183,7 +183,9 @@ rebase` works as before.
 ### Release PRs
 
 release-plz's PRs (`release-plz-*` branches) skip every job on the pull request, so `ci-ok`
-passes at once. In the queue they get the full run, since a group can hold other PRs too.
+passes at once. In the queue `scripts/ci/release-only.sh` checks the group's diff: when it
+changes only `CHANGELOG.md` and this crate's own `version` in `Cargo.toml` and `Cargo.lock`,
+every job is skipped and `ci-ok` passes; anything else in the group gets the full run.
 
 ### Maintainers: the `main` ruleset
 

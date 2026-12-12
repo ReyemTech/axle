@@ -64,6 +64,37 @@ pub struct PrSnapshot {
     pub mergeable: Option<String>,
 }
 
+/// A merge-queue reading to record on a PR row (see `Store::set_pr_queue`).
+#[derive(Debug, Clone)]
+pub struct PrQueueWrite {
+    pub task: TaskId,
+    /// The PR's `owner/name` and number: the row written.
+    pub repo: String,
+    pub number: i64,
+    /// The head the reading was taken at: written only while the row is at it.
+    pub head_sha: String,
+    /// The entry (`None`: not queued).
+    pub queue: Option<crate::domain::PrQueue>,
+    /// When the reading was taken: an older reading than the stored one is not written.
+    pub observed_at: OffsetDateTime,
+}
+
+/// The merge-queue entry a PR row shows: its stored state and position, only while the
+/// reading's head is the row's head (a push after it takes the PR out of the queue).
+pub fn pr_queue_of(
+    state: Option<String>,
+    position: Option<i64>,
+    at_head: Option<&str>,
+    head: Option<&str>,
+) -> Option<crate::domain::PrQueue> {
+    match (state, position, at_head, head) {
+        (Some(state), Some(position), Some(a), Some(h)) if a.eq_ignore_ascii_case(h) => {
+            Some(crate::domain::PrQueue { state, position })
+        }
+        _ => None,
+    }
+}
+
 /// A CI reading to record (see `Store::set_ci`).
 #[derive(Debug, Clone)]
 pub struct CiWrite {

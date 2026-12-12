@@ -30,6 +30,8 @@ pub mod webhook;
 
 #[doc(hidden)]
 pub use query::{ONE_PR_QUERY, OPEN_PRS_QUERY, THREADS_QUERY};
+#[doc(hidden)]
+pub use query::{ONE_PR_QUEUE_QUERY, OPEN_PRS_QUEUE_QUERY};
 
 use transport::Transport;
 
@@ -65,6 +67,9 @@ pub struct GithubForge {
     /// on after it, so deployments past the per-read cap are reached in turn. Keyed by
     /// environment too, because each environment reads its own filtered list.
     deploy_cursors: Mutex<HashMap<(String, String), i64>>,
+    /// Per lowercased repository path, until when its PRs are read without the merge-queue
+    /// fields, after GitHub refused them (`queue_refused`). In memory.
+    queue_off: Mutex<HashMap<String, time::OffsetDateTime>>,
 }
 
 impl GithubForge {
@@ -89,6 +94,7 @@ impl GithubForge {
             cursors: Mutex::new(HashMap::new()),
             deploy_states: Mutex::new(HashMap::new()),
             deploy_cursors: Mutex::new(HashMap::new()),
+            queue_off: Mutex::new(HashMap::new()),
         }
     }
 
@@ -360,6 +366,59 @@ impl GithubForge {
     }
 }
 
+/// How long a repository whose merge-queue fields GitHub refused is read without them
+/// before they are asked for again (an App's new permission accepted meanwhile).
+pub const QUEUE_RETRY_AFTER: time::Duration = time::Duration::hours(1);
+
+/// Whether `e` is GitHub refusing the `Mq` fragment's fields: a missing permission on one of
+/// them, or a query error naming one (a server without merge queues).
+pub fn queue_refused(e: &ObserveError) -> bool {
+    let names = |t: &str| query::QUEUE_FIELD_WORDS.iter().any(|w| t.contains(w));
+    match e {
+        ObserveError::MissingPermission {
+            permission: Some(p),
+            ..
+        } => names(p),
+        ObserveError::Query { messages } => messages.iter().any(|m| names(m)),
+        _ => false,
+    }
+}
+
+impl GithubForge {
+    /// One PR read: `with_queue` (the query with the `Mq` fragment) unless GitHub refused
+    /// the merge-queue fields for this repository within `QUEUE_RETRY_AFTER`, then `plain`.
+    /// A refusal is remembered and the read is sent again as `plain`, so a credential
+    /// without merge-queue access reads PRs as before, without the queue view.
+    async fn read_prs<T: serde::de::DeserializeOwned>(
+        &self,
+        r: &RepoRef,
+        with_queue: &str,
+        plain: &str,
+        vars: serde_json::Value,
+    ) -> Result<T, ObserveError> {
+        let key = r.to_string().to_ascii_lowercase();
+        let now = self.clock.now();
+        let off = self
+            .queue_off
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|until| now < *until);
+        if !off {
+            match self.transport.graphql(r, with_queue, vars.clone()).await {
+                Err(e) if queue_refused(&e) => {
+                    self.queue_off
+                        .lock()
+                        .unwrap()
+                        .insert(key, now + QUEUE_RETRY_AFTER);
+                }
+                other => return other,
+            }
+        }
+        self.transport.graphql(r, plain, vars).await
+    }
+}
+
 #[async_trait]
 impl Forge for GithubForge {
     fn kind(&self) -> ForgeKind {
@@ -406,9 +465,9 @@ impl Forge for GithubForge {
             let mut page = 1;
             while page <= query::MAX_PAGES {
                 let read = self
-                    .transport
-                    .graphql(
+                    .read_prs(
                         &r,
+                        query::OPEN_PRS_QUEUE_QUERY,
                         query::OPEN_PRS_QUERY,
                         json!({"owner": r.owner, "name": r.name,
                                "first": query::PR_PAGE, "after": cursor}),
@@ -479,9 +538,9 @@ impl Forge for GithubForge {
     ) -> Result<Option<PrSnapshot>, ObserveError> {
         let r = Self::repo_ref(repo)?;
         let data: query::OneData = self
-            .transport
-            .graphql(
+            .read_prs(
                 &r,
+                query::ONE_PR_QUEUE_QUERY,
                 query::ONE_PR_QUERY,
                 json!({"owner": r.owner, "name": r.name, "n": number}),
             )

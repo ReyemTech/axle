@@ -188,7 +188,10 @@ async fn engine_tick_observes_projects_and_decides() {
     assert_eq!((r.enqueued, r.finished, r.failed), (1, 1, 0));
     // The linked PR #7 went through the rules: one decision per rule.
     assert_eq!(r.decided, 1);
-    assert_eq!(f.raw.count("SELECT count(*) FROM engine_actions").await, 9);
+    assert_eq!(
+        f.raw.count("SELECT count(*) FROM engine_actions").await,
+        axle::delivery::engine::owners::BUILTIN_RULES.len() as i64
+    );
     assert!(
         f.store
             .pr_snapshot(&key7(&host_of(&f)))
@@ -401,6 +404,40 @@ async fn engine_reconciles_fast_without_webhooks() {
         engine.reconcile_every().await,
         std::time::Duration::from_secs(90)
     );
+}
+
+#[tokio::test]
+async fn bus_nudge_reaches_the_delivery_engine() {
+    let f = fx(&[("AXL_ENGINE_RECONCILE_SECS", "3600")], &["acme/web"]).await;
+    let engine = Arc::new(Engine::from_state(&f.state).unwrap());
+    let shutdown = axle::http::Shutdown::new();
+    let runner = tokio::spawn(engine.clone().run(shutdown.clone()));
+
+    f.state
+        .bus
+        .nudge_engine(&host_of(&f), &RepoRef::parse("other/repo").unwrap())
+        .await
+        .unwrap();
+
+    let key = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: host_of(&f),
+        path: "other/repo".into(),
+    }
+    .key(REPO_WORK);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if f.store.engine_work(&key).await.unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the bus nudge enqueues work on this engine replica");
+
+    shutdown.trigger();
+    runner.await.unwrap();
 }
 
 #[tokio::test]

@@ -30,6 +30,7 @@ const PB: &str = "github.com/acme/b";
 struct Env {
     store: Arc<dyn Store>,
     clock: Arc<TestClock>,
+    bus: EventBus,
     wake: Arc<WakeService>,
     tasks: Arc<TaskService>,
     messages: Arc<MessageService>,
@@ -60,12 +61,13 @@ impl Env {
         );
         let messages = Arc::new(
             MessageService::new(store.clone(), clock.clone())
-                .with_events(bus)
+                .with_events(bus.clone())
                 .with_wake(wake.clone()),
         );
         Self {
             store,
             clock,
+            bus,
             wake,
             tasks,
             messages,
@@ -420,6 +422,52 @@ store_matrix!(
             "not sent within {limit:?} of the turn ending"
         );
         assert!(env.pending(&owner).await.is_empty());
+        shutdown.trigger();
+        ticker.await.unwrap();
+    }
+);
+
+store_matrix!(
+    a_settled_event_flushes_deferred_wakes_on_another_replica,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let owner = env.session_of(PA, "a").await;
+        let task = env.task(PA, "fix the build", false).await;
+        env.claim(&owner, task.id).await;
+        env.busy(&owner).await;
+        env.human_post(task.id, "please continue").await;
+
+        let replica = Arc::new(
+            WakeService::new(env.store.clone(), env.clock.clone(), &config())
+                .with_events(env.bus.clone()),
+        );
+        let shutdown = axle::http::Shutdown::new();
+        let ticker = replica.spawn_ticker(shutdown.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let stopped = std::time::Instant::now();
+        env.wake
+            .on_turn(owner.session.id, TurnState::Idle)
+            .await
+            .unwrap();
+        env.clock.advance(Duration::seconds(6));
+        env.beat(&owner).await;
+
+        let limit = axle::service::wake::TICK - std::time::Duration::from_secs(3);
+        while env
+            .count(WakeOutcome::Sent, Some(owner.session.id), Some(task.id))
+            .await
+            == 0
+            && stopped.elapsed() < limit
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            env.count(WakeOutcome::Sent, Some(owner.session.id), Some(task.id))
+                .await,
+            1,
+            "the settled event should wake the other replica's ticker within {limit:?}"
+        );
         shutdown.trigger();
         ticker.await.unwrap();
     }

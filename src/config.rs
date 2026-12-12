@@ -19,6 +19,8 @@ pub enum ConfigError {
     BadNumber(&'static str, String),
     #[error("invalid AXL_BIND address: {0}")]
     BadBind(String),
+    #[error("AXL_ROLE must be api, worker or all, got {0:?}")]
+    BadRole(String),
     #[error("invalid AXL_METRICS_BIND address: {0}")]
     BadMetricsBind(String),
     #[error("AXL_METRICS_BIND must differ from the server's own address {0}")]
@@ -309,9 +311,29 @@ impl Backend {
     }
 }
 
+/// Which parts of `axl serve` run in this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerRole {
+    Api,
+    Worker,
+    All,
+}
+
+impl ServerRole {
+    fn parse(raw: String) -> Result<Self, ConfigError> {
+        match raw.trim() {
+            "api" => Ok(Self::Api),
+            "worker" => Ok(Self::Worker),
+            "all" => Ok(Self::All),
+            _ => Err(ConfigError::BadRole(raw)),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub backend: Backend,
+    pub role: ServerRole,
     /// Maximum runtime database connections (`AXL_DB_POOL_SIZE`), unset to keep SQLx's
     /// backend default. In-memory SQLite always uses one connection.
     pub db_pool_size: Option<u32>,
@@ -496,9 +518,17 @@ impl ServerConfig {
         overrides: Overrides,
     ) -> Result<Self, ConfigError> {
         let url = required(&get, "DATABASE_URL")?;
-        let mode = match get("AXL_UI_AUTH") {
-            Some(raw) => UiAuthMode::parse(&raw)?,
-            None => UiAuthMode::Auto,
+        let role = get("AXL_ROLE")
+            .map(ServerRole::parse)
+            .transpose()?
+            .unwrap_or(ServerRole::All);
+        let mode = if role == ServerRole::Worker {
+            UiAuthMode::None
+        } else {
+            match get("AXL_UI_AUTH") {
+                Some(raw) => UiAuthMode::parse(&raw)?,
+                None => UiAuthMode::Auto,
+            }
         };
         // A set secret must be usable, unless the UI is explicitly without sign-in.
         let admin_secret = match get("AXL_ADMIN_SECRET") {
@@ -542,6 +572,7 @@ impl ServerConfig {
         let sqlite_busy_timeout_secs = positive(&get, "AXL_SQLITE_BUSY_TIMEOUT_SECS", 5)?;
         Ok(Self {
             backend: Backend::from_urls(&url, get("AXL_MIGRATE_DATABASE_URL").as_deref())?,
+            role,
             db_pool_size,
             sqlite_busy_timeout_secs,
             bind,

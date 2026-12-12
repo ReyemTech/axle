@@ -59,7 +59,7 @@ pub struct ReviewFacts {
 }
 
 /// A PR that mentions a task's short id, offered on the task page when several do.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CandidatePr {
     pub number: i64,
     pub url: String,
@@ -538,6 +538,38 @@ impl DeliveryService {
             })
             .await?;
         if written.is_some_and(|w| w.changed) {
+            self.notifier()
+                .changed(task, TaskEventKind::CiChanged)
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Records `pr`'s merge-queue entry at `head_sha` as the engine read it at `observed_at`
+    /// (`None`: not queued), and refreshes the boards when it changed.
+    pub async fn record_queue(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        head_sha: &str,
+        queue: Option<crate::domain::PrQueue>,
+        observed_at: time::OffsetDateTime,
+    ) -> Result<(), DeliveryError> {
+        let Some(number) = pr.number else {
+            return Ok(());
+        };
+        let written = self
+            .store
+            .set_pr_queue(&crate::store::PrQueueWrite {
+                task: task.id,
+                repo: pr.repo.clone(),
+                number,
+                head_sha: head_sha.to_string(),
+                queue,
+                observed_at,
+            })
+            .await?;
+        if written == Some(true) {
             self.notifier()
                 .changed(task, TaskEventKind::CiChanged)
                 .await;

@@ -235,12 +235,17 @@ store_matrix!(pass_carries_a_review_across_a_pure_rebase, |store: Arc<
         .filter(|m| m.rule.starts_with(PATCH_MARK))
         .collect();
     assert_eq!(patch.len(), 2, "one patch mark per head seen: {marks:?}");
-    let carry: Vec<_> = marks.iter().filter(|m| m.rule == CARRY_MARK).collect();
+    let carry: Vec<_> = marks
+        .iter()
+        .filter(|m| m.rule.starts_with(CARRY_MARK))
+        .collect();
     assert_eq!(carry.len(), 1, "{marks:?}");
     assert_eq!(carry[0].head_sha, "cccccccc3");
     assert_eq!(carry[0].detail["reviewed_head"], "cccccccc3");
     assert_eq!(carry[0].detail["carried_from"], "aaaaaaaa1");
     assert_eq!(carry[0].detail["carried_at"], "2026-12-09T09:16:00Z");
+    assert_eq!(carry[0].detail["carried_target"], "main");
+    assert_eq!(carry[0].detail["carried_hash"], "hash-a");
     // A restack on top of the rebase carries from the reviewed head too; passes again
     // write nothing new.
     clock.advance(Duration::minutes(10));
@@ -284,7 +289,7 @@ store_matrix!(pass_spends_a_round_on_a_changed_patch, |store: Arc<
             .await
             .unwrap()
             .iter()
-            .all(|m| m.rule != CARRY_MARK)
+            .all(|m| !m.rule.starts_with(CARRY_MARK))
     );
 });
 
@@ -389,6 +394,82 @@ store_matrix!(pass_does_not_carry_the_pre_retarget_patch, |store: Arc<
             .await
             .unwrap()
             .iter()
-            .all(|m| m.rule != CARRY_MARK)
+            .all(|m| !m.rule.starts_with(CARRY_MARK))
     );
 });
+
+store_matrix!(
+    pass_drops_a_carry_when_the_head_is_retargeted,
+    |store: Arc<dyn Store>| async move {
+        let (d, clock) = after_push(&store, "cccccccc3", Some("hash-a")).await;
+        assert_eq!(d.decision, DecisionKind::Skip, "{d:?}");
+        // The carried head is retargeted without a push: its diff against the new base is a
+        // patch nobody reviewed, so the carry no longer holds and the head gets its round.
+        clock.advance(Duration::minutes(10));
+        store_snapshot(
+            &store,
+            &snapshot_on(
+                "cccccccc3",
+                "feat/other",
+                Some("hash-x"),
+                true,
+                clock_now(&clock),
+            ),
+        )
+        .await;
+        pass(&store, &clock).run().await;
+        let d = round_on(&store, "cccccccc3").await;
+        assert_eq!(d.decision, DecisionKind::Action, "{d:?}");
+        // Retargeted back to main (the carried patch again): the carry holds again.
+        clock.advance(Duration::minutes(10));
+        store_snapshot(
+            &store,
+            &snapshot_on("cccccccc3", "main", Some("hash-a"), true, clock_now(&clock)),
+        )
+        .await;
+        pass(&store, &clock).run().await;
+        let d = round_on(&store, "cccccccc3").await;
+        assert_eq!(d.decision, DecisionKind::Skip, "{d:?}");
+        assert!(d.reason.contains("carried forward"), "{d:?}");
+    }
+);
+
+store_matrix!(
+    a_pass_that_loses_a_mark_race_decides_with_the_stored_row,
+    |store: Arc<dyn Store>| async move {
+        // Another pass recorded this head's context after this pass read its marks.
+        let detail = serde_json::json!({
+            "patch_head": "aaaaaaaa1",
+            "patch_target": "main",
+            "patch_hash": "hash-a",
+            "patch_seq": 0,
+        });
+        assert!(
+            store
+                .put_engine_mark(&axle::store::EngineMarkWrite {
+                    key: &pr9(),
+                    head_sha: "aaaaaaaa1",
+                    rule: "review_round.patch#0",
+                    detail: &detail,
+                    now: T0,
+                })
+                .await
+                .unwrap()
+        );
+        let mut marks = Vec::new();
+        let log: LogSink = Arc::new(|_| {});
+        axle::delivery::engine::rules::record_review_carry(
+            &*store,
+            &pr9(),
+            &snapshot_on("aaaaaaaa1", "main", Some("hash-a"), false, T0),
+            &Codex,
+            &mut marks,
+            T0 + Duration::minutes(1),
+            &log,
+        )
+        .await;
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert_eq!(marks[0].rule, "review_round.patch#0");
+        assert_eq!(marks[0].created_at, T0);
+    }
+);

@@ -668,7 +668,7 @@ impl HandoffService {
         bus: &EventBus,
         shutdown: Shutdown,
     ) -> tokio::task::JoinHandle<()> {
-        let mut rx = bus.subscribe();
+        let mut rx = bus.subscribe_local();
         tokio::spawn(async move {
             loop {
                 let next = tokio::select! {
@@ -836,20 +836,22 @@ impl HandoffService {
 
     /// Runs `tick` every `rules::HANDOFF_TICK` until `shutdown` fires; a failed tick is logged.
     pub fn spawn_ticker(self: Arc<Self>, shutdown: Shutdown) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
-            let mut every = tokio::time::interval(rules::HANDOFF_TICK);
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = every.tick() => {
-                        if let Err(e) = self.tick().await {
-                            eprintln!("axl: handoff tick failed: {e}");
-                        }
+        tokio::spawn(self.run_ticker(shutdown))
+    }
+
+    pub(crate) async fn run_ticker(self: Arc<Self>, shutdown: Shutdown) {
+        let mut every = tokio::time::interval(rules::HANDOFF_TICK);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = every.tick() => {
+                    if let Err(e) = self.tick().await {
+                        eprintln!("axl: handoff tick failed: {e}");
                     }
-                    () = shutdown.wait() => break,
                 }
+                () = shutdown.wait() => break,
             }
-        })
+        }
     }
 
     /// `h` when it still stands. A saved (or awaiting the clear) handoff whose session kept

@@ -719,6 +719,56 @@ impl PostgresStore {
         Ok(done == 1)
     }
 
+    pub(super) async fn set_pr_queue(
+        &self,
+        w: &crate::store::PrQueueWrite,
+    ) -> StoreResult<Option<bool>> {
+        let mut tx = begin(&self.db).await?;
+        let row = sqlx::query(
+            "SELECT url, head_sha, merge_queue_state, merge_queue_position, merge_queue_head,
+                    merge_queue_at
+               FROM task_prs WHERE task_id = $1 AND repo = $2 AND number = $3 FOR UPDATE",
+        )
+        .bind(w.task.as_uuid())
+        .bind(&w.repo)
+        .bind(w.number)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let head: Option<String> = row.try_get("head_sha")?;
+        let at: Option<OffsetDateTime> = row.try_get("merge_queue_at")?;
+        if head.as_deref() != Some(w.head_sha.as_str()) || at.is_some_and(|at| at > w.observed_at) {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let before = crate::store::pr_queue_of(
+            row.try_get("merge_queue_state")?,
+            row.try_get("merge_queue_position")?,
+            row.try_get::<Option<String>, _>("merge_queue_head")?
+                .as_deref(),
+            head.as_deref(),
+        );
+        let url: String = row.try_get("url")?;
+        sqlx::query(
+            "UPDATE task_prs SET merge_queue_state = $2, merge_queue_position = $3,
+                    merge_queue_head = $4, merge_queue_at = $5
+              WHERE task_id = $1 AND url = $6",
+        )
+        .bind(w.task.as_uuid())
+        .bind(w.queue.as_ref().map(|q| q.state.as_str()))
+        .bind(w.queue.as_ref().map(|q| q.position))
+        .bind(&w.head_sha)
+        .bind(w.observed_at)
+        .bind(&url)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(before != w.queue))
+    }
+
     pub(super) async fn prs_by_branch(
         &self,
         repo: &str,

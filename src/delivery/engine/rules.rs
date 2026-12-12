@@ -161,7 +161,7 @@ pub fn stale_by(
 /// target branch or patch hash changes, `patch_mark_due`) and, when the reviewer's newest
 /// round carries forward to the head (`carry_from`), the carry (`CARRY_MARK`, a
 /// reviewed-head mark that auto-complete and the stack read). A mark is added to `marks`
-/// only when this call wrote it (a concurrent pass's row is read on the next pass). A failed
+/// as stored: this call's, or the row a concurrent pass wrote first under the same key. A failed
 /// write is logged and left out, so the PR is decided as if nothing carried (a round is
 /// spent, as before). Only an open PR's head is recorded.
 pub async fn record_review_carry(
@@ -174,7 +174,10 @@ pub async fn record_review_carry(
     log: &LogSink,
 ) {
     use super::decide::marks::CARRIED_AT;
-    use super::decide::review_round::{CARRIED_FROM, CARRY_MARK, carry_from, patch_mark_due};
+    use super::decide::review_round::{
+        CARRIED_FROM, CARRIED_HASH, CARRIED_TARGET, CARRY_MARK, carry_from, carry_holds,
+        patch_contexts, patch_mark_due,
+    };
     if snap.change.state != CrState::Open {
         return;
     }
@@ -197,7 +200,19 @@ pub async fn record_review_carry(
                 detail,
                 created_at: now,
             }),
-            Ok(false) => None,
+            // A concurrent pass wrote this head's mark first: decide with its row.
+            Ok(false) => match store.engine_marks(key).await {
+                Ok(stored) => stored
+                    .into_iter()
+                    .find(|m| m.rule == rule && m.head_sha.eq_ignore_ascii_case(head)),
+                Err(e) => {
+                    log(format!(
+                        "engine: rule pass {}#{}: {what} mark: {e}",
+                        key.repo_path, key.number
+                    ));
+                    None
+                }
+            },
             Err(e) => {
                 log(format!(
                     "engine: rule pass {}#{}: {what} mark: {e}",
@@ -214,7 +229,8 @@ pub async fn record_review_carry(
     }
     // A review already carried to this head (this engine's `CARRY_MARK`, or the old
     // poller's reviewed-head mark).
-    let carried = marks.iter().any(|m| {
+    // A carry from another patch context (a retarget since) no longer holds.
+    let carried = marks.iter().filter(|m| carry_holds(m, snap)).any(|m| {
         m.detail
             .get(REVIEWED_HEAD)
             .and_then(|v| v.as_str())
@@ -229,8 +245,22 @@ pub async fn record_review_carry(
     let at = now
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default();
-    let detail = json!({ REVIEWED_HEAD: head, CARRIED_FROM: c.from, CARRIED_AT: at });
-    if let Some(m) = put(CARRY_MARK.to_string(), detail, "carry").await {
+    // Bound to the head's current patch context (its `seq` names the mark, so a later
+    // context that carries again gets its own).
+    let target = snap.change.target_branch.as_str();
+    let Some(ctx) = patch_contexts(marks, head).pop().filter(|p| {
+        p.target.as_deref() == Some(target) && p.hash.as_deref() == Some(c.hash.as_str())
+    }) else {
+        return;
+    };
+    let detail = json!({
+        REVIEWED_HEAD: head,
+        CARRIED_FROM: c.from,
+        CARRIED_AT: at,
+        CARRIED_TARGET: target,
+        CARRIED_HASH: c.hash,
+    });
+    if let Some(m) = put(format!("{CARRY_MARK}#{}", ctx.seq), detail, "carry").await {
         marks.push(m);
     }
 }
@@ -998,6 +1028,7 @@ mod tests {
             default_branch: None,
             ci_failing_since: None,
             closed_at: None,
+            merge_queue: None,
         };
         let marks = virtual_marks(&key, &pr, now);
         assert_eq!(marks.len(), 1, "{marks:?}");

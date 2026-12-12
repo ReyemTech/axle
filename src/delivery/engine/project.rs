@@ -19,6 +19,7 @@ use crate::domain::{
     CiState, FindingState, HealthState, PrState, ReviewState, Task, TaskEventKind, TaskPr,
     TaskStatus,
 };
+use crate::events::{Event, EventBus};
 use crate::service::delivery::github::{MAX_FAILING, ReviewFacts};
 use crate::service::delivery::{DeliveryError, DeliveryService};
 use crate::store::{BranchSide, InFlight};
@@ -35,6 +36,8 @@ pub struct Projector {
     reviewer: Arc<dyn ReviewService>,
     /// Where the fallback match's candidates go (the task page reads them).
     handle: Option<EngineHandle>,
+    /// Relays the latest candidates so API replicas can render them too.
+    events: Option<EventBus>,
     /// Answers whether a force-pushed parent's new head contains its old one.
     forge: Option<Arc<dyn Forge>>,
 }
@@ -199,6 +202,7 @@ impl Projector {
             delivery,
             reviewer,
             handle: None,
+            events: None,
             forge: None,
         }
     }
@@ -366,9 +370,10 @@ impl Projector {
         Ok(complete)
     }
 
-    /// The forge retargeted a stacked PR itself after its parent merged (its row's base was
-    /// the merged parent's branch, and it now targets where that chain landed): its owner is
-    /// told once, with the restack guidance, and its cross-task stack parent is cleared.
+    /// The forge retargeted a stacked PR itself after its parent merged: its owner is told
+    /// once, with the restack guidance, and its cross-task stack parent is cleared. Usually
+    /// the old row base identifies the parent. If the PR was linked after GitHub had already
+    /// retargeted it, use the recorded stack parent when its target is the default branch.
     async fn noticed_retarget(
         &self,
         snap: &PrSnapshot,
@@ -386,22 +391,21 @@ impl Projector {
         else {
             return Ok(());
         };
-        let Some(old_base) = child.pr.base_ref.as_deref() else {
-            return Ok(());
-        };
         let target = snap.change.target_branch.as_str();
-        if old_base == target {
-            return Ok(());
-        }
-        let Some(parent) = store
-            .prs_by_branch(&repo, old_base, BranchSide::Head)
-            .await?
-            .into_iter()
-            .find(|p| p.state == PrState::Merged)
-        else {
-            return Ok(());
+        let old_base = child.pr.base_ref.as_deref();
+        let parent_number = match old_base {
+            Some(old_base) if old_base != target => store
+                .prs_by_branch(&repo, old_base, BranchSide::Head)
+                .await?
+                .into_iter()
+                .find(|p| p.state == PrState::Merged)
+                .and_then(|p| p.number),
+            _ if snap.change.default_branch.as_deref() == Some(target) => {
+                child.pr.stacked_on.map(|(_, number)| number)
+            }
+            _ => None,
         };
-        let Some(parent_number) = parent.number else {
+        let Some(parent_number) = parent_number else {
             return Ok(());
         };
         let all: Vec<PrSnapshot> = store
@@ -413,6 +417,9 @@ impl Projector {
         let Some(parent_snap) = all.iter().find(|s| s.change.number == parent_number) else {
             return Ok(());
         };
+        if parent_snap.change.state != CrState::Merged {
+            return Ok(());
+        }
         let chain = restack::merged_chain(&all, parent_snap);
         let landing = chain
             .last()
@@ -444,6 +451,11 @@ impl Projector {
         self
     }
 
+    pub fn with_events(mut self, events: EventBus) -> Self {
+        self.events = Some(events);
+        self
+    }
+
     /// The fallback match over `repo`'s recently updated PRs: links what matches (its state
     /// follows from its own observation), and keeps the tasks with several matches as
     /// candidates.
@@ -456,8 +468,26 @@ impl Projector {
             return Ok(());
         };
         let several = self.delivery.link_fallback(&r, recent).await?;
+        let mut refresh = self
+            .handle
+            .as_ref()
+            .map_or_else(Vec::new, |h| h.candidate_task_ids(&r));
+        for (task, _) in &several {
+            if !refresh.contains(task) {
+                refresh.push(*task);
+            }
+        }
         if let Some(h) = &self.handle {
-            h.set_candidates(&r, several);
+            h.set_candidates(&r, several.clone());
+        }
+        if let Some(events) = &self.events {
+            events
+                .emit(Event::EngineCandidates {
+                    repo: r.to_string(),
+                    candidates: several,
+                    refresh,
+                })
+                .await;
         }
         Ok(())
     }
@@ -539,12 +569,10 @@ impl Projector {
                     && (f.pr.head_sha.as_deref() != Some(row.head_sha.as_str())
                         || f.pr.base_ref.as_deref() != Some(row.base_ref.as_str()))
             });
-            if moved {
-                if !self.restack(snap, &rows).await? {
-                    return Ok(None);
-                }
-                self.noticed_retarget(snap, &rows).await?;
+            if moved && !self.restack(snap, &rows).await? {
+                return Ok(None);
             }
+            self.noticed_retarget(snap, &rows).await?;
         }
         let Some(task) = self.delivery.apply_change(&row).await? else {
             return Ok(None);
@@ -560,6 +588,17 @@ impl Projector {
         self.delivery
             .record_ci(&task, &pr, head, state, failing)
             .await?;
+        // The merge-queue entry the board and task page show ("Queued #N"). A snapshot
+        // that did not read the queue (GitHub refused the fields) leaves the row as it is.
+        if snap.merge_queue.is_some() {
+            let queue = snap.queued().map(|e| crate::domain::PrQueue {
+                state: e.state.as_str().to_string(),
+                position: e.position,
+            });
+            self.delivery
+                .record_queue(&task, &pr, head, queue, snap.taken_at)
+                .await?;
+        }
         let new_head = previous.is_none_or(|p| {
             p.change.head_sha != snap.change.head_sha
                 || p.change.target_branch != snap.change.target_branch

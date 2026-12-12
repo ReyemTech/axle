@@ -1,5 +1,7 @@
 //! `/v1` HTTP API, bearer auth, SSE events and health probes, against in-memory SQLite.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1147,6 +1149,97 @@ async fn events_stream_delivers_message() {
         .expect("an event within 1 s");
     assert_eq!(name, "MessageCreated");
     assert_eq!(data["to"], json!({"kind": "agent", "id": agent}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_wait_for_relay_startup_before_subscribing() {
+    use axle::events::Event;
+    use axle::service::auth::AuthService;
+    use axle::service::identity::{IdentityInput, IdentityService};
+    use axle::store::Store;
+    use common::pausing_store::PausingStore;
+
+    let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .min_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connect_with(opts.foreign_keys(true))
+        .await
+        .unwrap();
+    let raw_store: Arc<dyn Store> = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
+    let clock = Arc::new(TestClock::new(datetime!(2026-11-27 9:00 UTC)));
+    let token_service = AuthService::new(raw_store.clone(), clock.clone());
+    let (token_id, token) = token_service.create("test").await.unwrap();
+    let session = SessionId::new();
+    IdentityService::resolve(
+        &*raw_store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/relay-startup".into()),
+            folder: None,
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session,
+            token: token_id,
+        },
+    )
+    .await
+    .unwrap();
+
+    let pausing = PausingStore::new(raw_store);
+    let mut startup_cursor = pausing.pause_at("outbox_start_cursor");
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        _ => None,
+    })
+    .unwrap();
+    let state = AppState::new(pausing, clock, config);
+    startup_cursor.reached().await;
+
+    let request = Request::get(format!("/v1/events?session={session}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let mut pending = tokio::spawn(router(state.clone()).oneshot(request));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut pending)
+            .await
+            .is_err(),
+        "SSE setup remains pending until the relay has a startup cursor"
+    );
+
+    startup_cursor.resume();
+    let response = tokio::time::timeout(Duration::from_secs(1), pending)
+        .await
+        .expect("request resumes when the startup cursor is captured")
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response
+        .into_body()
+        .into_data_stream()
+        .map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap());
+
+    state
+        .bus
+        .publish(Event::WakeRequested {
+            session,
+            task: None,
+            trigger: WakeTrigger::HumanPost,
+            text: "after relay startup".into(),
+            steer_ok: true,
+            id: None,
+        })
+        .await
+        .unwrap();
+    let (name, data) = next_event(&mut stream, Duration::from_secs(1))
+        .await
+        .expect("subscriber receives a wake after relay startup");
+    assert_eq!(name, "WakeRequested");
+    assert_eq!(data["session"], json!(session));
 }
 
 #[tokio::test]
@@ -3448,4 +3541,83 @@ async fn an_auto_unblocked_lease_renews_on_the_next_request() {
             "step {step}: the lease ran out at {until}"
         );
     }
+}
+
+// ---------------------------------------------------------------- session header
+
+/// Every session read takes the session from the `X-Axl-Session` header (what this `axl`
+/// sends, so the id stays out of URLs) and still from `?session=` (older clients).
+#[tokio::test]
+async fn session_reads_take_the_header_and_still_the_query() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let get = |path: String, named: Option<String>, token: String| {
+        let app = &app;
+        async move {
+            let mut req =
+                Request::get(path).header(header::AUTHORIZATION, format!("Bearer {token}"));
+            if let Some(s) = named {
+                req = req.header("x-axl-session", s);
+            }
+            let res = app.call(req.body(Body::empty()).unwrap()).await;
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let reads = [
+        "/v1/session",
+        "/v1/project",
+        "/v1/leases",
+        "/v1/inbox/summary",
+        "/v1/tasks",
+    ];
+    for path in reads {
+        // The header alone names the session.
+        let (status, body) = get(path.to_string(), Some(session.to_string()), token.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        // The query alone still does, for clients from before the header.
+        let with_query = format!("{path}?session={session}");
+        let (status, body) = get(with_query, None, token.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{path}?session=: {body}");
+        // Neither is a 400 that says how to name it.
+        let (status, body) = get(path.to_string(), None, token.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("X-Axl-Session"),
+            "{path}: {body}"
+        );
+        // A header that is not a session id is a 400 too.
+        let (status, _) = get(
+            path.to_string(),
+            Some("not-a-session".into()),
+            token.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        // Another token's session, named by the header: 403, as by the query.
+        let other = app.token().await;
+        let (status, _) = get(path.to_string(), Some(session.to_string()), other).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        // An unknown session: 404.
+        let (status, _) = get(
+            path.to_string(),
+            Some(SessionId::new().to_string()),
+            token.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+    // The header answers what the query does.
+    let (_, by_header) = get(
+        "/v1/session".into(),
+        Some(session.to_string()),
+        token.clone(),
+    )
+    .await;
+    assert_eq!(by_header["session_id"], json!(session));
 }

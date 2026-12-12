@@ -2173,28 +2173,39 @@ async fn fake_old_events(asked: Asked) -> String {
     url
 }
 
-// What an old server's `/v1/events` answered without `?session=` is axum's rejection of
-// `Query<SessionQuery>`, which `/v1/session` still uses: the bridge recognises exactly
-// that text, so an axum upgrade that changes it shows up here.
-store_matrix!(
-    an_old_servers_missing_session_rejection_is_recognised,
-    |store: Arc<dyn Store>| async move {
-        let state = test_state(store);
-        let token = state.auth.create("old").await.unwrap().1;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server = format!("http://{}", listener.local_addr().unwrap());
-        let _srv = serve(state.clone(), listener);
-        let res = reqwest::Client::new()
-            .get(format!("{server}/v1/session"))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST);
-        let body = res.text().await.unwrap();
-        assert!(body.contains("missing field `session`"), "{body}");
+// What an old server's `/v1/events` (and, before the header, its `/v1/session`,
+// `/v1/project`, `/v1/leases`, `/v1/inbox/summary` and `/v1/tasks`) answered without
+// `?session=` is axum's rejection of a `Query` with a required `session` field: the bridge
+// and the hooks recognise exactly that text, so an axum upgrade that changes it shows up here.
+#[tokio::test]
+async fn an_old_servers_missing_session_rejection_is_recognised() {
+    use axum::extract::Query;
+
+    #[derive(serde::Deserialize)]
+    struct OldSessionQuery {
+        #[allow(dead_code)]
+        session: axle::domain::SessionId,
     }
-);
+    let app = axum::Router::new().route(
+        "/v1/session",
+        axum::routing::get(|Query(_): Query<OldSessionQuery>| async { "ok" }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    let res = reqwest::Client::new()
+        .get(format!("{server}/v1/session"))
+        .header("x-axl-session", axle::domain::SessionId::new().to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body = res.text().await.unwrap();
+    assert!(
+        axle::bridge::receiver::is_old_server_rejection(&body),
+        "{body}"
+    );
+}
 
 /// A fake `/v1/events` that answers every request 400 for a reason of its own.
 async fn fake_bad_request_events(asked: Asked) -> String {

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use time::OffsetDateTime;
 
 use super::query::{GqlActor, GqlComment, GqlPr};
+use crate::delivery::engine::merge_queue::{MergeQueueView, QueueEntry, QueueRemoval, QueueState};
 use crate::delivery::engine::model::{
     Access, COMMENT_BODY_MAX, ChangeRequest, ChangedFile, Check, CheckRollup, CheckState, Checks,
     Comment, Commit, Conversation, CrState, ForgeRepo, MergeMethod, MergeState, Person, PrSnapshot,
@@ -264,7 +265,52 @@ pub(crate) fn to_snapshot(
         landing: None,
         extra: Default::default(),
         extra_errors: Default::default(),
+        merge_queue: queue_view(pr),
     }
+}
+
+/// Characters kept of a dequeue reason.
+const QUEUE_REASON_MAX: usize = 200;
+
+/// The merge-queue view of `pr`: `None` when the query did not ask for it (the plain
+/// queries, see `query::QUEUE_FIELD_WORDS`). The latest queue event is a removal only when
+/// no addition came after it (`timelineItems(last: 1)` over both kinds).
+pub(crate) fn queue_view(pr: &GqlPr) -> Option<MergeQueueView> {
+    let events = pr.queue_events.as_ref()?;
+    let entry = pr.merge_queue_entry.as_ref().map(|e| QueueEntry {
+        state: match e.state.as_deref() {
+            Some("QUEUED") => QueueState::Queued,
+            Some("AWAITING_CHECKS") => QueueState::AwaitingChecks,
+            Some("MERGEABLE") => QueueState::Mergeable,
+            Some("UNMERGEABLE") => QueueState::Unmergeable,
+            Some("LOCKED") => QueueState::Locked,
+            _ => QueueState::Unknown,
+        },
+        position: e.position,
+        enqueued_at: parse_time(e.enqueued_at.as_deref()),
+    });
+    let removed = events
+        .items()
+        .last()
+        .filter(|e| e.typename == "RemovedFromMergeQueueEvent" && !e.id.is_empty())
+        .and_then(|e| {
+            Some(QueueRemoval {
+                id: e.id.clone(),
+                at: parse_time(e.created_at.as_deref())?,
+                reason: e
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .map(|r| r.chars().take(QUEUE_REASON_MAX).collect()),
+                head_sha: e
+                    .before_commit
+                    .as_ref()
+                    .map(|c| c.oid.clone())
+                    .filter(|o| !o.is_empty()),
+            })
+        });
+    Some(MergeQueueView { entry, removed })
 }
 
 pub(crate) fn merge_state(word: &str) -> MergeState {

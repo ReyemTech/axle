@@ -488,7 +488,8 @@ pub struct DeliveryPanel {
     /// **Merge PR** (`delivery.allow_ui_merge`): `None` hides it; otherwise why it is
     /// disabled, if it is.
     pub merge: Option<crate::service::delivery::merge::MergeOffer>,
-    /// Current GitHub merge-queue entry state, when this PR is in a queue.
+    /// "Queued #2 · awaiting checks" while the open PR is in its merge queue, from the
+    /// delivery engine's last read (`TaskPr::merge_queue`).
     pub queue_state: Option<String>,
     /// Several PRs mention the short id: "2 PRs mention axl-… — link one".
     pub candidates: Vec<crate::service::delivery::github::CandidatePr>,
@@ -513,18 +514,6 @@ fn pr_link(pr: &crate::domain::TaskPr) -> PrLink {
             .number
             .map_or_else(|| pr.url.clone(), |n| format!("PR #{n}")),
     }
-}
-
-fn queue_state_label(state: String) -> Option<String> {
-    let label = match state.as_str() {
-        "QUEUED" => "Queued",
-        "AWAITING_CHECKS" => "Awaiting checks",
-        "MERGEABLE" => "Ready to merge",
-        "UNMERGEABLE" => "Cannot merge",
-        "LOCKED" => "Locked",
-        _ => return None,
-    };
-    Some(label.to_string())
 }
 
 async fn delivery_panel(
@@ -623,23 +612,10 @@ async fn delivery_panel(
         ),
         None => None,
     };
-    let queue_state = if let (Some(merger), Some(pr), Some(number)) = (
-        state.merger.as_deref(),
-        github,
-        github.and_then(|p| p.number),
-    ) {
-        match crate::delivery::links::RepoRef::parse(&pr.repo) {
-            Some(repo) => merger
-                .pr_merge_queue_state(&repo, number)
-                .await
-                .ok()
-                .flatten()
-                .and_then(queue_state_label),
-            None => None,
-        }
-    } else {
-        None
-    };
+    let queue_state = github
+        .filter(|_| open)
+        .and_then(super::delivery::queue_words)
+        .map(|(text, state)| format!("{text} · {state}"));
     Ok(DeliveryPanel {
         review: github
             .filter(|_| open)

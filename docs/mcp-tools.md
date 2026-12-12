@@ -1123,4 +1123,3 @@ Errors: `No handoff was requested for this session. Handoffs start from Axle (co
 done, or the owner's Hand off button).` (a save Axle did not ask for: never start one on your
 own), `The handoff is empty.`, `The handoff is over 32 KiB; shorten it.`, `save needs a
 body.`, `No session handoff to read.`, `handoff id "…" is not a valid id`.
-

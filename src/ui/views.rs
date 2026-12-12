@@ -730,6 +730,8 @@ pub struct PrChip {
     pub follows: Option<String>,
     /// What stalls the project's GitHub source ("GitHub token rejected").
     pub source: Option<String>,
+    /// "Queued #2" while the open PR is in its merge queue, and its state in words.
+    pub queued: Option<(String, String)>,
 }
 
 /// A stuck PR of a task's stack other than the one its card shows: its number, link, and
@@ -2567,12 +2569,21 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
                 (format!("handoff-{handoff}"), PING.to_string()),
             ]);
         }
+        Event::EngineCandidates { ref refresh, .. } => {
+            return Ok(refresh
+                .iter()
+                .map(|task| (format!("detail-{task}"), PING.to_string()))
+                .collect());
+        }
         // Wake prompts and their results are for the bridge and the wake log, not a page.
         Event::WakeRequested { .. }
         | Event::AutonomyWakeRequested { .. }
         | Event::WakeCancelled { .. }
         | Event::WakeResult { .. }
-        | Event::ResetRequested { .. } => {
+        | Event::ResetRequested { .. }
+        | Event::EngineNudge { .. }
+        | Event::WakeSettled { .. }
+        | Event::Lagged { .. } => {
             return Ok(Vec::new());
         }
         // A setting changed: the settings page redirects after its own write, and the

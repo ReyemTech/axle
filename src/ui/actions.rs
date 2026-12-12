@@ -797,8 +797,9 @@ pub async fn recheck(
             "The GitHub source is off: set AXL_GITHUB_TOKEN (or a GitHub App) and restart the server."
         }
         (Some(_), None) => "This task has no GitHub pull request to recheck.",
-        (Some(engine), Some(repo)) => {
-            engine.nudge(repo);
+        (Some(_), Some(repo)) => {
+            let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
+            state.bus.nudge_engine(&host, &repo).await?;
             return Ok(see_other(&format!("/ui/tasks/{id}?rechecked=1")));
         }
     };
@@ -828,7 +829,7 @@ pub async fn merge_pr(
         .await
     {
         Ok(outcome) => {
-            if let (Some(engine), Some(repo)) = (
+            if let (Some(_), Some(repo)) = (
                 &state.engine_handle,
                 state
                     .store
@@ -836,7 +837,9 @@ pub async fn merge_pr(
                     .await?
                     .and_then(|pr| crate::delivery::links::RepoRef::parse(&pr.repo)),
             ) {
-                engine.nudge(repo);
+                let host =
+                    crate::delivery::engine::github::github_host(&state.config.github.api_url);
+                state.bus.nudge_engine(&host, &repo).await?;
             }
             let notice = match outcome {
                 crate::service::delivery::merge::MergeOutcome::Merged(_) => "?merged=1",

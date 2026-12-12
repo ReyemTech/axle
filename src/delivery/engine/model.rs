@@ -341,6 +341,10 @@ pub struct PrSnapshot {
     /// `extra`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_errors: BTreeMap<String, String>,
+    /// Where the change request stands in its target branch's merge queue (`None`: not
+    /// read). See `merge_queue`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue: Option<super::merge_queue::MergeQueueView>,
 }
 
 word_enum!(
@@ -631,6 +635,7 @@ mod tests {
             landing: None,
             extra: Default::default(),
             extra_errors: Default::default(),
+            merge_queue: None,
         }
     }
 

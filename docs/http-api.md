@@ -300,6 +300,33 @@ no install record gets the full `axl install`.
 It refuses to run as root unless `AXL_ALLOW_ROOT=1`, and asks before sending a token over
 plain `http://` to a non-loopback host.
 
+## Naming the session
+
+The session reads (`GET /v1/session`, `/v1/project`, `/v1/leases`, `/v1/inbox/summary`,
+`/v1/tasks` and `/v1/events`) take the session from the `X-Axl-Session` header:
+
+```sh
+curl -s -H "Authorization: Bearer $AXL_TOKEN" \
+  -H "X-Axl-Session: 0199a000-0000-7000-8000-000000000001" \
+  "http://127.0.0.1:7420/v1/leases"
+```
+
+`axl` (the bridge, the hooks, `axl watch` and `axl status`) sends only the header, so a
+session id never appears in a URL or in a proxy's access log. The `?session=<id>` query
+parameter is deprecated: the server still accepts it, and it wins over the header, so
+clients from before the header keep working. Without either, or with a header that is not a
+session id, the read answers `400`. The token must own the session (`403` otherwise) and an
+unknown session is `404`, whichever way it is named. The `POST` routes name the session in
+their JSON body, as before.
+
+A server from before the header reads only `?session=` on these reads and answers a newer
+`axl` `400` ``missing field `session` ``. Nothing breaks: the hooks stay fail-open
+(each run writes one stderr line saying the server is older than this `axl` and exits 0,
+SessionStart still prints the rules), `axl status` shows the same reason for each session,
+and the bridge stops subscribing to wake-ups (see [`/v1/events`](#get-v1events)). The mail,
+lease and project lines the hooks add are missing until the server is upgraded. Upgrade the
+server before the agents.
+
 ## `POST /v1/register`
 
 Creates (or confirms) the project, agent and session. The bridge calls it at start.
@@ -482,7 +509,8 @@ when there is none), which the watcher stores once it has printed.
 
 ## `GET /v1/session`
 
-One of the calling token's sessions (`?session=<id>`): `{"session_id", "wake_channel",
+One of the calling token's sessions (named by `X-Axl-Session`, see
+[Naming the session](#naming-the-session)): `{"session_id", "wake_channel",
 "turn_state"}`. `axl status` uses it for each live session on the machine. Errors as for
 `/v1/turn`.
 
@@ -497,14 +525,15 @@ it marks them delivered. The hooks use it.
 
 | Query | Notes |
 |---|---|
-| `session` | Required. |
+| `session` | Deprecated: send the `X-Axl-Session` header ([Naming the session](#naming-the-session)). One of the two is required. |
 | `limit` | Default 20, at most 100. |
 | `after` | Optional message ID from the prior page; pages by recipient delivery order. Unknown or foreign IDs restart from the beginning. |
 | `min_importance` | `high` or `urgent`: only messages at least this important, filtered before the limit. |
 
 ```sh
 curl -s -H "Authorization: Bearer $AXL_TOKEN" \
-  "http://127.0.0.1:7420/v1/inbox/summary?session=0199a000-0000-7000-8000-000000000001&limit=5"
+  -H "X-Axl-Session: 0199a000-0000-7000-8000-000000000001" \
+  "http://127.0.0.1:7420/v1/inbox/summary?limit=5"
 ```
 
 ```json
@@ -535,13 +564,13 @@ plain read: unlike the heartbeat it renews nothing. The SessionStart hook uses i
 status line, and the PostToolUse hook for its one-time "working without an axle task"
 reminder.
 
-| Query | Notes |
-|---|---|
-| `session` | Required. |
+The session is named by the `X-Axl-Session` header (or the deprecated `?session=`; see
+[Naming the session](#naming-the-session)).
 
 ```sh
 curl -s -H "Authorization: Bearer $AXL_TOKEN" \
-  "http://127.0.0.1:7420/v1/leases?session=0199a000-0000-7000-8000-000000000001"
+  -H "X-Axl-Session: 0199a000-0000-7000-8000-000000000001" \
+  "http://127.0.0.1:7420/v1/leases"
 ```
 
 ```json
@@ -576,7 +605,7 @@ set `include_acked=true` to include them.
 
 | Query | Notes |
 |---|---|
-| `session` | Required. The token's registered session; its home project scopes the list. |
+| `session` | Deprecated: send the `X-Axl-Session` header ([Naming the session](#naming-the-session)). One of the two is required: the token's registered session, whose home project scopes the list. |
 | `project` | Project key or display name. If present, it must match the session's home project. |
 | `status` | Exact task status: `requested`, `open`, `planning`, `claimed`, `blocked`, `review`, `delivering`, `done` or `cancelled`. |
 | `priority` | Exact priority: `low`, `normal`, `high` or `urgent`. |
@@ -588,7 +617,8 @@ set `include_acked=true` to include them.
 
 ```sh
 curl -s -H "Authorization: Bearer $AXL_TOKEN" \
-  "http://127.0.0.1:7420/v1/tasks?session=0199a000-0000-7000-8000-000000000001&project=github.com%2Facme%2Fweb-app&min_priority=high&limit=20"
+  -H "X-Axl-Session: 0199a000-0000-7000-8000-000000000001" \
+  "http://127.0.0.1:7420/v1/tasks?project=github.com%2Facme%2Fweb-app&min_priority=high&limit=20"
 ```
 
 ```json
@@ -824,11 +854,8 @@ error, a 404 from an older server or a bad answer is no block.
 
 The session's home project, or `null` without one. The SessionStart hook uses it to tell the
 agent when its folder now has a git remote that the owner can
-[adopt](concepts.md#adopting-a-git-remote).
-
-| Query | Notes |
-|---|---|
-| `session` | Required. |
+[adopt](concepts.md#adopting-a-git-remote). The session is named by the `X-Axl-Session`
+header (or the deprecated `?session=`; see [Naming the session](#naming-the-session)).
 
 ```json
 {
@@ -1046,7 +1073,8 @@ stream of the events relevant to one session: wake-up hints, not data to rely on
 
 ```sh
 curl -sN -H "Authorization: Bearer $AXL_TOKEN" \
-  "http://127.0.0.1:7420/v1/events?session=0199a000-0000-7000-8000-000000000003"
+  -H "X-Axl-Session: 0199a000-0000-7000-8000-000000000003" \
+  "http://127.0.0.1:7420/v1/events"
 ```
 
 ```text
@@ -1059,7 +1087,7 @@ data: {"id":"01a21e49-812d-71b1-a958-8ed6820c5bc3","to":{"kind":"project","id":"
 | `MessageCreated` | `id`, `to` (`kind` and `id`), `project_id` | The message is addressed to it: its session, its agent, its home project, or a task its agent owns or created. Never for its agent's own messages. |
 | `TaskChanged` | `id`, `project_id`, `status`, `kind` (the history event kind; delivery adds `pr_linked`, `pr_relinked`, `pr_unlinked`, `ci_changed` (CI or other PR state from the GitHub source), `stage_reached`, `delivered` and `environment_deployed` (a deploy to another environment than the required one), see [delivery](delivery.md#history)) | The task is in its home project, spans its home project, or its agent owns or created it. |
 | `ResetRequested` | `session`, `handoff`, `driver` (`herdr` or `tmux`), `expect` (the harness session id the pane must hold, hashed, or `null`), `id` | The event names this session. No other session sees it. The bridge clears the session in place through its pane driver, typing only `/clear` and only after the pane verified and went idle, then reports [`POST /v1/handoff/reset`](#post-v1handoffreset). `id` (`reset-<uuid>`) is unique to the request. |
-| `WakeRequested` | `session`, `task` (or `null`), `trigger` (`human_post`, `human_reply`, `direct_message`, `peer_post`, `peer_message`, `new_task`, `review_activity`, `ci_failing`, `pr_conflict`, `queue`, …), `text`, `steer_ok`, `id` | The event names this session. No other session sees it. The bridge types `text` into the harness as the wake prompt. `steer_ok` is true for mail from the human (`human_post`, `human_reply`, `human_decision`, `direct_message`) and for `review_activity`, `ci_failing` or `pr_conflict` on a task the session owns: only those may be added to a running turn (Codex `turn/steer`); every other wake waits for the turn to end. `id` (`wake-<uuid>`) is unique to the wake request: a bridge that sees the same `id` twice delivers it once. |
+| `WakeRequested` | `session`, `task` (or `null`), `trigger` (`human_post`, `human_reply`, `direct_message`, `peer_post`, `peer_message`, `new_task`, `review_activity`, `ci_failing`, `pr_conflict`, `dequeued`, `queue`, …), `text`, `steer_ok`, `id` | The event names this session. No other session sees it. The bridge types `text` into the harness as the wake prompt. `steer_ok` is true for mail from the human (`human_post`, `human_reply`, `human_decision`, `direct_message`) and for `review_activity`, `ci_failing`, `pr_conflict` or `dequeued` on a task the session owns: only those may be added to a running turn (Codex `turn/steer`); every other wake waits for the turn to end. `id` (`wake-<uuid>`) is unique to the wake request: a bridge that sees the same `id` twice delivers it once. |
 | `ProjectMerged` | `from`, `into` (project ids) | Its home project was a local project the owner just merged into `into` ([adopting a git remote](concepts.md#adopting-a-git-remote)). The stream now follows the session's surviving agent and project; re-read the inbox. |
 | `Lagged` | the number of dropped events | The subscriber fell behind. Re-read the inbox and tasks. The server re-resolves the session's agent and project, so the stream keeps following them even if a dropped event was a `ProjectMerged`. |
 
@@ -1072,9 +1100,9 @@ The stream sends keep-alive comments and ends when the server shuts down. There 
 `Last-Event-ID`; after a reconnect, read the inbox. Everything durable is always available
 through the inbox and the tasks.
 
-The session can also be named by the `X-Axl-Session` header instead of `?session=`. The
-bridge and `axl watch` use the header, so the session id never appears in a URL (or in a
-proxy's access log); `?session=` stays accepted for older clients.
+The session is named as for the other session reads ([Naming the session](#naming-the-session)):
+the bridge and `axl watch` send only the `X-Axl-Session` header; the deprecated `?session=`
+stays accepted for older clients.
 
 A server older than the agents' `axl` may not read the header; it answers 400
 ``missing field `session` ``. Such a server cannot send wake-ups to a newer `axl`: the bridge

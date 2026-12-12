@@ -82,6 +82,17 @@ impl EngineHandle {
             .insert(repo.to_string(), found);
     }
 
+    /// Task ids that had ambiguous matches in the previous read of `repo`.
+    pub fn candidate_task_ids(&self, repo: &RepoRef) -> Vec<TaskId> {
+        self.0
+            .candidates
+            .lock()
+            .expect("candidates lock")
+            .get(&repo.to_string())
+            .map(|found| found.iter().map(|(task, _)| *task).collect())
+            .unwrap_or_default()
+    }
+
     /// The PRs that mention `task`'s short id when more than one does (in memory; empty
     /// after a restart until the repo's recent PRs are read again).
     pub fn candidates(&self, task: TaskId) -> Vec<CandidatePr> {

@@ -44,10 +44,18 @@ fn when(t: OffsetDateTime) -> String {
 /// changes, such as a retarget without a push: the diff against another base is another
 /// patch. `patch_hash` is null when the head's patch was not known in that context.
 pub const PATCH_MARK: &str = "review_round.patch";
-/// The mark (its `rule` column) of a review the engine carried forward to a head:
-/// `{"reviewed_head", "carried_from", "carried_at"}`. It names no patch hash, so a later
-/// head is judged against the reviewer's newest round, never against a carried head.
+/// The mark (its `rule` column, followed by `#<seq>` of the head's patch context it was
+/// carried in) of a review the engine carried forward to a head:
+/// `{"reviewed_head", "carried_from", "carried_at", "carried_target", "carried_hash"}`. It
+/// holds only while the head's patch context is the one it was carried in (`carry_holds`):
+/// a retarget without a push that changes the patch makes it stale, so the head gets its
+/// round. It names no `patch_hash`, so a later head is judged against the reviewer's newest
+/// round, never against a carried head.
 pub const CARRY_MARK: &str = "review_round.carry";
+/// The target branch a `CARRY_MARK` was carried against.
+pub const CARRIED_TARGET: &str = "carried_target";
+/// The patch hash a `CARRY_MARK` was carried with.
+pub const CARRIED_HASH: &str = "carried_hash";
 /// The head a `PATCH_MARK` records.
 pub const PATCH_HEAD: &str = "patch_head";
 /// The target branch a `PATCH_MARK`'s hash was read against.
@@ -238,6 +246,29 @@ fn pending_request_on_same_patch(
     })
 }
 
+/// Whether `m` still holds for `s`'s head: any mark but a `CARRY_MARK`, or a `CARRY_MARK`
+/// whose carried target branch and patch hash are the snapshot's. A carry whose context
+/// changed since (a retarget without a push), or whose context it does not name, certifies
+/// nothing.
+pub fn carry_holds(m: &EngineMark, s: &PrSnapshot) -> bool {
+    if !m.rule.starts_with(CARRY_MARK) {
+        return true;
+    }
+    let hash = s.change.patch_hash.as_deref().filter(|h| !h.is_empty());
+    hash.is_some()
+        && mark_str(m, CARRIED_HASH) == hash
+        && mark_str(m, CARRIED_TARGET) == Some(s.change.target_branch.as_str())
+}
+
+/// `marks` without the carries that no longer hold for `s` (`carry_holds`).
+pub fn live_marks(s: &PrSnapshot, marks: &[EngineMark]) -> Vec<EngineMark> {
+    marks
+        .iter()
+        .filter(|m| carry_holds(m, s))
+        .cloned()
+        .collect()
+}
+
 pub fn rule(
     s: &PrSnapshot,
     marks: &[EngineMark],
@@ -245,6 +276,7 @@ pub fn rule(
     now: OffsetDateTime,
 ) -> Decision {
     let skip = |reason: String| Decision::skip(RuleId::REVIEW_ROUND, reason);
+    let marks = &live_marks(s, marks)[..];
     let name = ctx.reviewer.name();
     let head = s.change.head_sha.as_str();
     if s.change.draft {
@@ -286,10 +318,14 @@ pub fn rule(
             "waiting for {name}'s first round; round 1 is its own"
         ));
     }
+    // The old poller's reviewed patch (`{"reviewed_head", "patch_hash"}`) carries only
+    // from the reviewer's newest round, as `carry_from` does: going back to the patch of an
+    // older round after a later one is a change to review.
+    let newest = |h: &str| rounds.last().is_none_or(|r| same(&r.sha, h));
     if let Some(patch) = s.change.patch_hash.as_deref()
         && let Some(m) = marks.iter().rev().find(|m| {
             mark_str(m, PATCH_HASH) == Some(patch)
-                && mark_str(m, REVIEWED_HEAD).is_some_and(|h| !same(h, head))
+                && mark_str(m, REVIEWED_HEAD).is_some_and(|h| !same(h, head) && newest(h))
         })
     {
         return skip(format!(
@@ -847,6 +883,16 @@ pub(crate) mod tests {
         );
         let other = mark(json!({"reviewed_head": "aaaaaaaa1", "patch_hash": "hash-0"}));
         assert!(matches!(rule(&due(), &[other], &c, NOW), Decision::Act(_)));
+        // A later round reviewed another head: the old patch is not carried back.
+        let mut later = due();
+        later.reviews.items.push(review(
+            codex(),
+            "cccccccc3",
+            Some(1),
+            datetime!(2026-12-09 10:30 UTC),
+        ));
+        let carry = mark(json!({"reviewed_head": "aaaaaaaa1", "patch_hash": "hash-1"}));
+        assert!(matches!(rule(&later, &[carry], &c, NOW), Decision::Act(_)));
     }
 
     #[test]
@@ -871,6 +917,31 @@ pub(crate) mod tests {
                 json!({ PATCH_HEAD: head, PATCH_TARGET: "main", PATCH_HASH: hash, PATCH_SEQ: 0 }),
             )
         }
+    }
+
+    #[test]
+    fn pending_request_carries_after_a_stale_review_carry_is_filtered() {
+        let c = ctx(TaskStatus::Claimed);
+        let mut stale = mark(json!({
+            REVIEWED_HEAD: HEAD,
+            CARRIED_TARGET: "main",
+            CARRIED_HASH: "old-hash",
+        }));
+        stale.rule = format!("{CARRY_MARK}#0");
+        let marks = [
+            stale,
+            seen("cccccccc3", "hash-1"),
+            mark(json!({"requested_head": "cccccccc3", "at": "2026-12-09T11:55:00Z"})),
+        ];
+        assert!(
+            rule(&due(), &marks, &c, NOW)
+                .reason()
+                .contains("pending on head ccccccc with the same patch")
+        );
+        assert!(matches!(
+            rule(&due(), &marks, &c, NOW + time::Duration::minutes(30)),
+            Decision::Act(_)
+        ));
     }
 
     #[test]

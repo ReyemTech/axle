@@ -147,7 +147,7 @@ pub const TABLES: &[TableSpec] = &[
         "id" => Uuid, "agent_id" => Uuid, "token_id" => Uuid, "started_at" => Ts,
         "last_heartbeat_at" => Ts, "last_tool_call_at" => Ts, "turn_state" => Text,
         "turn_state_at" => Ts, "wake_channel" => Text, "wake_task_id" => Uuid,
-        "wake_until" => Ts, "last_woken_at" => Ts, "run_id" => Text,
+        "wake_until" => Ts, "steer_until" => Ts, "last_woken_at" => Ts, "run_id" => Text,
         "turn_reported_at" => Ts, "receiver_id" => Text, "receiver_until" => Ts,
         "hidden_at" => Ts,
     ]),
@@ -347,7 +347,8 @@ pub const TABLES: &[TableSpec] = &[
         "restack_sha" => Text, "default_branch" => Text, "ci_failing_since" => Ts,
         "closed_at" => Ts, "codex_commits" => Text, "review_requested_head" => Text,
         "review_wanted_head" => Text, "review_cap_reached" => Bool, "review_cap_noted" => Bool, "review_diff_head" => Text,
-        "review_diff_hash" => Text,
+        "review_diff_hash" => Text, "merge_queue_state" => Text, "merge_queue_position" => Int,
+        "merge_queue_head" => Text, "merge_queue_at" => Ts,
     ]),
     export!("pending_pr_merges", key: ["task_id"], order: "task_id", deferred: [],
         identity: None, columns: [

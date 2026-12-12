@@ -74,8 +74,10 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Debug, Deserialize)]
 pub struct TasksQuery {
-    /// The bearer token's registered session; its home project scopes this list.
-    pub session: SessionId,
+    /// The bearer token's registered session; its home project scopes this list. Without
+    /// it, the `X-Axl-Session` header names it ([`named_session`]).
+    #[serde(default)]
+    pub session: Option<SessionId>,
     /// Project key or display name. If present, it must be the session's home project.
     #[serde(default)]
     pub project: Option<String>,
@@ -112,9 +114,10 @@ pub struct TaskListResponse {
 async fn tasks_list(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<TasksQuery>,
 ) -> Result<Json<TaskListResponse>, ApiError> {
-    let caller = session_for(&state, token, q.session).await?;
+    let caller = session_for(&state, token, named_session(q.session, &headers)?).await?;
     let scoped_project = caller
         .project
         .as_ref()
@@ -733,9 +736,10 @@ pub struct SessionProject {
 async fn session_project(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<SessionQuery>,
 ) -> Result<Json<Option<SessionProject>>, ApiError> {
-    let r = session_for(&state, token, q.session).await?;
+    let r = session_for(&state, token, named_session(q.session, &headers)?).await?;
     Ok(Json(r.project.map(|p| SessionProject {
         key: p.key,
         display_name: p.display_name,
@@ -835,6 +839,12 @@ async fn heartbeat(
     Extension(AuthToken(token)): Extension<AuthToken>,
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
+    if req.wake_channel == Some(WakeChannel::Extension) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "extension wake channels are not writable in this release",
+        ));
+    }
     let r = session_for(&state, token, req.session_id).await?;
     // Presence is written at most every 30 s per session, the bridge's own beat.
     state
@@ -1230,9 +1240,10 @@ pub struct SessionState {
 async fn session_state(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<SessionQuery>,
 ) -> Result<Json<SessionState>, ApiError> {
-    let r = session_for(&state, token, q.session).await?;
+    let r = session_for(&state, token, named_session(q.session, &headers)?).await?;
     Ok(Json(SessionState {
         session_id: r.session.id,
         wake_channel: r.session.wake_channel,
@@ -1288,9 +1299,10 @@ pub struct LeaseItem {
 async fn leases(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<SessionQuery>,
 ) -> Result<Json<Vec<LeaseItem>>, ApiError> {
-    let r = session_for(&state, token, q.session).await?;
+    let r = session_for(&state, token, named_session(q.session, &headers)?).await?;
     let mut labels = crate::mcp::Labels::new(&*state.store);
     let mut out = Vec::new();
     for t in held(&state, &r).await? {
@@ -1757,9 +1769,36 @@ async fn handoff_check(
 
 // ---------------------------------------------------------------- events
 
+/// The query of the session reads (`/v1/session`, `/v1/project`, `/v1/leases`).
 #[derive(Debug, Deserialize)]
 pub struct SessionQuery {
-    pub session: SessionId,
+    /// The session; without it, the `X-Axl-Session` header names it ([`named_session`]).
+    /// Deprecated: kept for clients from before the header.
+    #[serde(default)]
+    pub session: Option<SessionId>,
+}
+
+/// The session a `/v1` read names: `?session=` (what clients from before the header send)
+/// or else the `X-Axl-Session` header (what this `axl` sends, so the id stays out of URLs
+/// and access logs). Neither, or a header that is not a session id, is a 400.
+fn named_session(
+    query: Option<SessionId>,
+    headers: &axum::http::HeaderMap,
+) -> Result<SessionId, ApiError> {
+    if let Some(session) = query {
+        return Ok(session);
+    }
+    let Some(value) = headers.get(crate::mcp::SESSION_HEADER) else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "name the session: ?session=<id> or the X-Axl-Session header",
+        ));
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(|v| v.trim().parse::<SessionId>().ok())
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "X-Axl-Session is not a session id"))
 }
 
 /// SSE stream of the events relevant to one session. Event name = `Event` variant, data =
@@ -1913,17 +1952,11 @@ async fn events(
     headers: axum::http::HeaderMap,
     Query(q): Query<EventsQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    let from_header = headers
-        .get(crate::mcp::SESSION_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<SessionId>().ok());
-    let Some(session) = q.session.or(from_header) else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "name the session: ?session=<id> or the X-Axl-Session header",
-        ));
-    };
-    let r = session_for(&state, token, session).await?;
+    let r = session_for(&state, token, named_session(q.session, &headers)?).await?;
+    // The relay's startup watermark defines which outbox rows are treated as backlog.
+    // Don't accept a stream subscriber until that boundary is ready, or a live event can
+    // be absorbed into the backlog after this request subscribed and then never delivered.
+    state.bus.wait_relay_ready().await;
     // Subscribe before responding, so nothing published after this request is missed.
     let rx = state.bus.subscribe();
     // Read after subscribing: everything published from now on is in `rx`, so this is the
@@ -2017,6 +2050,18 @@ async fn events(
                         () = shutdown.wait() => return None,
                     };
                     match received {
+                        Ok(Event::Lagged { dropped }) => {
+                            if let Err(e) = w.reload().await {
+                                eprintln!(
+                                    "axl: reloading session {} after relay reconnect: {e}",
+                                    w.session
+                                );
+                            }
+                            let sse = SseEvent::default()
+                                .event("Lagged")
+                                .data(dropped.to_string());
+                            return Some((Ok(sse), (rx, w, counted, cursors)));
+                        }
                         Ok(event) => {
                             if replayable_id(&event).is_some_and(|id| {
                                 replayed_ids.lock().expect("replayed ids lock").contains(id)
@@ -2101,7 +2146,11 @@ impl Watcher {
             | Event::DeliveryHealthChanged { .. }
             | Event::HandoffChanged { .. }
             | Event::EngineActivity { .. }
-            | Event::SettingsChanged { .. } => Ok(false),
+            | Event::SettingsChanged { .. }
+            | Event::EngineNudge { .. }
+            | Event::EngineCandidates { .. }
+            | Event::WakeSettled { .. }
+            | Event::Lagged { .. } => Ok(false),
             // This session's project was merged: its agent and project may have new ids.
             // Re-resolve them, and pass the event on so the client re-reads its inbox.
             Event::ProjectMerged { from, .. } if Some(from) == self.project => self.reload().await,
@@ -2158,7 +2207,9 @@ impl Watcher {
 
 #[derive(Debug, Deserialize)]
 pub struct InboxQuery {
-    pub session: SessionId,
+    /// The session; without it, the `X-Axl-Session` header names it ([`named_session`]).
+    #[serde(default)]
+    pub session: Option<SessionId>,
     /// Page size (default 20, at most 100).
     #[serde(default)]
     pub limit: Option<u32>,
@@ -2195,9 +2246,10 @@ pub struct InboxSummaryItem {
 async fn inbox_summary(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<InboxQuery>,
 ) -> Result<Json<Vec<InboxSummaryItem>>, ApiError> {
-    let r = session_for(&state, token, q.session).await?;
+    let r = session_for(&state, token, named_session(q.session, &headers)?).await?;
     let limit = q.limit.unwrap_or(SUMMARY_LIMIT).clamp(1, SUMMARY_MAX);
     let items = state
         .messages
