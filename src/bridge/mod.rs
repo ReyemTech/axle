@@ -403,9 +403,11 @@ struct Inner {
     late_presence: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     /// Wakes and resets being delivered: an in-place switch waits for them.
     busy: reexec::Busy,
-    /// Whether the server needs the session in the wake streams' URL (a server from before
-    /// the `X-Axl-Session` header; `receiver::open_events`).
-    events_session_in_query: receiver::SessionInQuery,
+    /// Set once the server turned out to be from before the `X-Axl-Session` header: no
+    /// wake stream subscribes again in this process (`wake::wake_loop`).
+    events_too_old: std::sync::atomic::AtomicBool,
+    /// The warnings logged so far (`Bridge::warn`), oldest first.
+    warnings: StdMutex<Vec<String>>,
 }
 
 /// The shortest time between two sends of the statusline's limits file.
@@ -513,7 +515,8 @@ impl Bridge {
                 limits_sent: StdMutex::new((None, None)),
                 late_presence: StdMutex::new(None),
                 busy: reexec::Busy::default(),
-                events_session_in_query: receiver::SessionInQuery::default(),
+                events_too_old: std::sync::atomic::AtomicBool::new(false),
+                warnings: StdMutex::default(),
             }),
         }
     }
@@ -628,6 +631,21 @@ impl Bridge {
             eprintln!("{UNAVAILABLE}: {reason}");
             *last = Some(reason.to_string());
         }
+    }
+
+    /// Logs a warning to stderr (the bridge log) and keeps it ([`Bridge::warnings`]).
+    fn warn(&self, warning: &str) {
+        eprintln!("axl: warning: {warning}");
+        self.inner
+            .warnings
+            .lock()
+            .expect("warnings lock")
+            .push(warning.to_string());
+    }
+
+    /// The warnings this bridge has logged, oldest first.
+    pub fn warnings(&self) -> Vec<String> {
+        self.inner.warnings.lock().expect("warnings lock").clone()
     }
 
     /// Logs that the server is usable again, after a logged problem.

@@ -1781,8 +1781,8 @@ async fn a_replay_cut_off_midway_is_asked_for_again() {
 }
 
 /// A fake `/v1/events` from before the `X-Axl-Session` header and the replay: it reads
-/// only `?session=` and answers 400 without it, like the old `Query<SessionQuery>`. Its
-/// first accepted stream sends one wake and ends; later ones send nothing.
+/// only `?session=` and answers 400 without it, like the old `Query<SessionQuery>` (a
+/// request that did name it would get one wake, then nothing).
 async fn fake_old_events(asked: Asked) -> String {
     use axum::extract::Query;
     use axum::http::{HeaderMap, StatusCode};
@@ -1837,7 +1837,7 @@ async fn fake_old_events(asked: Asked) -> String {
 }
 
 // What an old server's `/v1/events` answered without `?session=` is axum's rejection of
-// `Query<SessionQuery>`, which `/v1/session` still uses: the bridge falls back on exactly
+// `Query<SessionQuery>`, which `/v1/session` still uses: the bridge recognises exactly
 // that text, so an axum upgrade that changes it shows up here.
 store_matrix!(
     an_old_servers_missing_session_rejection_is_recognised,
@@ -1888,13 +1888,16 @@ async fn fake_bad_request_events(asked: Asked) -> String {
 }
 
 // A server from before the `X-Axl-Session` header answers the header alone with 400: the
-// bridge asks once more with `?session=` (without the replay such a server cannot serve),
-// and from then on asks that way at once, so no stream fails again.
+// bridge stops subscribing to it for the rest of the process after that one request (no
+// fail-and-retry loop), warns once that the server needs upgrading, and never puts the
+// session id in a URL.
 #[tokio::test]
-async fn wakes_still_arrive_from_a_server_older_than_the_session_header() {
+async fn a_server_older_than_the_session_header_is_asked_once_then_left_alone() {
     let asked: Asked = Arc::default();
     let server = fake_old_events(asked.clone()).await;
-    let cfg = wake_config(&server, "tok-1");
+    let mut cfg = wake_config(&server, "tok-1");
+    // Reconnects would come fast: a retry loop would show within the window below.
+    cfg.heartbeat = Duration::from_millis(20);
     let session = cfg.session_id.to_string();
     let adapter = Arc::new(Recording {
         steers: Mutex::default(),
@@ -1902,105 +1905,118 @@ async fn wakes_still_arrive_from_a_server_older_than_the_session_header() {
         outcome: PokeOutcome::Sent,
     });
     let bridge = axle::bridge::Bridge::new(cfg.clone());
-    // Resumed after a switch, so the first stream asks for a replay too.
+    // Resumed after a switch, so the stream asks for a replay too.
     let stopped = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
     bridge.resume_listeners(Some(stopped), &[]);
-    let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), cfg.session_id));
+    let looped = tokio::spawn(wake_loop(bridge.clone(), adapter.clone(), cfg.session_id));
 
-    wait_for("the wake", || !adapter.pokes.lock().unwrap().is_empty()).await;
-    wait_for("two more streams", || asked.lock().unwrap().len() >= 4).await;
-    looped.abort();
-    assert_eq!(
-        *adapter.pokes.lock().unwrap(),
-        ["from an old server".to_string()]
+    wait_for("the first request", || !asked.lock().unwrap().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !looped.is_finished(),
+        "the listener waits, it does not exit"
     );
+    looped.abort();
     let asked = asked.lock().unwrap().clone();
-    let me = Some(session.clone());
+    assert_eq!(asked.len(), 1, "one request, then none: {asked:?}");
     let (replay, query, header) = &asked[0];
-    assert!(replay.is_some(), "the replay first: {asked:?}");
-    assert_eq!((query, header), (&None, &me), "the header first: {asked:?}");
-    for (i, a) in asked.iter().enumerate().skip(1) {
-        assert_eq!(
-            *a,
-            (None, me.clone(), me.clone()),
-            "request {i}: the session in the query and the header, no replay: {asked:?}"
-        );
-    }
+    assert!(replay.is_some(), "{asked:?}");
+    assert_eq!(*query, None, "no session id in the URL");
+    assert_eq!(header.as_deref(), Some(session.as_str()));
+    let warnings = bridge.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("upgrade the server"), "{warnings:?}");
+    assert!(adapter.pokes.lock().unwrap().is_empty());
 }
 
-// `axl watch`'s stream does the same against a server from before the header, and a current
-// server never sees the session id in the URL.
+// Any other 400 is not an old server's: the stream is retried as before (the replay is
+// dropped), with no upgrade warning and no session id in a URL.
 #[tokio::test]
-async fn a_watch_stream_falls_back_to_the_query_only_for_an_old_server() {
-    use axle::bridge::receiver::ReceiverClient;
-
-    let asked: Asked = Arc::default();
-    let server = fake_old_events(asked.clone()).await;
-    let session = axle::domain::SessionId::new();
-    let client = ReceiverClient::new(
-        &server,
-        "tok-1".into(),
-        session,
-        ReceiverClient::new_receiver_id(),
-        reqwest::header::HeaderMap::new(),
-    )
-    .unwrap();
-    let http = reqwest::Client::new();
-    let first = client
-        .events(&http)
-        .await
-        .expect("the fallback is accepted");
-    assert!(first.status().is_success());
-    drop(first);
-    let second = client
-        .clone()
-        .events(&http)
-        .await
-        .expect("asked that way at once");
-    assert!(second.status().is_success());
-    let me = Some(session.to_string());
-    assert_eq!(
-        *asked.lock().unwrap(),
-        [
-            (None, None, me.clone()),
-            (None, me.clone(), me.clone()),
-            (None, me.clone(), me.clone()),
-        ]
-    );
-
-    // Any other 400 is not an old server's: no retry, no session id in the URL.
+async fn another_bad_request_is_retried_without_the_replay() {
     let asked: Asked = Arc::default();
     let server = fake_bad_request_events(asked.clone()).await;
-    let client = ReceiverClient::new(
-        &server,
-        "tok-1".into(),
-        session,
-        ReceiverClient::new_receiver_id(),
-        reqwest::header::HeaderMap::new(),
-    )
-    .unwrap();
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    let session = cfg.session_id.to_string();
+    let adapter = Arc::new(Recording {
+        steers: Mutex::default(),
+        pokes: Mutex::default(),
+        outcome: PokeOutcome::Sent,
+    });
+    let bridge = axle::bridge::Bridge::new(cfg.clone());
+    let stopped = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    bridge.resume_listeners(Some(stopped), &[]);
+    let looped = tokio::spawn(wake_loop(bridge.clone(), adapter, cfg.session_id));
+    wait_for("a retry", || asked.lock().unwrap().len() >= 3).await;
+    looped.abort();
+    let asked = asked.lock().unwrap().clone();
+    assert!(
+        asked[0].0.is_some(),
+        "the first asks for the replay: {asked:?}"
+    );
+    for (i, (replay, query, header)) in asked.iter().enumerate() {
+        if i > 0 {
+            assert_eq!(*replay, None, "request {i}: {asked:?}");
+        }
+        assert_eq!(*query, None, "request {i}: no session id in the URL");
+        assert_eq!(header.as_deref(), Some(session.as_str()));
+    }
+    assert!(bridge.warnings().is_empty());
+}
+
+// `axl watch` against a server from before the header fails at once with an error that says
+// the server needs upgrading; any other 400 is reported as it is; a current server gets
+// the header alone. None of them sees the session id in a URL.
+#[tokio::test]
+async fn a_watch_stream_asks_for_a_server_upgrade_from_an_old_server() {
+    use axle::bridge::receiver::{ReceiverClient, Rejected};
+
+    let session = axle::domain::SessionId::new();
+    let me = Some(session.to_string());
+    let http = reqwest::Client::new();
+    let client_for = |server: &str| {
+        ReceiverClient::new(
+            server,
+            "tok-1".into(),
+            session,
+            ReceiverClient::new_receiver_id(),
+            reqwest::header::HeaderMap::new(),
+        )
+        .unwrap()
+    };
+
+    let asked: Asked = Arc::default();
+    let client = client_for(&fake_old_events(asked.clone()).await);
+    match client.events(&http).await {
+        Err(Rejected::Other(why)) => assert!(why.contains("upgrade the server"), "{why}"),
+        other => panic!("expected the upgrade error, got {other:?}"),
+    }
+    assert_eq!(*asked.lock().unwrap(), [(None, None, me.clone())]);
+
+    let asked: Asked = Arc::default();
+    let client = client_for(&fake_bad_request_events(asked.clone()).await);
     for _ in 0..2 {
-        assert!(client.events(&http).await.is_err());
+        match client.events(&http).await {
+            Err(Rejected::Other(why)) => {
+                assert!(why.contains("something else"), "{why}");
+                assert!(!why.contains("upgrade"), "{why}");
+            }
+            other => panic!("expected the server's own 400, got {other:?}"),
+        }
     }
     assert_eq!(
         *asked.lock().unwrap(),
         [(None, None, me.clone()), (None, None, me.clone())]
     );
 
-    // A current server: the header alone, every time.
     let asked: Asked = Arc::default();
-    let server = fake_dropping_replay(asked.clone()).await;
-    let client = ReceiverClient::new(
-        &server,
-        "tok-1".into(),
-        session,
-        ReceiverClient::new_receiver_id(),
-        reqwest::header::HeaderMap::new(),
-    )
-    .unwrap();
+    let client = client_for(&fake_dropping_replay(asked.clone()).await);
     for _ in 0..2 {
         assert!(client.events(&http).await.unwrap().status().is_success());
     }

@@ -321,6 +321,17 @@ pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>, session: S
     // that has not ended, up to 15 minutes) keeps running while the stream reconnects.
     let lanes = Lanes::new(&bridge, &adapter, session, &post_http);
     loop {
+        // A server from before the `X-Axl-Session` header cannot send wake-ups: this
+        // session waits without a stream (and without asking again) for the rest of the
+        // process; the tools and the in-place switch carry on.
+        if bridge
+            .inner
+            .events_too_old
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            bridge.set_wake_channel(session, WakeChannel::None);
+            std::future::pending::<()>().await;
+        }
         let round = AssertUnwindSafe(wake_round(&bridge, &adapter, session, &stream_http, &lanes))
             .catch_unwind()
             .await;
@@ -390,32 +401,43 @@ async fn wake_round(
     // After the listeners stopped for an in-place switch (`reexec`): what was published
     // since, replayed by the server; what was already taken is skipped below by its id.
     let replay = busy.replay_for(session);
-    // The session goes in a header, not the URL, unless the server is from before the
-    // header (`receiver::open_events`).
-    let (reply, legacy) = super::receiver::open_events(
-        stream_http,
-        &config.server_url,
-        &token,
-        session,
-        replay,
-        &bridge.inner.events_session_in_query,
-    )
-    .await
-    .map_err(|e| {
-        format!(
-            "wake stream: cannot reach the server at {}: {e}",
-            config.server_url
-        )
-    })?;
-    // A server from before the header is from before the replay too: it cannot send one,
-    // so none is asked for again (nor after any other 400, which a retry would only
-    // repeat). Each round sends at most two requests.
-    if replay.is_some() && (legacy || reply.status() == reqwest::StatusCode::BAD_REQUEST) {
-        busy.replayed(session);
-    }
+    // The session goes in a header, never the URL.
+    let reply =
+        super::receiver::open_events(stream_http, &config.server_url, &token, session, replay)
+            .await
+            .map_err(|e| {
+                format!(
+                    "wake stream: cannot reach the server at {}: {e}",
+                    config.server_url
+                )
+            })?;
     let mut response = match reply {
         super::receiver::EventsReply::Response(r) if r.status().is_success() => r,
-        other => return Err(format!("wake stream rejected ({})", other.status())),
+        super::receiver::EventsReply::Response(r) => {
+            return Err(format!("wake stream rejected ({})", r.status()));
+        }
+        super::receiver::EventsReply::TooOld => {
+            // Said once per process, however many sessions find it.
+            if !bridge
+                .inner
+                .events_too_old
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                bridge.warn(super::receiver::SERVER_TOO_OLD);
+            }
+            return Ok(());
+        }
+        super::receiver::EventsReply::BadRequest(_) => {
+            // A 400 that is not an old server's: never a replay again (a retry would only
+            // repeat it), the stream itself is retried as before.
+            if replay.is_some() {
+                busy.replayed(session);
+            }
+            return Err(format!(
+                "wake stream rejected ({})",
+                reqwest::StatusCode::BAD_REQUEST
+            ));
+        }
     };
     // Wakes and resets deferred during a switch that did not happen, or handed over by the
     // process before this one.
