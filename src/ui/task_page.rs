@@ -393,15 +393,8 @@ async fn usage_line(
     state: &AppState,
     id: TaskId,
     project: ProjectId,
+    subtasks: bool,
 ) -> StoreResult<Option<UsageLine>> {
-    let subtasks = state
-        .store
-        .count_tasks(&TaskFilter {
-            parent: Some(id),
-            ..TaskFilter::default()
-        })
-        .await?
-        > 0;
     let filter = UsageFilter {
         task: Some(TaskScope::Task { id, subtasks }),
         ..UsageFilter::default()
@@ -1078,6 +1071,13 @@ pub(super) async fn render_task_page_with(
     let extra = store.task_projects(id).await?;
     let (aspect, label) = state_mark(&task);
     let open = !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled);
+    // The usage summary also needs to know whether subtasks exist, so fetch the list once.
+    let kids = store
+        .list_tasks(&TaskFilter {
+            parent: Some(id),
+            ..TaskFilter::default()
+        })
+        .await?;
     let blocked = blocked_view(store, now, &task, owner.as_deref()).await?;
     let owner_handoff = match task.status {
         TaskStatus::Done | TaskStatus::Cancelled => None,
@@ -1118,7 +1118,7 @@ pub(super) async fn render_task_page_with(
         can_mark_done: crate::service::tasks::HUMAN_DONE_FROM.contains(&task.status),
         priority: task.priority.as_str(),
         can_set_priority: open,
-        usage: usage_line(state, id, task.project_id).await?,
+        usage: usage_line(state, id, task.project_id, !kids.is_empty()).await?,
         workspace: store.task_workspace(id).await?.map(|w| WorkspaceView {
             host: w.host,
             path: w.path,
@@ -1183,12 +1183,6 @@ pub(super) async fn render_task_page_with(
         .and_then(|e| e.payload)
         .map(|p| serde_json::from_value::<Evidence>(p).unwrap_or_default());
 
-    let kids = store
-        .list_tasks(&TaskFilter {
-            parent: Some(id),
-            ..TaskFilter::default()
-        })
-        .await?;
     // One query for every subtask's release; newest first, so the first row per task wins.
     let mut releases: HashMap<TaskId, super::signals::LinkChip> = HashMap::new();
     if !kids.is_empty() {
