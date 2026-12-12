@@ -3,7 +3,8 @@
 //! failure is main's, not the PR's: instead of a CI-failing note and wake, the engine holds
 //! it (`HoldCiMainRed`, which leaves a hold mark on the PR's head). Once main's head is
 //! green again, a PR still failing on the held head gets one "main is fixed" nudge
-//! (`NoteMainFixed`) to update its branch and run CI again.
+//! (`NoteMainFixed`) to update its branch and run CI again. An unsettled hold expires after
+//! [`MAX_HOLD`] so it returns to normal CI escalation.
 //!
 //! Everything here is a pure function of the snapshot and the PR's marks. Main's state is
 //! never carried between reads: a snapshot shows main as it was when the PR was read.
@@ -23,6 +24,8 @@ pub const MARK_RULE: &str = "ci_note";
 pub const MAIN_RED: &str = "main_red";
 pub const BRANCH: &str = "branch";
 pub const FAILING: &str = "failing";
+/// Return held PR failures to normal CI escalation if main has not settled in this window.
+pub const MAX_HOLD: time::Duration = time::Duration::hours(6);
 
 /// The hold mark on `head`, if any: the main head that was red when it was held.
 pub fn held_on<'a>(marks: &'a [EngineMark], head: &str) -> Option<&'a EngineMark> {
@@ -99,15 +102,35 @@ pub fn mark_detail(branch: &str, main_sha: &str, failing: &[String]) -> serde_js
     json!({ MAIN_RED: main_sha, BRANCH: branch, FAILING: failing })
 }
 
+/// Time-neutral adapter used by the inline pure-decision tests.
+#[cfg(test)]
+pub fn decide(s: &PrSnapshot, marks: &[EngineMark], parent: Option<i64>) -> Option<Decision> {
+    let now = held_on(marks, &s.change.head_sha)
+        .map(|mark| mark.created_at)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    decide_at(s, marks, parent, now)
+}
+
 /// `ci_note`'s decision when main's state changes it; `None`: the plain CI note rule
 /// decides. Only for a PR whose CI is failing on its head. `parent`: the PR's open stacked
 /// parent (`open_parent`), which the "main is fixed" nudge restacks onto instead of main.
-pub fn decide(s: &PrSnapshot, marks: &[EngineMark], parent: Option<i64>) -> Option<Decision> {
+pub fn decide_at(
+    s: &PrSnapshot,
+    marks: &[EngineMark],
+    parent: Option<i64>,
+    now: time::OffsetDateTime,
+) -> Option<Decision> {
     if s.checks.rollup != CheckRollup::Failing {
         return None;
     }
     let head = &s.change.head_sha;
     let main = s.main.as_ref()?;
+    let held = held_on(marks, head);
+    // A hold is a short grace period for a transient main failure, not a permanent way to
+    // suppress CI escalation. Returning `None` delegates to the ordinary CI-failing rule.
+    if held.is_some_and(|mark| now - mark.created_at >= MAX_HOLD) {
+        return None;
+    }
     let failing: Vec<String> = s
         .checks
         .items
@@ -125,7 +148,6 @@ pub fn decide(s: &PrSnapshot, marks: &[EngineMark], parent: Option<i64>) -> Opti
     // shown and carried in the nudge as the first `MAX_FAILING_NAMES`, like the CI note.
     let all_failing = failing.clone();
     let failing: Vec<String> = failing.into_iter().take(MAX_FAILING_NAMES).collect();
-    let held = held_on(marks, head);
     if main.is_red() && all_main {
         let names = failing.join(", ");
         if let Some(m) = held {

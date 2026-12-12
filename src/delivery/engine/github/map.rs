@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use globset::GlobBuilder;
 use time::OffsetDateTime;
 
 use super::query::{GqlActor, GqlComment, GqlPr, GqlProtection, GqlRollup, Named};
@@ -69,6 +70,82 @@ fn protection_names(rule: Option<&GqlProtection>) -> HashSet<&str> {
         .collect()
 }
 
+fn ref_patterns_match(patterns: &[String], ref_name: &str) -> Result<bool, ()> {
+    let mut unknown = false;
+    for pattern in patterns {
+        if matches!(pattern.as_str(), "~ALL" | "~DEFAULT_BRANCH") {
+            return Ok(true);
+        }
+        match GlobBuilder::new(pattern).literal_separator(true).build() {
+            Ok(glob) if glob.compile_matcher().is_match(ref_name) => return Ok(true),
+            Ok(_) => {}
+            Err(_) => unknown = true,
+        }
+    }
+    if unknown { Err(()) } else { Ok(false) }
+}
+
+/// Whether an active branch ruleset applies to the default branch. `None` means the
+/// conditions could not be read or matched, so callers must treat the required-check list
+/// as incomplete instead of treating main as green.
+fn ruleset_applies(ruleset: &super::query::GqlRuleset, branch: &str) -> Option<bool> {
+    let condition = ruleset.conditions.ref_name.as_ref()?;
+    if condition.include.is_empty() {
+        return None;
+    }
+    let ref_name = format!("refs/heads/{branch}");
+    let included = ref_patterns_match(&condition.include, &ref_name).ok()?;
+    if !included {
+        return Some(false);
+    }
+    let excluded = ref_patterns_match(&condition.exclude, &ref_name).ok()?;
+    Some(!excluded)
+}
+
+/// Required checks from the branch protection rule and all active rulesets matching the
+/// default branch. The completeness flag prevents a partial ruleset read from looking green.
+fn main_required_names(r: &Named) -> (HashSet<String>, bool) {
+    let mut names: HashSet<String> = protection_names(r.branch_protection_rule.as_ref())
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let Some(rulesets) = r.rulesets.as_ref() else {
+        return (names, false);
+    };
+    let mut complete = rulesets.is_complete();
+    for ruleset in rulesets.items() {
+        if ruleset.enforcement != "ACTIVE" {
+            continue;
+        }
+        match ruleset_applies(ruleset, &r.name) {
+            Some(true) => {}
+            Some(false) => continue,
+            None => {
+                complete = false;
+                continue;
+            }
+        }
+        let Some(rules) = ruleset.rules.as_ref() else {
+            complete = false;
+            continue;
+        };
+        complete &= rules.is_complete();
+        for rule in rules.items() {
+            let Some(parameters) = rule.parameters.as_ref() else {
+                complete = false;
+                continue;
+            };
+            names.extend(
+                parameters
+                    .required_status_checks
+                    .iter()
+                    .map(|check| check.context.clone()),
+            );
+        }
+    }
+    (names, complete)
+}
+
 fn checks(pr: &GqlPr) -> Checks {
     let rollup_node = pr
         .latest_head_check
@@ -127,13 +204,16 @@ fn rollup_checks(rollup_node: Option<&GqlRollup>, required: &HashSet<&str>) -> C
 /// (`main_ref!`); `None` when the ref did not name a commit.
 pub(crate) fn main_view(r: &Named) -> Option<MainView> {
     let commit = r.target.as_ref().filter(|c| !c.oid.is_empty())?;
-    let required = protection_names(r.branch_protection_rule.as_ref());
-    let mut names: Vec<String> = required.iter().map(|n| n.to_string()).collect();
+    let (required, rulesets_complete) = main_required_names(r);
+    let required_refs: HashSet<&str> = required.iter().map(String::as_str).collect();
+    let mut checks = rollup_checks(commit.status_check_rollup.as_ref(), &required_refs);
+    checks.complete &= rulesets_complete;
+    let mut names: Vec<String> = required.into_iter().collect();
     names.sort();
     Some(MainView {
         branch: r.name.clone(),
         sha: commit.oid.clone(),
-        checks: rollup_checks(commit.status_check_rollup.as_ref(), &required),
+        checks,
         required: names,
     })
 }

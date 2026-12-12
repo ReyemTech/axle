@@ -48,8 +48,8 @@ macro_rules! fragment {
     };
 }
 
-/// The default branch's head commit, its checks and its protection rule's required checks,
-/// read with every PR query so a snapshot's `main` is as old as the PR it describes.
+/// The default branch's head commit, checks, and required checks from branch protection and
+/// active rulesets, read with every PR query so a snapshot's `main` is as old as its PR.
 macro_rules! main_ref {
     () => {
         concat!(
@@ -57,7 +57,11 @@ macro_rules! main_ref {
             "contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ",
             "... on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } } ",
             "... on StatusContext { context state targetUrl } } } } } } ",
-            "branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } } "
+            "branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } } ",
+            "rulesets(first: 100, includeParents: true, targets: [BRANCH]) { totalCount pageInfo { hasNextPage } ",
+            "nodes { enforcement conditions { refName { include exclude } } ",
+            "rules(first: 100, type: REQUIRED_STATUS_CHECKS) { totalCount pageInfo { hasNextPage } ",
+            "nodes { parameters { ... on RequiredStatusChecksParameters { requiredStatusChecks { context } } } } } } } "
         )
     };
 }
@@ -217,6 +221,44 @@ pub(crate) struct Named {
     pub target: Option<GqlMainCommit>,
     #[serde(default, rename = "branchProtectionRule")]
     pub branch_protection_rule: Option<GqlProtection>,
+    /// Active branch rulesets, including inherited organization rulesets.
+    #[serde(default)]
+    pub rulesets: Option<Conn<GqlRuleset>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlRuleset {
+    pub enforcement: String,
+    pub conditions: GqlRulesetConditions,
+    #[serde(default)]
+    pub rules: Option<Conn<GqlRule>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlRulesetConditions {
+    pub ref_name: Option<GqlRefNameCondition>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlRefNameCondition {
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlRule {
+    pub parameters: Option<GqlRuleParameters>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlRuleParameters {
+    #[serde(default)]
+    pub required_status_checks: Vec<GqlRequiredCheck>,
 }
 
 /// The default branch's head commit with its checks.
