@@ -1137,7 +1137,21 @@ async fn start_github_credentials(state: &AppState) {
         Ok(Err(e)) => eprintln!("axl: GitHub App: sync: {}: {e}", error_class(&e)),
         Err(_) => eprintln!("axl: GitHub App: sync: timed out; retrying hourly"),
     }
-    tokio::spawn(service.run_refresh(state.shutdown.clone()));
+    // Every bound installation's repositories become projects, in the background; the
+    // leader refreshes installations and projects hourly (`spawn_leader_tasks`).
+    let projects = axle::service::forge_projects::ForgeProjectService::new(
+        state.store.clone(),
+        state.clock.clone(),
+        service.resolver().clone(),
+    );
+    tokio::spawn(async move {
+        if let Err(e) = projects.reconcile_all().await {
+            eprintln!(
+                "axl: GitHub App: repositories: {}",
+                axle::service::forge_credentials::error_class(&e)
+            );
+        }
+    });
     app_checks();
 }
 

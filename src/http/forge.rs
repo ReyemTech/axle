@@ -321,6 +321,7 @@ async fn apply_in_scope(
             WebhookKind::Ignored => (WebhookOutcome::Ignored, 0),
             WebhookKind::Installations => {
                 sync_installations(t).await;
+                reconcile_repos(t, delivery.installation.clone());
                 (WebhookOutcome::Accepted, 0)
             }
             WebhookKind::Hints { repo, hints } => {
@@ -388,6 +389,35 @@ async fn sync_installations(t: &AppState) {
         Err(_) => eprintln!("axl: GitHub App: sync: timed out; retrying hourly"),
     }
 }
+
+/// Re-lists the repositories of the installation a delivery names (the payload is only a
+/// hint) and records them as projects, in the background, at most `REPO_SYNC_TIMEOUT`; a
+/// failure is logged (the leader's hourly refresh tries again).
+fn reconcile_repos(t: &AppState, installation: Option<String>) {
+    let (Some(resolver), Some(installation)) = (t.credentials.clone(), installation) else {
+        return;
+    };
+    let service = crate::service::forge_projects::ForgeProjectService::new(
+        t.store.clone(),
+        t.clock.clone(),
+        resolver,
+    );
+    tokio::spawn(async move {
+        match tokio::time::timeout(
+            REPO_SYNC_TIMEOUT,
+            service.reconcile_installation(&installation),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => eprintln!("axl: GitHub App: repositories: {}", error_class(&e)),
+            Err(_) => eprintln!("axl: GitHub App: repositories: timed out; retrying hourly"),
+        }
+    });
+}
+
+/// How long a webhook-triggered repository listing may run.
+const REPO_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[derive(Debug, Default, Deserialize)]
 pub struct CallbackQuery {

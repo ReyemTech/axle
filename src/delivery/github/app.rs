@@ -306,7 +306,47 @@ struct WireRepos {
 
 #[derive(Deserialize)]
 struct WireRepo {
+    #[serde(default)]
+    id: i64,
     full_name: String,
+    #[serde(default)]
+    archived: bool,
+}
+
+/// One repository an installation grants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedRepo {
+    /// GitHub's numeric repository id (stable across renames and transfers).
+    pub id: i64,
+    /// `owner/name` as GitHub spells it.
+    pub full_name: String,
+    pub archived: bool,
+}
+
+/// An installation's repositories, and whether the listing reached its end.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoListing {
+    pub repos: Vec<ListedRepo>,
+    /// `false` when the listing stopped early: past `MAX_PAGES`, at a rate limit, or at a
+    /// failed page after the first. A caller must not take a missing repository as removed.
+    pub complete: bool,
+}
+
+/// Whether a 403 body is GitHub's secondary rate limit (`You have exceeded a secondary rate
+/// limit…`), which may come without rate-limit headers.
+fn secondary_limit(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .contains("rate limit")
+}
+
+/// Whether GitHub says the rate limit is spent: `retry-after`, or `x-ratelimit-remaining: 0`.
+fn rate_limited(headers: &reqwest::header::HeaderMap) -> bool {
+    headers.contains_key("retry-after")
+        || headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "0")
 }
 
 #[derive(Deserialize)]
@@ -599,32 +639,70 @@ impl AppClient {
     }
 
     /// `GET /installation/repositories` with an installation token: the repositories it
-    /// grants, as lowercased `owner/name`.
+    /// grants, as lowercased `owner/name`. A listing that did not reach its end is an
+    /// error, so the caller keeps what it had rather than a truncated list.
     pub async fn installation_repos(
         &self,
         token: &SecretToken,
     ) -> Result<Vec<String>, CredentialError> {
-        let mut out = Vec::new();
+        let listing = self.list_installation_repos(token).await?;
+        if !listing.complete {
+            return Err(CredentialError::Listing(
+                "incomplete repository listing".into(),
+            ));
+        }
+        Ok(listing
+            .repos
+            .into_iter()
+            .map(|r| r.full_name.to_ascii_lowercase())
+            .collect())
+    }
+
+    /// `GET /installation/repositories` with an installation token, page by page: every
+    /// repository the installation grants, whether it was installed on all repositories or
+    /// on selected ones. A failed first page is an error. The listing stops early, marked
+    /// incomplete, at a failed later page, at a rate limit (`retry-after`, or
+    /// `x-ratelimit-remaining: 0` with pages left), or past `MAX_PAGES`.
+    pub async fn list_installation_repos(
+        &self,
+        token: &SecretToken,
+    ) -> Result<RepoListing, CredentialError> {
+        let mut out = RepoListing::default();
         let mut page = 1;
         loop {
             let path = format!("/installation/repositories?per_page=100&page={page}");
-            let (status, body, next) = self.send("GET", &path, Auth::Token(token)).await?;
+            let (status, body, headers) = self.send_full("GET", &path, Auth::Token(token)).await?;
             if !(200..=299).contains(&status) {
-                return Err(CredentialError::Mint(format!("HTTP {status}")));
+                if page == 1 {
+                    return Err(if rate_limited(&headers) {
+                        CredentialError::Listing("rate limited".into())
+                    } else {
+                        CredentialError::Mint(format!("HTTP {status}"))
+                    });
+                }
+                return Ok(out);
             }
             let repos: WireRepos = decode(&body)?;
-            out.extend(
-                repos
-                    .repositories
-                    .into_iter()
-                    .map(|r| r.full_name.to_ascii_lowercase()),
-            );
+            out.repos
+                .extend(repos.repositories.into_iter().map(|r| ListedRepo {
+                    id: r.id,
+                    full_name: r.full_name,
+                    archived: r.archived,
+                }));
+            let next = headers
+                .get("link")
+                .and_then(|v| v.to_str().ok())
+                .and_then(next_page);
             match next {
-                Some(n) if n > page && page < MAX_PAGES => page = n,
-                _ => break,
+                None => {
+                    out.complete = true;
+                    return Ok(out);
+                }
+                Some(n) if n > page && page < MAX_PAGES && !rate_limited(&headers) => page = n,
+                // Pages left that this run will not read: the listing is partial.
+                Some(_) => return Ok(out),
             }
         }
-        Ok(out)
     }
 
     /// `POST /app/installations/{id}/access_tokens`: a new installation token. 401 is the
@@ -637,8 +715,14 @@ impl AppClient {
         now: OffsetDateTime,
     ) -> Result<InstallationToken, CredentialError> {
         let path = format!("/app/installations/{installation_id}/access_tokens");
-        let (status, body, _) = self.send("POST", &path, Auth::App(app, now)).await?;
+        let (status, body, headers) = self
+            .send_body("POST", &path, Auth::App(app, now), None)
+            .await?;
         let named = || (installation_id, account.to_string());
+        // A rate limit is no suspension: GitHub answers both with 403 (or 429).
+        if matches!(status, 403 | 429) && (rate_limited(&headers) || secondary_limit(&body)) {
+            return Err(CredentialError::Mint("rate limited".into()));
+        }
         match status {
             200..=299 => {
                 let wire: WireToken = decode(&body)?;

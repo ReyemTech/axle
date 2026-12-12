@@ -456,18 +456,28 @@ impl ForgeCredentialService {
         Ok(account)
     }
 
-    /// Syncs installations every `ACCOUNTS_REFRESH` until `shutdown` (the caller syncs
-    /// once at start); a failure is logged and the next round tries again. Does nothing
-    /// while no App is configured.
+    /// Syncs installations, then their repositories' projects
+    /// (`ForgeProjectService::reconcile_all`), every `ACCOUNTS_REFRESH` until `shutdown`
+    /// (startup syncs once). Runs on the leader only. A failure is logged and the next round
+    /// tries again. Does nothing while no App is configured.
     pub async fn run_refresh(self: Arc<Self>, shutdown: Shutdown) {
+        let projects = crate::service::forge_projects::ForgeProjectService::new(
+            self.store.clone(),
+            self.clock.clone(),
+            self.resolver.clone(),
+        );
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(ACCOUNTS_REFRESH) => {}
                 _ = shutdown.wait() => return,
             }
             match self.sync_installations().await {
-                Ok(_) | Err(ForgeCredentialError::NoApp) => {}
+                Ok(_) => {}
+                Err(ForgeCredentialError::NoApp) => continue,
                 Err(e) => eprintln!("axl: GitHub App: sync: {}: {e}", error_class(&e)),
+            }
+            if let Err(e) = projects.reconcile_all().await {
+                eprintln!("axl: GitHub App: repositories: {}", error_class(&e));
             }
         }
     }
