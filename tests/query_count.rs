@@ -671,7 +671,8 @@ async fn store_calls_per_route() {
     // several reads per row before). Raise one only with a reason.
     // A full page computes the top bar's shared counts when no tab is open; they include the
     // human inbox's unread count (one read) since the live counters (Activity's "N unread").
-    // The quick scope choices also read the five projects with the newest activity once.
+    // Quick scope choices add one constant-time project_activity read to rank the five
+    // projects with the newest activity.
     let budget = |route: &str, cost: &Cost, max: u64| {
         assert!(
             cost.calls <= max,
@@ -682,8 +683,8 @@ async fn store_calls_per_route() {
     };
     // The computed counts include the human inbox's unread count (one read), so the counters
     // sink answers Activity's "N unread" from the shared snapshot.
-    budget("top bar", &pulse, 20);
-    budget("top bar, computed", &pulse_cold, 20);
+    budget("top bar", &pulse, 21);
+    budget("top bar, computed", &pulse_cold, 21);
     budget("top bar, shared", &pulse_shared, 0);
     budget("strip summary, shared", &strip_shared, 0);
     budget("counters, shared", &counters_shared, 0);
