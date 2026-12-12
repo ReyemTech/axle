@@ -38,7 +38,8 @@
 //!
 //! Strictly fail-open: any problem (no session, no token, server down, bad input) yields at
 //! most one stderr line and exit 0; stdout is empty, except that SessionStart still prints
-//! the rules alone. A hook can never block or loop the harness. The stop hook blocks at most
+//! the rules alone. With `AXL_SESSION=off`, or inside a one-shot Codex run (`codex exec`,
+//! `codex review`), every hook prints and sends nothing (`crate::session_mode`). A hook can never block or loop the harness. The stop hook blocks at most
 //! once per urgent message.
 
 use std::collections::HashSet;
@@ -549,6 +550,19 @@ pub async fn run(
     home: Option<&Path>,
     env: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Output {
+    // `AXL_SESSION=off`, or a one-shot Codex run (`codex exec`, `codex review`): not an
+    // agent session, so nothing is printed or sent. A one-shot run's hooks would otherwise
+    // walk past it to the session of the agent that started it (`crate::session_mode`).
+    if crate::session_mode::off_by_env(env(crate::session_mode::SESSION_ENV).as_deref()) {
+        return Output::default();
+    }
+    if harness == Harness::Codex
+        // SAFETY: getppid has no preconditions and cannot fail.
+        && crate::session_mode::one_shot_codex_ancestor(unsafe { libc::getppid() } as u32)
+            .is_some()
+    {
+        return Output::default();
+    }
     if harness == Harness::Hermes {
         return if event == Event::UserPromptSubmit {
             hermes::run(stdin, home, env).await

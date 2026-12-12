@@ -21,6 +21,7 @@ pub mod latest_release;
 pub mod mcp;
 pub mod metrics;
 pub mod service;
+pub mod session_mode;
 pub mod settings;
 pub mod statusline;
 pub mod store;

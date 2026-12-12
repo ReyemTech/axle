@@ -4499,3 +4499,52 @@ store_matrix!(
         );
     }
 );
+
+store_matrix!(agent_list_hides_dead_empty_sessions, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    // Two one-shot runs of one agent (a `codex review` each), and a session of the same
+    // agent that did real work.
+    let oneshots = [
+        server.agent("MacMini", "codex").await,
+        server.agent("MacMini", "codex").await,
+    ];
+    for c in &oneshots {
+        ok(c, "whoami", json!({})).await;
+    }
+    let worker = server.agent("MacMini", "codex").await;
+    ok(&worker, "task_create", json!({"title": "t", "body": "b"})).await;
+    let observer = server.agent("linux", "claude-code").await;
+
+    let count = |list: &Value| {
+        list["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["host"] == "MacMini")
+            .map(|a| a["session_count"].as_u64().unwrap())
+    };
+    let list = ok(&observer, "agent_list", json!({})).await;
+    assert_eq!(count(&list), Some(3));
+
+    server.clock.advance(time::Duration::hours(7));
+    let now = server.clock.now();
+    let pruned = server
+        .store
+        .prune_idle_sessions(
+            now - axle::store::IDLE_SESSION_HIDE,
+            now - axle::store::IDLE_SESSION_PURGE,
+            now,
+        )
+        .await
+        .unwrap();
+    // The observer's session, as quiet and as empty, is hidden too; its next call
+    // (below) brings it back.
+    assert!(pruned.hidden >= 2, "{pruned:?}");
+    let list = ok(&observer, "agent_list", json!({})).await;
+    assert_eq!(count(&list), Some(1), "{list}");
+    for c in oneshots.into_iter().chain([worker, observer]) {
+        c.cancel().await.unwrap();
+    }
+});

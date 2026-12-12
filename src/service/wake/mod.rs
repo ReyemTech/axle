@@ -2104,13 +2104,28 @@ impl WakeService {
             .await
     }
 
+    /// Hides the dead, empty sessions (one-shot runs such as `codex review`) not heard from
+    /// for [`IDLE_SESSION_HIDE`](crate::store::IDLE_SESSION_HIDE) and deletes the hidden ones
+    /// not heard from for [`IDLE_SESSION_PURGE`](crate::store::IDLE_SESSION_PURGE), at the
+    /// clock's now.
+    pub async fn prune_sessions(&self) -> StoreResult<crate::store::SessionPrune> {
+        let now = self.clock.now();
+        self.store
+            .prune_idle_sessions(
+                now - crate::store::IDLE_SESSION_HIDE,
+                now - crate::store::IDLE_SESSION_PURGE,
+                now,
+            )
+            .await
+    }
+
     /// Runs `tick` every `TICK` until `shutdown` fires; a failed tick is logged. A turn that
     /// ended with deferred wakes pending also sends them [`SETTLED_FLUSH`] later, so they wait
     /// only for the settle, not for the next tick. Beside it, every [`PRUNE_EVERY`] (and once
-    /// at start) a task of its own prunes the wake log and outbox, so a long first prune never
-    /// delays a tick.
+    /// at start) a task of its own prunes idle sessions, the wake log and the outbox, so a
+    /// long first prune never delays a tick.
     pub fn spawn_ticker(self: Arc<Self>, shutdown: Shutdown) -> tokio::task::JoinHandle<()> {
-        if self.log_retention.is_some() || self.outbox_retention.is_some() {
+        {
             let (this, shutdown) = (self.clone(), shutdown.clone());
             tokio::spawn(async move {
                 let mut prune = tokio::time::interval(PRUNE_EVERY);
@@ -2118,6 +2133,14 @@ impl WakeService {
                 loop {
                     tokio::select! {
                         _ = prune.tick() => {
+                            match this.prune_sessions().await {
+                                Ok(p) if p == crate::store::SessionPrune::default() => {}
+                                Ok(p) => eprintln!(
+                                    "axl: hid {} and deleted {} idle empty session(s)",
+                                    p.hidden, p.purged
+                                ),
+                                Err(e) => eprintln!("axl: session prune failed: {e}"),
+                            }
                             if this.log_retention.is_some() {
                                 match this.prune_log().await {
                                     Ok(0) => {}

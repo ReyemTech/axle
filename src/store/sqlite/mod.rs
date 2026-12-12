@@ -810,6 +810,15 @@ impl Store for SqliteStore {
         SqliteStore::list_sessions(self, project).await
     }
 
+    async fn prune_idle_sessions(
+        &self,
+        hide_before: OffsetDateTime,
+        purge_before: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<crate::store::SessionPrune> {
+        SqliteStore::prune_idle_sessions(self, hide_before, purge_before, now).await
+    }
+
     async fn host_uses(&self, since: OffsetDateTime) -> StoreResult<Vec<crate::store::HostUse>> {
         SqliteStore::host_uses(self, since).await
     }

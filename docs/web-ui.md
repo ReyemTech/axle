@@ -832,7 +832,9 @@ All projects) overrides it for one view. The scope is named under the heading.
   its autonomy ("Autonomy: pick up", "Autonomy held · quiet hours", "Autonomy: off") and its
   delivery ("Delivery: ok", the GitHub problem, or "no GitHub source").
 - **Agents**: live agents first; the ones seen in the last 24 hours but not live wait behind
-  **Show N stale**. With none: **No agents yet. Connect a machine**.
+  **Show N stale**. With none: **No agents yet. Connect a machine**. Sessions that died empty
+  (a one-shot `codex review`, say) are hidden after 6 hours and deleted after 24; see
+  [one-shot runs and session pruning](concepts.md#one-shot-runs-and-session-pruning).
 - **Recent**: tasks finished in the last two hours, with who finished them and their PR;
   **Open Activity →** lists every finished task.
 

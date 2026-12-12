@@ -219,7 +219,7 @@ Each entry in `leases` has `id`, `title`, `status`, `project` and `lease_expires
 
 `review_local` says whether to review your diff locally before you push a pull request branch
 (see [local review](configuration.md#settings-in-the-database)), and with which reviewer:
-`codex` (`codex review --base <base>`) or `claude` (a Claude review subagent); `reviewer` is
+`codex` (`AXL_SESSION=off codex review --base <base>`) or `claude` (a Claude review subagent); `reviewer` is
 `null` when `allowed` is false. `reason` says why, for example `review.local is off`,
 `no usage reading`, or `Codex at 83% of the 5-hour window` when the reviewer's subscription
 account on your machine is at `work.autonomy_limit_percent`. Under `review.local_reviewer =

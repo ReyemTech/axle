@@ -36,6 +36,7 @@ mod projects;
 mod reservations;
 mod review_jobs;
 mod scopes;
+mod sessions;
 mod signals;
 mod tasks;
 mod untracked;
@@ -67,6 +68,7 @@ pub use review_jobs::*;
 pub use scopes::{
     DEFAULT_SCOPE_NAME, Isolation, PURGE_ORDER, PURGE_SELF_REFS, PurgeProgress, ScopeKeyKind,
 };
+pub use sessions::*;
 pub use signals::*;
 pub use tasks::*;
 pub use untracked::*;
@@ -803,9 +805,21 @@ pub trait Store: Send + Sync {
     /// `get_session` of every listed id, in one read: the sessions that exist, in no order.
     async fn get_sessions(&self, ids: &[SessionId]) -> StoreResult<Vec<Session>>;
     /// Sessions with their agents, oldest first. `Some(p)`: only agents whose home project
-    /// is `p`; `None`: every session.
+    /// is `p`; `None`: every session. Sessions the prune hid (`prune_idle_sessions`) are left
+    /// out.
     async fn list_sessions(&self, project: Option<ProjectId>)
     -> StoreResult<Vec<(Agent, Session)>>;
+    /// The session prune (`sessions::SessionPrune`): hides every session that is empty
+    /// (`sessions` module docs) and has not been heard from since `hide_before` (stamping
+    /// `hidden_at = now`), then purges the hidden ones not heard from since `purge_before`
+    /// that still are empty and have no usage records. Each step is one guarded statement
+    /// or transaction, so a session that heartbeats meanwhile is neither hidden nor purged.
+    async fn prune_idle_sessions(
+        &self,
+        hide_before: OffsetDateTime,
+        purge_before: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<SessionPrune>;
 
     // ---- hosts ----
 

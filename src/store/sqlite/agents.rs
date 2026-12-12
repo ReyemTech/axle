@@ -3,7 +3,7 @@
 use time::OffsetDateTime;
 
 use crate::domain::{Agent, AgentId, ProjectId, Session, SessionId, TokenId};
-use crate::store::{StoreError, StoreResult};
+use crate::store::{SessionPrune, StoreError, StoreResult};
 
 use super::SqliteStore;
 use super::common::{agent_from, live_project, session_from, ts};
@@ -170,7 +170,8 @@ impl SqliteStore {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
-            "UPDATE sessions SET last_heartbeat_at = ?2 WHERE scope_id = ?1 AND id = ?3",
+            "UPDATE sessions SET last_heartbeat_at = ?2, hidden_at = NULL
+             WHERE scope_id = ?1 AND id = ?3",
         )
         .bind(in_scope)
         .bind(ts::enc(now))
@@ -193,7 +194,7 @@ impl SqliteStore {
         let now = ts::enc(now);
         let mut tx = self.db.write().await?;
         let done = sqlx::query(
-            "UPDATE sessions SET last_tool_call_at = ?2, last_heartbeat_at = ?3
+            "UPDATE sessions SET last_tool_call_at = ?2, last_heartbeat_at = ?3, hidden_at = NULL
              WHERE scope_id = ?1 AND id = ?4",
         )
         .bind(in_scope)
@@ -253,7 +254,7 @@ impl SqliteStore {
                     a.harness AS a_harness, a.created_at AS a_created_at
              FROM sessions s JOIN agents a ON a.scope_id = ?1 AND a.id = s.agent_id
              WHERE s.scope_id = ?1 AND (?2 IS NULL OR a.project_id = ?2)
-               AND a.merged_into IS NULL
+               AND a.merged_into IS NULL AND s.hidden_at IS NULL
              ORDER BY s.started_at, s.id"
         );
         let project = project.map(|p| p.to_string());
@@ -265,5 +266,81 @@ impl SqliteStore {
             .iter()
             .map(|row| Ok((agent_from(row, "a_")?, session_from(row)?)))
             .collect()
+    }
+
+    pub(super) async fn prune_idle_sessions(
+        &self,
+        hide_before: OffsetDateTime,
+        purge_before: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<SessionPrune> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let hidden = sqlx::query(concat!(
+            "UPDATE sessions AS s SET hidden_at = ?2
+              WHERE s.scope_id = ?1 AND s.hidden_at IS NULL
+                AND s.started_at < ?3 AND s.last_heartbeat_at < ?3
+                AND s.last_tool_call_at < ?3 AND ",
+            empty_session!()
+        ))
+        .bind(in_scope)
+        .bind(ts::enc(now))
+        .bind(ts::enc(hide_before))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        // The write transaction is the only writer, so the candidates stay empty and dead
+        // until it commits.
+        let doomed: Vec<String> = sqlx::query_scalar(concat!(
+            "SELECT s.id FROM sessions AS s
+              WHERE s.scope_id = ?1 AND s.hidden_at IS NOT NULL
+                AND s.started_at < ?2 AND s.last_heartbeat_at < ?2
+                AND s.last_tool_call_at < ?2
+                AND NOT EXISTS (SELECT 1 FROM usage_records u
+                                 WHERE u.scope_id = ?1 AND u.session_id = s.id)
+                -- The newest session of its (agent, token) carries that machine's host name
+                -- (`host_uses`): kept while the name is reserved (`HOST_RECENT`), and for
+                -- good on an agent a rename folded an old host name into.
+                AND NOT (
+                    NOT EXISTS (SELECT 1 FROM sessions n
+                                 WHERE n.scope_id = ?1 AND n.agent_id = s.agent_id
+                                   AND n.token_id = s.token_id AND n.id <> s.id
+                                   AND (n.last_heartbeat_at > s.last_heartbeat_at
+                                        OR (n.last_heartbeat_at = s.last_heartbeat_at
+                                            AND n.id > s.id)))
+                    AND (s.last_heartbeat_at >= ?3
+                         OR EXISTS (SELECT 1 FROM agents f
+                                       JOIN agents a ON a.scope_id = ?1 AND a.id = f.merged_into
+                                     WHERE f.scope_id = ?1 AND f.merged_into = s.agent_id
+                                       AND f.host <> a.host)))
+                AND ",
+            empty_session!()
+        ))
+        .bind(in_scope)
+        .bind(ts::enc(purge_before))
+        .bind(ts::enc(now - crate::store::HOST_RECENT))
+        .fetch_all(&mut *tx)
+        .await?;
+        for id in &doomed {
+            for sql in [
+                "DELETE FROM session_tools WHERE scope_id = ?1 AND session_id = ?2",
+                "DELETE FROM session_runtime WHERE scope_id = ?1 AND session_id = ?2",
+                "DELETE FROM session_limit_accounts WHERE scope_id = ?1 AND session_id = ?2",
+                "DELETE FROM wake_attempts WHERE scope_id = ?1 AND session_id = ?2",
+                "UPDATE account_limits SET session_id = NULL WHERE scope_id = ?1 AND session_id = ?2",
+                "DELETE FROM sessions WHERE scope_id = ?1 AND id = ?2",
+            ] {
+                sqlx::query(sql)
+                    .bind(in_scope)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(SessionPrune {
+            hidden,
+            purged: doomed.len() as u64,
+        })
     }
 }

@@ -436,6 +436,18 @@ impl Store for PausingStore {
         self.inner.list_sessions(project).await
     }
 
+    async fn prune_idle_sessions(
+        &self,
+        hide_before: OffsetDateTime,
+        purge_before: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> StoreResult<axle::store::SessionPrune> {
+        self.before("prune_idle_sessions").await;
+        self.inner
+            .prune_idle_sessions(hide_before, purge_before, now)
+            .await
+    }
+
     async fn host_uses(&self, since: OffsetDateTime) -> StoreResult<Vec<axle::store::HostUse>> {
         self.before("host_uses").await;
         self.inner.host_uses(since).await
