@@ -817,7 +817,7 @@ mod github_credentials {
 
     fn no_secret(page: &Page, secrets: &[&str]) {
         for s in secrets {
-            assert!(!page.body.contains(s), "the page holds the secret {s}");
+            assert!(!page.body.contains(s), "the token leaked into the page");
         }
     }
 
@@ -836,7 +836,7 @@ mod github_credentials {
         let cookie = app.login().await;
         let csrf = csrf_for(&app, &cookie).await;
         let r = add(&app, &cookie, &csrf, "write", WRITE_TOKEN, true).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.status, StatusCode::OK);
         let page = app.get("/ui/settings", Some(&cookie)).await;
         assert_eq!(page.status, StatusCode::OK);
         let titles = select_texts(&page, "#github-credentials li.cred .row-title");
@@ -849,7 +849,7 @@ mod github_credentials {
             ["WXYZ", "QRST", "LMNO"]
         );
         let origins = select_texts(&page, "#github-credentials .cred-origin");
-        assert!(origins[0].starts_with("Stored in Axle"), "{origins:?}");
+        assert!(origins[0].starts_with("Stored in Axle"));
         assert_eq!(
             origins[1],
             "Set by the server's environment (AXL_GITHUB_TOKEN); change it there."
@@ -865,8 +865,8 @@ mod github_credentials {
             ["mario"]
         );
         let repos = select_texts(&page, &format!("{stored} .cred-repos li"));
-        assert_eq!(repos.len(), 1, "{repos:?}");
-        assert!(repos[0].starts_with("acme/web:"), "{repos:?}");
+        assert_eq!(repos.len(), 1);
+        assert!(repos[0].starts_with("acme/web:"));
         assert!(
             select_texts(&page, &format!("{stored} time"))
                 .iter()
@@ -928,7 +928,7 @@ mod github_credentials {
             true,
         )
         .await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.status, StatusCode::OK);
         assert_eq!(
             select_texts(&r, ".cred-result[data-stored=yes] .cred-login"),
             ["mario"]
@@ -944,7 +944,7 @@ mod github_credentials {
         assert_eq!(stored[0].account_login.as_deref(), Some("mario"));
         // Without script: the whole Settings page, with the result; replacing the token.
         let r = add(&app, &cookie, &csrf, "read", "ghp_replacementREAD", false).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.status, StatusCode::OK);
         assert!(r.body.contains("<title>"));
         assert!(
             select_texts(&r, ".cred-result[data-stored=yes] .cred-result-head")[0]
@@ -964,7 +964,7 @@ mod github_credentials {
         let cookie = app.login().await;
         let csrf = csrf_for(&app, &cookie).await;
         let r = add(&app, &cookie, &csrf, "write", WRITE_TOKEN, true).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.status, StatusCode::OK);
         let note = select_texts(&r, ".cred-result[data-stored=no] .cred-note");
         assert_eq!(
             note,
@@ -1006,10 +1006,7 @@ mod github_credentials {
         let page = app.get("/ui/settings", Some(&cookie)).await;
         let consequence = select_texts(&page, "#github-credentials dialog .dialog-consequence");
         assert_eq!(consequence.len(), 1);
-        assert!(
-            consequence[0].contains("review requests will then be posted with the GitHub App"),
-            "{consequence:?}"
-        );
+        assert!(consequence[0].contains("review requests will then be posted with the GitHub App"),);
         let id = app.state.store.list_forge_credentials().await.unwrap()[0].id;
         // Without the CSRF token: refused, nothing revoked.
         let r = app
@@ -1036,7 +1033,7 @@ mod github_credentials {
                 &form(&csrf, &[]),
             )
             .await;
-        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+        assert_eq!(r.status, StatusCode::SEE_OTHER);
         assert_eq!(
             r.location.as_deref(),
             Some("/ui/settings?scope=user#github-credentials")
@@ -1175,7 +1172,7 @@ async fn a_token_stored_for_another_host_is_listed_apart_and_not_counted() {
         &page,
         "#github-credentials li[id=github-env-merge] .cred-uses li",
     );
-    assert!(uses[0].starts_with("Writing and merging"), "{uses:?}");
+    assert!(uses[0].starts_with("Writing and merging"));
     // The other host's token is apart, names its host, and can be removed.
     assert_eq!(
         select_texts(&page, "#github-credentials-other"),
@@ -1207,7 +1204,7 @@ async fn a_token_stored_for_another_host_is_listed_apart_and_not_counted() {
             &form(&csrf, &[]),
         )
         .await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert!(
         app.state
             .store
