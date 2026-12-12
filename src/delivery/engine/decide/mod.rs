@@ -438,6 +438,7 @@ impl Default for DeliveryContext {
 pub struct RuleContext<'a> {
     /// The in-flight task the PR is linked to; `None` for an unlinked PR.
     pub task: Option<TaskLink>,
+    /// `review.max_rounds`, or 0 when `review.request_as = none`.
     pub review_max_rounds: i64,
     pub review_timeout: time::Duration,
     /// Whether a write credential covers the repo (forge writes are possible).

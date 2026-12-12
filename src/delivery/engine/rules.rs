@@ -563,7 +563,13 @@ impl RulePass {
         }
         let settings =
             crate::service::settings::effective(&*self.store, Some(f.task.project_id)).await?;
-        let max = settings.review_max_rounds();
+        // A zero cap means review requests are disabled. The review-round rule records that
+        // setting as a skip, while auto-complete still checks for an eligible clean review.
+        let max = if settings.review_request_as() == "none" {
+            0
+        } else {
+            settings.review_max_rounds()
+        };
         // The reviewer under this project's review settings (`review.reviewer_login`,
         // `review.request_message`).
         let configured = self.reviewer.configured(

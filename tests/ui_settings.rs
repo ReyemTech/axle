@@ -328,6 +328,116 @@ async fn the_page_lists_every_key_with_its_source() {
 }
 
 #[tokio::test]
+async fn disabling_review_requests_keeps_values_and_respects_project_overrides() {
+    let app = app().await;
+    let agent = app.agent(INFRA).await;
+    let project = agent.agent.project_id.unwrap().to_string();
+    for (scope, key, value) in [
+        ("user", "review.request_message", "@coderabbitai review"),
+        ("user", "review.reviewer_login", "coderabbitai[bot]"),
+        ("user", "review.max_rounds", "9"),
+        ("user", "review.request_as", "none"),
+    ] {
+        let saved = app
+            .post(
+                "/ui/settings/set",
+                &[("scope", scope), ("key", key), ("value", value)],
+                true,
+            )
+            .await;
+        assert_eq!(saved.status, StatusCode::SEE_OTHER, "{key}: {}", saved.body);
+    }
+    let defaults = app.get("/ui/settings?scope=user").await;
+    for key in [
+        "review.request_message",
+        "review.reviewer_login",
+        "review.max_rounds",
+    ] {
+        let selector = row(key);
+        assert_eq!(
+            defaults.attr(&selector, "aria-disabled"),
+            Some("true".into()),
+            "{key} should be disabled"
+        );
+        assert_eq!(
+            defaults.texts(&format!("{} [data-review-request-disabled]", row(key))),
+            vec!["Off because Post review requests is None"]
+        );
+    }
+    assert_eq!(
+        defaults.texts(&format!("{} textarea", row("review.request_message"))),
+        vec!["@coderabbitai review"]
+    );
+    assert_eq!(
+        defaults.attr(
+            &format!(
+                "{} input[name='review.max_rounds:value']",
+                row("review.max_rounds")
+            ),
+            "disabled"
+        ),
+        Some("".into())
+    );
+
+    // The no-script section save omits disabled fields; their saved values remain intact.
+    let saved = app
+        .post(
+            "/ui/settings/section",
+            &[
+                ("scope", "user"),
+                ("section", "review"),
+                ("review.request_as:value", "none"),
+                ("review.blocking_severity:value", "P1"),
+            ],
+            true,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.body);
+    let effective = axle::service::settings::effective(&*app.state.store, None)
+        .await
+        .unwrap();
+    assert_eq!(effective.review_request_message(), "@coderabbitai review");
+    assert_eq!(effective.reviewer_login(), "coderabbitai[bot]");
+    assert_eq!(effective.review_max_rounds(), 9);
+
+    // A project can turn requests off while the owner's default remains on.
+    let switched_on = app
+        .post(
+            "/ui/settings/set",
+            &[
+                ("scope", "user"),
+                ("key", "review.request_as"),
+                ("value", "app"),
+            ],
+            true,
+        )
+        .await;
+    assert_eq!(switched_on.status, StatusCode::SEE_OTHER);
+    let override_none = app
+        .post(
+            "/ui/settings/set",
+            &[
+                ("scope", project.as_str()),
+                ("key", "review.request_as"),
+                ("value", "none"),
+            ],
+            true,
+        )
+        .await;
+    assert_eq!(override_none.status, StatusCode::SEE_OTHER);
+    let project_page = app.get(&format!("/ui/settings?scope={project}")).await;
+    assert_eq!(
+        project_page.attr(&row("review.request_message"), "aria-disabled"),
+        Some("true".into())
+    );
+    let defaults = app.get("/ui/settings?scope=user").await;
+    assert_eq!(
+        defaults.attr(&row("review.request_message"), "aria-disabled"),
+        Some("false".into())
+    );
+}
+
+#[tokio::test]
 async fn saving_needs_csrf_validates_and_resets_to_inherit() {
     let app = app().await;
     let agent = app.agent(INFRA).await;

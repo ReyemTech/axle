@@ -617,9 +617,16 @@ async fn delivery_panel(
         .and_then(super::delivery::queue_words)
         .map(|(text, state)| format!("{text} · {state}"));
     Ok(DeliveryPanel {
-        review: github
-            .filter(|_| open)
-            .and_then(|p| super::delivery::review_status(p, effective.review_max_rounds())),
+        review: github.filter(|_| open).and_then(|p| {
+            super::delivery::review_status(
+                p,
+                if effective.review_request_as() == "none" {
+                    0
+                } else {
+                    effective.review_max_rounds()
+                },
+            )
+        }),
         findings,
         candidates,
         can_recheck: tracked && open && github.is_some() && state.engine_handle.is_some(),

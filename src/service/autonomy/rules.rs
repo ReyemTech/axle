@@ -317,11 +317,12 @@ impl Hold {
 }
 
 /// What holds resume for a task because of its pull request: the review cap
-/// (`review.max_rounds` rounds requested on an open PR), or CI still pending on it.
+/// (`review.max_rounds` rounds requested on an open PR; `max_rounds <= 0` disables it), or CI
+/// still pending on it.
 pub fn task_hold(pr: Option<&crate::domain::TaskPr>, max_rounds: i64) -> Option<Hold> {
     use crate::domain::{CiState, PrState};
     let pr = pr.filter(|p| p.state == PrState::Open)?;
-    if pr.review_rounds >= max_rounds {
+    if max_rounds > 0 && pr.review_rounds >= max_rounds {
         return Some(Hold::ReviewCap);
     }
     (pr.ci_state == CiState::Pending).then_some(Hold::CiPending)
@@ -666,6 +667,10 @@ mod tests {
         assert_eq!(
             task_hold(Some(&pr(PrState::Open, CiState::Passing, 5)), 5),
             Some(Hold::ReviewCap)
+        );
+        assert_eq!(
+            task_hold(Some(&pr(PrState::Open, CiState::Passing, 99)), 0),
+            None
         );
         assert_eq!(
             task_hold(Some(&pr(PrState::Open, CiState::Pending, 0)), 5),

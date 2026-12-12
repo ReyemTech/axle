@@ -179,7 +179,11 @@ pub async fn projects(
             autonomy_held,
             delivery,
             delivery_problem,
-            no_writes: health.no_writes(p.id),
+            no_writes: if settings.get(Some(p.id)).review_request_as() == "none" {
+                None
+            } else {
+                health.no_writes(p.id)
+            },
             auto_start: settings.get(Some(p.id)).auto_start_peer_requests(),
             adopt_exists: p.adopt_key.as_deref().is_some_and(|k| keys.contains(k)),
             adopt_key: p.adopt_key.clone(),
@@ -435,7 +439,11 @@ pub async fn render_detail(
                 .collect(),
             signals,
             health: health.line(p.id, now),
-            no_writes: health.no_writes(p.id),
+            no_writes: if effective.review_request_as() == "none" {
+                None
+            } else {
+                health.no_writes(p.id)
+            },
             auto_start: effective.auto_start_peer_requests(),
         },
         autonomy,

@@ -109,12 +109,18 @@ window resets; a reading older than 15 minutes, or past its reset, counts as no 
 | Key | Values | Default | What it does |
 |---|---|---|---|
 | `review.request_message` | text, 1 to 500 characters | `@codex review` | The comment Axle posts to ask for a round: any bot's words work (`@coderabbitai review`, `/gemini review`, …). Axle always adds a line under it, `_Requested by Axle on behalf of <owner>, round N of M, head <short sha>_`, and the hidden marker `<!-- axl:review-request -->`. `<owner>` is the login of your stored GitHub token, else the repository's owner. |
-| `review.request_as` | `app`, `pat` | `app` | Who posts it. `app`: the write credential (the GitHub App where it is installed, else a token). `pat`: your own token (the stored merge token, else `AXL_GITHUB_MERGE_TOKEN`), never the App. Some review bots, Codex among them, ignore requests posted by an app or bot account; posting with your own token makes them answer. With `pat` and no usable token Axle posts with the App, says so in the comment ("Posted with the GitHub App: review.request_as is pat, but …") and in the server log. Axle does not detect bots itself. |
+| `review.request_as` | `app`, `pat`, `none` | `app` | Who posts it. `app`: the write credential (the GitHub App where it is installed, else a token). `pat`: your own token (the stored merge token, else `AXL_GITHUB_MERGE_TOKEN`), never the App. `none`: turn off outbound review requests and prompts to post them. Some review bots, Codex among them, ignore requests posted by an app or bot account; posting with your own token makes them answer. With `pat` and no usable token Axle posts with the App, says so in the comment ("Posted with the GitHub App: review.request_as is pat, but …") and in the server log. Axle does not detect bots itself. |
 | `review.reviewer_login` | a GitHub login, with or without `[bot]` | `chatgpt-codex-connector[bot]` | The account whose reviews, receipts and badged comments are review rounds and findings, and answer a request. Reviews from other accounts (Codex's, once you set another) do not. |
 
 Axle recognises a request by its marker, by a line starting with `review.request_message`'s
 first line, or by a line starting with the old `@codex review`, so requests already on a PR
 keep their round counts after you change the message.
+
+With `review.request_as = none`, the dependent request settings and `review.max_rounds` are
+disabled in Settings while their saved values are retained. Axle still reads external reviews
+and uses the existing clean-review and resolved-thread checks for auto-complete; turning off
+requests does not turn off those merge-safety checks. Local review and the blocking severity
+setting remain active.
 
 **Local review before pushing** (per project, all enforced): agents review their own diff
 locally before each push of a pull request branch and fix what it finds, so the review rounds Axle
@@ -132,6 +138,13 @@ Agents learn whether to review, and with whom, from `review_local` in
 agent's machine. The other vendor counts as available only when that machine has a usable
 reading for it under the limit; the agent's own vendor, or a reviewer named outright, fails
 open: no usable reading allows it, and only a reading at the limit holds it.
+
+**Review requests on GitHub** (per project): `review.request_as` chooses how Axle asks for
+the next Codex review after a findings round. Set it to `pat` to use a write token,
+`app` to use the GitHub App where installed (otherwise a token), or `none` to turn off
+outbound review requests and agent prompts that would ask someone to post them. `none`
+does not change local review, review severity, observation of reviews already made, or the
+clean-review and resolved-thread checks before auto-complete.
 
 **New tasks wake agents.** `work.wake_on_new_task` (per project, on by default) makes a new
 open task that nobody is routed to wake every live session that may claim it, except its

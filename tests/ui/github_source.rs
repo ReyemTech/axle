@@ -365,6 +365,24 @@ async fn task_page_shows_review_rounds_and_findings_by_blocking_severity() {
 }
 
 #[tokio::test]
+async fn task_page_does_not_show_a_review_cap_when_requests_are_off() {
+    let app = with_token().await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    reviewed(&app, &task, 2, &[], vec![]).await;
+    set_setting(&app, &agent, "review.request_as", serde_json::json!("none")).await;
+
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    let text = flat(&page);
+    assert!(text.contains("2 review rounds"), "{}", page.body);
+    assert!(!text.contains("review cap reached"), "{}", page.body);
+    assert!(!text.contains("0 review rounds"), "{}", page.body);
+}
+
+#[tokio::test]
 async fn review_cap_shows_in_needs_you_until_the_cap_is_raised() {
     let app = with_token().await;
     let cookie = app.login().await;
@@ -822,7 +840,7 @@ async fn the_projects_page_says_when_review_rounds_cannot_be_requested() {
     // A read token only: the project that uses GitHub says Axle cannot ask for rounds.
     let app = with_token().await;
     let cookie = app.login().await;
-    linked(&app).await;
+    let (agent, _) = linked(&app).await;
     let page = app.get("/ui/projects", Some(&cookie)).await;
     assert_eq!(page.status, StatusCode::OK);
     let lines = texts(&page, note);
@@ -833,6 +851,15 @@ async fn the_projects_page_says_when_review_rounds_cannot_be_requested() {
     );
     assert!(lines[0].contains("AXL_GITHUB_MERGE_TOKEN"), "{lines:?}");
     assert!(!page.body.contains("ghp_SECRET123"));
+
+    set_setting(&app, &agent, "review.request_as", serde_json::json!("none")).await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    assert!(texts(&page, note).is_empty(), "{}", page.body);
+    let project = agent.agent.project_id.unwrap();
+    let detail = app
+        .get(&format!("/ui/projects/{project}"), Some(&cookie))
+        .await;
+    assert!(texts(&detail, note).is_empty(), "{}", detail.body);
 
     // With a merge token, nothing to say.
     let app = with_merge_token().await;

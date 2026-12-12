@@ -237,6 +237,31 @@
     e.preventDefault();
     if (t.value !== t.defaultValue) t.dispatchEvent(new Event("change", { bubbles: true }));
   });
+
+  // Review request settings that only apply when Axle posts requests. Keep their values in
+  // the DOM and storage while disabling their controls; this also reflects project-level
+  // overrides because the selector is the effective value for the selected scope.
+  function updateReviewRequestSettings() {
+    var requestAs = document.querySelector('[name="review.request_as:value"]');
+    if (!requestAs) return;
+    var disabled = requestAs.value === "none";
+    document.querySelectorAll("[data-review-request-dependent]").forEach(function (row) {
+      row.setAttribute("aria-disabled", disabled ? "true" : "false");
+      row.querySelectorAll("input, select, textarea, button").forEach(function (control) {
+        control.disabled = disabled;
+      });
+      var reason = row.querySelector("[data-review-request-disabled]");
+      if (reason) reason.hidden = !disabled;
+    });
+  }
+  document.addEventListener("change", function (e) {
+    if (e.target instanceof HTMLSelectElement && e.target.name === "review.request_as:value") {
+      updateReviewRequestSettings();
+    }
+  });
+  document.addEventListener("htmx:afterSettle", updateReviewRequestSettings);
+  updateReviewRequestSettings();
+
   // A saved setting's toast (with Undo) stays 10 seconds; only the last 3 are kept.
   (function () {
     var region = document.getElementById("toasts");

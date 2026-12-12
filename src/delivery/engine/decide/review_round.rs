@@ -276,6 +276,11 @@ pub fn rule(
     now: OffsetDateTime,
 ) -> Decision {
     let skip = |reason: String| Decision::skip(RuleId::REVIEW_ROUND, reason);
+    // Requests are off: no request and no note. The carry and patch marks are recorded
+    // before the decision (`record_review_carry`) and auto-complete reads them on its own.
+    if ctx.review_max_rounds <= 0 {
+        return skip("review requests are off (review.request_as = none)".into());
+    }
     let marks = &live_marks(s, marks)[..];
     let name = ctx.reviewer.name();
     let head = s.change.head_sha.as_str();
@@ -553,6 +558,12 @@ impl crate::delivery::engine::registry::Rule for ReviewRound {
         ctx: &super::RuleContext,
         now: time::OffsetDateTime,
     ) -> Decision {
+        if ctx.review_max_rounds <= 0 {
+            return Decision::skip(
+                RuleId("review_round"),
+                "review requests are off (review.request_as = none)",
+            );
+        }
         if let Some(reason) = super::open_skip(s, ctx) {
             return Decision::skip(RuleId("review_round"), reason);
         }
@@ -627,6 +638,16 @@ pub(crate) mod tests {
         assert!(
             a.reason
                 .starts_with("request Codex's last round on aaaaaaa had findings")
+        );
+    }
+
+    #[test]
+    fn review_round_skips_when_requests_are_disabled() {
+        let mut c = ctx(TaskStatus::Claimed);
+        c.review_max_rounds = 0;
+        assert_eq!(
+            rule(&due(), &[], &c, NOW).reason(),
+            "review requests are off (review.request_as = none)"
         );
     }
 
