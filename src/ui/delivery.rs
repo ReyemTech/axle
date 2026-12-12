@@ -27,8 +27,8 @@ use crate::store::{Store, StoreResult};
 pub const MAIN_RED_HOLD: time::Duration = time::Duration::hours(6);
 
 /// Whether an open PR's current failing CI is still held because the same failures remain
-/// on main. Engine marks are scoped to a PR head; missing identity or mark data means there
-/// is no held-state chip or escalation suppression.
+/// on main. Engine marks are scoped to a PR head; a cleared mark is never active. Missing
+/// `active` is accepted for legacy marks until their six-hour expiry.
 pub async fn main_red_hold_active(
     store: &dyn Store,
     project_key: &str,
@@ -53,8 +53,13 @@ pub async fn main_red_hold_active(
     let marks = store.engine_marks(&key).await?;
     Ok(
         crate::delivery::engine::decide::main_red::held_on(&marks, head).is_some_and(|mark| {
+            let active = mark
+                .detail
+                .get("active")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
             let age = now - mark.created_at;
-            age >= time::Duration::ZERO && age < MAIN_RED_HOLD
+            active && age >= time::Duration::ZERO && age < MAIN_RED_HOLD
         }),
     )
 }

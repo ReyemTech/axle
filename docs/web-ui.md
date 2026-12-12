@@ -172,8 +172,8 @@ entry's state), `merged 2h ago`
 `stack closed at #12`, `follows #12` (merged into a stack parent's branch, waiting for that
 parent to merge), `PR #30: stack closed at #20` (another PR of the task's stack is stuck,
 linking to that PR; the current PR's chip stays as it is), and
-`stalled · GitHub token rejected` when the project's GitHub source is unhealthy. A task a
-[generic signal](delivery.md#released-and-deployed-generic-signals) moved shows its version
+`stalled · GitHub token rejected` when the project's GitHub source is unhealthy. A task moved
+by a [generic signal](delivery.md#released-and-deployed-generic-signals) shows its version
 (`v1.4.2`, linking to the release) and `deployed production 20m ago` (linking to the
 deploy); `deployed staging` is a quiet extra on a card still waiting for the required
 environment. The board shows top-level tasks only, so a parent's card also names the
@@ -183,6 +183,12 @@ is left out), at most two and then `and N more`. A held task
 whose reserved paths (declared, or changed in its open PR) overlap other live work in its project shows an **overlaps N** chip
 (N other tasks; hover for what it means; see
 [file reservations](mcp-tools.md#file-reservations)).
+
+A current main-red CI hold shows **held: main is red**. The engine applies the hold only when
+it has complete evidence that every current failing check also fails on the default branch.
+The engine clears the active hold when the PR has its own failure or the default branch
+recovers; otherwise the hold expires after six hours. Once cleared or expired, the ordinary
+CI state is shown.
 
 A task that is not normal priority shows a **priority chip** in words: `urgent priority`,
 `high priority` or `low priority` (normal shows none). It is a different chip from **urgent**,
@@ -594,6 +600,11 @@ A card is one of:
   PR merged into main but another sits in a stack closed unmerged, the PR closed unmerged
   card (and the task page) names that stuck PR. An older PR closed unmerged that another PR
   replaced is not a card.
+
+While the engine has an active main-red hold for the current PR head, its **CI failing**
+Needs-you card is suppressed, even after `needs_you.escalate_after_hours` elapses. The hold
+lasts at most six hours; if the engine clears or expires it and CI is still failing, ordinary
+CI escalation applies using the configured delay.
 - **PR conflict**: a claimed or delivering task whose open PR has conflicted with its base
   for its project's [`needs_you.conflict_after_hours`](#settings) when that is set, else
   `needs_you.escalate_after_hours` (6 hours by default):
