@@ -211,6 +211,49 @@ store_matrix!(
 );
 
 store_matrix!(
+    engine_effect_review_wanted_names_the_ignored_request,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let (t, pr) = (f.task().await, f.pr().await);
+        let asked = datetime!(2026-12-09 8:30 UTC);
+        let e = f
+            .delivery
+            .engine_review_wanted(&t, &pr, "aaaaaaaa1", 2, 3, Some(asked))
+            .await
+            .unwrap();
+        assert!(matches!(e, Effect::Done(_)), "{e:?}");
+        let note = f
+            .store
+            .task_thread(f.task)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.subject.as_deref() == Some("Review round needed on PR #9"))
+            .expect("the owner is told");
+        assert!(
+            note.body.contains(
+                "Axle asked Codex for it at 2026-12-09T08:30:00Z, and Codex did not answer"
+            ),
+            "{}",
+            note.body
+        );
+        assert!(
+            note.body
+                .contains("comment `@codex review` on the PR yourself")
+        );
+        assert!(!note.body.contains("no write credential"));
+        // Once per head.
+        let e = f
+            .delivery
+            .engine_review_wanted(&t, &pr, "aaaaaaaa1", 2, 3, Some(asked))
+            .await
+            .unwrap();
+        assert!(matches!(e, Effect::Already(_)), "{e:?}");
+        assert_eq!(f.notes("Review round needed on PR #9").await, 1);
+    }
+);
+
+store_matrix!(
     engine_effect_conflict_note,
     |store: Arc<dyn Store>| async move {
         let f = fx(store).await;

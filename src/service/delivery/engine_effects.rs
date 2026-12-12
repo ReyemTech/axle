@@ -255,7 +255,8 @@ impl DeliveryService {
         })
     }
 
-    /// Tells the owner's agent to ask for round `round` (no write credential).
+    /// Tells the owner's agent to ask for round `round`: no write credential, or
+    /// (`ignored_at`) the reviewer left Axle's own request at that time unanswered.
     pub async fn engine_review_wanted(
         &self,
         task: &Task,
@@ -263,9 +264,13 @@ impl DeliveryService {
         head: &str,
         round: i64,
         max: i64,
+        ignored_at: Option<OffsetDateTime>,
     ) -> Result<Effect, DeliveryError> {
         Ok(
-            if self.review_round_wanted(task, pr, head, round, max).await? {
+            if self
+                .review_round_wanted(task, pr, head, round, max, ignored_at)
+                .await?
+            {
                 Effect::Done(format!("told the owner review round {round} is needed"))
             } else {
                 Effect::Already("the owner was told for this head already".into())

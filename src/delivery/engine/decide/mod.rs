@@ -70,8 +70,13 @@ pub enum ActionKind {
     },
     /// A comment on the PR asking the review service for round `round`.
     RequestReview { service: &'static str, round: i64 },
-    /// No write credential: the owner's agent is told to ask for round `round`.
-    NoteReviewWanted { round: i64 },
+    /// The owner's agent is told to ask for round `round` itself: Axle has no write
+    /// credential, or (`ignored_at`) the reviewer left Axle's own request at that time
+    /// unanswered (Codex answers only requests from people).
+    NoteReviewWanted {
+        round: i64,
+        ignored_at: Option<time::OffsetDateTime>,
+    },
     /// The "review cap reached" comment on the PR.
     NoteReviewCap { rounds: i64, max: i64 },
     /// Retarget the PR onto `base` after its stacked parent `parent` merged.
@@ -194,7 +199,13 @@ impl ActionKind {
                 changes_requested,
             } => json!({ "items": items, "changes_requested": changes_requested }),
             Self::RequestReview { service, round } => json!({ "service": service, "round": round }),
-            Self::NoteReviewWanted { round } => json!({ "round": round }),
+            Self::NoteReviewWanted { round, ignored_at } => match ignored_at {
+                Some(at) => json!({
+                    "round": round,
+                    "ignored_at": at.format(&time::format_description::well_known::Rfc3339).ok(),
+                }),
+                None => json!({ "round": round }),
+            },
             Self::NoteReviewCap { rounds, max } => json!({ "rounds": rounds, "max": max }),
             Self::RetargetPr { parent, base } | Self::NoteRetargetCommand { parent, base } => {
                 json!({ "parent": parent, "base": base })
@@ -404,9 +415,12 @@ pub mod marks {
     /// Commits the reviewer reviewed that the snapshot may no longer show:
     /// `{"codex_commits": [..]}`.
     pub const REVIEWED_COMMITS: &str = "codex_commits";
-    /// A request Axle sent: `{"requested_head", "at"}` (RFC 3339).
+    /// A request Axle sent: `{"requested_head", "at", "request_comment"}` (`at` RFC 3339;
+    /// `request_comment` the forge id of Axle's request comment the mark is timed at, when
+    /// the snapshot showed it).
     pub const REQUESTED_HEAD: &str = "requested_head";
     pub const AT: &str = "at";
+    pub const REQUEST_COMMENT: &str = "request_comment";
     /// The review cap was reached on the PR (the old poller's `cap_reached`, persisted even
     /// when no cap comment could be posted): `{"cap_reached": true}`.
     pub const CAP_REACHED: &str = "cap_reached";
@@ -729,7 +743,10 @@ pub(crate) mod tests {
                 service: "codex",
                 round: 2,
             },
-            ActionKind::NoteReviewWanted { round: 2 },
+            ActionKind::NoteReviewWanted {
+                round: 2,
+                ignored_at: None,
+            },
             ActionKind::NoteReviewCap { rounds: 3, max: 3 },
             ActionKind::RetargetPr {
                 parent: 5,
@@ -830,7 +847,10 @@ pub(crate) mod tests {
             kind: ActionKind::NoteReviewCap { rounds: 3, max: 3 },
         };
         assert!(forge.kind.forge_write(), "the PR comment is keyed per PR");
-        forge.kind = ActionKind::NoteReviewWanted { round: 2 };
+        forge.kind = ActionKind::NoteReviewWanted {
+            round: 2,
+            ignored_at: None,
+        };
         assert!(
             !forge.kind.forge_write(),
             "the owner note is keyed per task"

@@ -131,7 +131,7 @@ a skip. The details of when each acts are in
 |---|---|---|
 | `ci_note` | CI is failing on the head | note in the task's thread and a wake, once per head |
 | `findings_note` | review threads are unresolved or someone asked for changes | note and a wake, once per set of open feedback |
-| `review_round` | another Codex review round is due, or the cap is reached | `@codex review` comment on the PR (no write credential: a note asking the agent to post it); at `review.max_rounds`, the cap comment |
+| `review_round` | another Codex review round is due, or the cap is reached | `@codex review` comment on the PR (no write credential, or Codex left Axle's request unanswered: a note asking the owner's agent to post it, once per head); at `review.max_rounds`, the cap comment |
 | `stack_retarget` | the PR's stacked parent merged | retarget the PR's base (with `delivery.retarget_stacked` and a write credential), else a note with the command |
 | `conflict_note` | the PR conflicts with its base while the task is `claimed` or `delivering` | note and a wake, once per head |
 | `auto_complete` | with `delivery.auto_complete`: the stack is clean, or merged, or got new findings after completion | complete the task, or send it back to `claimed` |

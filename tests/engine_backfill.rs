@@ -306,7 +306,16 @@ store_matrix!(backfill_prevents_a_second_review_request, |store: Arc<
             .unwrap()
     );
     let pr = f.store.task_pr(f.task.id).await.unwrap().unwrap();
-    let snap = snapshot(serde_json::json!([]));
+    let mut snap = snapshot(serde_json::json!([]));
+    // The poller's request comment: the mark names it, so its author is read from it alone.
+    snap.conversation.comments.push(
+        serde_json::from_value(serde_json::json!({
+            "id": "IC_request", "author": {"login": "axle-engine[bot]", "bot": true},
+            "body": "@codex review\n\n<!-- axl:review-request -->",
+            "created_at": "2026-12-09T08:50:00Z", "url": null
+        }))
+        .unwrap(),
+    );
     let (calls, reason, seeded) = backfill_then_run(
         &f,
         &pr,
@@ -330,7 +339,9 @@ store_matrix!(backfill_prevents_a_second_review_request, |store: Arc<
     // The request mark is where the review_round rule reads it.
     let marks = f.store.engine_marks(&key()).await.unwrap();
     assert!(
-        marks.iter().any(|m| m.detail["requested_head"] == HEAD),
+        marks.iter().any(|m| m.detail["requested_head"] == HEAD
+            && m.detail["at"] == "2026-12-09T08:50:00Z"
+            && m.detail["request_comment"] == "IC_request"),
         "{marks:?}"
     );
 });
