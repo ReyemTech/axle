@@ -95,83 +95,6 @@
     {% endif %}{% endif %}{% endif %}
   </section>
   {% endif %}
-
-
-
-<aside id="task-actions" class="task-actions" aria-label="Task actions">
-  {% if let Some(token) = shell.csrf %}
-  {% if let Some(e) = link_form.error %}<p class="error" role="alert">{{ e }}</p>{% endif %}
-  <a class="secondary task-post-link" href="#task-composer">Post to the thread</a>
-  {% if task.can_mark_done %}
-    {% if open_children == 0 %}
-    <span class="task-primary-action">{% call confirm::dialog("task-mark-done", "Mark done…", "Mark this task done?", self.mark_done_consequence(), "/ui/tasks/" ~ task.id ~ "/mark-done", "Mark done", token) %}<label class="dialog-note">Note <span class="muted">(optional, kept in the history)</span> <textarea name="note" rows="2"></textarea></label>{% endcall %}</span>
-    {% else %}
-    <span class="task-primary-action">{% call confirm::dialog("task-mark-done", "Mark done…", "Mark this task done?", "It has " ~ open_children ~ " open subtasks. Axle will ask which ones to finish.", "/ui/tasks/" ~ task.id ~ "/mark-done", "Mark done", token) %}<label class="dialog-note">Note <span class="muted">(optional, kept in the history)</span> <textarea name="note" rows="2"></textarea></label>{% endcall %}</span>
-    {% endif %}
-  {% endif %}
-  {% if task.can_release %}<span class="task-primary-action">{% call confirm::dialog("task-force-release", "Force release…", "Force release this task?", self.release_consequence(), "/ui/tasks/" ~ task.id ~ "/force-release", "Force release", token) %}{% endcall %}</span>{% endif %}
-  <details class="task-menu">
-    <summary>Actions <span aria-hidden="true">▾</span></summary>
-    <div class="task-menu-items">
-      {% if task.can_set_priority %}
-      {% call confirm::form_dialog("task-priority", "Set priority", "Set task priority", "/ui/tasks/" ~ task.id ~ "/priority", "Save priority", token) %}
-        <label for="task-priority-value">Priority</label>
-        <select id="task-priority-value" name="priority">
-          {% for p in ["urgent", "high", "normal", "low"] %}<option value="{{ p }}"{% if *p == task.priority %} selected{% endif %}>{{ p }}</option>{% endfor %}
-        </select>
-        <p class="hint">Agents and autonomy pick higher priority work first. Only you can set or clear urgent.</p>
-      {% endcall %}
-      {% endif %}
-      {% if task.can_add_project && !addable.is_empty() %}
-      {% call confirm::form_dialog("task-add-project", "Add project", "Add this task to a project", "/ui/tasks/" ~ task.id ~ "/projects", "Add project", token) %}
-        {{ add_project_picker }}
-        <p class="hint">Projects are never removed, so existing subtasks stay valid.</p>
-      {% endcall %}
-      {% endif %}
-      {% call confirm::form_dialog("task-link", "Link a task", "Link a related task or dependency", "/ui/tasks/" ~ task.id ~ "/related", "Link task", token) %}
-        {% if let Some(e) = link_form.error %}<p class="error" id="related-error" role="alert">{{ e }}</p>{% endif %}
-        <label for="related-kind">This task is</label>
-        <select id="related-kind" name="kind">
-          <option value="relates"{% if link_form.kind == "relates" %} selected{% endif %}>related to</option>
-          <option value="follow-up"{% if link_form.kind == "follow-up" %} selected{% endif %}>a follow-up of</option>
-          {% if task.status != "done" %}<option value="duplicate"{% if link_form.kind == "duplicate" %} selected{% endif %}>a duplicate of (cancels this task)</option>{% endif %}
-          <option value="blocked-by"{% if link_form.kind == "blocked-by" %} selected{% endif %}>blocked by (not claimable until it reaches the stage below)</option>
-          <option value="blocks"{% if link_form.kind == "blocks" %} selected{% endif %}>blocking (it waits until this reaches the stage below)</option>
-        </select>
-        <label for="related-until">Waits until the blocker is <span class="muted">(blocked by and blocking only)</span></label>
-        <select id="related-until" name="until">
-          <option value=""{% if link_form.until.is_empty() %} selected{% endif %}>default: released if another project that publishes releases, else merged</option>
-          <option value="merged"{% if link_form.until == "merged" %} selected{% endif %}>merged</option>
-          <option value="released"{% if link_form.until == "released" %} selected{% endif %}>released</option>
-          <option value="deployed"{% if link_form.until == "deployed" %} selected{% endif %}>deployed</option>
-          <option value="done"{% if link_form.until == "done" %} selected{% endif %}>done</option>
-        </select>
-        {% if link_form.error.is_some() %}{% call picker::select("related-task", "task", "Other task", link_targets, placeholder = "Search by title, id or link", src = task_src, required = true, attrs = "aria-invalid='true' aria-describedby='related-error'") %}{% endcall %}{% else %}{% call picker::select("related-task", "task", "Other task", link_targets, placeholder = "Search by title, id or link", src = task_src, required = true) %}{% endcall %}{% endif %}
-      {% endcall %}
-      {% if task.can_move %}
-      {% call confirm::form_dialog("task-parent", "Move under a parent", "Choose a parent task", "/ui/tasks/" ~ task.id ~ "/parent", "Make it a subtask", token) %}
-        {% call picker::select("move-parent", "parent", "Parent task", parent_targets, placeholder = "Search by title, id or link", src = task_src, required = true) %}{% endcall %}
-        <p class="hint">The parent must be open for subtasks, in this task's project or one it spans.</p>
-      {% endcall %}
-      {% endif %}
-      {% if task.can_cancel && task.status != "planning" %}
-      {% call confirm::form_dialog("task-subtask", "Add a subtask", "Create a child task", "/ui/tasks", "Create subtask", token) %}
-        <input type="hidden" name="parent" value="{{ task.id }}">
-        {{ child_picker }}
-        <label for="child-title">Title</label>
-        <input id="child-title" name="title" required>
-        <label for="child-body">Details</label>
-        <textarea id="child-body" name="body" rows="3"></textarea>
-        <label for="child-priority">Priority</label>
-        <select id="child-priority" name="priority"><option value="urgent">urgent</option><option value="high">high</option><option value="normal" selected>normal</option><option value="low">low</option></select>
-      {% endcall %}
-      {% endif %}
-      {% if task.can_cancel %}<span class="task-primary-action">{% call confirm::dialog("task-cancel", "Cancel task…", "Cancel this task?", "It stops for good: nobody can claim it, and it moves to Finished tasks as cancelled.", "/ui/tasks/" ~ task.id ~ "/cancel", "Cancel task", token, true) %}{% endcall %}</span>{% endif %}
-    </div>
-  </details>
-  {% endif %}
-</aside>
-
   <div class="task-layout">
   <main class="task-main" aria-label="Task conversation">
     <section class="panel task-thread" id="task-thread" aria-label="Thread">
@@ -259,6 +182,81 @@
   </section>
   </main>
   <aside class="task-rail" aria-label="Task details">
+    <section id="task-actions" class="panel task-actions" aria-label="Task actions">
+      <h2 class="panel-title">Actions</h2>
+      {% if let Some(token) = shell.csrf %}
+      <div class="task-action-buttons">
+        <a class="secondary task-post-link" href="#task-composer">Post to the thread</a>
+        {% if task.can_mark_done && open_children == 0 %}<span>{% call confirm::dialog("task-mark-done", "Mark done…", "Mark this task done?", self.mark_done_consequence(), "/ui/tasks/" ~ task.id ~ "/mark-done", "Mark done", token) %}<label class="dialog-note">Note <span class="muted">(optional, kept in the history)</span> <textarea name="note" rows="2"></textarea></label>{% endcall %}</span>{% endif %}
+        {% if task.can_release %}<span>{% call confirm::dialog("task-force-release", "Force release…", "Force release this task?", self.release_consequence(), "/ui/tasks/" ~ task.id ~ "/force-release", "Force release", token) %}{% endcall %}</span>{% endif %}
+        {% if task.can_cancel %}<span>{% call confirm::dialog("task-cancel", "Cancel task…", "Cancel this task?", "It stops for good: nobody can claim it, and it moves to Finished tasks as cancelled.", "/ui/tasks/" ~ task.id ~ "/cancel", "Cancel task", token, true) %}{% endcall %}</span>{% endif %}
+      </div>
+      {% if task.can_mark_done && open_children > 0 %}
+      <form class="stack task-action-form" method="post" action="/ui/tasks/{{ task.id }}/mark-done">
+        {% call ui::csrf(token) %}{% endcall %}
+        <label for="done-note">Note <span class="muted">(optional, kept in the history)</span></label>
+        <textarea id="done-note" name="note" rows="2"></textarea>
+        <button type="submit" class="secondary">Mark done</button>
+        <p class="hint">It has {{ open_children }} open {% if open_children == 1 %}subtask{% else %}subtasks{% endif %}: next you choose whether to mark them done too.</p>
+      </form>
+      {% endif %}
+      <div class="task-action-forms">
+        {% if task.can_set_priority %}
+        {% call confirm::action_form("Priority", "/ui/tasks/" ~ task.id ~ "/priority", "Set priority", token) %}
+          <label for="task-priority-value">Priority</label>
+          <select id="task-priority-value" name="priority">
+            {% for p in ["urgent", "high", "normal", "low"] %}<option value="{{ p }}"{% if *p == task.priority %} selected{% endif %}>{{ p }}</option>{% endfor %}
+          </select>
+          <p class="hint">Agents and autonomy pick higher priority work first. Only you can set or clear urgent.</p>
+        {% endcall %}
+        {% endif %}
+        {% if task.can_add_project && !addable.is_empty() %}
+        {% call confirm::action_form("Add project", "/ui/tasks/" ~ task.id ~ "/projects", "+ Add project", token) %}
+          {{ add_project_picker }}
+          <p class="hint">Projects are never removed, so existing subtasks stay valid.</p>
+        {% endcall %}
+        {% endif %}
+        {% call confirm::action_form("Link a task", "/ui/tasks/" ~ task.id ~ "/related", "+ Link task", token) %}
+          {% if let Some(e) = link_form.error %}<p class="error" id="related-error" role="alert">{{ e }}</p>{% endif %}
+          <label for="related-kind">This task is</label>
+          <select id="related-kind" name="kind">
+            <option value="relates"{% if link_form.kind == "relates" %} selected{% endif %}>related to</option>
+            <option value="follow-up"{% if link_form.kind == "follow-up" %} selected{% endif %}>a follow-up of</option>
+            {% if task.status != "done" %}<option value="duplicate"{% if link_form.kind == "duplicate" %} selected{% endif %}>a duplicate of (cancels this task)</option>{% endif %}
+            <option value="blocked-by"{% if link_form.kind == "blocked-by" %} selected{% endif %}>blocked by (not claimable until it reaches the stage below)</option>
+            <option value="blocks"{% if link_form.kind == "blocks" %} selected{% endif %}>blocking (it waits until this reaches the stage below)</option>
+          </select>
+          <label for="related-until">Waits until the blocker is <span class="muted">(blocked by and blocking only)</span></label>
+          <select id="related-until" name="until">
+            <option value=""{% if link_form.until.is_empty() %} selected{% endif %}>default: released if another project that publishes releases, else merged</option>
+            <option value="merged"{% if link_form.until == "merged" %} selected{% endif %}>merged</option>
+            <option value="released"{% if link_form.until == "released" %} selected{% endif %}>released</option>
+            <option value="deployed"{% if link_form.until == "deployed" %} selected{% endif %}>deployed</option>
+            <option value="done"{% if link_form.until == "done" %} selected{% endif %}>done</option>
+          </select>
+          {% if link_form.error.is_some() %}{% call picker::select("related-task", "task", "Other task", link_targets, placeholder = "Search by title, id or link", src = task_src, required = true, attrs = "aria-invalid='true' aria-describedby='related-error'") %}{% endcall %}{% else %}{% call picker::select("related-task", "task", "Other task", link_targets, placeholder = "Search by title, id or link", src = task_src, required = true) %}{% endcall %}{% endif %}
+        {% endcall %}
+        {% if task.can_move %}
+        {% call confirm::action_form("Move under a parent", "/ui/tasks/" ~ task.id ~ "/parent", "Make it a subtask", token) %}
+          {% call picker::select("move-parent", "parent", "Parent task", parent_targets, placeholder = "Search by title, id or link", src = task_src, required = true) %}{% endcall %}
+          <p class="hint">The parent must be open for subtasks, in this task's project or one it spans.</p>
+        {% endcall %}
+        {% endif %}
+        {% if task.can_cancel && task.status != "planning" %}
+        {% call confirm::action_form("Add a subtask", "/ui/tasks", "Create subtask", token, false) %}
+          <input type="hidden" name="parent" value="{{ task.id }}">
+          {{ child_picker }}
+          <label for="child-title">Title</label>
+          <input id="child-title" name="title" required>
+          <label for="child-body">Details</label>
+          <textarea id="child-body" name="body" rows="3"></textarea>
+          <label for="child-priority">Priority</label>
+          <select id="child-priority" name="priority"><option value="urgent">urgent</option><option value="high">high</option><option value="normal" selected>normal</option><option value="low">low</option></select>
+        {% endcall %}
+        {% endif %}
+      </div>
+      {% endif %}
+    </section>
     {% if task.not_routed.is_some() || task.usage.is_some() || task.eligibility.is_some() || task.workspace.is_some() %}
     <section class="panel task-context" aria-label="Task context">
     <h2 class="panel-title">Context</h2>

@@ -1241,16 +1241,12 @@ button.quick-reply { white-space: normal; height: auto; min-height: 30px; paddin
 .task-main, .task-rail { display: grid; gap: 10px; min-width: 0; align-content: start; }
 .task-rail { font-size: 12.5px; }
 .task-rail .panel { padding: 10px 12px 12px; }
-.task-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.task-actions .task-post-link { display: inline-flex; align-items: center; min-height: 28px; padding: 0 10px; border: 1px solid var(--rule-strong); border-radius: var(--radius); text-decoration: none; }
-.task-primary-action { display: inline-flex; }
-.task-menu { position: relative; margin-left: auto; }
-.task-menu > summary { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 10px; border: 1px solid var(--rule-strong); border-radius: var(--radius); cursor: pointer; list-style: none; }
-.task-menu > summary::-webkit-details-marker { display: none; }
-.task-menu[open] > summary { background: var(--surface-2); }
-.task-menu-items { position: absolute; z-index: 8; top: calc(100% + 4px); right: 0; display: grid; gap: 4px; min-width: 190px; padding: 8px; background: var(--card); border: 1px solid var(--rule-strong); border-radius: 4px; }
-.task-menu-items > button, .task-menu-items > .task-primary-action { justify-self: stretch; }
-.task-menu-items > button { text-align: left; }
+.task-actions { display: grid; gap: 10px; min-width: 0; }
+.task-action-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.task-action-buttons .task-post-link { display: inline-flex; align-items: center; min-height: 28px; padding: 0 10px; border: 1px solid var(--rule-strong); border-radius: var(--radius); text-decoration: none; }
+.task-action-forms { display: grid; gap: 10px; }
+.task-action-form { min-width: 0; }
+.task-action-form h3 { margin: 0; font-size: 13px; }
 .task-head { display: grid; gap: 6px; padding-bottom: 4px; overflow-wrap: anywhere; }
 .task-head .lease-summary { margin: 0; color: var(--muted); font-size: 12.5px; }
 .crumb { font-size: 13px; }

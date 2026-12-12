@@ -134,7 +134,7 @@ async fn human_moves_a_task_under_a_parent() {
     let path = format!("/ui/tasks/{}", loose.id);
     let page = app.get(&path, Some(&cookie)).await;
     assert_eq!(
-        select_texts(&page, "form[action$='/parent'] button"),
+        select_texts(&page, "#task-actions form[action$='/parent'] button"),
         ["Make it a subtask"]
     );
 

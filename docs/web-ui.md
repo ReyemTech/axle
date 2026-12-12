@@ -823,9 +823,10 @@ list. One-line previews stay plain text.
   `project/host/harness` by autonomy (oldest open task)" or "(next after a finished task)",
   and *blocked* "Axle blocked this task: no progress after 3 nudges".
 
-The **Actions ▾** menu holds less frequent forms. **Set priority**, **Link a task**,
-**Move under a parent**, **Add project** and **Add a subtask** open form dialogs. Without
-JavaScript, each action is a disclosure with the same labelled fields and submit button.
+The **Actions** panel sits at the top of the right rail. **Set priority**, **Link a task**,
+**Move under a parent**, **Add project** and **Add a subtask** have labelled forms there,
+ready to use. **Mark done**, **Force release** and **Cancel task** ask for confirmation before
+they change the task.
 
 - **Priority** (until the task is done or cancelled): pick urgent, high, normal or low and
   save. You may set or clear urgent; agents cannot. The change shows in the history as
@@ -836,12 +837,13 @@ JavaScript, each action is a disclosure with the same labelled fields and submit
   claimed it. The owner and lease are cleared; the history shows *done* "marked done by the
   human: <your note>". Tasks waiting on it unblock and its parent rolls up as when an agent
   completes it. Without open subtasks **Mark done…** opens a confirm dialog that says who
-loses the claim, with the optional note inside it. With open subtasks (any task
-  below it not done or cancelled) a confirm page lists them and offers **Mark only this
-  task done** (they stay open with their owners) or **Mark this task and its N open
-  subtasks done** (each is recorded done by you with the same note, deepest first, all or
-  nothing; a delivering subtask keeps its owner), plus **Cancel**. A delivering task has its
-  own **Mark done** in the Delivery panel, which skips the remaining stages.
+  loses the claim, with the optional note inside it. With open subtasks (any task below it not
+  done or cancelled) **Mark done** posts its note and opens the choice page,
+  which lists them and offers **Mark only this task done** (they stay open with their owners)
+  or **Mark this task and its N open subtasks done** (each is recorded done by you with the
+  same note, deepest first, all or nothing; a delivering subtask keeps its owner), plus
+  **Cancel**. A delivering task has its own **Mark done** in the Delivery panel, which skips
+  the remaining stages.
 - **Take over**: **Force release** (back to `open`, also offered while delivering) and
   **Cancel task**. Each opens a confirm dialog that names the consequence (the holder loses
 the claim and the task reopens; a cancelled task stops for good).
