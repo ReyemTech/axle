@@ -111,6 +111,13 @@ pub enum Kind {
     QuietHours,
     /// `{"<rule id>": "poller" | "shadow" | "engine"}`: who acts for each delivery rule.
     EngineRules,
+    /// Free text, trimmed: not empty, at most `max` characters, no control characters but
+    /// line breaks and tabs.
+    Text {
+        max: usize,
+    },
+    /// A GitHub account login (`octo`, `chatgpt-codex-connector[bot]`).
+    Login,
 }
 
 /// One registered key.
@@ -162,6 +169,8 @@ impl KeySpec {
             Kind::UsageDisplay => usage_display(v),
             Kind::QuietHours => quiet_hours(v),
             Kind::EngineRules => engine_rules(v),
+            Kind::Text { max } => text(v, max),
+            Kind::Login => login(v),
         }
     }
 }
@@ -178,6 +187,17 @@ pub const CURRENCIES: &[&str] = &["USD"];
 pub const SEVERITIES: &[&str] = &["P1", "P2", "P3"];
 /// `review.local_reviewer`: `auto` picks the other vendor first.
 pub const LOCAL_REVIEWERS: &[&str] = &["auto", "codex", "claude"];
+/// `review.request_as`: who posts Axle's review request.
+pub const REVIEW_REQUEST_AS: &[&str] = &["app", "pat"];
+/// `review.request_message` when nothing sets it.
+pub const DEFAULT_REVIEW_REQUEST_MESSAGE: &str = "@codex review";
+/// `review.reviewer_login` when nothing sets it: the Codex connector's account.
+pub const DEFAULT_REVIEWER_LOGIN: &str = "chatgpt-codex-connector[bot]";
+/// The longest `review.request_message`.
+pub const MAX_REVIEW_REQUEST_MESSAGE: usize = 500;
+/// The help of `review.request_as` past its first sentence, also the row's tooltip.
+pub const REVIEW_REQUEST_AS_TIP: &str = "Some review bots, Codex among them, ignore requests \
+     posted by an app or bot account. Posting with your own token makes them answer.";
 /// `delivery.write_credential`.
 pub const WRITE_CREDENTIALS: &[&str] = &["app", "pat"];
 pub const IMPORTANCES: &[&str] = &["normal", "high", "urgent"];
@@ -193,7 +213,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 36] = [
+pub static KEYS: [KeySpec; 39] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -245,13 +265,50 @@ pub static KEYS: [KeySpec; 36] = [
     KeySpec {
         key: "review.max_rounds",
         label: "Review rounds cap",
-        help: "Most Codex review rounds on one pull request (each commit Codex reviewed; Axle \
-               posts @codex review for each round after the first). At the cap Axle stops \
+        help: "Most review rounds on one pull request (each commit the reviewer reviewed; Axle \
+               posts the review request for each round after the first). At the cap Axle stops \
                asking, never auto-completes the task, and it goes to Needs you.",
         kind: Kind::Int { min: 1, max: 20 },
         per_project: true,
         enforced: true,
         default: || json!(5),
+    },
+    KeySpec {
+        key: "review.request_message",
+        label: "Review request message",
+        help: "The comment Axle posts on a pull request to ask for a review round, such as \
+               @codex review, @coderabbitai review or /gemini review. Axle adds a line under \
+               it saying it asked on your behalf, with the round and head, and a hidden \
+               marker it recognises its requests by.",
+        kind: Kind::Text {
+            max: MAX_REVIEW_REQUEST_MESSAGE,
+        },
+        per_project: true,
+        enforced: true,
+        default: || json!(DEFAULT_REVIEW_REQUEST_MESSAGE),
+    },
+    KeySpec {
+        key: "review.request_as",
+        label: "Post review requests as",
+        help: "Who posts the review request: app (the GitHub App, or the write token where \
+               there is no App) or pat (your own stored token, else AXL_GITHUB_MERGE_TOKEN). \
+               Some review bots, Codex among them, ignore requests posted by an app or bot \
+               account. Posting with your own token makes them answer. With pat and no token, \
+               Axle posts with the App and says so in the comment.",
+        kind: Kind::Choice(REVIEW_REQUEST_AS),
+        per_project: true,
+        enforced: true,
+        default: || json!("app"),
+    },
+    KeySpec {
+        key: "review.reviewer_login",
+        label: "Reviewer account",
+        help: "The GitHub account whose review answers a review request and counts as a \
+               round; reviews and receipts from other accounts do not. With or without [bot].",
+        kind: Kind::Login,
+        per_project: true,
+        enforced: true,
+        default: || json!(DEFAULT_REVIEWER_LOGIN),
     },
     KeySpec {
         key: "review.blocking_severity",
@@ -743,6 +800,37 @@ fn engine_rules(v: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+fn text(v: &Value, max: usize) -> Result<Value, String> {
+    let s = v.as_str().map(str::trim).unwrap_or_default();
+    if s.is_empty() {
+        return Err("must not be empty".to_string());
+    }
+    if s.chars().count() > max {
+        return Err(format!("must be at most {max} characters"));
+    }
+    if s.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        return Err("must not hold control characters".to_string());
+    }
+    Ok(json!(s))
+}
+
+/// The longest GitHub login.
+const MAX_LOGIN: usize = 39;
+
+fn login(v: &Value) -> Result<Value, String> {
+    let s = v.as_str().map(str::trim).unwrap_or_default();
+    let name = s.strip_suffix("[bot]").unwrap_or(s);
+    let ok = !name.is_empty()
+        && name.len() <= MAX_LOGIN
+        && !name.starts_with('-')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if ok {
+        Ok(json!(s))
+    } else {
+        Err("must be a GitHub login: letters, digits and -, optionally ending in [bot]".into())
+    }
+}
+
 /// `HH:MM` (24-hour) as minutes after midnight.
 pub fn parse_clock(s: &str) -> Option<u16> {
     let (h, m) = s.split_once(':')?;
@@ -1092,6 +1180,34 @@ impl Effective {
         self.value("review.max_rounds").as_i64().unwrap_or(5)
     }
 
+    /// `review.request_message`: the text of Axle's review request.
+    pub fn review_request_message(&self) -> String {
+        self.value("review.request_message")
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_REVIEW_REQUEST_MESSAGE)
+            .to_string()
+    }
+
+    /// `review.request_as`: `app` or `pat`.
+    pub fn review_request_as(&self) -> &'static str {
+        let v = self.value("review.request_as");
+        REVIEW_REQUEST_AS
+            .iter()
+            .copied()
+            .find(|w| v.as_str() == Some(*w))
+            .unwrap_or("app")
+    }
+
+    /// `review.reviewer_login`: the account whose review answers a request.
+    pub fn reviewer_login(&self) -> String {
+        self.value("review.reviewer_login")
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_REVIEWER_LOGIN)
+            .to_string()
+    }
+
     /// `review.local`: agents review their diff locally before pushing.
     pub fn review_local(&self) -> bool {
         self.value("review.local").as_bool().unwrap_or(true)
@@ -1224,6 +1340,68 @@ mod tests {
         assert_eq!(
             Effective::resolve(&[], Some(&rows)).write_credential(),
             "pat"
+        );
+    }
+
+    #[test]
+    fn review_request_settings() {
+        let d = Effective::defaults();
+        assert_eq!(d.review_request_message(), "@codex review");
+        assert_eq!(d.review_request_as(), "app");
+        assert_eq!(d.reviewer_login(), "chatgpt-codex-connector[bot]");
+        let project = SettingScope::Project(ProjectId::new());
+        // The message: trimmed, not empty, bounded, no control characters but line breaks.
+        let (_, v) = check(
+            project,
+            "review.request_message",
+            &json!("  /gemini review "),
+        )
+        .unwrap();
+        assert_eq!(v, json!("/gemini review"));
+        assert!(check(project, "review.request_message", &json!("   ")).is_err());
+        assert!(check(project, "review.request_message", &json!(7)).is_err());
+        let long = "x".repeat(MAX_REVIEW_REQUEST_MESSAGE + 1);
+        assert!(check(project, "review.request_message", &json!(long)).is_err());
+        assert!(check(project, "review.request_message", &json!("a\u{7}b")).is_err());
+        assert!(
+            check(
+                project,
+                "review.request_message",
+                &json!("@a review\nplease")
+            )
+            .is_ok()
+        );
+        // Who posts it.
+        assert!(check(project, "review.request_as", &json!("pat")).is_ok());
+        assert!(check(project, "review.request_as", &json!("bot")).is_err());
+        // The reviewer's login, with or without [bot].
+        for ok in ["coderabbitai[bot]", "octo-cat", "gemini-code-assist"] {
+            assert!(
+                check(project, "review.reviewer_login", &json!(ok)).is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in ["", "[bot]", "-octo", "octo cat", "a/b", &"x".repeat(40)] {
+            assert!(
+                check(project, "review.reviewer_login", &json!(bad)).is_err(),
+                "{bad}"
+            );
+        }
+        let rows = [
+            row("review.request_message", json!("@coderabbitai review")),
+            row("review.request_as", json!("pat")),
+            row("review.reviewer_login", json!("coderabbitai[bot]")),
+        ];
+        let e = Effective::resolve(&[], Some(&rows));
+        assert_eq!(e.review_request_message(), "@coderabbitai review");
+        assert_eq!(e.review_request_as(), "pat");
+        assert_eq!(e.reviewer_login(), "coderabbitai[bot]");
+        // The tooltip's words are the help's too.
+        assert!(
+            spec("review.request_as")
+                .unwrap()
+                .help
+                .contains(REVIEW_REQUEST_AS_TIP)
         );
     }
 

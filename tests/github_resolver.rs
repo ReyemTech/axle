@@ -521,6 +521,49 @@ async fn write_credential_pat_skips_app_for_merge() {
 }
 
 #[tokio::test]
+async fn resolve_pat_skips_the_app_for_review_requests() {
+    let fx = Fx::new().await;
+    fx.account("7", "123", &["acme/web"], AccountStatus::Active)
+        .await;
+    fx.mint_ok(7, "ghs_x");
+    let k = key(1);
+    // No token of the owner's: nothing, though the App writes.
+    let r = fx.resolver(
+        env(Some("ghp_read"), None),
+        Some(test_app("123")),
+        Some(k.clone()),
+    );
+    assert_eq!(
+        label(&r.resolve(&web(), TokenPurpose::Merge).await.unwrap()),
+        "app:installation/7"
+    );
+    assert!(r.resolve_pat(&web()).await.unwrap().is_none());
+    assert_eq!(r.pat_login().await, None);
+    // The env merge token.
+    let r = fx.resolver(
+        env(Some("ghp_read"), Some("ghp_merge")),
+        Some(test_app("123")),
+        Some(k.clone()),
+    );
+    assert_eq!(
+        label(&r.resolve_pat(&web()).await.unwrap()),
+        "env:AXL_GITHUB_MERGE_TOKEN"
+    );
+    // A stored merge token wins over it, and names the owner.
+    fx.put_pat(&k, CredentialPurpose::Merge, "ghp_storedMERGE")
+        .await;
+    r.invalidate();
+    let pat = r.resolve_pat(&web()).await.unwrap().unwrap();
+    assert_eq!(pat.token, tok("ghp_storedMERGE"));
+    assert_eq!(r.pat_login().await.as_deref(), Some("mario"));
+    // The App still writes everything else.
+    assert_eq!(
+        label(&r.resolve(&web(), TokenPurpose::Merge).await.unwrap()),
+        "app:installation/7"
+    );
+}
+
+#[tokio::test]
 async fn suspended_account_errors() {
     let fx = Fx::new().await;
     fx.account("7", "123", &["acme/web"], AccountStatus::Suspended)

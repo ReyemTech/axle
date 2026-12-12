@@ -455,6 +455,12 @@ impl RulePass {
         let settings =
             crate::service::settings::effective(&*self.store, Some(f.task.project_id)).await?;
         let max = settings.review_max_rounds();
+        // The reviewer under this project's review settings (`review.reviewer_login`,
+        // `review.request_message`).
+        let configured = self.reviewer.configured(
+            &crate::delivery::github::findings::ReviewerConfig::from_settings(&settings),
+        );
+        let reviewer: &dyn ReviewService = configured.as_deref().unwrap_or(&*self.reviewer);
         let events = self.store.task_events(f.task.id).await?;
         let stages = self.store.task_stages(f.task.id).await?;
         let stage = stages
@@ -486,7 +492,7 @@ impl RulePass {
             review_max_rounds: max,
             review_timeout: REVIEW_REQUEST_TIMEOUT,
             can_write: credential.is_some(),
-            reviewer: &*self.reviewer,
+            reviewer,
             auto_complete: settings.auto_complete(),
             retarget_stacked: settings.retarget_stacked(),
             stack: &stack,
@@ -508,7 +514,7 @@ impl RulePass {
         let on_engine = self.executor.is_live() && owners.values().any(|o| *o == Owner::Engine);
         if on_engine {
             let mut notes = self.system_notes(f.task.id).await?;
-            notes.extend(cap_comment(&snap, &*self.reviewer));
+            notes.extend(cap_comment(&snap, reviewer));
             let evidence = OldEvidence {
                 repo: &f.pr.repo,
                 number,
@@ -566,7 +572,7 @@ impl RulePass {
         report.decisions += decisions.len();
 
         let mut notes = self.system_notes(f.task.id).await?;
-        notes.extend(cap_comment(&snap, &*self.reviewer));
+        notes.extend(cap_comment(&snap, reviewer));
         let merged_sha = landing_evidence(
             &stages,
             stack_landing(&snap, &parents, &stack).and_then(|l| l.sha),

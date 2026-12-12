@@ -245,6 +245,22 @@ pub trait GithubCredentials: Send + Sync {
 
     /// GitHub answered 401 to a request made with `source`. The default does nothing.
     async fn report_unauthorized(&self, _source: &CredentialSource) {}
+
+    /// The owner's own write token for `repo`, never the GitHub App
+    /// (`review.request_as = pat`): a review bot that ignores requests from app accounts
+    /// answers one posted with it. The default is the write credential unless it is the App.
+    async fn resolve_pat(&self, repo: &RepoRef) -> Result<Option<Resolved>, CredentialError> {
+        Ok(self
+            .resolve(repo, TokenPurpose::Merge)
+            .await?
+            .filter(|r| !matches!(r.source, CredentialSource::App { .. })))
+    }
+
+    /// The GitHub login of the owner's stored token, when Axle knows it. The default knows
+    /// none.
+    async fn pat_login(&self) -> Option<String> {
+        None
+    }
 }
 
 /// One token per purpose, the same for every repo: `AXL_GITHUB_TOKEN` reads,
@@ -364,6 +380,20 @@ impl GithubCredentials for ByPurpose {
         match self.provider(purpose) {
             Some(p) => p.source_for(repo, purpose).await,
             None => Ok(None),
+        }
+    }
+
+    async fn resolve_pat(&self, repo: &RepoRef) -> Result<Option<Resolved>, CredentialError> {
+        match &self.0.merge {
+            Some(p) => p.resolve_pat(repo).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn pat_login(&self) -> Option<String> {
+        match &self.0.merge {
+            Some(p) => p.pat_login().await,
+            None => None,
         }
     }
 

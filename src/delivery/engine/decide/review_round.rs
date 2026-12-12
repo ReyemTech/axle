@@ -467,6 +467,74 @@ pub(crate) mod tests {
         assert!(matches!(rule(&s, &[], &c, NOW), Decision::Act(_)));
     }
 
+    #[test]
+    fn review_round_counts_configured_requests_and_reviewers() {
+        use crate::delivery::engine::review::{Codex, ReviewService};
+        use crate::delivery::github::findings::ReviewerConfig;
+        use crate::service::delivery::review_rounds::request_body;
+        let rabbit = Codex
+            .configured(&ReviewerConfig {
+                message: "@coderabbitai review".into(),
+                login: "coderabbitai[bot]".into(),
+            })
+            .unwrap();
+        let mut c = ctx(TaskStatus::Claimed);
+        c.reviewer = &*rabbit;
+        let asked = datetime!(2026-12-09 11:50 UTC);
+        // The configured reviewer's own round with findings, then Axle's custom request.
+        let mut s = snapshot(HEAD);
+        s.reviews.items.push(review(
+            person("coderabbitai[bot]", true),
+            "aaaaaaaa1",
+            Some(2),
+            datetime!(2026-12-09 10:00 UTC),
+        ));
+        let body = request_body("@coderabbitai review", "mario", 2, 3, HEAD, None);
+        assert!(body.starts_with("@coderabbitai review\n\n_Requested by Axle on behalf of mario, round 2 of 3, head `bbbbbbb`_\n"));
+        s.conversation
+            .comments
+            .push(comment("c1", person("axle-app[bot]", true), &body, asked));
+        assert_eq!(
+            rule(&s, &[], &c, NOW).reason(),
+            "a review request at 2026-12-09T11:50:00Z is pending; waiting for coderabbitai"
+        );
+        // An old-format request already on a PR still counts.
+        let mut old = s.clone();
+        old.conversation.comments[0].body = format!("@codex review\n\n{REQUEST_MARKER}");
+        assert!(rule(&old, &[], &c, NOW).reason().contains("is pending"));
+        // A Codex review is no answer for this reviewer: its round on the head is not one.
+        let mut codexed = due();
+        codexed.reviews.items.push(review(
+            codex(),
+            HEAD,
+            Some(0),
+            datetime!(2026-12-09 11:55 UTC),
+        ));
+        assert!(
+            rule(&codexed, &[], &c, NOW)
+                .reason()
+                .starts_with("waiting for coderabbitai")
+        );
+        assert!(
+            rule(&codexed, &[], &ctx(TaskStatus::Claimed), NOW)
+                .reason()
+                .starts_with("Codex reviewed head")
+        );
+        // The configured reviewer's review on the head answers it.
+        let mut answered = s.clone();
+        answered.reviews.items.push(review(
+            person("coderabbitai", true),
+            HEAD,
+            Some(0),
+            datetime!(2026-12-09 11:55 UTC),
+        ));
+        assert!(
+            rule(&answered, &[], &c, NOW)
+                .reason()
+                .starts_with("coderabbitai reviewed head")
+        );
+    }
+
     fn mark(detail: serde_json::Value) -> EngineMark {
         EngineMark {
             key: crate::store::PrKey {

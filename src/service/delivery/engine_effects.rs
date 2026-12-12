@@ -250,6 +250,9 @@ impl DeliveryService {
         };
         Ok(match requested {
             Requested::Posted => Effect::Done(format!("requested review round {round}")),
+            Requested::PostedWithApp(note) => {
+                Effect::Done(format!("requested review round {round} ({note})"))
+            }
             Requested::Lost => Effect::Already("a request for this head is marked already".into()),
             Requested::Failed(e) => Effect::Forge(e),
         })

@@ -122,7 +122,7 @@
   {% else if n.need.key() == "review-round" %}
     {% if let Some(u) = n.pr_url %}<a class="button-like" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the PR</a>{% endif %}
     <a class="need-open" href="{{ n.href }}">Open the task</a>
-    <span class="hint muted">Its agent was told to comment @codex review. Set AXL_GITHUB_MERGE_TOKEN so Axle requests rounds itself.</span>
+    <span class="hint muted">Its agent was told to post the review request (review.request_message). Set AXL_GITHUB_MERGE_TOKEN so Axle requests rounds itself.</span>
   {% else if n.need.key() == "github-app" %}
     <a class="button-like" href="{{ n.href }}" rel="noopener noreferrer" target="_blank">Open the App's permissions</a>
     {% if let Some(u) = n.pr_url %}<a class="need-open" href="{{ u }}" rel="noopener noreferrer" target="_blank">Open the installation to accept</a>{% endif %}

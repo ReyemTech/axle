@@ -178,6 +178,15 @@ pub fn hhmm(t: OffsetDateTime) -> String {
 
 type MergeQueueCache = HashMap<(String, i64), (OffsetDateTime, Option<String>)>;
 
+/// Which credential posts a comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Poster {
+    /// The write credential (`TokenPurpose::Merge`): the GitHub App where it covers the repo.
+    Write,
+    /// The owner's own token, never the App (`GithubCredentials::resolve_pat`).
+    Pat,
+}
+
 pub struct GithubClient {
     http: reqwest::Client,
     api_url: String,
@@ -367,23 +376,48 @@ impl GithubClient {
     }
 
     /// Comment on a PR's conversation (`POST /repos/{o}/{r}/issues/{n}/comments`) with the
-    /// write-capable credential: Axle's `@codex review` requests and its review-cap note.
-    /// `body` is JSON data, never part of the URL.
+    /// write-capable credential: Axle's review requests and its review-cap note. `body` is
+    /// JSON data, never part of the URL.
     pub async fn post_comment(
         &self,
         repo: &RepoRef,
         number: i64,
         body: &str,
     ) -> Result<(), GhError> {
+        self.post_comment_as(repo, number, body, Poster::Write)
+            .await
+    }
+
+    /// The owner's own token that would post as `Poster::Pat` on `repo`, without sending
+    /// anything: `None` when there is none.
+    pub async fn pat_source(
+        &self,
+        repo: &RepoRef,
+    ) -> Result<Option<CredentialSource>, CredentialError> {
+        Ok(self.creds.resolve_pat(repo).await?.map(|r| r.source))
+    }
+
+    /// The GitHub login of the owner's stored token, when known.
+    pub async fn pat_login(&self) -> Option<String> {
+        self.creds.pat_login().await
+    }
+
+    /// `post_comment` with the credential `poster` names.
+    pub async fn post_comment_as(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        body: &str,
+        poster: Poster,
+    ) -> Result<(), GhError> {
         if !plain_segment(&repo.owner) || !plain_segment(&repo.name) || number <= 0 {
             return Err(GhError::NotFound);
         }
-        let Resolved { token, source } = self
-            .creds
-            .resolve(repo, TokenPurpose::Merge)
-            .await
-            .map_err(cred_err)?
-            .ok_or(GhError::NoToken)?;
+        let resolved = match poster {
+            Poster::Write => self.creds.resolve(repo, TokenPurpose::Merge).await,
+            Poster::Pat => self.creds.resolve_pat(repo).await,
+        };
+        let Resolved { token, source } = resolved.map_err(cred_err)?.ok_or(GhError::NoToken)?;
         let path = format!(
             "/repos/{}/{}/issues/{number}/comments",
             repo.owner, repo.name

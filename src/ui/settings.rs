@@ -128,6 +128,8 @@ pub struct SettingRow {
     pub help: &'static str,
     /// The rest of the help, behind "More…".
     pub more: &'static str,
+    /// The label's tooltip; blank for none.
+    pub tip: &'static str,
     /// Stored and shown, not acted on yet.
     pub later: bool,
     /// The effective value in words.
@@ -399,6 +401,9 @@ fn label_of(value: &str) -> String {
         "none" => "Nothing: I type /clear".into(),
         // review.local_reviewer
         "auto" => "Auto: the other vendor first".into(),
+        // review.request_as, delivery.write_credential
+        "app" => "GitHub App".into(),
+        "pat" => "Your own token (PAT)".into(),
         v => {
             let mut c = v.chars();
             c.next()
@@ -525,6 +530,7 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
                 format!("{ranges} · no wake-ups at all")
             }
         }
+        Kind::Text { .. } | Kind::Login => v.as_str().unwrap_or_default().to_string(),
         Kind::EngineRules => {
             let pairs = engine_rules_text(v);
             if pairs.is_empty() {
@@ -637,6 +643,20 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                 placeholder: "",
             },
         ],
+        Kind::Text { .. } | Kind::Login => vec![Field {
+            name: "value",
+            label: "Value",
+            control: "text",
+            options: vec![],
+            value: v.as_str().unwrap_or_default().to_string(),
+            min: 0,
+            max: 0,
+            checked: false,
+            placeholder: match e.spec.kind {
+                Kind::Login => "chatgpt-codex-connector[bot]",
+                _ => "@codex review",
+            },
+        }],
         Kind::EngineRules => vec![Field {
             name: "rules",
             label: "Embedder rules (rule=shadow or engine)",
@@ -648,6 +668,14 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
             checked: false,
             placeholder: "ci_note=engine, findings_note=engine",
         }],
+    }
+}
+
+/// The tooltip of `key`'s label (its words are in the help too, so nothing hides there).
+fn tip_of(key: &str) -> &'static str {
+    match key {
+        "review.request_as" => crate::settings::REVIEW_REQUEST_AS_TIP,
+        _ => "",
     }
 }
 
@@ -686,6 +714,7 @@ fn row(
         label: e.spec.label,
         help,
         more,
+        tip: tip_of(e.spec.key),
         later: !e.spec.enforced,
         value: value_text(e, all),
         source,
@@ -741,7 +770,9 @@ fn form_field<'a>(form: &'a HashMap<String, String>, key: &str, name: &str) -> O
 /// The first field `kind`'s controls send: whether a form carries a value for the key.
 fn first_field(kind: Kind) -> &'static str {
     match kind {
-        Kind::Bool | Kind::Int { .. } | Kind::Choice(_) => "value",
+        Kind::Bool | Kind::Int { .. } | Kind::Choice(_) | Kind::Text { .. } | Kind::Login => {
+            "value"
+        }
         Kind::DefaultView => "page",
         Kind::UsageDisplay => "show",
         Kind::QuietHours => "ranges",
@@ -762,7 +793,7 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
             Ok(n) => json!(n),
             Err(_) => return Err(UiError::Invalid("Not saved: enter a whole number.".into())),
         },
-        Kind::Choice(_) => json!(get("value")),
+        Kind::Choice(_) | Kind::Text { .. } | Kind::Login => json!(get("value")),
         Kind::DefaultView => json!({
             "page": get("page"),
             "layout": get("layout"),

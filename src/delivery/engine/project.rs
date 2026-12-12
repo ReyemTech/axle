@@ -584,8 +584,16 @@ impl Projector {
         }
         // The CI write may have moved the row; read it again for the review write.
         let pr = self.row(&task, &row.repo, row.number).await?.unwrap_or(pr);
+        // The reviewer under the project's review settings (`review.reviewer_login`).
+        let settings =
+            crate::service::settings::effective(&**self.delivery.store(), Some(task.project_id))
+                .await?;
+        let configured = self.reviewer.configured(
+            &crate::delivery::github::findings::ReviewerConfig::from_settings(&settings),
+        );
+        let reviewer: &dyn ReviewService = configured.as_deref().unwrap_or(&*self.reviewer);
         self.delivery
-            .record_reviews(&task, &pr, review_facts(snap, &*self.reviewer))
+            .record_reviews(&task, &pr, review_facts(snap, reviewer))
             .await?;
         Ok(Some(task))
     }

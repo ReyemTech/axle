@@ -131,7 +131,7 @@ impl SourceHealth {
     pub fn no_writes(&self, project: ProjectId) -> Option<&'static str> {
         (self.projects.contains_key(&project) && self.token_configured && !self.merge_configured)
             .then_some(
-                "No merge token (AXL_GITHUB_MERGE_TOKEN): Axle cannot post @codex review for \
+                "No merge token (AXL_GITHUB_MERGE_TOKEN): Axle cannot post review requests for \
                  review rounds; each PR's agent is asked to, and Needs you lists the PRs waiting.",
             )
     }

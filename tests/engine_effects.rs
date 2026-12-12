@@ -232,7 +232,7 @@ store_matrix!(
             .expect("the owner is told");
         assert!(
             note.body.contains(
-                "Axle asked Codex for it at 2026-12-09T08:30:00Z, and Codex did not answer"
+                "Axle asked the reviewer for it at 2026-12-09T08:30:00Z, and it did not answer"
             ),
             "{}",
             note.body
@@ -241,6 +241,7 @@ store_matrix!(
             note.body
                 .contains("comment `@codex review` on the PR yourself")
         );
+        assert!(note.body.contains("set review.request_as to pat"));
         assert!(!note.body.contains("no write credential"));
         // Once per head.
         let e = f
@@ -835,4 +836,194 @@ store_matrix!(engine_merged_records_the_landing_commit, |store: Arc<
         .find(|r| r.task.id == f.task)
         .expect("waiting for Released");
     assert_eq!(row.merged_sha.as_deref(), Some("1a2d1a2d"));
+});
+
+// ---------------------------------------------------------------- review request settings
+
+/// Test credentials: the GitHub App for writes (`app-tok`), and, when
+/// `pat` is set, the owner's own token (`pat-tok`, login `mario`).
+struct AppAndPat {
+    pat: bool,
+}
+
+#[async_trait::async_trait]
+impl axle::delivery::github::credentials::GithubCredentials for AppAndPat {
+    async fn token_for(
+        &self,
+        repo: &axle::delivery::links::RepoRef,
+        purpose: axle::delivery::github::credentials::TokenPurpose,
+    ) -> Result<
+        Option<axle::delivery::github::credentials::SecretToken>,
+        axle::delivery::github::credentials::CredentialError,
+    > {
+        Ok(self.resolve(repo, purpose).await?.map(|r| r.token))
+    }
+
+    async fn resolve(
+        &self,
+        _repo: &axle::delivery::links::RepoRef,
+        _purpose: axle::delivery::github::credentials::TokenPurpose,
+    ) -> Result<
+        Option<axle::delivery::github::credentials::Resolved>,
+        axle::delivery::github::credentials::CredentialError,
+    > {
+        use axle::delivery::github::credentials::{CredentialSource, Resolved, SecretToken};
+        Ok(Some(Resolved {
+            token: SecretToken::new("app-tok".into()),
+            source: CredentialSource::App {
+                installation_id: 1,
+                account: "acme".into(),
+            },
+        }))
+    }
+
+    async fn resolve_pat(
+        &self,
+        _repo: &axle::delivery::links::RepoRef,
+    ) -> Result<
+        Option<axle::delivery::github::credentials::Resolved>,
+        axle::delivery::github::credentials::CredentialError,
+    > {
+        use axle::delivery::github::credentials::{CredentialSource, Resolved, SecretToken};
+        Ok(self.pat.then(|| Resolved {
+            token: SecretToken::new("pat-tok".into()),
+            source: CredentialSource::Env {
+                var: "AXL_GITHUB_MERGE_TOKEN",
+            },
+        }))
+    }
+
+    async fn pat_login(&self) -> Option<String> {
+        self.pat.then(|| "mario".to_string())
+    }
+}
+
+const COMMENTS: &str = "/repos/acme/web/issues/9/comments";
+
+store_matrix!(engine_review_request_follows_the_settings, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::delivery::github::client::GithubClient;
+    use common::github_stub::{GithubStub, StubResponse};
+    use serde_json::json;
+    let f = fx(store).await;
+    let stub = GithubStub::start().await;
+    let created = || StubResponse::json(201, json!({ "id": 1 }));
+    stub.on(
+        "POST",
+        COMMENTS,
+        vec![created(), created(), created(), created()],
+    );
+    let client = |pat| {
+        GithubClient::new(
+            stub.url.clone(),
+            Arc::new(AppAndPat { pat }),
+            f.store.clone(),
+            f.clock.clone(),
+        )
+    };
+    let t = f.task().await;
+    let set = |key: &'static str, value: serde_json::Value| {
+        let store = f.store.clone();
+        let now = f.clock.now();
+        async move {
+            axle::service::settings::set(
+                &*store,
+                now,
+                axle::settings::SettingScope::Project(t.project_id),
+                key,
+                &value,
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let posted = || {
+        stub.requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path_and_query == COMMENTS)
+            .map(|r| {
+                let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+                (
+                    r.authorization.unwrap_or_default(),
+                    body["body"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // The defaults: `@codex review`, with the App, attributed to the stored token's login.
+    let e = f
+        .delivery
+        .engine_request_review(&client(true), &t, &f.pr().await, "aaaaaaaa1", 2, false)
+        .await
+        .unwrap();
+    assert!(matches!(e, Effect::Done(_)), "{e:?}");
+    let (auth, body) = posted().pop().unwrap();
+    assert_eq!(auth, "Bearer app-tok");
+    assert!(
+        body.starts_with(
+            "@codex review\n\n_Requested by Axle on behalf of mario, round 2 of 5, head \
+                 `aaaaaaa`_\n<!-- axl:review-request -->"
+        ),
+        "{body}"
+    );
+
+    // A custom message posted with the owner's token.
+    set("review.request_message", json!("@coderabbitai review")).await;
+    set("review.request_as", json!("pat")).await;
+    set("review.max_rounds", json!(4)).await;
+    let e = f
+        .delivery
+        .engine_request_review(&client(true), &t, &f.pr().await, "aaaaaaaa1", 3, true)
+        .await
+        .unwrap();
+    assert!(
+        matches!(e, Effect::Done(ref d) if d == "requested review round 3"),
+        "{e:?}"
+    );
+    let (auth, body) = posted().pop().unwrap();
+    assert_eq!(auth, "Bearer pat-tok");
+    assert!(body.starts_with("@coderabbitai review\n\n"), "{body}");
+    assert!(body.contains("round 3 of 4"), "{body}");
+    assert!(body.ends_with("<!-- axl:review-request -->"), "{body}");
+    // Round counting recognises it, whatever its words.
+    let reviewer = axle::delivery::github::findings::ReviewerConfig {
+        message: "/gemini review".into(),
+        login: "gemini-code-assist[bot]".into(),
+    };
+    assert!(reviewer.is_request(&body));
+
+    // `pat` with no token of the owner's: the App posts, and the comment says why.
+    let e = f
+        .delivery
+        .engine_request_review(&client(false), &t, &f.pr().await, "aaaaaaaa1", 3, true)
+        .await
+        .unwrap();
+    match &e {
+        Effect::Done(d) => assert!(d.contains("Posted with the GitHub App"), "{d}"),
+        other => panic!("{other:?}"),
+    }
+    let (auth, body) = posted().pop().unwrap();
+    assert_eq!(auth, "Bearer app-tok");
+    assert!(
+        body.contains(
+            "_Posted with the GitHub App: review.request_as is pat, but no token of yours \
+                 is stored (a merge token or AXL_GITHUB_MERGE_TOKEN)._"
+        ),
+        "{body}"
+    );
+    // Without a stored token's login, the repo's owner is named.
+    assert!(body.contains("on behalf of acme,"), "{body}");
+
+    // `app` posts with the App even when the owner has a token.
+    set("review.request_as", json!("app")).await;
+    f.delivery
+        .engine_request_review(&client(true), &t, &f.pr().await, "aaaaaaaa1", 3, true)
+        .await
+        .unwrap();
+    let (auth, body) = posted().pop().unwrap();
+    assert_eq!(auth, "Bearer app-tok");
+    assert!(!body.contains("Posted with the GitHub App"), "{body}");
+    assert_eq!(posted().len(), 4);
 });

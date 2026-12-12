@@ -6,7 +6,7 @@
 use time::OffsetDateTime;
 
 use super::model::{Comment, Person, PrSnapshot};
-use crate::delivery::github::findings::{is_codex, is_review_request, severity_badge};
+use crate::delivery::github::findings::{ReviewerConfig, severity_badge};
 use crate::domain::Severity;
 use crate::service::delivery::auto_complete::receipts;
 use crate::service::delivery::review_rounds::{CAP_MARKER, REQUEST_MARKER};
@@ -25,8 +25,8 @@ pub struct ReviewRound {
 pub trait ReviewService: Send + Sync {
     /// The stored word: `codex`.
     fn id(&self) -> &'static str;
-    /// The name in a reason: `Codex`.
-    fn name(&self) -> &'static str;
+    /// The name in a reason: `Codex`, or the configured reviewer's login.
+    fn name(&self) -> String;
     /// Whether `p` is this reviewer's account.
     fn is_reviewer(&self, p: &Person) -> bool;
     /// The reviewer's rounds on the snapshot, oldest first.
@@ -39,6 +39,11 @@ pub trait ReviewService: Send + Sync {
     fn is_cap_note(&self, body: &str) -> bool;
     /// The severity of a finding this reviewer left, if `c` is one.
     fn finding(&self, c: &Comment) -> Option<Severity>;
+    /// This reviewer under one project's review settings (`review.reviewer_login`,
+    /// `review.request_message`); `None` keeps it as it is (the default).
+    fn configured(&self, _cfg: &ReviewerConfig) -> Option<Box<dyn ReviewService>> {
+        None
+    }
 }
 
 /// Whether `sha` is one of `rounds` (a prefix on either side matches, any case).
@@ -75,56 +80,71 @@ pub fn distinct_rounds(rounds: &[ReviewRound], extra: &[String]) -> usize {
     seen.len()
 }
 
+/// A review bot on GitHub as `cfg` names it: its account's reviews and receipts are its
+/// rounds, a request is Axle's marker or its request words, a finding is its comment with a
+/// P-badge. Codex by default (`ReviewerConfig::default`).
+#[derive(Debug, Clone, Default)]
+pub struct Reviewer {
+    pub cfg: ReviewerConfig,
+}
+
 /// Codex (`chatgpt-codex-connector`): asked with `@codex review`, answers with a review on
-/// the commit or a receipt in the conversation, marks findings with a P-badge.
+/// the commit or a receipt in the conversation, marks findings with a P-badge. A project's
+/// review settings make it a `Reviewer` (`configured`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Codex;
 
-impl Codex {
-    fn add(seen: &mut Vec<ReviewRound>, sha: String, clean: bool, at: Option<OffsetDateTime>) {
-        match seen
-            .iter_mut()
-            .find(|r| r.sha.starts_with(&sha) || sha.starts_with(r.sha.as_str()))
-        {
-            Some(r) => {
-                r.clean &= clean;
-                r.at = r.at.max(at);
-                if sha.len() > r.sha.len() {
-                    r.sha = sha;
-                }
+fn add_round(seen: &mut Vec<ReviewRound>, sha: String, clean: bool, at: Option<OffsetDateTime>) {
+    match seen
+        .iter_mut()
+        .find(|r| r.sha.starts_with(&sha) || sha.starts_with(r.sha.as_str()))
+    {
+        Some(r) => {
+            r.clean &= clean;
+            r.at = r.at.max(at);
+            if sha.len() > r.sha.len() {
+                r.sha = sha;
             }
-            None => seen.push(ReviewRound { sha, clean, at }),
         }
+        None => seen.push(ReviewRound { sha, clean, at }),
     }
 }
 
-impl ReviewService for Codex {
+impl ReviewService for Reviewer {
     fn id(&self) -> &'static str {
         "codex"
     }
 
-    fn name(&self) -> &'static str {
-        "Codex"
+    fn name(&self) -> String {
+        if self
+            .cfg
+            .is_reviewer(crate::settings::DEFAULT_REVIEWER_LOGIN)
+        {
+            "Codex".into()
+        } else {
+            let l = self.cfg.login.trim();
+            l.strip_suffix("[bot]").unwrap_or(l).to_string()
+        }
     }
 
     fn is_reviewer(&self, p: &Person) -> bool {
-        is_codex(&p.login)
+        self.cfg.is_reviewer(&p.login)
     }
 
-    /// Each Codex review on a commit (clean when it holds no comments), and each commit a
-    /// bot's receipt names (clean) or its summary names (clean when it says no findings, or,
-    /// when it does not say, unless a Codex review with comments is on that commit). A
-    /// commit seen twice is one round, clean only if every sighting is.
+    /// Each of the reviewer's reviews on a commit (clean when it holds no comments), and each
+    /// commit its receipt names (clean) or its summary names (clean when it says no
+    /// findings, or, when it does not say, unless its review with comments is on that
+    /// commit). A commit seen twice is one round, clean only if every sighting is.
     fn rounds(&self, s: &PrSnapshot) -> Vec<ReviewRound> {
         let mut seen: Vec<ReviewRound> = Vec::new();
-        let codex_reviews: Vec<_> = s
+        let own_reviews: Vec<_> = s
             .reviews
             .items
             .iter()
             .filter(|r| self.is_reviewer(&r.reviewer))
             .collect();
         let findings_on = |sha: &str| {
-            codex_reviews.iter().any(|r| {
+            own_reviews.iter().any(|r| {
                 r.comments.is_none_or(|n| n > 0)
                     && r.head_sha.as_deref().is_some_and(|h| {
                         let h = h.to_ascii_lowercase();
@@ -132,9 +152,9 @@ impl ReviewService for Codex {
                     })
             })
         };
-        for r in &codex_reviews {
+        for r in &own_reviews {
             if let Some(sha) = r.head_sha.as_deref().filter(|h| !h.is_empty()) {
-                Self::add(
+                add_round(
                     &mut seen,
                     sha.to_ascii_lowercase(),
                     r.comments == Some(0),
@@ -143,12 +163,16 @@ impl ReviewService for Codex {
             }
         }
         for c in &s.conversation.comments {
-            if !c.author.as_ref().is_some_and(|a| a.bot) {
+            if !c
+                .author
+                .as_ref()
+                .is_some_and(|a| a.bot && self.is_reviewer(a))
+            {
                 continue;
             }
             for r in receipts(&c.body) {
                 let clean = !r.summary || r.findings.map_or_else(|| !findings_on(&r.sha), |f| !f);
-                Self::add(&mut seen, r.sha, clean, Some(c.created_at));
+                add_round(&mut seen, r.sha, clean, Some(c.created_at));
             }
         }
         seen.sort_by_key(|r| r.at);
@@ -156,11 +180,11 @@ impl ReviewService for Codex {
     }
 
     fn is_request(&self, body: &str) -> bool {
-        is_review_request(body)
+        self.cfg.is_request(body)
     }
 
     fn request_body(&self) -> String {
-        format!("@codex review\n\n{REQUEST_MARKER}")
+        format!("{}\n\n{REQUEST_MARKER}", self.cfg.message.trim())
     }
 
     fn is_cap_note(&self, body: &str) -> bool {
@@ -172,6 +196,54 @@ impl ReviewService for Codex {
             .as_ref()
             .filter(|a| self.is_reviewer(a))
             .and_then(|_| severity_badge(&c.body))
+    }
+
+    fn configured(&self, cfg: &ReviewerConfig) -> Option<Box<dyn ReviewService>> {
+        Some(Box::new(Reviewer { cfg: cfg.clone() }))
+    }
+}
+
+/// `Codex` is the default `Reviewer`.
+fn codex() -> &'static Reviewer {
+    static CODEX: std::sync::OnceLock<Reviewer> = std::sync::OnceLock::new();
+    CODEX.get_or_init(Reviewer::default)
+}
+
+impl ReviewService for Codex {
+    fn id(&self) -> &'static str {
+        codex().id()
+    }
+
+    fn name(&self) -> String {
+        codex().name()
+    }
+
+    fn is_reviewer(&self, p: &Person) -> bool {
+        codex().is_reviewer(p)
+    }
+
+    fn rounds(&self, s: &PrSnapshot) -> Vec<ReviewRound> {
+        codex().rounds(s)
+    }
+
+    fn is_request(&self, body: &str) -> bool {
+        codex().is_request(body)
+    }
+
+    fn request_body(&self) -> String {
+        codex().request_body()
+    }
+
+    fn is_cap_note(&self, body: &str) -> bool {
+        codex().is_cap_note(body)
+    }
+
+    fn finding(&self, c: &Comment) -> Option<Severity> {
+        codex().finding(c)
+    }
+
+    fn configured(&self, cfg: &ReviewerConfig) -> Option<Box<dyn ReviewService>> {
+        codex().configured(cfg)
     }
 }
 
@@ -387,7 +459,58 @@ pub(crate) mod tests {
         assert!(Codex.request_body().contains(REQUEST_MARKER));
         assert!(Codex.is_cap_note(&format!("Review cap reached\n\n{CAP_MARKER}")));
         assert!(!Codex.is_cap_note("Review cap reached"));
-        assert_eq!((Codex.id(), Codex.name()), ("codex", "Codex"));
+        assert_eq!(Codex.id(), "codex");
+        assert_eq!(Codex.name(), "Codex");
+    }
+
+    #[test]
+    fn a_configured_reviewer_counts_its_own_login_only() {
+        let rabbit = Codex
+            .configured(&ReviewerConfig {
+                message: "@coderabbitai review".into(),
+                login: "coderabbitai[bot]".into(),
+            })
+            .unwrap();
+        let bot = person("coderabbitai[bot]", true);
+        let mut s = snapshot("bbbbbbbb2");
+        s.reviews.items.push(review(
+            bot.clone(),
+            "aaaaaaaa1",
+            Some(2),
+            datetime!(2026-12-09 10:00 UTC),
+        ));
+        // Codex's review and receipt are not the configured reviewer's rounds.
+        s.reviews.items.push(review(
+            codex(),
+            "cccccccc3",
+            Some(0),
+            datetime!(2026-12-09 10:30 UTC),
+        ));
+        s.conversation.comments.push(comment(
+            "c1",
+            codex(),
+            "Codex Review: Didn't find any major issues.\n\nReviewed commit: `bbbbbbbb2`",
+            datetime!(2026-12-09 11:00 UTC),
+        ));
+        let rounds = rabbit.rounds(&s);
+        assert_eq!(rounds.len(), 1, "{rounds:?}");
+        assert_eq!(rounds[0].sha, "aaaaaaaa1");
+        assert!(rabbit.is_reviewer(&bot));
+        assert!(!rabbit.is_reviewer(&codex()));
+        assert_eq!(rabbit.name(), "coderabbitai");
+        // Its request words, Axle's marker, and the old words all ask.
+        assert!(rabbit.is_request("@coderabbitai review"));
+        assert!(rabbit.is_request(&format!("anything\n{REQUEST_MARKER}")));
+        assert!(rabbit.is_request("@codex review"));
+        let at = datetime!(2026-12-09 10:00 UTC);
+        let badge = "![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat) Fix it";
+        assert_eq!(
+            rabbit.finding(&comment("t1", bot, badge, at)),
+            Some(Severity::P1)
+        );
+        assert_eq!(rabbit.finding(&comment("t2", codex(), badge, at)), None);
+        // Codex by default.
+        assert_eq!(Codex.rounds(&s).len(), 2);
     }
 
     #[test]
