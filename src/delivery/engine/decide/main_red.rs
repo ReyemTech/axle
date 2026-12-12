@@ -95,10 +95,6 @@ pub fn decide(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
         }));
     }
     let m = held?;
-    if main.is_red() {
-        // Main is still red, but the PR now fails a check main passes: its own failure.
-        return None;
-    }
     let held_main = mark_str(m, MAIN_RED).unwrap_or_default();
     let held_names: Vec<&str> = m
         .detail
@@ -106,12 +102,31 @@ pub fn decide(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default();
-    // A failure the hold does not cover that main clearly does not have (the check passes
-    // on main's head) is the PR's own: it gets the usual note while main's other checks
-    // still run.
+    if main.is_red() {
+        // Main is still red, but the PR now fails a check main settled without failing:
+        // its own failure. A check main has not reported, or is still running, is no
+        // evidence either way, so the hold stays.
+        if all_failing.iter().any(|f| main.settled_ok(f)) {
+            return None;
+        }
+        return Some(Decision::satisfied(
+            RuleId::CI_NOTE,
+            format!(
+                "held: main is red ({} at {}); waiting for main's result on the PR's other \
+                 failing checks (held since {} at {})",
+                main.branch,
+                short(&main.sha),
+                mark_str(m, BRANCH).unwrap_or(&main.branch),
+                short(held_main),
+            ),
+        ));
+    }
+    // A failure the hold does not cover that main clearly does not have (the check settled
+    // without failing on main's head) is the PR's own: it gets the usual note while main's
+    // other checks still run.
     if all_failing
         .iter()
-        .any(|f| !held_names.contains(&f.as_str()) && main.state_of(f) == Some(CheckState::Passing))
+        .any(|f| !held_names.contains(&f.as_str()) && main.settled_ok(f))
     {
         return None;
     }
@@ -464,6 +479,21 @@ mod tests {
         // Main still red, but the PR now fails a check main passes: its own note.
         let s = pr(&["test", "lint"], Some(red_main()));
         assert_eq!(decide(&s, &marks), None);
+        // ... but not a check main has not reported or is still running: still held.
+        let s = pr(&["test", "e2e"], Some(red_main()));
+        let d = decide(&s, &marks).unwrap();
+        assert!(matches!(d, Decision::Satisfied { .. }), "{d:?}");
+        assert!(d.reason().starts_with("held: main is red"), "{d:?}");
+        let mut running = red_main();
+        running
+            .checks
+            .items
+            .push(check("e2e", CheckState::Pending, false));
+        let s = pr(&["test", "e2e"], Some(running));
+        assert!(matches!(
+            decide(&s, &marks),
+            Some(Decision::Satisfied { .. })
+        ));
     }
 
     #[test]

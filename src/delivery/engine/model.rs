@@ -410,13 +410,12 @@ impl MainView {
                 }))
     }
 
-    /// The state `name` has on main's head, if it reported.
-    pub fn state_of(&self, name: &str) -> Option<CheckState> {
+    /// Whether `name` reported on main's head and finished without failing.
+    pub fn settled_ok(&self, name: &str) -> bool {
         self.checks
             .items
             .iter()
-            .find(|c| c.name == name)
-            .map(|c| c.state)
+            .any(|c| c.name == name && settled_ok(c))
     }
 }
 
