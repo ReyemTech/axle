@@ -53,13 +53,31 @@ pub async fn main_red_hold_active(
     let marks = store.engine_marks(&key).await?;
     Ok(
         crate::delivery::engine::decide::main_red::held_on(&marks, head).is_some_and(|mark| {
-            let active = mark
-                .detail
-                .get("active")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(true);
+            let active = match mark.detail.get("active") {
+                None => true,
+                Some(serde_json::Value::Bool(active)) => *active,
+                Some(_) => false,
+            };
+            if !active {
+                return false;
+            }
+
+            if let Some(expires_at) = mark.detail.get("expires_at") {
+                return expires_at
+                    .as_str()
+                    .and_then(|expires_at| {
+                        OffsetDateTime::parse(
+                            expires_at,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|expires_at| now < expires_at);
+            }
+
+            // Legacy marks predate expires_at and rely on their six-hour creation-time bound.
             let age = now - mark.created_at;
-            active && age >= time::Duration::ZERO && age < MAIN_RED_HOLD
+            age >= time::Duration::ZERO && age < MAIN_RED_HOLD
         }),
     )
 }
