@@ -560,7 +560,7 @@ async fn activity_tabs_filters_and_empty_states() {
     assert_eq!(select_texts(&page, "h1"), ["Activity"]);
     assert_eq!(
         select_texts(&page, "nav[aria-label='Activity views'] a"),
-        ["For you", "All messages", "Finished tasks"]
+        ["For you", "All messages", "Finished tasks", "Events"]
     );
     assert_eq!(
         select_texts(&page, "nav.tabs a[aria-current=page]"),
