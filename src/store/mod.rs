@@ -272,7 +272,16 @@ pub trait Store: Send + Sync {
         project: Option<ProjectId>,
         payload: &serde_json::Value,
         now: OffsetDateTime,
-    ) -> StoreResult<()>;
+    ) -> StoreResult<i64>;
+    /// The greatest outbox sequence committed in this scope, or zero when empty.
+    async fn outbox_high_watermark(&self) -> StoreResult<i64>;
+    /// A consistent startup watermark and the recent committed sequences at that snapshot.
+    async fn outbox_start_cursor(&self, lookback: i64) -> StoreResult<OutboxCursor>;
+    /// This scope's outbox rows with `seq > after`, ascending and capped by `limit`.
+    async fn relay_outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>>;
+    /// A listener subscribed to this store's scoped event channel on PostgreSQL. SQLite has
+    /// no cross-process notification listener and returns `None`.
+    async fn outbox_listener(&self) -> StoreResult<Option<sqlx::postgres::PgListener>>;
     /// Deletes this scope's outbox rows created before `before`, at most `batch` per
     /// statement (each its own short write), until none is left; returns how many it deleted.
     async fn prune_outbox(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64>;
@@ -1147,6 +1156,17 @@ pub trait Store: Send + Sync {
     /// Reserves the session for one wake with a single guarded write; `false` when the
     /// session is not free (see `Reservation`) or another reserver won the race.
     async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool>;
+    /// Reserves a busy session for a steer until `until`. A single guarded write makes
+    /// concurrent API replicas agree on the outstanding steer.
+    async fn reserve_session_steer(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        live_since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool>;
+    /// Clears the outstanding steer after the session's bridge reports its result.
+    async fn clear_session_steer(&self, session: SessionId) -> StoreResult<bool>;
     /// Clears every reservation pointing at `task` and returns those sessions.
     async fn clear_task_reservations(&self, task: TaskId) -> StoreResult<Vec<SessionId>>;
     /// Clears `session`'s own reservation when it carries no task or carries `task`, with one

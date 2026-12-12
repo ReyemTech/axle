@@ -216,18 +216,55 @@ pub struct WakeService {
     /// Serializes routing by project; a task that spans projects acquires every participating
     /// project lock in ID order. The Store remains the guarded authority for reservations.
     routing: RoutingLocks,
-    /// Steer reservations: a busy session with an outstanding steer, until when. In memory
-    /// (single replica), checked and set under the session's project lock; at most one per
-    /// session.
-    steers: std::sync::Mutex<std::collections::HashMap<SessionId, OffsetDateTime>>,
     /// Signalled when a session reports its turn ended with deferred wakes still pending
     /// (only the settle held them): the ticker sends them once the settle has passed instead
     /// of at its next regular tick.
     settled: tokio::sync::Notify,
-    /// Per session whose turn signalled `settled`, when that turn ended, until a tick or
-    /// flush at or after its `SETTLED_FLUSH` has run: what `next_due` reports. One entry per
-    /// session, so a later session's deadline survives the earlier one's flush.
-    settled_at: std::sync::Mutex<std::collections::HashMap<SessionId, OffsetDateTime>>,
+    /// Reported turn endings whose deferred wakes still need a settled flush.
+    settled_turns: StdMutex<SettledTurns>,
+}
+
+#[derive(Default)]
+struct SettledTurns {
+    ended_at: HashMap<SessionId, OffsetDateTime>,
+    /// One timer for all overdue work, consumed by the next flush.
+    overdue: Option<OffsetDateTime>,
+}
+
+impl SettledTurns {
+    fn record(&mut self, session: SessionId, now: OffsetDateTime) -> bool {
+        if self.ended_at.get(&session) == Some(&now) {
+            return false;
+        }
+        self.ended_at.remove(&session);
+        // A replica without the ticker can forget individual overdue turns as
+        // requests arrive, while preserving their earliest deadline for next_due.
+        self.ended_at.retain(|_, at| {
+            let deadline = *at + SETTLED_FLUSH;
+            if deadline > now {
+                return true;
+            }
+            self.overdue = Some(self.overdue.map_or(deadline, |old| old.min(deadline)));
+            false
+        });
+        self.ended_at.insert(session, now);
+        true
+    }
+
+    fn flushed(&mut self, now: OffsetDateTime) {
+        self.ended_at.retain(|_, at| *at + SETTLED_FLUSH > now);
+        if self.overdue.is_some_and(|deadline| deadline <= now) {
+            self.overdue = None;
+        }
+    }
+
+    fn next_due(&self) -> Option<OffsetDateTime> {
+        self.ended_at
+            .values()
+            .map(|at| *at + SETTLED_FLUSH)
+            .chain(self.overdue)
+            .min()
+    }
 }
 
 #[derive(Default)]
@@ -261,6 +298,15 @@ impl RoutingLocks {
     }
 }
 
+async fn receive_event(
+    events: &mut Option<tokio::sync::broadcast::Receiver<Event>>,
+) -> Option<Result<Event, tokio::sync::broadcast::error::RecvError>> {
+    match events.as_mut() {
+        Some(events) => Some(events.recv().await),
+        None => std::future::pending().await,
+    }
+}
+
 impl WakeService {
     pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, cfg: &ServerConfig) -> Self {
         Self {
@@ -275,9 +321,8 @@ impl WakeService {
             events: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
             routing: RoutingLocks::default(),
-            steers: std::sync::Mutex::new(std::collections::HashMap::new()),
             settled: tokio::sync::Notify::new(),
-            settled_at: std::sync::Mutex::new(std::collections::HashMap::new()),
+            settled_turns: StdMutex::default(),
         }
     }
 
@@ -1349,28 +1394,32 @@ impl WakeService {
         {
             return Ok(None);
         }
+        if !self
+            .store
+            .reserve_session_steer(session, now, now - self.presence_stale, now + RESERVATION)
+            .await?
         {
-            let mut steers = self.steers.lock().expect("steer lock");
-            steers.retain(|_, until| *until > now);
-            if steers.contains_key(&session) {
-                return Ok(None);
-            }
-            steers.insert(session, now + RESERVATION);
+            return Ok(None);
         }
-        self.log(Attempt {
-            trigger,
-            task: Some(task.id),
-            session: Some(session),
-            from,
-            outcome: WakeOutcome::Sent,
-            detail: Some(if trigger == WakeTrigger::Restack {
-                restack_id.unwrap_or("restack").to_string()
-            } else {
-                "steer".into()
-            }),
-            at: now,
-        })
-        .await?;
+        if let Err(error) = self
+            .log(Attempt {
+                trigger,
+                task: Some(task.id),
+                session: Some(session),
+                from,
+                outcome: WakeOutcome::Sent,
+                detail: Some(if trigger == WakeTrigger::Restack {
+                    restack_id.unwrap_or("restack").to_string()
+                } else {
+                    "steer".into()
+                }),
+                at: now,
+            })
+            .await
+        {
+            let _ = self.store.clear_session_steer(session).await;
+            return Err(error);
+        }
         if trigger == WakeTrigger::Restack {
             self.publish_restack_wake(session, task, restack_id.unwrap_or("restack"))
                 .await?;
@@ -1627,34 +1676,31 @@ impl WakeService {
         if !steerable {
             return Ok(SteerResult::NotSteerable);
         }
-        {
-            let mut steers = self.steers.lock().expect("steer lock");
-            steers.retain(|_, until| *until > now);
-            if steers.contains_key(&session) {
-                return Ok(SteerResult::Reserved);
-            }
-        }
         if let Some(why) = self.session_cap(session, trigger, now).await? {
             return Ok(SteerResult::Capped(why));
         }
+        if !self
+            .store
+            .reserve_session_steer(session, now, now - self.presence_stale, now + RESERVATION)
+            .await?
         {
-            let mut steers = self.steers.lock().expect("steer lock");
-            steers.retain(|_, until| *until > now);
-            if steers.contains_key(&session) {
-                return Ok(SteerResult::Reserved);
-            }
-            steers.insert(session, now + RESERVATION);
+            return Ok(SteerResult::Reserved);
         }
-        self.log(Attempt {
-            trigger,
-            task: None,
-            session: Some(session),
-            from: None,
-            outcome: WakeOutcome::Sent,
-            detail: Some("steer".into()),
-            at: now,
-        })
-        .await?;
+        if let Err(error) = self
+            .log(Attempt {
+                trigger,
+                task: None,
+                session: Some(session),
+                from: None,
+                outcome: WakeOutcome::Sent,
+                detail: Some("steer".into()),
+                at: now,
+            })
+            .await
+        {
+            let _ = self.store.clear_session_steer(session).await;
+            return Err(error);
+        }
         self.store.drop_pending_wake(session, None).await?;
         self.request_wake(session, None, trigger, false).await;
         Ok(SteerResult::Sent)
@@ -1971,11 +2017,31 @@ impl WakeService {
                     && !self.store.pending_wakes(Some(session)).await?.is_empty()
                 {
                     // Its latest turn end is what counts: an earlier one was followed by a turn.
-                    self.settled_at
+                    self.settled_turns
                         .lock()
                         .expect("settled lock")
-                        .insert(session, now);
+                        .record(session, now);
                     self.settled.notify_one();
+                    let broadcast = if let Some(events) = &self.events {
+                        match events
+                            .publish(Event::WakeSettled {
+                                session,
+                                ended_at: now,
+                            })
+                            .await
+                        {
+                            Ok(()) => true,
+                            Err(e) => {
+                                eprintln!("axl: failed to publish settled wake event: {e}");
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if !broadcast {
+                        self.settled.notify_one();
+                    }
                 }
                 self.place_queued().await?;
             }
@@ -2047,10 +2113,10 @@ impl WakeService {
     /// Forgets the settled flushes whose time has come at `now`: the caller sends deferred
     /// wakes right after. Flushes still in the future stay.
     fn settled_flushed(&self, now: OffsetDateTime) {
-        self.settled_at
+        self.settled_turns
             .lock()
             .expect("settled lock")
-            .retain(|_, t| *t + SETTLED_FLUSH > now);
+            .flushed(now);
     }
 
     /// When `tick` next has timed work: the store's earliest timer (`Store::wake_due_at`: a
@@ -2063,13 +2129,7 @@ impl WakeService {
     /// sleep until `min(next_due, last_tick + TICK)`.
     pub async fn next_due(&self) -> StoreResult<Option<OffsetDateTime>> {
         let timer = self.store.wake_due_at(self.clock.now()).await?;
-        let flush = self
-            .settled_at
-            .lock()
-            .expect("settled lock")
-            .values()
-            .min()
-            .map(|t| *t + SETTLED_FLUSH);
+        let flush = self.settled_turns.lock().expect("settled lock").next_due();
         Ok(match (timer, flush) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -2125,67 +2185,115 @@ impl WakeService {
     /// at start) a task of its own prunes idle sessions, the wake log and the outbox, so a
     /// long first prune never delays a tick.
     pub fn spawn_ticker(self: Arc<Self>, shutdown: Shutdown) -> tokio::task::JoinHandle<()> {
-        {
-            let (this, shutdown) = (self.clone(), shutdown.clone());
-            tokio::spawn(async move {
-                let mut prune = tokio::time::interval(PRUNE_EVERY);
-                prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    tokio::select! {
-                        _ = prune.tick() => {
-                            match this.prune_sessions().await {
-                                Ok(p) if p == crate::store::SessionPrune::default() => {}
-                                Ok(p) => eprintln!(
-                                    "axl: hid {} and deleted {} idle empty session(s)",
-                                    p.hidden, p.purged
-                                ),
-                                Err(e) => eprintln!("axl: session prune failed: {e}"),
-                            }
-                            if this.log_retention.is_some() {
-                                match this.prune_log().await {
-                                    Ok(0) => {}
-                                    Ok(n) => eprintln!("axl: deleted {n} wake-log row(s) past retention"),
-                                    Err(e) => eprintln!("axl: wake-log prune failed: {e}"),
-                                }
-                            }
-                            if this.outbox_retention.is_some() {
-                                match this.prune_outbox().await {
-                                    Ok(0) => {}
-                                    Ok(n) => eprintln!("axl: deleted {n} outbox row(s) past retention"),
-                                    Err(e) => eprintln!("axl: outbox prune failed: {e}"),
-                                }
-                            }
-                        },
-                        () = shutdown.wait() => break,
+        tokio::spawn(self.clone().run_pruner(shutdown.clone()));
+        tokio::spawn(self.run_ticker(shutdown))
+    }
+
+    pub(crate) async fn run_pruner(self: Arc<Self>, shutdown: Shutdown) {
+        let mut prune = tokio::time::interval(PRUNE_EVERY);
+        prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = prune.tick() => {
+                    match self.prune_sessions().await {
+                        Ok(p) if p == crate::store::SessionPrune::default() => {}
+                        Ok(p) => eprintln!(
+                            "axl: hid {} and deleted {} idle empty session(s)",
+                            p.hidden, p.purged
+                        ),
+                        Err(e) => eprintln!("axl: session prune failed: {e}"),
                     }
-                }
-            });
-        }
-        tokio::spawn(async move {
-            let mut every = tokio::time::interval(TICK);
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = every.tick() => {
-                        if let Err(e) = self.tick().await {
-                            eprintln!("axl: wake tick failed: {e}");
+                    if self.log_retention.is_some() {
+                        match self.prune_log().await {
+                            Ok(0) => {}
+                            Ok(n) => eprintln!("axl: deleted {n} wake-log row(s) past retention"),
+                            Err(e) => eprintln!("axl: wake-log prune failed: {e}"),
                         }
                     }
-                    () = self.settled.notified() => {
+                    if self.outbox_retention.is_some() {
+                        match self.prune_outbox().await {
+                            Ok(0) => {}
+                            Ok(n) => eprintln!("axl: deleted {n} outbox row(s) past retention"),
+                            Err(e) => eprintln!("axl: outbox prune failed: {e}"),
+                        }
+                    }
+                }
+                () = shutdown.wait() => break,
+            }
+        }
+    }
+
+    pub(crate) async fn run_ticker(self: Arc<Self>, shutdown: Shutdown) {
+        let mut events = self.events.as_ref().map(EventBus::subscribe);
+        if self.settled_delay().is_some() {
+            self.settled.notify_one();
+        }
+        let mut every = tokio::time::interval(TICK);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = every.tick() => {
+                    if let Err(e) = self.tick().await {
+                        eprintln!("axl: wake tick failed: {e}");
+                    }
+                }
+                () = self.settled.notified() => {
+                    loop {
+                        let wait = self.settled_delay().unwrap_or(SETTLED_FLUSH);
                         tokio::select! {
-                            () = tokio::time::sleep(SETTLED_FLUSH) => {
+                            () = tokio::time::sleep(wait) => {
                                 self.settled_flushed(self.clock.now());
                                 if let Err(e) = self.fire_all_pending().await {
                                     eprintln!("axl: sending settled deferred wakes failed: {e}");
                                 }
+                                break;
                             }
-                            () = shutdown.wait() => break,
+                            event = receive_event(&mut events) => match event {
+                                Some(Ok(Event::WakeSettled { session, ended_at })) => {
+                                    self.note_settled(session, ended_at);
+                                }
+                                Some(Ok(_)) => {}
+                                Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped))) => {
+                                    eprintln!("axl: wake ticker missed {dropped} bus event(s)");
+                                }
+                                Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) | None => break,
+                            },
+                            () = shutdown.wait() => return,
                         }
                     }
-                    () = shutdown.wait() => break,
                 }
+                event = receive_event(&mut events) => match event {
+                    Some(Ok(Event::WakeSettled { session, ended_at })) => {
+                        self.note_settled(session, ended_at);
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped))) => {
+                        eprintln!("axl: wake ticker missed {dropped} bus event(s)");
+                    }
+                    Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) | None => return,
+                },
+                () = shutdown.wait() => break,
             }
-        })
+        }
+    }
+
+    fn note_settled(&self, session: SessionId, ended_at: OffsetDateTime) {
+        let recorded = self
+            .settled_turns
+            .lock()
+            .expect("settled lock")
+            .record(session, ended_at);
+        if recorded {
+            self.settled.notify_one();
+        }
+    }
+
+    fn settled_delay(&self) -> Option<std::time::Duration> {
+        self.settled_turns
+            .lock()
+            .expect("settled lock")
+            .next_due()
+            .map(|at| std::time::Duration::try_from(at - self.clock.now()).unwrap_or_default())
     }
 
     /// What a session's bridge reports about a wake. `Failed`, `Held` and `Refused` clear the
@@ -2209,8 +2317,6 @@ impl WakeService {
         let project = self.project_for_session(session).await?;
         let _routing = self.lock_projects([project]).await;
         let now = self.clock.now();
-        // The bridge answered: any outstanding steer for the session is settled.
-        self.steers.lock().expect("steer lock").remove(&session);
         if let Some(t) = task {
             let reserved = self
                 .store
@@ -2229,6 +2335,8 @@ impl WakeService {
                 return Ok(false);
             }
         }
+        // The bridge answered: clear the shared reservation only after validating the task.
+        self.store.clear_session_steer(session).await?;
         match outcome {
             WakeOutcome::Failed | WakeOutcome::Held | WakeOutcome::Refused => {
                 // The session's own reservation: task-less (`wake_owner`, `wake_agent`) or
@@ -3163,6 +3271,30 @@ mod tests {
     const P: &str = "github.com/acme/web";
     const FROM: &str = "human in github.com/acme/web";
     const ID: &str = "01a22ffd-ad27-743a-ab28-420819bc3bff";
+
+    #[test]
+    fn overdue_settles_keep_one_due_marker_until_a_ticker_can_run() {
+        let first = SessionId::new();
+        let second = SessionId::new();
+        let latest = SessionId::new();
+        let now = time::macros::datetime!(2026-01-01 0:00 UTC);
+        let mut turns = SettledTurns::default();
+        turns.record(first, now);
+        turns.record(second, now + Duration::seconds(1));
+
+        let recent = now + Duration::seconds(10);
+        turns.record(latest, recent);
+        assert_eq!(turns.ended_at.len(), 1);
+        assert_eq!(turns.next_due(), Some(now + SETTLED_FLUSH));
+
+        // The turn whose deadline was oldest starts a new settle before the old
+        // work is flushed. The overdue timer still covers the other old turn.
+        turns.record(first, recent + Duration::seconds(1));
+        assert_eq!(turns.next_due(), Some(now + SETTLED_FLUSH));
+
+        turns.flushed(recent);
+        assert_eq!(turns.next_due(), Some(recent + SETTLED_FLUSH));
+    }
 
     #[tokio::test]
     async fn routing_locks_serialize_overlapping_projects_only() {

@@ -666,7 +666,8 @@ async fn store_calls_per_route() {
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
     budget("activity", &activity, 24);
     budget("activity, all messages", &activity_all, 24);
-    budget("activity, finished", &finished, 21);
+    // The cross-replica event relay adds one outbox page read on each request.
+    budget("activity, finished", &finished, 22);
     budget("activity, boosted", &activity_boosted, 5);
     budget("activity finished, boosted", &finished_boosted, 2);
     budget("board", &board_page, 54);
@@ -678,7 +679,7 @@ async fn store_calls_per_route() {
     budget("project page", &project_page, 36);
     budget("project page, boosted", &project_boosted, 14);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s),
-    // the top bar, and the GitHub credentials section's one list of stored credentials.
+    // the top bar, and one `list_forge_credentials` read for the credentials section.
     budget("settings", &settings, 20);
     budget("settings, a project", &settings_project, 20);
     budget("settings, boosted", &settings_boosted, 2);

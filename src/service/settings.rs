@@ -75,7 +75,8 @@ pub fn spawn_cache_subscriber(
                 () = shutdown.wait() => break,
             };
             match next {
-                Ok(Event::SettingsChanged { .. }) | Err(RecvError::Lagged(_)) => {
+                Ok(Event::SettingsChanged { .. } | Event::Lagged { .. })
+                | Err(RecvError::Lagged(_)) => {
                     cache.clear_settings();
                 }
                 Ok(_) => {}

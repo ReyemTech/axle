@@ -14,12 +14,12 @@ use super::{
     AddProjectsRequest, AttemptQuery, CiWrite, CiWritten, ClaimAttempt, ClaimRequest, Claimable,
     Claimant, CompleteRequest, Completed, DeliveryHook, EditRequest, InFlight, InboxFilter,
     InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest,
-    Moved, NewEnrollment, NewToken, ParentInserted, PollOutcome, PrSnapshot, Priced, Pricer,
-    PriorityOutcome, PriorityRequest, ProjectsAdded, Recipient, RelateRequest, Related, RepriceRow,
-    RequestAdmission, RequestInsert, Reservation, ReviewMarkWrite, ReviewWrite, SignalInsert,
-    StageMove, StageMoved, StagesApplied, Store, StoreResult, StoredUsage, TaskFilter, TaskInsert,
-    TransitionRequest, Transitioned, UnblockRule, UsageBatch, UsageFilter, UsageGroup, UsageRow,
-    UsageWritten, WorkspaceWrite,
+    Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow, ParentInserted, PollOutcome,
+    PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectsAdded, Recipient,
+    RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert, Reservation,
+    ReviewMarkWrite, ReviewWrite, SignalInsert, StageMove, StageMoved, StagesApplied, Store,
+    StoreResult, StoredUsage, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
+    UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
 };
 use super::{AgentMatch, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
@@ -52,6 +52,7 @@ mod forge;
 mod github;
 mod handoffs;
 mod hosts;
+pub(crate) mod leader;
 mod limits;
 mod links;
 mod messages;
@@ -276,8 +277,24 @@ impl Store for PostgresStore {
         project: Option<ProjectId>,
         payload: &serde_json::Value,
         now: OffsetDateTime,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<i64> {
         PostgresStore::insert_outbox(self, kind, project, payload, now).await
+    }
+
+    async fn outbox_high_watermark(&self) -> StoreResult<i64> {
+        PostgresStore::outbox_high_watermark(self).await
+    }
+
+    async fn outbox_start_cursor(&self, lookback: i64) -> StoreResult<OutboxCursor> {
+        PostgresStore::outbox_start_cursor(self, lookback).await
+    }
+
+    async fn relay_outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
+        PostgresStore::relay_outbox_since(self, after, limit).await
+    }
+
+    async fn outbox_listener(&self) -> StoreResult<Option<sqlx::postgres::PgListener>> {
+        PostgresStore::outbox_listener(self).await
     }
 
     async fn prune_outbox(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
@@ -1092,6 +1109,20 @@ impl Store for PostgresStore {
 
     async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool> {
         PostgresStore::reserve_session(self, r).await
+    }
+
+    async fn reserve_session_steer(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        live_since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::reserve_session_steer(self, session, now, live_since, until).await
+    }
+
+    async fn clear_session_steer(&self, session: SessionId) -> StoreResult<bool> {
+        PostgresStore::clear_session_steer(self, session).await
     }
 
     async fn clear_session_reservation(

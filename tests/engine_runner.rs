@@ -397,6 +397,40 @@ async fn engine_reconciles_fast_without_webhooks() {
 }
 
 #[tokio::test]
+async fn bus_nudge_reaches_the_delivery_engine() {
+    let f = fx(&[("AXL_ENGINE_RECONCILE_SECS", "3600")], &["acme/web"]).await;
+    let engine = Arc::new(Engine::from_state(&f.state).unwrap());
+    let shutdown = axle::http::Shutdown::new();
+    let runner = tokio::spawn(engine.clone().run(shutdown.clone()));
+
+    f.state
+        .bus
+        .nudge_engine(&host_of(&f), &RepoRef::parse("other/repo").unwrap())
+        .await
+        .unwrap();
+
+    let key = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: host_of(&f),
+        path: "other/repo".into(),
+    }
+    .key(REPO_WORK);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if f.store.engine_work(&key).await.unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the bus nudge enqueues work on this engine replica");
+
+    shutdown.trigger();
+    runner.await.unwrap();
+}
+
+#[tokio::test]
 async fn engine_slows_once_webhooks_healthy() {
     use axle::store::{WebhookOutcome, WebhookRecord};
     let f = fx(&[("AXL_ENGINE_RECONCILE_SECS", "600")], &["acme/web"]).await;

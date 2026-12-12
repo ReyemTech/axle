@@ -118,7 +118,8 @@ impl Engine {
         .with_max_snapshot_age(max_snapshot_age(state.config.engine_reconcile));
         let projector = Projector::new(state.delivery.clone(), Arc::new(Codex))
             .with_forge(forge.clone())
-            .with_handle(handle.clone());
+            .with_handle(handle.clone())
+            .with_events(state.bus.clone());
         let observer = Observer::new(
             state.store.clone(),
             state.clock.clone(),
@@ -293,11 +294,20 @@ impl Engine {
     }
 
     /// A tick in its own task, so a panic is logged and the loop goes on.
-    async fn guarded_tick(self: &Arc<Self>, reconcile: bool) {
+    async fn guarded_tick(self: &Arc<Self>, reconcile: bool, shutdown: &Shutdown) {
         let me = self.clone();
-        match tokio::spawn(async move { me.tick_once(reconcile).await }).await {
-            Err(e) if e.is_panic() => (self.log)("engine: tick panicked; continuing".into()),
-            _ => {}
+        let mut tick = tokio::task::JoinSet::new();
+        tick.spawn(async move { me.tick_once(reconcile).await });
+        tokio::select! {
+            result = tick.join_next() => {
+                if result.is_some_and(|r| r.is_err_and(|e| e.is_panic())) {
+                    (self.log)("engine: tick panicked; continuing".into());
+                }
+            }
+            () = shutdown.wait() => {
+                tick.abort_all();
+                while tick.join_next().await.is_some() {}
+            }
         }
     }
 
@@ -305,15 +315,26 @@ impl Engine {
     /// or when queued work becomes due (`next_wake_in`). The prune runs at start and hourly
     /// in its own task.
     pub async fn run(self: Arc<Self>, shutdown: Shutdown) {
+        let mut events = self.bus.subscribe();
         let pruner = self.clone();
         let prune_stop = shutdown.clone();
-        tokio::spawn(async move {
+        let mut pruner_task = tokio::task::JoinSet::new();
+        pruner_task.spawn(async move {
             loop {
                 let me = pruner.clone();
-                match tokio::spawn(async move { me.prune_once().await }).await {
-                    Ok(Err(e)) => (pruner.log)(format!("engine: prune: {e}")),
-                    Err(e) if e.is_panic() => (pruner.log)("engine: prune panicked".into()),
-                    _ => {}
+                let mut prune = tokio::task::JoinSet::new();
+                prune.spawn(async move { me.prune_once().await });
+                tokio::select! {
+                    result = prune.join_next() => match result {
+                        Some(Ok(Err(e))) => (pruner.log)(format!("engine: prune: {e}")),
+                        Some(Err(e)) if e.is_panic() => (pruner.log)("engine: prune panicked".into()),
+                        _ => {}
+                    },
+                    () = prune_stop.wait() => {
+                        prune.abort_all();
+                        while prune.join_next().await.is_some() {}
+                        return;
+                    }
                 }
                 tokio::select! {
                     () = tokio::time::sleep(PRUNE_EVERY) => {}
@@ -339,16 +360,40 @@ impl Engine {
                     self.clock.now() + time::Duration::try_from(every).unwrap_or_default(),
                 );
             }
-            self.guarded_tick(reconcile).await;
+            self.guarded_tick(reconcile, &shutdown).await;
+            if shutdown.is_triggered() {
+                pruner_task.abort_all();
+                while pruner_task.join_next().await.is_some() {}
+                return;
+            }
             let now = tokio::time::Instant::now();
             let wake = now
                 + self
                     .next_wake_in(next_reconcile.saturating_duration_since(now))
                     .await;
-            tokio::select! {
-                () = tokio::time::sleep_until(wake) => {}
-                () = self.handle.nudged() => {}
-                () = shutdown.wait() => return,
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep_until(wake) => break,
+                    () = self.handle.nudged() => break,
+                    event = events.recv() => match event {
+                        Ok(crate::events::Event::EngineNudge { .. }) => break,
+                        Ok(_) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped)) => {
+                            (self.log)(format!("engine: missed {dropped} bus event(s)"));
+                            break;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            pruner_task.abort_all();
+                            while pruner_task.join_next().await.is_some() {}
+                            return;
+                        },
+                    },
+                    () = shutdown.wait() => {
+                        pruner_task.abort_all();
+                        while pruner_task.join_next().await.is_some() {}
+                        return;
+                    },
+                }
             }
         }
     }

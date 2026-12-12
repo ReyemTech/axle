@@ -1,16 +1,21 @@
-//! In-process event bus (spec §10). The MVP runs one replica, so events go out over a
-//! `tokio::sync::broadcast` channel; each is first written to the `outbox` table so a
-//! Postgres LISTEN/NOTIFY relay can be added later for several replicas.
+//! Event bus (spec §10). Events go out over a local `tokio::sync::broadcast` channel and are
+//! first written to the scoped `outbox` table. PostgreSQL LISTEN/NOTIFY relays committed rows
+//! to other replicas; SQLite uses the same outbox with polling.
 //!
 //! Services publish after their transaction commits. Events are wake-up hints: a subscriber
 //! that lags or misses one still finds everything durable through its inbox and the tasks.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::clock::Clock;
+use crate::delivery::engine::model::{ForgeKind, ForgeRepo};
+use crate::delivery::engine::queue::enqueue_nudge;
+use crate::delivery::links::RepoRef;
 use crate::domain::{
     Address, AgentId, EnrollmentId, EnrollmentStatus, HandoffId, HandoffState, MessageId,
     PaneDriver, ProjectId, RequestState, SessionId, TaskEventKind, TaskId, TaskStatus, WakeOutcome,
@@ -21,6 +26,10 @@ use crate::store::{Store, StoreResult};
 
 /// Events buffered per subscriber before it starts lagging.
 const CAPACITY: usize = 1024;
+const RELAY_POLL: Duration = Duration::from_millis(1500);
+const RELAY_LOOKBACK: i64 = 256;
+const RELAY_BATCH: u32 = 512;
+const OUTBOX_ORIGIN: &str = "_axl_origin";
 
 /// The additional recipients of a task change outside its home project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,9 +151,24 @@ pub enum Event {
     },
     /// The human set or reset a setting. Each process clears its settings cache on it (see
     /// `service::settings::spawn_cache_subscriber`); no page or agent stream gets it.
-    /// `scope` is the settings scope as stored: `user` or a project id. Last of the
-    /// variants, so the untagged payload `{scope, key}` never shadows an older one.
+    /// `scope` is the settings scope as stored: `user` or a project id. The untagged
+    /// payload `{scope, key}` never shadows an older variant because its fields are unique.
     SettingsChanged { scope: String, key: String },
+    /// The worker's latest ambiguous PR matches, shared with API replicas for task pages.
+    EngineCandidates {
+        repo: String,
+        candidates: crate::delivery::engine::handle::Candidates,
+        refresh: Vec<TaskId>,
+    },
+    /// A worker-local GitHub engine should re-read this repository immediately.
+    EngineNudge { repo: String },
+    /// A session reported that its turn ended while deferred wakes were waiting.
+    WakeSettled {
+        session: SessionId,
+        ended_at: time::OffsetDateTime,
+    },
+    /// Synthetic reconnect signal; this event is never persisted to the outbox.
+    Lagged { dropped: u64 },
 }
 
 impl Event {
@@ -226,6 +250,10 @@ impl Event {
             Event::ResetRequested { .. } => "ResetRequested",
             Event::EngineActivity { .. } => "EngineActivity",
             Event::SettingsChanged { .. } => "SettingsChanged",
+            Event::EngineNudge { .. } => "EngineNudge",
+            Event::EngineCandidates { .. } => "EngineCandidates",
+            Event::WakeSettled { .. } => "WakeSettled",
+            Event::Lagged { .. } => "Lagged",
         }
     }
 
@@ -258,7 +286,11 @@ impl Event {
             | Event::WakeResult { .. }
             | Event::ResetRequested { .. }
             | Event::EngineActivity { .. }
-            | Event::DeliveryHealthChanged { .. } => None,
+            | Event::DeliveryHealthChanged { .. }
+            | Event::EngineNudge { .. }
+            | Event::EngineCandidates { .. }
+            | Event::WakeSettled { .. }
+            | Event::Lagged { .. } => None,
         }
     }
 }
@@ -268,12 +300,16 @@ pub struct EventBus {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     tx: broadcast::Sender<Event>,
-    /// How many events this process has published: a reader that noted it before reading
-    /// knows its read is current while it is unchanged (`published`).
+    /// How many events this process has published or relayed from another replica: a
+    /// reader that noted it before reading knows its read is current while it is unchanged
+    /// (`published`).
     published: Arc<std::sync::atomic::AtomicU64>,
     /// Publishes under way: counted before the event's time is read, until it is broadcast
     /// (or failed). See [`EventBus::settled`].
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    local_tx: broadcast::Sender<Event>,
+    origin: uuid::Uuid,
+    relay_ready: watch::Receiver<bool>,
 }
 
 /// Counts one publish as under way until dropped.
@@ -288,36 +324,90 @@ impl Drop for InFlight {
 impl EventBus {
     pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>) -> Self {
         let (tx, _) = broadcast::channel(CAPACITY);
+        let (local_tx, _) = broadcast::channel(CAPACITY);
+        let (ready_tx, relay_ready) = watch::channel(false);
+        let origin = uuid::Uuid::now_v7();
+        let published: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(relay_outbox(
+                store.clone(),
+                tx.downgrade(),
+                origin,
+                ready_tx,
+                published.clone(),
+            ));
+        } else {
+            ready_tx.send_replace(true);
+        }
         Self {
             store,
             clock,
             tx,
-            published: Arc::default(),
+            published,
             in_flight: Arc::default(),
+            local_tx,
+            origin,
+            relay_ready,
         }
     }
 
-    /// How many events have been published so far. Counted after the outbox write (the
-    /// change has committed) and before subscribers hear of it, so a value read before a
-    /// read of the store that is still the same afterwards means no event came in between.
+    /// How many events have been published or relayed so far. Counted after the outbox
+    /// write (the change has committed) and before subscribers hear of it, so a value read
+    /// before a read of the store that is still the same afterwards means no event came in
+    /// between.
     pub fn published(&self) -> u64 {
         self.published.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Wait until the relay has taken its initial scoped cursor, so events published after
+    /// startup cannot be mistaken for the outbox's pre-existing backlog.
+    pub async fn wait_relay_ready(&self) {
+        let mut ready = self.relay_ready.clone();
+        while !*ready.borrow() && ready.changed().await.is_ok() {}
+    }
+
     /// Writes the outbox row, then broadcasts to current subscribers (having none is fine).
     pub async fn publish(&self, event: Event) -> StoreResult<()> {
+        self.wait_relay_ready().await;
+        if matches!(event, Event::Lagged { .. }) {
+            return Err(crate::store::StoreError::Unsupported(
+                "synthetic lag signals cannot be persisted",
+            ));
+        }
         // Counted before the time is read and until the broadcast: a time read while none
         // is under way is later than every outbox row not yet broadcast (`settled`).
         self.in_flight
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _in_flight = InFlight(self.in_flight.clone());
-        let payload = serde_json::to_value(&event).expect("events serialise");
+        let mut payload = serde_json::to_value(&event).expect("events serialise");
+        payload
+            .as_object_mut()
+            .expect("event payloads are objects")
+            .insert(OUTBOX_ORIGIN.into(), self.origin.to_string().into());
         self.store
             .insert_outbox(event.name(), event.project_id(), &payload, self.clock.now())
             .await?;
         self.published
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _ = self.tx.send(event);
+        let _ = self.tx.send(event.clone());
+        let _ = self.local_tx.send(event);
+        Ok(())
+    }
+
+    /// Persist a request for the elected delivery engine to re-read one repository.
+    pub async fn nudge_engine(&self, host: &str, repo: &RepoRef) -> StoreResult<()> {
+        // Queue the actual work before broadcasting a hint. That keeps Recheck durable even
+        // when the elected engine is starting or temporarily disconnected from this bus.
+        let target = ForgeRepo {
+            forge: ForgeKind::Github,
+            host: host.to_string(),
+            path: repo.to_string(),
+        };
+        enqueue_nudge(&*self.store, &target, self.clock.now()).await?;
+        self.emit(Event::EngineNudge {
+            repo: repo.to_string(),
+        })
+        .await;
         Ok(())
     }
 
@@ -340,6 +430,142 @@ impl EventBus {
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.tx.subscribe()
     }
+
+    /// Events written by this replica only. Side-effect subscribers such as handoff must
+    /// use this channel so a relayed event does not repeat the originating action elsewhere.
+    pub fn subscribe_local(&self) -> broadcast::Receiver<Event> {
+        self.local_tx.subscribe()
+    }
+}
+
+async fn relay_outbox(
+    store: Arc<dyn Store>,
+    tx: broadcast::WeakSender<Event>,
+    origin: uuid::Uuid,
+    ready: watch::Sender<bool>,
+    published: Arc<std::sync::atomic::AtomicU64>,
+) {
+    let mut cursor = None;
+    let mut seen = HashSet::new();
+    let mut connected_once = false;
+    let mut announce_lag = false;
+    let origin = origin.to_string();
+
+    loop {
+        if tx.upgrade().is_none() {
+            return;
+        }
+
+        // Take the startup watermark before LISTEN. The immediate outbox poll below then
+        // catches rows committed between this snapshot and the listener subscription.
+        if cursor.is_none() {
+            match store.outbox_start_cursor(RELAY_LOOKBACK).await {
+                Ok(start) => {
+                    cursor = Some(start.high_watermark);
+                    seen.extend(start.recent);
+                    ready.send_replace(true);
+                }
+                Err(error) => {
+                    eprintln!("axl: event cursor read failed: {error}");
+                    tokio::time::sleep(RELAY_POLL).await;
+                    continue;
+                }
+            }
+        }
+
+        let mut listener = match store.outbox_listener().await {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!("axl: event listener connect failed: {error}");
+                announce_lag |= connected_once;
+                None
+            }
+        };
+
+        connected_once |= listener.is_some();
+        if announce_lag && listener.is_some() {
+            if let Some(sender) = tx.upgrade() {
+                published.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = sender.send(Event::Lagged { dropped: 0 });
+            }
+            announce_lag = false;
+        }
+
+        let mut poll = tokio::time::interval(RELAY_POLL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first interval tick is immediate; the outbox is also checked after LISTEN is
+        // established, closing the race between the high-watermark read and subscription.
+        loop {
+            let disconnected = tokio::select! {
+                _ = poll.tick() => false,
+                result = async {
+                    match listener.as_mut() {
+                        Some(listener) => listener.recv().await.map(|_| ()),
+                        None => std::future::pending().await,
+                    }
+                }, if listener.is_some() => result.is_err(),
+            };
+            if disconnected {
+                eprintln!("axl: event listener disconnected; reconnecting");
+                announce_lag = connected_once;
+                break;
+            }
+            if let Err(error) =
+                poll_outbox(&*store, &tx, &origin, &published, &mut cursor, &mut seen).await
+            {
+                eprintln!("axl: event outbox poll failed: {error}");
+            }
+            if tx.upgrade().is_none() {
+                return;
+            }
+            if listener.is_none() {
+                // Keep polling SQLite and provide a paced retry when Postgres LISTEN is
+                // temporarily unavailable. The interval's first tick is immediate, so
+                // delay here before the outer loop tries to reconnect.
+                tokio::time::sleep(RELAY_POLL).await;
+                break;
+            }
+        }
+    }
+}
+
+async fn poll_outbox(
+    store: &dyn Store,
+    tx: &broadcast::WeakSender<Event>,
+    origin: &str,
+    published: &std::sync::atomic::AtomicU64,
+    cursor: &mut Option<i64>,
+    seen: &mut HashSet<i64>,
+) -> StoreResult<()> {
+    let high = cursor.unwrap_or(0);
+    let after = high.saturating_sub(RELAY_LOOKBACK);
+    for row in store.relay_outbox_since(after, RELAY_BATCH).await? {
+        *cursor = Some(cursor.unwrap_or(0).max(row.seq));
+        if !seen.insert(row.seq) {
+            continue;
+        }
+        let row_origin = row
+            .payload
+            .get(OUTBOX_ORIGIN)
+            .and_then(serde_json::Value::as_str);
+        if row_origin == Some(origin) {
+            continue;
+        }
+        match Event::from_outbox(&row.kind, row.payload) {
+            Ok(event) => {
+                if let Some(sender) = tx.upgrade() {
+                    published.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = sender.send(event);
+                } else {
+                    return Ok(());
+                }
+            }
+            Err(error) => eprintln!("axl: skipped malformed outbox event {}: {error}", row.seq),
+        }
+    }
+    let min_seen = cursor.unwrap_or(0).saturating_sub(RELAY_LOOKBACK);
+    seen.retain(|seq| *seq >= min_seen);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -510,6 +736,13 @@ mod tests {
                 id: "reset-1".into(),
             },
             Event::settings_changed(SettingScope::User, "work.autonomy"),
+            Event::EngineNudge {
+                repo: "acme/service".into(),
+            },
+            Event::WakeSettled {
+                session,
+                ended_at: time::macros::datetime!(2026-12-10 12:00 UTC),
+            },
         ];
 
         for event in events {

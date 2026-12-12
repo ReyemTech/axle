@@ -1,5 +1,7 @@
 //! `/v1` HTTP API, bearer auth, SSE events and health probes, against in-memory SQLite.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1147,6 +1149,97 @@ async fn events_stream_delivers_message() {
         .expect("an event within 1 s");
     assert_eq!(name, "MessageCreated");
     assert_eq!(data["to"], json!({"kind": "agent", "id": agent}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_wait_for_relay_startup_before_subscribing() {
+    use axle::events::Event;
+    use axle::service::auth::AuthService;
+    use axle::service::identity::{IdentityInput, IdentityService};
+    use axle::store::Store;
+    use common::pausing_store::PausingStore;
+
+    let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .min_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connect_with(opts.foreign_keys(true))
+        .await
+        .unwrap();
+    let raw_store: Arc<dyn Store> = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
+    let clock = Arc::new(TestClock::new(datetime!(2026-11-27 9:00 UTC)));
+    let token_service = AuthService::new(raw_store.clone(), clock.clone());
+    let (token_id, token) = token_service.create("test").await.unwrap();
+    let session = SessionId::new();
+    IdentityService::resolve(
+        &*raw_store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/relay-startup".into()),
+            folder: None,
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session,
+            token: token_id,
+        },
+    )
+    .await
+    .unwrap();
+
+    let pausing = PausingStore::new(raw_store);
+    let mut startup_cursor = pausing.pause_at("outbox_start_cursor");
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        _ => None,
+    })
+    .unwrap();
+    let state = AppState::new(pausing, clock, config);
+    startup_cursor.reached().await;
+
+    let request = Request::get(format!("/v1/events?session={session}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let mut pending = tokio::spawn(router(state.clone()).oneshot(request));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut pending)
+            .await
+            .is_err(),
+        "SSE setup remains pending until the relay has a startup cursor"
+    );
+
+    startup_cursor.resume();
+    let response = tokio::time::timeout(Duration::from_secs(1), pending)
+        .await
+        .expect("request resumes when the startup cursor is captured")
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response
+        .into_body()
+        .into_data_stream()
+        .map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap());
+
+    state
+        .bus
+        .publish(Event::WakeRequested {
+            session,
+            task: None,
+            trigger: WakeTrigger::HumanPost,
+            text: "after relay startup".into(),
+            steer_ok: true,
+            id: None,
+        })
+        .await
+        .unwrap();
+    let (name, data) = next_event(&mut stream, Duration::from_secs(1))
+        .await
+        .expect("subscriber receives a wake after relay startup");
+    assert_eq!(name, "WakeRequested");
+    assert_eq!(data["session"], json!(session));
 }
 
 #[tokio::test]

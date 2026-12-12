@@ -336,18 +336,15 @@ async fn apply_in_scope(
                         break 'decide (WebhookOutcome::Ignored, 0);
                     }
                 }
-                let listening = t.engine_handle.as_ref().is_some_and(|e| e.running());
-                if !listening {
-                    // The engine is off: verified and counted, nothing queued.
-                    break 'decide (WebhookOutcome::Accepted, 0);
-                }
                 let r = enqueue_hints(&*t.store, repo, hints, now).await?;
                 if !r.tracked {
                     break 'decide (WebhookOutcome::Ignored, 0);
                 }
-                if let Some(e) = &t.engine_handle {
-                    e.wake();
-                }
+                t.bus
+                    .emit(crate::events::Event::EngineNudge {
+                        repo: repo.path.clone(),
+                    })
+                    .await;
                 (WebhookOutcome::Accepted, r.enqueued)
             }
         }

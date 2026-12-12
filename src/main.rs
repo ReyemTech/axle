@@ -967,8 +967,6 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
     }
     let state = state.adopt_stored_credentials().await;
     start_github_credentials(&state).await;
-    state.wake.clone().spawn_ticker(state.shutdown.clone());
-    state.handoff.clone().spawn_ticker(state.shutdown.clone());
     state
         .handoff
         .clone()
@@ -978,8 +976,6 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
         &state.bus,
         state.shutdown.clone(),
     );
-    state.autonomy.clone().spawn_ticker(state.shutdown.clone());
-    start_delivery_engine(&state);
     start_forge_webhooks(&state).await;
     let metrics = match state.config.metrics_bind {
         Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
@@ -1003,7 +999,14 @@ async fn serve(bind: Option<SocketAddr>, trusted_header: Option<String>) -> CliR
             None
         }
     };
-    axle::http::serve(listener, state, stop_signal()).await?;
+    let leader = state.spawn_leader_tasks();
+    let shutdown = state.shutdown.clone();
+    let result = axle::http::serve(listener, state, stop_signal()).await;
+    shutdown.trigger();
+    if let Err(e) = leader.await {
+        eprintln!("axl: background leader task: {e}");
+    }
+    result?;
     if let Some(metrics) = metrics {
         // `serve` fired the shutdown, so the metrics listener is stopping too.
         match tokio::time::timeout(axle::http::SHUTDOWN_DRAIN, metrics).await {
@@ -1151,32 +1154,6 @@ async fn start_forge_webhooks(state: &AppState) {
         state.config.engine_log_retention_days,
         state.shutdown.clone(),
     ));
-}
-
-/// Starts the delivery engine when a GitHub credential exists (a token or an App); without
-/// one the GitHub source is off and the UI says so wherever a project with stages would use
-/// it. Names the variables earlier releases read and this one ignores.
-fn start_delivery_engine(state: &AppState) {
-    use axle::delivery::engine::runner::Engine;
-    for name in &state.config.retired_env {
-        eprintln!(
-            "axl: warning: {name} is set but no longer read: the delivery engine runs whenever \
-             a GitHub credential is configured (see docs/delivery.md)"
-        );
-    }
-    let Some(engine) = Engine::from_state(state) else {
-        eprintln!("axl: delivery engine: off (no GitHub credential)");
-        return;
-    };
-    let fallback = state.config.engine_reconcile.min(state.config.github.poll);
-    eprintln!(
-        "axl: delivery engine: on, {} (reconcile every {}s while webhooks are healthy, else \
-         every {}s)",
-        state.config.github.api_url,
-        state.config.engine_reconcile.as_secs(),
-        fallback.as_secs()
-    );
-    tokio::spawn(Arc::new(engine).run(state.shutdown.clone()));
 }
 
 /// Resolves on SIGINT (Ctrl-C) or, on Unix, SIGTERM (what Kubernetes sends).

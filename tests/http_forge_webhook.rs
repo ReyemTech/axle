@@ -15,6 +15,7 @@ use axle::delivery::engine::model::{ForgeKind, ForgeRepo};
 use axle::delivery::github::resolver::Binding;
 use axle::delivery::seal::SecretKey;
 use axle::domain::{DeliveryStage, Project, ScopeId, SessionId};
+use axle::events::Event;
 use axle::http::forge::ForgeScopes;
 use axle::http::{AppState, router};
 use axle::service::identity::{IdentityInput, IdentityService};
@@ -393,14 +394,14 @@ async fn pr_event_enqueues_the_pr() {
 }
 
 #[tokio::test]
-async fn engine_off_accepts_without_enqueue() {
+async fn engine_off_still_queues_webhook_work_for_the_worker() {
     let env = app_env();
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let a = app_on(GithubStub::start().await, &env, "acme/web").await;
     a.auto();
     let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
-    assert_eq!(r.body, json!({ "outcome": "accepted", "enqueued": 0 }));
-    assert!(!a.queued(7).await);
+    assert_eq!(r.body, json!({ "outcome": "accepted", "enqueued": 1 }));
+    assert!(a.queued(7).await);
 }
 
 #[tokio::test]
@@ -611,16 +612,24 @@ async fn hook_secret_feeds_its_project_only() {
 }
 
 #[tokio::test]
-async fn accepted_delivery_wakes_only_the_engine() {
+async fn accepted_delivery_emits_engine_nudge_without_rechecking_the_repo() {
     let a = app().await;
     a.auto();
     let engine = a.state.engine_handle.clone().unwrap();
-    send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
-    tokio::time::timeout(std::time::Duration::from_secs(1), engine.nudged())
+    let mut events = a.state.bus.subscribe();
+    let response = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
+    assert_eq!(response.status, StatusCode::ACCEPTED);
+    assert_eq!(response.body["outcome"], "accepted");
+    let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
         .await
-        .expect("engine woken");
-    // The webhook wakes the engine through the store and `wake`, not `nudge` (which would
-    // record a repo for a whole-repo read).
+        .expect("engine nudge emitted")
+        .expect("event bus open");
+    assert!(
+        matches!(&event, Event::EngineNudge { repo } if repo == "acme/web"),
+        "{event:?}"
+    );
+    // The webhook queues targeted PR work and emits a cross-replica hint; it does not
+    // record a whole-repo read through the process-local nudge handle.
     assert!(engine.take_nudges().is_empty());
 }
 

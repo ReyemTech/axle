@@ -340,12 +340,37 @@ impl Store for MeteredStore {
         project: Option<ProjectId>,
         payload: &serde_json::Value,
         now: OffsetDateTime,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<i64> {
         self.timed(
             "insert_outbox",
             self.inner.insert_outbox(kind, project, payload, now),
         )
         .await
+    }
+
+    async fn outbox_high_watermark(&self) -> StoreResult<i64> {
+        self.timed("outbox_high_watermark", self.inner.outbox_high_watermark())
+            .await
+    }
+
+    async fn outbox_start_cursor(&self, lookback: i64) -> StoreResult<OutboxCursor> {
+        self.timed(
+            "outbox_start_cursor",
+            self.inner.outbox_start_cursor(lookback),
+        )
+        .await
+    }
+
+    async fn relay_outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
+        self.timed(
+            "relay_outbox_since",
+            self.inner.relay_outbox_since(after, limit),
+        )
+        .await
+    }
+
+    async fn outbox_listener(&self) -> StoreResult<Option<sqlx::postgres::PgListener>> {
+        self.inner.outbox_listener().await
     }
 
     async fn prune_outbox(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
@@ -954,6 +979,29 @@ impl Store for MeteredStore {
     async fn reserve_session(&self, r: &Reservation) -> StoreResult<bool> {
         self.timed("reserve_session", self.inner.reserve_session(r))
             .await
+    }
+
+    async fn reserve_session_steer(
+        &self,
+        session: SessionId,
+        now: OffsetDateTime,
+        live_since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "reserve_session_steer",
+            self.inner
+                .reserve_session_steer(session, now, live_since, until),
+        )
+        .await
+    }
+
+    async fn clear_session_steer(&self, session: SessionId) -> StoreResult<bool> {
+        self.timed(
+            "clear_session_steer",
+            self.inner.clear_session_steer(session),
+        )
+        .await
     }
 
     async fn clear_task_reservations(&self, task: TaskId) -> StoreResult<Vec<SessionId>> {
