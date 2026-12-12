@@ -18,7 +18,8 @@ impl SqliteStore {
         until: OffsetDateTime,
     ) -> StoreResult<bool> {
         let in_scope = self.db.scope();
-        Ok(sqlx::query(
+        let mut tx = self.db.write().await?;
+        let reserved = sqlx::query(
             "UPDATE sessions SET steer_until = ?3
               WHERE scope_id = ?1 AND id = ?2
                 AND turn_state = 'busy' AND wake_channel IN (?4, ?5)
@@ -32,24 +33,29 @@ impl SqliteStore {
         .bind(WakeChannel::OpencodeApi.as_str())
         .bind(ts::enc(live_since))
         .bind(ts::enc(now))
-        .execute(&mut *self.db.write().await?)
+        .execute(&mut *tx)
         .await?
         .rows_affected()
-            == 1)
+            == 1;
+        tx.commit().await?;
+        Ok(reserved)
     }
 
     pub(super) async fn clear_session_steer(&self, session: SessionId) -> StoreResult<bool> {
         let in_scope = self.db.scope();
-        Ok(sqlx::query(
+        let mut tx = self.db.write().await?;
+        let cleared = sqlx::query(
             "UPDATE sessions SET steer_until = NULL
               WHERE scope_id = ?1 AND id = ?2 AND steer_until IS NOT NULL",
         )
         .bind(in_scope)
         .bind(session.to_string())
-        .execute(&mut *self.db.write().await?)
+        .execute(&mut *tx)
         .await?
         .rows_affected()
-            == 1)
+            == 1;
+        tx.commit().await?;
+        Ok(cleared)
     }
 
     pub(super) async fn report_turn_at(

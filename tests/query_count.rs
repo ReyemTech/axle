@@ -666,7 +666,8 @@ async fn store_calls_per_route() {
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
     budget("activity", &activity, 24);
     budget("activity, all messages", &activity_all, 24);
-    budget("activity, finished", &finished, 21);
+    // The cross-replica event relay adds one outbox page read on each request.
+    budget("activity, finished", &finished, 22);
     budget("activity, boosted", &activity_boosted, 5);
     budget("activity finished, boosted", &finished_boosted, 2);
     budget("board", &board_page, 54);

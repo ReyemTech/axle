@@ -18,7 +18,8 @@ impl PostgresStore {
         live_since: OffsetDateTime,
         until: OffsetDateTime,
     ) -> StoreResult<bool> {
-        Ok(sqlx::query(
+        let mut tx = self.db.write().await?;
+        let reserved = sqlx::query(
             "UPDATE sessions SET steer_until = $3
               WHERE id = $1 AND turn_state = 'busy' AND wake_channel IN ($4, $5)
                 AND last_heartbeat_at >= $6
@@ -30,21 +31,26 @@ impl PostgresStore {
         .bind(WakeChannel::CodexAppServer.as_str())
         .bind(WakeChannel::OpencodeApi.as_str())
         .bind(live_since)
-        .execute(&mut *self.db.write().await?)
+        .execute(&mut *tx)
         .await?
         .rows_affected()
-            == 1)
+            == 1;
+        tx.commit().await?;
+        Ok(reserved)
     }
 
     pub(super) async fn clear_session_steer(&self, session: SessionId) -> StoreResult<bool> {
-        Ok(sqlx::query(
+        let mut tx = self.db.write().await?;
+        let cleared = sqlx::query(
             "UPDATE sessions SET steer_until = NULL WHERE id = $1 AND steer_until IS NOT NULL",
         )
         .bind(session.as_uuid())
-        .execute(&mut *self.db.write().await?)
+        .execute(&mut *tx)
         .await?
         .rows_affected()
-            == 1)
+            == 1;
+        tx.commit().await?;
+        Ok(cleared)
     }
 
     pub(super) async fn report_turn_at(

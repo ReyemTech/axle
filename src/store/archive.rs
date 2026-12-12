@@ -147,7 +147,7 @@ pub const TABLES: &[TableSpec] = &[
         "id" => Uuid, "agent_id" => Uuid, "token_id" => Uuid, "started_at" => Ts,
         "last_heartbeat_at" => Ts, "last_tool_call_at" => Ts, "turn_state" => Text,
         "turn_state_at" => Ts, "wake_channel" => Text, "wake_task_id" => Uuid,
-        "wake_until" => Ts, "last_woken_at" => Ts, "run_id" => Text,
+        "wake_until" => Ts, "steer_until" => Ts, "last_woken_at" => Ts, "run_id" => Text,
         "turn_reported_at" => Ts, "receiver_id" => Text, "receiver_until" => Ts,
         "hidden_at" => Ts,
     ]),
