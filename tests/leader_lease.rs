@@ -8,6 +8,7 @@ use axle::clock::SystemClock;
 use axle::config::ServerConfig;
 use axle::http::{AppState, metrics_router};
 use axle::store::Store;
+use axle::version::{MIN_CLIENT, VERSION};
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
@@ -112,6 +113,24 @@ async fn a_worker_serves_health_and_readiness_on_the_main_listener() {
             .await
             .unwrap();
         assert_eq!(response.status(), expected, "{path}");
+        if matches!(path, "/healthz" | "/readyz") {
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axle::version::SERVER_VERSION_HEADER)
+                    .unwrap(),
+                VERSION,
+                "{path} server version"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axle::version::MIN_CLIENT_HEADER)
+                    .unwrap(),
+                MIN_CLIENT,
+                "{path} minimum client"
+            );
+        }
     }
 }
 
