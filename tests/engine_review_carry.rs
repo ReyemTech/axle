@@ -81,15 +81,29 @@ async fn linked(store: &Arc<dyn Store>, clock: &Arc<TestClock>) {
         .unwrap();
 }
 
-/// Open PR #9 on `head` with patch hash `hash`, passing CI, and Codex's round with
-/// findings on `aaaaaaaa1`, taken at `at`.
+/// When Codex reviewed `aaaaaaaa1` (with findings).
+const REVIEWED_AT: OffsetDateTime = datetime!(2026-12-09 9:05 UTC);
+
+/// Open PR #9 on `head` with patch hash `hash` against `main`, passing CI, and Codex's
+/// round with findings on `aaaaaaaa1` at `REVIEWED_AT`, taken at `at`.
 fn snapshot(head: &str, hash: Option<&str>, at: OffsetDateTime) -> PrSnapshot {
+    snapshot_on(head, "main", hash, true, at)
+}
+
+/// `snapshot` against `target`, with Codex's round when `reviewed`.
+fn snapshot_on(
+    head: &str,
+    target: &str,
+    hash: Option<&str>,
+    reviewed: bool,
+    at: OffsetDateTime,
+) -> PrSnapshot {
     let mut s: PrSnapshot = serde_json::from_value(serde_json::json!({
         "repo": {"forge": "github", "host": "github.com", "path": "acme/web"},
         "change": {
             "number": 9, "state": "open", "draft": false, "title": "t",
             "author": {"login": "octo", "bot": false},
-            "source_branch": "feat", "target_branch": "main", "default_branch": "main",
+            "source_branch": "feat", "target_branch": target, "default_branch": "main",
             "head_sha": head, "base_sha": "base", "mergeable": true,
             "merge_state": "clean", "commits": [], "commits_complete": true, "files": [],
             "files_complete": true, "patch_hash": hash, "merge_commit_sha": null,
@@ -103,6 +117,10 @@ fn snapshot(head: &str, hash: Option<&str>, at: OffsetDateTime) -> PrSnapshot {
         "observed_with": "env:AXL_GITHUB_TOKEN"
     }))
     .unwrap();
+    s.taken_at = at;
+    if !reviewed {
+        return s;
+    }
     s.reviews.items.push(Review {
         reviewer: Person {
             login: "chatgpt-codex-connector[bot]".into(),
@@ -111,10 +129,9 @@ fn snapshot(head: &str, hash: Option<&str>, at: OffsetDateTime) -> PrSnapshot {
         access: Access::None,
         verdict: Verdict::Commented,
         head_sha: Some("aaaaaaaa1".into()),
-        submitted_at: Some(T0 - Duration::minutes(30)),
+        submitted_at: Some(REVIEWED_AT),
         comments: Some(2),
     });
-    s.taken_at = at;
     s
 }
 
@@ -167,8 +184,9 @@ async fn round_on(store: &Arc<dyn Store>, head: &str) -> EngineAction {
         .unwrap_or_else(|| panic!("no review_round decision on {head}"))
 }
 
-/// Codex reviewed `aaaaaaaa1` (findings, every thread settled), then the head moves to
-/// `head` with patch `hash`; returns the review_round decision on `head`.
+/// The engine sees `aaaaaaaa1` (patch `hash-a` against main), Codex reviews it (findings,
+/// every thread settled), then the head moves to `head` with patch `hash`; returns the
+/// review_round decision on `head`.
 async fn after_push(
     store: &Arc<dyn Store>,
     head: &str,
@@ -176,7 +194,18 @@ async fn after_push(
 ) -> (EngineAction, Arc<TestClock>) {
     let clock = Arc::new(TestClock::new(T0));
     linked(store, &clock).await;
-    store_snapshot(store, &snapshot("aaaaaaaa1", Some("hash-a"), T0)).await;
+    store_snapshot(
+        store,
+        &snapshot_on("aaaaaaaa1", "main", Some("hash-a"), false, T0),
+    )
+    .await;
+    pass(store, &clock).run().await;
+    clock.advance(Duration::minutes(6));
+    store_snapshot(
+        store,
+        &snapshot("aaaaaaaa1", Some("hash-a"), clock_now(&clock)),
+    )
+    .await;
     pass(store, &clock).run().await;
     let reviewed = round_on(store, "aaaaaaaa1").await;
     assert_eq!(reviewed.decision, DecisionKind::Skip, "{reviewed:?}");
@@ -201,14 +230,17 @@ store_matrix!(pass_carries_a_review_across_a_pure_rebase, |store: Arc<
              same patch)"
     );
     let marks = store.engine_marks(&pr9()).await.unwrap();
-    let patch: Vec<_> = marks.iter().filter(|m| m.rule == PATCH_MARK).collect();
+    let patch: Vec<_> = marks
+        .iter()
+        .filter(|m| m.rule.starts_with(PATCH_MARK))
+        .collect();
     assert_eq!(patch.len(), 2, "one patch mark per head seen: {marks:?}");
     let carry: Vec<_> = marks.iter().filter(|m| m.rule == CARRY_MARK).collect();
     assert_eq!(carry.len(), 1, "{marks:?}");
     assert_eq!(carry[0].head_sha, "cccccccc3");
     assert_eq!(carry[0].detail["reviewed_head"], "cccccccc3");
     assert_eq!(carry[0].detail["carried_from"], "aaaaaaaa1");
-    assert_eq!(carry[0].detail["carried_at"], "2026-12-09T09:10:00Z");
+    assert_eq!(carry[0].detail["carried_at"], "2026-12-09T09:16:00Z");
     // A restack on top of the rebase carries from the reviewed head too; passes again
     // write nothing new.
     clock.advance(Duration::minutes(10));
@@ -223,6 +255,17 @@ store_matrix!(pass_carries_a_review_across_a_pure_rebase, |store: Arc<
     assert_eq!(d.decision, DecisionKind::Skip, "{d:?}");
     assert!(d.reason.contains("from reviewed head aaaaaaa"), "{d:?}");
     assert_eq!(store.engine_marks(&pr9()).await.unwrap().len(), 5);
+    // A later head that changes the patch still gets its round: a review carried to an
+    // earlier head never answers for it.
+    clock.advance(Duration::minutes(10));
+    store_snapshot(
+        &store,
+        &snapshot("ffffffff6", Some("hash-f"), clock_now(&clock)),
+    )
+    .await;
+    pass(&store, &clock).run().await;
+    let d = round_on(&store, "ffffffff6").await;
+    assert_eq!(d.decision, DecisionKind::Action, "{d:?}");
 });
 
 store_matrix!(pass_spends_a_round_on_a_changed_patch, |store: Arc<
@@ -252,3 +295,100 @@ store_matrix!(
         assert_eq!(d.decision, DecisionKind::Action, "{d:?}");
     }
 );
+
+/// The engine sees `aaaaaaaa1` against its parent branch (`hash-p`), then retargeted to
+/// main without a push (`hash-m`), then Codex reviews it; then the head moves to `head`
+/// against main with patch `hash`. Returns the review_round decision on `head`.
+async fn after_retarget(store: &Arc<dyn Store>, head: &str, hash: &str) -> EngineAction {
+    let clock = Arc::new(TestClock::new(T0 - Duration::minutes(10)));
+    linked(store, &clock).await;
+    let at = |c: &Arc<TestClock>| clock_now(c);
+    store_snapshot(
+        store,
+        &snapshot_on(
+            "aaaaaaaa1",
+            "feat/parent",
+            Some("hash-p"),
+            false,
+            at(&clock),
+        ),
+    )
+    .await;
+    pass(store, &clock).run().await;
+    clock.advance(Duration::minutes(10));
+    store_snapshot(
+        store,
+        &snapshot_on("aaaaaaaa1", "main", Some("hash-m"), false, at(&clock)),
+    )
+    .await;
+    pass(store, &clock).run().await;
+    clock.advance(Duration::minutes(10));
+    store_snapshot(
+        store,
+        &snapshot_on("aaaaaaaa1", "main", Some("hash-m"), true, at(&clock)),
+    )
+    .await;
+    pass(store, &clock).run().await;
+    let contexts: Vec<_> = store
+        .engine_marks(&pr9())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.rule.starts_with(PATCH_MARK))
+        .map(|m| {
+            (
+                m.rule,
+                m.detail["patch_target"].clone(),
+                m.detail["patch_hash"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        contexts,
+        vec![
+            (
+                "review_round.patch#0".into(),
+                "feat/parent".into(),
+                "hash-p".into()
+            ),
+            (
+                "review_round.patch#1".into(),
+                "main".into(),
+                "hash-m".into()
+            ),
+        ],
+        "one context per target"
+    );
+    clock.advance(Duration::minutes(10));
+    store_snapshot(
+        store,
+        &snapshot_on(head, "main", Some(hash), true, at(&clock)),
+    )
+    .await;
+    pass(store, &clock).run().await;
+    round_on(store, head).await
+}
+
+store_matrix!(
+    pass_carries_the_reviewed_patch_after_a_retarget,
+    |store: Arc<dyn Store>| async move {
+        let d = after_retarget(&store, "cccccccc3", "hash-m").await;
+        assert_eq!(d.decision, DecisionKind::Skip, "{d:?}");
+        assert!(d.reason.contains("from reviewed head aaaaaaa"), "{d:?}");
+    }
+);
+
+store_matrix!(pass_does_not_carry_the_pre_retarget_patch, |store: Arc<
+    dyn Store,
+>| async move {
+    let d = after_retarget(&store, "cccccccc3", "hash-p").await;
+    assert_eq!(d.decision, DecisionKind::Action, "{d:?}");
+    assert!(
+        store
+            .engine_marks(&pr9())
+            .await
+            .unwrap()
+            .iter()
+            .all(|m| m.rule != CARRY_MARK)
+    );
+});
