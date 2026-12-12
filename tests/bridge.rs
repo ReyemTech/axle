@@ -1608,8 +1608,8 @@ store_matrix!(
     }
 );
 
-// A replay longer than one page is sent whole, then `ReplayDone`; the session comes from
-// the `X-Axl-Session` header.
+// A replay longer than one page is sent whole, page by page, then `ReplayDone`, then the
+// live events on the same stream; the session comes from the `X-Axl-Session` header.
 store_matrix!(a_long_replay_is_paged_and_then_marked_done, |store: Arc<
     dyn Store,
 >| async move {
@@ -1645,11 +1645,16 @@ store_matrix!(a_long_replay_is_paged_and_then_marked_done, |store: Arc<
     assert!(res.status().is_success(), "{}", res.status());
     let mut parser = axle::bridge::sse::SseParser::default();
     let mut wakes = 0;
+    let mut texts = Vec::new();
     let done = tokio::time::timeout(Duration::from_secs(20), async {
         while let Some(chunk) = res.chunk().await.unwrap() {
-            for (event, _) in parser.push(&chunk) {
+            for (event, data) in parser.push(&chunk) {
                 match event.as_str() {
-                    "WakeRequested" => wakes += 1,
+                    "WakeRequested" => {
+                        wakes += 1;
+                        let v: Value = serde_json::from_str(&data).unwrap();
+                        texts.push(v["text"].as_str().unwrap().to_string());
+                    }
                     "ReplayDone" => return true,
                     _ => {}
                 }
@@ -1661,6 +1666,35 @@ store_matrix!(a_long_replay_is_paged_and_then_marked_done, |store: Arc<
     .unwrap();
     assert!(done);
     assert_eq!(wakes, 1200);
+    let want: Vec<String> = (0..1200).map(|i| format!("w{i}")).collect();
+    assert_eq!(texts, want, "every page, in order, once");
+
+    // After the replay the same stream carries live events: none is lost behind it.
+    state
+        .bus
+        .publish(Event::WakeRequested {
+            session,
+            task: None,
+            trigger: WakeTrigger::HumanPost,
+            text: "live".into(),
+            steer_ok: false,
+            id: Some("wake-live".into()),
+        })
+        .await
+        .unwrap();
+    let live = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(chunk) = res.chunk().await.unwrap() {
+            for (event, data) in parser.push(&chunk) {
+                if event == "WakeRequested" {
+                    return data;
+                }
+            }
+        }
+        String::new()
+    })
+    .await
+    .unwrap();
+    assert!(live.contains("wake-live"), "{live}");
 });
 
 /// The session a bridge's `/v1/events` request names (its `X-Axl-Session` header).

@@ -1084,9 +1084,10 @@ with the same error. Upgrade the server before the agents.
 
 `replay_ms=<n>` (optional) first replays this session's `WakeRequested`,
 `AutonomyWakeRequested`, `WakeCancelled` and `ResetRequested` events published in the last
-`n` milliseconds (from the outbox, read in pages; at most 10 minutes), then sends
-`event: ReplayDone` (data `{}`) once all of them were sent (a replay of more than 10,000
-events stops without it), then streams live events, skipping a
+`n` milliseconds (from the outbox, read and sent one page at a time, however many there
+are; at most 10 minutes), then sends `event: ReplayDone` (data `{}`) once all of them were
+sent (a replay that cannot finish ends the stream without it), then streams live events,
+skipping a
 live wake or reset whose `id` was already replayed. A bridge that
 [switched to a new `axl` in place](cli.md#the-bridge-switches-to-a-new-axl-in-place) asks for
 the time its listener was stopped and skips the ids it had already taken; a stream that ends

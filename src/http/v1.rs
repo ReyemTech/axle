@@ -1783,10 +1783,8 @@ pub struct EventsQuery {
 
 /// The longest replay `/v1/events` serves.
 const REPLAY_MAX: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-/// The events read per page of a replay.
+/// The events read per page of a replay; one page at a time is held in memory.
 const REPLAY_PAGE: u32 = 500;
-/// The most events one replay sends; one that would send more ends without `ReplayDone`.
-const REPLAY_MAX_EVENTS: usize = 10_000;
 /// Sent after a replay's events, so the client knows it has all of them.
 pub const REPLAY_DONE: &str = "ReplayDone";
 /// The events a replay covers: those only this session's stream carries.
@@ -1797,52 +1795,82 @@ const REPLAY_KINDS: [&str; 4] = [
     "ResetRequested",
 ];
 
-/// This session's replayable events from the outbox since `replay_ms` ago, as SSE events,
-/// and the ids of the wakes and resets among them (so the live stream skips them).
+/// The ids of the wakes and resets a replay sent, so the live stream skips them.
+type ReplayedIds = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
+/// One page of a replay as SSE events, recording the wake and reset ids in `ids`.
+fn replay_page(rows: Vec<crate::store::OutboxEvent>, ids: &ReplayedIds) -> Vec<SseEvent> {
+    let mut seen = ids.lock().expect("replayed ids lock");
+    rows.into_iter()
+        .map(|row| {
+            if row.kind != "WakeCancelled"
+                && let Some(id) = row.payload.get("id").and_then(serde_json::Value::as_str)
+            {
+                seen.insert(id.to_string());
+            }
+            SseEvent::default()
+                .event(row.kind)
+                .data(row.payload.to_string())
+        })
+        .collect()
+}
+
+/// This session's replayable events from the outbox since `replay_ms` ago, read page by
+/// page as the client takes them, every page until the outbox has no more, then
+/// `ReplayDone`. Its first page is read before responding (a store error is a 500); a
+/// later store error yields `None`, which ends the whole response without `ReplayDone`
+/// so the client asks again, rather than continuing live after a partial replay.
 async fn replay(
     state: &AppState,
     session: SessionId,
     replay_ms: u64,
-) -> Result<(Vec<SseEvent>, std::collections::HashSet<String>), ApiError> {
+    ids: ReplayedIds,
+) -> Result<impl Stream<Item = Option<SseEvent>> + use<>, ApiError> {
     let window = std::time::Duration::from_millis(replay_ms).min(REPLAY_MAX);
     let since = state.clock.now() - window;
-    let mut rows = Vec::new();
-    let mut after = 0;
-    let complete = loop {
-        let page = state
-            .store
-            .outbox_since(session, &REPLAY_KINDS, since, after, REPLAY_PAGE)
-            .await
-            .map_err(ApiError::internal)?;
-        let full = page.len() == REPLAY_PAGE as usize;
-        after = page.last().map_or(after, |r| r.seq);
-        rows.extend(page);
-        if !full {
-            break true;
+    let first = state
+        .store
+        .outbox_since(session, &REPLAY_KINDS, since, 0, REPLAY_PAGE)
+        .await
+        .map_err(ApiError::internal)?;
+    let store = state.store.clone();
+    // (the page in hand, whether more may follow, done)
+    let init = (Some(first), false);
+    let pages = futures_util::stream::unfold(init, move |(page, done)| {
+        let (store, ids) = (store.clone(), ids.clone());
+        async move {
+            if done {
+                return None;
+            }
+            let Some(page) = page else {
+                // A later page failed: end everything here.
+                return Some((vec![None], (None, true)));
+            };
+            let full = page.len() == REPLAY_PAGE as usize;
+            let after = page.last().map_or(0, |r| r.seq);
+            let mut events: Vec<Option<SseEvent>> =
+                replay_page(page, &ids).into_iter().map(Some).collect();
+            if !full {
+                events.push(Some(SseEvent::default().event(REPLAY_DONE).data("{}")));
+                return Some((events, (None, true)));
+            }
+            let next = match store
+                .outbox_since(session, &REPLAY_KINDS, since, after, REPLAY_PAGE)
+                .await
+            {
+                Ok(next) => Some(next),
+                Err(e) => {
+                    eprintln!("axl: replaying events for session {session}: {e}");
+                    None
+                }
+            };
+            Some((events, (next, false)))
         }
-        if rows.len() >= REPLAY_MAX_EVENTS {
-            break false;
-        }
-    };
-    let mut events = Vec::new();
-    let mut ids = std::collections::HashSet::new();
-    for row in rows {
-        if row.kind != "WakeCancelled"
-            && let Some(id) = row.payload.get("id").and_then(serde_json::Value::as_str)
-        {
-            ids.insert(id.to_string());
-        }
-        events.push(
-            SseEvent::default()
-                .event(row.kind)
-                .data(row.payload.to_string()),
-        );
-    }
-    // Only a replay that sent everything says so: the bridge asks again otherwise.
-    if complete {
-        events.push(SseEvent::default().event(REPLAY_DONE).data("{}"));
-    }
-    Ok((events, ids))
+    });
+    Ok(futures_util::StreamExt::flat_map(
+        pages,
+        futures_util::stream::iter,
+    ))
 }
 
 /// The id of a live wake or reset event, to match against a replay.
@@ -1874,10 +1902,11 @@ async fn events(
     // Subscribe before responding, so nothing published after this request is missed.
     let rx = state.bus.subscribe();
     // Read after subscribing: an event published in between is in both, and the live copy
-    // is skipped by its id.
-    let (replayed, replayed_ids) = match q.replay_ms {
-        Some(ms) => replay(&state, r.session.id, ms).await?,
-        None => (Vec::new(), std::collections::HashSet::new()),
+    // is skipped by its id (the live part starts only after the whole replay was sent).
+    let replayed_ids = ReplayedIds::default();
+    let replayed = match q.replay_ms {
+        Some(ms) => Some(replay(&state, r.session.id, ms, replayed_ids.clone()).await?),
+        None => None,
     };
     let watcher = Watcher {
         store: state.store.clone(),
@@ -1889,7 +1918,6 @@ async fn events(
     // Counted while the stream lives: dropped when it ends or the client goes away.
     let counted = state.metrics.sse_subscriber(crate::metrics::SseStream::V1);
     let init = (rx, watcher, counted);
-    let replayed_ids = std::sync::Arc::new(replayed_ids);
     let stream = futures_util::stream::unfold(init, move |(mut rx, mut w, counted)| {
         let shutdown = shutdown.clone();
         let replayed_ids = replayed_ids.clone();
@@ -1902,7 +1930,9 @@ async fn events(
                 };
                 match received {
                     Ok(event) => {
-                        if replayable_id(&event).is_some_and(|id| replayed_ids.contains(id)) {
+                        if replayable_id(&event).is_some_and(|id| {
+                            replayed_ids.lock().expect("replayed ids lock").contains(id)
+                        }) {
                             continue;
                         }
                         if w.wants(&event).await {
@@ -1926,10 +1956,14 @@ async fn events(
             }
         }
     });
-    let stream = futures_util::StreamExt::chain(
-        futures_util::stream::iter(replayed.into_iter().map(Ok)),
-        stream,
-    );
+    // The replay, then the live events; a `None` (a replay that could not finish) ends the
+    // response there.
+    use futures_util::StreamExt as _;
+    let stream = futures_util::stream::iter(replayed)
+        .flatten()
+        .chain(stream.map(|live: Result<SseEvent, Infallible>| live.ok()))
+        .take_while(|e| std::future::ready(e.is_some()))
+        .filter_map(|e| std::future::ready(e.map(Ok::<_, Infallible>)));
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
