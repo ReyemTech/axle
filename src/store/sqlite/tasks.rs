@@ -959,7 +959,7 @@ impl SqliteStore {
                 Ok(crate::store::TaskEventActivity {
                     event: event_from(row)?,
                     task_title: row.try_get("task_title")?,
-                    project_id: uuid_of(row.try_get("event_project_id")?)?.into(),
+                    project_id: uuid_of::<ProjectId>(row.try_get("event_project_id")?)?,
                 })
             })
             .collect()
