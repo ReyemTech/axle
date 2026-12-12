@@ -219,8 +219,8 @@ fn pending_request_on_same_patch(
         let contexts = patch_contexts(marks, requested_head);
         let requested_hash = contexts
             .iter()
-            .filter(|context| context.at <= asked)
-            .next_back()?
+            .rev()
+            .find(|context| context.at <= asked)?
             .hash
             .as_deref()?;
         if requested_hash != hash {

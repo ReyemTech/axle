@@ -768,8 +768,9 @@ rules; the server counts and shows what they act on.
   head, whatever
   the task's status, when the PR is open and not a draft, CI is not failing, the head is past
   every commit Codex reviewed, Codex's last round had findings and every review thread is
-  resolved (or outdated), no request is pending (Axle's for this head, or anyone's posted
-  after Codex's last round), and the PR has fewer than `review.max_rounds` rounds. The head
+  resolved (or outdated), no request is pending (Axle's marked request for this head, or
+  for another head with the same recorded patch while it is within its timeout, or anyone's
+  posted after Codex's last round), and the PR has fewer than `review.max_rounds` rounds. The head
   is claimed in the database before the comment goes out, so a lost race posts nothing; a
   post GitHub refuses gives the claim back for a later pass. After a clean round nothing
   is requested. The comment carries Axle's attribution line (`_Requested by Axle on behalf
@@ -785,8 +786,10 @@ rules; the server counts and shows what they act on.
   (`axle-engine[bot]`): when the lapsed request is Axle's own for this head and a bot posted
   it, the engine does not post it again but tells the owner's agent to ask (setting
   `review.request_as` to `pat` avoids this: a request posted with your token is a person's) (the "Review round needed" note
-  below, once per head, naming the unanswered request). A new head gets Axle's own request
-  first. The state comes from the engine's snapshot of the PR.
+  below, once per head, naming the unanswered request). A new head with a different patch
+  gets Axle's own request first. A marked request on an earlier head with the same recorded
+  patch remains pending across a pure rebase, as described below. The state comes from the
+  engine's snapshot of the PR.
 - **Rebase-only pushes.** Each head's changed files (already read for
   [file reservations](mcp-tools.md#file-reservations)) are hashed with their hunk headers left out, and the
   engine records each head's hash against its target branch, again whenever the target or
@@ -797,7 +800,20 @@ rules; the server counts and shows what they act on.
   reviewed for auto-complete. The decision says "a review was carried forward to head …
   from reviewed head … (the same patch)". Only the newest round carries: going back to the
   patch of an older round is reviewed again. Open review threads still hold the PR as
-  before. When the reviewed patch is not certain, the next head gets its round: the
+  before.
+
+  A marked review request can also carry across a pure rebase while it is still pending.
+  If the engine recorded a known patch context for the requested head before the request,
+  and that hash matches the new head's recorded hash, the new head waits on the existing
+  request instead of spending a round or posting another request. It waits only for the
+  normal 30-minute request timeout; after that, the usual lapse behavior applies. This
+  carry requires a request mark with its head and time, a recorded patch context for that
+  time, and a known matching hash on the new head. If any of those are missing or ambiguous,
+  Axle does not infer that the request carries and the normal round rules apply. If the
+  reviewer answers the request on the earlier head, the reviewed-patch rule above carries
+  that review to the new head when the hashes match.
+
+  When the reviewed patch is not certain, the next head gets its round: the
   engine never saw the reviewed head (it moved on before a snapshot) or first saw it more
   than 15 minutes after the round, the round's time is unknown, or the head's target or
   hash changed within 15 minutes after the round (the engine sees a retarget only on its
