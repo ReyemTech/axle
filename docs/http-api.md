@@ -1076,11 +1076,11 @@ The session can also be named by the `X-Axl-Session` header instead of `?session
 bridge and `axl watch` use the header, so the session id never appears in a URL (or in a
 proxy's access log); `?session=` stays accepted for older clients.
 
-A server older than v0.1.17 does not read the header and answers 400
-``missing field `session` ``. Such a server cannot send wake-ups to an axl from v0.1.17 on:
-the bridge logs one warning that the server needs upgrading and stops subscribing for the
-rest of the process (its tools and everything else keep working), and `axl watch` exits
-with the same error. Upgrade the server before the agents.
+A server older than the agents' `axl` may not read the header; it answers 400
+``missing field `session` ``. Such a server cannot send wake-ups to a newer `axl`: the bridge
+logs one warning to upgrade the server to the same version (or later) and stops subscribing
+for the rest of the process (its tools and everything else keep working), and `axl watch`
+exits with the same error. Upgrade the server before the agents.
 
 `replay_ms=<n>` (optional) first replays this session's `WakeRequested`,
 `AutonomyWakeRequested`, `WakeCancelled` and `ResetRequested` events published in the last

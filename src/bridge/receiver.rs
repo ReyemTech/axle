@@ -81,9 +81,9 @@ pub struct Pending {
 const OLD_SERVER_REJECTION: &str = "missing field `session`";
 
 /// Why a server from before the header cannot be subscribed to.
-pub const SERVER_TOO_OLD: &str = "the axle server is older than this axl and cannot send it \
-     wake-ups (it does not read the X-Axl-Session header); upgrade the server to axle \
-     0.1.17 or later";
+pub const SERVER_TOO_OLD: &str = "the Axle server is older than this axl (it does not read \
+     the X-Axl-Session header): upgrade the server to the same version (or later) to get \
+     wake-ups";
 
 /// The answer [`open_events`] got.
 #[derive(Debug)]
