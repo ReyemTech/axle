@@ -1,0 +1,394 @@
+//! Batch seeding for the stats benches (`tests/bench_stats.rs`): a server's worth of usage,
+//! sessions, tasks and engine log rows, written with `INSERT … SELECT` over a generated
+//! number series (one statement per table, so a million rows take seconds, not minutes).
+//!
+//! The sizes are the full-scale dataset times `AXL_BENCH_SCALE` (default `0.1`):
+//! 1,000,000 usage records over 400 days (about 17% split across two tasks), 30 agents in
+//! 5 projects, 5 models, 6,000 sessions (30 live, a tenth hidden), 50,000 tasks with their
+//! events and delivery stages, 200,000 engine observations over 30 days and 6,000 PR
+//! snapshots. `AXL_BENCH_SCALE=1` is the full dataset.
+//!
+//! Every row is in the database's default scope. Values are arithmetic on the row number, so
+//! two runs seed the same data.
+#![allow(dead_code)]
+
+use axle::domain::TokenId;
+use time::OffsetDateTime;
+
+use super::RawDb;
+
+pub const PROJECTS: i64 = 5;
+pub const AGENTS: i64 = 30;
+pub const REPOS: i64 = 20;
+const DAY: i64 = 86_400;
+
+/// The dataset's row counts at a scale.
+#[derive(Debug, Clone, Copy)]
+pub struct Sizes {
+    pub usage: i64,
+    pub sessions: i64,
+    pub tasks: i64,
+    pub observations: i64,
+    pub snapshots: i64,
+}
+
+impl Sizes {
+    /// The full dataset times `scale`, with floors that keep every shape present.
+    pub fn at(scale: f64) -> Self {
+        let n = |full: f64, floor: i64| ((full * scale) as i64).max(floor);
+        Sizes {
+            usage: n(1_000_000.0, 1_000),
+            sessions: n(6_000.0, AGENTS * 4),
+            tasks: n(50_000.0, 200),
+            observations: n(200_000.0, 1_000),
+            snapshots: n(6_000.0, REPOS * 5),
+        }
+    }
+
+    /// `Sizes::at` the scale in `AXL_BENCH_SCALE` (default `0.1`).
+    pub fn from_env() -> Self {
+        Self::at(scale())
+    }
+}
+
+/// `AXL_BENCH_SCALE`, default `0.1`.
+pub fn scale() -> f64 {
+    std::env::var("AXL_BENCH_SCALE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|s: &f64| *s > 0.0)
+        .unwrap_or(0.1)
+}
+
+/// The seeder of one test database: its raw pool, the scope to write and the dataset's `now`
+/// (whole seconds; every timestamp is an offset back from it).
+pub struct Seeder {
+    pub raw: RawDb,
+    pub now: OffsetDateTime,
+    pub sizes: Sizes,
+    pub token: TokenId,
+    scope: String,
+}
+
+impl Seeder {
+    pub async fn new(raw: RawDb, token: TokenId, sizes: Sizes) -> Self {
+        let scope = if raw.is_sqlite() {
+            let id = raw
+                .text("SELECT id FROM scopes WHERE name = 'default'")
+                .await;
+            format!("'{id}'")
+        } else {
+            "axl_current_scope()".to_string()
+        };
+        let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+        Seeder {
+            raw,
+            now,
+            sizes,
+            token,
+            scope,
+        }
+    }
+
+    pub fn backend(&self) -> &'static str {
+        if self.raw.is_sqlite() {
+            "sqlite"
+        } else {
+            "postgres"
+        }
+    }
+
+    /// `WITH n(i)`: the numbers `0..count` (a recursive CTE on SQLite, `generate_series` on
+    /// Postgres, as `bigint` so the arithmetic below does not overflow).
+    fn numbers(&self, count: i64) -> String {
+        if self.raw.is_sqlite() {
+            format!(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < {count})"
+            )
+        } else {
+            format!("WITH n(i) AS (SELECT generate_series(0::bigint, {count} - 1))")
+        }
+    }
+
+    /// A uuid for row `expr` of kind `tag`: `<tag>-0000-4000-8000-<expr>` in hex.
+    fn uid(&self, tag: u32, expr: &str) -> String {
+        if self.raw.is_sqlite() {
+            format!("printf('{tag:08x}-0000-4000-8000-%012x', {expr})")
+        } else {
+            format!(
+                "('{tag:08x}-0000-4000-8000-' || lpad(to_hex(({expr})::bigint), 12, '0'))::uuid"
+            )
+        }
+    }
+
+    /// The timestamp `secs` seconds (an SQL expression) before `now`, in the backend's form.
+    fn ago(&self, secs: &str) -> String {
+        if self.raw.is_sqlite() {
+            let base = self
+                .now
+                .format(time::macros::format_description!(
+                    "[year]-[month]-[day] [hour]:[minute]:[second]"
+                ))
+                .unwrap();
+            format!(
+                "(strftime('%Y-%m-%dT%H:%M:%f', '{base}', '-' || ({secs}) || ' seconds') || '000Z')"
+            )
+        } else {
+            let base = self
+                .now
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap();
+            format!("(timestamptz '{base}' - ({secs}) * interval '1 second')")
+        }
+    }
+
+    fn json(&self, literal: &str) -> String {
+        if self.raw.is_sqlite() {
+            format!("'{literal}'")
+        } else {
+            format!("'{literal}'::jsonb")
+        }
+    }
+
+    async fn run(&self, sql: String) {
+        if let Err(e) = self.raw.execute_raw(&sql).await {
+            panic!("bench seed failed: {e}\n{sql}");
+        }
+    }
+
+    pub fn project_id(&self, p: i64) -> uuid::Uuid {
+        id_of(1, p)
+    }
+
+    /// Projects, agents and sessions. Agent `a` is in project `a % 5` with harness `a % 3`;
+    /// session `j` belongs to agent `j % 30`. Sessions `0..30` are live (heard from ten
+    /// seconds ago), the rest last heard from spread over 400 days, every tenth hidden.
+    pub async fn base(&self) {
+        let scope = &self.scope;
+        let at = self.ago("0");
+        let (n, uid) = (self.numbers(PROJECTS), self.uid(1, "i"));
+        self.run(format!(
+            "{n} INSERT INTO projects (scope_id, id, key, display_name, created_at)
+             SELECT {scope}, {uid}, 'bench/p' || i, 'bench p' || i, {at} FROM n"
+        ))
+        .await;
+        let n = self.numbers(AGENTS);
+        let (agent, project) = (self.uid(2, "i"), self.uid(1, "i % 5"));
+        self.run(format!(
+            "{n} INSERT INTO agents (scope_id, id, project_id, host, harness, created_at)
+             SELECT {scope}, {agent}, {project}, 'host' || (i % 6),
+                    CASE i % 3 WHEN 0 THEN 'claude-code' WHEN 1 THEN 'codex' ELSE 'opencode' END,
+                    {at} FROM n"
+        ))
+        .await;
+        let s = self.sizes.sessions;
+        let n = self.numbers(s);
+        let (session, agent) = (self.uid(3, "i"), self.uid(2, "i % 30"));
+        let heard = self.ago(&format!(
+            "CASE WHEN i < {AGENTS} THEN 10 ELSE 600 + i * {} / {s} END",
+            400 * DAY
+        ));
+        let started = self.ago(&format!("1800 + i * {} / {s}", 400 * DAY));
+        let hidden = self.ago("0");
+        let token = self.token;
+        let token = self.text_uuid(&token.to_string());
+        self.run(format!(
+            "{n} INSERT INTO sessions (scope_id, id, agent_id, token_id, started_at,
+                                       last_heartbeat_at, last_tool_call_at, hidden_at)
+             SELECT {scope}, {session}, {agent}, {token}, {started}, {heard}, {heard},
+                    CASE WHEN i >= {AGENTS} AND i % 10 = 9 THEN {hidden} END FROM n"
+        ))
+        .await;
+    }
+
+    fn text_uuid(&self, id: &str) -> String {
+        if self.raw.is_sqlite() {
+            format!("'{id}'")
+        } else {
+            format!("'{id}'::uuid")
+        }
+    }
+
+    /// Tasks over 400 days: 70% done (with `in_pr` and `merged` stages), 5% cancelled, 5%
+    /// open, 10% claimed by session `i % 30` (live), 5% review, 5% blocked; a `created`
+    /// event each, a `claimed` event for each that left `open`, a `done` event for each done.
+    pub async fn tasks(&self) {
+        let scope = &self.scope;
+        let t = self.sizes.tasks;
+        let n = self.numbers(t);
+        let back = format!("7200 + i * {} / {t}", 400 * DAY);
+        let created = self.ago(&back);
+        let done = self.ago(&format!("{back} - 3600"));
+        let (task, project) = (self.uid(20, "i"), self.uid(1, "(i % 30) % 5"));
+        let (owner_s, owner_a) = (self.uid(3, "i % 30"), self.uid(2, "i % 30"));
+        let status = "CASE WHEN i % 20 < 14 THEN 'done' WHEN i % 20 = 14 THEN 'cancelled'
+                           WHEN i % 20 = 15 THEN 'open' WHEN i % 20 IN (16, 19) THEN 'claimed'
+                           WHEN i % 20 = 17 THEN 'review' ELSE 'blocked' END";
+        self.run(format!(
+            "{n} INSERT INTO tasks (scope_id, id, project_id, title, status, owner_session_id,
+                                    owner_agent_id, created_at, updated_at, done_at,
+                                    delivery_stage)
+             SELECT {scope}, {task}, {project}, 'bench task ' || i, {status},
+                    CASE WHEN i % 20 IN (16, 19) THEN {owner_s} END,
+                    CASE WHEN i % 20 IN (16, 19) THEN {owner_a} END,
+                    {created}, {done},
+                    CASE WHEN i % 20 < 14 THEN {done} END,
+                    CASE WHEN i % 20 < 14 THEN 'merged' END
+               FROM n"
+        ))
+        .await;
+        let claimed = self.ago(&format!("{back} - 600"));
+        for (tag, kind, at, filter, actor) in [
+            (21, "created", created.clone(), "1 = 1", "NULL".to_string()),
+            (22, "claimed", claimed, "i % 20 <> 15", owner_s.clone()),
+            (23, "done", done.clone(), "i % 20 < 14", owner_s.clone()),
+        ] {
+            let id = self.uid(tag, "i");
+            self.run(format!(
+                "{n} INSERT INTO task_events (scope_id, id, task_id, kind, actor_session_id,
+                                              created_at)
+                 SELECT {scope}, {id}, {task}, '{kind}', {actor}, {at} FROM n WHERE {filter}"
+            ))
+            .await;
+        }
+        for (stage, secs) in [("in_pr", 1800), ("merged", 3600)] {
+            let at = self.ago(&format!("{back} - {secs}"));
+            self.run(format!(
+                "{n} INSERT INTO task_stages (scope_id, task_id, stage, reached_at, implied)
+                 SELECT {scope}, {task}, '{stage}', {at}, FALSE FROM n WHERE i % 20 < 14"
+            ))
+            .await;
+        }
+    }
+
+    /// Usage records spread evenly over 400 days (newest first), each by session `i % S`
+    /// (so by that session's agent and project), in 5 models; every fifth record not on
+    /// "no task" is split across two tasks. Seed `base` and `tasks` first.
+    pub async fn usage(&self) {
+        let scope = &self.scope;
+        let (u, s, t) = (self.sizes.usage, self.sizes.sessions, self.sizes.tasks);
+        let n = self.numbers(u);
+        let (id, session) = (self.uid(10, "i"), self.uid(3, &format!("i % {s}")));
+        let (agent, project) = (
+            self.uid(2, &format!("(i % {s}) % 30")),
+            self.uid(1, &format!("((i % {s}) % 30) % 5")),
+        );
+        let at = self.ago(&format!("i * {} / {u}", 400 * DAY));
+        let token = self.text_uuid(&self.token.to_string());
+        self.run(format!(
+            "{n} INSERT INTO usage_records (scope_id, id, harness, dedupe_key, session_id,
+                     agent_id, project_id, token_id, model, input_tokens, output_tokens,
+                     cache_write_5m_tokens, cache_write_1h_tokens, cache_read_tokens,
+                     reasoning_tokens, billing, cost_micros, parser, occurred_at, received_at)
+             SELECT {scope}, {id},
+                    CASE ((i % {s}) % 30) % 3 WHEN 0 THEN 'claude-code' WHEN 1 THEN 'codex'
+                         ELSE 'opencode' END,
+                    'k' || i, {session}, {agent}, {project}, {token},
+                    CASE i % 5 WHEN 0 THEN 'claude-opus-5-5' WHEN 1 THEN 'claude-sonnet-5'
+                         WHEN 2 THEN 'gpt-6-codex' WHEN 3 THEN 'gpt-6-mini'
+                         ELSE 'claude-haiku-5' END,
+                    100 + i % 900, 50 + i % 400, (i % 3) * 100, 0, 1000 + i % 5000, 0,
+                    CASE WHEN i % 4 = 0 THEN 'api' ELSE 'subscription' END,
+                    CASE WHEN i % 50 = 0 THEN NULL ELSE 10 + i % 1000 END,
+                    'bench/1', {at}, {at}
+               FROM n"
+        ))
+        .await;
+        let split = "i % 5 = 0 AND i % 7 <> 0";
+        let (first, second) = (
+            self.uid(20, &format!("i % {t}")),
+            self.uid(20, &format!("(i + 1) % {t}")),
+        );
+        self.run(format!(
+            "{n} INSERT INTO usage_allocations (scope_id, usage_id, task_id, parts)
+             SELECT {scope}, {id}, CASE WHEN i % 7 = 0 THEN NULL ELSE {first} END,
+                    CASE WHEN {split} THEN 2 ELSE 1 END FROM n"
+        ))
+        .await;
+        self.run(format!(
+            "{n} INSERT INTO usage_allocations (scope_id, usage_id, task_id, parts)
+             SELECT {scope}, {id}, {second}, 2 FROM n WHERE {split}"
+        ))
+        .await;
+    }
+
+    /// Engine observations over 30 days across 20 repos (a quarter repo reads, `number = 0`;
+    /// a tenth failed, in three error classes) and PR snapshots of those repos (a quarter
+    /// open, each with a 1 KB snapshot).
+    pub async fn engine(&self) {
+        let scope = &self.scope;
+        let o = self.sizes.observations;
+        let n = self.numbers(o);
+        let id = self.uid(30, "i");
+        let back = format!("i * {} / {o}", 30 * DAY);
+        let (finished, started) = (self.ago(&back), self.ago(&format!("{back} + 1")));
+        self.run(format!(
+            "{n} INSERT INTO engine_observations (scope_id, id, forge, host, repo_path, number,
+                     reason, attempt, started_at, finished_at, duration_ms, outcome,
+                     error_class, prs_read, written, truncated)
+             SELECT {scope}, {id}, 'github', 'github.com', 'bench/r' || (i % {REPOS}),
+                    CASE WHEN i % 4 = 0 THEN 0 ELSE 1 + i % 300 END, 'reconcile', 1,
+                    {started}, {finished}, 1000,
+                    CASE WHEN i % 10 = 0 THEN 'failed' ELSE 'ok' END,
+                    CASE WHEN i % 10 = 0 THEN CASE i % 3 WHEN 0 THEN 'rate_limited'
+                         WHEN 1 THEN 'timeout' ELSE 'http_5xx' END END,
+                    i % 30, 0, FALSE
+               FROM n"
+        ))
+        .await;
+        let p = self.sizes.snapshots;
+        let n = self.numbers(p);
+        let snapshot = self.json(&format!("{{\"pad\":\"{}\"}}", "x".repeat(1000)));
+        let taken = self.ago(&format!("i * {DAY} / {p}"));
+        self.run(format!(
+            "{n} INSERT INTO pr_snapshots (scope_id, forge, host, repo_path, number, head_sha,
+                     base_sha, state, draft, ci, merge_state, snapshot, credential, taken_at)
+             SELECT {scope}, 'github', 'github.com', 'bench/r' || (i % {REPOS}),
+                    1 + i / {REPOS}, 'h' || i, 'b' || i,
+                    CASE WHEN i % 4 = 0 THEN 'open' ELSE 'merged' END, FALSE, 'passing',
+                    'clean', {snapshot}, 'app', {taken}
+               FROM n"
+        ))
+        .await;
+    }
+
+    /// Fresh planner statistics on Postgres (autovacuum would have them on a live server);
+    /// SQLite is left as the server leaves it (no `ANALYZE`).
+    pub async fn analyze(&self) {
+        if !self.raw.is_sqlite() {
+            self.run("ANALYZE".to_string()).await;
+        }
+    }
+}
+
+/// The uuid `Seeder::uid(tag, n)` writes.
+pub fn id_of(tag: u32, n: i64) -> uuid::Uuid {
+    uuid::Uuid::parse_str(&format!("{tag:08x}-0000-4000-8000-{n:012x}")).unwrap()
+}
+
+/// Times `f` `runs` times and prints the best, the first and the worst run, in milliseconds.
+pub async fn timed<T, F, Fut>(backend: &str, label: &str, runs: usize, mut f: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let mut best = f64::MAX;
+    let mut first = 0.0;
+    let mut worst = 0.0f64;
+    let mut out = None;
+    for run in 0..runs.max(1) {
+        let start = std::time::Instant::now();
+        let value = f().await;
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if run == 0 {
+            first = ms;
+        }
+        best = best.min(ms);
+        worst = worst.max(ms);
+        out = Some(value);
+    }
+    println!(
+        "BENCH {backend:<8} {label:<44} best {best:>9.2} ms  first {first:>9.2} ms  worst {worst:>9.2} ms"
+    );
+    out.expect("at least one run")
+}

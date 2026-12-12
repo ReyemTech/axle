@@ -235,6 +235,31 @@ impl PostgresStore {
             .collect()
     }
 
+    pub(super) async fn list_live_sessions(
+        &self,
+        since: OffsetDateTime,
+    ) -> StoreResult<Vec<(Agent, Session)>> {
+        // The scope is named, as well as enforced by row-level security, so the planner can
+        // range over `sessions_heartbeat` (`scope_id`, `last_heartbeat_at`).
+        let sql = concat!(
+            "SELECT ",
+            session_cols!(),
+            ", a.id AS a_id, a.project_id AS a_project_id, a.host AS a_host,
+                    a.harness AS a_harness, a.created_at AS a_created_at
+             FROM sessions s JOIN agents a ON a.id = s.agent_id
+             WHERE s.scope_id = axl_current_scope() AND s.last_heartbeat_at >= $1
+               AND a.merged_into IS NULL AND s.hidden_at IS NULL
+             ORDER BY s.started_at, s.id"
+        );
+        sqlx::query(sql)
+            .bind(since)
+            .fetch_all(&mut *self.db.read().await?)
+            .await?
+            .iter()
+            .map(|row| Ok((agent_from(row, "a_")?, session_from(row)?)))
+            .collect()
+    }
+
     pub(super) async fn prune_idle_sessions(
         &self,
         hide_before: OffsetDateTime,

@@ -17,6 +17,7 @@ cargo test                                                      # SQLite backend
 AXL_TEST_PG_URL=postgres://postgres:x@localhost:5432/postgres cargo test --features pg-tests
 bash tests/helm.sh     # Helm chart: lint, render and assert every mode (needs helm)
 bash tests/smoke.sh    # Docker image end to end (needs docker; AXL_SMOKE_IMAGE reuses an image)
+AXL_BENCH_SCALE=1 cargo test --test bench_stats -- --ignored --nocapture   # stats read timings (default scale 0.1)
 DATABASE_URL=sqlite://./axl.db cargo run -- serve   # local server on 127.0.0.1:7420, UI at /ui
 ```
 

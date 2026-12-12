@@ -412,7 +412,13 @@ async fn panel_of(
 ) -> UiResult<Panel> {
     let now = state.clock.now();
     let live_since = now - state.config.presence_stale;
-    let sessions = state.store.list_sessions(None).await?;
+    // Only sessions heard from recently enough to count: live ones for the project rows, and
+    // those within `AGENT_WINDOW` for the agent rows (each agent's latest session decides,
+    // and it is the one with the newest heartbeat, so the older ones are never needed).
+    let sessions = state
+        .store
+        .list_live_sessions(live_since.min(now - AGENT_WINDOW))
+        .await?;
 
     // Tasks by state, per home project.
     let mut counts: HashMap<ProjectId, [usize; 5]> = HashMap::new();
