@@ -189,6 +189,9 @@ pub fn decide_at(
     let head = &s.change.head_sha;
     if s.checks.rollup != CheckRollup::Failing {
         let m = held_on(marks, head)?;
+        if matches!(s.checks.rollup, CheckRollup::Pending | CheckRollup::None) {
+            return None;
+        }
         return Some(stop_hold(
             s,
             mark_str(m, MAIN_RED).unwrap_or_default(),
