@@ -26,8 +26,9 @@ env:
 jobs:
   changes:
     # Release PRs only bump the version and changelog of code main already tested, and the
-    # tag build compiles everything again. In the merge queue `head_ref` is empty, so a
-    # release PR still gets the full run there (its group may hold other PRs).
+    # tag build compiles everything again. In the merge queue `head_ref` is empty, so there
+    # scripts/ci/release-only.sh checks the group's diff instead: a group that changes only
+    # CHANGELOG.md and this crate's version in Cargo.toml and Cargo.lock skips every job.
     if: ${{ !startsWith(github.head_ref, 'release-plz-') }}
     runs-on: ubuntu-latest
     permissions:
@@ -41,10 +42,16 @@ jobs:
       deps: ${{ steps.affected.outputs.deps }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          # The merge queue diffs the group's base and head commits, so it needs both.
+          fetch-depth: ${{ github.event_name == 'merge_group' && '0' || '1' }}
       - name: Test the path map
         run: bash scripts/ci/affected-tests.test.sh
-      - name: Shellcheck the harness checks
-        run: shellcheck tests/harness/*.sh
+      - name: Test the release-only check
+        run: bash scripts/ci/release-only.test.sh
+      - name: Shellcheck the CI scripts and harness checks
+        run: shellcheck scripts/ci/*.sh tests/harness/*.sh
       - name: Pick what to run
         id: affected
         env:
@@ -52,7 +59,16 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
         run: |
+          # A merge group that is only a release bump skips everything; any other change in
+          # the group (or any doubt) takes the full run below.
+          if [[ $EVENT == merge_group ]] && scripts/ci/release-only.sh "$BASE_SHA" "$HEAD_SHA"; then
+            scripts/ci/affected-tests.sh </dev/null | tee -a "$GITHUB_OUTPUT"
+            echo "deps=false" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # `deps` (cargo-deny) runs only on pull requests that change the dependency set,
           # so a fresh advisory never blocks unrelated work: the daily
           # cargo-deny-advisories.yml reports those. The queue and main skip it; the PR
