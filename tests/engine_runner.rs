@@ -223,7 +223,7 @@ async fn engine_tick_observes_projects_and_decides() {
     assert_eq!((after[1], after[2]), (before[1], before[2] + 1));
     assert_eq!(
         f.raw
-            .count("SELECT count(*) FROM engine_marks WHERE rule = 'review_round.patch'")
+            .count("SELECT count(*) FROM engine_marks WHERE rule LIKE 'review_round.patch%'")
             .await,
         1
     );
