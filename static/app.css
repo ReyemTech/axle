@@ -1216,8 +1216,10 @@ button.quick-reply { white-space: normal; height: auto; min-height: 30px; paddin
   border-radius: 6px;
 }
 /* A live count that reached 0 (`data-empty`, components/counters.html): its section hides
-   until the next re-render rather than showing an empty band. */
-.need-group:has(> .needs-head .count[data-empty]),
+   until the next re-render rather than showing an empty band, unless it holds a draft (as
+   app.js's regionHasDraft sees one: a typed note, an open disclosure, focus). A card's
+   textareas carry `placeholder=" "` so `:placeholder-shown` tells an empty one. */
+.need-group:has(> .needs-head .count[data-empty]):not(:has(textarea:not(:placeholder-shown), details[open], :focus)),
 .needs-hidden-list:has(> summary .count[data-empty]),
 .needs-hidden:not(:has(.count:not([data-empty]))) { display: none; }
 .needs-empty { padding: 12px; color: var(--muted); background: var(--card); border: 1px solid var(--card-border); border-radius: 6px; }

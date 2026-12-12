@@ -2668,3 +2668,38 @@ async fn archiving_a_reply_in_place_answers_with_the_counters() {
     assert_eq!(done.attrs("#activity-unread", "hidden").len(), 1);
     assert!(oob(&done, "needs-count-reply").is_none(), "{}", done.body);
 }
+
+#[tokio::test]
+async fn a_group_holding_a_draft_stays_visible_when_its_count_reaches_zero() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let t = app.task(&a, "Rotate the key", None).await;
+    app.claim(&a, t.id).await;
+    block(&app, &a, t.id, "which key?", WaitingOn::Human, "say").await;
+    urgent_to_human(&app, &a, "A question").await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    // Every card's textarea can tell a typed draft from an empty one by `:placeholder-shown`.
+    let areas = page.attrs("#needs-you .need-card textarea", "placeholder");
+    assert!(!areas.is_empty(), "{}", page.body);
+    assert!(areas.iter().all(|p| p == " "), "{areas:?}");
+    // The group sits directly around its header's count, as the rule expects.
+    assert_eq!(
+        select_texts(
+            &page,
+            ".need-group[data-need-group=blocked] > .needs-head .count#needs-count-blocked"
+        ),
+        ["1"]
+    );
+    // A group whose count reached 0 hides, unless it holds a draft (a typed note, an open
+    // disclosure, focus), as app.js's regionHasDraft sees one.
+    let css = include_str!("../../static/app.css");
+    assert!(
+        css.contains(
+            ".need-group:has(> .needs-head .count[data-empty]):not(:has(textarea:not(:placeholder-shown), details[open], :focus))"
+        ),
+        "the rule that hides an emptied group keeps one with a draft"
+    );
+    let js = include_str!("../../static/app.js");
+    assert!(js.contains("details[open]") && js.contains("document.activeElement"));
+}
