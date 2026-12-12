@@ -366,9 +366,10 @@ impl Projector {
         Ok(complete)
     }
 
-    /// The forge retargeted a stacked PR itself after its parent merged (its row's base was
-    /// the merged parent's branch, and it now targets where that chain landed): its owner is
-    /// told once, with the restack guidance, and its cross-task stack parent is cleared.
+    /// The forge retargeted a stacked PR itself after its parent merged: its owner is told
+    /// once, with the restack guidance, and its cross-task stack parent is cleared. Usually
+    /// the old row base identifies the parent. If the PR was linked after GitHub had already
+    /// retargeted it, use the recorded stack parent when its target is the default branch.
     async fn noticed_retarget(
         &self,
         snap: &PrSnapshot,
@@ -386,22 +387,21 @@ impl Projector {
         else {
             return Ok(());
         };
-        let Some(old_base) = child.pr.base_ref.as_deref() else {
-            return Ok(());
-        };
         let target = snap.change.target_branch.as_str();
-        if old_base == target {
-            return Ok(());
-        }
-        let Some(parent) = store
-            .prs_by_branch(&repo, old_base, BranchSide::Head)
-            .await?
-            .into_iter()
-            .find(|p| p.state == PrState::Merged)
-        else {
-            return Ok(());
+        let old_base = child.pr.base_ref.as_deref();
+        let parent_number = match old_base {
+            Some(old_base) if old_base != target => store
+                .prs_by_branch(&repo, old_base, BranchSide::Head)
+                .await?
+                .into_iter()
+                .find(|p| p.state == PrState::Merged)
+                .and_then(|p| p.number),
+            _ if snap.change.default_branch.as_deref() == Some(target) => {
+                child.pr.stacked_on.map(|(_, number)| number)
+            }
+            _ => None,
         };
-        let Some(parent_number) = parent.number else {
+        let Some(parent_number) = parent_number else {
             return Ok(());
         };
         let all: Vec<PrSnapshot> = store
@@ -413,6 +413,9 @@ impl Projector {
         let Some(parent_snap) = all.iter().find(|s| s.change.number == parent_number) else {
             return Ok(());
         };
+        if parent_snap.change.state != CrState::Merged {
+            return Ok(());
+        }
         let chain = restack::merged_chain(&all, parent_snap);
         let landing = chain
             .last()
@@ -539,12 +542,10 @@ impl Projector {
                     && (f.pr.head_sha.as_deref() != Some(row.head_sha.as_str())
                         || f.pr.base_ref.as_deref() != Some(row.base_ref.as_str()))
             });
-            if moved {
-                if !self.restack(snap, &rows).await? {
-                    return Ok(None);
-                }
-                self.noticed_retarget(snap, &rows).await?;
+            if moved && !self.restack(snap, &rows).await? {
+                return Ok(None);
             }
+            self.noticed_retarget(snap, &rows).await?;
         }
         let Some(task) = self.delivery.apply_change(&row).await? else {
             return Ok(None);
