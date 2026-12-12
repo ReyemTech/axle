@@ -200,8 +200,9 @@ struct SettingsPage {
     /// "Your defaults: …" or "Overrides for axle: …".
     scope_line: String,
     sections: Vec<Section>,
-    /// GitHub credentials, server-wide (the same on every scope).
-    credentials: super::github_credentials::GithubCredentialsView,
+    /// The id of the line that says GitHub tokens moved to the Tokens page, so an old
+    /// `#github-credentials` link still lands somewhere that says where they went.
+    moved_anchor: &'static str,
     /// Rows before the search.
     total: usize,
     q: String,
@@ -313,17 +314,15 @@ pub async fn settings_page(
         Some(s) => Some(s),
         None => super::nav::scoped_project(&state, &session, None).await?,
     };
-    page_with(&state, &session, raw, q.q, None).await
+    page_with(&state, &session, raw, q.q).await
 }
 
-/// The page for the scope `raw` names (see [`scope_of`]), narrowed by the search `q`, with
-/// the GitHub credentials section showing `result` (a no-script token add answers with it).
-pub(super) async fn page_with(
+/// The page for the scope `raw` names (see [`scope_of`]), narrowed by the search `q`.
+async fn page_with(
     state: &AppState,
     session: &SessionCtx,
     raw: Option<String>,
     q: Option<String>,
-    result: Option<super::github_credentials::CheckResult>,
 ) -> UiResult<Response> {
     let q = SettingsQuery { scope: None, q };
     let (scope, project) = scope_of(state, raw.as_deref()).await?;
@@ -384,10 +383,9 @@ pub(super) async fn page_with(
             )
         }
     };
-    let credentials = super::github_credentials::load(state, &session.csrf, result, None).await?;
     html(&SettingsPage {
         shell: Shell::load(state, session, Nav::Settings).await?,
-        credentials,
+        moved_anchor: super::github_credentials::ANCHOR,
         scope_picker,
         scope: scope.db_key(),
         project: project.map(|p| (p.id.to_string(), p.display_name)),

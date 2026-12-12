@@ -60,6 +60,7 @@ mod settings;
 mod stage_board;
 mod stalls;
 mod tasks;
+mod tokens;
 mod transport;
 mod wake;
 

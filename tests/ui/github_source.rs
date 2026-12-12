@@ -446,6 +446,20 @@ async fn a_review_round_without_a_write_token_shows_in_needs_you() {
             .and_then(|a| a.value().attr("href")),
         Some(PR)
     );
+    // Its hint points at the Tokens page's GitHub section to add a write token.
+    let hint = Selector::parse("article[data-need=review-round] .hint a").unwrap();
+    let hint: Vec<_> = html.select(&hint).collect();
+    assert_eq!(hint.len(), 1);
+    assert_eq!(
+        hint[0].value().attr("href"),
+        Some("/ui/tokens#github-credentials")
+    );
+    assert!(
+        hint[0]
+            .text()
+            .collect::<String>()
+            .contains("add a write token in Tokens › GitHub")
+    );
 
     // Once Codex reviews the head, the card goes away.
     use axle::store::ReviewWrite;
