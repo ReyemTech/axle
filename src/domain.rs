@@ -352,7 +352,7 @@ impl Serialize for WakeChannel {
     where
         S: serde::Serializer,
     {
-        serializer.serialize_str(&self.as_str())
+        serializer.serialize_str(self.as_str())
     }
 }
 
