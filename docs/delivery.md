@@ -888,8 +888,9 @@ dequeue, `dequeue_note` tells the task's owner, with GitHub's reason, once per r
 Reading merge queues needs the GitHub App's **Merge queues: read** permission (see
 [keeping the App in sync](#keeping-the-app-in-sync)). When GitHub refuses those fields (an App that
 has not accepted the permission yet, or a server without merge queues), the engine reads the
-repository's PRs without them, so everything else keeps working, tries again an hour later,
-and shows no queue state meanwhile. On GitHub Enterprise Server,
+repository's PRs without them, so everything else keeps working, and tries again an hour
+later. Meanwhile the PR keeps the queue state last read (a push still clears it), and no
+dequeue is noted. On GitHub Enterprise Server,
 whose REST API base is `/api/v3`, Axle uses the
 synchronous merge endpoint because the async endpoint is not available in the documented
 GHES API. A PR GitHub marks `blocked` is enqueued through GraphQL when its base branch has a

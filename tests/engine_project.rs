@@ -1201,6 +1201,11 @@ store_matrix!(projects_the_merge_queue_entry, |store| async move {
             position: 2,
         })
     );
+    // A later snapshot that did not read the queue leaves it.
+    let mut unread = snap(9, "aaaa1111");
+    unread.taken_at = s.taken_at + Duration::seconds(30);
+    f.projector().project(&unread, Some(&s)).await.unwrap();
+    assert_eq!(f.pr().await.merge_queue.map(|q| q.position), Some(2));
     // An older snapshot projected late does not overwrite it.
     let mut older = snap(9, "aaaa1111");
     older.taken_at = s.taken_at - Duration::minutes(5);
