@@ -1,7 +1,7 @@
 //! The task page (spec §12): the thread, lease state, paged history, children and evidence,
 //! with the human's actions on the task. Everything peer-written is rendered as escaped text.
 
-use super::components::{Nav, PickerOptions, ProjectPicker, Shell};
+use super::components::{Composer, Nav, PickerOptions, ProjectPicker, Shell};
 use std::collections::HashMap;
 
 use askama::Template;
@@ -692,6 +692,10 @@ struct TaskPage {
     /// "What Axle did and why": the delivery engine's newest decision per PR and rule.
     engine: Vec<EngineDecisionRow>,
     shell: Shell,
+    /// The single post box at the foot of the task thread.
+    composer: Composer,
+    /// The high-importance answer shown when the task is blocked on its owner.
+    blocked_composer: Option<Composer>,
     task: TaskView,
     /// Hand off / Cancel handoff beside the owner, and its session's handoff state.
     owner_handoff: Option<super::handoff::OwnerHandoff>,
@@ -1408,6 +1412,27 @@ pub(super) async fn render_task_page_with(
         delivery: delivery_panel(state, &task, now, error, notice_of(&q)).await?,
         refresh,
         shell: Shell::load(state, &session, Nav::Board).await?,
+        composer: Composer::new(
+            "task-post-body",
+            format!("/ui/tasks/{}/post", task.id),
+            session.csrf.clone(),
+            "Message",
+            "Post as you",
+        )
+        .with_importance(),
+        blocked_composer: blocked
+            .as_ref()
+            .filter(|b| b.waiting_kind == "human")
+            .map(|_| {
+                Composer::new(
+                    "blocked-reply",
+                    format!("/ui/tasks/{}/post", task.id),
+                    session.csrf.clone(),
+                    "Answer in the thread",
+                    "Send to the agent",
+                )
+                .hidden("importance", "high")
+            }),
         owner_handoff,
         task: view,
         thread,

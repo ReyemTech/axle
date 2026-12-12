@@ -41,3 +41,28 @@
   </form>
 </dialog>
 {%- endmacro %}
+
+{#- A short task action: an accessible native form dialog with the same disclosure fallback
+    when JavaScript is unavailable. The caller supplies its labelled fields. -#}
+{% macro form_dialog(c_id, c_opener, c_title, c_action, c_verb, c_token) -%}
+<button type="button" class="secondary" data-js-only data-dialog-open="{{ c_id }}" aria-haspopup="dialog">{{ c_opener }}</button>
+<noscript><details class="confirm-fallback" data-kind="form-fallback">
+  <summary class="secondary">{{ c_opener }}</summary>
+  <div class="confirm-fallback-body">
+    <p class="dialog-title">{{ c_title }}</p>
+    <form method="post" action="{{ c_action }}" class="stack">
+      {% call ui::csrf(c_token) %}{% endcall %}
+      {{ caller() }}
+      <button type="submit">{{ c_verb }}</button>
+    </form>
+  </div>
+</details></noscript>
+<dialog id="{{ c_id }}" class="dialog" aria-labelledby="{{ c_id }}-title" data-component="dialog" data-kind="form">
+  <h2 id="{{ c_id }}-title" class="dialog-title">{{ c_title }}</h2>
+  <form method="post" action="{{ c_action }}" class="stack">
+    {% call ui::csrf(c_token) %}{% endcall %}
+    {{ caller() }}
+    <div class="button-row"><button type="submit">{{ c_verb }}</button><button type="button" class="secondary" data-dialog-close>Close</button></div>
+  </form>
+</dialog>
+{%- endmacro %}
