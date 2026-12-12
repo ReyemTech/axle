@@ -26,6 +26,7 @@
   <p class="page-index-title">Sections</p>
   <ul>
     {% for s in sections %}<li data-filter-group-link="{{ s.anchor }}"{% if s.rows.is_empty() %} hidden{% endif %}><a href="#{{ s.anchor }}">{{ s.title }} <span class="count">{{ s.rows.len() }}</span></a></li>{% endfor %}
+    <li><a href="#{{ credentials.anchor }}">GitHub credentials <span class="count">{{ credentials.rows.len() }}</span></a></li>
   </ul>
 </nav>
 <div id="settings-list" class="settings-sections">
@@ -45,6 +46,7 @@
   {% endcall %}
   </div>
   {% endfor %}
+  {{ credentials }}
 </div>
 </div>
 {% endblock %}

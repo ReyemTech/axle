@@ -66,6 +66,10 @@ mod wake;
 #[path = "../common/pausing_store.rs"]
 mod pausing_store;
 
+#[path = "../common/github_stub.rs"]
+#[allow(dead_code)]
+mod github_stub;
+
 const SECRET: &str = "test-secret-0123456789";
 const INFRA: &str = "github.com/acme/platform-infra";
 

@@ -1167,6 +1167,40 @@ change takes effect at once and is kept in an append-only log. Agents can read t
 A project's settings do not repeat the project's [delivery stages](delivery.md): it links to
 the Delivery section of [that project's page](#a-projects-page), where they are set.
 
+### GitHub credentials
+
+The last section, **GitHub credentials** (`/ui/settings#github-credentials`), lists every
+credential the server uses for [GitHub](delivery.md#github-credentials), the same on your
+defaults and on every project, in the order Axle tries them: the GitHub App (env or stored),
+the stored **Read token** and **Write (merge) token**, then the environment tokens
+`AXL_GITHUB_TOKEN` and `AXL_GITHUB_MERGE_TOKEN`, which read "Set by the server's
+environment; change it there". Each row shows the login (the App's `<slug>[bot]`; an
+environment token's login is not read), the token's **last 4 characters only**, its expiry
+if GitHub gave one, when a stored token was last checked with the result per project
+repository ("Has every permission Axle needs", "Missing Checks: read", "Cannot reach it"),
+and what it is used for: reading, writing and merging, and posting review requests when
+`review.request_as = pat`. An environment token that a stored token of the same role
+replaces says "Not used while a stored … token is set". The **More…** of
+`review.request_as` links here.
+
+**Add or replace a token.** Choose the role (**Read** or **Write**), paste the token into the
+password field and press **Check and store**. Axle checks it against every project
+repository first, exactly as `axl github token` does, and stores it only when GitHub accepts
+it; it replaces the stored token of that role. The section then shows the login, the
+permissions per repository and any repository the token cannot reach; a failed check says
+why ("GitHub rejected the token: it is mistyped, expired or revoked.") and stores nothing.
+The token is never shown again, written to a log or an event, or kept in the field. Storing
+needs `AXL_SECRET_KEY` on the server; without it the section says so in place of the form.
+A token stored while the server runs without that kind of credential is used from its next
+restart, and the result says so.
+
+**Remove** a stored token with **Remove…** and its confirm dialog: Axle stops using it at
+once (its sealed value is wiped) and falls back to the environment token, else the App. When
+`review.request_as` is `pat` somewhere and no other write token is set, the dialog says
+review requests will then be posted with the GitHub App, and the section keeps a warning
+until a write token is added. Environment tokens cannot be removed here. With JavaScript the
+add answers in place; without it the page reloads with the result.
+
 | Key | Values (built-in default first) | What it does |
 |---|---|---|
 | `ui.default_view` | page: board, needs you, inbox, tasks; layout: full, compact; project or all | Where `/ui` lands (inbox opens Activity, tasks its Finished tasks, needs you Home's Needs you), on that project when it still exists, and the board's card layout until you pick one. Your defaults only. |

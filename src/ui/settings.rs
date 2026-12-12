@@ -130,6 +130,8 @@ pub struct SettingRow {
     pub more: &'static str,
     /// The label's tooltip; blank for none.
     pub tip: &'static str,
+    /// A link under "More…", `(href, text)`; blank for none.
+    pub more_link: (&'static str, &'static str),
     /// Stored and shown, not acted on yet.
     pub later: bool,
     /// The effective value in words.
@@ -198,6 +200,8 @@ struct SettingsPage {
     /// "Your defaults: …" or "Overrides for axle: …".
     scope_line: String,
     sections: Vec<Section>,
+    /// GitHub credentials, server-wide (the same on every scope).
+    credentials: super::github_credentials::GithubCredentialsView,
     /// Rows before the search.
     total: usize,
     q: String,
@@ -309,8 +313,21 @@ pub async fn settings_page(
         Some(s) => Some(s),
         None => super::nav::scoped_project(&state, &session, None).await?,
     };
-    let (scope, project) = scope_of(&state, raw.as_deref()).await?;
-    let ctx = RowContext::load(&state, scope).await?;
+    page_with(&state, &session, raw, q.q, None).await
+}
+
+/// The page for the scope `raw` names (see [`scope_of`]), narrowed by the search `q`, with
+/// the GitHub credentials section showing `result` (a no-script token add answers with it).
+pub(super) async fn page_with(
+    state: &AppState,
+    session: &SessionCtx,
+    raw: Option<String>,
+    q: Option<String>,
+    result: Option<super::github_credentials::CheckResult>,
+) -> UiResult<Response> {
+    let q = SettingsQuery { scope: None, q };
+    let (scope, project) = scope_of(state, raw.as_deref()).await?;
+    let ctx = RowContext::load(state, scope).await?;
     let current = project.as_ref().map(|p| p.id);
     let scope_picker = ctx.all.iter().fold(
         ProjectPicker::new("settings-scope", "scope", "Editing")
@@ -367,8 +384,10 @@ pub async fn settings_page(
             )
         }
     };
+    let credentials = super::github_credentials::load(state, &session.csrf, result, None).await?;
     html(&SettingsPage {
-        shell: Shell::load(&state, &session, Nav::Settings).await?,
+        shell: Shell::load(state, session, Nav::Settings).await?,
+        credentials,
         scope_picker,
         scope: scope.db_key(),
         project: project.map(|p| (p.id.to_string(), p.display_name)),
@@ -684,6 +703,18 @@ fn tip_of(key: &str) -> &'static str {
     }
 }
 
+/// The link under `key`'s "More…": `review.request_as = pat` posts with a stored token,
+/// managed in the GitHub credentials section.
+fn more_link_of(key: &str) -> (&'static str, &'static str) {
+    match key {
+        "review.request_as" => (
+            "#github-credentials",
+            "Manage GitHub tokens in GitHub credentials",
+        ),
+        _ => ("", ""),
+    }
+}
+
 /// `help` split after its first sentence: what shows, and what "More…" opens.
 fn split_help(help: &'static str) -> (&'static str, &'static str) {
     match help.find(". ") {
@@ -720,6 +751,7 @@ fn row(
         help,
         more,
         tip: tip_of(e.spec.key),
+        more_link: more_link_of(e.spec.key),
         later: !e.spec.enforced,
         value: value_text(e, all),
         source,
