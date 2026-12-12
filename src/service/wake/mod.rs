@@ -2891,6 +2891,10 @@ fn reason(trigger: WakeTrigger) -> &'static str {
         WakeTrigger::DirectMessage => "the human sent you a message; call fetch_inbox",
         WakeTrigger::PeerMessage => "another agent sent you a message; call fetch_inbox",
         WakeTrigger::DependencyReady => "the task your task waited on is ready",
+        WakeTrigger::Dequeued => {
+            "your task's PR was removed from its merge queue; fix what removed it, then \
+             re-enqueue it"
+        }
     }
 }
 
@@ -2921,7 +2925,8 @@ pub fn steer_ok(trigger: WakeTrigger, owns_task: bool) -> bool {
         WakeTrigger::ReviewActivity
         | WakeTrigger::CiFailing
         | WakeTrigger::PrConflict
-        | WakeTrigger::Restack => owns_task,
+        | WakeTrigger::Restack
+        | WakeTrigger::Dequeued => owns_task,
         WakeTrigger::StartNow
         | WakeTrigger::ChildOfSanctioned
         | WakeTrigger::RequestApproved

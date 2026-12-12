@@ -223,6 +223,7 @@ pub(crate) mod tests {
             default_branch: Some("main".into()),
             ci_failing_since: None,
             closed_at: None,
+            merge_queue: None,
         }
     }
 

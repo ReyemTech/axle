@@ -1983,6 +1983,10 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn set_pr_queue(&self, w: &PrQueueWrite) -> StoreResult<Option<bool>> {
+        self.timed("set_pr_queue", self.inner.set_pr_queue(w)).await
+    }
+
     async fn enqueue_review_job(&self, j: &NewReviewJob<'_>) -> StoreResult<ReviewJob> {
         self.timed("enqueue_review_job", self.inner.enqueue_review_job(j))
             .await

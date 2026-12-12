@@ -883,7 +883,11 @@ async fn engine_page_lists_rule_owners() {
     let owners_at = page.body.find("engine-owners").expect("owners");
     assert!(tabs_at < owners_at, "the owners come after the tab strip");
     let owners = select_texts(&page, "table.engine-owners tbody td:nth-child(2)");
-    assert_eq!(owners.len(), 9, "{owners:?}");
+    assert_eq!(
+        owners.len(),
+        axle::delivery::engine::owners::BUILTIN_RULES.len(),
+        "{owners:?}"
+    );
     // Every built-in rule runs on the engine, in words.
     assert!(
         owners

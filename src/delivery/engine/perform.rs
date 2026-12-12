@@ -176,6 +176,7 @@ impl ServicePerformer {
                 | ActionKind::NoteReviewWanted { .. }
                 | ActionKind::NoteReviewCap { .. }
                 | ActionKind::ReopenTask { .. }
+                | ActionKind::NoteDequeued { .. }
         );
         if row_behind && head_bound {
             return Ok(Some(Effect::Moved(
@@ -285,6 +286,10 @@ impl ServicePerformer {
                     ))));
                 };
                 d.engine_deploy(task, deployment, environment, &sha).await?
+            }
+            ActionKind::NoteDequeued { reason, at } => {
+                d.engine_dequeue_note(task, pr, head, reason.as_deref(), *at, since)
+                    .await?
             }
             ActionKind::Custom { .. } => unreachable!("custom kinds go to their handler"),
         }))

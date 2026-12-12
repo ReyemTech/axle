@@ -560,6 +560,17 @@ impl Projector {
         self.delivery
             .record_ci(&task, &pr, head, state, failing)
             .await?;
+        // The merge-queue entry the board and task page show ("Queued #N"). A snapshot
+        // that did not read the queue (GitHub refused the fields) leaves the row as it is.
+        if snap.merge_queue.is_some() {
+            let queue = snap.queued().map(|e| crate::domain::PrQueue {
+                state: e.state.as_str().to_string(),
+                position: e.position,
+            });
+            self.delivery
+                .record_queue(&task, &pr, head, queue, snap.taken_at)
+                .await?;
+        }
         let new_head = previous.is_none_or(|p| {
             p.change.head_sha != snap.change.head_sha
                 || p.change.target_branch != snap.change.target_branch

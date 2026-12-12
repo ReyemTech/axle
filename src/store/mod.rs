@@ -671,6 +671,12 @@ pub trait Store: Send + Sync {
     /// its base is another task's PR head. Whether the row changed; `false` when no task
     /// holds `url`.
     async fn set_pr_stack_parent(&self, url: &str, task: TaskId, number: i64) -> StoreResult<bool>;
+    /// Records `w.queue` as the merge-queue entry of `w.task`'s PR `w.repo`#`w.number`, in
+    /// one transaction: only while the row is at `w.head_sha` and no newer reading is stored
+    /// (`w.observed_at` not before the stored one). `None`: nothing written (no such row, its
+    /// head moved, or a newer reading); `Some(changed)`: written, and whether the entry
+    /// (state or position) differs from what the row showed.
+    async fn set_pr_queue(&self, w: &PrQueueWrite) -> StoreResult<Option<bool>>;
 
     // ---------------------------------------------------------------- review jobs
 

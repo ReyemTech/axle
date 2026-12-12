@@ -656,6 +656,7 @@ mod tests {
             default_branch: None,
             ci_failing_since: None,
             closed_at: None,
+            merge_queue: None,
         };
         assert_eq!(task_hold(None, 5), None);
         assert_eq!(

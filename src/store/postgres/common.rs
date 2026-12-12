@@ -1181,7 +1181,8 @@ macro_rules! pr_cols {
          checked_at, mergeable, review_state, review_comment_cursor, review_cursor, review_rounds,
          linked_at, stacked_on_task, stacked_on_number, restack_sha, default_branch,
          ci_failing_since, closed_at, codex_commits, review_requested_head, review_wanted_head,
-         review_cap_reached, review_cap_noted, review_diff_head, review_diff_hash"
+         review_cap_reached, review_cap_noted, review_diff_head, review_diff_hash,
+         merge_queue_state, merge_queue_position, merge_queue_head"
     };
 }
 
@@ -1234,6 +1235,13 @@ pub(super) fn pr_from(row: &PgRow) -> StoreResult<TaskPr> {
         default_branch: row.try_get("default_branch")?,
         ci_failing_since: row.try_get("ci_failing_since")?,
         closed_at: row.try_get("closed_at")?,
+        merge_queue: crate::store::pr_queue_of(
+            row.try_get("merge_queue_state")?,
+            row.try_get("merge_queue_position")?,
+            row.try_get::<Option<String>, _>("merge_queue_head")?
+                .as_deref(),
+            row.try_get::<Option<String>, _>("head_sha")?.as_deref(),
+        ),
     })
 }
 

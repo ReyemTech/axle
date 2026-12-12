@@ -469,41 +469,91 @@ async fn with_merge_token() -> App {
     .await
 }
 
+/// The task page and the card show the merge-queue entry the delivery engine recorded on
+/// the PR row, with no GitHub read of their own; a push or a dequeue clears it.
 #[tokio::test]
-async fn task_page_shows_the_live_merge_queue_state() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api_url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        let app = axum::Router::new().route(
-            "/graphql",
-            axum::routing::post(|| async {
-                axum::Json(serde_json::json!({
-                    "data": { "repository": { "pullRequest": {
-                        "mergeQueueEntry": { "state": "AWAITING_CHECKS" }
-                    } } }
-                }))
-            }),
-        );
-        axum::serve(listener, app).await.unwrap();
-    });
-    let app = app_with(|c| {
-        c.github.token = Some(SecretToken::new("ghp_READ".into()));
-        c.github.merge_token = Some(SecretToken::new("ghp_WRITE".into()));
-        c.github.api_url = api_url;
-    })
-    .await;
+async fn task_page_and_card_show_the_engine_merge_queue_entry() {
+    use axle::domain::PrQueue;
+    use axle::store::PrQueueWrite;
+    let app = with_token().await;
     let cookie = app.login().await;
     let (_, task) = linked(&app).await;
     read_by_github(&app, &task, "change", CiState::Passing).await;
-    let page = app
-        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
-        .await;
+    let write = |queue: Option<PrQueue>, head: &str| PrQueueWrite {
+        task: task.id,
+        repo: "acme/web".into(),
+        number: 12,
+        head_sha: head.into(),
+        queue,
+        observed_at: app.clock.now(),
+    };
+    let queued = Some(PrQueue {
+        state: "awaiting_checks".into(),
+        position: 2,
+    });
+    assert_eq!(
+        app.state
+            .store
+            .set_pr_queue(&write(queued.clone(), "aa1"))
+            .await
+            .unwrap(),
+        Some(true)
+    );
+    let page_path = format!("/ui/tasks/{}", task.id);
+    let card_path = format!("/ui/tasks/{}/card", task.id);
+    let page = app.get(&page_path, Some(&cookie)).await;
     assert!(
-        flat(&page).contains("Merge queue: Awaiting checks"),
+        flat(&page).contains("Merge queue: Queued #2 · awaiting checks"),
         "{}",
         page.body
     );
-    server.abort();
+    let card = app.get(&card_path, Some(&cookie)).await;
+    assert_eq!(
+        texts(&card, "[data-chip=queued]"),
+        ["Queued #2"],
+        "{}",
+        card.body
+    );
+
+    // Dequeued: gone from both.
+    app.state
+        .store
+        .set_pr_queue(&write(None, "aa1"))
+        .await
+        .unwrap();
+    assert!(!flat(&app.get(&page_path, Some(&cookie)).await).contains("Merge queue:"));
+    let card = app.get(&card_path, Some(&cookie)).await;
+    assert!(texts(&card, "[data-chip=queued]").is_empty());
+
+    // Queued again, then a push moves the head: the entry was for the old head.
+    app.state
+        .store
+        .set_pr_queue(&write(queued, "aa1"))
+        .await
+        .unwrap();
+    app.state
+        .store
+        .update_pr_snapshot(
+            &PrSnapshot {
+                repo: "acme/web".into(),
+                number: 12,
+                state: PrState::Open,
+                title: "change".into(),
+                head_ref: "feat/x".into(),
+                head_sha: "bb2".into(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: Some("clean".into()),
+            },
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    assert!(!flat(&app.get(&page_path, Some(&cookie)).await).contains("Merge queue:"));
+    let card = app.get(&card_path, Some(&cookie)).await;
+    assert!(texts(&card, "[data-chip=queued]").is_empty());
 }
 
 fn merge_button(page: &Page) -> Option<(bool, Vec<String>)> {

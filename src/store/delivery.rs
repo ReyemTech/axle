@@ -695,6 +695,7 @@ mod stack_tests {
             default_branch: None,
             ci_failing_since: None,
             closed_at: None,
+            merge_queue: None,
         }
     }
 

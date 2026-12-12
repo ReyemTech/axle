@@ -868,11 +868,29 @@ GitHub's own error text is not shown.
 
 #### Merge queue state
 
-The task page reads the linked PR's current `mergeQueueEntry.state` from GitHub and displays
-known states such as **Queued**, **Awaiting checks**, **Ready to merge**, **Locked**, or
-**Cannot merge**. Successful reads, including no queue entry, are cached for 30 seconds per
-repository and PR. Failed reads are retried on the next page refresh. GitHub's PR page has
-details when an entry leaves the queue or its checks fail. On GitHub Enterprise Server,
+The delivery engine reads each PR's merge-queue entry (`mergeQueueEntry { state position
+enqueuedAt }`) and its latest merge-queue event with every PR read, and keeps two facts on
+the PR's snapshot:
+
+- **queued**: the open PR is in its base branch's merge queue, at position N. The board card
+  shows `Queued #N` and the task page "Merge queue: Queued #N · awaiting checks" (the state
+  in words: waiting, awaiting checks, ready to merge, cannot merge, locked). An entry read
+  at an earlier head is not shown: a push takes a PR out of the queue.
+- **dequeued**: the open PR is out of the queue and its latest queue event is a removal,
+  with GitHub's reason and the head it was removed at.
+
+While a PR is queued the engine sends no review requests (nor the note asking the owner to
+request one, nor the cap comment) and no rebase or restack nudges (`conflict_note`, the
+retarget command note): the queue is already testing it, and a push would take it out. On a
+dequeue, `dequeue_note` tells the task's owner, with GitHub's reason, once per removal (see
+[the delivery engine](#the-delivery-engine)).
+
+Reading merge queues needs the GitHub App's **Merge queues: read** permission (see
+[keeping the App in sync](#keeping-the-app-in-sync)). When GitHub refuses those fields (an App that
+has not accepted the permission yet, or a server without merge queues), the engine reads the
+repository's PRs without them, so everything else keeps working, and tries again an hour
+later. Meanwhile the PR keeps the queue state last read (a push still clears it), and no
+dequeue is noted. On GitHub Enterprise Server,
 whose REST API base is `/api/v3`, Axle uses the
 synchronous merge endpoint because the async endpoint is not available in the documented
 GHES API. A PR GitHub marks `blocked` is enqueued through GraphQL when its base branch has a
@@ -942,6 +960,7 @@ for a task that just left the in-flight set (done, or at its last stage):
 | `review_round` | Codex's last round had findings, every thread is settled, the head is not reviewed and no request is pending (a request lapses after 30 minutes) | comments `review.request_message` with Axle's attribution line (with a write credential, or your token under `review.request_as = pat`), or tells the owner to (without one); at `review.max_rounds`, the cap note |
 | `stack_retarget` | the PR's stacked parent merged (a chain of merged parents is followed to the first branch still open) | retargets the PR (with `delivery.retarget_stacked` and a write credential), or tells the owner the `gh pr edit` command, with restack guidance from the chain's merge methods |
 | `conflict_note` | the PR conflicts with its base while the task is `claimed` or `delivering` (once per head) | notes it and wakes the owner; a PR on an open stacked parent is told to restack |
+| `dequeue_note` | the open PR was removed from its merge queue while the task is `claimed` or `delivering`, at its current head, within the last 24 hours (once per removal) | notes it with GitHub's reason and wakes the owner (`dequeued`) to fix it and enqueue again |
 | `auto_complete` | `delivery.auto_complete`: every open PR of a `claimed` task is clean; or the stack merged into the default branch while the task is `claimed` or `blocked`; or new unresolved threads appear on a `delivering` task before Merged | completes the task, or sends it back to `claimed` |
 | `stage_merged` | the PR merged into the default branch (or through merged stacked parents) and no PR of the stack is open | records Merged |
 | `release_stage` | a GitHub release (or tag, per the release source) that is not a draft or prerelease and matches the tag pattern contains the merge commit | records Released with that version (a released task that waits for Deployed is recorded in later versions that contain it too) |

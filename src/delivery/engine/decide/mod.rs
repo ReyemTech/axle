@@ -15,7 +15,9 @@ use crate::store::EngineMark;
 pub mod auto_complete;
 pub mod ci_note;
 pub mod conflict_note;
+pub mod dequeue_note;
 pub mod findings_note;
+pub mod queue_pause;
 pub mod release_stage;
 pub mod review_round;
 pub mod stack_retarget;
@@ -24,6 +26,7 @@ pub mod stage_merged;
 pub use auto_complete::AutoComplete;
 pub use ci_note::CiNote;
 pub use conflict_note::ConflictNote;
+pub use dequeue_note::DequeueNote;
 pub use findings_note::FindingsNote;
 pub use release_stage::{DeployStage, ReleaseStage};
 pub use review_round::ReviewRound;
@@ -52,6 +55,7 @@ impl RuleId {
     pub const STAGE_MERGED: Self = Self("stage_merged");
     pub const RELEASE_STAGE: Self = Self("release_stage");
     pub const DEPLOY_STAGE: Self = Self("deploy_stage");
+    pub const DEQUEUE_NOTE: Self = Self("dequeue_note");
 
     pub fn as_str(self) -> &'static str {
         self.0
@@ -111,6 +115,12 @@ pub enum ActionKind {
         environment: String,
         deployment: String,
     },
+    /// A note in the task's thread and a wake: the PR was removed from its merge queue at
+    /// `at`, for the forge's `reason`.
+    NoteDequeued {
+        reason: Option<String>,
+        at: time::OffsetDateTime,
+    },
     /// An embedder's action, performed by the `ActionHandler` registered for `kind`.
     Custom {
         kind: String,
@@ -134,6 +144,7 @@ pub const BUILTIN_KINDS: &[&str] = &[
     "advance_merged",
     "advance_released",
     "advance_deployed",
+    "note_dequeued",
 ];
 
 /// Whether `kind` is a built-in action-kind word.
@@ -160,6 +171,7 @@ impl ActionKind {
             Self::AdvanceMerged { .. } => "advance_merged",
             Self::AdvanceReleased { .. } => "advance_released",
             Self::AdvanceDeployed { .. } => "advance_deployed",
+            Self::NoteDequeued { .. } => "note_dequeued",
         }
     }
 
@@ -187,6 +199,7 @@ impl ActionKind {
                 | Self::RetargetPr { .. }
                 | Self::NoteRetargetCommand { .. }
                 | Self::NoteConflict { .. }
+                | Self::NoteDequeued { .. }
         )
     }
 
@@ -226,6 +239,10 @@ impl ActionKind {
                 environment,
                 deployment,
             } => json!({ "environment": environment, "deployment": deployment }),
+            Self::NoteDequeued { reason, at } => json!({
+                "reason": reason,
+                "at": at.format(&time::format_description::well_known::Rfc3339).ok(),
+            }),
             Self::Custom { payload, .. } => payload.clone(),
         }
     }
@@ -529,6 +546,11 @@ pub fn decide(
             if let Decision::Act(a) = &d
                 && a.kind.needs_open_pr()
                 && let Some(reason) = open_skip(s, ctx)
+            {
+                return Decision::skip(a.rule, reason);
+            }
+            if let Decision::Act(a) = &d
+                && let Some(reason) = queue_pause::queue_skip(s, &a.kind)
             {
                 return Decision::skip(a.rule, reason);
             }

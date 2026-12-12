@@ -369,6 +369,9 @@ pub enum WakeTrigger {
     /// The task this one waited on (`waiting_on`) reached the stage the wait needed, so the
     /// task went back to its live owner: the wake names the blocker, its stage and version.
     DependencyReady,
+    /// The task's PR was removed from its merge queue: sent once per removal, with the
+    /// dequeue note.
+    Dequeued,
 }
 
 text_enum!(WakeTrigger {
@@ -395,6 +398,7 @@ text_enum!(WakeTrigger {
     DirectMessage => "direct_message",
     PeerMessage => "peer_message",
     DependencyReady => "dependency_ready",
+    Dequeued => "dequeued",
 });
 
 /// How an attempt turned out. Stored as unchecked text so later plans can add outcomes.
@@ -1190,6 +1194,17 @@ pub struct TaskPr {
     /// When Axle first saw the PR leave `open` (GitHub's `merged_at` for a merge); cleared on
     /// a reopen. The start of a "PR closed unmerged" or "Merged elsewhere" card.
     pub closed_at: Option<OffsetDateTime>,
+    /// Its place in its base branch's merge queue as the delivery engine last read it at
+    /// its current head (`None`: not queued, not read, or read at an earlier head).
+    pub merge_queue: Option<PrQueue>,
+}
+
+/// A PR's merge-queue entry on its row: the engine's neutral state word
+/// (`delivery::engine::merge_queue::QueueState::as_str`) and position (1 is next).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrQueue {
+    pub state: String,
+    pub position: i64,
 }
 
 /// What Axle keeps on a linked PR to request Codex review rounds itself
@@ -1988,6 +2003,7 @@ mod tests {
             WakeTrigger::DirectMessage,
             WakeTrigger::PeerMessage,
             WakeTrigger::DependencyReady,
+            WakeTrigger::Dequeued,
         ] {
             assert_eq!(t.as_str().parse::<WakeTrigger>().unwrap(), t);
         }
