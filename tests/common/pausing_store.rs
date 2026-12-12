@@ -292,6 +292,7 @@ impl Store for PausingStore {
     }
 
     async fn outbox_start_cursor(&self, lookback: i64) -> StoreResult<OutboxCursor> {
+        self.before("outbox_start_cursor").await;
         self.inner.outbox_start_cursor(lookback).await
     }
 

@@ -1924,6 +1924,10 @@ async fn events(
         ));
     };
     let r = session_for(&state, token, session).await?;
+    // The relay's startup watermark defines which outbox rows are treated as backlog.
+    // Don't accept a stream subscriber until that boundary is ready, or a live event can
+    // be absorbed into the backlog after this request subscribed and then never delivered.
+    state.bus.wait_relay_ready().await;
     // Subscribe before responding, so nothing published after this request is missed.
     let rx = state.bus.subscribe();
     // Read after subscribing: everything published from now on is in `rx`, so this is the
