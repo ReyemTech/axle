@@ -24,6 +24,12 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<i64> {
         let mut tx = self.db.write().await?;
+        // Sequences are allocated before commit, so concurrent inserts can become visible
+        // out of sequence order. Serialize outbox commits per scope before allocating the
+        // sequence; the relay can then advance its cursor without losing a late commit.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(axl_current_scope()::text, 0))")
+            .execute(&mut *tx)
+            .await?;
         let seq: i64 = sqlx::query_scalar(
             "INSERT INTO outbox (kind, project_id, payload, created_at, published_at)
              VALUES ($1, $2, $3::jsonb, $4, $4) RETURNING seq",

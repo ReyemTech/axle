@@ -393,14 +393,14 @@ async fn pr_event_enqueues_the_pr() {
 }
 
 #[tokio::test]
-async fn engine_off_accepts_without_enqueue() {
+async fn engine_off_still_queues_webhook_work_for_the_worker() {
     let env = app_env();
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let a = app_on(GithubStub::start().await, &env, "acme/web").await;
     a.auto();
     let r = send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
-    assert_eq!(r.body, json!({ "outcome": "accepted", "enqueued": 0 }));
-    assert!(!a.queued(7).await);
+    assert_eq!(r.body, json!({ "outcome": "accepted", "enqueued": 1 }));
+    assert!(a.queued(7).await);
 }
 
 #[tokio::test]

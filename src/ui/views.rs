@@ -2567,6 +2567,12 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
                 (format!("handoff-{handoff}"), PING.to_string()),
             ]);
         }
+        Event::EngineCandidates { ref refresh, .. } => {
+            return Ok(refresh
+                .iter()
+                .map(|task| (format!("detail-{task}"), PING.to_string()))
+                .collect());
+        }
         // Wake prompts and their results are for the bridge and the wake log, not a page.
         Event::WakeRequested { .. }
         | Event::AutonomyWakeRequested { .. }

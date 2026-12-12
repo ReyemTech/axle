@@ -413,7 +413,29 @@ impl AppState {
                 self.clock.clone(),
             ))
         });
-        self.engine_handle = Some(crate::delivery::engine::handle::EngineHandle::new());
+        let engine_handle = crate::delivery::engine::handle::EngineHandle::new();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let mut events = self.bus.subscribe();
+            let candidates = engine_handle.clone();
+            runtime.spawn(async move {
+                loop {
+                    match events.recv().await {
+                        Ok(crate::events::Event::EngineCandidates {
+                            repo,
+                            candidates: found,
+                            ..
+                        }) => {
+                            if let Some(repo) = crate::delivery::links::RepoRef::parse(&repo) {
+                                candidates.set_candidates(&repo, found);
+                            }
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            });
+        }
+        self.engine_handle = Some(engine_handle);
         self.github = Some(providers);
         self
     }

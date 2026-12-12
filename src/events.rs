@@ -154,6 +154,12 @@ pub enum Event {
     /// `scope` is the settings scope as stored: `user` or a project id. The untagged
     /// payload `{scope, key}` never shadows an older variant because its fields are unique.
     SettingsChanged { scope: String, key: String },
+    /// The worker's latest ambiguous PR matches, shared with API replicas for task pages.
+    EngineCandidates {
+        repo: String,
+        candidates: crate::delivery::engine::handle::Candidates,
+        refresh: Vec<TaskId>,
+    },
     /// A worker-local GitHub engine should re-read this repository immediately.
     EngineNudge { repo: String },
     /// A session reported that its turn ended while deferred wakes were waiting.
@@ -245,6 +251,7 @@ impl Event {
             Event::EngineActivity { .. } => "EngineActivity",
             Event::SettingsChanged { .. } => "SettingsChanged",
             Event::EngineNudge { .. } => "EngineNudge",
+            Event::EngineCandidates { .. } => "EngineCandidates",
             Event::WakeSettled { .. } => "WakeSettled",
             Event::Lagged { .. } => "Lagged",
         }
@@ -281,6 +288,7 @@ impl Event {
             | Event::EngineActivity { .. }
             | Event::DeliveryHealthChanged { .. }
             | Event::EngineNudge { .. }
+            | Event::EngineCandidates { .. }
             | Event::WakeSettled { .. }
             | Event::Lagged { .. } => None,
         }
