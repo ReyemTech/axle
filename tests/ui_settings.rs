@@ -208,7 +208,7 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts("nav.tabs a[aria-current=page]"),
         vec!["Settings"]
     );
-    assert_eq!(page.texts("li.setting").len(), 36);
+    assert_eq!(page.texts("li.setting").len(), 39);
     // The scope is the shared project picker: your defaults (value "") or one project.
     let scopes = page.texts("select#settings-scope[name=scope] option");
     assert_eq!(scopes, vec!["Your defaults", "acme/platform-infra"]);
@@ -250,6 +250,9 @@ async fn the_page_lists_every_key_with_its_source() {
         "review.local",
         "review.local_rounds",
         "review.local_reviewer",
+        "review.request_message",
+        "review.request_as",
+        "review.reviewer_login",
         "work.auto_start_peer_requests",
         "work.quiet_hours",
         "work.require_plan_default",

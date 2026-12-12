@@ -5,7 +5,7 @@
 {% import "components/ui.html" as ui %}
 <li class="row setting" id="setting-{{ r.key }}" data-scope="{{ scope }}" data-source="{{ r.source_kind }}" data-nav tabindex="-1" data-search="{{ r.search }}"{% if r.editable && !token.is_empty() %} hx-post="/ui/settings/set" hx-trigger="change delay:400ms" hx-vals='{"key": "{{ r.key }}"}' hx-swap="none"{% endif %}{% if oob %} hx-swap-oob="outerHTML:[id='setting-{{ r.key }}'][data-scope='{{ scope }}']"{% endif %}>
   <div class="setting-main">
-    <span class="row-title">{{ r.label }}</span>
+    <span class="row-title"{% if !r.tip.is_empty() %} title="{{ r.tip }}"{% endif %}>{{ r.label }}</span>
     <code class="row-key">{{ r.key }}</code>
     <p class="setting-help">{{ r.help }}</p>
     {% if !r.more.is_empty() %}<details class="setting-more"><summary>More…</summary><p class="setting-help">{{ r.more }}</p></details>{% endif %}
@@ -33,6 +33,8 @@
         </select>
         {% else if f.control == "number" %}
         <input id="{{ r.key }}-{{ f.name }}" type="number" name="{{ r.key }}:{{ f.name }}" value="{{ f.value }}" min="{{ f.min }}" max="{{ f.max }}" step="1" required>
+        {% else if f.control == "textarea" %}
+        <textarea id="{{ r.key }}-{{ f.name }}" name="{{ r.key }}:{{ f.name }}" rows="3" placeholder="{{ f.placeholder }}">{{ f.value }}</textarea>
         {% else %}
         <input id="{{ r.key }}-{{ f.name }}" type="text" name="{{ r.key }}:{{ f.name }}" value="{{ f.value }}" placeholder="{{ f.placeholder }}">
         {% endif %}

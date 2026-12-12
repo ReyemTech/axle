@@ -1405,6 +1405,8 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .setting-form label.check { margin-top: 0; }
 .setting-form input[type=number] { width: 7em; }
 .setting-form input[type=text] { width: 16em; max-width: 100%; }
+.setting-form .field:has(textarea) { flex: 1 1 24em; }
+.setting-form textarea { min-height: 4.5em; }
 .setting-defaults-link { font-size: 13px; }
 
 /* ---------------------------------------------------------------- activity: finished tasks */

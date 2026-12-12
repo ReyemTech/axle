@@ -468,6 +468,27 @@ impl CredentialResolver {
         Ok(Some((row, source, key)))
     }
 
+    /// The stored token of `purpose`, opened, or `None` when none is stored.
+    async fn open_pat(&self, purpose: TokenPurpose) -> Result<Option<Resolved>, CredentialError> {
+        let Some((row, source, key)) = self.pat_tier(purpose).await? else {
+            return Ok(None);
+        };
+        let aad = seal::credential_aad(
+            FORGE,
+            &self.host,
+            ForgeCredentialKind::Pat,
+            store_purpose(purpose),
+        );
+        let plain = seal::open_credential(&key, &aad, &row.sealed, &row.info.key_id)
+            .map_err(|e| open_error(e, source.describe()))?;
+        self.touch(row.info.id).await;
+        use secrecy::ExposeSecret;
+        Ok(Some(Resolved {
+            token: SecretToken::new(plain.expose_secret().to_string()),
+            source,
+        }))
+    }
+
     /// Writes `last_used_at` when the last write is older than `TOUCH_EVERY`.
     async fn touch(&self, id: Uuid) {
         let now = self.clock.now();
@@ -583,23 +604,31 @@ impl GithubCredentials for CredentialResolver {
                 }
             };
         }
-        if let Some((row, source, key)) = self.pat_tier(purpose).await? {
-            let aad = seal::credential_aad(
-                FORGE,
-                &self.host,
-                ForgeCredentialKind::Pat,
-                store_purpose(purpose),
-            );
-            let plain = seal::open_credential(&key, &aad, &row.sealed, &row.info.key_id)
-                .map_err(|e| open_error(e, source.describe()))?;
-            self.touch(row.info.id).await;
-            use secrecy::ExposeSecret;
-            return Ok(Some(Resolved {
-                token: SecretToken::new(plain.expose_secret().to_string()),
-                source,
-            }));
+        if let Some(pat) = self.open_pat(purpose).await? {
+            return Ok(Some(pat));
         }
         self.env.resolve(repo, purpose).await
+    }
+
+    /// The stored merge token, else `AXL_GITHUB_MERGE_TOKEN`: the write tiers below the App,
+    /// whatever `delivery.write_credential` says.
+    async fn resolve_pat(&self, repo: &RepoRef) -> Result<Option<Resolved>, CredentialError> {
+        if let Some(pat) = self.open_pat(TokenPurpose::Merge).await? {
+            return Ok(Some(pat));
+        }
+        self.env.resolve(repo, TokenPurpose::Merge).await
+    }
+
+    /// The stored merge token's login, else the stored read token's.
+    async fn pat_login(&self) -> Option<String> {
+        for purpose in [TokenPurpose::Merge, TokenPurpose::Read] {
+            if let Ok(Some(row)) = self.stored_pat(purpose).await
+                && let Some(login) = row.info.account_login.filter(|l| !l.trim().is_empty())
+            {
+                return Some(login);
+            }
+        }
+        None
     }
 
     async fn source_for(

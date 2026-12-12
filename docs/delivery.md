@@ -381,7 +381,7 @@ through a second token, `AXL_GITHUB_MERGE_TOKEN`, so this one can stay read-only
 #### The merge token
 
 `AXL_GITHUB_MERGE_TOKEN` is optional: a second fine-grained token for the same repositories.
-Axle uses it for every write: **Merge PR** on the task page, the engine's `@codex review`
+Axle uses it for every write: **Merge PR** on the task page, the engine's review
 requests and review-cap note ([review rounds](#review-rounds-and-findings)), and
 retargeting stacked child PRs ([stacked pull requests](#stacked-pull-requests)). It needs
 these repository permissions:
@@ -390,7 +390,7 @@ these repository permissions:
 |---|---|---|
 | Metadata | Read-only | Required by GitHub for every fine-grained token |
 | Contents | Read and write | Merging a PR (also through the merge queue) |
-| Pull requests | Read and write | Posting `@codex review` and the review-cap note on a PR, and changing a stacked child PR's base branch |
+| Pull requests | Read and write | Posting review requests and the review-cap note on a PR, and changing a stacked child PR's base branch |
 | Workflows | Read and write | Only if your PRs change files under `.github/workflows/`: GitHub refuses to merge those with a token that lacks it |
 
 Without it nothing merges from the UI, no review round is requested (the owner's agent is
@@ -749,30 +749,42 @@ repository's open PRs. A repository without reviewers turns the setting off; the
 
 ### Review rounds and findings
 
-Axle requests Codex review rounds itself; agents do not post `@codex review`.
+Axle requests review rounds itself; agents do not post `@codex review`. The reviewer is
+Codex by default; `review.reviewer_login`, `review.request_message` and `review.request_as`
+([settings](configuration.md)) point Axle at another review bot and say who posts.
 [`review.blocking_severity`](web-ui.md#settings) is applied by agents through the installed
 rules; the server counts and shows what they act on.
 
-- **Rounds.** A round is one commit Codex reviewed: the commit of one of its reviews, or one
-  its receipt or summary in the conversation names. A request Axle posted that Codex has
+- **Rounds.** A round is one commit the reviewer (`review.reviewer_login`, Codex by default)
+  reviewed: the commit of one of its reviews, or one its receipt or summary in the
+  conversation names. Reviews and receipts from any other account are not rounds. A request Axle posted that Codex has
   not answered yet counts as one more. The count never goes down; a PR linked again starts
   from zero. When an open PR's rounds reach its project's `review.max_rounds`, the task
   shows in **Needs you** as "Review cap reached" until the setting is raised above the
   count, the PR closes or merges, or the task ends. The task page's status line shows "2 of
   5 review rounds".
 - **Requests.** Codex reviews round 1 by itself when a PR opens. For each later round the
-  engine posts `@codex review` on the PR with the write credential, once per head, whatever
+  engine posts `review.request_message` (`@codex review` by default) on the PR, once per
+  head, whatever
   the task's status, when the PR is open and not a draft, CI is not failing, the head is past
   every commit Codex reviewed, Codex's last round had findings and every review thread is
   resolved (or outdated), no request is pending (Axle's for this head, or anyone's posted
   after Codex's last round), and the PR has fewer than `review.max_rounds` rounds. The head
   is claimed in the database before the comment goes out, so a lost race posts nothing; a
   post GitHub refuses gives the claim back for a later pass. After a clean round nothing
-  is requested. A request Codex has not answered after 30 minutes lapses. A lapsed
+  is requested. The comment carries Axle's attribution line (`_Requested by Axle on behalf
+  of <owner>, round N of M, head <short sha>_`) and the hidden marker
+  `<!-- axl:review-request -->`; Axle recognises its own requests, and counts them, by the
+  marker, so the message can say anything. A comment starting with the message's first line,
+  or with the old `@codex review`, is a request too. It is posted with the write credential,
+  or with `review.request_as = pat` with your own token (the stored merge token, else
+  `AXL_GITHUB_MERGE_TOKEN`); with `pat` and no usable token the App posts it and the comment
+  says so. A request Codex has not answered after 30 minutes lapses. A lapsed
   request from a person is asked again, and the engine says why. Codex answers
   `@codex review` only from people, not from a bot account such as Axle's GitHub App
-  (`axle-engine[bot]`): when the lapsed request is Axle's own for this head, the engine does
-  not post it again but tells the owner's agent to ask (the "Review round needed" note
+  (`axle-engine[bot]`): when the lapsed request is Axle's own for this head and a bot posted
+  it, the engine does not post it again but tells the owner's agent to ask (setting
+  `review.request_as` to `pat` avoids this: a request posted with your token is a person's) (the "Review round needed" note
   below, once per head, naming the unanswered request). A new head gets Axle's own request
   first. The state comes from the engine's snapshot of the PR.
 - **Rebase-only pushes.** Each head's changed files (already read for
@@ -784,7 +796,7 @@ rules; the server counts and shows what they act on.
 - **No write token, or Codex ignored Axle.** Without `AXL_GITHUB_MERGE_TOKEN` nothing is
   posted, and after Codex left Axle's request for the head unanswered nothing is posted
   again: the owner's agent gets a high-importance note "Review round needed on PR #12" and
-  a wake asking it to comment `@codex review` itself, as the owner (once per head), and
+  a wake asking it to comment `review.request_message` itself, as the owner (once per head), and
   **Needs you** shows "Review round needed" until Codex reviews the head. The Projects page says so under each project that
   uses GitHub ("Review rounds not requested"). The engine writes only with the merge
   token, never with `AXL_GITHUB_TOKEN`, so a read-only `AXL_GITHUB_TOKEN` is enough.
@@ -792,7 +804,7 @@ rules; the server counts and shows what they act on.
   never auto-completes the task (with or without a write token): the owner decides. With
   `AXL_GITHUB_MERGE_TOKEN` it also posts one comment on the PR, "Review cap reached (5 of 5
   rounds): Axle stops requesting reviews; the owner decides."
-- **Findings.** A review comment that starts a thread and carries Codex's severity badge
+- **Findings.** A review comment that starts a thread and carries a severity badge
   (`![P1 Badge](…)`, P0 to P3) is a finding, kept with its severity, title, file and line.
   It stays open until someone other than its author replies in its thread (answered) or
   GitHub no longer places it on a line of the diff (outdated). A finding whose thread is gone
@@ -927,7 +939,7 @@ for a task that just left the in-flight set (done, or at its last stage):
 |---|---|---|
 | `ci_note` | CI is failing on the head | notes the failing checks in the task's thread and wakes the owner |
 | `findings_note` | review threads not opened by the PR's author are unresolved, or someone asked for changes | notes the open feedback and wakes the owner (the owner's own replies change nothing, so they post no note) |
-| `review_round` | Codex's last round had findings, every thread is settled, the head is not reviewed and no request is pending (a request lapses after 30 minutes) | comments `@codex review` (with a write credential), or tells the owner to (without one); at `review.max_rounds`, the cap note |
+| `review_round` | Codex's last round had findings, every thread is settled, the head is not reviewed and no request is pending (a request lapses after 30 minutes) | comments `review.request_message` with Axle's attribution line (with a write credential, or your token under `review.request_as = pat`), or tells the owner to (without one); at `review.max_rounds`, the cap note |
 | `stack_retarget` | the PR's stacked parent merged (a chain of merged parents is followed to the first branch still open) | retargets the PR (with `delivery.retarget_stacked` and a write credential), or tells the owner the `gh pr edit` command, with restack guidance from the chain's merge methods |
 | `conflict_note` | the PR conflicts with its base while the task is `claimed` or `delivering` (once per head) | notes it and wakes the owner; a PR on an open stacked parent is told to restack |
 | `auto_complete` | `delivery.auto_complete`: every open PR of a `claimed` task is clean; or the stack merged into the default branch while the task is `claimed` or `blocked`; or new unresolved threads appear on a `delivering` task before Merged | completes the task, or sends it back to `claimed` |

@@ -1,7 +1,10 @@
 //! The effects of Axle's review rounds (docs/delivery.md, "Review rounds"): the delivery
 //! engine's `review_round` rule decides (`delivery::engine::decide::review_round`); these
-//! are the guarded writes and comments it performs. Codex reviews round 1 by itself when a PR opens; every later round
-//! needs an `@codex review` comment, which Axle posts with the merge token once:
+//! are the guarded writes and comments it performs. Codex reviews round 1 by itself when a
+//! PR opens; every later round needs a request comment (`review.request_message`,
+//! `@codex review` by default, with Axle's attribution line and `REQUEST_MARKER` under it),
+//! which Axle posts with the write credential, or the owner's own token under
+//! `review.request_as = pat`, once:
 //!
 //! - the PR is open, not a draft, CI is not failing, and its head is past every commit Codex
 //!   reviewed (and no review was carried forward to it);
@@ -24,13 +27,14 @@
 
 use super::{DeliveryError, DeliveryService};
 use crate::delivery::github::api::PrFile;
-use crate::delivery::github::client::GithubClient;
+use crate::delivery::github::client::{GithubClient, Poster};
 use crate::delivery::links::RepoRef;
 use crate::delivery::patch;
 use crate::domain::{Task, TaskPr, WakeTrigger};
 use crate::store::{ReviewMark, ReviewMarkWrite};
 
-/// The hidden marker in Axle's `@codex review` comments.
+/// The hidden marker in Axle's review requests: how a request is recognised as Axle's,
+/// whatever `review.request_message` says.
 pub const REQUEST_MARKER: &str = "<!-- axl:review-request -->";
 /// The hidden marker in Axle's "review cap reached" comment: seen in the conversation, the
 /// comment is not posted again.
@@ -48,11 +52,47 @@ pub fn file_digest(f: &PrFile) -> String {
 
 pub use crate::delivery::patch::patch_hash;
 
+/// The comment asking for review round `round` of `max` on `head`: the owner's `message`,
+/// then Axle's attribution line naming `owner`, `note` (why it was not posted as asked) when
+/// there is one, and `REQUEST_MARKER`.
+pub fn request_body(
+    message: &str,
+    owner: &str,
+    round: i64,
+    max: i64,
+    head: &str,
+    note: Option<&str>,
+) -> String {
+    let short = &head[..head.len().min(7)];
+    let mut body = format!(
+        "{}\n\n_Requested by Axle on behalf of {owner}, round {round} of {max}, head `{short}`_",
+        message.trim()
+    );
+    if let Some(note) = note {
+        body.push_str(&format!("\n_{note}_"));
+    }
+    body.push_str(&format!("\n{REQUEST_MARKER}"));
+    body
+}
+
+/// Whether `e`, from a post with the owner's token, is a definitive refusal of that token
+/// (no access to the repo, not accepted, or no longer resolvable), so the App should post.
+fn refuses_token(e: &crate::delivery::github::client::GhError) -> bool {
+    use crate::delivery::github::client::GhError;
+    matches!(
+        e,
+        GhError::NotFound | GhError::Unauthorized | GhError::NoToken | GhError::Credential(_)
+    )
+}
+
 /// What `request_round` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Requested {
     /// The comment was posted.
     Posted,
+    /// The comment was posted with the write credential (the GitHub App) although
+    /// `review.request_as` is `pat`: no usable token of the owner's. Why, in words.
+    PostedWithApp(String),
     /// The head was claimed already (another writer won, or the PR moved): nothing sent.
     Lost,
     /// GitHub refused or could not be reached; the claim was given back.
@@ -71,9 +111,9 @@ pub enum CapNote {
 }
 
 impl DeliveryService {
-    /// Claims `head` of `task`'s PR `pr` for review round `rounds`, then posts `@codex review`
-    /// on it with the merge token (`client`). A lost claim sends nothing; a failed post gives
-    /// the claim back, so a later cycle tries again.
+    /// Claims `head` of `task`'s PR `pr` for review round `rounds`, then posts the request
+    /// (`post_request`). A lost claim sends nothing; a failed post gives the claim back, so a
+    /// later cycle tries again.
     pub async fn request_round(
         &self,
         client: &GithubClient,
@@ -97,24 +137,23 @@ impl DeliveryService {
         if !self.store.mark_review(&claim).await? {
             return Ok(Requested::Lost);
         }
-        let body = format!("@codex review\n\n{REQUEST_MARKER}");
-        match client.post_comment(&repo, number, &body).await {
-            Ok(()) => Ok(Requested::Posted),
-            Err(e) => {
-                self.store
-                    .mark_review(&ReviewMarkWrite {
-                        task: task.id,
-                        number,
-                        mark: ReviewMark::Unrequest {
-                            head: head.to_string(),
-                            rounds: pr.review_rounds,
-                        },
-                        note: None,
-                    })
-                    .await?;
-                Ok(Requested::Failed(e))
-            }
+        let posted = self
+            .post_request(client, task, &repo, number, head, rounds)
+            .await;
+        if let Requested::Failed(_) = &posted {
+            self.store
+                .mark_review(&ReviewMarkWrite {
+                    task: task.id,
+                    number,
+                    mark: ReviewMark::Unrequest {
+                        head: head.to_string(),
+                        rounds: pr.review_rounds,
+                    },
+                    note: None,
+                })
+                .await?;
         }
+        Ok(posted)
     }
 
     /// `request_round` for the replacement of an unanswered request on `head`: claims
@@ -143,10 +182,86 @@ impl DeliveryService {
         if !self.store.mark_review(&claim).await? {
             return Ok(Requested::Lost);
         }
-        let body = format!("@codex review\n\n{REQUEST_MARKER}");
-        match client.post_comment(&repo, number, &body).await {
-            Ok(()) => Ok(Requested::Posted),
-            Err(e) => Ok(Requested::Failed(e)),
+        Ok(self
+            .post_request(client, task, &repo, number, head, rounds)
+            .await)
+    }
+
+    /// Posts the request for round `rounds` on `head` of PR `number`, as the project's
+    /// settings say: `review.request_message` with the attribution line, posted with the
+    /// owner's own token under `review.request_as = pat` (when there is none, or it cannot be
+    /// used, with the write credential and a note saying so in the comment and the log), else
+    /// with the write credential. Settings that cannot be read: the defaults.
+    async fn post_request(
+        &self,
+        client: &GithubClient,
+        task: &Task,
+        repo: &RepoRef,
+        number: i64,
+        head: &str,
+        rounds: i64,
+    ) -> Requested {
+        let settings =
+            crate::service::settings::effective_or_defaults(&*self.store, Some(task.project_id))
+                .await;
+        let (poster, fallback) = if settings.review_request_as() == "pat" {
+            match client.pat_source(repo).await {
+                Ok(Some(_)) => (Poster::Pat, None),
+                Ok(None) => (
+                    Poster::Write,
+                    Some("no token of yours is stored (a merge token or AXL_GITHUB_MERGE_TOKEN)"),
+                ),
+                Err(e) => {
+                    eprintln!(
+                        "axl: github: review.request_as is pat, but the token cannot be used \
+                         on PR #{number} of {repo}: {e}"
+                    );
+                    (
+                        Poster::Write,
+                        Some("your token cannot be used (the server log says why)"),
+                    )
+                }
+            }
+        } else {
+            (Poster::Write, None)
+        };
+        let note = fallback
+            .map(|why| format!("Posted with the GitHub App: review.request_as is pat, but {why}."));
+        if let Some(note) = &note {
+            eprintln!("axl: github: PR #{number} of {repo}: {note}");
+        }
+        let owner = client
+            .pat_login()
+            .await
+            .unwrap_or_else(|| repo.owner.clone());
+        let message = settings.review_request_message();
+        let max = settings.review_max_rounds();
+        let body = request_body(&message, &owner, rounds, max, head, note.as_deref());
+        match client.post_comment_as(repo, number, &body, poster).await {
+            Ok(()) => match note {
+                Some(note) => Requested::PostedWithApp(note),
+                None => Requested::Posted,
+            },
+            // GitHub refused the owner's token on this repo (no access, or not accepted):
+            // the App posts instead, as when there is no token, and the log says why.
+            Err(e) if poster == Poster::Pat && refuses_token(&e) => {
+                eprintln!(
+                    "axl: github: review.request_as is pat, but GitHub refused the token on \
+                     PR #{number} of {repo}: {e}; posting with the GitHub App"
+                );
+                let note = "Posted with the GitHub App: review.request_as is pat, but GitHub \
+                            refused your token on this repository (the server log says why)."
+                    .to_string();
+                let body = request_body(&message, &owner, rounds, max, head, Some(&note));
+                match client
+                    .post_comment_as(repo, number, &body, Poster::Write)
+                    .await
+                {
+                    Ok(()) => Requested::PostedWithApp(note),
+                    Err(e) => Requested::Failed(e),
+                }
+            }
+            Err(e) => Requested::Failed(e),
         }
     }
 
@@ -237,9 +352,9 @@ impl DeliveryService {
     }
 
     /// Review round `rounds` is due on `head` of `task`'s PR `pr`, and Axle cannot ask for it
-    /// itself: tells the owner's agent to post `@codex review` (a note in the thread and a
-    /// wake), once per head. Axle has no write token, or (`ignored_at`) Codex left Axle's own
-    /// request at that time unanswered: it answers only requests from people, not from a bot
+    /// itself: tells the owner's agent to post the request (`review.request_message`) itself
+    /// (a note in the thread and a wake), once per head. Axle has no write token, or
+    /// (`ignored_at`) the reviewer left Axle's own request at that time unanswered: it answers only requests from people, not from a bot
     /// account such as Axle's GitHub App. Whether it was told now.
     pub async fn review_round_wanted(
         &self,
@@ -254,12 +369,17 @@ impl DeliveryService {
             return Ok(false);
         };
         let short = &head[..head.len().min(7)];
+        let settings =
+            crate::service::settings::effective_or_defaults(&*self.store, Some(task.project_id))
+                .await;
+        let message = settings.review_request_message();
         let at = super::auto_complete::place(pr);
         let why = match ignored_at {
             Some(t) => format!(
-                "Axle asked Codex for it at {}, and Codex did not answer: it answers \
-                 `@codex review` only from people, not from a bot account such as Axle's \
-                 GitHub App. Axle will not ask again on this head, so",
+                "Axle asked the reviewer for it at {}, and it did not answer: some review bots, \
+                 Codex among them, answer only requests from people, not from a bot account \
+                 such as Axle's GitHub App (set review.request_as to pat so Axle posts with \
+                 your own token). Axle will not ask again on this head, so",
                 t.format(&time::format_description::well_known::Rfc3339)
                     .unwrap_or_else(|_| t.to_string())
             ),
@@ -271,10 +391,10 @@ impl DeliveryService {
             task,
             format!("Review round needed on PR #{number}{at}"),
             format!(
-                "Review round needed on PR #{number}{at} ({}): Codex's last round had findings, \
-                 they are resolved, and the head `{short}` has not been reviewed (round {rounds} \
-                 of {max}). {why} comment `@codex review` on the PR yourself (as the owner, \
-                 not as a bot), once.",
+                "Review round needed on PR #{number}{at} ({}): the reviewer's last round had \
+                 findings, they are resolved, and the head `{short}` has not been reviewed \
+                 (round {rounds} of {max}). {why} comment `{message}` on the PR yourself (as \
+                 the owner, not as a bot), once.",
                 pr.url
             ),
             true,

@@ -1802,7 +1802,7 @@ async fn review_cap_needs(
             task_title: None,
             preview: Some(format!(
                 "Review round {} of {cap} needed on PR #{number} at {short}: no write token, \
-                 so Axle cannot post @codex review",
+                 so Axle cannot post the review request",
                 pr.review_rounds + 1
             )),
             plan_html: None,

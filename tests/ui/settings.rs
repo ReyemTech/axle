@@ -57,7 +57,7 @@ async fn every_key_sits_in_one_of_eight_sections() {
             "Interface 5",
             "Work and wake-ups 6",
             "Autonomy 6",
-            "Review 5",
+            "Review 8",
             "Delivery 5",
             "Needs you 3",
             "Handoff 5",
@@ -94,6 +94,97 @@ async fn every_key_sits_in_one_of_eight_sections() {
     );
     assert_eq!(help.len(), 1);
     assert!(!help[0].is_empty());
+}
+
+#[tokio::test]
+async fn the_review_request_settings_render_with_the_tooltip_and_save() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let page = app.get("/ui/settings", Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&page, "#section-review li.setting .row-key")[..4],
+        [
+            "review.max_rounds",
+            "review.request_message",
+            "review.request_as",
+            "review.reviewer_login"
+        ]
+    );
+    // The message is a textarea (it may hold line breaks), the login a text field.
+    assert_eq!(
+        select_texts(
+            &page,
+            &format!("{} textarea", row("review.request_message"))
+        ),
+        ["@codex review"]
+    );
+    assert_eq!(
+        page.attrs(
+            &format!("{} input[type=text]", row("review.reviewer_login")),
+            "value"
+        ),
+        ["chatgpt-codex-connector[bot]"]
+    );
+    // Who posts: a choice, with the tooltip on its label and the words in its help.
+    assert_eq!(
+        page.attrs(
+            &format!("{} select option", row("review.request_as")),
+            "value"
+        ),
+        ["app", "pat"]
+    );
+    let tip = "Some review bots, Codex among them, ignore requests posted by an app or bot \
+               account. Posting with your own token makes them answer.";
+    assert_eq!(
+        page.attrs(&format!("{} .row-title", row("review.request_as")), "title"),
+        [tip]
+    );
+    assert!(
+        select_texts(
+            &page,
+            &format!("{} .setting-more", row("review.request_as"))
+        )[0]
+        .contains("ignore requests posted by an app or bot account")
+    );
+    // A row saves its text; an empty one is refused.
+    let save = |key: &str, value: &str| {
+        let field = format!("{key}:value");
+        form(
+            &csrf,
+            &[
+                ("scope", "user"),
+                ("section", "review"),
+                ("key", key),
+                (field.as_str(), value),
+            ],
+        )
+    };
+    let (status, _, body) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save("review.request_message", "/gemini review"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        stored(&app, SettingScope::User, "review.request_message").await,
+        Some(json!("/gemini review"))
+    );
+    let (_, headers, _) = hx_post(
+        &app,
+        &cookie,
+        "/ui/settings/set",
+        save("review.reviewer_login", "not a login"),
+    )
+    .await;
+    let trigger = headers.get("hx-trigger").unwrap().to_str().unwrap();
+    assert!(trigger.contains("Not saved"), "{trigger}");
+    assert_eq!(
+        stored(&app, SettingScope::User, "review.reviewer_login").await,
+        None
+    );
 }
 
 #[tokio::test]
@@ -559,4 +650,73 @@ async fn without_script_a_section_saves_only_what_changed() {
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_multiline_review_message_survives_a_section_save() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let message = "@codex review\nFocus on the store changes.";
+    axle::service::settings::set(
+        &*app.state.store,
+        app.state.clock.now(),
+        SettingScope::User,
+        "review.request_message",
+        &json!(message),
+    )
+    .await
+    .unwrap();
+    // It renders in a textarea with its line break, not a one-line input that drops it.
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    let field = format!("{} textarea", row("review.request_message"));
+    assert_eq!(page.attrs(&field, "name"), ["review.request_message:value"]);
+    assert_eq!(select_texts(&page, &field), [message]);
+    assert!(
+        page.attrs(
+            &format!("{} input[type=text]", row("review.request_message")),
+            "value"
+        )
+        .is_empty()
+    );
+    // Without script the section posts every row as the browser sends it (a textarea's
+    // line breaks as CRLF); changing another setting keeps the message's line break.
+    let r = app
+        .post_form(
+            "/ui/settings/section",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("scope", "user"),
+                    ("section", "review"),
+                    ("review.max_rounds:value", "7"),
+                    (
+                        "review.request_message:value",
+                        "@codex review\r\nFocus on the store changes.",
+                    ),
+                    ("review.request_as:value", "app"),
+                    (
+                        "review.reviewer_login:value",
+                        "chatgpt-codex-connector[bot]",
+                    ),
+                    ("review.blocking_severity:value", "P2"),
+                    ("review.local:value", "true"),
+                    ("review.local_rounds:value", "2"),
+                    ("review.local_reviewer:value", "auto"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(
+        stored(&app, SettingScope::User, "review.max_rounds").await,
+        Some(json!(7))
+    );
+    assert_eq!(
+        stored(&app, SettingScope::User, "review.request_message").await,
+        Some(json!(message))
+    );
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert_eq!(select_texts(&page, &field), [message]);
 }
