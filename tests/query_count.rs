@@ -678,7 +678,7 @@ async fn store_calls_per_route() {
     budget("project page", &project_page, 36);
     budget("project page, boosted", &project_boosted, 14);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s),
-    // the top bar, and the GitHub credentials section's one list of stored credentials.
+    // the top bar, and one `list_forge_credentials` read for the credentials section.
     budget("settings", &settings, 20);
     budget("settings, a project", &settings_project, 20);
     budget("settings, boosted", &settings_boosted, 2);
