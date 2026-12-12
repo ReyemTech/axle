@@ -279,7 +279,9 @@ impl Api {
             .map_err(|_| ClientError::Server("malformed whoami reply".into()))
     }
 
-    /// One of this token's sessions: its wake channel and turn state.
+    /// One of this token's sessions: its wake channel and turn state. The session goes in
+    /// the `X-Axl-Session` header, never in the URL; a server from before the header says
+    /// so ([`crate::bridge::receiver::SERVER_LACKS_SESSION_HEADER`]).
     pub async fn session_state(
         &self,
         token: &str,
@@ -288,10 +290,22 @@ impl Api {
         let res = self
             .send(
                 self.client
-                    .get(self.url(&format!("/v1/session?session={session}")))
+                    .get(self.url("/v1/session"))
+                    .header(crate::mcp::SESSION_HEADER, session.to_string())
                     .bearer_auth(token),
             )
             .await?;
+        if res.status() == StatusCode::BAD_REQUEST {
+            let body = res.text().await.unwrap_or_default();
+            return Err(ClientError::Server(
+                if crate::bridge::receiver::is_old_server_rejection(&body) {
+                    crate::bridge::receiver::SERVER_LACKS_SESSION_HEADER.to_string()
+                } else {
+                    let json = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    error_text(&json, StatusCode::BAD_REQUEST)
+                },
+            ));
+        }
         let body = ok_body(res).await?;
         serde_json::from_value(body)
             .map_err(|_| ClientError::Server("malformed session reply".into()))

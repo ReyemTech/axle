@@ -333,6 +333,15 @@ struct Live {
 }
 
 async fn live(store: Arc<dyn Store>, home: &Path) -> Live {
+    live_wrapped(store, home, |app| app).await
+}
+
+/// `live`, its router wrapped by `wrap` (a recorder, or an older server's behaviour).
+async fn live_wrapped(
+    store: Arc<dyn Store>,
+    home: &Path,
+    wrap: impl FnOnce(axum::Router) -> axum::Router,
+) -> Live {
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
         "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
@@ -343,7 +352,7 @@ async fn live(store: Arc<dyn Store>, home: &Path) -> Live {
     let token = state.auth.create("hook").await.unwrap().1;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(axum::serve(listener, router(state.clone())).into_future());
+    tokio::spawn(axum::serve(listener, wrap(router(state.clone()))).into_future());
 
     let session = SessionId::new();
     let res: Value = reqwest::Client::new()
@@ -740,6 +749,134 @@ store_matrix!(urgent_behind_a_full_page_still_wakes, |store: Arc<
     assert_eq!(only.as_array().unwrap().len(), 1);
     assert_eq!(only[0]["subject"], "buried-urgent");
 });
+
+/// The session reads the hooks make, which name the session.
+const SESSION_READS: [&str; 5] = [
+    "/v1/session",
+    "/v1/project",
+    "/v1/leases",
+    "/v1/inbox/summary",
+    "/v1/tasks",
+];
+
+/// Each request's method, path and query, and its `X-Axl-Session` header.
+type Seen = Arc<std::sync::Mutex<Vec<(String, String, Option<String>)>>>;
+
+store_matrix!(
+    hooks_name_the_session_in_the_header_never_the_url,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let seen: Seen = Arc::default();
+        let rec = seen.clone();
+        let l = live_wrapped(store, &home.0, move |app| {
+            app.layer(axum::middleware::map_request(
+                move |req: axum::extract::Request| {
+                    rec.lock().unwrap().push((
+                        req.method().to_string(),
+                        req.uri().to_string(),
+                        req.headers()
+                            .get("x-axl-session")
+                            .map(|v| v.to_str().unwrap().to_string()),
+                    ));
+                    async move { req }
+                },
+            ))
+        })
+        .await;
+        l.hold("rotate the keys").await;
+        l.send_peer("hello", "x", Importance::Urgent).await;
+        seen.lock().unwrap().clear();
+        for event in EVENTS {
+            let (h, t) = (home.0.clone(), l.token.clone());
+            let o = tokio::task::spawn_blocking(move || {
+                hook_envs(&h, &[event], "{}", Some(&t), SLOW_OK)
+            })
+            .await
+            .unwrap();
+            assert_eq!(o.code, 0, "{event}");
+            assert_eq!(o.stderr, "", "{event}");
+        }
+        let seen = seen.lock().unwrap().clone();
+        let session = l.session.to_string();
+        for (method, uri, header) in &seen {
+            assert!(!uri.contains("session="), "{method} {uri}");
+            assert!(!uri.contains(&session), "{method} {uri}");
+            let path = uri.split('?').next().unwrap();
+            if method == "GET" && SESSION_READS.contains(&path) {
+                assert_eq!(header.as_deref(), Some(session.as_str()), "{method} {uri}");
+            }
+        }
+        // Not vacuous: SessionStart read the project, the leases and the inbox.
+        for read in ["/v1/project", "/v1/leases", "/v1/inbox/summary"] {
+            assert!(
+                seen.iter()
+                    .any(|(m, u, _)| m == "GET" && u.starts_with(read)),
+                "{read}: {seen:?}"
+            );
+        }
+    }
+);
+
+/// What a server from before the `X-Axl-Session` header does: its session reads take the
+/// session only from `?session=` and answer axum's 400 without it.
+async fn before_the_header(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = req.uri().path().to_string();
+    let named = req
+        .uri()
+        .query()
+        .is_some_and(|q| q.split('&').any(|p| p.starts_with("session=")));
+    if req.method() == axum::http::Method::GET && SESSION_READS.contains(&path.as_str()) && !named {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            "Failed to deserialize query string: missing field `session`",
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+store_matrix!(
+    a_server_from_before_the_header_leaves_hooks_fail_open,
+    |store: Arc<dyn Store>| async move {
+        let home = TempDir::new();
+        let l = live_wrapped(store, &home.0, |app| {
+            app.layer(axum::middleware::from_fn(before_the_header))
+        })
+        .await;
+        l.hold("rotate the keys").await;
+        l.send_peer("hello", "x", Importance::Urgent).await;
+        for event in EVENTS {
+            let (h, t) = (home.0.clone(), l.token.clone());
+            let o = tokio::task::spawn_blocking(move || {
+                hook_envs(&h, &[event], "{}", Some(&t), SLOW_OK)
+            })
+            .await
+            .unwrap();
+            assert_eq!(o.code, 0, "{event}");
+            // PreCompact reads nothing of the session; every other event says why it has
+            // nothing to add, on one line.
+            if event != "pre-compact" {
+                assert!(
+                    o.stderr
+                        .contains(axle::bridge::receiver::SERVER_LACKS_SESSION_HEADER),
+                    "{event}: {:?}",
+                    o.stderr
+                );
+                assert_eq!(o.stderr.lines().count(), 1, "{event}: {:?}", o.stderr);
+            }
+            assert!(!o.stderr.contains(&l.session.to_string()), "{event}");
+            if event == "session-start" {
+                rules_only(&o, "SessionStart");
+            } else {
+                assert_eq!(o.stdout, "", "{event}");
+            }
+        }
+    }
+);
 
 // ---- Codex payloads. Shapes follow the Codex hooks docs
 // (https://learn.chatgpt.com/docs/hooks.md): common fields session_id, transcript_path,
