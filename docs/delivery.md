@@ -788,9 +788,16 @@ rules; the server counts and shows what they act on.
   below, once per head, naming the unanswered request). A new head gets Axle's own request
   first. The state comes from the engine's snapshot of the PR.
 - **Rebase-only pushes.** Each head's changed files (already read for
-  [file reservations](mcp-tools.md#file-reservations)) are hashed with their hunk headers left out. A head
-  whose hash equals the last reviewed head's carries that review forward: nothing is
-  requested, and the head counts as reviewed for auto-complete. A head with a file GitHub
+  [file reservations](mcp-tools.md#file-reservations)) are hashed with their hunk headers left out, and the
+  engine records each head's hash the first time it sees that head. A head whose hash
+  equals the hash of the head Codex reviewed last (a rebase, or a restack onto a moved
+  parent) carries that review forward: nothing is requested, no round is spent against
+  `review.max_rounds`, and the head counts as reviewed for auto-complete. The decision
+  says "a review was carried forward to head … from reviewed head … (the same patch)".
+  Only the newest round carries: going back to the patch of an older round is reviewed
+  again. Open review threads still hold the PR as before. A reviewed head the engine never
+  saw as the PR's head (it moved on before a snapshot) has no recorded hash, so the next
+  head gets its round. A head with a file GitHub
   sends no patch for (binary, too large, cut at GitHub's limits, or a rename), or with more files than Axle reads, has no hash
   and always gets its round.
 - **No write token, or Codex ignored Axle.** Without `AXL_GITHUB_MERGE_TOKEN` nothing is
