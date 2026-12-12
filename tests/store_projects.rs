@@ -153,6 +153,85 @@ store_matrix_raw!(
     }
 );
 
+/// `web` (repository 1) renamed on the forge to `web-next`.
+fn renamed_web() -> ForgeRepoSeen {
+    ForgeRepoSeen {
+        key: "github.com/acme/web-next".into(),
+        display_name: "web-next".into(),
+        repo_id: 1,
+        full_name: "acme/web-next".into(),
+        archived: false,
+    }
+}
+
+store_matrix!(
+    sync_records_a_renamed_repository_key_as_an_alias,
+    |store: Arc<dyn Store>| async move {
+        sync(&*store, &[repo("web", 1)], true, T0).await;
+        let web = by_key(&*store, "github.com/acme/web").await;
+        let out = sync(&*store, &[renamed_web()], true, T1).await;
+        assert_eq!(
+            out,
+            ForgeRepoSyncOutcome {
+                refreshed: 1,
+                renamed: 1,
+                ..Default::default()
+            }
+        );
+        // The renamed checkout resolves to the original project, also through first contact.
+        assert_eq!(by_key(&*store, "github.com/acme/web-next").await.id, web.id);
+        assert_eq!(by_key(&*store, "github.com/acme/web").await.id, web.id);
+        let contact = store
+            .upsert_project("github.com/acme/web-next", "web-next", T1)
+            .await
+            .unwrap();
+        assert_eq!(contact.id, web.id);
+        let again = sync(&*store, &[renamed_web()], true, T2).await;
+        assert_eq!(
+            again,
+            ForgeRepoSyncOutcome {
+                refreshed: 1,
+                ..Default::default()
+            }
+        );
+        let projects = store.list_projects().await.unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, web.id);
+        assert_eq!(projects[0].key, "github.com/acme/web");
+    }
+);
+
+store_matrix!(
+    sync_of_a_rename_onto_a_live_key_adds_no_alias,
+    |store: Arc<dyn Store>| async move {
+        sync(&*store, &[repo("web", 1)], true, T0).await;
+        let web = by_key(&*store, "github.com/acme/web").await;
+        let other = store
+            .upsert_project("github.com/acme/web-next", "web-next", T0)
+            .await
+            .unwrap();
+        // The live key resolves first: the link moves to its project, nothing is aliased
+        // and no project is created.
+        let out = sync(&*store, &[renamed_web()], true, T1).await;
+        assert_eq!(
+            out,
+            ForgeRepoSyncOutcome {
+                refreshed: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(store.list_projects().await.unwrap().len(), 2);
+        assert_eq!(
+            by_key(&*store, "github.com/acme/web-next").await.id,
+            other.id
+        );
+        assert_eq!(by_key(&*store, "github.com/acme/web").await.id, web.id);
+        let again = sync(&*store, &[renamed_web()], true, T2).await;
+        assert_eq!(again.renamed, 0);
+        assert_eq!(store.list_projects().await.unwrap().len(), 2);
+    }
+);
+
 store_matrix_raw!(
     sync_never_touches_local_keys,
     |store: Arc<dyn Store>, raw: common::RawDb| async move {

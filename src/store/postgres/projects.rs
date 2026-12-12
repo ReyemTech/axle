@@ -140,6 +140,21 @@ async fn sync_forge_repo(
     .bind(sync.now)
     .fetch_one(&mut *c)
     .await?;
+    // As SQLite's: a repository renamed on the forge resolved through its link, so its new
+    // key becomes an alias of the project unless a live project or an alias holds it.
+    let aliased = sqlx::query(
+        "INSERT INTO project_aliases (id, key, project_id, created_at)
+         SELECT $1, $2, $3, $4
+          WHERE NOT EXISTS (SELECT 1 FROM projects WHERE key = $2 AND merged_into IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM project_aliases WHERE key = $2)",
+    )
+    .bind(ProjectId::new().as_uuid())
+    .bind(&repo.key)
+    .bind(project)
+    .bind(sync.now)
+    .execute(&mut *c)
+    .await?;
+    out.renamed += aliased.rows_affected();
     match (created, inserted, was) {
         (true, _, _) => out.created += 1,
         (false, true, _) => out.linked += 1,

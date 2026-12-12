@@ -73,6 +73,10 @@ pub struct ForgeRepoSyncOutcome {
     pub back: u64,
     /// `local/` keys, which are never created or linked from a forge listing.
     pub skipped_local: u64,
+    /// A linked repository listed under a key nothing else holds (renamed or transferred on
+    /// the forge): the key was recorded as an alias of the project its link names, so a
+    /// checkout of the renamed repository resolves there. Also counted above.
+    pub renamed: u64,
 }
 
 /// Whether `key` names a local project (`local/<host>/<folder>`), which a forge listing

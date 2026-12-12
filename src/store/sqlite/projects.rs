@@ -53,7 +53,8 @@ macro_rules! project_cols {
 
 /// Where one listed repository's link points: the live project of its key, else the project
 /// an alias of the key names, else the project its existing link names (a repository renamed
-/// on the forge keeps its project). Merged projects resolve to their survivor.
+/// on the forge keeps its project, and `sync_forge_repo` records the new key as its alias).
+/// Merged projects resolve to their survivor.
 async fn resolve_forge_project(
     c: &mut SqliteConnection,
     in_scope: &str,
@@ -150,6 +151,24 @@ async fn sync_forge_repo(
     .bind(&now)
     .execute(&mut *c)
     .await?;
+    // A repository renamed on the forge resolved through its link: its new key becomes an
+    // alias of the project, unless a live project or an alias holds the key already (then
+    // the key resolved before the link did, or the alias is in place).
+    let aliased = sqlx::query(
+        "INSERT INTO project_aliases (scope_id, id, key, project_id, created_at)
+         SELECT ?1, ?2, ?3, ?4, ?5
+          WHERE NOT EXISTS (SELECT 1 FROM projects
+                             WHERE scope_id = ?1 AND key = ?3 AND merged_into IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM project_aliases WHERE scope_id = ?1 AND key = ?3)",
+    )
+    .bind(in_scope)
+    .bind(ProjectId::new().to_string())
+    .bind(&repo.key)
+    .bind(&project)
+    .bind(&now)
+    .execute(&mut *c)
+    .await?;
+    out.renamed += aliased.rows_affected();
     match (created, was) {
         (true, _) => out.created += 1,
         (false, None) => out.linked += 1,
