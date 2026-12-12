@@ -851,15 +851,15 @@ impl PostgresStore {
                     e.payload::text AS payload, e.created_at, t.title AS task_title,
                     t.project_id AS event_project_id
                FROM task_events e JOIN tasks t
-                 ON t.scope_id = e.scope_id AND t.id = e.task_id
+                 ON t.scope_id = $1 AND t.scope_id = e.scope_id AND t.id = e.task_id
               WHERE e.scope_id = $1
                 AND ($2::uuid IS NULL OR t.project_id = $2 OR EXISTS (
                     SELECT 1 FROM task_projects tp
-                     WHERE tp.scope_id = e.scope_id AND tp.task_id = t.id
+                     WHERE tp.scope_id = $1 AND tp.scope_id = e.scope_id AND tp.task_id = t.id
                        AND tp.project_id = $2))
                 AND ($3::uuid IS NULL OR (e.created_at, e.id) < (
                     SELECT b.created_at, b.id FROM task_events b
-                     WHERE b.scope_id = e.scope_id AND b.id = $3))
+                     WHERE b.scope_id = $1 AND b.scope_id = e.scope_id AND b.id = $3))
               ORDER BY e.created_at DESC, e.id DESC LIMIT $4",
         )
         .bind(in_scope.as_uuid())
