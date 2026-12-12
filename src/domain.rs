@@ -279,40 +279,95 @@ text_enum!(TurnState {
 });
 
 /// How Axle reaches an idle session (`None`: it cannot).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum WakeChannel {
     #[default]
-    #[serde(rename = "none")]
     None,
-    #[serde(rename = "claude-socket")]
     ClaudeSocket,
-    #[serde(rename = "claude-monitor")]
     ClaudeMonitor,
-    #[serde(rename = "codex-app-server")]
     CodexAppServer,
-    #[serde(rename = "opencode-api")]
     OpencodeApi,
     /// The Copilot CLI's UI server (harness adapters step 5).
-    #[serde(rename = "copilot-ui")]
     CopilotUi,
     /// An `axl watch` process the harness runs, reached through the receiver lease.
-    #[serde(rename = "monitor")]
     Monitor,
     /// A harness gateway RPC, reached through the receiver lease like a monitor.
-    #[serde(rename = "gateway")]
     Gateway,
+    /// A wake channel registered by an embedding application, persisted as `ext:<name>`.
+    /// Reads are supported before writes are enabled so older releases can inspect rows
+    /// created by a later release.
+    Extension,
 }
 
-text_enum!(WakeChannel {
-    None => "none",
-    ClaudeSocket => "claude-socket",
-    ClaudeMonitor => "claude-monitor",
-    CodexAppServer => "codex-app-server",
-    OpencodeApi => "opencode-api",
-    CopilotUi => "copilot-ui",
-    Monitor => "monitor",
-    Gateway => "gateway",
-});
+impl WakeChannel {
+    /// The persisted and wire representation of this channel.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ClaudeSocket => "claude-socket",
+            Self::ClaudeMonitor => "claude-monitor",
+            Self::CodexAppServer => "codex-app-server",
+            Self::OpencodeApi => "opencode-api",
+            Self::CopilotUi => "copilot-ui",
+            Self::Monitor => "monitor",
+            Self::Gateway => "gateway",
+            Self::Extension => "extension",
+        }
+    }
+}
+
+impl FromStr for WakeChannel {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "none" => Ok(Self::None),
+            "claude-socket" => Ok(Self::ClaudeSocket),
+            "claude-monitor" => Ok(Self::ClaudeMonitor),
+            "codex-app-server" => Ok(Self::CodexAppServer),
+            "opencode-api" => Ok(Self::OpencodeApi),
+            "copilot-ui" => Ok(Self::CopilotUi),
+            "monitor" => Ok(Self::Monitor),
+            "gateway" => Ok(Self::Gateway),
+            "extension" => Ok(Self::Extension),
+            _ if value
+                .strip_prefix("ext:")
+                .is_some_and(|name| !name.is_empty()) =>
+            {
+                Ok(Self::Extension)
+            }
+            _ => Err(format!("unknown WakeChannel {:?}", value)),
+        }
+    }
+}
+
+impl fmt::Display for WakeChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for WakeChannel {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.as_str())
+    }
+}
+
+/// Read any nonempty `ext:` channel as the marker. The heartbeat handler gates writes until
+/// a later release, after all supported readers understand the persisted form.
+impl<'de> Deserialize<'de> for WakeChannel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
 
 /// Whether an attempt woke a live session or started a headless run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
