@@ -67,6 +67,7 @@ mod process_metrics;
 mod projects;
 mod reservations;
 mod review_jobs;
+mod rollup;
 mod scoped_pool;
 mod scopes;
 mod settings;
@@ -1578,6 +1579,30 @@ impl Store for SqliteStore {
         group: UsageGroup,
     ) -> StoreResult<Vec<UsageRow>> {
         SqliteStore::usage_summary(self, filter, group).await
+    }
+
+    async fn usage_summary_raw(
+        &self,
+        filter: &UsageFilter,
+        group: UsageGroup,
+    ) -> StoreResult<Vec<UsageRow>> {
+        SqliteStore::usage_summary_raw(self, filter, group).await
+    }
+
+    async fn rebuild_rollup(
+        &self,
+        domain: crate::store::rollup::RollupDomain,
+        since: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> StoreResult<crate::store::rollup::RollupRebuilt> {
+        SqliteStore::rebuild_rollup(self, domain, since, now).await
+    }
+
+    async fn rollup_state(
+        &self,
+        domain: crate::store::rollup::RollupDomain,
+    ) -> StoreResult<Option<crate::store::rollup::RollupState>> {
+        SqliteStore::rollup_state(self, domain).await
     }
 
     async fn usage_to_reprice(

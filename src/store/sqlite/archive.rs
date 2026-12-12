@@ -718,6 +718,9 @@ impl SqliteStore {
                 )
             })
             .collect();
+        // The rollups are derived, never exported: recomputed from the rows as they now stand.
+        super::rollup::rebuild_usage(&mut tx, in_scope, None, time::OffsetDateTime::now_utc())
+            .await?;
         verify_counts(&before, &written, &counts(&mut tx, in_scope).await?)?;
         let Some(mut report) = report else {
             tx.commit().await.map_err(StoreError::from)?;

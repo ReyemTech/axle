@@ -290,6 +290,11 @@ enum Command {
         #[command(subcommand)]
         command: UsageCommand,
     },
+    /// The stats rollups behind the usage page (needs DATABASE_URL)
+    Stats {
+        #[command(subcommand)]
+        command: StatsCommand,
+    },
     /// Move all Axle data to another server: this machine's local server to a server URL, a
     /// server URL to this machine's local service, or server to server. The source is kept.
     Move {
@@ -382,6 +387,21 @@ enum UsageCommand {
         /// Only records that have no price yet
         #[arg(long)]
         unpriced: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum StatsCommand {
+    /// Recompute a rollup from the raw rows: every hour that received rows since --since, or
+    /// all of it. Safe while the server runs (writers wait for it)
+    Rebuild {
+        /// The rollup to rebuild (default: every one). Known: usage
+        #[arg(long)]
+        domain: Option<String>,
+        /// Only the hours holding rows received at or after this time: YYYY-MM-DD (UTC) or
+        /// RFC 3339
+        #[arg(long)]
+        since: Option<String>,
     },
 }
 
@@ -766,6 +786,7 @@ async fn main() -> ExitCode {
         Command::Scope { command } => scope_cmd(command).await,
         Command::Host { command } => host(command).await,
         Command::Usage { command } => usage(command).await,
+        Command::Stats { command } => stats(command).await,
         Command::Report { command } => return report_cmd(command).await,
         Command::Move {
             from,
@@ -1931,6 +1952,36 @@ async fn usage(command: UsageCommand) -> CliResult {
         "axl: repriced {} records ({} without a price)",
         done.updated, done.unpriced
     );
+    Ok(())
+}
+
+async fn stats(command: StatsCommand) -> CliResult {
+    use axle::store::rollup::RollupDomain;
+    let StatsCommand::Rebuild { domain, since } = command;
+    let domains: Vec<RollupDomain> = match domain.as_deref() {
+        Some(d) => vec![d.parse::<RollupDomain>()?],
+        None => RollupDomain::ALL.to_vec(),
+    };
+    let since = since
+        .as_deref()
+        .map(axle::service::usage::parse_since)
+        .transpose()?;
+    let store: Arc<dyn Store> = open_store(&backend_from_env()?).await?;
+    for d in domains {
+        let done = store.rebuild_rollup(d, since, SystemClock.now()).await?;
+        match done.buckets {
+            Some(n) => eprintln!(
+                "axl: rebuilt {n} hour(s) of the {} rollup ({} rows)",
+                d.as_str(),
+                done.rows
+            ),
+            None => eprintln!(
+                "axl: rebuilt the {} rollup ({} rows)",
+                d.as_str(),
+                done.rows
+            ),
+        }
+    }
     Ok(())
 }
 

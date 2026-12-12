@@ -12,6 +12,8 @@ use crate::store::{
 
 use super::SqliteStore;
 use super::common::{live_agent, live_project, opt_uuid, parse_text, ts, uuid_of};
+use super::rollup;
+use crate::store::rollup::merge_deltas;
 
 /// The aggregate statement for `group` (binds: scope, from, to, project, agents, harnesses,
 /// hosts (each a JSON array, or NULL for any), model, billing, task mode 0 none / 1 no task / 2 task / 3 task and subtasks, task id).
@@ -138,9 +140,24 @@ impl SqliteStore {
             Some(p) => Some(live_project(&mut tx, in_scope, p).await?),
             None => None,
         };
+        let mut deltas = Vec::new();
         for r in batch.records {
             let id = UsageId::new();
             let priced = pricer.price(&r.model, r.speed.as_deref(), &r.counts);
+            // The stored record this key may merge into, as the rollup counted it.
+            let existing: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM usage_records WHERE scope_id = ?1 AND harness = ?2
+                    AND dedupe_key = ?3",
+            )
+            .bind(in_scope)
+            .bind(&batch.agent.harness)
+            .bind(&r.key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let old = match &existing {
+                Some(e) => rollup::usage_facts(&mut tx, in_scope, e).await?,
+                None => None,
+            };
             let row = sqlx::query(
                 "INSERT INTO usage_records (scope_id, id, harness, dedupe_key, session_id, agent_id,
                      project_id, token_id, model, input_tokens, output_tokens,
@@ -216,6 +233,9 @@ impl SqliteStore {
                     .execute(&mut *tx)
                     .await?;
                 }
+                if let Some(new) = rollup::usage_facts(&mut tx, in_scope, &id.to_string()).await? {
+                    deltas.extend(new.deltas());
+                }
             } else {
                 written.duplicate += 1;
                 let model: String = row.try_get("model")?;
@@ -231,8 +251,13 @@ impl SqliteStore {
                 .bind(stored.to_string())
                 .execute(&mut *tx)
                 .await?;
+                let new = rollup::usage_facts(&mut tx, in_scope, &stored.to_string()).await?;
+                if let (Some(old), Some(new)) = (&old, new) {
+                    deltas.extend(new.change_from(old));
+                }
             }
         }
+        rollup::apply_usage_deltas(&mut tx, in_scope, &merge_deltas(deltas)).await?;
         tx.commit().await?;
         Ok(written)
     }
@@ -290,7 +315,17 @@ impl SqliteStore {
         }))
     }
 
+    /// Through the rollup (`rollup.rs`); `usage_summary_raw` is the reference it equals.
     pub(super) async fn usage_summary(
+        &self,
+        filter: &UsageFilter,
+        group: UsageGroup,
+    ) -> StoreResult<Vec<UsageRow>> {
+        self.usage_summary_rollup(filter, group).await
+    }
+
+    /// The summary straight from `usage_records` and `usage_allocations`.
+    pub(super) async fn usage_summary_raw(
         &self,
         filter: &UsageFilter,
         group: UsageGroup,
@@ -375,7 +410,9 @@ impl SqliteStore {
     ) -> StoreResult<()> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
+        let mut deltas = Vec::new();
         for (id, priced) in costs {
+            let old = rollup::usage_facts(&mut tx, in_scope, &id.to_string()).await?;
             sqlx::query(
                 "UPDATE usage_records SET cost_micros = ?2, price_ref = ?3
                          WHERE scope_id = ?1 AND id = ?4",
@@ -386,7 +423,12 @@ impl SqliteStore {
             .bind(id.to_string())
             .execute(&mut *tx)
             .await?;
+            let new = rollup::usage_facts(&mut tx, in_scope, &id.to_string()).await?;
+            if let (Some(old), Some(new)) = (&old, new) {
+                deltas.extend(new.change_from(old));
+            }
         }
+        rollup::apply_usage_deltas(&mut tx, in_scope, &merge_deltas(deltas)).await?;
         tx.commit().await?;
         Ok(())
     }

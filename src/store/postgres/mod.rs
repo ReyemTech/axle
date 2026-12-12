@@ -65,6 +65,7 @@ mod projects;
 mod reservations;
 mod review_jobs;
 pub mod roles;
+mod rollup;
 mod scoped_pool;
 mod scopes;
 mod settings;
@@ -1594,6 +1595,30 @@ impl Store for PostgresStore {
         group: UsageGroup,
     ) -> StoreResult<Vec<UsageRow>> {
         PostgresStore::usage_summary(self, filter, group).await
+    }
+
+    async fn usage_summary_raw(
+        &self,
+        filter: &UsageFilter,
+        group: UsageGroup,
+    ) -> StoreResult<Vec<UsageRow>> {
+        PostgresStore::usage_summary_raw(self, filter, group).await
+    }
+
+    async fn rebuild_rollup(
+        &self,
+        domain: crate::store::rollup::RollupDomain,
+        since: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> StoreResult<crate::store::rollup::RollupRebuilt> {
+        PostgresStore::rebuild_rollup(self, domain, since, now).await
+    }
+
+    async fn rollup_state(
+        &self,
+        domain: crate::store::rollup::RollupDomain,
+    ) -> StoreResult<Option<crate::store::rollup::RollupState>> {
+        PostgresStore::rollup_state(self, domain).await
     }
 
     async fn usage_to_reprice(

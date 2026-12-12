@@ -13,6 +13,8 @@ use crate::store::{
 
 use super::PostgresStore;
 use super::common::{begin, live_agent, live_project, opt_id, parse_text};
+use super::rollup;
+use crate::store::rollup::{RollupDomain, merge_deltas};
 
 /// The aggregate statement for `group` (binds: from, to, project, agents, harnesses, hosts
 /// (each an array, empty for any), model, billing, task mode 0 none / 1 no task / 2 task / 3 task and subtasks, task id).
@@ -96,6 +98,60 @@ fn counts_from(row: &PgRow) -> StoreResult<UsageCounts> {
     })
 }
 
+/// The record insert, with `$conflict` as its `ON CONFLICT (scope_id, harness, dedupe_key)`
+/// action (binds: `bind_record`).
+macro_rules! insert_usage_sql {
+    ($conflict:literal) => {
+        concat!(
+            "INSERT INTO usage_records (id, harness, dedupe_key, session_id, agent_id,
+                 project_id, token_id, model, input_tokens, output_tokens,
+                 cache_write_5m_tokens, cache_write_1h_tokens, cache_read_tokens,
+                 reasoning_tokens, speed, billing, cost_micros, price_ref, parser,
+                 harness_session_id, occurred_at, received_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                     $17, $18, $19, $20, $21, $22)
+             ON CONFLICT (scope_id, harness, dedupe_key) ",
+            $conflict,
+            " RETURNING id, model, speed, input_tokens, output_tokens, cache_write_5m_tokens,
+                       cache_write_1h_tokens, cache_read_tokens, reasoning_tokens"
+        )
+    };
+}
+
+/// `insert_usage_sql!`'s binds for record `r` of `batch`.
+fn bind_record<'q>(
+    q: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    id: UsageId,
+    batch: &'q UsageBatch<'_>,
+    r: &'q crate::store::NewUsage,
+    agent: crate::domain::AgentId,
+    project: Option<crate::domain::ProjectId>,
+    priced: Option<&'q Priced>,
+) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    q.bind(id.as_uuid())
+        .bind(&batch.agent.harness)
+        .bind(&r.key)
+        .bind(batch.session.as_uuid())
+        .bind(agent.as_uuid())
+        .bind(project.map(|p| p.as_uuid()))
+        .bind(batch.token.as_uuid())
+        .bind(&r.model)
+        .bind(r.counts.input)
+        .bind(r.counts.output)
+        .bind(r.counts.cache_write_5m)
+        .bind(r.counts.cache_write_1h)
+        .bind(r.counts.cache_read)
+        .bind(r.counts.reasoning)
+        .bind(&r.speed)
+        .bind(r.billing.as_str())
+        .bind(priced.map(|p| p.cost_micros))
+        .bind(priced.map(|p| p.price_ref.as_str()))
+        .bind(batch.parser)
+        .bind(batch.harness_session_id)
+        .bind(r.occurred_at)
+        .bind(batch.now)
+}
+
 /// The tasks `session` held at `at`: claimed by it (a `claimed`, which covers a resume and
 /// a same-agent takeover, or a `lease_expired_takeover`) at or before `at`, with no release,
 /// finish or claim by another session after that claim and up to `at`. A session that
@@ -130,23 +186,49 @@ impl PostgresStore {
     ) -> StoreResult<UsageWritten> {
         let mut written = UsageWritten::default();
         let mut tx = begin(&self.db).await?;
+        rollup::lock_rollup_shared(&mut tx, RollupDomain::Usage).await?;
         let agent = live_agent(&mut tx, batch.agent.id).await?;
         let project = match batch.agent.project_id {
             Some(p) => Some(live_project(&mut tx, p).await?),
             None => None,
         };
+        let mut deltas = Vec::new();
         for r in batch.records {
             let id = UsageId::new();
             let priced = pricer.price(&r.model, r.speed.as_deref(), &r.counts);
-            let row = sqlx::query(
-                "INSERT INTO usage_records (id, harness, dedupe_key, session_id, agent_id,
-                     project_id, token_id, model, input_tokens, output_tokens,
-                     cache_write_5m_tokens, cache_write_1h_tokens, cache_read_tokens,
-                     reasoning_tokens, speed, billing, cost_micros, price_ref, parser,
-                     harness_session_id, occurred_at, received_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                         $17, $18, $19, $20, $21, $22)
-                 ON CONFLICT (scope_id, harness, dedupe_key) DO UPDATE SET
+            // The stored record this key merges into, locked and read as the rollup counted
+            // it; with none, a plain insert. An insert that loses a race to the same key
+            // reads the winner's committed row and merges into it.
+            let (row, old) = loop {
+                let existing: Option<Uuid> = sqlx::query_scalar(
+                    "SELECT id FROM usage_records WHERE harness = $1 AND dedupe_key = $2
+                        FOR UPDATE",
+                )
+                .bind(&batch.agent.harness)
+                .bind(&r.key)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(existing) = existing else {
+                    let row = bind_record(
+                        sqlx::query(insert_usage_sql!("DO NOTHING")),
+                        id,
+                        batch,
+                        r,
+                        agent,
+                        project,
+                        priced.as_ref(),
+                    )
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    match row {
+                        Some(row) => break (Some(row), None),
+                        None => continue,
+                    }
+                };
+                let old = rollup::usage_facts(&mut tx, existing).await?;
+                let row = bind_record(
+                    sqlx::query(insert_usage_sql!(
+                        "DO UPDATE SET
                      input_tokens = GREATEST(usage_records.input_tokens, excluded.input_tokens),
                      output_tokens = GREATEST(usage_records.output_tokens,
                                               excluded.output_tokens),
@@ -158,34 +240,19 @@ impl PostgresStore {
                                                   excluded.cache_read_tokens),
                      reasoning_tokens = GREATEST(usage_records.reasoning_tokens,
                                                  excluded.reasoning_tokens)
-                 WHERE usage_records.token_id = excluded.token_id
-                 RETURNING id, model, speed, input_tokens, output_tokens, cache_write_5m_tokens,
-                           cache_write_1h_tokens, cache_read_tokens, reasoning_tokens",
-            )
-            .bind(id.as_uuid())
-            .bind(&batch.agent.harness)
-            .bind(&r.key)
-            .bind(batch.session.as_uuid())
-            .bind(agent.as_uuid())
-            .bind(project.map(|p| p.as_uuid()))
-            .bind(batch.token.as_uuid())
-            .bind(&r.model)
-            .bind(r.counts.input)
-            .bind(r.counts.output)
-            .bind(r.counts.cache_write_5m)
-            .bind(r.counts.cache_write_1h)
-            .bind(r.counts.cache_read)
-            .bind(r.counts.reasoning)
-            .bind(&r.speed)
-            .bind(r.billing.as_str())
-            .bind(priced.as_ref().map(|p| p.cost_micros))
-            .bind(priced.as_ref().map(|p| p.price_ref.as_str()))
-            .bind(batch.parser)
-            .bind(batch.harness_session_id)
-            .bind(r.occurred_at)
-            .bind(batch.now)
-            .fetch_optional(&mut *tx)
-            .await?;
+                 WHERE usage_records.token_id = excluded.token_id"
+                    )),
+                    id,
+                    batch,
+                    r,
+                    agent,
+                    project,
+                    priced.as_ref(),
+                )
+                .fetch_optional(&mut *tx)
+                .await?;
+                break (row, old);
+            };
             // No row: another token already holds this key. Its counts are not ours to merge.
             let Some(row) = row else {
                 written.duplicate += 1;
@@ -212,6 +279,9 @@ impl PostgresStore {
                     .execute(&mut *tx)
                     .await?;
                 }
+                if let Some(new) = rollup::usage_facts(&mut tx, id.as_uuid()).await? {
+                    deltas.extend(new.deltas());
+                }
             } else {
                 written.duplicate += 1;
                 let model: String = row.try_get("model")?;
@@ -225,8 +295,13 @@ impl PostgresStore {
                 .bind(stored.as_uuid())
                 .execute(&mut *tx)
                 .await?;
+                let new = rollup::usage_facts(&mut tx, stored.as_uuid()).await?;
+                if let (Some(old), Some(new)) = (&old, new) {
+                    deltas.extend(new.change_from(old));
+                }
             }
         }
+        rollup::apply_usage_deltas(&mut tx, &merge_deltas(deltas)).await?;
         tx.commit().await?;
         Ok(written)
     }
@@ -281,7 +356,17 @@ impl PostgresStore {
         }))
     }
 
+    /// Through the rollup (`rollup.rs`); `usage_summary_raw` is the reference it equals.
     pub(super) async fn usage_summary(
+        &self,
+        filter: &UsageFilter,
+        group: UsageGroup,
+    ) -> StoreResult<Vec<UsageRow>> {
+        self.usage_summary_rollup(filter, group).await
+    }
+
+    /// The summary straight from `usage_records` and `usage_allocations`.
+    pub(super) async fn usage_summary_raw(
         &self,
         filter: &UsageFilter,
         group: UsageGroup,
@@ -367,15 +452,23 @@ impl PostgresStore {
         &self,
         costs: &[(UsageId, Option<Priced>)],
     ) -> StoreResult<()> {
-        let mut tx = self.db.write().await?;
+        let mut tx = begin(&self.db).await?;
+        rollup::lock_rollup_shared(&mut tx, RollupDomain::Usage).await?;
+        let mut deltas = Vec::new();
         for (id, priced) in costs {
+            let old = rollup::usage_facts(&mut tx, id.as_uuid()).await?;
             sqlx::query("UPDATE usage_records SET cost_micros = $1, price_ref = $2 WHERE id = $3")
                 .bind(priced.as_ref().map(|p| p.cost_micros))
                 .bind(priced.as_ref().map(|p| p.price_ref.as_str()))
                 .bind(id.as_uuid())
                 .execute(&mut *tx)
                 .await?;
+            let new = rollup::usage_facts(&mut tx, id.as_uuid()).await?;
+            if let (Some(old), Some(new)) = (&old, new) {
+                deltas.extend(new.change_from(old));
+            }
         }
+        rollup::apply_usage_deltas(&mut tx, &merge_deltas(deltas)).await?;
         tx.commit().await?;
         Ok(())
     }

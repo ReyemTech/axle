@@ -19,6 +19,8 @@
 pub mod app_key;
 pub mod archive_seed;
 pub mod bench;
+#[macro_use]
+pub mod rollup;
 pub mod fake_bin;
 pub mod github_stub;
 

@@ -393,6 +393,16 @@ pub const TABLES: &[TableSpec] = &[
     ]),
     // ---------------------------------------------------------------- not exported
     TableSpec {
+        name: "usage_rollup",
+        decision: Decision::Rebuilt(
+            "hourly sums of usage_records; the import recomputes it from the imported records",
+        ),
+    },
+    TableSpec {
+        name: "rollup_state",
+        decision: Decision::Rebuilt("the rollups' reconcile cursor; set by the import's rebuild"),
+    },
+    TableSpec {
         name: "outbox",
         decision: Decision::Rebuilt(
             "event hints for live streams, never read back; the target's outbox sequence is \

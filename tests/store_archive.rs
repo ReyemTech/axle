@@ -1023,7 +1023,8 @@ async fn check_backfill(raw: &RawDb) {
     const LATER: &str = "'review_jobs', 'review_receipts', 'engine_work', 'pr_snapshots', \
          'engine_marks', 'engine_actions', 'engine_shadow_diffs', 'forge_accounts', \
          'forge_credentials', 'forge_webhook_deliveries', 'forge_webhook_health', \
-         'engine_observations', 'engine_sends', 'dependency_notices'";
+         'engine_observations', 'engine_sends', 'dependency_notices', 'usage_rollup', \
+         'rollup_state'";
     let scope = raw
         .text("SELECT CAST(id AS TEXT) FROM scopes WHERE name = 'default'")
         .await;
