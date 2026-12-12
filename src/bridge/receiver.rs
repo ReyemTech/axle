@@ -266,9 +266,11 @@ impl ReceiverClient {
         &self,
         stream_http: &reqwest::Client,
     ) -> Result<reqwest::Response, Rejected> {
-        let url = format!("{}/v1/events?session={}", self.server_url, self.session);
+        // The session goes in a header, never the URL.
+        let url = format!("{}/v1/events", self.server_url);
         let res = stream_http
             .get(url)
+            .header(crate::mcp::SESSION_HEADER, self.session.to_string())
             .bearer_auth(&self.token)
             .send()
             .await

@@ -390,15 +390,14 @@ async fn wake_round(
     // After the listeners stopped for an in-place switch (`reexec`): what was published
     // since, replayed by the server; what was already taken is skipped below by its id.
     let replay = busy.replay_for(session);
-    let request = match replay {
-        // The session goes in a header, not the URL (`/v1/events` reads either).
-        Some(ms) => stream_http
-            .get(format!("{}/v1/events?replay_ms={ms}", config.server_url))
-            .header(crate::mcp::SESSION_HEADER, session.to_string()),
-        None => stream_http.get(format!("{}/v1/events?session={session}", config.server_url)),
+    // The session goes in a header, never the URL (`/v1/events` reads either).
+    let url = match replay {
+        Some(ms) => format!("{}/v1/events?replay_ms={ms}", config.server_url),
+        None => format!("{}/v1/events", config.server_url),
     };
-    let url = format!("{}/v1/events", config.server_url);
-    let mut response = request
+    let mut response = stream_http
+        .get(&url)
+        .header(crate::mcp::SESSION_HEADER, session.to_string())
         .bearer_auth(token)
         .send()
         .await

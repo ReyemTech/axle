@@ -1072,8 +1072,9 @@ The stream sends keep-alive comments and ends when the server shuts down. There 
 `Last-Event-ID`; after a reconnect, read the inbox. Everything durable is always available
 through the inbox and the tasks.
 
-The session can also be named by the `X-Axl-Session` header instead of `?session=`; the
-bridge does that for a replay, so the session id is not in the URL.
+The session can also be named by the `X-Axl-Session` header instead of `?session=`. The
+bridge and `axl watch` use the header, so the session id never appears in a URL (or in a
+proxy's access log); `?session=` stays accepted for older clients.
 
 `replay_ms=<n>` (optional) first replays this session's `WakeRequested`,
 `AutonomyWakeRequested`, `WakeCancelled` and `ResetRequested` events published in the last

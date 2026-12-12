@@ -1663,6 +1663,15 @@ store_matrix!(a_long_replay_is_paged_and_then_marked_done, |store: Arc<
     assert_eq!(wakes, 1200);
 });
 
+/// The session a bridge's `/v1/events` request names (its `X-Axl-Session` header).
+fn session_of(h: &axum::http::HeaderMap) -> String {
+    h.get("x-axl-session")
+        .expect("the bridge names its session in a header")
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
 /// What each `/v1/events` request asked: (`replay_ms`, `session` in the query, the
 /// `X-Axl-Session` header).
 type Asked = Arc<Mutex<Vec<(Option<String>, Option<String>, Option<String>)>>>;
@@ -1775,32 +1784,30 @@ async fn a_replay_cut_off_midway_is_asked_for_again() {
 /// sees it): the first connection ends at once, the second delivers a wake for the
 /// session and ends, and `/v1/wake/result` reports are recorded.
 async fn fake_restarting_events(connections: Arc<Mutex<u32>>, reports: Seen) -> String {
-    use axum::extract::Query;
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::{get, post};
 
     let app = axum::Router::new()
         .route(
             "/v1/events",
-            get(
-                move |Query(q): Query<std::collections::HashMap<String, String>>| async move {
-                    let n = {
-                        let mut c = connections.lock().unwrap();
-                        *c += 1;
-                        *c
-                    };
-                    let body = if n == 1 {
-                        ": hello\n\n".to_string()
-                    } else {
-                        let data = serde_json::json!({
-                            "session": q["session"], "task": null,
-                            "trigger": "queue", "text": "after restart",
-                        });
-                        format!("event: WakeRequested\ndata: {data}\n\n")
-                    };
-                    ([("content-type", "text/event-stream")], body)
-                },
-            ),
+            get(move |h: axum::http::HeaderMap| async move {
+                let q = session_of(&h);
+                let n = {
+                    let mut c = connections.lock().unwrap();
+                    *c += 1;
+                    *c
+                };
+                let body = if n == 1 {
+                    ": hello\n\n".to_string()
+                } else {
+                    let data = serde_json::json!({
+                        "session": q, "task": null,
+                        "trigger": "queue", "text": "after restart",
+                    });
+                    format!("event: WakeRequested\ndata: {data}\n\n")
+                };
+                ([("content-type", "text/event-stream")], body)
+            }),
         )
         .route(
             "/v1/wake/result",
@@ -2052,7 +2059,6 @@ async fn fake_dropping_events(
     connections: Arc<Mutex<u32>>,
     reports: Seen,
 ) -> String {
-    use axum::extract::Query;
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
@@ -2062,39 +2068,38 @@ async fn fake_dropping_events(
     let app = axum::Router::new()
         .route(
             "/v1/events",
-            get(
-                move |Query(q): Query<std::collections::HashMap<String, String>>| async move {
-                    let n = {
-                        let mut c = connections.lock().unwrap();
-                        *c += 1;
-                        *c as usize
-                    };
-                    let headers = [("content-type", "text/event-stream")];
-                    match streams.get(n - 1) {
-                        Some(wakes) => {
-                            let body: String = wakes
-                                .iter()
-                                .map(|(id, text, steer_ok)| {
-                                    let data = serde_json::json!({
-                                        "session": q["session"], "task": null,
-                                        "trigger": "human_post", "text": text,
-                                        "steer_ok": steer_ok, "id": id,
-                                    });
-                                    format!("event: WakeRequested\ndata: {data}\n\n")
-                                })
-                                .collect();
-                            (headers, body).into_response()
-                        }
-                        None => {
-                            let silent = futures_util::stream::once(async {
-                                Ok::<_, std::convert::Infallible>(": hello\n\n".to_string())
+            get(move |h: axum::http::HeaderMap| async move {
+                let q = session_of(&h);
+                let n = {
+                    let mut c = connections.lock().unwrap();
+                    *c += 1;
+                    *c as usize
+                };
+                let headers = [("content-type", "text/event-stream")];
+                match streams.get(n - 1) {
+                    Some(wakes) => {
+                        let body: String = wakes
+                            .iter()
+                            .map(|(id, text, steer_ok)| {
+                                let data = serde_json::json!({
+                                    "session": q, "task": null,
+                                    "trigger": "human_post", "text": text,
+                                    "steer_ok": steer_ok, "id": id,
+                                });
+                                format!("event: WakeRequested\ndata: {data}\n\n")
                             })
-                            .chain(futures_util::stream::pending());
-                            (headers, axum::body::Body::from_stream(silent)).into_response()
-                        }
+                            .collect();
+                        (headers, body).into_response()
                     }
-                },
-            ),
+                    None => {
+                        let silent = futures_util::stream::once(async {
+                            Ok::<_, std::convert::Infallible>(": hello\n\n".to_string())
+                        })
+                        .chain(futures_util::stream::pending());
+                        (headers, axum::body::Body::from_stream(silent)).into_response()
+                    }
+                }
+            }),
         )
         .route(
             "/v1/wake/result",
@@ -2487,7 +2492,6 @@ const PANE_SESSION: &str = "11111111-2222-4333-8444-555555555555";
 /// `ResetRequested` (after `after`) for whichever session opens it (asking for `expect`), and
 /// `/v1/handoff/reset` reports are recorded.
 async fn reset_server(seen: Seen, expect: String, still_wanted: bool, after: Duration) -> String {
-    use axum::extract::Query;
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::sse::{Event as Sse, KeepAlive};
     use axum::routing::{get, post};
@@ -2532,33 +2536,32 @@ async fn reset_server(seen: Seen, expect: String, still_wanted: bool, after: Dur
         )
         .route(
             "/v1/events",
-            get(
-                move |_h: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>| {
-                    let expect = expect.clone();
-                    async move {
-                        let data = serde_json::json!({
-                            "session": q["session"],
-                            "handoff": "01a23300-0000-7000-8000-000000000001",
-                            "driver": "herdr",
-                            "expect": expect,
-                            "id": "reset-1",
-                        });
-                        let first = futures_util::stream::once(async move {
-                            tokio::time::sleep(after).await;
-                            Ok::<_, std::convert::Infallible>(
-                                Sse::default()
-                                    .event("ResetRequested")
-                                    .data(data.to_string()),
-                            )
-                        });
-                        axum::response::Sse::new(futures_util::StreamExt::chain(
-                            first,
-                            futures_util::stream::pending(),
-                        ))
-                        .keep_alive(KeepAlive::default())
-                    }
-                },
-            ),
+            get(move |_h: HeaderMap| {
+                let q = session_of(&_h);
+                let expect = expect.clone();
+                async move {
+                    let data = serde_json::json!({
+                        "session": q,
+                        "handoff": "01a23300-0000-7000-8000-000000000001",
+                        "driver": "herdr",
+                        "expect": expect,
+                        "id": "reset-1",
+                    });
+                    let first = futures_util::stream::once(async move {
+                        tokio::time::sleep(after).await;
+                        Ok::<_, std::convert::Infallible>(
+                            Sse::default()
+                                .event("ResetRequested")
+                                .data(data.to_string()),
+                        )
+                    });
+                    axum::response::Sse::new(futures_util::StreamExt::chain(
+                        first,
+                        futures_util::stream::pending(),
+                    ))
+                    .keep_alive(KeepAlive::default())
+                }
+            }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
