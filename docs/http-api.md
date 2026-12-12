@@ -1083,7 +1083,8 @@ for the rest of the process (its tools and everything else keep working), and `a
 exits with the same error. Upgrade the server before the agents.
 
 Each stream sends `event: Cursor` with `{"at": <Unix ms>}`, the server's clock: once when it
-opens (after any replay) and then every 30 seconds while it has nothing older to send.
+opens (after any replay) and then every 30 seconds, each only while it has nothing older to
+send and no event is still being written to the outbox (one that is skips that position).
 Everything the stream carries from before that position, less 2 seconds, was sent ahead of
 it. A client keeps the last one it read.
 

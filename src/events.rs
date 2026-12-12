@@ -271,6 +271,18 @@ pub struct EventBus {
     /// How many events this process has published: a reader that noted it before reading
     /// knows its read is current while it is unchanged (`published`).
     published: Arc<std::sync::atomic::AtomicU64>,
+    /// Publishes under way: counted before the event's time is read, until it is broadcast
+    /// (or failed). See [`EventBus::settled`].
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Counts one publish as under way until dropped.
+struct InFlight(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl EventBus {
@@ -281,6 +293,7 @@ impl EventBus {
             clock,
             tx,
             published: Arc::default(),
+            in_flight: Arc::default(),
         }
     }
 
@@ -293,6 +306,11 @@ impl EventBus {
 
     /// Writes the outbox row, then broadcasts to current subscribers (having none is fine).
     pub async fn publish(&self, event: Event) -> StoreResult<()> {
+        // Counted before the time is read and until the broadcast: a time read while none
+        // is under way is later than every outbox row not yet broadcast (`settled`).
+        self.in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _in_flight = InFlight(self.in_flight.clone());
         let payload = serde_json::to_value(&event).expect("events serialise");
         self.store
             .insert_outbox(event.name(), event.project_id(), &payload, self.clock.now())
@@ -309,6 +327,14 @@ impl EventBus {
         if let Err(e) = self.publish(event).await {
             eprintln!("axl: failed to publish event: {e}");
         }
+    }
+
+    /// No publish is under way: every event whose time was read before this call has been
+    /// written to the outbox and broadcast. A `/v1/events` position (`Cursor`) is read
+    /// first and issued only when this holds, so an outbox write slow to commit (a busy
+    /// SQLite write lock) is never stamped before a position a replay starts from.
+    pub fn settled(&self) -> bool {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {

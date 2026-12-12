@@ -1804,6 +1804,91 @@ store_matrix!(
     }
 );
 
+// An event stamped before a position but written to the outbox after it (a slow commit:
+// the SQLite write lock held past the allowance) is still replayed from the client's
+// position: no position is issued while a publish is under way, so the client's last one
+// stays before the event's time.
+store_matrix!(
+    a_slow_outbox_write_is_never_stamped_before_a_position,
+    |store: Arc<dyn Store>| async move {
+        use common::pausing_store::PausingStore;
+
+        let paused_store = PausingStore::new(store);
+        let clock = Arc::new(axle::clock::TestClock::new(time::OffsetDateTime::now_utc()));
+        let config = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+            _ => None,
+        })
+        .unwrap();
+        let state = AppState::new(paused_store.clone(), clock.clone(), config);
+        let token = state.auth.create("wake").await.unwrap().1;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let _srv = serve(state.clone(), listener);
+        let cfg = wake_config(&server, &token);
+        register(&server, &token, &cfg).await;
+        let session = cfg.session_id;
+
+        // The client's position before the event.
+        let mut res = open_stream(&server, &token, session, "").await;
+        let seen = read_events(&mut res, "Cursor").await;
+        let at: u64 = serde_json::from_str::<Value>(&seen.last().unwrap().1).unwrap()["at"]
+            .as_u64()
+            .unwrap();
+        drop(res);
+
+        // A publish stamped one second later whose outbox write is held.
+        clock.advance(time::Duration::seconds(1));
+        let mut held = paused_store.pause_at("insert_outbox");
+        let publishing = {
+            let bus = state.bus.clone();
+            tokio::spawn(async move {
+                bus.publish(Event::WakeRequested {
+                    session,
+                    task: None,
+                    trigger: WakeTrigger::HumanPost,
+                    text: "written late".into(),
+                    steer_ok: false,
+                    id: Some("wake-late".into()),
+                })
+                .await
+                .unwrap();
+            })
+        };
+        held.reached().await;
+        // Held well past the 2 s allowance while a stream opens: it gives no position.
+        clock.advance(time::Duration::seconds(10));
+        let mut res = open_stream(&server, &token, session, "").await;
+        let early = tokio::time::timeout(Duration::from_millis(500), res.chunk()).await;
+        let early = match early {
+            Ok(Ok(Some(chunk))) => String::from_utf8_lossy(&chunk).to_string(),
+            _ => String::new(),
+        };
+        assert!(
+            !early.contains("Cursor"),
+            "no position while a publish is under way: {early}"
+        );
+        drop(res);
+
+        // The write commits; the client asks from the last position it has.
+        held.resume();
+        publishing.await.unwrap();
+        let mut res = open_stream(&server, &token, session, &format!("?replay_from={at}")).await;
+        let got = read_events(&mut res, "ReplayDone").await;
+        assert!(
+            got.iter()
+                .any(|(e, d)| e == "WakeRequested" && d.contains("wake-late")),
+            "replayed: {got:?}"
+        );
+
+        // Settled again: a new stream gets a position at once.
+        let mut res = open_stream(&server, &token, session, "").await;
+        let first = read_events(&mut res, "Cursor").await;
+        assert_eq!(first.last().map(|(e, _)| e.as_str()), Some("Cursor"));
+    }
+);
+
 // A position older than the outbox keeps is not replayed as if nothing were missing: the
 // server says `ReplayGone`, so the client reconciles instead.
 store_matrix!(a_position_past_retention_is_reported_gone, |store: Arc<

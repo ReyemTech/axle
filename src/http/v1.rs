@@ -1797,7 +1797,9 @@ pub const REPLAY_DONE: &str = "ReplayDone";
 pub const REPLAY_GONE: &str = "ReplayGone";
 /// The stream's position in the outbox (`{"at": <Unix ms>}` by the server's clock): every
 /// event this session's stream carries from before `at` (less `CURSOR_SLACK`) was sent
-/// ahead of it. A client keeps the last one it read to ask for `replay_from` after a gap.
+/// ahead of it. Issued only while no publish is under way (`EventBus::settled`), so a slow
+/// outbox write is never stamped before it. A client keeps the last one it read to ask for
+/// `replay_from` after a gap.
 pub const CURSOR: &str = "Cursor";
 /// How far back of a cursor a replay starts: the time between an event's outbox row
 /// getting its timestamp and its broadcast, inside this server (never a client's latency).
@@ -1927,6 +1929,10 @@ async fn events(
     // Read after subscribing: everything published from now on is in `rx`, so this is the
     // stream's first position (sent once the replay is through).
     let opened = state.clock.now();
+    // A position is issued only once no publish that might be stamped before it is still
+    // writing (`EventBus::settled`) and nothing broadcast since the subscription waits to
+    // be sent after it; otherwise this stream's first one is the periodic one.
+    let opened_settled = state.bus.settled() && rx.is_empty();
     // Read after subscribing: an event published in between is in both, and the live copy
     // is skipped by its id (the live part starts only after the whole replay was sent).
     let replayed_ids = ReplayedIds::default();
@@ -1985,21 +1991,24 @@ async fn events(
     // The first tick is now: the opening cursor is sent separately.
     cursors.reset();
     let clock = state.clock.clone();
+    let bus = state.bus.clone();
     let init = (rx, watcher, counted, cursors);
     let stream =
         futures_util::stream::unfold(init, move |(mut rx, mut w, counted, mut cursors)| {
             let shutdown = shutdown.clone();
             let replayed_ids = replayed_ids.clone();
             let clock = clock.clone();
+            let bus = bus.clone();
             async move {
                 loop {
                     let received = tokio::select! {
                         received = rx.recv() => received,
                         _ = cursors.tick() => {
-                            // Only once every event broadcast so far has been taken (and sent,
-                            // or not wanted): read the clock first, then look.
+                            // Only once every event stamped before it has been broadcast (no
+                            // publish under way) and taken (sent, or not wanted): read the
+                            // clock first, then look.
                             let at = clock.now();
-                            if rx.is_empty() {
+                            if bus.settled() && rx.is_empty() {
                                 return Some((Ok(cursor_event(at)), (rx, w, counted, cursors)));
                             }
                             continue;
@@ -2039,7 +2048,9 @@ async fn events(
     // replay that could not finish) ends the response there, before any position.
     let stream = futures_util::stream::iter(replayed)
         .flatten()
-        .chain(futures_util::stream::iter([Some(cursor_event(opened))]))
+        .chain(futures_util::stream::iter(
+            opened_settled.then(|| Some(cursor_event(opened))),
+        ))
         .chain(stream.map(|live: Result<SseEvent, Infallible>| live.ok()))
         .take_while(|e| std::future::ready(e.is_some()))
         .filter_map(|e| std::future::ready(e.map(Ok::<_, Infallible>)));
