@@ -4,6 +4,7 @@
 
 use super::*;
 use axle::domain::short_id;
+use time::Duration;
 
 /// `name=value` pairs from every `Set-Cookie` of a response, joined for a `Cookie` header.
 pub(super) async fn post_cookies(
@@ -186,6 +187,81 @@ async fn the_scope_is_remembered_and_the_url_wins() {
 }
 
 #[tokio::test]
+async fn scope_navigation_shows_five_recent_projects_all_and_an_out_of_rank_current_project() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let projects = [
+        ("github.com/acme/a-old", 0),
+        ("github.com/acme/b-tie", 1),
+        ("github.com/acme/c-tie", 1),
+        ("github.com/acme/d-new", 2),
+        ("github.com/acme/e-newer", 3),
+        ("github.com/acme/f-newest", 4),
+    ];
+    let mut old_id = None;
+    let mut last_minute = 0;
+    for (key, minute) in projects {
+        if minute > last_minute {
+            app.clock.advance(Duration::minutes(minute - last_minute));
+            last_minute = minute;
+        }
+        let agent = app.agent(key, "mac", "claude-code").await;
+        let task = app
+            .task(&agent, key.rsplit('/').next().unwrap(), None)
+            .await;
+        if minute == 0 {
+            old_id = Some(task.project_id);
+        }
+    }
+    let old_id = old_id.unwrap();
+    let csrf = csrf_for(&app, &cookie).await;
+    let (_, cookies) = post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &old_id.to_string())]),
+        "http://localhost/ui/board",
+    )
+    .await;
+    let scoped_cookie = format!("{cookie}; {}", scope_pair(&cookies));
+    let page = app.get("/ui/board", Some(&scoped_cookie)).await;
+    assert_eq!(
+        select_texts(&page, ".scope-switches button"),
+        [
+            "All",
+            "acme/f-newest",
+            "acme/e-newer",
+            "acme/d-new",
+            "acme/b-tie",
+            "acme/c-tie",
+            "acme/a-old",
+        ]
+    );
+    let doc = page.html();
+    let selected = doc
+        .select(&Selector::parse("#scope-picker option[selected]").unwrap())
+        .next()
+        .unwrap()
+        .value()
+        .attr("value")
+        .unwrap()
+        .to_string();
+    assert_eq!(selected, old_id.to_string());
+    assert_eq!(
+        select_texts(&page, "#scope-picker option"),
+        [
+            "All projects",
+            "acme/a-old",
+            "acme/b-tie",
+            "acme/c-tie",
+            "acme/d-new",
+            "acme/e-newer",
+            "acme/f-newest",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn changing_the_scope_restarts_history_pagination() {
     let app = app().await;
     let a = app.agent(INFRA, "mac", "claude-code").await;
@@ -232,14 +308,18 @@ async fn changing_the_scope_needs_the_csrf_token_and_a_real_project() {
         )
         .await;
     assert_eq!(page.status, StatusCode::NOT_FOUND);
-    // The picker's form carries the token.
+    // Both the one-click All switch and the full picker carry their own token.
     let board = app.get("/ui/board", Some(&cookie)).await;
     assert_eq!(
         select_texts(
             &board,
-            "form.scope[method=post][action='/ui/scope'] input[name=csrf]"
+            ".scope-switches form[action='/ui/scope'] input[name=csrf]"
         )
         .len(),
+        1
+    );
+    assert_eq!(
+        select_texts(&board, ".scope-full[action='/ui/scope'] input[name=csrf]").len(),
         1
     );
 }

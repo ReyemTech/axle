@@ -2,6 +2,17 @@
 
 use time::OffsetDateTime;
 
+use crate::domain::ProjectId;
+
+/// The newest persisted task, message or linked-PR snapshot activity in one project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectActivity {
+    pub project_id: ProjectId,
+    pub project_name: String,
+    pub project_key: String,
+    /// `None` when the project has no task, message or linked-PR activity.
+    pub latest_at: Option<OffsetDateTime>,
+}
 /// The key a local project gets when another project already has `key`: `<key>-<first 6
 /// characters of the folder hash>`, so same-named folders on one host stay distinct.
 pub fn suffixed_local_key(key: &str, folder: &str) -> String {

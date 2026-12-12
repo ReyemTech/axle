@@ -456,6 +456,11 @@ impl Store for MeteredStore {
         Ok(rows)
     }
 
+    async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>> {
+        self.timed("project_activity", self.inner.project_activity())
+            .await
+    }
+
     async fn rename_project(&self, id: ProjectId, display_name: &str) -> StoreResult<()> {
         let out = self
             .timed(

@@ -44,8 +44,9 @@ impl MetricsPage {
 pub(super) async fn metrics_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
-    Query(query): Query<ProcessMetricsQuery>,
+    Query(mut query): Query<ProcessMetricsQuery>,
 ) -> UiResult<Response> {
+    query.project = super::nav::scoped_project(&state, &session, query.project.take()).await?;
     let report = report(&*state.store, &query, state.clock.now())
         .await
         .map_err(|error| match error {

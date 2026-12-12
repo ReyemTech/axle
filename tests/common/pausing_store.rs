@@ -348,6 +348,11 @@ impl Store for PausingStore {
         self.inner.list_projects().await
     }
 
+    async fn project_activity(&self) -> StoreResult<Vec<axle::store::ProjectActivity>> {
+        self.before("project_activity").await;
+        self.inner.project_activity().await
+    }
+
     async fn rename_project(&self, id: ProjectId, display_name: &str) -> StoreResult<()> {
         self.before("rename_project").await;
         self.inner.rename_project(id, display_name).await

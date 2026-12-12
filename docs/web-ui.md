@@ -25,7 +25,9 @@ your current session is still refused with "Missing or invalid CSRF token."
 
 Every page, Engine and Metrics included, shares one bar. From left to right:
 
-- **Project scope**: one picker for every page. Choosing a project (or **All projects**)
+- **Project scope**: **All** and the five projects with the newest task, message or linked-PR
+  snapshot activity are one-click switches; the full selector reaches every project. The
+  current project stays visible even when it is outside the recent five. Choosing a scope
   remembers it for this browser (a cookie, changed only by a signed POST), and
   [Home](#home), Needs you (that project's cards and those about no project), the Board,
   [Activity](#activity) and Usage show that project from then on. A page whose address names
@@ -360,7 +362,8 @@ change in both themes. It is off by default.
 **Engine** (`/ui/engine`) shows whether the delivery engine runs (Health) and what it
 decided and did (it runs whenever a GitHub credential is configured, see
 [Delivery](delivery.md#the-delivery-engine)). It only reads; nothing on it changes a task or
-a pull request.
+a pull request. Engine status and history are server-wide, regardless of the selected project
+scope, because the engine runs and reconciles across the server.
 
 On the **Health** tab, under its panel, **Rule owners** lists every rule with who acts for it under your defaults,
 as a word and in words: **engine** (the engine acts: every built-in rule) or **shadow** (the
@@ -425,7 +428,9 @@ names and logins from GitHub; they are shown as text.
 
 **Usage** shows the tokens your agents' harnesses reported and what they would cost at API
 prices. "Estimated at API prices; subscription use is not billed per token." Days are UTC.
-All state is in the query string, so a view can be bookmarked.
+All state is in the query string, so a view can be bookmarked. Without a `project=` URL
+override, Usage follows the project scope selected in the top bar. Metrics follows the same
+rule; its Project filter shows the current scope and can be overridden in the URL.
 
 - **Range**: **Today** (since UTC midnight, listed per hour), **7 days** (the default),
   **30 days**, **All time**, or **From/To dates** (whole UTC days, both inclusive; a From
@@ -696,6 +701,9 @@ Under the title, the header names the status, the project, the priority ("priori
 normal is shown too), the holder and who created the task.
 
 The task page shows, top to bottom:
+
+Task pages are addressed by task ID and show that task and its project context regardless of
+the top-bar scope. The scope still applies when navigating to a scoped list or summary page.
 
 - **Blocked** (while the task is blocked): why, in the agent's words (markdown rendered as
   below), who blocked it and when, **Waiting on** (you, another task with its live status, or
@@ -1211,10 +1219,11 @@ to the same addresses as before (`/ui/settings/github/tokens`,
 ## Settings
 
 `/ui/settings` holds your preferences. **Your defaults** apply everywhere; each
-project can override them for that project. The **Editing** picker at the top (the same
-project picker as the board's) chooses which: **Your defaults** or one project. It opens on
-the bar's [project scope](#the-top-bar) when one is set; `?scope=user` (or choosing **Your
-defaults**) shows your defaults, `?scope=<project id>` a project. A sentence under it says
+project can override them for that project. Settings follows the bar's [project scope](#the-top-bar):
+in **All** scope it edits **Your defaults**, and in a project scope it edits that project's
+overrides. The **Editing** line names the target; use the top bar to change it. Deep links
+with `?scope=user` show your defaults and `?scope=<project id>` show that project's settings.
+A sentence under it says
 what you are editing: "Your defaults: projects inherit these unless they override them",
 with how many are overridden somewhere, or "Overrides for axle: 4 set here, the rest
 inherited from your defaults".

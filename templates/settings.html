@@ -7,10 +7,7 @@
   <p class="muted">Your defaults apply everywhere; a project can override most of them for itself, and inherits the rest. A change saves as soon as you make it, takes effect at once, and can be undone from the note that confirms it. Agents read these settings but never change them.</p>
 {% endcall %}
 <div class="settings-bar">
-  <form class="settings-scope-picker" method="get" action="/ui/settings">
-    {{ scope_picker }}
-    <button class="secondary" type="submit" data-nojs-only>Show</button>
-  </form>
+  <p class="settings-editing">Editing: {% if let Some((_, name)) = project %}<strong>{{ name }}</strong>{% else %}<strong>Your defaults</strong>{% endif %}<span class="muted"> · change scope in the top bar</span></p>
   <form class="list-search" method="get" action="/ui/settings" role="search" hx-boost="false">
     <input type="hidden" name="scope" value="{{ scope }}">
     <label for="settings-q">Search settings</label>

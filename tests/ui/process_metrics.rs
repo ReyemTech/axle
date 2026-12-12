@@ -82,3 +82,47 @@ async fn process_metrics_ui_and_v1_match_filters() {
         StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn process_metrics_defaults_to_the_top_bar_scope() {
+    let app = app().await;
+    let alice = app.agent(INFRA, "mac", "codex").await;
+    let bob = app.agent("github.com/acme/other", "pc", "codex").await;
+    let a = app.task(&alice, "Scoped task", None).await;
+    let b = app.task(&bob, "Other task", None).await;
+    app.claim(&alice, a.id).await;
+    app.claim(&bob, b.id).await;
+    app.clock.advance(time::Duration::minutes(35));
+
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let project_id = alice.agent.project_id.unwrap();
+    let (scope_response, scope_cookies) = nav::post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &project_id.to_string())]),
+        "http://localhost/ui/metrics",
+    )
+    .await;
+    assert_eq!(scope_response.status, StatusCode::SEE_OTHER);
+    let scoped_cookie = format!("{cookie}; {}", nav::scope_pair(&scope_cookies));
+
+    let scoped = app.get("/ui/metrics", Some(&scoped_cookie)).await;
+    assert_eq!(scoped.status, StatusCode::OK, "{}", scoped.body);
+    let html = scoped.html();
+    let selected = Selector::parse("#metrics-project option[selected]").unwrap();
+    let selected_project = project_id.to_string();
+    assert_eq!(
+        html.select(&selected).next().unwrap().value().attr("value"),
+        Some(selected_project.as_str())
+    );
+
+    let overridden = app.get("/ui/metrics?project=", Some(&scoped_cookie)).await;
+    assert_eq!(overridden.status, StatusCode::OK, "{}", overridden.body);
+    let html = overridden.html();
+    assert_eq!(
+        html.select(&selected).next().unwrap().value().attr("value"),
+        Some("")
+    );
+}

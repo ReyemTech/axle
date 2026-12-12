@@ -2491,6 +2491,8 @@ pub struct Pulse {
     pub theme: &'static str,
     /// Every project, by name, for the top bar's scope picker and the palette.
     pub projects: Vec<ScopeProject>,
+    /// The five projects with the newest persisted activity, for the top bar quick switches.
+    pub quick_projects: Vec<ScopeProject>,
 }
 
 /// One project the scope picker offers.
@@ -2514,6 +2516,27 @@ pub(super) fn scope_projects(labels: &Labels<'_>) -> Vec<ScopeProject> {
         .collect();
     all.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
     all
+}
+
+/// The five active projects, newest task/message/PR snapshot first; ties use project name.
+fn quick_scope_projects(
+    projects: &[ScopeProject],
+    activity: &[crate::store::ProjectActivity],
+) -> Vec<ScopeProject> {
+    let times: HashMap<ProjectId, OffsetDateTime> = activity
+        .iter()
+        .filter_map(|a| a.latest_at.map(|at| (a.project_id, at)))
+        .collect();
+    let mut active: Vec<_> = projects
+        .iter()
+        .filter_map(|p| times.get(&p.id).map(|at| (p, at)))
+        .collect();
+    active.sort_by(|(a, at), (b, bt)| {
+        bt.cmp(at)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    active.into_iter().take(5).map(|(p, _)| p.clone()).collect()
 }
 
 /// The top bar's counts: the shared snapshot while it is current, else computed (and kept
@@ -2548,6 +2571,8 @@ pub(super) async fn pulse_with(
             s.chip().map(|chip| (s.project, chip, held))
         })
         .collect();
+    let projects = scope_projects(labels);
+    let activity = labels.store.project_activity().await?;
     Ok(Pulse {
         live: live.len(),
         blocked,
@@ -2558,7 +2583,8 @@ pub(super) async fn pulse_with(
         theme: settings::effective_or_defaults(&*state.store, None)
             .await
             .theme(),
-        projects: scope_projects(labels),
+        quick_projects: quick_scope_projects(&projects, &activity),
+        projects,
     })
 }
 

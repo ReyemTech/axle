@@ -364,14 +364,24 @@ a.pulse-item:hover { color: var(--bar-text); }
 .topbar .aspect[data-aspect="plan-submitted"] { border-color: var(--sig-amber); }
 .pulse-item[href="/ui/needs"].is-alert { color: var(--sig-amber); font-weight: 600; }
 .logout { margin: 0; }
-/* The project scope (TopBar): one picker for every page; Set scope is the no-script button. */
-.topbar .scope { display: flex; align-items: center; gap: 6px; margin: 0; }
-.topbar .scope .picker {
-  height: 28px; max-width: 180px; padding: 0 6px;
+/* The scope is navigation: one-click recent projects, then the full native selector. */
+.scope-navigation { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.scope-navigation form { margin: 0; }
+.scope-switches { display: flex; flex: 0 1 auto; min-width: 0; max-width: 390px; overflow-x: auto; scrollbar-width: thin; }
+.scope-switches button {
+  height: 28px; padding: 0 8px; border: 1px solid transparent; border-radius: var(--radius);
+  background: transparent; color: var(--bar-muted); font-size: 12px; white-space: nowrap;
+}
+.scope-switches button:hover { background: var(--bar-field); color: var(--bar-text); }
+.scope-switches button[data-current] { border-color: var(--bar-rule); background: var(--bar-field); color: var(--bar-text); font-weight: 600; }
+.scope-switches button:focus-visible { outline-color: var(--focus); }
+.topbar .scope-full { display: flex; align-items: center; gap: 6px; min-width: 90px; margin: 0; }
+.topbar .scope-full .picker {
+  width: 100%; min-width: 90px; max-width: 180px; height: 28px; padding: 0 6px;
   border: 1px solid var(--bar-rule); border-radius: var(--radius);
   background: var(--bar-field); color: var(--bar-text); font: inherit; font-size: 13px;
 }
-.js .topbar .scope-set { display: none; }
+.js .topbar .scope-full .scope-set { display: none; }
 /* More: a native disclosure holding Insights, Admin and Log out. */
 .tabs .more { position: relative; display: flex; align-items: stretch; }
 .tabs .more > summary {
@@ -1390,9 +1400,8 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .inline-form input { flex: 1; }
 
 /* ---------------------------------------------------------------- settings */
-.settings-scope-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 12px; }
-.settings-scope-picker label { color: var(--muted); font-size: 12px; font-weight: 600; }
-.settings-scope-picker select { width: clamp(160px, 30vw, 280px); }
+.settings-editing { margin: 0 0 8px; color: var(--muted); font-size: 13px; }
+.settings-editing strong { color: var(--text); }
 .settings-scope { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
 .setting { align-items: flex-start; }
 .setting-main { display: grid; gap: 2px; flex: 1 1 280px; min-width: 0; max-width: 60ch; }
@@ -1520,8 +1529,10 @@ a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
   .topbar .search { display: none; }
   .tabs .more { position: static; }
   .more-menu { top: auto; left: 12px; right: 12px; }
-  .topbar .scope { flex: 1 1 0; min-width: 0; }
-  .topbar .scope .picker { max-width: none; width: 100%; min-width: 0; }
+  .topbar .scope-navigation { order: 3; flex: 1 1 100%; min-width: 0; }
+  .topbar .scope-switches { flex: 1 1 0; max-width: none; overflow: visible; flex-wrap: wrap; }
+  .topbar .scope-full { flex: 0 1 135px; }
+  .topbar .scope-full .picker { max-width: none; width: 100%; min-width: 0; }
   .pulse { order: 5; margin-left: 0; flex-wrap: wrap; gap: 10px; }
   .topbar .wake { order: 6; margin-bottom: 6px; }
   .palette-open { padding: 0 6px; }
@@ -1767,7 +1778,7 @@ html:not(.js) [data-js-only] { display: none; }
 .dialog-field input { width: 100%; }
 /* Settings. */
 .settings-bar { display: flex; flex-wrap: wrap; gap: 4px 24px; align-items: center; }
-.settings-bar .list-search, .settings-bar .settings-scope-picker { margin-bottom: 8px; }
+.settings-bar .list-search { margin-bottom: 8px; }
 .settings-sections .settings-section { margin-bottom: 16px; }
 .settings-form { margin: 0; }
 .setting[aria-disabled="true"] .setting-form { cursor: not-allowed; }

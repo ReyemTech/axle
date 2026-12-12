@@ -313,6 +313,8 @@ pub trait Store: Send + Sync {
     async fn get_project(&self, id: ProjectId) -> StoreResult<Option<Project>>;
     /// All projects ordered by key.
     async fn list_projects(&self) -> StoreResult<Vec<Project>>;
+    /// The newest task, message or linked pull-request snapshot timestamp for each project.
+    async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>>;
     /// Changes only the display name; `NotFound` if the project does not exist.
     async fn rename_project(&self, id: ProjectId, display_name: &str) -> StoreResult<()>;
     /// Records one App installation's repository listing (see [`ForgeRepoSync`]), in

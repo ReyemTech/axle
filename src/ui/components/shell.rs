@@ -8,7 +8,7 @@ use askama::Template;
 use crate::domain::ProjectId;
 use crate::http::AppState;
 use crate::ui::SessionCtx;
-use crate::ui::components::{ConfirmDialog, ProjectPicker};
+use crate::ui::components::{ConfirmDialog, ProjectScope, ScopeChoice};
 use crate::ui::views::{Pulse, ScopeProject, pulse_counts};
 
 /// The top bar's sections. `None` marks no item current (sign-in, the gallery).
@@ -239,15 +239,28 @@ impl TopBar<'_> {
             .map(|i| i.label)
     }
 
-    /// The project scope picker over every project, the remembered one selected.
-    fn picker(&self) -> ProjectPicker {
+    /// The current scope, five recent quick switches and the full project selector.
+    fn project_scope(&self) -> ProjectScope {
         let projects: &[ScopeProject] = self.shell.pulse.as_ref().map_or(&[], |p| &p.projects);
-        projects.iter().fold(
-            ProjectPicker::new("scope-picker", "project", "Project scope")
-                .with_all("All projects")
-                .hidden_label()
-                .autosubmit(),
-            |p, o| p.option(o.id, Some(&o.key), &o.name, self.shell.scope == Some(o.id)),
+        let quick = self
+            .shell
+            .pulse
+            .as_ref()
+            .map_or(&[][..], |p| p.quick_projects.as_slice())
+            .iter()
+            .map(|p| ScopeChoice {
+                id: p.id,
+                name: p.name.clone(),
+            })
+            .collect();
+        let all = projects
+            .iter()
+            .map(|p| (p.id, Some(p.key.clone()), p.name.clone()));
+        ProjectScope::new(
+            self.shell.csrf.as_deref().unwrap_or_default(),
+            self.shell.scope,
+            quick,
+            all,
         )
     }
 
