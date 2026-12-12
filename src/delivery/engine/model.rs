@@ -383,8 +383,13 @@ impl MainView {
     }
 
     /// Main's head has settled green: no counted check failing or still running (and,
-    /// without required checks, a combined status that is passing or absent).
+    /// without required checks, a combined status that is passing or absent). A check list
+    /// the forge cut short is green only when the combined status itself is passing: a
+    /// check past the cut could still be failing or running.
     pub fn is_green(&self) -> bool {
+        if !self.checks.complete && self.checks.rollup != CheckRollup::Passing {
+            return false;
+        }
         let settled = self
             .counted()
             .all(|c| !matches!(c.state, CheckState::Failing | CheckState::Pending));
