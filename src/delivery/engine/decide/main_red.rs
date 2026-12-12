@@ -324,6 +324,23 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_short_main_check_list_is_not_green_unless_its_rollup_passes() {
+        let s = pr(&["test"], None);
+        let marks = [hold_mark(&s, HEAD, "mmmmmmmm1")];
+        let mut cut = main_at(
+            "mmmmmmmm2",
+            CheckRollup::Failing,
+            vec![check("test", CheckState::Passing, true)],
+        );
+        cut.checks.complete = false;
+        assert!(!cut.is_red() && !cut.is_green());
+        let d = decide(&pr(&["test"], Some(cut.clone())), &marks).unwrap();
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        cut.checks.rollup = CheckRollup::Passing;
+        assert!(cut.is_green());
+    }
+
+    #[test]
     fn a_held_head_stays_held_while_main_is_red() {
         let s = pr(&["test"], Some(red_main()));
         let marks = [hold_mark(&s, HEAD, "mmmmmmmm0")];
