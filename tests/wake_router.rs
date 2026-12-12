@@ -764,7 +764,7 @@ async fn wake_agent_steers_the_most_recent_busy_codex_session() {
 
 #[tokio::test]
 async fn steer_reservation_and_ack_are_shared_across_wake_services() {
-    let mut env = Env::new().await;
+    let env = Env::new().await;
     let session = env.session_of(PROJECT, "shared-agent", "codex").await;
     busy_on(&env, &session, WakeChannel::CodexAppServer).await;
 
