@@ -53,6 +53,10 @@ struct Cost {
     millis: f64,
 }
 
+/// Store methods only the event bus's outbox relay calls, on its own timer and task (it
+/// polls every 1.5s): a poll that lands while a request is measured is not the request's.
+const BACKGROUND: &[&str] = &["relay_outbox_since", "outbox_start_cursor"];
+
 async fn measure<F: std::future::Future<Output = ()>>(state: &AppState, run: F) -> Cost {
     let before = store_counts(state);
     let started = Instant::now();
@@ -62,7 +66,7 @@ async fn measure<F: std::future::Future<Output = ()>>(state: &AppState, run: F) 
     let mut by_method = BTreeMap::new();
     for (m, n) in after {
         let d = n - before.get(&m).copied().unwrap_or(0);
-        if d > 0 {
+        if d > 0 && !BACKGROUND.contains(&m.as_str()) {
             by_method.insert(m, d);
         }
     }
@@ -274,8 +278,17 @@ impl Board {
             .body(Body::empty())
             .unwrap();
         let mut status = StatusCode::OK;
-        let cost = measure(&self.state, async { status = self.send(req).await }).await;
+        let mut own = None;
+        let mut cost = measure(&self.state, async {
+            let res = router(self.state.clone()).oneshot(req).await.unwrap();
+            status = res.status();
+            own = server_timing_calls(&res);
+            let _ = res.into_body().collect().await.unwrap();
+        })
+        .await;
         assert_eq!(status, StatusCode::OK, "{path}");
+        // The request's own count: background loops' calls meanwhile are not its.
+        cost.calls = own.expect("a /ui response has Server-Timing");
         cost
     }
 
@@ -295,6 +308,16 @@ impl Board {
         assert!(status.is_success(), "{path}: {status}");
         cost
     }
+}
+
+/// The store calls `Server-Timing` counts for `res`: those made on the request's own task.
+fn server_timing_calls<B>(res: &axum::http::Response<B>) -> Option<u64> {
+    res.headers()
+        .get("server-timing")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split("desc=\"").nth(1))
+        .and_then(|v| v.split(' ').next())
+        .and_then(|n| n.parse::<u64>().ok())
 }
 
 /// The value of the first `attr="` … `"` after `marker` in `html`.
@@ -353,13 +376,7 @@ impl Board {
             let status = res.status();
             // The request's own count (`Server-Timing`): store calls made by this request's
             // task only, not by the hub working in the background meanwhile.
-            let own = res
-                .headers()
-                .get("server-timing")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split("desc=\"").nth(1))
-                .and_then(|v| v.split(' ').next())
-                .and_then(|n| n.parse::<u64>().ok());
+            let own = server_timing_calls(&res);
             let body = res.into_body().collect().await.unwrap().to_bytes();
             out = (status, String::from_utf8_lossy(&body).into_owned(), own);
         })

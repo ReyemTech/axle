@@ -117,3 +117,42 @@ async fn postgres_event_published_on_one_app_state_reaches_another_with_its_vari
 
     schema.drop().await;
 }
+
+/// Two event buses on one store (two replicas' worth of relays in one process) each get a
+/// LISTEN connection at once: one listener never waits for another to drop its connection.
+#[cfg(feature = "pg-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_outbox_listeners_on_one_store_do_not_wait_on_each_other() {
+    use std::time::Duration;
+
+    let (store, schema) = crate::common::pg_store().await;
+    let first = tokio::time::timeout(Duration::from_secs(5), store.outbox_listener())
+        .await
+        .expect("the first listener connects")
+        .unwrap()
+        .expect("Postgres has a listener");
+    let mut second = tokio::time::timeout(Duration::from_secs(5), store.outbox_listener())
+        .await
+        .expect("a second listener connects while the first holds its connection")
+        .unwrap()
+        .expect("Postgres has a listener");
+    // Both hear the scope's notifications.
+    let mut first = first;
+    store
+        .insert_outbox(
+            "EngineActivity",
+            None,
+            &serde_json::json!({"enqueued": 0, "finished": 0, "failed": 0}),
+            time::macros::datetime!(2026-12-10 12:00 UTC),
+        )
+        .await
+        .unwrap();
+    for listener in [&mut first, &mut second] {
+        tokio::time::timeout(Duration::from_secs(5), listener.recv())
+            .await
+            .expect("the listener hears the outbox insert")
+            .unwrap();
+    }
+    drop((first, second));
+    schema.drop().await;
+}
