@@ -557,6 +557,7 @@ What each event does:
 | `check_suite`, `check_run`, `status` | the PRs whose head is that commit (and those GitHub lists) |
 | `push` to a branch | the open PRs from or into that branch (stacks), and the PRs at the new head |
 | `push` of a tag, `create` of a tag, `release`, `deployment_status` | the repository (releases and deployments) |
+| `merge_group` (`checks_requested`, `destroyed`) | the open PRs Axle last saw in that base branch's merge queue, and the PR the group's branch names (`gh-readonly-queue/<base>/pr-<n>-…`), so a dequeue is noted within seconds ([merge queue state](#merge-queue-state)) |
 | `installation`, `installation_repositories` | the App's installations (bindings refresh) |
 | `ping` and anything else | nothing (answered `202`, counted as ignored) |
 
