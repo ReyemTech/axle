@@ -51,7 +51,8 @@ macro_rules! project_cols {
     };
 }
 
-/// As SQLite's: the live project of the key, else an alias's, else the existing link's;
+/// As SQLite's: the live project of the key, else an alias's, else the most recently seen
+/// link of the repository id under any account (renames and transfers keep their project);
 /// merged projects resolve to their survivor.
 async fn resolve_forge_project(
     c: &mut PgConnection,
@@ -65,12 +66,12 @@ async fn resolve_forge_project(
               (SELECT project_id FROM project_aliases WHERE key = $1
                 ORDER BY created_at DESC, id DESC LIMIT 1),
               (SELECT project_id FROM project_forge_repos
-                WHERE forge = $2 AND host = $3 AND account_external_id = $4 AND repo_id = $5))",
+                WHERE forge = $2 AND host = $3 AND repo_id = $4
+                ORDER BY last_seen_at DESC, account_external_id LIMIT 1))",
     )
     .bind(&repo.key)
     .bind(sync.forge)
     .bind(sync.host)
-    .bind(sync.account_external_id)
     .bind(repo.repo_id)
     .fetch_optional(&mut *c)
     .await?)

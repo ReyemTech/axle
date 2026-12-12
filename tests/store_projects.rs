@@ -33,11 +33,22 @@ async fn sync(
     complete: bool,
     at: OffsetDateTime,
 ) -> ForgeRepoSyncOutcome {
+    sync_as(store, "7", repos, complete, at).await
+}
+
+/// A sync of the installation of `account` on github.com, started and finished at `at`.
+async fn sync_as(
+    store: &dyn Store,
+    account: &str,
+    repos: &[ForgeRepoSeen],
+    complete: bool,
+    at: OffsetDateTime,
+) -> ForgeRepoSyncOutcome {
     store
         .sync_forge_repos(ForgeRepoSync {
             forge: "github",
             host: "github.com",
-            account_external_id: "7",
+            account_external_id: account,
             repos,
             complete,
             run_started: at,
@@ -229,6 +240,64 @@ store_matrix!(
         let again = sync(&*store, &[renamed_web()], true, T2).await;
         assert_eq!(again.renamed, 0);
         assert_eq!(store.list_projects().await.unwrap().len(), 2);
+    }
+);
+
+store_matrix_raw!(
+    sync_follows_a_repository_transferred_between_installed_accounts,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        sync_as(&*store, "7", &[repo("web", 1)], true, T0).await;
+        let web = by_key(&*store, "github.com/acme/web").await;
+        // Transferred to `beta`, whose installation (account 8) is in the same workspace.
+        let moved = ForgeRepoSeen {
+            key: "github.com/beta/web".into(),
+            display_name: "web".into(),
+            repo_id: 1,
+            full_name: "beta/web".into(),
+            archived: false,
+        };
+        let out = sync_as(&*store, "8", std::slice::from_ref(&moved), true, T1).await;
+        assert_eq!(
+            out,
+            ForgeRepoSyncOutcome {
+                linked: 1,
+                renamed: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(store.list_projects().await.unwrap().len(), 1);
+        assert_eq!(by_key(&*store, "github.com/beta/web").await.id, web.id);
+        assert_eq!(
+            store
+                .upsert_project("github.com/beta/web", "web", T1)
+                .await
+                .unwrap()
+                .id,
+            web.id
+        );
+        assert_eq!(
+            raw.count(&format!(
+                "SELECT COUNT(*) FROM project_forge_repos WHERE repo_id = 1 AND project_id = '{}'",
+                web.id
+            ))
+            .await,
+            2
+        );
+        // The old account no longer lists it: its link goes on its next complete run.
+        let old = sync_as(&*store, "7", &[], true, T2).await;
+        assert_eq!(old.gone, 1);
+        let again = sync_as(&*store, "8", std::slice::from_ref(&moved), true, T2).await;
+        assert_eq!(
+            again,
+            ForgeRepoSyncOutcome {
+                refreshed: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(store.list_projects().await.unwrap().len(), 1);
+        let p = by_key(&*store, "github.com/beta/web").await;
+        assert_eq!(p.id, web.id);
+        assert_eq!(p.app_visible, Some(true));
     }
 );
 

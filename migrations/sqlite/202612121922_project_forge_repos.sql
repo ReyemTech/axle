@@ -26,6 +26,9 @@ CREATE TABLE project_forge_repos (
     PRIMARY KEY (scope_id, forge, host, account_external_id, repo_id)
 );
 CREATE INDEX project_forge_repos_project ON project_forge_repos (scope_id, project_id);
+-- A repository's links under any account, for sync's rename and transfer fallback.
+CREATE INDEX project_forge_repos_repo
+    ON project_forge_repos (scope_id, forge, host, repo_id, last_seen_at);
 
 CREATE TRIGGER project_forge_repos_scope_required BEFORE INSERT ON project_forge_repos
 WHEN NEW.scope_id = ''

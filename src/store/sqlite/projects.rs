@@ -54,7 +54,10 @@ macro_rules! project_cols {
 /// Where one listed repository's link points: the live project of its key, else the project
 /// an alias of the key names, else the project its existing link names (a repository renamed
 /// on the forge keeps its project, and `sync_forge_repo` records the new key as its alias).
-/// Merged projects resolve to their survivor.
+/// The link is matched by repository id under any account of the forge host, most recently
+/// seen first, so a repository transferred between two installed accounts keeps its project
+/// too; the new account gets its own link, and the old account's link goes on that
+/// account's next complete run. Merged projects resolve to their survivor.
 async fn resolve_forge_project(
     c: &mut SqliteConnection,
     in_scope: &str,
@@ -68,14 +71,13 @@ async fn resolve_forge_project(
               (SELECT project_id FROM project_aliases WHERE scope_id = ?1 AND key = ?2
                 ORDER BY created_at DESC, id DESC LIMIT 1),
               (SELECT project_id FROM project_forge_repos
-                WHERE scope_id = ?1 AND forge = ?3 AND host = ?4 AND account_external_id = ?5
-                  AND repo_id = ?6))",
+                WHERE scope_id = ?1 AND forge = ?3 AND host = ?4 AND repo_id = ?5
+                ORDER BY last_seen_at DESC, account_external_id LIMIT 1))",
     )
     .bind(in_scope)
     .bind(&repo.key)
     .bind(sync.forge)
     .bind(sync.host)
-    .bind(sync.account_external_id)
     .bind(repo.repo_id)
     .fetch_optional(&mut *c)
     .await?)

@@ -85,8 +85,10 @@ full_name, archived }`:
 
 1. A `local/` key is skipped (counted, never created or linked).
 2. The key resolves as `get_project_by_key` does: the live project of the key, else the
-   project an alias names. If neither, the project the repository's existing link names
-   (a repository renamed on the forge keeps its project, and its new key is recorded as an
+   project an alias names. If neither, the project the repository's most recently seen link
+   names, under any account of the forge host (a repository renamed on the forge, or
+   transferred between two installed accounts, keeps its project; the new account gets its
+   own link, the old one goes on that account's next complete run; its new key is recorded as an
    alias of that project when no live project or alias holds the key, so a checkout of the
    renamed repository resolves there too). A merged project resolves to its survivor.
 3. Only when nothing resolves is a project created, with the repository's display name and

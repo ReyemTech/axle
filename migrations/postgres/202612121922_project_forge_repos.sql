@@ -32,6 +32,9 @@ CREATE TABLE project_forge_repos (
     FOREIGN KEY (scope_id, project_id) REFERENCES projects(scope_id, id)
 );
 CREATE INDEX project_forge_repos_project ON project_forge_repos (scope_id, project_id);
+-- A repository's links under any account, for sync's rename and transfer fallback.
+CREATE INDEX project_forge_repos_repo
+    ON project_forge_repos (scope_id, forge, host, repo_id, last_seen_at);
 
 ALTER TABLE project_forge_repos ENABLE ROW LEVEL SECURITY;
 ALTER TABLE project_forge_repos FORCE ROW LEVEL SECURITY;
