@@ -746,6 +746,11 @@ pub async fn run(
 pub const CODEX_WHOAMI_FIRST: &str = "Call the axle `whoami` tool once now, before other work, \
      so Axle can tell which Codex session this is and wake it when mail arrives.";
 
+/// Codex's TUI displays this SessionStart system message on the first prompt, while hiding
+/// `additionalContext`; keep the resume pointer short and useful there.
+const CODEX_SESSION_START_SUMMARY: &str = "Axle startup: call `whoami` to check your session and held tasks, \
+     then continue any handoff; use `fetch_inbox` for unread messages.";
+
 /// `line` appended to the `additionalContext` of a hook's JSON output; anything else is
 /// returned unchanged.
 fn add_context(stdout: &str, line: &str) -> String {
@@ -1284,6 +1289,12 @@ async fn session_start(
     let mut room = budget::room(Event::SessionStart.name(), &[("additionalContext", "")]);
     // Room for the line `run` adds when a Codex thread cannot be tied to one bridge.
     if harness == Harness::Codex {
+        let system_message_field =
+            serde_json::json!({"systemMessage": CODEX_SESSION_START_SUMMARY})
+                .to_string()
+                .len()
+                .saturating_sub(1);
+        room = room.saturating_sub(system_message_field);
         room = room.saturating_sub(budget::json_len(CODEX_WHOAMI_FIRST) + budget::PART_SEP);
     }
     let (mut context, shown) = compose_start(full_rules, &extra, &extra.mail, room);
@@ -1299,10 +1310,13 @@ async fn session_start(
             context = compose_start(full_rules, &extra, &[], room).0;
         }
     }
-    let out = json!({"hookSpecificOutput": {
+    let mut out = json!({"hookSpecificOutput": {
         "hookEventName": Event::SessionStart.name(),
         "additionalContext": context,
     }});
+    if harness == Harness::Codex {
+        out["systemMessage"] = json!(CODEX_SESSION_START_SUMMARY);
+    }
     Output {
         stdout: Some(out.to_string()),
         stderr,

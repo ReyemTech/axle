@@ -43,6 +43,9 @@ Start Codex in a repository and ask it to call `whoami`. The agent shows up as
 - Presence and lease renewal through the bridge's heartbeat.
 - Project detection from `AXL_PROJECT`, a `.axl` file or the git origin.
 - Mail at session start, after tool calls and before stopping, through the hooks.
+- SessionStart also shows a short `systemMessage` summary in Codex's TUI. Codex 0.177.3 may
+  fire SessionStart on the first submitted prompt and hide `additionalContext` from view; the
+  summary reminds the agent to check `whoami`, continue held work or a handoff, and read mail.
 - Turn state for the wake router: `post-tool-use` reports the session `busy`, and `stop`
   reports it `idle` when it does not block (`POST /v1/turn`, 2-second timeout, errors
   ignored). Each report is also written to `~/.axl/sessions/<pid>.turn`, which the bridge
