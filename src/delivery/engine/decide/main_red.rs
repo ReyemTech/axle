@@ -10,7 +10,7 @@
 
 use serde_json::json;
 
-use super::{Action, ActionKind, Decision, RuleId, pr_label, short};
+use super::{Action, ActionKind, Decision, MAX_FAILING_NAMES, RuleId, pr_label, short};
 use crate::delivery::engine::model::{CheckRollup, CheckState, PrSnapshot};
 use crate::store::EngineMark;
 
@@ -60,6 +60,9 @@ pub fn decide(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
     let all_main = s.checks.complete
         && !failing.is_empty()
         && failing.iter().all(|f| red_on_main.contains(&f.as_str()));
+    // Matched on every failing check (a PR's own failure past the first few must still
+    // wake), but carried and shown as the first `MAX_FAILING_NAMES`, like the CI note.
+    let failing: Vec<String> = failing.into_iter().take(MAX_FAILING_NAMES).collect();
     let held = held_on(marks, head);
     if main.is_red() && all_main {
         let names = failing.join(", ");
@@ -264,6 +267,30 @@ mod tests {
         let mut s = pr(&["test"], Some(red_main()));
         s.checks.complete = false;
         assert_eq!(decide(&s, &[]), None);
+    }
+
+    #[test]
+    fn every_failing_check_is_matched_but_only_the_first_few_are_carried() {
+        let names = ["t1", "t2", "t3", "t4", "t5", "t6"];
+        let main = main_at(
+            "mmmmmmmm1",
+            CheckRollup::Failing,
+            names
+                .iter()
+                .map(|n| check(n, CheckState::Failing, false))
+                .collect(),
+        );
+        let Some(Decision::Act(a)) = decide(&pr(&names, Some(main.clone())), &[]) else {
+            panic!("expected a hold")
+        };
+        let ActionKind::HoldCiMainRed { failing, .. } = a.kind else {
+            panic!("{a:?}")
+        };
+        assert_eq!(failing.len(), MAX_FAILING_NAMES);
+        // A sixth failure main does not have is the PR's own: it wakes.
+        let mut seven = names.to_vec();
+        seven.push("own");
+        assert_eq!(decide(&pr(&seven, Some(main)), &[]), None);
     }
 
     #[test]
