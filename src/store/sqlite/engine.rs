@@ -689,12 +689,12 @@ impl SqliteStore {
         let detail = m.detail.to_string();
         let mut tx = self.db.write().await?;
         let n = sqlx::query(
-            "UPDATE engine_marks SET detail = ?1
-              WHERE scope_id = ?2 AND forge = ?3 AND host = ?4 AND repo_path = ?5
-                AND number = ?6 AND head_sha = ?7 AND rule = ?8 AND detail <> ?1",
+            "UPDATE engine_marks SET detail = ?2
+              WHERE scope_id = ?1 AND forge = ?3 AND host = ?4 AND repo_path = ?5
+                AND number = ?6 AND head_sha = ?7 AND rule = ?8 AND detail <> ?2",
         )
-        .bind(&detail)
         .bind(in_scope)
+        .bind(&detail)
         .bind(&m.key.forge)
         .bind(&m.key.host)
         .bind(&m.key.repo_path)
