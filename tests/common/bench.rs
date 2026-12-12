@@ -150,9 +150,11 @@ impl Seeder {
         }
     }
 
-    async fn run(&self, sql: String) {
+    /// Runs one seed statement. A failure names the step (`label`), never the SQL: the
+    /// statement carries generated ids.
+    async fn run(&self, label: &'static str, sql: String) {
         if let Err(e) = self.raw.execute_raw(&sql).await {
-            panic!("bench seed failed: {e}\n{sql}");
+            panic!("bench seed step `{label}` failed: {e}");
         }
     }
 
@@ -167,19 +169,25 @@ impl Seeder {
         let scope = &self.scope;
         let at = self.ago("0");
         let (n, uid) = (self.numbers(PROJECTS), self.uid(1, "i"));
-        self.run(format!(
-            "{n} INSERT INTO projects (scope_id, id, key, display_name, created_at)
+        self.run(
+            "projects",
+            format!(
+                "{n} INSERT INTO projects (scope_id, id, key, display_name, created_at)
              SELECT {scope}, {uid}, 'bench/p' || i, 'bench p' || i, {at} FROM n"
-        ))
+            ),
+        )
         .await;
         let n = self.numbers(AGENTS);
         let (agent, project) = (self.uid(2, "i"), self.uid(1, "i % 5"));
-        self.run(format!(
-            "{n} INSERT INTO agents (scope_id, id, project_id, host, harness, created_at)
+        self.run(
+            "agents",
+            format!(
+                "{n} INSERT INTO agents (scope_id, id, project_id, host, harness, created_at)
              SELECT {scope}, {agent}, {project}, 'host' || (i % 6),
                     CASE i % 3 WHEN 0 THEN 'claude-code' WHEN 1 THEN 'codex' ELSE 'opencode' END,
                     {at} FROM n"
-        ))
+            ),
+        )
         .await;
         let s = self.sizes.sessions;
         let n = self.numbers(s);
@@ -192,12 +200,15 @@ impl Seeder {
         let hidden = self.ago("0");
         let token = self.token;
         let token = self.text_uuid(&token.to_string());
-        self.run(format!(
-            "{n} INSERT INTO sessions (scope_id, id, agent_id, token_id, started_at,
+        self.run(
+            "sessions",
+            format!(
+                "{n} INSERT INTO sessions (scope_id, id, agent_id, token_id, started_at,
                                        last_heartbeat_at, last_tool_call_at, hidden_at)
              SELECT {scope}, {session}, {agent}, {token}, {started}, {heard}, {heard},
                     CASE WHEN i >= {AGENTS} AND i % 10 = 9 THEN {hidden} END FROM n"
-        ))
+            ),
+        )
         .await;
     }
 
@@ -224,8 +235,10 @@ impl Seeder {
         let status = "CASE WHEN i % 20 < 14 THEN 'done' WHEN i % 20 = 14 THEN 'cancelled'
                            WHEN i % 20 = 15 THEN 'open' WHEN i % 20 IN (16, 19) THEN 'claimed'
                            WHEN i % 20 = 17 THEN 'review' ELSE 'blocked' END";
-        self.run(format!(
-            "{n} INSERT INTO tasks (scope_id, id, project_id, title, status, owner_session_id,
+        self.run(
+            "tasks",
+            format!(
+                "{n} INSERT INTO tasks (scope_id, id, project_id, title, status, owner_session_id,
                                     owner_agent_id, created_at, updated_at, done_at,
                                     delivery_stage)
              SELECT {scope}, {task}, {project}, 'bench task ' || i, {status},
@@ -235,7 +248,8 @@ impl Seeder {
                     CASE WHEN i % 20 < 14 THEN {done} END,
                     CASE WHEN i % 20 < 14 THEN 'merged' END
                FROM n"
-        ))
+            ),
+        )
         .await;
         let claimed = self.ago(&format!("{back} - 600"));
         for (tag, kind, at, filter, actor) in [
@@ -244,19 +258,25 @@ impl Seeder {
             (23, "done", done.clone(), "i % 20 < 14", owner_s.clone()),
         ] {
             let id = self.uid(tag, "i");
-            self.run(format!(
-                "{n} INSERT INTO task_events (scope_id, id, task_id, kind, actor_session_id,
+            self.run(
+                "task_events",
+                format!(
+                    "{n} INSERT INTO task_events (scope_id, id, task_id, kind, actor_session_id,
                                               created_at)
                  SELECT {scope}, {id}, {task}, '{kind}', {actor}, {at} FROM n WHERE {filter}"
-            ))
+                ),
+            )
             .await;
         }
         for (stage, secs) in [("in_pr", 1800), ("merged", 3600)] {
             let at = self.ago(&format!("{back} - {secs}"));
-            self.run(format!(
-                "{n} INSERT INTO task_stages (scope_id, task_id, stage, reached_at, implied)
+            self.run(
+                "task_stages",
+                format!(
+                    "{n} INSERT INTO task_stages (scope_id, task_id, stage, reached_at, implied)
                  SELECT {scope}, {task}, '{stage}', {at}, FALSE FROM n WHERE i % 20 < 14"
-            ))
+                ),
+            )
             .await;
         }
     }
@@ -275,8 +295,10 @@ impl Seeder {
         );
         let at = self.ago(&format!("i * {} / {u}", 400 * DAY));
         let token = self.text_uuid(&self.token.to_string());
-        self.run(format!(
-            "{n} INSERT INTO usage_records (scope_id, id, harness, dedupe_key, session_id,
+        self.run(
+            "usage_records",
+            format!(
+                "{n} INSERT INTO usage_records (scope_id, id, harness, dedupe_key, session_id,
                      agent_id, project_id, token_id, model, input_tokens, output_tokens,
                      cache_write_5m_tokens, cache_write_1h_tokens, cache_read_tokens,
                      reasoning_tokens, billing, cost_micros, parser, occurred_at, received_at)
@@ -292,23 +314,30 @@ impl Seeder {
                     CASE WHEN i % 50 = 0 THEN NULL ELSE 10 + i % 1000 END,
                     'bench/1', {at}, {at}
                FROM n"
-        ))
+            ),
+        )
         .await;
         let split = "i % 5 = 0 AND i % 7 <> 0";
         let (first, second) = (
             self.uid(20, &format!("i % {t}")),
             self.uid(20, &format!("(i + 1) % {t}")),
         );
-        self.run(format!(
-            "{n} INSERT INTO usage_allocations (scope_id, usage_id, task_id, parts)
+        self.run(
+            "usage_allocations",
+            format!(
+                "{n} INSERT INTO usage_allocations (scope_id, usage_id, task_id, parts)
              SELECT {scope}, {id}, CASE WHEN i % 7 = 0 THEN NULL ELSE {first} END,
                     CASE WHEN {split} THEN 2 ELSE 1 END FROM n"
-        ))
+            ),
+        )
         .await;
-        self.run(format!(
-            "{n} INSERT INTO usage_allocations (scope_id, usage_id, task_id, parts)
+        self.run(
+            "usage_allocations (second task)",
+            format!(
+                "{n} INSERT INTO usage_allocations (scope_id, usage_id, task_id, parts)
              SELECT {scope}, {id}, {second}, 2 FROM n WHERE {split}"
-        ))
+            ),
+        )
         .await;
     }
 
@@ -322,8 +351,10 @@ impl Seeder {
         let id = self.uid(30, "i");
         let back = format!("i * {} / {o}", 30 * DAY);
         let (finished, started) = (self.ago(&back), self.ago(&format!("{back} + 1")));
-        self.run(format!(
-            "{n} INSERT INTO engine_observations (scope_id, id, forge, host, repo_path, number,
+        self.run(
+            "engine_observations",
+            format!(
+                "{n} INSERT INTO engine_observations (scope_id, id, forge, host, repo_path, number,
                      reason, attempt, started_at, finished_at, duration_ms, outcome,
                      error_class, prs_read, written, truncated)
              SELECT {scope}, {id}, 'github', 'github.com', 'bench/r' || (i % {REPOS}),
@@ -334,21 +365,25 @@ impl Seeder {
                          WHEN 1 THEN 'timeout' ELSE 'http_5xx' END END,
                     i % 30, 0, FALSE
                FROM n"
-        ))
+            ),
+        )
         .await;
         let p = self.sizes.snapshots;
         let n = self.numbers(p);
         let snapshot = self.json(&format!("{{\"pad\":\"{}\"}}", "x".repeat(1000)));
         let taken = self.ago(&format!("i * {DAY} / {p}"));
-        self.run(format!(
-            "{n} INSERT INTO pr_snapshots (scope_id, forge, host, repo_path, number, head_sha,
+        self.run(
+            "pr_snapshots",
+            format!(
+                "{n} INSERT INTO pr_snapshots (scope_id, forge, host, repo_path, number, head_sha,
                      base_sha, state, draft, ci, merge_state, snapshot, credential, taken_at)
              SELECT {scope}, 'github', 'github.com', 'bench/r' || (i % {REPOS}),
                     1 + i / {REPOS}, 'h' || i, 'b' || i,
                     CASE WHEN i % 4 = 0 THEN 'open' ELSE 'merged' END, FALSE, 'passing',
                     'clean', {snapshot}, 'app', {taken}
                FROM n"
-        ))
+            ),
+        )
         .await;
     }
 
@@ -356,7 +391,7 @@ impl Seeder {
     /// SQLite is left as the server leaves it (no `ANALYZE`).
     pub async fn analyze(&self) {
         if !self.raw.is_sqlite() {
-            self.run("ANALYZE".to_string()).await;
+            self.run("analyze", "ANALYZE".to_string()).await;
         }
     }
 }
