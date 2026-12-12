@@ -129,7 +129,7 @@ a skip. The details of when each acts are in
 
 | Rule | Decides | Effect |
 |---|---|---|
-| `ci_note` | CI is failing on the head | note in the task's thread and a wake, once per head |
+| `ci_note` | CI is failing on the head | note in the task's thread and a wake, once per head; while every failing check also fails on the default branch's head, a hold instead (`hold_ci_main_red`: a mark on the head, no note, no wake), and once main is green, one `note_main_fixed` note and wake per held head |
 | `findings_note` | review threads are unresolved or someone asked for changes | note and a wake, once per set of open feedback |
 | `review_round` | another review round is due (from `review.reviewer_login`, Codex by default), or the cap is reached | `review.request_message` comment on the PR (`@codex review` by default, with Axle's attribution line and `<!-- axl:review-request -->` marker, posted as `review.request_as` says) (no write credential, or Codex left Axle's request unanswered: a note asking the owner's agent to post it, once per head); at `review.max_rounds`, the cap comment |
 | `stack_retarget` | the PR's stacked parent merged | retarget the PR's base (with `delivery.retarget_stacked` and a write credential), else a note with the command |

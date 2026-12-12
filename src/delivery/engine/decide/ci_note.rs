@@ -48,12 +48,15 @@ impl crate::delivery::engine::registry::Rule for CiNote {
     fn decide(
         &self,
         s: &PrSnapshot,
-        _marks: &[crate::store::EngineMark],
+        marks: &[crate::store::EngineMark],
         ctx: &super::RuleContext,
         _now: time::OffsetDateTime,
     ) -> Decision {
         if let Some(reason) = super::open_skip(s, ctx) {
             return Decision::skip(RuleId("ci_note"), reason);
+        }
+        if let Some(d) = super::main_red::decide(s, marks) {
+            return d;
         }
         rule(s)
     }

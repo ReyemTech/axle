@@ -177,6 +177,7 @@ impl ServicePerformer {
                 | ActionKind::NoteReviewCap { .. }
                 | ActionKind::ReopenTask { .. }
                 | ActionKind::NoteDequeued { .. }
+                | ActionKind::NoteMainFixed { .. }
         );
         if row_behind && head_bound {
             return Ok(Some(Effect::Moved(
@@ -289,6 +290,22 @@ impl ServicePerformer {
             }
             ActionKind::NoteDequeued { reason, at } => {
                 d.engine_dequeue_note(task, pr, head, reason.as_deref(), *at, since)
+                    .await?
+            }
+            ActionKind::HoldCiMainRed {
+                branch,
+                main_sha,
+                failing,
+            } => {
+                d.engine_hold_main_red(t.key, head, branch, main_sha, failing)
+                    .await?
+            }
+            ActionKind::NoteMainFixed {
+                branch,
+                main_sha,
+                failing,
+            } => {
+                d.engine_main_fixed_note(task, pr, head, branch, main_sha, failing, since)
                     .await?
             }
             ActionKind::Custom { .. } => unreachable!("custom kinds go to their handler"),
