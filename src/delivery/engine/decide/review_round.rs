@@ -18,7 +18,7 @@ use super::marks::{
 };
 use super::{Action, ActionKind, Decision, RuleContext, RuleId, pr_label, short};
 use crate::delivery::engine::model::{CheckRollup, PrSnapshot};
-use crate::delivery::engine::review::{distinct_rounds, reviewed};
+use crate::delivery::engine::review::{ReviewRound as Round, distinct_rounds, reviewed};
 use crate::service::delivery::review_rounds::REQUEST_MARKER;
 use crate::store::EngineMark;
 
@@ -36,6 +36,160 @@ fn same(a: &str, b: &str) -> bool {
 /// `t` in RFC 3339, so a reason stays the same across runs.
 fn when(t: OffsetDateTime) -> String {
     t.format(&Rfc3339).unwrap_or_else(|_| t.to_string())
+}
+
+/// The mark (its `rule` column, followed by `#<seq>`) where the engine records a head's patch
+/// context as it saw it: `{"patch_head", "patch_target", "patch_hash", "patch_seq"}`. A
+/// head gets a new context (the next `seq`) whenever its target branch or its patch hash
+/// changes, such as a retarget without a push: the diff against another base is another
+/// patch. `patch_hash` is null when the head's patch was not known in that context.
+pub const PATCH_MARK: &str = "review_round.patch";
+/// The mark (its `rule` column) of a review the engine carried forward to a head:
+/// `{"reviewed_head", "carried_from", "carried_at"}`. It names no patch hash, so a later
+/// head is judged against the reviewer's newest round, never against a carried head.
+pub const CARRY_MARK: &str = "review_round.carry";
+/// The head a `PATCH_MARK` records.
+pub const PATCH_HEAD: &str = "patch_head";
+/// The target branch a `PATCH_MARK`'s hash was read against.
+pub const PATCH_TARGET: &str = "patch_target";
+/// A `PATCH_MARK`'s place among its head's contexts (0 first).
+pub const PATCH_SEQ: &str = "patch_seq";
+/// The reviewed head a `CARRY_MARK`'s review came from.
+pub const CARRIED_FROM: &str = "carried_from";
+/// How long after a round a newer patch context of the reviewed head (with another hash)
+/// makes the reviewed patch ambiguous: the engine records a retarget only when it next
+/// reads the PR, so a context it recorded shortly after the round may be the one reviewed.
+pub const CONTEXT_SLACK: time::Duration = time::Duration::minutes(15);
+
+/// A review that carries forward to the snapshot's head: `from` is the reviewed head with
+/// the same patch `hash`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Carry {
+    pub from: String,
+    pub hash: String,
+}
+
+/// One recorded patch context of a head (`PATCH_MARK`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchContext {
+    pub seq: i64,
+    pub target: Option<String>,
+    pub hash: Option<String>,
+    pub at: OffsetDateTime,
+}
+
+/// `head`'s recorded patch contexts, oldest first.
+pub fn patch_contexts(marks: &[EngineMark], head: &str) -> Vec<PatchContext> {
+    let mut out: Vec<PatchContext> = marks
+        .iter()
+        .filter(|m| m.rule.starts_with(PATCH_MARK))
+        .filter(|m| mark_str(m, PATCH_HEAD).is_some_and(|h| same(h, head)))
+        .map(|m| PatchContext {
+            seq: m
+                .detail
+                .get(PATCH_SEQ)
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            target: mark_str(m, PATCH_TARGET).map(str::to_string),
+            hash: mark_str(m, PATCH_HASH)
+                .filter(|h| !h.is_empty())
+                .map(str::to_string),
+            at: m.created_at,
+        })
+        .collect();
+    out.sort_by_key(|c| (c.seq, c.at));
+    out
+}
+
+/// The patch mark to record for `s`'s head, as its `rule` column and detail, when the head's
+/// newest recorded context is not the snapshot's (another target branch or hash), or the
+/// head has none and its hash is known. A head first seen without a hash records nothing; a
+/// context change to an unknown hash is recorded (null), so an older context is never taken
+/// for the newer one.
+pub fn patch_mark_due(s: &PrSnapshot, marks: &[EngineMark]) -> Option<(String, serde_json::Value)> {
+    let head = s.change.head_sha.as_str();
+    let target = s.change.target_branch.as_str();
+    let hash = s.change.patch_hash.as_deref().filter(|h| !h.is_empty());
+    let seq = match patch_contexts(marks, head).last() {
+        None if hash.is_none() => return None,
+        None => 0,
+        Some(c) if c.target.as_deref() == Some(target) && c.hash.as_deref() == hash => {
+            return None;
+        }
+        Some(c) => c.seq + 1,
+    };
+    Some((
+        format!("{PATCH_MARK}#{seq}"),
+        serde_json::json!({
+            PATCH_HEAD: head,
+            PATCH_TARGET: target,
+            PATCH_HASH: hash,
+            PATCH_SEQ: seq,
+        }),
+    ))
+}
+
+/// The patch hash `round` reviewed: the hash of the reviewed head's context that was current
+/// when the round was posted (the newest recorded at or before it, else the first). `None`
+/// when that is unknown or ambiguous: no context recorded, the first one recorded more than
+/// `CONTEXT_SLACK` after the round, the round's time unknown while the head had contexts
+/// with different hashes, or a later context with another hash recorded within
+/// `CONTEXT_SLACK` of the round. Otherwise contexts that all have the same hash agree.
+pub fn reviewed_hash(round: &Round, marks: &[EngineMark]) -> Option<String> {
+    let ctxs = patch_contexts(marks, &round.sha);
+    // First seen long after the round: the head may have been retargeted in between.
+    if let (Some(at), Some(c)) = (round.at, ctxs.first())
+        && c.at > at + CONTEXT_SLACK
+    {
+        return None;
+    }
+    let first = ctxs.first()?.hash.clone()?;
+    if ctxs
+        .iter()
+        .all(|c| c.hash.as_deref() == Some(first.as_str()))
+    {
+        return Some(first);
+    }
+    let at = round.at?;
+    let i = ctxs.iter().rposition(|c| c.at <= at).unwrap_or(0);
+    let hash = ctxs[i].hash.clone()?;
+    let late = ctxs[i + 1..]
+        .iter()
+        .any(|c| c.hash.as_deref() != Some(hash.as_str()) && c.at <= at + CONTEXT_SLACK);
+    (!late).then_some(hash)
+}
+
+/// Whether the reviewer's newest round carries forward to `s`'s head: the head was not
+/// reviewed, its patch hash is known, and it equals the patch the newest round reviewed
+/// (`reviewed_hash`, from the engine's `PATCH_MARK`s of that head). A rebase or restack
+/// that changes no file's patch then needs no new round. Anything unknown or ambiguous (no
+/// hash on either side, no round, a retarget near the round) is no carry, so the head gets
+/// its round as before. Only the newest round counts: going back to the patch of an older
+/// round after a later one is a change to review.
+pub fn carry_from(s: &PrSnapshot, rounds: &[Round], marks: &[EngineMark]) -> Option<Carry> {
+    let head = s.change.head_sha.as_str();
+    let hash = s.change.patch_hash.as_deref().filter(|h| !h.is_empty())?;
+    if reviewed(rounds, head) {
+        return None;
+    }
+    let last = rounds.last()?;
+    if same(&last.sha, head) {
+        return None;
+    }
+    if reviewed_hash(last, marks)? != hash {
+        return None;
+    }
+    // The reviewed head's full SHA, as recorded (a round may name a prefix).
+    let from = marks
+        .iter()
+        .filter(|m| m.rule.starts_with(PATCH_MARK))
+        .find_map(|m| mark_str(m, PATCH_HEAD).filter(|h| same(h, &last.sha)))
+        .unwrap_or(&last.sha)
+        .to_string();
+    Some(Carry {
+        from,
+        hash: hash.to_string(),
+    })
 }
 
 pub fn rule(
@@ -68,14 +222,18 @@ pub fn rule(
     }
     // A review carried forward to this head (the old poller's `set_review_diff` after a
     // rebase-only push, as a reviewed-head mark for it).
-    if marks
+    if let Some(m) = marks
         .iter()
-        .any(|m| mark_str(m, REVIEWED_HEAD).is_some_and(|h| same(h, head)))
+        .find(|m| mark_str(m, REVIEWED_HEAD).is_some_and(|h| same(h, head)))
     {
-        return skip(format!(
-            "a review was carried forward to head {}",
-            short(head)
-        ));
+        return skip(match mark_str(m, CARRIED_FROM) {
+            Some(from) => format!(
+                "a review was carried forward to head {} from reviewed head {} (the same patch)",
+                short(head),
+                short(from)
+            ),
+            None => format!("a review was carried forward to head {}", short(head)),
+        });
     }
     if rounds.is_empty() && extra.is_empty() {
         return skip(format!(
@@ -92,6 +250,16 @@ pub fn rule(
             "head {} has the same patch as reviewed head {}: the review carries forward",
             short(head),
             short(mark_str(m, REVIEWED_HEAD).unwrap_or_default())
+        ));
+    }
+    // A rebase or restack of the newest reviewed head: the review carries forward (the
+    // rule pass records the carry as a `CARRY_MARK` for auto-complete and the stack).
+    if let Some(c) = carry_from(s, &rounds, marks) {
+        return skip(format!(
+            "head {} has the same patch as {name}'s last reviewed head {}: the review carries \
+             forward",
+            short(head),
+            short(&c.from)
         ));
     }
     let Some(last) = rounds.last() else {
@@ -635,6 +803,361 @@ pub(crate) mod tests {
         assert_eq!(
             rule(&due(), &[carried], &c, NOW).reason(),
             "a review was carried forward to head bbbbbbb"
+        );
+    }
+
+    /// The engine's own record of `head`'s patch hash (`PATCH_MARK`).
+    fn seen(head: &str, hash: &str) -> EngineMark {
+        EngineMark {
+            head_sha: head.into(),
+            rule: format!("{PATCH_MARK}#0"),
+            created_at: datetime!(2026-12-09 9:00 UTC),
+            ..mark(
+                json!({ PATCH_HEAD: head, PATCH_TARGET: "main", PATCH_HASH: hash, PATCH_SEQ: 0 }),
+            )
+        }
+    }
+
+    #[test]
+    fn review_round_carries_a_pure_rebase_of_the_last_reviewed_head() {
+        // Codex's last round was on aaaa1 (findings, settled); bbbb2 is a rebase or restack
+        // of it: the same patch hash. No round is asked for, so none is spent.
+        let c = ctx(TaskStatus::Claimed);
+        let marks = [seen("aaaaaaaa1", "hash-1")];
+        assert_eq!(
+            rule(&due(), &marks, &c, NOW).reason(),
+            "head bbbbbbb has the same patch as Codex's last reviewed head aaaaaaa: the review \
+             carries forward"
+        );
+        assert_eq!(
+            carry_from(&due(), &c.reviewer.rounds(&due()), &marks),
+            Some(Carry {
+                from: "aaaaaaaa1".into(),
+                hash: "hash-1".into()
+            })
+        );
+        // At the cap too: a carried head is no round, so no cap note.
+        let mut capped = ctx(TaskStatus::Claimed);
+        capped.review_max_rounds = 1;
+        assert!(matches!(
+            rule(&due(), &marks, &capped, NOW),
+            Decision::Skip { .. }
+        ));
+    }
+
+    #[test]
+    fn review_round_spends_a_round_on_a_real_change() {
+        let c = ctx(TaskStatus::Claimed);
+        // The patch changed since the reviewed head.
+        let changed = [seen("aaaaaaaa1", "hash-0")];
+        assert!(matches!(
+            act(rule(&due(), &changed, &c, NOW)).kind,
+            ActionKind::RequestReview { round: 2, .. }
+        ));
+        // The head's patch is unknown (too many files, or its read failed): as today.
+        let mut unknown = due();
+        unknown.change.patch_hash = None;
+        let marks = [seen("aaaaaaaa1", "hash-1")];
+        assert!(matches!(
+            act(rule(&unknown, &marks, &c, NOW)).kind,
+            ActionKind::RequestReview { round: 2, .. }
+        ));
+        assert_eq!(
+            carry_from(&unknown, &c.reviewer.rounds(&unknown), &marks),
+            None
+        );
+        // No patch recorded for the reviewed head: as today.
+        assert!(matches!(
+            act(rule(&due(), &[seen("ccccccc3", "hash-1")], &c, NOW)).kind,
+            ActionKind::RequestReview { round: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn review_round_carries_only_from_the_newest_round() {
+        // aaaa1 (hash-1) was reviewed, then cccc3 (another patch) was reviewed with findings;
+        // bbbb2 goes back to aaaa1's patch. cccc3's round is the newest, and bbbb2 is not its
+        // patch: a round is due.
+        let c = ctx(TaskStatus::Claimed);
+        let mut s = due();
+        s.reviews.items.push(review(
+            codex(),
+            "ccccccc3",
+            Some(1),
+            datetime!(2026-12-09 11:00 UTC),
+        ));
+        let marks = [seen("aaaaaaaa1", "hash-1"), seen("ccccccc3", "hash-3")];
+        assert!(matches!(
+            act(rule(&s, &marks, &c, NOW)).kind,
+            ActionKind::RequestReview { round: 3, .. }
+        ));
+        assert_eq!(carry_from(&s, &c.reviewer.rounds(&s), &marks), None);
+    }
+
+    #[test]
+    fn review_round_names_where_a_carried_review_came_from() {
+        let c = ctx(TaskStatus::Claimed);
+        let carried = mark(json!({
+            "reviewed_head": "bbbbbbbb2",
+            "carried_from": "aaaaaaaa1",
+            "carried_at": "2026-12-09T11:00:00Z",
+        }));
+        assert_eq!(
+            rule(&due(), &[carried], &c, NOW).reason(),
+            "a review was carried forward to head bbbbbbb from reviewed head aaaaaaa (the \
+             same patch)"
+        );
+        // The carry mark records no patch hash, so a later head is judged against the
+        // reviewer's newest round, not against the carried head.
+        let mut later = due();
+        later.change.head_sha = "dddddddd4".into();
+        let carried = mark(json!({
+            "reviewed_head": "bbbbbbbb2",
+            "carried_from": "aaaaaaaa1",
+        }));
+        assert!(matches!(
+            act(rule(&later, &[carried], &c, NOW)).kind,
+            ActionKind::RequestReview { round: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn carry_needs_a_round_and_an_unreviewed_head() {
+        let c = ctx(TaskStatus::Claimed);
+        let marks = [seen(HEAD, "hash-1")];
+        // No round yet.
+        let s = snapshot(HEAD);
+        assert_eq!(carry_from(&s, &c.reviewer.rounds(&s), &marks), None);
+        // The head itself was reviewed.
+        let mut s = due();
+        s.reviews.items.push(review(
+            codex(),
+            HEAD,
+            Some(1),
+            datetime!(2026-12-09 11:00 UTC),
+        ));
+        assert_eq!(carry_from(&s, &c.reviewer.rounds(&s), &marks), None);
+    }
+
+    /// A recorded patch context of `head`: `hash` against `target`, the `seq`th, at `at`.
+    fn context(
+        head: &str,
+        target: &str,
+        hash: Option<&str>,
+        seq: i64,
+        at: OffsetDateTime,
+    ) -> EngineMark {
+        EngineMark {
+            head_sha: head.into(),
+            rule: format!("{PATCH_MARK}#{seq}"),
+            created_at: at,
+            ..mark(json!({
+                PATCH_HEAD: head,
+                PATCH_TARGET: target,
+                PATCH_HASH: hash,
+                PATCH_SEQ: seq,
+            }))
+        }
+    }
+
+    #[test]
+    fn a_patch_context_is_recorded_per_target_and_hash() {
+        let s = due();
+        let (rule, detail) = patch_mark_due(&s, &[]).unwrap();
+        assert_eq!(rule, "review_round.patch#0");
+        assert_eq!(
+            detail,
+            json!({"patch_head": HEAD, "patch_target": "main", "patch_hash": "hash-1", "patch_seq": 0})
+        );
+        let first = context(HEAD, "main", Some("hash-1"), 0, NOW);
+        assert_eq!(patch_mark_due(&s, std::slice::from_ref(&first)), None);
+        // Retargeted without a push: a new context.
+        let mut retargeted = due();
+        retargeted.change.target_branch = "feat/parent".into();
+        retargeted.change.patch_hash = Some("hash-p".into());
+        let (rule, _) = patch_mark_due(&retargeted, std::slice::from_ref(&first)).unwrap();
+        assert_eq!(rule, "review_round.patch#1");
+        // A changed context whose hash is unknown is recorded too; a first sighting without
+        // a hash is not.
+        let mut unknown = retargeted.clone();
+        unknown.change.patch_hash = None;
+        let (_, detail) = patch_mark_due(&unknown, std::slice::from_ref(&first)).unwrap();
+        assert_eq!(detail["patch_hash"], serde_json::Value::Null);
+        assert_eq!(patch_mark_due(&unknown, &[]), None);
+    }
+
+    #[test]
+    fn a_retarget_before_the_round_carries_only_the_reviewed_patch() {
+        // aaaa1 was seen against its parent branch (hash-p), retargeted to main without a
+        // push (hash-1), then reviewed at 10:00: the round reviewed hash-1.
+        let c = ctx(TaskStatus::Claimed);
+        let marks = [
+            context(
+                "aaaaaaaa1",
+                "feat/parent",
+                Some("hash-p"),
+                0,
+                datetime!(2026-12-09 9:00 UTC),
+            ),
+            context(
+                "aaaaaaaa1",
+                "main",
+                Some("hash-1"),
+                1,
+                datetime!(2026-12-09 9:30 UTC),
+            ),
+        ];
+        assert!(
+            rule(&due(), &marks, &c, NOW)
+                .reason()
+                .contains("carries forward")
+        );
+        let mut old_patch = due();
+        old_patch.change.patch_hash = Some("hash-p".into());
+        assert!(matches!(
+            act(rule(&old_patch, &marks, &c, NOW)).kind,
+            ActionKind::RequestReview { round: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn a_retarget_after_the_round_keeps_the_reviewed_patch() {
+        // Reviewed at 10:00 against the parent (hash-p); retargeted to main an hour later
+        // (hash-1). A restack onto main with the same patch as reviewed (hash-p) carries; a
+        // head with the retargeted, never-reviewed patch does not.
+        let c = ctx(TaskStatus::Claimed);
+        let marks = [
+            context(
+                "aaaaaaaa1",
+                "feat/parent",
+                Some("hash-p"),
+                0,
+                datetime!(2026-12-09 9:00 UTC),
+            ),
+            context(
+                "aaaaaaaa1",
+                "main",
+                Some("hash-1"),
+                1,
+                datetime!(2026-12-09 11:00 UTC),
+            ),
+        ];
+        assert!(matches!(
+            act(rule(&due(), &marks, &c, NOW)).kind,
+            ActionKind::RequestReview { .. }
+        ));
+        let mut restacked = due();
+        restacked.change.patch_hash = Some("hash-p".into());
+        assert!(
+            rule(&restacked, &marks, &c, NOW)
+                .reason()
+                .contains("carries forward")
+        );
+    }
+
+    #[test]
+    fn a_context_change_near_the_round_is_ambiguous() {
+        let c = ctx(TaskStatus::Claimed);
+        let mut restacked = due();
+        restacked.change.patch_hash = Some("hash-p".into());
+        // The engine saw the retarget 5 minutes after the round: either patch may be the
+        // reviewed one, so neither carries.
+        let near = [
+            context(
+                "aaaaaaaa1",
+                "feat/parent",
+                Some("hash-p"),
+                0,
+                datetime!(2026-12-09 9:00 UTC),
+            ),
+            context(
+                "aaaaaaaa1",
+                "main",
+                Some("hash-1"),
+                1,
+                datetime!(2026-12-09 10:05 UTC),
+            ),
+        ];
+        for s in [&due(), &restacked] {
+            assert!(matches!(
+                act(rule(s, &near, &c, NOW)).kind,
+                ActionKind::RequestReview { .. }
+            ));
+        }
+        // A newer context with an unknown hash is ambiguous too.
+        let unknown = [
+            context(
+                "aaaaaaaa1",
+                "main",
+                Some("hash-1"),
+                0,
+                datetime!(2026-12-09 9:00 UTC),
+            ),
+            context(
+                "aaaaaaaa1",
+                "feat/x",
+                None,
+                1,
+                datetime!(2026-12-09 9:30 UTC),
+            ),
+        ];
+        assert!(matches!(
+            act(rule(&due(), &unknown, &c, NOW)).kind,
+            ActionKind::RequestReview { .. }
+        ));
+        // First seen long after the round: unknown what was reviewed, even with one context.
+        let late = [
+            context(
+                "aaaaaaaa1",
+                "main",
+                Some("hash-1"),
+                0,
+                datetime!(2026-12-09 11:00 UTC),
+            ),
+            context(
+                "aaaaaaaa1",
+                "feat/x",
+                Some("hash-x"),
+                1,
+                datetime!(2026-12-09 11:30 UTC),
+            ),
+        ];
+        assert!(matches!(
+            act(rule(&due(), &late, &c, NOW)).kind,
+            ActionKind::RequestReview { .. }
+        ));
+        let single = [context(
+            "aaaaaaaa1",
+            "main",
+            Some("hash-1"),
+            0,
+            datetime!(2026-12-09 11:00 UTC),
+        )];
+        assert!(matches!(
+            act(rule(&due(), &single, &c, NOW)).kind,
+            ActionKind::RequestReview { .. }
+        ));
+        // Contexts with the same hash agree, whatever their times after the first.
+        let same_hash = [
+            context(
+                "aaaaaaaa1",
+                "main",
+                Some("hash-1"),
+                0,
+                datetime!(2026-12-09 9:00 UTC),
+            ),
+            context(
+                "aaaaaaaa1",
+                "feat/x",
+                Some("hash-1"),
+                1,
+                datetime!(2026-12-09 10:05 UTC),
+            ),
+        ];
+        assert!(
+            rule(&due(), &same_hash, &c, NOW)
+                .reason()
+                .contains("carries forward")
         );
     }
 
