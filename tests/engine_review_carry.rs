@@ -433,3 +433,43 @@ store_matrix!(
         assert!(d.reason.contains("carried forward"), "{d:?}");
     }
 );
+
+store_matrix!(
+    a_pass_that_loses_a_mark_race_decides_with_the_stored_row,
+    |store: Arc<dyn Store>| async move {
+        // Another pass recorded this head's context after this pass read its marks.
+        let detail = serde_json::json!({
+            "patch_head": "aaaaaaaa1",
+            "patch_target": "main",
+            "patch_hash": "hash-a",
+            "patch_seq": 0,
+        });
+        assert!(
+            store
+                .put_engine_mark(&axle::store::EngineMarkWrite {
+                    key: &pr9(),
+                    head_sha: "aaaaaaaa1",
+                    rule: "review_round.patch#0",
+                    detail: &detail,
+                    now: T0,
+                })
+                .await
+                .unwrap()
+        );
+        let mut marks = Vec::new();
+        let log: LogSink = Arc::new(|_| {});
+        axle::delivery::engine::rules::record_review_carry(
+            &*store,
+            &pr9(),
+            &snapshot_on("aaaaaaaa1", "main", Some("hash-a"), false, T0),
+            &Codex,
+            &mut marks,
+            T0 + Duration::minutes(1),
+            &log,
+        )
+        .await;
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert_eq!(marks[0].rule, "review_round.patch#0");
+        assert_eq!(marks[0].created_at, T0);
+    }
+);

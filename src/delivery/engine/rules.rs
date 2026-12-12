@@ -161,7 +161,7 @@ pub fn stale_by(
 /// target branch or patch hash changes, `patch_mark_due`) and, when the reviewer's newest
 /// round carries forward to the head (`carry_from`), the carry (`CARRY_MARK`, a
 /// reviewed-head mark that auto-complete and the stack read). A mark is added to `marks`
-/// only when this call wrote it (a concurrent pass's row is read on the next pass). A failed
+/// as stored: this call's, or the row a concurrent pass wrote first under the same key. A failed
 /// write is logged and left out, so the PR is decided as if nothing carried (a round is
 /// spent, as before). Only an open PR's head is recorded.
 pub async fn record_review_carry(
@@ -200,7 +200,19 @@ pub async fn record_review_carry(
                 detail,
                 created_at: now,
             }),
-            Ok(false) => None,
+            // A concurrent pass wrote this head's mark first: decide with its row.
+            Ok(false) => match store.engine_marks(key).await {
+                Ok(stored) => stored
+                    .into_iter()
+                    .find(|m| m.rule == rule && m.head_sha.eq_ignore_ascii_case(head)),
+                Err(e) => {
+                    log(format!(
+                        "engine: rule pass {}#{}: {what} mark: {e}",
+                        key.repo_path, key.number
+                    ));
+                    None
+                }
+            },
             Err(e) => {
                 log(format!(
                     "engine: rule pass {}#{}: {what} mark: {e}",
