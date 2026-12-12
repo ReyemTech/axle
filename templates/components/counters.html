@@ -1,0 +1,44 @@
+{#- Counters that stay live: each has a stable id, so an item action's answer and the
+    counters sink (`GET /ui/counters`, src/ui/transport.rs) can swap it out of band even while
+    the region around it holds a draft. `oob` marks the copy sent out of band. A count of 0
+    carries `data-empty` (`n` may be a reference, so it is compared as text): its section
+    hides until the next re-render (app.css).
+    Import with {% import "components/counters.html" as counters %}. -#}
+
+{#- A Needs you kind's count on the Needs you page: `#needs-count-<kind>`. On the page (not
+    out of band) a hidden input names the kind, so the sink asks for every group the page has. -#}
+{% macro need_kind(kind, n, oob) -%}
+{% if !oob %}<input type="hidden" name="kind" value="{{ kind }}" data-counter>{% endif %}<span id="needs-count-{{ kind }}" class="count"{% if n.to_string() == "0" %} data-empty{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{{ n }}</span>
+{%- endmacro %}
+
+{#- The Snoozed or Dismissed list's count (`which`: snoozed, dismissed): `#needs-count-<which>`. -#}
+{% macro hidden(which, n, oob) -%}
+<span id="needs-count-{{ which }}" class="count"{% if n.to_string() == "0" %} data-empty{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{{ n }}</span>
+{%- endmacro %}
+
+{#- The Needs you strip's count (the board): `#needs-strip-count`. On the page a hidden input
+    tells the sink the strip shows it, so a strip whose push waits on a draft still gets its 0. -#}
+{% macro strip(n, oob) -%}
+{% if !oob %}<input type="hidden" name="strip" value="1" data-counter>{% endif %}<span id="needs-strip-count" class="count"{% if n.to_string() == "0" %} data-empty{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{{ n }}</span>
+{%- endmacro %}
+
+{#- Home's Needs you count (the decisions in scope): `#home-needs-count`. -#}
+{% macro home_needs(n, oob) -%}
+<span id="home-needs-count" class="count"{% if n.to_string() == "0" %} data-empty{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{{ n }}</span>
+{%- endmacro %}
+
+{#- Activity's "· N unread" beside For you: `#activity-unread`, empty and hidden at 0. -#}
+{% macro activity_unread(n, oob) -%}
+<span id="activity-unread" class="tab-note"{% if n.to_string() == "0" %} data-empty hidden{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{% if n.to_string() != "0" %}· {{ n }} unread{% endif %}</span>
+{%- endmacro %}
+
+{#- The counters sink: on each pushed pulse it fetches every counter on this page, out of band.
+    It sits in the page's main area, outside any data-keep-drafts region, so a draft never holds
+    it back. It sends the Needs you groups the page has (their hidden `kind` inputs), so a group
+    emptied elsewhere gets its 0 and no count is sent without a target. `page` (may be blank) is
+    the page with the scope it was rendered in, All projects included (`?project=`), so a scope
+    remembered since in another tab does not change which cards the counts are of. Item forms
+    send it too (`hx-include="#counters-page"`), so their answers count the same cards. -#}
+{% macro sink(page) -%}
+<div id="counters" hidden hx-get="/ui/counters?kinds={% if !page.is_empty() %}&amp;page={{ page|urlencode }}{% endif %}" hx-include="[data-counter]" hx-trigger="sse:pulse delay:150ms" hx-swap="none"><input type="hidden" id="counters-page" name="counters_page" value="{{ page }}"></div>
+{%- endmacro %}

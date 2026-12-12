@@ -265,6 +265,8 @@ async fn snooze_in_place_answers_with_an_empty_item_and_refusals_as_toasts() {
         .unwrap();
     let (_, done) = send_full(&app, req).await;
     assert_eq!(done.status, StatusCode::OK);
+    // No tab open: no counts kept current, so none are sent (the card goes by its own
+    // `delete`).
     assert!(done.body.is_empty(), "{}", done.body);
 
     // A card that changed since the page showed it: nothing is swapped and a toast says why.
@@ -332,27 +334,6 @@ async fn the_strip_ships_counts_and_loads_its_rows_on_open() {
     );
     assert!(rows.body.contains("Rotate the key"));
     assert!(!rows.body.contains("<html"));
-}
-
-fn need_of(pulse: &str) -> Option<String> {
-    let f = Html::parse_fragment(pulse);
-    let sel = Selector::parse("a.pulse-item[href=\"/ui/needs\"] .num").unwrap();
-    f.select(&sel).next().map(|e| e.text().collect::<String>())
-}
-
-/// The first `pulse` push whose "need you" count is `n`.
-async fn pulse_needing(
-    stream: &mut (impl futures_util::Stream<Item = String> + Unpin),
-    n: &str,
-) -> String {
-    loop {
-        let p = wait_for_event(stream, "pulse", Duration::from_secs(4))
-            .await
-            .unwrap_or_else(|| panic!("no pulse with {n} need you"));
-        if need_of(&p).as_deref() == Some(n) {
-            return p;
-        }
-    }
 }
 
 #[tokio::test]
@@ -665,4 +646,352 @@ fn a_boosted_link_to_snoozed_opens_its_lists() {
         "{handler}"
     );
     assert!(js.contains("function openSnoozed()"));
+}
+
+// ---------------------------------------------------------------- live counters
+
+#[tokio::test]
+async fn a_hide_in_one_tab_pushes_the_counts_to_another() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let other = app.login().await;
+    let mut tab_b = open_live(&app, &other).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    one_need(&app).await;
+    pulse_needing(&mut tab_b, "1").await;
+    // Tab A dismisses the card; tab B is pushed a pulse with the new count, which its
+    // counters sink follows.
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let menu = ".need-card[data-need=\"blocked\"] .need-snooze-menu";
+    let body = form(
+        &csrf_of(&page),
+        &[
+            (
+                "key",
+                &input_value(&page, &format!("{menu} input[name=key]")),
+            ),
+            (
+                "fingerprint",
+                &input_value(&page, &format!("{menu} input[name=fingerprint]")),
+            ),
+            ("for", "dismiss"),
+            ("back", "/ui/needs"),
+        ],
+    );
+    let done = hx_from(
+        &app,
+        "POST",
+        "/ui/needs/hide",
+        &cookie,
+        "/ui/needs",
+        Some(body),
+    )
+    .await;
+    assert_eq!(oob(&done, "needs-count-blocked").as_deref(), Some("0"));
+    pulse_needing(&mut tab_b, "0").await;
+    let counters = counters_from(&app, &other, "/ui/needs").await;
+    assert_eq!(
+        oob(&counters, "needs-count-dismissed").as_deref(),
+        Some("1")
+    );
+    assert_eq!(oob(&counters, "tab-need-count").as_deref(), Some(""));
+}
+
+#[tokio::test]
+async fn the_counters_follow_the_page_and_its_scope() {
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent(WEB_APP, "mini", "codex").await;
+    for (by, title) in [(&infra, "infra"), (&web, "web one"), (&web, "web two")] {
+        let t = app.task(by, title, None).await;
+        app.claim(by, t.id).await;
+        block(&app, by, t.id, "which?", WaitingOn::Human, "say").await;
+    }
+    let cookie = app.login().await;
+    let pid = infra.agent.project_id.unwrap();
+
+    // The Needs you page, scoped: that project's counts, and only that page's ids.
+    let c = counters_from(&app, &cookie, &format!("/ui/needs?project={pid}")).await;
+    assert_eq!(oob(&c, "needs-count-blocked").as_deref(), Some("1"));
+    assert_eq!(oob(&c, "needs-count-snoozed").as_deref(), Some("0"));
+    assert_eq!(oob(&c, "tab-need-count").as_deref(), Some("3"));
+    for absent in ["needs-strip-count", "home-needs-count", "activity-unread"] {
+        assert!(oob(&c, absent).is_none(), "{absent}: {}", c.body);
+    }
+    let c = counters_from(&app, &cookie, "/ui/needs").await;
+    assert_eq!(oob(&c, "needs-count-blocked").as_deref(), Some("3"));
+    // Behind a prefix too; and a project no longer known is not All projects.
+    let c = counters_from(&app, &cookie, "/axle/ui/needs").await;
+    assert_eq!(oob(&c, "needs-count-blocked").as_deref(), Some("3"));
+    let c = counters_from(&app, &cookie, "/ui/needs?project=gone").await;
+    assert!(oob(&c, "needs-count-blocked").is_none(), "{}", c.body);
+    assert_eq!(oob(&c, "needs-count-snoozed").as_deref(), Some("0"));
+    // The board: the strip's count (every project, as the strip shows it).
+    let c = counters_from(&app, &cookie, &format!("/ui/board?project={pid}")).await;
+    assert_eq!(oob(&c, "needs-strip-count").as_deref(), Some("3"));
+    assert!(oob(&c, "needs-count-blocked").is_none(), "{}", c.body);
+    // Home: its Needs you count in scope.
+    let c = counters_from(&app, &cookie, &format!("/ui/?project={pid}")).await;
+    assert_eq!(oob(&c, "home-needs-count").as_deref(), Some("1"));
+    // Activity: For you's unread count.
+    let c = counters_from(&app, &cookie, "/ui/activity?view=all").await;
+    assert_eq!(oob(&c, "activity-unread").as_deref(), Some(""));
+    // Another page: only the top bar's.
+    let c = counters_from(&app, &cookie, "/ui/settings").await;
+    assert!(oob(&c, "tab-need-count").is_some(), "{}", c.body);
+    assert!(!c.body.contains("needs-count-"), "{}", c.body);
+
+    // The page names the scope it was rendered in, to the sink and in its forms' `back`; the
+    // counts follow it, not `HX-Current-URL` nor a scope remembered since.
+    let page = app
+        .get(&format!("/ui/needs?project={pid}"), Some(&cookie))
+        .await;
+    let sink = page.attrs("#counters", "hx-get").remove(0);
+    assert!(sink.contains("&page=/ui/needs%3Fproject%3D"), "{sink}");
+    let c = hx_from(
+        &app,
+        "GET",
+        &format!("{sink}&kind=blocked"),
+        &cookie,
+        "/ui/needs",
+        None,
+    )
+    .await;
+    assert_eq!(oob(&c, "needs-count-blocked").as_deref(), Some("1"));
+    let mut tab = open_live(&app, &cookie).await;
+    pulse_needing(&mut tab, "3").await;
+    let menu = ".need-card[data-need=\"blocked\"] .need-snooze-menu";
+    let back = input_value(&page, &format!("{menu} input[name=back]"));
+    assert!(back.starts_with("/ui/needs?project="), "{back}");
+    let body = form(
+        &csrf_of(&page),
+        &[
+            (
+                "key",
+                &input_value(&page, &format!("{menu} input[name=key]")),
+            ),
+            (
+                "fingerprint",
+                &input_value(&page, &format!("{menu} input[name=fingerprint]")),
+            ),
+            ("for", "dismiss"),
+            ("back", &back),
+        ],
+    );
+    let done = hx_from(
+        &app,
+        "POST",
+        "/ui/needs/hide",
+        &cookie,
+        "/ui/needs",
+        Some(body),
+    )
+    .await;
+    assert_eq!(oob(&done, "needs-count-blocked").as_deref(), Some("0"));
+    assert_eq!(oob(&done, "tab-need-count").as_deref(), Some("2"));
+}
+
+#[tokio::test]
+async fn every_live_page_has_the_counters_sink_outside_its_draft_regions() {
+    let app = app().await;
+    one_need(&app).await;
+    let cookie = app.login().await;
+    for path in ["/ui/needs", "/ui/board", "/ui/activity", "/ui/"] {
+        let page = app.get(path, Some(&cookie)).await;
+        let sink = "main #counters[hx-get^=\"/ui/counters\"][hx-swap=\"none\"]";
+        assert_eq!(select_texts(&page, sink).len(), 1, "{path}");
+        assert_eq!(
+            page.attrs("#counters", "hx-trigger"),
+            ["sse:pulse delay:150ms"],
+            "{path}"
+        );
+        assert!(
+            select_texts(&page, "[data-keep-drafts] #counters").is_empty(),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_agent_event_pushes_a_pulse_and_the_counters_follow() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let mut tab = open_live(&app, &cookie).await;
+    wait_for_event(&mut tab, "pulse", Duration::from_secs(4))
+        .await
+        .expect("first push");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let t = app.task(&a, "Rotate the key", None).await;
+    app.claim(&a, t.id).await;
+    block(&app, &a, t.id, "which key?", WaitingOn::Human, "say").await;
+    pulse_needing(&mut tab, "1").await;
+    let c = counters_from(&app, &cookie, "/ui/needs").await;
+    assert_eq!(oob(&c, "needs-count-blocked").as_deref(), Some("1"));
+    let c = counters_from(&app, &cookie, "/ui/").await;
+    assert_eq!(oob(&c, "home-needs-count").as_deref(), Some("1"));
+    // The agent cancels it: the card goes, and so do the counts.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    app.state
+        .tasks
+        .cancel(Caller::Agent(&a), t.id)
+        .await
+        .unwrap();
+    pulse_needing(&mut tab, "0").await;
+    let c = counters_from(&app, &cookie, "/ui/").await;
+    assert_eq!(oob(&c, "home-needs-count").as_deref(), Some("0"));
+    let c = counters_from(&app, &cookie, "/ui/board").await;
+    assert!(oob(&c, "needs-strip-count").is_none(), "{}", c.body);
+}
+
+#[tokio::test]
+async fn a_group_emptied_elsewhere_gets_its_zero_from_the_sink() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let t = app.task(&a, "Rotate the key", None).await;
+    app.claim(&a, t.id).await;
+    block(&app, &a, t.id, "which key?", WaitingOn::Human, "say").await;
+    urgent_to_human(&app, &a, "A question").await;
+    let cookie = app.login().await;
+    let other = app.login().await;
+    let mut tab_b = open_live(&app, &other).await;
+    pulse_needing(&mut tab_b, "2").await;
+    // Tab A (say, with a reply being written, which holds back its region's refresh) shows
+    // both groups; each names its kind for the sink, which includes them.
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        page.attrs("#needs-you [data-counter]", "value"),
+        ["blocked", "reply"]
+    );
+    assert_eq!(page.attrs("#counters", "hx-include"), ["[data-counter]"]);
+    // The agent resolves the last card of a kind: the next pulse's counters give it 0.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    app.state
+        .tasks
+        .cancel(Caller::Agent(&a), t.id)
+        .await
+        .unwrap();
+    pulse_needing(&mut tab_b, "1").await;
+    let c = counters_from(&app, &other, "/ui/needs").await;
+    // Without the page's kinds, a kind with no card left is not known.
+    assert!(oob(&c, "needs-count-blocked").is_none(), "{}", c.body);
+    let sink = hx_from(
+        &app,
+        "GET",
+        "/ui/counters?kinds=&kind=blocked&kind=reply",
+        &other,
+        "/ui/needs",
+        None,
+    )
+    .await;
+    assert_eq!(oob(&sink, "needs-count-blocked").as_deref(), Some("0"));
+    assert_eq!(sink.attrs("#needs-count-blocked", "data-empty").len(), 1);
+    assert_eq!(oob(&sink, "needs-count-reply").as_deref(), Some("1"));
+    // A page with no groups sends none, and gets no kind back.
+    let none = hx_from(
+        &app,
+        "GET",
+        "/ui/counters?kinds=",
+        &other,
+        "/ui/needs",
+        None,
+    )
+    .await;
+    assert!(!none.body.contains("needs-count-reply"), "{}", none.body);
+    assert_eq!(oob(&none, "needs-count-snoozed").as_deref(), Some("0"));
+}
+
+#[tokio::test]
+async fn an_unscoped_page_keeps_counting_all_projects_after_a_scope_is_remembered() {
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent(WEB_APP, "mini", "codex").await;
+    for (by, title) in [(&infra, "infra"), (&web, "web one")] {
+        let t = app.task(by, title, None).await;
+        app.claim(by, t.id).await;
+        block(&app, by, t.id, "which?", WaitingOn::Human, "say").await;
+    }
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    // Tab A opens Needs you and Home with no scope remembered: All projects, said explicitly
+    // to its sink and its item forms.
+    let needs = app.get("/ui/needs", Some(&cookie)).await;
+    let needs_sink = needs.attrs("#counters", "hx-get").remove(0);
+    assert!(
+        needs_sink.ends_with("&page=/ui/needs%3Fproject%3D"),
+        "{needs_sink}"
+    );
+    assert_eq!(
+        needs.attrs("#counters-page", "value"),
+        ["/ui/needs?project="]
+    );
+    let include = needs.attrs("form[hx-post=\"/ui/needs/hide\"]", "hx-include");
+    assert!(!include.is_empty() && include.iter().all(|i| i == "#counters-page"));
+    let home = app.get("/ui/", Some(&cookie)).await;
+    let home_sink = home.attrs("#counters", "hx-get").remove(0);
+    assert!(
+        home_sink.ends_with("&page=/ui/%3Fproject%3D"),
+        "{home_sink}"
+    );
+    // Tab B remembers the infra project.
+    let pid = infra.agent.project_id.unwrap();
+    let (_, cookies) = super::nav::post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &pid.to_string())]),
+        "http://localhost/ui/board",
+    )
+    .await;
+    let scoped = format!("{cookie}; {}", super::nav::scope_pair(&cookies));
+    // Tab A's sinks still count every project.
+    let c = hx_from(
+        &app,
+        "GET",
+        &format!("{needs_sink}&kind=blocked"),
+        &scoped,
+        "/ui/needs",
+        None,
+    )
+    .await;
+    assert_eq!(oob(&c, "needs-count-blocked").as_deref(), Some("2"));
+    let c = hx_from(&app, "GET", &home_sink, &scoped, "/ui/", None).await;
+    assert_eq!(oob(&c, "home-needs-count").as_deref(), Some("2"));
+    // So does an item action's answer from it.
+    let mut tab = open_live(&app, &scoped).await;
+    pulse_needing(&mut tab, "2").await;
+    let menu = ".need-card[data-need=\"blocked\"] .need-snooze-menu";
+    let body = form(
+        &csrf,
+        &[
+            (
+                "key",
+                &input_value(&needs, &format!("{menu} input[name=key]")),
+            ),
+            (
+                "fingerprint",
+                &input_value(&needs, &format!("{menu} input[name=fingerprint]")),
+            ),
+            ("for", "dismiss"),
+            ("back", "/ui/needs"),
+            ("counters_page", "/ui/needs?project="),
+        ],
+    );
+    let done = hx_from(
+        &app,
+        "POST",
+        "/ui/needs/hide",
+        &scoped,
+        "/ui/needs",
+        Some(body),
+    )
+    .await;
+    assert_eq!(oob(&done, "needs-count-blocked").as_deref(), Some("1"));
+    // A page opened in the remembered scope names that scope.
+    let page = app.get("/ui/needs", Some(&scoped)).await;
+    let own = page.attrs("#counters-page", "value").remove(0);
+    assert!(
+        own.starts_with("/ui/needs?project=") && own.len() > "/ui/needs?project=".len(),
+        "{own}"
+    );
 }

@@ -484,7 +484,10 @@
   // The strip's "(N snoozed)" links to /ui/needs#snoozed: open its collapsed lists there.
   function openSnoozed() {
     if (window.location.hash !== "#snoozed") return;
-    document.querySelectorAll("#snoozed > details").forEach(function (d) { d.open = true; });
+    document.querySelectorAll("#snoozed > details").forEach(function (d) {
+      // An empty list is hidden (its count is 0): leave it closed.
+      if (!d.querySelector(".count[data-empty]")) d.open = true;
+    });
   }
   openSnoozed();
   window.addEventListener("hashchange", openSnoozed);
@@ -522,7 +525,8 @@
         !active.matches("details[data-needs-strip] > summary")) {
       return true;
     }
-    if (region.querySelector("details[open]:not([data-needs-strip]), dialog[open]")) return true;
+    // A list hidden because its live count reached 0 is not a disclosure being read.
+    if (region.querySelector("details[open]:not([data-needs-strip]):not(:has(> summary .count[data-empty])), dialog[open]")) return true;
     return Array.prototype.some.call(
       region.querySelectorAll("textarea, input[type=text], input:not([type])"),
       function (f) { return f.value.trim() !== ""; }

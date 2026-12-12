@@ -2491,3 +2491,215 @@ async fn github_app_drift_is_one_card_until_in_sync() {
         .record(&app_report(&[]), app.clock.now());
     assert_eq!(need_titles(&app, &cookie).await.0, Vec::<String>::new());
 }
+
+// ---------------------------------------------------------------- live counters
+
+/// The first card of kind `need` on the Needs you page: its key and fingerprint.
+fn card_of(page: &Page, need: &str) -> (String, String) {
+    let card = format!(".need-card[data-need=\"{need}\"] .need-snooze-menu");
+    (
+        input_value(page, &format!("{card} input[name=key]")),
+        input_value(page, &format!("{card} input[name=fingerprint]")),
+    )
+}
+
+#[tokio::test]
+async fn hiding_and_unhiding_in_place_answer_with_every_counter_of_the_page() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    for title in ["First", "Second"] {
+        let t = app.task(&a, title, None).await;
+        app.claim(&a, t.id).await;
+        block(&app, &a, t.id, "which?", WaitingOn::Human, "say").await;
+    }
+    urgent_to_human(&app, &a, "A question").await;
+    let cookie = app.login().await;
+    // An open tab keeps the shared counts current; each action answers from them.
+    let mut tab = open_live(&app, &cookie).await;
+    pulse_needing(&mut tab, "3").await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let csrf = csrf_of(&page);
+    // Every count the page shows has its stable id.
+    assert_eq!(select_texts(&page, "#needs-count-blocked"), ["2"]);
+    assert_eq!(select_texts(&page, "#needs-count-reply"), ["1"]);
+    assert_eq!(select_texts(&page, "#needs-count-snoozed"), ["0"]);
+    assert_eq!(select_texts(&page, "#needs-count-dismissed"), ["0"]);
+    // The live counters sink sits in the page, outside the region a draft holds back.
+    assert_eq!(
+        select_texts(&page, "#counters[hx-get^=\"/ui/counters\"]").len(),
+        1
+    );
+    assert!(select_texts(&page, "[data-keep-drafts] #counters").is_empty());
+
+    // Dismiss: its kind's count goes down, Dismissed's up, and the top bar's with them.
+    let (key, fp) = card_of(&page, "blocked");
+    let hide = |key: &str, fp: &str, how: &str| {
+        form(
+            &csrf,
+            &[
+                ("key", key),
+                ("fingerprint", fp),
+                ("for", how),
+                ("back", "/ui/needs"),
+            ],
+        )
+    };
+    let done = hx_from(
+        &app,
+        "POST",
+        "/ui/needs/hide",
+        &cookie,
+        "/ui/needs",
+        Some(hide(&key, &fp, "dismiss")),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(oob(&done, "needs-count-blocked").as_deref(), Some("1"));
+    assert_eq!(oob(&done, "needs-count-reply").as_deref(), Some("1"));
+    assert_eq!(oob(&done, "needs-count-dismissed").as_deref(), Some("1"));
+    assert_eq!(oob(&done, "needs-count-snoozed").as_deref(), Some("0"));
+    assert_eq!(oob(&done, "tab-need-count").as_deref(), Some("2"));
+    // Only this page's counters.
+    assert!(oob(&done, "needs-strip-count").is_none(), "{}", done.body);
+    assert!(oob(&done, "activity-unread").is_none(), "{}", done.body);
+
+    pulse_needing(&mut tab, "2").await;
+    // Snooze the other: its kind reaches 0 and is marked empty (the group hides), Snoozed 1.
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let (other, fp) = card_of(&page, "blocked");
+    let done = hx_from(
+        &app,
+        "POST",
+        "/ui/needs/hide",
+        &cookie,
+        "/ui/needs",
+        Some(hide(&other, &fp, "1h")),
+    )
+    .await;
+    assert_eq!(oob(&done, "needs-count-blocked").as_deref(), Some("0"));
+    assert_eq!(
+        done.attrs("#needs-count-blocked", "data-empty").len(),
+        1,
+        "{}",
+        done.body
+    );
+    assert_eq!(oob(&done, "needs-count-snoozed").as_deref(), Some("1"));
+    assert_eq!(oob(&done, "needs-count-dismissed").as_deref(), Some("1"));
+    assert_eq!(oob(&done, "tab-need-count").as_deref(), Some("1"));
+
+    pulse_needing(&mut tab, "1").await;
+    // Restore the dismissed one: in place too, and the counts go back.
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(
+        page.attrs(
+            "#snoozed [data-hidden=dismissed] form[hx-post=\"/ui/needs/unhide\"]",
+            "hx-swap"
+        ),
+        ["delete"]
+    );
+    let done = hx_from(
+        &app,
+        "POST",
+        "/ui/needs/unhide",
+        &cookie,
+        "/ui/needs",
+        Some(form(&csrf, &[("key", &key), ("back", "/ui/needs")])),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert!(done.location.is_none());
+    assert_eq!(oob(&done, "needs-count-dismissed").as_deref(), Some("0"));
+    assert_eq!(oob(&done, "needs-count-snoozed").as_deref(), Some("1"));
+    assert_eq!(oob(&done, "tab-need-count").as_deref(), Some("2"));
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(select_texts(&page, "#needs-count-blocked"), ["1"]);
+
+    // Without JS, Restore still redirects back to the page.
+    let page = app
+        .post_form(
+            "/ui/needs/unhide",
+            Some(&cookie),
+            &form(&csrf, &[("key", &other), ("back", "/ui/needs")]),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn archiving_a_reply_in_place_answers_with_the_counters() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let m = urgent_to_human(&app, &a, "A question").await;
+    let m2 = urgent_to_human(&app, &a, "Another").await;
+    let cookie = app.login().await;
+    let mut tab = open_live(&app, &cookie).await;
+    pulse_needing(&mut tab, "2").await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(select_texts(&page, "#needs-count-reply"), ["2"]);
+    let csrf = csrf_of(&page);
+    let path = format!("/ui/inbox/{}/dismiss", m.id);
+    let done = hx_from(
+        &app,
+        "POST",
+        &path,
+        &cookie,
+        "/ui/needs",
+        Some(form(&csrf, &[("back", "/ui/needs")])),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(oob(&done, "needs-count-reply").as_deref(), Some("1"));
+    assert_eq!(oob(&done, "tab-need-count").as_deref(), Some("1"));
+    pulse_needing(&mut tab, "1").await;
+    // From Activity, the same Archive answers with For you's unread count, counted again.
+    let activity = app.get("/ui/activity", Some(&cookie)).await;
+    assert_eq!(select_texts(&activity, "#activity-unread"), ["· 1 unread"]);
+    let done = hx_from(
+        &app,
+        "POST",
+        &format!("/ui/inbox/{}/dismiss", m2.id),
+        &cookie,
+        "/ui/activity",
+        Some(form(&csrf, &[("back", "/ui/activity")])),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(oob(&done, "activity-unread").as_deref(), Some(""));
+    assert_eq!(done.attrs("#activity-unread", "hidden").len(), 1);
+    assert!(oob(&done, "needs-count-reply").is_none(), "{}", done.body);
+}
+
+#[tokio::test]
+async fn a_group_holding_a_draft_stays_visible_when_its_count_reaches_zero() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let t = app.task(&a, "Rotate the key", None).await;
+    app.claim(&a, t.id).await;
+    block(&app, &a, t.id, "which key?", WaitingOn::Human, "say").await;
+    urgent_to_human(&app, &a, "A question").await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    // Every card's textarea can tell a typed draft from an empty one by `:placeholder-shown`.
+    let areas = page.attrs("#needs-you .need-card textarea", "placeholder");
+    assert!(!areas.is_empty(), "{}", page.body);
+    assert!(areas.iter().all(|p| p == " "), "{areas:?}");
+    // The group sits directly around its header's count, as the rule expects.
+    assert_eq!(
+        select_texts(
+            &page,
+            ".need-group[data-need-group=blocked] > .needs-head .count#needs-count-blocked"
+        ),
+        ["1"]
+    );
+    // A group whose count reached 0 hides, unless it holds a draft (a typed note, an open
+    // disclosure, focus), as app.js's regionHasDraft sees one.
+    let css = include_str!("../../static/app.css");
+    assert!(
+        css.contains(
+            ".need-group:has(> .needs-head .count[data-empty]):not(:has(textarea:not(:placeholder-shown), details[open], :focus))"
+        ),
+        "the rule that hides an emptied group keeps one with a draft"
+    );
+    let js = include_str!("../../static/app.js");
+    assert!(js.contains("details[open]") && js.contains("document.activeElement"));
+}

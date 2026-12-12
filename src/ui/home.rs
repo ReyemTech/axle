@@ -700,6 +700,9 @@ struct HomePage {
     attention: Attention,
     panel: Panel,
     panel_url: String,
+    /// Home with the scope it shows, All projects included (`?project=`): what its live
+    /// counters are counted in, whatever scope is remembered later.
+    counters_page: String,
 }
 
 /// `GET /ui/`: Home.
@@ -724,6 +727,11 @@ pub async fn home(
         attention,
         panel,
         panel_url: scope.url("/ui/home/panel"),
+        counters_page: format!(
+            "/ui/?{}",
+            serde_urlencoded::to_string([("project", scope.param.as_deref().unwrap_or_default())])
+                .unwrap_or_default()
+        ),
     })
 }
 

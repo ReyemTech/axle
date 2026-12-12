@@ -1,11 +1,12 @@
 {% import "components/ui.html" as ui %}
+{% import "components/counters.html" as counters %}
 {#- Home's Needs you and Stuck (src/ui/home.rs, Attention). Re-fetched on each pushed pulse;
     data-keep-drafts holds the refresh while a reply is being written. -#}
 <div id="home-attention" class="home-attention" data-keep-drafts data-component="home-attention"
      hx-get="{{ region }}" hx-trigger="sse:pulse delay:200ms, axl:refresh" hx-swap="outerHTML">
 <section id="needs-you" class="home-section home-needs" aria-labelledby="home-needs-title">
   <div class="section-head">
-    <h2 id="home-needs-title" class="section-title">Needs you <span class="count">{{ decisions.len() }}</span></h2>
+    <h2 id="home-needs-title" class="section-title">Needs you {% call counters::home_needs(decisions.len(), false) %}{% endcall %}</h2>
     <span class="muted">decisions waiting on you{% if self.problems() > 0 %}; {{ self.problems() }} problem{% if self.problems() != 1 %}s{% endif %} under Stuck{% endif %}</span>
   </div>
   {% if decisions.is_empty() %}

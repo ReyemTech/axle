@@ -17,6 +17,10 @@
 //!   on it). The same [`Snapshot`] answers every other request for the counts while no event
 //!   has come in since ([`snapshot`]): the top bar of a full page, the strip, an item
 //!   action's out-of-band counts.
+//! - **Live counters.** Every count on a page has a stable id (`components/counters.html`).
+//!   An item action answers with its page's counters out of band ([`answer_item_with_counters`]),
+//!   and a hidden sink on each page re-fetches them on every pushed pulse ([`counters`]), so a
+//!   region held back by a draft (`data-keep-drafts`) never shows stale counts.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,8 +32,10 @@ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Duration, Instant};
 
+use crate::domain::ProjectId;
 use crate::http::AppState;
-use crate::ui::needs::{Needs, NeedsCount, NeedsFragment};
+use crate::ui::SessionCtx;
+use crate::ui::needs::{Class, Need, Needs, NeedsCount, NeedsFragment};
 use crate::ui::views::{Frames, Labels, PING, Pulse, PulseFragment, UiResult, pulse_with};
 
 /// At most one pulse computation per this long, however many events arrive.
@@ -144,6 +150,9 @@ pub struct Snapshot {
     pub cards: Needs,
     /// The strip's summary (`needs-strip`), the same for every viewer.
     pub strip: String,
+    /// The human inbox's unread count (Activity's "N unread"), so the counters sink answers
+    /// without a store read.
+    pub unread: u32,
     /// `EventBus::published` and the hub's own generation when the computation began.
     published: u64,
     generation: u64,
@@ -343,6 +352,11 @@ async fn compute(state: &AppState) -> UiResult<Snapshot> {
     let mut labels = Labels::load(&*state.store).await?;
     let needs = Needs::load(state, &mut labels).await?;
     let pulse = pulse_with(state, &mut labels, needs.len()).await?;
+    let unread = state
+        .messages
+        .human_unread_count(None)
+        .await
+        .map_err(|e| crate::ui::views::UiError::Internal(e.to_string()))?;
     let count = needs.count();
     let strip = NeedsFragment::summary(&needs)
         .render()?
@@ -352,6 +366,7 @@ async fn compute(state: &AppState) -> UiResult<Snapshot> {
         needs: count,
         cards: needs,
         strip,
+        unread,
         published,
         generation,
         at,
@@ -359,30 +374,394 @@ async fn compute(state: &AppState) -> UiResult<Snapshot> {
     })
 }
 
-/// An item action's out-of-band counts once the Needs you card `hidden` is gone: the top
-/// bar's "N need you" and the tab's count, from the shared snapshot (no store read). Empty
-/// with no tab open (no snapshot kept current); the push that follows
-/// (`PulseHub::invalidate`) corrects both if anything else changed meanwhile.
-pub fn counts_without(state: &AppState, hidden: &str) -> UiResult<String> {
-    // No tab open, no hub keeping the snapshot current: send nothing rather than old counts.
-    if state.ui.pulse.tx.receiver_count() == 0 {
-        return Ok(String::new());
-    }
-    let Some(snap) = state.ui.pulse.latest.lock().ok().and_then(|l| l.clone()) else {
-        return Ok(String::new());
+// ---------------------------------------------------------------- live counters
+
+/// What an item action changed in Needs you, applied to the shared snapshot so its answer
+/// carries the counts it leaves without building the cards again.
+#[derive(Clone, Copy, Debug)]
+pub enum Change<'a> {
+    /// Nothing (the counters sink, or an action that does not touch Needs you).
+    None,
+    /// The card `key` (of kind `need`) was snoozed (`snooze`) or dismissed.
+    Hide {
+        key: &'a str,
+        need: Need,
+        snooze: bool,
+    },
+    /// The snoozed or dismissed card `key` shows again.
+    Unhide { key: &'a str },
+    /// The card `key` (of kind `need`) is gone (a reply archived), with the human inbox's
+    /// unread count as the action left it, when it counted it.
+    Remove {
+        key: &'a str,
+        need: Need,
+        unread: Option<u32>,
+    },
+}
+
+/// The page a counters request comes from, read from htmx's `HX-Current-URL`, with its
+/// `?project=` (`None`: absent; blank: All projects chosen explicitly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CounterPage {
+    Needs,
+    Board,
+    Activity,
+    Home,
+    Other,
+}
+
+/// The page the counters are for: `page` when the request names it (the sink's `page=`, an
+/// action's `back`: a UI path that carries the scope the page was rendered in, which the
+/// remembered scope may no longer be), else htmx's `HX-Current-URL`.
+fn current_page(headers: &HeaderMap, page: Option<&str>) -> (CounterPage, Option<String>) {
+    let url = match page.filter(|p| p.starts_with("/ui")) {
+        Some(p) => p,
+        None => headers
+            .get("hx-current-url")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
     };
-    let mut p = snap.pulse.clone();
-    p.need = snap.needs.without(hidden);
-    let inner = crate::ui::views::PulseCounts { p: p.clone() }.render()?;
-    let tab = PulseFragment { p, oob: true }.render()?;
-    // `_pulse_live.html` is the counts then the tab's count: keep only the latter.
-    let tab = tab
-        .find("<span id=\"tab-need-count\"")
-        .map(|i| tab[i..].to_string())
-        .unwrap_or_default();
-    Ok(format!(
-        r#"<div id="pulse" hx-swap-oob="innerHTML">{inner}</div>{tab}"#
-    ))
+    let path = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
+    let path = path.split('#').next().unwrap_or_default();
+    let (page, query) = path.split_once('?').unwrap_or((path, ""));
+    // Behind a proxy that mounts the UI under a prefix (`/axle/ui/needs`), the page is what
+    // follows it.
+    let page = match page.find("/ui/") {
+        Some(i) => &page[i..],
+        None if page.ends_with("/ui") => "/ui",
+        None => page,
+    };
+    let page = match page.trim_end_matches('/') {
+        "/ui" => CounterPage::Home,
+        "/ui/needs" => CounterPage::Needs,
+        "/ui/board" => CounterPage::Board,
+        "/ui/activity" => CounterPage::Activity,
+        _ => CounterPage::Other,
+    };
+    let project = serde_urlencoded::from_str::<Vec<(String, String)>>(query)
+        .unwrap_or_default()
+        .into_iter()
+        .find_map(|(k, v)| (k == "project").then_some(v));
+    (page, project)
+}
+
+/// The project key a page is scoped to, resolved from the snapshot's projects (no store
+/// read): the URL's `?project=` (an id or a key; blank is All projects; an unknown one matches
+/// no project), else the remembered scope. `None`: All projects.
+fn scope_key(snap: &Snapshot, url: Option<&str>, remembered: Option<ProjectId>) -> Option<String> {
+    let projects = &snap.pulse.projects;
+    match url.map(str::trim) {
+        Some("") => None,
+        // A project no longer known keeps a scope of its own (only the cards about no
+        // project), never All projects.
+        Some(raw) => Some(
+            projects
+                .iter()
+                .find(|p| p.key == raw || p.id.to_string() == raw)
+                .map_or_else(|| raw.to_string(), |p| p.key.clone()),
+        ),
+        None => remembered
+            .and_then(|id| projects.iter().find(|p| p.id == id))
+            .map(|p| p.key.clone()),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shows {
+    Shown,
+    Snoozed,
+    Dismissed,
+}
+
+#[derive(Clone, Copy)]
+struct Row<'a> {
+    key: &'a str,
+    need: Need,
+    decision: bool,
+    project: Option<&'a str>,
+    shows: Shows,
+}
+
+fn rows(snap: &Snapshot) -> Vec<Row<'_>> {
+    fn row(c: &crate::ui::needs::NeedCard, shows: Shows) -> Row<'_> {
+        Row {
+            key: &c.key,
+            need: c.need,
+            decision: c.class == Class::Decision,
+            project: c.project.as_ref().map(|p| p.key.as_str()),
+            shows,
+        }
+    }
+    let mut all: Vec<Row<'_>> = snap
+        .cards
+        .cards
+        .iter()
+        .map(|c| row(c, Shows::Shown))
+        .collect();
+    all.extend(
+        snap.cards
+            .snoozed
+            .iter()
+            .map(|h| row(&h.card, Shows::Snoozed)),
+    );
+    all.extend(
+        snap.cards
+            .dismissed
+            .iter()
+            .map(|h| row(&h.card, Shows::Dismissed)),
+    );
+    all
+}
+
+/// What a counters sink's page has (its hidden `data-counter` inputs).
+#[derive(Clone, Copy)]
+struct OnPage<'a> {
+    /// The Needs you kinds whose group the page shows.
+    kinds: &'a [String],
+    /// The board's Needs you strip shows its count.
+    strip: bool,
+}
+
+/// Every live counter, out of band.
+#[derive(Template)]
+#[template(path = "_counters.html")]
+struct Counters {
+    bar: Pulse,
+    /// The Needs you page: each kind's count, then the Snoozed and Dismissed lists'.
+    kinds: Vec<(String, usize)>,
+    snoozed: Option<usize>,
+    dismissed: Option<usize>,
+    /// The board: the Needs you strip's count.
+    strip: Option<usize>,
+    /// Home: its Needs you count (the decisions in scope).
+    home_needs: Option<usize>,
+    /// Activity: For you's unread count.
+    unread: Option<u32>,
+}
+
+/// The counters of the page the request comes from (`HX-Current-URL`), from `snap` with
+/// `change` applied, each swapped out of band by its id: the top bar's counts and the Needs
+/// you tab's count everywhere; each kind's count and the Snoozed and Dismissed counts on the
+/// Needs you page; the strip's count on the board; Home's Needs you count; Activity's
+/// unread count (the change's when it counted it, else the snapshot's). Only ids
+/// the page has are sent (htmx reports an out-of-band element with no target as an error),
+/// and nothing is read from the store.
+fn counters_html(
+    snap: &Snapshot,
+    session: &SessionCtx,
+    headers: &HeaderMap,
+    page_url: Option<&str>,
+    change: Change<'_>,
+    on_page: Option<OnPage<'_>>,
+) -> UiResult<String> {
+    let (page, url_project) = current_page(headers, page_url);
+    let scope = scope_key(snap, url_project.as_deref(), session.scope);
+    let base = rows(snap);
+    let mut after = base.clone();
+    // The card the change is about, as `base` has it (the snapshot may already include it).
+    let mut changed: Option<(Need, bool)> = None;
+    let in_scope = |r: &Row<'_>| {
+        scope
+            .as_deref()
+            .is_none_or(|k| r.project.is_none_or(|p| p == k))
+    };
+    match change {
+        Change::None => {}
+        Change::Hide { key, need, snooze } => {
+            let to = if snooze {
+                Shows::Snoozed
+            } else {
+                Shows::Dismissed
+            };
+            for r in after.iter_mut().filter(|r| r.key == key) {
+                r.shows = to;
+            }
+            let seen = base.iter().find(|r| r.key == key).map(in_scope);
+            changed = Some((need, seen.unwrap_or(true)));
+        }
+        Change::Unhide { key } => {
+            for r in after.iter_mut().filter(|r| r.key == key) {
+                r.shows = Shows::Shown;
+            }
+        }
+        Change::Remove { key, need, .. } => {
+            let seen = base.iter().find(|r| r.key == key).map(in_scope);
+            after.retain(|r| r.key != key);
+            changed = Some((need, seen.unwrap_or(true)));
+        }
+    }
+    let shown = |rows: &[Row<'_>]| rows.iter().filter(|r| r.shows == Shows::Shown).count();
+    let scoped = |rows: &[Row<'_>], f: &dyn Fn(&Row<'_>) -> bool| {
+        rows.iter().filter(|r| in_scope(r) && f(r)).count()
+    };
+    let mut bar = snap.pulse.clone();
+    bar.need = shown(&after);
+    let mut out = Counters {
+        bar,
+        kinds: Vec::new(),
+        snoozed: None,
+        dismissed: None,
+        strip: None,
+        home_needs: None,
+        unread: None,
+    };
+    match page {
+        CounterPage::Needs => {
+            // The kinds whose group the page shows: those with a card in scope before the
+            // change, and the changed card's (its group held it). A kind that only now has a
+            // card has no group yet; the page's re-fetch adds it.
+            let mut kinds: Vec<Need> = Vec::new();
+            for r in &base {
+                if r.shows == Shows::Shown && in_scope(r) && !kinds.contains(&r.need) {
+                    kinds.push(r.need);
+                }
+            }
+            if let Some((need, true)) = changed
+                && !kinds.contains(&need)
+            {
+                kinds.push(need);
+            }
+            let mut keys: Vec<String> = kinds.iter().map(|k| k.key().to_string()).collect();
+            // The sink names the groups the page has (`kind`, its hidden inputs): exactly
+            // those, so a group whose last card went elsewhere (another tab, an agent) gets
+            // its 0, and none is sent without a target.
+            if let Some(on) = on_page {
+                keys = Vec::new();
+                for k in on.kinds {
+                    let valid = !k.is_empty()
+                        && k.len() <= 32
+                        && k.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+                    if valid && !keys.contains(k) {
+                        keys.push(k.clone());
+                    }
+                }
+            }
+            out.kinds = keys
+                .into_iter()
+                .map(|k| {
+                    let n = scoped(&after, &|r| r.shows == Shows::Shown && r.need.key() == k);
+                    (k, n)
+                })
+                .collect();
+            out.snoozed = Some(scoped(&after, &|r| r.shows == Shows::Snoozed));
+            out.dismissed = Some(scoped(&after, &|r| r.shows == Shows::Dismissed));
+        }
+        CounterPage::Board => {
+            // The strip shows its count only while something needs you. The sink says whether
+            // the page has it (a push the page deferred for a draft may still show an old
+            // count, which then gets its 0); an action's answer goes by `base`, or the card the
+            // change hid or removed was in it.
+            let had = match on_page {
+                Some(on) => on.strip,
+                None => {
+                    shown(&base) > 0
+                        || matches!(change, Change::Hide { .. } | Change::Remove { .. })
+                }
+            };
+            if had {
+                out.strip = Some(shown(&after));
+            }
+        }
+        CounterPage::Home => {
+            out.home_needs = Some(scoped(&after, &|r| r.shows == Shows::Shown && r.decision));
+        }
+        CounterPage::Activity => {
+            let counted = match change {
+                Change::Remove { unread, .. } => unread,
+                _ => None,
+            };
+            out.unread = Some(counted.unwrap_or(snap.unread));
+        }
+        CounterPage::Other => {}
+    }
+    Ok(out.render()?.replace(['\r', '\n'], ""))
+}
+
+/// `GET /ui/counters`: every live counter of the page it is asked from, out of band. The
+/// counters sink (`components/counters.html`) asks on each pushed pulse, when the shared
+/// snapshot is current, so this reads nothing from the store.
+///
+/// The sink sends the counters its page has, from their hidden inputs: the Needs you page's
+/// kinds (`?kind=plan&kind=…`) and the board strip's count (`strip=1`). It gets exactly those
+/// back, 0 for one now gone.
+pub async fn counters(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::Extension(session): axum::Extension<SessionCtx>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> UiResult<Response> {
+    let snap = snapshot(&state).await?;
+    let pairs: Vec<(String, String)> =
+        serde_urlencoded::from_str(query.as_deref().unwrap_or_default()).unwrap_or_default();
+    let has_kinds = pairs.iter().any(|(k, _)| k == "kinds");
+    let has_strip = pairs.iter().any(|(k, v)| k == "strip" && v == "1");
+    let page_url = pairs
+        .iter()
+        .find_map(|(k, v)| (k == "page").then(|| v.clone()));
+    let kinds: Vec<String> = pairs
+        .into_iter()
+        .filter_map(|(k, v)| (k == "kind").then_some(v))
+        .collect();
+    // `kinds=` marks a sink that sent what its page has, even nothing.
+    let on_page = has_kinds.then_some(OnPage {
+        kinds: &kinds,
+        strip: has_strip,
+    });
+    let body = counters_html(
+        &snap,
+        &session,
+        &headers,
+        page_url.as_deref(),
+        Change::None,
+        on_page,
+    )?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+/// An item action's answer with every live counter of its page (`back`, the form's page with
+/// its scope, else `HX-Current-URL`), out of band, after `change` (see [`answer_item`] for
+/// the rest): `extra` first (the item's other parts). The counts come from the shared snapshot (no store read); the push that follows
+/// `PulseHub::invalidate` or the action's event corrects anything else that changed. With no
+/// tab open there is no snapshot kept current, and only `extra` is sent rather than old
+/// counts. A failure to count never fails the action that succeeded.
+pub async fn answer_item_with_counters(
+    state: &AppState,
+    session: &SessionCtx,
+    headers: &HeaderMap,
+    back: &str,
+    done: UiResult<Response>,
+    change: Change<'_>,
+    extra: String,
+) -> UiResult<Response> {
+    let item = is_item_request(headers);
+    let body = if item && done.is_ok() {
+        let hub = &state.ui.pulse;
+        let latest = (hub.tx.receiver_count() > 0)
+            .then(|| hub.latest.lock().ok().and_then(|l| l.clone()))
+            .flatten();
+        let counted =
+            latest.map(|snap| counters_html(&snap, session, headers, Some(back), change, None));
+        match counted {
+            Some(Ok(c)) => format!("{extra}{c}"),
+            Some(Err(e)) => {
+                eprintln!("axl: ui counters failed: {e}");
+                extra
+            }
+            None => extra,
+        }
+    } else {
+        String::new()
+    };
+    answer_item(item, done, body)
 }
 
 /// An item action's answer. Without htmx (`item` false) the handler's own answer (a `303`

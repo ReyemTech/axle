@@ -1,0 +1,11 @@
+{#- Every live counter of a page, out of band (src/ui/transport.rs, counters_html). -#}
+{% import "components/counters.html" as counters %}
+{% import "components/pulse.html" as pulse %}
+<div id="pulse" hx-swap-oob="innerHTML">{% call pulse::counts(bar) %}{% endcall %}</div>
+{% call pulse::tab_count(bar, true) %}{% endcall %}
+{% for (kind, n) in kinds %}{% call counters::need_kind(kind, *n, true) %}{% endcall %}{% endfor %}
+{% if let Some(n) = snoozed %}{% call counters::hidden("snoozed", *n, true) %}{% endcall %}{% endif %}
+{% if let Some(n) = dismissed %}{% call counters::hidden("dismissed", *n, true) %}{% endcall %}{% endif %}
+{% if let Some(n) = strip %}{% call counters::strip(*n, true) %}{% endcall %}{% endif %}
+{% if let Some(n) = home_needs %}{% call counters::home_needs(*n, true) %}{% endcall %}{% endif %}
+{% if let Some(n) = unread %}{% call counters::activity_unread(*n, true) %}{% endcall %}{% endif %}

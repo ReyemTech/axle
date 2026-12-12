@@ -908,3 +908,42 @@ async fn sending_from_activity_keeps_the_activity_scope() {
         assert_eq!(reply.location, Some(format!("/ui/activity?m={}", note.id)));
     }
 }
+
+#[tokio::test]
+async fn the_unread_count_stays_live_after_an_archive() {
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let m = to_human(&app, &infra, "one").await;
+    let two = to_human(&app, &infra, "two").await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/activity", Some(&cookie)).await;
+    assert_eq!(select_texts(&page, "#activity-unread"), ["· 2 unread"]);
+    let csrf = csrf_of(&page);
+    // Archived (here, or in another tab): the counters the page re-fetches on the pushed
+    // pulse carry the new count.
+    let archived = app
+        .post_form(
+            &format!("/ui/inbox/{}/archive", m.id),
+            Some(&cookie),
+            &form(&csrf, &[]),
+        )
+        .await;
+    assert_eq!(archived.status, StatusCode::SEE_OTHER);
+    let c = counters_from(&app, &cookie, "/ui/activity").await;
+    assert_eq!(oob(&c, "activity-unread").as_deref(), Some("· 1 unread"));
+    // At 0 the note is empty and hidden, not "0 unread".
+    app.post_form(
+        &format!("/ui/inbox/{}/archive", two.id),
+        Some(&cookie),
+        &form(&csrf, &[]),
+    )
+    .await;
+    let c = counters_from(&app, &cookie, "/ui/activity").await;
+    assert_eq!(oob(&c, "activity-unread").as_deref(), Some(""));
+    assert_eq!(c.attrs("#activity-unread", "hidden").len(), 1);
+    let page = app.get("/ui/activity", Some(&cookie)).await;
+    assert_eq!(
+        page.attrs("#activity-unread[data-empty]", "hidden").len(),
+        1
+    );
+}

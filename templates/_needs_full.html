@@ -1,4 +1,5 @@
 {% import "components/ui.html" as ui %}
+{% import "components/counters.html" as counters %}
 <section id="needs-you" class="needs-page" aria-label="Needs you, by kind" data-keep-drafts
          hx-get="/ui/needs-you?back=/ui/needs{% if let Some(key) = scope %}&amp;project={{ key|urlencode }}{% endif %}" hx-trigger="sse:needs-changed delay:300ms, every 60s, axl:refresh" hx-swap="outerHTML">
 {% if needs.is_empty() %}
@@ -8,7 +9,7 @@
   <section class="need-group" data-need-group="{{ g.need.key() }}" aria-labelledby="need-group-{{ g.need.key() }}">
     <header class="needs-head">
       <h2 id="need-group-{{ g.need.key() }}">{{ g.need.label() }}</h2>
-      <span class="count">{{ g.len }}</span>
+      {% call counters::need_kind(g.need.key(), g.len, false) %}{% endcall %}
     </header>
     <div class="need-cards">
     {% for n in needs.group_cards(g) %}{% let idx = g.first + loop.index %}
@@ -18,11 +19,10 @@
   </section>
 {% endfor %}
 {% endif %}
-{% if needs.hidden_len() > 0 %}
+{#- Both lists always render, so their live counts have a target; an empty one hides (app.css). -#}
 <section id="snoozed" class="needs-hidden" aria-label="Snoozed and dismissed">
-{% if !needs.snoozed.is_empty() %}
   <details class="needs-hidden-list" data-hidden="snoozed">
-    <summary class="needs-head"><h2>Snoozed</h2> <span class="count">{{ needs.snoozed.len() }}</span> <span class="muted">back when the snooze ends or the situation changes</span></summary>
+    <summary class="needs-head"><h2>Snoozed</h2> {% call counters::hidden("snoozed", needs.snoozed.len(), false) %}{% endcall %} <span class="muted">back when the snooze ends or the situation changes</span></summary>
     <ul class="need-rows">
     {% for h in needs.snoozed %}
       <li class="need-row" data-hidden-need="{{ h.card.need.key() }}">
@@ -31,7 +31,7 @@
         <span class="card-meta">{% if let Some((l, iso)) = h.until %}<span class="need-until">until <time datetime="{{ iso }}">{{ l }}</time></span>{% endif %}</span>
         {% if let Some(token) = csrf %}
         <span class="need-actions">
-          <form method="post" action="/ui/needs/unhide">
+          <form method="post" action="/ui/needs/unhide" hx-post="/ui/needs/unhide" hx-include="#counters-page" hx-target="closest .need-row" hx-swap="delete">
             {% call ui::csrf(token) %}{% endcall %}
             <input type="hidden" name="back" value="{{ back }}">
             <input type="hidden" name="key" value="{{ h.card.key }}">
@@ -43,10 +43,8 @@
     {% endfor %}
     </ul>
   </details>
-{% endif %}
-{% if !needs.dismissed.is_empty() %}
   <details class="needs-hidden-list" data-hidden="dismissed">
-    <summary class="needs-head"><h2>Dismissed</h2> <span class="count">{{ needs.dismissed.len() }}</span> <span class="muted">back when the situation changes</span></summary>
+    <summary class="needs-head"><h2>Dismissed</h2> {% call counters::hidden("dismissed", needs.dismissed.len(), false) %}{% endcall %} <span class="muted">back when the situation changes</span></summary>
     <ul class="need-rows">
     {% for h in needs.dismissed %}
       <li class="need-row" data-hidden-need="{{ h.card.need.key() }}">
@@ -54,7 +52,7 @@
         <span class="card-title"><a class="card-link" href="{{ h.card.href }}" title="{{ h.card.title }}">{{ h.card.title }}</a></span>
         {% if let Some(token) = csrf %}
         <span class="need-actions">
-          <form method="post" action="/ui/needs/unhide">
+          <form method="post" action="/ui/needs/unhide" hx-post="/ui/needs/unhide" hx-include="#counters-page" hx-target="closest .need-row" hx-swap="delete">
             {% call ui::csrf(token) %}{% endcall %}
             <input type="hidden" name="back" value="{{ back }}">
             <input type="hidden" name="key" value="{{ h.card.key }}">
@@ -66,7 +64,5 @@
     {% endfor %}
     </ul>
   </details>
-{% endif %}
 </section>
-{% endif %}
 </section>
