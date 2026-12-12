@@ -33,8 +33,8 @@ phase below is its own Axle subtask and PR, with the subtask's short id in the b
 | # | Phase | Task | PR | Depends on | Status |
 |---|---|---|---|---|---|
 | 1 | Store: `project_forge_repos`, `projects.hidden_at`, `sync_forge_repos`, `set_project_hidden`, spec | axl-fb57da51 | #338 | — | in review |
-| 2 | GitHub listing and reconcile service | axl-974affe9 | — | 1 | in review |
-| 3 | `axl github repos sync` CLI and admin API route | axl-4baade84 | — | 2 | planned |
+| 2 | GitHub listing and reconcile service | axl-974affe9 | #340 | 1 | in review |
+| 3 | `axl github repos sync` CLI and admin API route | axl-4baade84 | — | 2 | in review |
 | 4 | Pickers, MCP `project_list`, engine filter, autonomy skip | axl-baccbc78 | — | 1 | planned |
 | 5 | Projects UI: source chips, filters, Hide/Unhide | axl-141c1b5b | — | 1, 4 | planned |
 
@@ -82,9 +82,9 @@ UI and MCP. 4 lands before 5 (both change `src/ui/` project lists).
 
 ## Phase 3: CLI and admin API (axl-4baade84)
 
-- [ ] `axl github repos sync` (per installation or all), printing the outcome counts.
-- [ ] The admin route it calls. `axl github app sync` stays about App settings.
-- [ ] `docs/cli.md`.
+- [x] `axl github repos sync` (per installation or all), printing the outcome counts.
+- [x] The admin route it calls. `axl github app sync` stays about App settings.
+- [x] `docs/cli.md`.
 
 ## Phase 4: pickers, MCP, engine, autonomy (axl-baccbc78)
 

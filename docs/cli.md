@@ -752,6 +752,7 @@ superuser ([Postgres backups](deploy/backup.md#postgres)).
 ```sh
 axl github app create [--org ORG] [--name NAME] [--webhook-url URL] [--workflows] [--print] [--no-browser] [--new]
 axl github app sync [--check] [--webhook-url URL] [--no-browser]
+axl github repos sync [--installation ID] [--json] [--no-browser]
 axl github token [--merge [--workflows]] [--org ORG] [--token-stdin] [--print] [--no-browser]
 axl github status [--json] [--no-browser]
 axl github revoke <id> [--no-browser]
@@ -803,6 +804,20 @@ uses, plus `/v1/forge/github/webhook`; `--webhook-url` replaces it. A `localhost
 `127.x` URL is sent inactive, with a warning, since GitHub cannot reach it. GitHub App
 names are unique: the default is `Axle <org>` (or `Axle bot`); pass `--name` or change it on
 GitHub's form. The CLI waits 10 minutes for GitHub.
+
+**`axl github repos sync`** lists the repositories of every App installation bound to the
+server's scope (or only `--installation ID`) and records them as projects
+(`POST /v1/admin/github/repos/sync`): a new repository becomes a project with no delivery
+stages, an agent's project of the same repository is linked rather than duplicated, and a
+repository the installation no longer lists is marked no longer visible, never deleted
+([projects from the App](delivery.md#github-credentials)). It prints one row per
+installation: created, linked, refreshed, gone, back, renamed (a repository listed under a
+new name, recorded as an alias of its project) and skipped `local/` keys, and whether
+the listing was read to its end. An incomplete listing (a rate limit, a failed page, more
+than 3,000 repositories) is flagged and marks nothing gone; run the command again later.
+`--json` prints the server's answer (`{"accounts": [...]}`). The server also runs this sync at
+start, after installation webhooks, and hourly; `axl github app sync` syncs the App's
+settings, not its repositories.
 
 **`axl github app sync`** brings the server's App in line with what Axle asks for, as
 GitHub sees it ([keeping the App in sync](delivery.md#keeping-the-app-in-sync)). The server

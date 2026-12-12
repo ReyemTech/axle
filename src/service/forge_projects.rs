@@ -23,6 +23,28 @@ use crate::store::{
     AccountStatus, ForgeAccount, ForgeRepoSeen, ForgeRepoSync, ForgeRepoSyncOutcome, Store,
 };
 
+/// One installation's result in `reconcile_report` (and `POST /v1/admin/github/repos/sync`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AccountReconcile {
+    /// The installation's id (`forge_accounts.external_id`).
+    pub installation: String,
+    /// Its account login.
+    pub account: String,
+    pub created: u64,
+    pub linked: u64,
+    pub refreshed: u64,
+    pub gone: u64,
+    pub back: u64,
+    /// Linked repositories listed under a new key (renamed or transferred): the new key is
+    /// an alias of their project. Also counted in `refreshed` or `back`.
+    pub renamed: u64,
+    pub skipped_local: u64,
+    /// The listing was read to its end (an incomplete one marks nothing gone).
+    pub complete: bool,
+    /// Why this installation failed, if it did (nothing was recorded for it).
+    pub error: Option<String>,
+}
+
 pub struct ForgeProjectService {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
@@ -53,9 +75,17 @@ impl ForgeProjectService {
         &self,
         account: &ForgeAccount,
     ) -> Result<ForgeRepoSyncOutcome, ForgeCredentialError> {
+        Ok(self.reconcile_listed(account).await?.0)
+    }
+
+    /// `reconcile_account`, and whether the listing was read to its end.
+    async fn reconcile_listed(
+        &self,
+        account: &ForgeAccount,
+    ) -> Result<(ForgeRepoSyncOutcome, bool), ForgeCredentialError> {
         let run_started = self.clock.now();
         if account.status != AccountStatus::Active {
-            return self.record(account, &[], true, run_started).await;
+            return Ok((self.record(account, &[], true, run_started).await?, true));
         }
         let app = self
             .resolver
@@ -77,7 +107,7 @@ impl ForgeProjectService {
             Err(
                 CredentialError::InstallationSuspended { .. }
                 | CredentialError::InstallationMissing { .. },
-            ) => return self.record(account, &[], true, run_started).await,
+            ) => return Ok((self.record(account, &[], true, run_started).await?, true)),
             Err(e) => return Err(e.into()),
         };
         let listing = client.list_installation_repos(&token.token).await?;
@@ -98,8 +128,57 @@ impl ForgeProjectService {
                 archived: r.archived,
             })
             .collect();
-        self.record(account, &seen, listing.complete, run_started)
-            .await
+        let outcome = self
+            .record(account, &seen, listing.complete, run_started)
+            .await?;
+        Ok((outcome, listing.complete))
+    }
+
+    /// Reconciles every installation bound to this scope, or only `installation` (its
+    /// external id), and reports each: what changed, whether its listing was complete, or
+    /// why it failed (the others still run). `None` when `installation` is not bound here.
+    pub async fn reconcile_report(
+        &self,
+        installation: Option<&str>,
+    ) -> Result<Option<Vec<AccountReconcile>>, ForgeCredentialError> {
+        let host = self.resolver.host().to_string();
+        let accounts = self.store.list_forge_accounts(FORGE, &host).await?;
+        let picked: Vec<&ForgeAccount> = accounts
+            .iter()
+            .filter(|a| installation.is_none_or(|id| a.external_id == id))
+            .collect();
+        if installation.is_some() && picked.is_empty() {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(picked.len());
+        for a in picked {
+            let result = self.reconcile_listed(a).await;
+            let (o, complete, error) = match result {
+                Ok((o, complete)) => (o, complete, None),
+                Err(e) => (
+                    ForgeRepoSyncOutcome::default(),
+                    false,
+                    Some(format!(
+                        "{}: {e}",
+                        crate::service::forge_credentials::error_class(&e)
+                    )),
+                ),
+            };
+            out.push(AccountReconcile {
+                installation: a.external_id.clone(),
+                account: a.account_login.clone(),
+                created: o.created,
+                linked: o.linked,
+                refreshed: o.refreshed,
+                gone: o.gone,
+                back: o.back,
+                renamed: o.renamed,
+                skipped_local: o.skipped_local,
+                complete,
+                error,
+            });
+        }
+        Ok(Some(out))
     }
 
     /// `reconcile_account` for the installation `external_id`, if it is bound to this scope.

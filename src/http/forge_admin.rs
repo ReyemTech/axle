@@ -10,6 +10,8 @@
 //!   (`dry_run`: check only);
 //! - `POST /v1/admin/github/app`: store the App's ID, private key and webhook secret, then
 //!   read its installations;
+//! - `POST /v1/admin/github/repos/sync`: list the installations' repositories and record
+//!   them as projects (`service::forge_projects`);
 //! - `POST /v1/admin/github/app/sync`: compare the App's settings on GitHub with Axle's
 //!   manifest (`service::github_app_sync`); with `apply`, push webhook drift;
 //! - `DELETE /v1/admin/github/credentials/{id}`: revoke one.
@@ -50,6 +52,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/github/tokens", post(store_token))
         .route("/admin/github/app", post(store_app))
         .route("/admin/github/app/sync", post(sync_app))
+        .route("/admin/github/repos/sync", post(sync_repos))
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
 
@@ -376,6 +379,57 @@ async fn store_app(State(state): State<AppState>, Json(req): Json<AppRequest>) -
         "oauth_stored": oauth_stored,
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct ReposSyncRequest {
+    /// One installation (its id); every installation bound to the scope when absent.
+    #[serde(default)]
+    installation: Option<String>,
+}
+
+/// How long `POST /v1/admin/github/repos/sync` waits for the listings.
+const REPOS_SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// `POST /v1/admin/github/repos/sync`: lists the repositories of every installation bound to
+/// the scope (or of `installation`) and records them as projects
+/// (`service::forge_projects::reconcile_report`). Answers `{"accounts": [AccountReconcile]}`;
+/// 404 `unknown_installation` when `installation` is not bound here, 409 `no_app` without
+/// an App.
+async fn sync_repos(State(state): State<AppState>, Json(req): Json<ReposSyncRequest>) -> Response {
+    use crate::service::forge_projects::ForgeProjectService;
+    let Some(resolver) = state.credentials.clone() else {
+        return service_error(ForgeCredentialError::NoApp);
+    };
+    match resolver.app().await {
+        Ok(Some(_)) => {}
+        Ok(None) => return service_error(ForgeCredentialError::NoApp),
+        Err(e) => return service_error(e.into()),
+    }
+    let svc = ForgeProjectService::new(state.store.clone(), state.clock.clone(), resolver);
+    let installation = req
+        .installation
+        .map(|i| i.trim().to_string())
+        .filter(|i| !i.is_empty());
+    match tokio::time::timeout(
+        REPOS_SYNC_WAIT,
+        svc.reconcile_report(installation.as_deref()),
+    )
+    .await
+    {
+        Ok(Ok(Some(accounts))) => Json(serde_json::json!({ "accounts": accounts })).into_response(),
+        Ok(Ok(None)) => fail(
+            StatusCode::NOT_FOUND,
+            "unknown_installation",
+            "no installation with that id is bound to this scope",
+        ),
+        Ok(Err(e)) => service_error(e),
+        Err(_) => fail(
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout",
+            "GitHub did not answer in time",
+        ),
+    }
 }
 
 #[derive(Deserialize)]

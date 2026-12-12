@@ -13,6 +13,7 @@
 //! the App manifest code, and opens GitHub pages in the browser.
 
 pub mod app;
+pub mod repos;
 pub mod status;
 pub mod sync;
 pub mod token;
@@ -27,6 +28,7 @@ use super::host::{Credential, GrantAsk, HostHooks, owner_credential_with, server
 use crate::client::{AxlDir, ClientError, resolve_host, resolve_server_url};
 
 pub use app::{AppCreateArgs, AppCreateOutcome, app_create};
+pub use repos::{ReposSyncArgs, ReposSyncReport, repos_sync};
 pub use status::{StatusArgs, render_status, revoke, status};
 pub use sync::{AppSyncArgs, AppSyncOutcome, DRIFT_EXIT, app_sync};
 pub use token::{TokenArgs, TokenOutcome, token, token_template_url};
