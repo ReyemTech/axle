@@ -1924,6 +1924,10 @@ async fn events(
         ));
     };
     let r = session_for(&state, token, session).await?;
+    // The relay's startup watermark defines which outbox rows are treated as backlog.
+    // Don't accept a stream subscriber until that boundary is ready, or a live event can
+    // be absorbed into the backlog after this request subscribed and then never delivered.
+    state.bus.wait_relay_ready().await;
     // Subscribe before responding, so nothing published after this request is missed.
     let rx = state.bus.subscribe();
     // Read after subscribing: everything published from now on is in `rx`, so this is the
@@ -2017,6 +2021,18 @@ async fn events(
                         () = shutdown.wait() => return None,
                     };
                     match received {
+                        Ok(Event::Lagged { dropped }) => {
+                            if let Err(e) = w.reload().await {
+                                eprintln!(
+                                    "axl: reloading session {} after relay reconnect: {e}",
+                                    w.session
+                                );
+                            }
+                            let sse = SseEvent::default()
+                                .event("Lagged")
+                                .data(dropped.to_string());
+                            return Some((Ok(sse), (rx, w, counted, cursors)));
+                        }
                         Ok(event) => {
                             if replayable_id(&event).is_some_and(|id| {
                                 replayed_ids.lock().expect("replayed ids lock").contains(id)
@@ -2101,7 +2117,11 @@ impl Watcher {
             | Event::DeliveryHealthChanged { .. }
             | Event::HandoffChanged { .. }
             | Event::EngineActivity { .. }
-            | Event::SettingsChanged { .. } => Ok(false),
+            | Event::SettingsChanged { .. }
+            | Event::EngineNudge { .. }
+            | Event::EngineCandidates { .. }
+            | Event::WakeSettled { .. }
+            | Event::Lagged { .. } => Ok(false),
             // This session's project was merged: its agent and project may have new ids.
             // Re-resolve them, and pass the event on so the client re-reads its inbox.
             Event::ProjectMerged { from, .. } if Some(from) == self.project => self.reload().await,

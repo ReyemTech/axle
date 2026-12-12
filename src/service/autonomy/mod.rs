@@ -229,23 +229,25 @@ impl AutonomyService {
     /// Runs `tick` every [`rules::AUTONOMY_TICK`] until `shutdown` fires; a failed pass is
     /// logged and the next one runs as usual.
     pub fn spawn_ticker(self: Arc<Self>, shutdown: Shutdown) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
-            let period = std::time::Duration::from_secs(
-                u64::try_from(rules::AUTONOMY_TICK.whole_seconds()).unwrap_or(30),
-            );
-            let mut every = tokio::time::interval(period);
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = every.tick() => {
-                        if let Err(e) = self.tick().await {
-                            eprintln!("axl: autonomy pass failed: {e}");
-                        }
+        tokio::spawn(self.run_ticker(shutdown))
+    }
+
+    pub(crate) async fn run_ticker(self: Arc<Self>, shutdown: Shutdown) {
+        let period = std::time::Duration::from_secs(
+            u64::try_from(rules::AUTONOMY_TICK.whole_seconds()).unwrap_or(30),
+        );
+        let mut every = tokio::time::interval(period);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = every.tick() => {
+                    if let Err(e) = self.tick().await {
+                        eprintln!("axl: autonomy pass failed: {e}");
                     }
-                    () = shutdown.wait() => break,
                 }
+                () = shutdown.wait() => break,
             }
-        })
+        }
     }
 
     /// One autonomy pass: the daily sweep of old limit readings, then, for every project

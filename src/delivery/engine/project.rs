@@ -19,6 +19,7 @@ use crate::domain::{
     CiState, FindingState, HealthState, PrState, ReviewState, Task, TaskEventKind, TaskPr,
     TaskStatus,
 };
+use crate::events::{Event, EventBus};
 use crate::service::delivery::github::{MAX_FAILING, ReviewFacts};
 use crate::service::delivery::{DeliveryError, DeliveryService};
 use crate::store::{BranchSide, InFlight};
@@ -35,6 +36,8 @@ pub struct Projector {
     reviewer: Arc<dyn ReviewService>,
     /// Where the fallback match's candidates go (the task page reads them).
     handle: Option<EngineHandle>,
+    /// Relays the latest candidates so API replicas can render them too.
+    events: Option<EventBus>,
     /// Answers whether a force-pushed parent's new head contains its old one.
     forge: Option<Arc<dyn Forge>>,
 }
@@ -199,6 +202,7 @@ impl Projector {
             delivery,
             reviewer,
             handle: None,
+            events: None,
             forge: None,
         }
     }
@@ -444,6 +448,11 @@ impl Projector {
         self
     }
 
+    pub fn with_events(mut self, events: EventBus) -> Self {
+        self.events = Some(events);
+        self
+    }
+
     /// The fallback match over `repo`'s recently updated PRs: links what matches (its state
     /// follows from its own observation), and keeps the tasks with several matches as
     /// candidates.
@@ -456,8 +465,26 @@ impl Projector {
             return Ok(());
         };
         let several = self.delivery.link_fallback(&r, recent).await?;
+        let mut refresh = self
+            .handle
+            .as_ref()
+            .map_or_else(Vec::new, |h| h.candidate_task_ids(&r));
+        for (task, _) in &several {
+            if !refresh.contains(task) {
+                refresh.push(*task);
+            }
+        }
         if let Some(h) = &self.handle {
-            h.set_candidates(&r, several);
+            h.set_candidates(&r, several.clone());
+        }
+        if let Some(events) = &self.events {
+            events
+                .emit(Event::EngineCandidates {
+                    repo: r.to_string(),
+                    candidates: several,
+                    refresh,
+                })
+                .await;
         }
         Ok(())
     }

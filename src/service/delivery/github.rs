@@ -59,7 +59,7 @@ pub struct ReviewFacts {
 }
 
 /// A PR that mentions a task's short id, offered on the task page when several do.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CandidatePr {
     pub number: i64,
     pub url: String,

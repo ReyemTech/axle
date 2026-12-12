@@ -8,8 +8,8 @@
 //! (the hashed account ref) are bounded by the enrolled machines.
 //!
 //! Gauges that describe stored state (tasks, queue, sessions, handoffs, delegations, limits,
-//! unread) are read from the store at scrape time ([`Metrics::scrape`]), at most once per
-//! [`SCRAPE_CACHE`], so a fast scraper cannot load the database.
+//! unread) are read by the leader at scrape time, at most once per [`SCRAPE_CACHE`], so a fast
+//! scraper cannot load the database.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -26,7 +26,9 @@ use prometheus_client::registry::Registry;
 use time::{Duration, OffsetDateTime};
 
 use crate::domain::{HandoffState, TaskStatus, WakeOutcome, WakeTrigger};
+use crate::http::Shutdown;
 use crate::service::autonomy::rules::Hold;
+use crate::service::leader::LeaderLease;
 use crate::store::{DbStats, DelegationStatus, MetricsCounts, Recipient, Store};
 
 /// How long scrape-time gauges are reused before the store is read again.
@@ -314,6 +316,8 @@ type Unlabelled = [(&'static str, &'static str); 0];
 /// `Arc<Metrics>`; every update is an atomic operation.
 pub struct Metrics {
     registry: Registry,
+    stored_state: Registry,
+    leader: Gauge,
     wakes: Family<WakeLabels, Counter>,
     sse_subscribers: Family<SseLabels, Gauge>,
     tasks: Family<TaskLabels, Gauge>,
@@ -337,11 +341,15 @@ pub struct Metrics {
     db_pool_acquire: Histogram,
     table_rows: Family<TableLabels, Gauge>,
     sqlite_wal_bytes: Family<Unlabelled, Gauge>,
-    /// When `axl_table_rows` was last read; only touched under `refreshed_at`'s lock.
-    tables_at: std::sync::Mutex<Option<OffsetDateTime>>,
-    /// When the scrape-time gauges were last read from the store; held across the read and
-    /// the encode, so concurrent scrapes wait for one read instead of each running their own.
-    refreshed_at: tokio::sync::Mutex<Option<OffsetDateTime>>,
+    /// Held across the reads and the encode so concurrent scrapes share one refresh.
+    refreshed: tokio::sync::Mutex<ScrapeCache>,
+}
+
+#[derive(Default)]
+struct ScrapeCache {
+    counts_at: Option<OffsetDateTime>,
+    tables_at: Option<OffsetDateTime>,
+    term: Option<Shutdown>,
 }
 
 impl std::fmt::Debug for Metrics {
@@ -359,6 +367,13 @@ impl Default for Metrics {
 impl Metrics {
     pub fn new() -> Self {
         let mut registry = Registry::with_prefix("axl");
+        let mut stored_state = Registry::with_prefix("axl");
+        let leader = Gauge::default();
+        registry.register(
+            "leader",
+            "Whether this replica holds the background-work lease",
+            leader.clone(),
+        );
         registry.register(
             "build",
             "The running axl version; always 1",
@@ -383,32 +398,32 @@ impl Metrics {
             let _ = sse_subscribers.get_or_create(&SseLabels { stream });
         }
         let tasks = Family::<TaskLabels, Gauge>::default();
-        registry.register("tasks", "Tasks by status", tasks.clone());
+        stored_state.register("tasks", "Tasks by status", tasks.clone());
         for status in TaskStatus::ALL {
             let _ = tasks.get_or_create(&TaskLabels {
                 status: status.as_str(),
             });
         }
         let wake_queue_depth = Gauge::default();
-        registry.register(
+        stored_state.register(
             "wake_queue_depth",
             "Tasks waiting for a wake to place them with a session",
             wake_queue_depth.clone(),
         );
         let pending_wakes = Gauge::default();
-        registry.register(
+        stored_state.register(
             "pending_wakes",
             "Deferred wakes waiting for their session to be reachable",
             pending_wakes.clone(),
         );
         let sessions_live = Gauge::default();
-        registry.register(
+        stored_state.register(
             "sessions_live",
             "Sessions with a heartbeat within the presence window",
             sessions_live.clone(),
         );
         let handoffs = Family::<HandoffLabels, Gauge>::default();
-        registry.register(
+        stored_state.register(
             "handoffs",
             "Session handoffs by state: every live one, plus terminal ones from the last 24 hours",
             handoffs.clone(),
@@ -419,7 +434,7 @@ impl Metrics {
             });
         }
         let delegations_open = Family::<DelegationLabels, Gauge>::default();
-        registry.register(
+        stored_state.register(
             "delegations_open",
             "Open subagent delegations by status",
             delegations_open.clone(),
@@ -430,13 +445,13 @@ impl Metrics {
             });
         }
         let account_limits = Family::<LimitLabels, Gauge<f64, AtomicU64>>::default();
-        registry.register(
+        stored_state.register(
             "account_limit_used_percent",
             "The latest reported use of each harness login's rate-limit window, in percent",
             account_limits.clone(),
         );
         let human_unread = Gauge::default();
-        registry.register(
+        stored_state.register(
             "human_unread",
             "Unread messages in the human owner's inbox",
             human_unread.clone(),
@@ -525,7 +540,7 @@ impl Metrics {
             db_pool_acquire.clone(),
         );
         let table_rows = Family::<TableLabels, Gauge>::default();
-        registry.register(
+        stored_state.register(
             "table_rows",
             "Rows in the tables that grow with use (Postgres: the live-row estimate)",
             table_rows.clone(),
@@ -538,6 +553,8 @@ impl Metrics {
         );
         Self {
             registry,
+            stored_state,
+            leader,
             wakes,
             sse_subscribers,
             tasks,
@@ -561,8 +578,7 @@ impl Metrics {
             db_pool_acquire,
             table_rows,
             sqlite_wal_bytes,
-            tables_at: std::sync::Mutex::new(None),
-            refreshed_at: tokio::sync::Mutex::new(None),
+            refreshed: tokio::sync::Mutex::new(ScrapeCache::default()),
         }
     }
 
@@ -576,32 +592,71 @@ impl Metrics {
         now: OffsetDateTime,
         presence_stale: Duration,
     ) -> String {
-        let mut refreshed_at = self.refreshed_at.lock().await;
-        if !refreshed_at.is_some_and(|at| now >= at && now - at < SCRAPE_CACHE) {
-            *refreshed_at = Some(now);
-            self.refresh(store, now, presence_stale).await;
-        }
-        self.refresh_db(store, now).await;
+        let mut cache = self.refreshed.lock().await;
+        self.refresh_scrape(store, now, presence_stale, &mut cache, true)
+            .await;
         self.encode()
     }
 
-    /// The pool and WAL gauges at every scrape (no query), and the row counts when the last
-    /// ones are [`TABLE_ROWS_CACHE`] old. Called under `refreshed_at`'s lock.
-    async fn refresh_db(&self, store: &dyn Store, now: OffsetDateTime) {
-        let tables_due = {
-            let mut at = self
-                .tables_at
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let due = !at.is_some_and(|t| now >= t && now - t < TABLE_ROWS_CACHE);
-            if due {
-                *at = Some(now);
+    /// Only the leader reads and reports stored-state gauges. Every replica still reports
+    /// process-local gauges, including pool counts, which require no database query.
+    pub(crate) async fn scrape_replica(
+        &self,
+        store: &dyn Store,
+        now: OffsetDateTime,
+        presence_stale: Duration,
+        lease: &LeaderLease,
+    ) -> String {
+        let mut cache = self.refreshed.lock().await;
+        if cache.term.as_ref().is_some_and(Shutdown::is_triggered) {
+            *cache = ScrapeCache::default();
+        }
+        let leading = if let Some(term) = lease.current() {
+            cache.term = Some(term.clone());
+            tokio::select! {
+                biased;
+                () = term.wait() => false,
+                () = self.refresh_scrape(store, now, presence_stale, &mut cache, true) => {
+                    !term.is_triggered()
+                }
             }
-            due
+        } else {
+            false
         };
+        if !leading {
+            self.refresh_scrape(store, now, presence_stale, &mut cache, false)
+                .await;
+        }
+        self.leader.set(i64::from(leading));
+        self.encode_registries(leading)
+    }
+
+    async fn refresh_scrape(
+        &self,
+        store: &dyn Store,
+        now: OffsetDateTime,
+        presence_stale: Duration,
+        cache: &mut ScrapeCache,
+        leading: bool,
+    ) {
+        if leading
+            && !cache
+                .counts_at
+                .is_some_and(|at| now >= at && now - at < SCRAPE_CACHE)
+        {
+            self.refresh(store, now, presence_stale).await;
+            cache.counts_at = Some(now);
+        }
+        let tables_due = leading
+            && !cache
+                .tables_at
+                .is_some_and(|at| now >= at && now - at < TABLE_ROWS_CACHE);
         match store.db_stats(tables_due).await {
             Ok(stats) => self.set_db_stats(&stats),
             Err(e) => self.scrape_error("db_stats", &e),
+        }
+        if tables_due {
+            cache.tables_at = Some(now);
         }
     }
 
@@ -800,11 +855,19 @@ impl Metrics {
         }
     }
 
-    /// The registry as OpenMetrics text (ends with `# EOF`).
+    /// All registries as OpenMetrics text (ends with `# EOF`).
     pub fn encode(&self) -> String {
+        self.encode_registries(true)
+    }
+
+    fn encode_registries(&self, leading: bool) -> String {
+        use prometheus_client::encoding::text::{encode_eof, encode_registry};
         let mut out = String::new();
-        prometheus_client::encoding::text::encode(&mut out, &self.registry)
-            .expect("writing to a String cannot fail");
+        encode_registry(&mut out, &self.registry).expect("writing to a String cannot fail");
+        if leading {
+            encode_registry(&mut out, &self.stored_state).expect("writing to a String cannot fail");
+        }
+        encode_eof(&mut out).expect("writing to a String cannot fail");
         out
     }
 }

@@ -196,6 +196,19 @@ async fn recheck_requires_csrf_and_nudges() {
     assert_eq!(r.location.as_deref(), Some(back.as_str()));
     let page = app.get(&back, Some(&cookie)).await;
     assert!(page.text().contains("Recheck requested"));
+    let payload: Option<String> = sqlx::query_scalar(
+        "SELECT payload FROM outbox WHERE kind = 'EngineNudge' ORDER BY seq DESC LIMIT 1",
+    )
+    .fetch_optional(&app.pool)
+    .await
+    .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(
+        payload
+            .as_deref()
+            .expect("recheck persists a nudge for the elected engine"),
+    )
+    .unwrap();
+    assert_eq!(payload["repo"], "acme/web");
 
     // Without a token there is nothing to nudge.
     let bare = app_with(|_| {}).await;

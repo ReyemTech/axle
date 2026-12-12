@@ -2567,12 +2567,21 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
                 (format!("handoff-{handoff}"), PING.to_string()),
             ]);
         }
+        Event::EngineCandidates { ref refresh, .. } => {
+            return Ok(refresh
+                .iter()
+                .map(|task| (format!("detail-{task}"), PING.to_string()))
+                .collect());
+        }
         // Wake prompts and their results are for the bridge and the wake log, not a page.
         Event::WakeRequested { .. }
         | Event::AutonomyWakeRequested { .. }
         | Event::WakeCancelled { .. }
         | Event::WakeResult { .. }
-        | Event::ResetRequested { .. } => {
+        | Event::ResetRequested { .. }
+        | Event::EngineNudge { .. }
+        | Event::WakeSettled { .. }
+        | Event::Lagged { .. } => {
             return Ok(Vec::new());
         }
         // A setting changed: the settings page redirects after its own write, and the
