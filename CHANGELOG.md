@@ -7,6 +7,89 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/ReyemTech/axle/compare/v0.1.16...v0.2.0) - 2026-12-12
+
+### Added
+
+- *(ui)* manage GitHub tokens in Settings
+- *(review)* owner-set review request message, credential and reviewer
+- [**breaking**] the delivery engine owns every delivery rule; remove the old GitHub poller
+- restack notes, retarget notices and guidance, source health and token expiry from the engine
+- project engine snapshots into Axle's PR rows, with the fallback match and stack parents
+- *(bridge)* switch to a newly installed axl in place
+- *(ui)* server-side search for big pickers
+- *(ui)* move a local project into another project
+- *(ui)* multi-select Agent, Harness and Host filters on Usage
+- *(github)* keep the GitHub App's settings in sync
+- *(ui)* searchable multi-select picker component
+- *(hook)* measure Claude context from the status line
+
+### Fixed
+
+- *(ui)* count only this host's GitHub credentials and list other hosts apart
+- *(events)* issue a stream position only while no publish is under way
+- *(review)* fall back to the App when GitHub refuses the PAT; keep multiline messages
+- *(engine)* pair a review mark with its own request comment
+- *(engine)* time a review mark's author by its own request comment
+- *(engine)* take a review mark's author from its own request
+- *(engine)* tell the owner when Codex ignores the engine's review request
+- *(engine)* keep authorless reviews from replacing each other's verdict
+- *(engine)* scope the decided-at lookup
+- *(engine)* fall back to the forge's order for reviews without a time
+- *(engine)* do not count a PR clean while reviews are left unread
+- *(engine)* read the full review history and show when the engine decided
+- *(engine)* check the least recently checked PRs' landing first
+- *(bridge)* replay a switch gap from the stream's position, by the server's clock
+- *(bridge)* name no version in the old-server warning
+- *(engine)* read every page of a PR's review threads
+- *(events)* send a whole replay, page by page, before the live events
+- *(ui)* name the delivery engine in the gallery's merged notice
+- read every page of PRs merged from a branch before naming the one that landed it
+- land a merged PR through what the default branch holds when its stack walk misses
+- apply a PR's full file list once it is read at the same head
+- project a stored merge or close into a row linked after it
+- keep a rename's two paths together at the PR file cap
+- carry a PR's listed files at the same head and keep the first 300 of an oversized one
+- read each review thread's latest comment, so a reviewer's reply is new feedback
+- read the tag pattern from the signal module once the poller is gone
+- carry the PR link into the engine's retarget notice
+- decide stack upkeep and file reservations from the PR row, not the previous snapshot
+- clear the read token's expiry when GitHub reports none
+- project what an engine repo item stored when a later step fails
+- project what a repo item stored before a failing linked read fails it
+- scope a failing App installation or stored token to its projects' health
+- *(bridge)* stop subscribing to servers older than the session header
+- *(bridge)* fall back to ?session= for servers older than the header
+- *(bridge)* count a late cancellation's cleanup as busy before exec
+- *(bridge)* name the session in a header, never the events URL
+- *(bridge)* remember seen wake ids for as long as a replay reaches
+- *(bridge)* page the replay and mark it done only when complete
+- *(bridge)* replay by header, per-session limit and ReplayDone; carry wake lanes' book
+- *(bridge)* replay wakes published while switching; keep idle chats idle
+- *(bridge)* gate wakes during an in-place switch; write test scripts without ETXTBSY
+- *(ui)* keep picker prefills in the request budget and use repo_of_key
+- keep a machine's host name reserved through the session prune
+- keep one-shot codex runs from piling up as sessions
+- *(engine)* never request reviews or post notes on merged or closed PRs
+- *(ui)* drop stale picker search hits and ignore IME composition keys
+- *(ui)* re-open the Needs you strip after htmx processes it, so its rows load
+- *(statusline)* sum context usage without integer overflow
+- *(hook)* size Claude 5 context windows at 1M, not 200k
+
+### Other
+
+- Merge pull request #271 from ReyemTech/feat/axl-45b73dee-remove-poller
+- give main's open-PR review-wanted action its ignored_at
+- the poller goes away in 0.2.0
+- the poller goes away in 0.1.17
+- fill the new thread fields and drop the switch grace in main's open-PR tests
+- say which commit the landing check compares with the default branch
+- pin that a stored snapshot not yet projected is projected on the next pass
+- name 0.1.16 as the release without the poller and reword the GitHub intro
+- pin file-list cuts for rename-heavy PRs and projection after a late link
+- Merge pull request #313 from ReyemTech/feat/axl-b9395d69-picker-search
+- *(ui)* move the selects onto the picker
+
 ## [0.1.16](https://github.com/ReyemTech/axle/compare/v0.1.15...v0.1.16) - 2026-12-11
 
 ### Added
