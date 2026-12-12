@@ -127,10 +127,10 @@ pub fn mark_detail(
     since: time::OffsetDateTime,
 ) -> serde_json::Value {
     let format = time::format_description::well_known::Rfc3339;
-    let since_text = since.format(format).unwrap_or_else(|_| since.to_string());
+    let since_text = since.format(&format).unwrap_or_else(|_| since.to_string());
     let expires = since + MAX_HOLD;
     let expires_text = expires
-        .format(format)
+        .format(&format)
         .unwrap_or_else(|_| expires.to_string());
     json!({ MAIN_RED: main_sha, BRANCH: branch, FAILING: failing, ACTIVE: true,
         SINCE: since_text, EXPIRES_AT: expires_text })
