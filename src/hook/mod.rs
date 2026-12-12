@@ -1508,7 +1508,6 @@ async fn session_start_extra(
     }
     let token = token(home, env_token, &info)?;
     let client = client(&info)?;
-    let project_path = format!("project?session={}", info.session_id);
     let resuming = input.resuming();
     // Where the session runs, for session handoff: the harness's own id (hashed), its pid
     // and its pane. A fresh start asks the resume route only from a pane (a relaunch there
@@ -1555,7 +1554,7 @@ async fn session_start_extra(
                 &client,
                 &info,
                 &token,
-                &project_path,
+                "project",
                 "session project",
             )
         )
@@ -2010,12 +2009,11 @@ async fn grok_monitor_nudge(
     let (_, info) = find_session(home, Harness::Grok)?;
     let token = token(home, env_token, &info).ok()?;
     let client = client(&info).ok()?;
-    let path = format!("session?session={}", info.session_id);
     let state = budget(get::<SessionChannel>(
         &client,
         &info,
         &token,
-        &path,
+        "session",
         "session state",
     ))
     .await
@@ -2558,10 +2556,7 @@ async fn fetch_after(
     token: &str,
     after: Option<&str>,
 ) -> Result<(Vec<Item>, Vec<Item>), String> {
-    let mut page = format!(
-        "inbox/summary?session={}&limit={SUMMARY_LIMIT}",
-        info.session_id
-    );
+    let mut page = format!("inbox/summary?limit={SUMMARY_LIMIT}");
     if let Some(after) = after {
         page.push_str("&after=");
         page.push_str(after);
@@ -2584,8 +2579,7 @@ async fn fetch_leases(
     info: &SessionInfo,
     token: &str,
 ) -> Result<Option<Vec<Lease>>, String> {
-    let path = format!("leases?session={}", info.session_id);
-    get_or_missing(client, info, token, &path, "lease list").await
+    get_or_missing(client, info, token, "leases", "lease list").await
 }
 
 /// The hook's one line for a non-success reply. A 426 (this axl is below the server's
@@ -2618,7 +2612,9 @@ async fn budget<T>(work: impl std::future::Future<Output = T>) -> Result<T, Stri
         .map_err(|_| "axle server timed out".to_string())
 }
 
-/// `GET <server>/v1/<path>` as JSON. Errors never carry the URL or the token.
+/// `GET <server>/v1/<path>` as JSON, for `info`'s session: the session goes in the
+/// `X-Axl-Session` header, never in the URL. Errors never carry the URL, the token or the
+/// session id.
 async fn get<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     info: &SessionInfo,
@@ -2644,11 +2640,20 @@ async fn get_or_missing<T: serde::de::DeserializeOwned>(
     let res = client
         .get(url)
         .bearer_auth(token)
+        .header(crate::mcp::SESSION_HEADER, info.session_id.to_string())
         .send()
         .await
         .map_err(|e| format!("axle server unreachable: {}", e.without_url()))?;
     if res.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
+    }
+    if res.status() == reqwest::StatusCode::BAD_REQUEST {
+        // A server from before the header: the hook stays fail-open and says why.
+        let body = res.text().await.unwrap_or_default();
+        if crate::bridge::receiver::is_old_server_rejection(&body) {
+            return Err(crate::bridge::receiver::SERVER_LACKS_SESSION_HEADER.to_string());
+        }
+        return Err(refused(reqwest::StatusCode::BAD_REQUEST));
     }
     if !res.status().is_success() {
         return Err(refused(res.status()));
@@ -3047,12 +3052,11 @@ async fn antigravity_watch_nudge(home: Option<&Path>, env_token: Option<&str>) -
     let (pid, info) = find_session(home, Harness::Antigravity)?;
     let token = token(home, env_token, &info).ok()?;
     let client = client(&info).ok()?;
-    let path = format!("session?session={}", info.session_id);
     let state = budget(get::<SessionChannel>(
         &client,
         &info,
         &token,
-        &path,
+        "session",
         "session state",
     ))
     .await

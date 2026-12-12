@@ -525,3 +525,77 @@ async fn scope_commands_follow_server_url_override() {
         .to_string();
     assert!(err.contains("127.0.0.1:9"), "{err}");
 }
+
+/// Each request's URL and its `X-Axl-Session` header.
+type Seen = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+/// A fake `/v1/session` that records the request's URL and `X-Axl-Session` header; like a
+/// server from before the header when `old`, it answers axum's 400 without `?session=`.
+async fn fake_session_read(old: bool, seen: Seen) -> String {
+    use axum::response::IntoResponse;
+    let app = axum::Router::new().route(
+        "/v1/session",
+        axum::routing::get(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
+                let header = headers
+                    .get("x-axl-session")
+                    .map(|v| v.to_str().unwrap().to_string());
+                seen.lock().unwrap().push((uri.to_string(), header.clone()));
+                if old && !uri.query().unwrap_or("").contains("session=") {
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "Failed to deserialize query string: missing field `session`",
+                    )
+                        .into_response();
+                }
+                axum::Json(json!({
+                    "session_id": header,
+                    "wake_channel": "none",
+                    "turn_state": "busy",
+                }))
+                .into_response()
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(std::future::IntoFuture::into_future(axum::serve(
+        listener, app,
+    )));
+    base
+}
+
+#[tokio::test]
+async fn session_state_names_the_session_in_the_header_never_the_url() {
+    let seen: Seen = Arc::default();
+    let base = fake_session_read(false, Arc::clone(&seen)).await;
+    let session = axle::domain::SessionId::new();
+    let state = Api::new(&base).session_state("tok", session).await.unwrap();
+    assert_eq!(state.turn_state, axle::domain::TurnState::Busy);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![("/v1/session".to_string(), Some(session.to_string()))]
+    );
+}
+
+#[tokio::test]
+async fn session_state_against_a_server_from_before_the_header_says_so() {
+    let seen: Seen = Arc::default();
+    let base = fake_session_read(true, Arc::clone(&seen)).await;
+    let session = axle::domain::SessionId::new();
+    let err = Api::new(&base)
+        .session_state("tok", session)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(axle::bridge::receiver::SERVER_LACKS_SESSION_HEADER),
+        "{err}"
+    );
+    assert!(!err.contains(&session.to_string()), "{err}");
+    // No retry with the session in the URL.
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(!seen[0].0.contains("session="), "{seen:?}");
+}

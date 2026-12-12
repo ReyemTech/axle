@@ -3449,3 +3449,82 @@ async fn an_auto_unblocked_lease_renews_on_the_next_request() {
         );
     }
 }
+
+// ---------------------------------------------------------------- session header
+
+/// Every session read takes the session from the `X-Axl-Session` header (what this `axl`
+/// sends, so the id stays out of URLs) and still from `?session=` (older clients).
+#[tokio::test]
+async fn session_reads_take_the_header_and_still_the_query() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let get = |path: String, named: Option<String>, token: String| {
+        let app = &app;
+        async move {
+            let mut req =
+                Request::get(path).header(header::AUTHORIZATION, format!("Bearer {token}"));
+            if let Some(s) = named {
+                req = req.header("x-axl-session", s);
+            }
+            let res = app.call(req.body(Body::empty()).unwrap()).await;
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let reads = [
+        "/v1/session",
+        "/v1/project",
+        "/v1/leases",
+        "/v1/inbox/summary",
+        "/v1/tasks",
+    ];
+    for path in reads {
+        // The header alone names the session.
+        let (status, body) = get(path.to_string(), Some(session.to_string()), token.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        // The query alone still does, for clients from before the header.
+        let with_query = format!("{path}?session={session}");
+        let (status, body) = get(with_query, None, token.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{path}?session=: {body}");
+        // Neither is a 400 that says how to name it.
+        let (status, body) = get(path.to_string(), None, token.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("X-Axl-Session"),
+            "{path}: {body}"
+        );
+        // A header that is not a session id is a 400 too.
+        let (status, _) = get(
+            path.to_string(),
+            Some("not-a-session".into()),
+            token.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        // Another token's session, named by the header: 403, as by the query.
+        let other = app.token().await;
+        let (status, _) = get(path.to_string(), Some(session.to_string()), other).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        // An unknown session: 404.
+        let (status, _) = get(
+            path.to_string(),
+            Some(SessionId::new().to_string()),
+            token.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+    // The header answers what the query does.
+    let (_, by_header) = get(
+        "/v1/session".into(),
+        Some(session.to_string()),
+        token.clone(),
+    )
+    .await;
+    assert_eq!(by_header["session_id"], json!(session));
+}
