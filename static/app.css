@@ -1647,16 +1647,14 @@ a.chip:hover { text-decoration: underline; }
 :is(.chip, .key-tag)[data-chip="priority-high"] { border-color: var(--warn); background: var(--warn-soft); color: var(--warn); }
 :is(.chip, .key-tag)[data-chip="priority-low"] { border-color: var(--rule-strong); background: transparent; color: var(--muted); }
 
-/* Engine page: Activity and Shadow tabs. Chips carry words; colour only repeats them. */
-.engine-tabs, .engine-verdicts { width: max-content; max-width: 100%; margin: 0 0 12px; }
-.engine-verdicts { margin-top: 12px; }
+/* Engine page: Activity tab. Chips carry words; colour only repeats them. */
+.engine-tabs { width: max-content; max-width: 100%; margin: 0 0 12px; }
 .engine-table .engine-reason { min-width: 18rem; max-width: 44rem; overflow-wrap: anywhere; }
 .engine-table .mono { font: 12.5px var(--mono); white-space: nowrap; }
-.engine-table .engine-when { white-space: nowrap; }
 .chip:is([data-chip="owner-poller"], [data-chip="owner-shadow"]) { border-color: var(--rule-strong); background: transparent; color: var(--text); }
 .chip[data-chip="owner-engine"] { border-color: var(--ok); background: transparent; color: var(--ok); }
 .engine-overrides { margin: 0 0 12px; padding-left: 1.2rem; }
-.chip:is([data-chip="outcome-pending"], [data-chip="outcome-skipped"], [data-chip="verdict-match"]) { border-color: var(--rule-strong); background: transparent; color: var(--text); }
+.chip:is([data-chip="outcome-pending"], [data-chip="outcome-skipped"]) { border-color: var(--rule-strong); background: transparent; color: var(--text); }
 .chip[data-chip="outcome-done"] { border-color: var(--ok); background: transparent; color: var(--ok); }
 .chip[data-chip="outcome-failed"] { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
 .engine-decisions { margin: 8px 0 0; }

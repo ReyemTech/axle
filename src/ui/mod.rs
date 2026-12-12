@@ -233,7 +233,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/engine/health", get(engine::engine_page))
         .route("/ui/engine/health/panel", get(engine::health_panel))
         .route("/ui/engine/activity", get(engine::activity_page))
-        .route("/ui/engine/shadow", get(engine::shadow_page))
+        .route("/ui/engine/shadow", get(engine::shadow_redirect))
         .route("/ui/tasks", post(actions::create_task))
         .route("/ui/tasks/{id}", get(task_page::task_page))
         .route("/ui/tasks/{id}/children", get(views::children))

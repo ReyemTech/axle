@@ -1018,8 +1018,8 @@ Engine page. Writes use the repository's write credential (the GitHub App, a sto
 token or `AXL_GITHUB_MERGE_TOKEN`). See the decisions on the **Engine** page (`/ui/engine`)
 and, per PR, under "What Axle did and why" on the task page.
 
-**An embedder's rules** (`AppState::with_engine_rules`) are recorded only, as **engine only**
-rows on the **Shadow** tab, until `delivery.engine_rules` sets them to `engine` (Settings,
+**An embedder's rules** (`AppState::with_engine_rules`) are recorded only, shown as
+**not sent (shadow)** on the Engine page's **Activity** tab, until `delivery.engine_rules` sets them to `engine` (Settings,
 per project or in your defaults: `acme.ping=engine`). Built-in rules always run on the engine;
 an entry for one is ignored (the Engine page says so).
 
@@ -1031,7 +1031,7 @@ is merged now") and sends nothing. Completing the task on merge and the Merged, 
 Deployed stages still act on a merged PR.
 
 **Upgrading from a server with the old GitHub poller (before 0.2.0).** Merge the release only
-after the deployed 0.1.16 server's **Shadow** tab shows no unexplained difference for any
+after the deployed 0.1.16 server's **Shadow** tab (removed since) shows no unexplained difference for any
 rule. At its first start the new server backfills what the old poller did (its review marks,
 and every note, request, completion or stage it made for the same decision), so it never asks
 for a review or posts a note again. `AXL_ENGINE_SHADOW`, `AXL_ENGINE_RULES_FORCE_POLLER` and

@@ -347,7 +347,7 @@ engine records only: an embedder's rule until it is set to engine), and why (bui
 set, set in `delivery.engine_rules`, or an ignored entry for a built-in rule). Projects with
 their own `delivery.engine_rules` are listed under it with their value.
 
-It has three tabs:
+It has two tabs:
 
 - **Health** (`/ui/engine`, also `/ui/engine/health`): one status line, then four sections.
   - The status line: **Engine** (`off: no GitHub credential`; `not running: not started in
@@ -386,18 +386,16 @@ It has three tabs:
   note**, **Auto-complete**, **Merged stage**, **Released stage**, **Deployed stage**, and any
   rule an embedder registered, by its label), the
   decision (**Action:** and what it does, or **Skip**), the reason, the outcome (**done**,
-  **failed** with its error class and next attempt, or **skipped**, such as "already done";
-  **not sent (shadow)** for a rule in shadow), the credential the action uses (`none`
+  **failed** with its error class and next attempt, **skipped**, such as "already done";
+  **pending (retrying)** for an action the engine has not sent yet: another attempt holds it,
+  or it was deferred to a later look; **not sent (shadow)** for an embedder's rule that is
+  recorded only), the credential the action uses (`none`
   without a write credential) and how many runs reached the same decision. Filter by
-  repository (`owner/name`: a picker that searches the projects' repositories as you type and keeps a repository given in the URL), PR number, rule, outcome and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or
+  repository (`owner/name`: a picker that searches the projects' repositories as you type and keeps a repository given in the URL), PR number, rule, outcome (**pending or not sent** lists both kinds of pending row) and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or
   `pat:stored/merge/<full id>` for a stored token).
-- **Shadow** (`/ui/engine/shadow`): the actions of rules recorded in shadow (an embedder's),
-  per pull request, head and rule, as **engine only** with "no legacy rule" on the other side,
-  a filter by verdict, and the reasons on every row. **When** says when the engine decided
-  ("decided 14m ago", left out once its decision row is pruned) and when the comparison was
-  last written ("compared 0s ago"; every rule pass writes it again). Rows a pre-0.2.0 server wrote while it
-  compared the engine with the old GitHub poller (**match**, **both acted, differently**, **engine only**, **old only**)
-  stay until they are pruned.
+
+The old Shadow tab is gone: an embedder's recorded-only rules show on Activity as
+**not sent (shadow)**, and `/ui/engine/shadow` redirects to `/ui/engine/activity`.
 
 Rows follow `AXL_ENGINE_LOG_RETENTION_DAYS` (30 days by default). Reasons can quote check
 names and logins from GitHub; they are shown as text.
@@ -729,8 +727,9 @@ The task page shows, top to bottom:
   several PRs mention the task's short id, each is listed with a **Link** button.
   [Merge queue state](delivery.md#merge-queue-state)
   **What Axle did and why** lists the [delivery engine](#engine)'s newest decision per PR
-  (`owner/name#number`) and rule: the decision, its reason, the outcome (**done**, **skipped**, **failed**, or
-  **not sent (shadow)** for a rule in shadow) and when it was last seen. It is left out until the engine has decided anything
+  (`owner/name#number`) and rule: the decision, its reason, the outcome (**done**, **skipped**, **failed**,
+  **pending (retrying)** for an action not sent yet, or **not sent (shadow)** for an
+  embedder's rule that is recorded only) and when it was last seen. It is left out until the engine has decided anything
   for the task.
 - **Subtasks**: children with their status and progress; a subtask a release reached
   shows `released v0.1.9`, linking to the release.

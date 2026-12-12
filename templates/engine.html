@@ -13,5 +13,4 @@
 {% if let Some((panel, window)) = health %}<section id="engine-health" hx-get="/ui/engine/health/panel?window={{ window }}" hx-trigger="sse:engine delay:500ms, every 30s" hx-swap="innerHTML" aria-live="polite">{{ panel|safe }}</section>
 {% include "_engine_owners.html" %}{% endif %}
 {% if let Some(a) = activity %}{% include "_engine_activity.html" %}{% endif %}
-{% if let Some(s) = shadow %}{% include "_engine_shadow.html" %}{% endif %}
 {% endblock %}

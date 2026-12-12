@@ -202,11 +202,11 @@
     </ol>
     {% endif %}
     {% if !engine.is_empty() %}
-    {% call layout::table("What Axle did and why (delivery engine, shadow: nothing was sent)", "engine-table engine-decisions", true) %}
+    {% call layout::table("What Axle did and why (delivery engine)", "engine-table engine-decisions", true) %}
         <thead><tr><th scope="col">PR</th><th scope="col">Rule</th><th scope="col">Decision</th><th scope="col">Reason</th><th scope="col">Outcome</th><th scope="col">Last seen</th></tr></thead>
         <tbody>
         {% for e in engine %}
-          <tr><td class="mono">{{ e.pr }}</td><td>{{ e.rule }}</td><td class="mono">{{ e.decision }}</td><td class="engine-reason">{{ e.reason }}</td><td>{% if e.outcome == "not sent (shadow)" %}{% call ui::chip("outcome-pending", e.outcome) %}{% endcall %}{% else %}{% call ui::chip("outcome-" ~ e.outcome, e.outcome) %}{% endcall %}{% endif %}</td><td><time datetime="{{ e.at.iso }}" title="{{ e.at.text }}">{{ e.at.ago }}</time></td></tr>
+          <tr><td class="mono">{{ e.pr }}</td><td>{{ e.rule }}</td><td class="mono">{{ e.decision }}</td><td class="engine-reason">{{ e.reason }}</td><td>{% call ui::chip("outcome-" ~ e.outcome_word, e.outcome) %}{% endcall %}</td><td><time datetime="{{ e.at.iso }}" title="{{ e.at.text }}">{{ e.at.ago }}</time></td></tr>
         {% endfor %}
         </tbody>
     {% endcall %}
