@@ -18,10 +18,11 @@ use super::SessionCtx;
 use crate::delivery::stages::column as stage_column;
 use crate::domain::{
     Actor, Address, Agent, AgentId, DeliveryStage, Importance, PlanState, PrState, Priority,
-    Project, ProjectId, SessionId, Task, TaskEventKind, TaskId, TaskStatus, short_id,
+    Project, ProjectId, SessionId, Task, TaskEventKind, TaskId, TaskPr, TaskStatus, short_id,
 };
 use crate::events::Event;
 use crate::http::AppState;
+use crate::service::delivery::readiness::{MergeReason, Readiness, merge_readiness};
 use crate::service::settings;
 use crate::service::tasks::Progress;
 use crate::store::{Store, StoreError, StoreResult, TaskFilter, TaskOrder};
@@ -525,11 +526,15 @@ pub struct CardView {
 }
 
 /// What a delivering card in the Shipping column waits on, by the furthest stage its task has
-/// reached. The order is the column's order after the cards that need the human.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// reached. `order` is the column's order after the cards that need the human.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShipTag {
-    /// In PR (or not yet there): waiting for the owner's merge.
-    NeedsMerge,
+    /// In PR, and every open PR of its stack is ready: CI passing, merge state clean, no
+    /// change request, not queued (`service::delivery::readiness`).
+    ReadyToMerge,
+    /// In PR (or not yet there): waiting for the owner's merge, with what still stands in
+    /// the way when GitHub has read the stack (`None`: nothing to judge by).
+    NeedsMerge(Option<MergeReason>),
     /// Still claimed, with an open linked PR: the agent is working through its review.
     AgentWorking,
     WaitingRelease,
@@ -540,34 +545,74 @@ pub enum ShipTag {
 }
 
 impl ShipTag {
-    /// The tag of a delivering task whose project enables `enabled`.
+    /// The tag of a delivering task whose project enables `enabled`, before its PRs are read
+    /// (`with_readiness`).
     pub fn of(enabled: &[DeliveryStage], furthest: Option<DeliveryStage>) -> Self {
         if stage_column(enabled, furthest).is_none() {
             return Self::Shipping;
         }
         match furthest {
-            None | Some(DeliveryStage::InPr) => Self::NeedsMerge,
+            None | Some(DeliveryStage::InPr) => Self::NeedsMerge(None),
             Some(DeliveryStage::Merged) => Self::WaitingRelease,
             Some(DeliveryStage::Released) => Self::WaitingDeploy,
             Some(DeliveryStage::Deployed) => Self::Deployed,
         }
     }
 
-    pub fn text(&self) -> &'static str {
+    /// A merge tag judged by the task's PR stack (`stack`, its `task_prs` rows) when its
+    /// project reads GitHub (`github`); any other tag as it is. Only a `delivering` task is
+    /// judged (`status`): it got there through the engine's clean check, review threads
+    /// included, and the Reopen rule sends it back to claimed on new unresolved threads (see
+    /// `service::delivery::readiness`). A claimed task with an open PR is never Ready.
+    pub fn with_readiness(self, stack: &[TaskPr], github: bool, status: TaskStatus) -> Self {
+        if !matches!(self, Self::NeedsMerge(_)) || !github || status != TaskStatus::Delivering {
+            return self;
+        }
+        match merge_readiness(stack) {
+            Readiness::Ready => Self::ReadyToMerge,
+            Readiness::NotReady(r) => Self::NeedsMerge(Some(r)),
+            Readiness::Unknown => Self::NeedsMerge(None),
+        }
+    }
+
+    /// Whether the card waits on the human (its merge).
+    pub fn needs_you(&self) -> bool {
+        matches!(self, Self::ReadyToMerge | Self::NeedsMerge(_))
+    }
+
+    /// The column's order: ready first, then a merge with a reason, a plain merge, then by
+    /// stage.
+    pub fn order(&self) -> u8 {
         match self {
-            Self::NeedsMerge => "needs your merge",
-            Self::AgentWorking => "PR open · agent working",
-            Self::WaitingRelease => "merged · waiting for release",
-            Self::WaitingDeploy => "released · waiting for deploy",
-            Self::Deployed => "deployed",
-            Self::Shipping => "shipping",
+            Self::ReadyToMerge => 0,
+            Self::NeedsMerge(Some(_)) => 1,
+            Self::NeedsMerge(None) => 2,
+            Self::AgentWorking => 3,
+            Self::WaitingRelease => 4,
+            Self::WaitingDeploy => 5,
+            Self::Deployed => 6,
+            Self::Shipping => 7,
+        }
+    }
+
+    pub fn text(&self) -> String {
+        match self {
+            Self::ReadyToMerge => "Ready to merge".into(),
+            Self::NeedsMerge(None) => "needs your merge".into(),
+            Self::NeedsMerge(Some(r)) => format!("needs your merge · {}", r.text()),
+            Self::AgentWorking => "PR open · agent working".into(),
+            Self::WaitingRelease => "merged · waiting for release".into(),
+            Self::WaitingDeploy => "released · waiting for deploy".into(),
+            Self::Deployed => "deployed".into(),
+            Self::Shipping => "shipping".into(),
         }
     }
 
     /// The chip's `data-chip` suffix (`ship-merge`, …).
     pub fn key(&self) -> &'static str {
         match self {
-            Self::NeedsMerge => "merge",
+            Self::ReadyToMerge => "ready",
+            Self::NeedsMerge(_) => "merge",
             Self::AgentWorking => "working",
             Self::WaitingRelease => "release",
             Self::WaitingDeploy => "deploy",
@@ -579,7 +624,15 @@ impl ShipTag {
     /// The tag's tooltip.
     pub fn tip(&self) -> &'static str {
         match self {
-            Self::NeedsMerge => "In PR: waiting for you to merge the pull request",
+            Self::ReadyToMerge => {
+                "Ready to merge: every open pull request of its stack has CI passing, merges \
+                 cleanly, has no change request and is not in the merge queue"
+            }
+            Self::NeedsMerge(None) => "In PR: waiting for you to merge the pull request",
+            Self::NeedsMerge(Some(_)) => {
+                "In PR: waiting for you to merge the pull request, once what the tag names is \
+                 resolved"
+            }
             Self::AgentWorking => {
                 "Its pull request is open and the agent still holds the task (review rounds)"
             }
@@ -1909,46 +1962,47 @@ async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> Sto
     super::signals::SubtaskVersions::of(&*state.store, &[task.id])
         .await?
         .apply(task.id, &mut card.ship_chips);
+    // One delivery read for the stage word and the tag.
+    let claimed = task.status == TaskStatus::Claimed && task.parent_id.is_none();
+    let delivery = if task.status == TaskStatus::Delivering || claimed {
+        state.store.get_project_delivery(task.project_id).await?
+    } else {
+        None
+    };
     if task.status == TaskStatus::Delivering {
-        let enabled = state
-            .store
-            .get_project_delivery(task.project_id)
-            .await?
-            .map(|d| d.stages)
-            .unwrap_or_default();
-        if let Some((stage, waiting)) = stage_column(&enabled, task.delivery_stage) {
+        let enabled = delivery.as_ref().map_or(&[][..], |d| d.stages.as_slice());
+        if let Some((stage, waiting)) = stage_column(enabled, task.delivery_stage) {
             card.stage = Some(stage.label());
             card.waiting_for = waiting.then(|| stage.label());
         }
     }
     // The frame does not know the viewer's layout: the tag shows only in Shipping.
-    card.ship = ship_tag_one(state, task).await?;
+    card.ship = ship_tag_one(task, delivery.as_ref(), &stack);
     Ok(())
 }
 
-/// The ship tag of a card re-rendered alone: a delivering task's, or `PR open · agent
+/// The ship tag of a card re-rendered alone, from its project's delivery settings and its
+/// PR stack (`stack`): a delivering task's (a merge judged by the stack), or `PR open · agent
 /// working` for a top-level claimed task with an open PR in a project with delivery stages
 /// (`StageBoard` places the same tasks); `None` for any other.
-async fn ship_tag_one(state: &AppState, task: &Task) -> StoreResult<Option<ShipTag>> {
-    let claimed = task.status == TaskStatus::Claimed && task.parent_id.is_none();
-    if task.status != TaskStatus::Delivering && !claimed {
-        return Ok(None);
-    }
-    let enabled = state
-        .store
-        .get_project_delivery(task.project_id)
-        .await?
-        .map(|d| d.stages)
-        .unwrap_or_default();
+fn ship_tag_one(
+    task: &Task,
+    delivery: Option<&crate::domain::ProjectDelivery>,
+    stack: &[TaskPr],
+) -> Option<ShipTag> {
+    let enabled = delivery.map_or(&[][..], |d| d.stages.as_slice());
+    let github = delivery.is_some_and(|d| d.github_enabled);
     if task.status == TaskStatus::Delivering {
-        return Ok(Some(ShipTag::of(&enabled, task.delivery_stage)));
+        return Some(ShipTag::of(enabled, task.delivery_stage).with_readiness(
+            stack,
+            github,
+            task.status,
+        ));
     }
-    let open = state
-        .store
-        .task_pr(task.id)
-        .await?
+    let claimed = task.status == TaskStatus::Claimed && task.parent_id.is_none();
+    let open = crate::store::current_pr(stack)
         .is_some_and(|p| p.state == PrState::Open && p.merged_at.is_none());
-    Ok((open && !enabled.is_empty()).then_some(ShipTag::AgentWorking))
+    (claimed && open && !enabled.is_empty()).then_some(ShipTag::AgentWorking)
 }
 
 /// The empty sentence of a stage column: what it is waiting for next.
@@ -1983,16 +2037,21 @@ struct StageBoard {
     /// Top-level `claimed` tasks with an open linked PR, shown with the delivering work
     /// (Shipping, or the In PR column) instead of in Claimed. Board placement only.
     in_pr_claimed: HashSet<TaskId>,
+    /// The projects whose delivery reads GitHub: their merge tags are judged by the PR rows.
+    github: HashSet<ProjectId>,
 }
 
 impl StageBoard {
     /// `stage_columns`: the board shows one column per stage (else the Shipping column).
     async fn load(state: &AppState, scope: Scope, stage_columns: bool) -> StoreResult<Self> {
         let (project, priority) = (scope.project, scope.priority);
-        let enabled: HashMap<ProjectId, Vec<DeliveryStage>> = state
-            .store
-            .list_project_delivery()
-            .await?
+        let deliveries = state.store.list_project_delivery().await?;
+        let github: HashSet<ProjectId> = deliveries
+            .iter()
+            .filter(|d| d.github_enabled)
+            .map(|d| d.project_id)
+            .collect();
+        let enabled: HashMap<ProjectId, Vec<DeliveryStage>> = deliveries
             .into_iter()
             .map(|d| (d.project_id, d.stages))
             .collect();
@@ -2086,14 +2145,16 @@ impl StageBoard {
             stranded,
             tagged,
             in_pr_claimed,
+            github,
         })
     }
 
     /// The single Shipping column: every delivering task, capped like the status columns.
     /// The cards that need the human (waiting for its merge, or urgent mail in the thread)
-    /// come first, then by stage (`ShipTag` order), then by priority; ties keep the store's
-    /// order. `None` when
-    /// the board has no stage column to replace and nothing delivering.
+    /// come first, then by `ShipTag::order` (ready to merge, a merge with a reason, a plain
+    /// merge, then by stage), then by priority; ties keep the store's order. The PR rows are
+    /// read once, before the ranking: they judge the merge tags and decorate the cards.
+    /// `None` when the board has no stage column to replace and nothing delivering.
     async fn shipping(
         &self,
         labels: &mut Labels<'_>,
@@ -2106,17 +2167,35 @@ impl StageBoard {
         let mut ranked = Vec::with_capacity(self.tagged.len());
         let tasks: Vec<Task> = self.tagged.iter().map(|(t, _)| t.clone()).collect();
         labels.prefetch_children(&tasks).await?;
+        let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
+        let rows = if ids.is_empty() {
+            Vec::new()
+        } else {
+            self.store.task_prs(&ids).await?
+        };
+        let mut stacks: HashMap<TaskId, Vec<TaskPr>> = HashMap::new();
+        for p in &rows {
+            stacks.entry(p.task_id).or_default().push(p.clone());
+        }
         for (t, tag) in &self.tagged {
             let mut c = card(labels, ctx, t).await?;
             c.stage = t.delivery_stage.map(|s| s.label());
-            c.ship = Some(*tag);
+            let stack = stacks.get(&t.id).map_or(&[][..], Vec::as_slice);
+            let tag =
+                tag.clone()
+                    .with_readiness(stack, self.github.contains(&t.project_id), t.status);
             c.compact = board.compact;
             c.urgent = board.urgent.contains(&t.id);
             c.overlaps = board.overlaps.of(t.id);
             c.nudge = board.overlaps.nudge(t.id);
             c.show_project = board.scope.project.is_none();
-            let needs_you = *tag == ShipTag::NeedsMerge || c.urgent;
-            ranked.push(((!needs_you, *tag, Reverse(t.priority.rank())), c));
+            let rank = (
+                !(tag.needs_you() || c.urgent),
+                tag.order(),
+                Reverse(t.priority.rank()),
+            );
+            c.ship = Some(tag);
+            ranked.push((rank, c));
         }
         // Stable: ties keep the store's order.
         ranked.sort_by_key(|(rank, _)| *rank);
@@ -2129,7 +2208,12 @@ impl StageBoard {
             board.expand,
             board.scope,
         );
-        self.decorate(&mut cards).await?;
+        let shown: HashSet<String> = cards.iter().map(|c| c.id.clone()).collect();
+        let rows = rows
+            .into_iter()
+            .filter(|p| shown.contains(&p.task_id.to_string()))
+            .collect();
+        self.decorate_with(&mut cards, rows).await?;
         Ok(Some(ColumnView {
             status: "delivering",
             stage: None,
@@ -2213,11 +2297,20 @@ impl StageBoard {
         if ids.is_empty() {
             return Ok(());
         }
+        let rows = self.store.task_prs(&ids).await?;
+        self.decorate_with(cards, rows).await
+    }
+
+    /// `decorate` from `rows`, the cards' `task_prs` already read.
+    async fn decorate_with(&self, cards: &mut [CardView], rows: Vec<TaskPr>) -> StoreResult<()> {
+        let ids: Vec<TaskId> = cards.iter().filter_map(|c| c.id.parse().ok()).collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
         // A card shows its task's current PR (`current_pr`), and a stall reads its whole
         // stack (`stack_stall`).
-        let rows = self.store.task_prs(&ids).await?;
         let known = super::delivery::merged_lineage(&*self.store, &rows).await?;
-        let mut stacks: HashMap<TaskId, Vec<crate::domain::TaskPr>> = HashMap::new();
+        let mut stacks: HashMap<TaskId, Vec<TaskPr>> = HashMap::new();
         for p in rows {
             stacks.entry(p.task_id).or_default().push(p);
         }

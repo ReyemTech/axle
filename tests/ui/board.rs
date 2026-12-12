@@ -606,6 +606,72 @@ mod shipping {
         format!("https://github.com/acme/web/pull/{n}")
     }
 
+    /// What GitHub says of `task`'s PR `n` of acme/web: its merge state word, CI and reviews.
+    async fn read_pr(
+        app: &App,
+        task: TaskId,
+        n: i64,
+        mergeable: &str,
+        ci: axle::domain::CiState,
+        review: axle::domain::ReviewState,
+    ) {
+        let store = &app.state.store;
+        let head = format!("{n:0>7}");
+        store
+            .update_pr_snapshot(
+                &axle::store::PrSnapshot {
+                    repo: "acme/web".into(),
+                    number: n,
+                    state: axle::domain::PrState::Open,
+                    title: "t".into(),
+                    head_ref: format!("feat/{n}"),
+                    head_sha: head.clone(),
+                    base_ref: "main".into(),
+                    default_branch: Some("main".into()),
+                    merged_at: None,
+                    merge_commit_sha: None,
+                    mergeable: Some(mergeable.into()),
+                },
+                axle::clock::Clock::now(&*app.clock),
+            )
+            .await
+            .unwrap()
+            .expect("a task holds the PR");
+        store
+            .set_ci(&axle::store::CiWrite {
+                task,
+                repo: "acme/web".into(),
+                number: n,
+                head_sha: head,
+                state: ci,
+                failing: vec![],
+                note: None,
+                now: axle::clock::Clock::now(&*app.clock),
+            })
+            .await
+            .unwrap();
+        if review != axle::domain::ReviewState::None {
+            // `false` when the same reviews were already recorded.
+            store
+                .record_review(&axle::store::ReviewWrite {
+                    task,
+                    number: n,
+                    review_state: review,
+                    comment_cursor: 0,
+                    review_cursor: 1,
+                    rounds: None,
+                    repo: "acme/web".into(),
+                    codex_commits: vec![],
+                    findings: Vec::new(),
+                    settled: Vec::new(),
+                    note: None,
+                    now: axle::clock::Clock::now(&*app.clock),
+                })
+                .await
+                .unwrap();
+        }
+    }
+
     /// The titles and tags of the Shipping column's cards, in order.
     fn shipping(page: &Page) -> (Vec<String>, Vec<String>) {
         (
@@ -658,6 +724,28 @@ mod shipping {
             .await
             .unwrap();
         delivering(&app, &web, "in PR work", &pr(4)).await;
+        // Read by GitHub: one ready to merge, one with CI failing.
+        use axle::domain::{CiState, ReviewState};
+        let failing = delivering(&app, &web, "failing work", &pr(8)).await;
+        read_pr(
+            &app,
+            failing.id,
+            8,
+            "clean",
+            CiState::Failing,
+            ReviewState::Approved,
+        )
+        .await;
+        let ready = delivering(&app, &web, "ready work", &pr(7)).await;
+        read_pr(
+            &app,
+            ready.id,
+            7,
+            "clean",
+            CiState::Passing,
+            ReviewState::Approved,
+        )
+        .await;
         // Claimed with an open PR (review rounds): Shipping, not Claimed. Blocked with one
         // stays in Blocked.
         let working = app.task(&web, "under review", None).await;
@@ -693,6 +781,8 @@ mod shipping {
         assert_eq!(
             titles,
             [
+                "ready work",
+                "failing work",
                 "in PR work",
                 "urgent merged work",
                 "under review",
@@ -703,6 +793,8 @@ mod shipping {
         assert_eq!(
             tags,
             [
+                "Ready to merge",
+                "needs your merge · CI failing",
                 "needs your merge",
                 "merged · waiting for release",
                 "PR open · agent working",
@@ -712,7 +804,11 @@ mod shipping {
         );
         assert_eq!(
             select_texts(&page, &format!("{SHIPPING} > header .count")),
-            ["5"]
+            ["7"]
+        );
+        assert_eq!(
+            select_texts(&page, &format!("{SHIPPING} [data-chip=ship-ready]")),
+            ["Ready to merge"]
         );
         assert!(
             select_texts(&page, "section.column[data-status=claimed] .card").is_empty(),
@@ -725,6 +821,7 @@ mod shipping {
         // The Key explains the tags.
         let key = select_texts(&page, ".key-list dt");
         for tag in [
+            "Ready to merge",
             "needs your merge",
             "PR open · agent working",
             "merged · waiting for release",
@@ -747,8 +844,224 @@ mod shipping {
                 &format!("{SHIPPING} article.card[data-density=\"compact\"] .ship-tag")
             )
             .len(),
-            5
+            7
         );
+    }
+
+    /// A stack is ready only when every open PR is: the card names the first one that is
+    /// not, with its number when it is not the card's own PR.
+    #[tokio::test]
+    async fn ready_to_merge_badge_needs_every_stacked_pr_clean() {
+        use axle::domain::{CiState, ReviewState};
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        // Two PRs linked in turn: #21, the later one, is the card's own.
+        let task = app.task(&web, "stacked", None).await;
+        app.claim(&web, task.id).await;
+        for n in [20, 21] {
+            app.state
+                .delivery
+                .link_pr(Caller::Agent(&web), task.id, &pr(n))
+                .await
+                .unwrap();
+            app.clock.advance(time::Duration::minutes(1));
+        }
+        app.state
+            .tasks
+            .complete(
+                &web,
+                task.id,
+                Completion {
+                    summary: "done".into(),
+                    ..Completion::default()
+                },
+            )
+            .await
+            .unwrap();
+        read_pr(
+            &app,
+            task.id,
+            20,
+            "clean",
+            CiState::Pending,
+            ReviewState::Approved,
+        )
+        .await;
+        read_pr(
+            &app,
+            task.id,
+            21,
+            "clean",
+            CiState::Passing,
+            ReviewState::Approved,
+        )
+        .await;
+        let tags = || async { shipping(&app.get("/ui/board", Some(&cookie)).await).1 };
+        assert_eq!(tags().await, ["needs your merge · PR #20: CI running"]);
+        // The live re-render of the card alone says the same.
+        let card = app
+            .get(&format!("/ui/tasks/{}/card", task.id), Some(&cookie))
+            .await;
+        assert_eq!(
+            select_texts(&card, ".ship-tag"),
+            ["needs your merge · PR #20: CI running"]
+        );
+        read_pr(
+            &app,
+            task.id,
+            20,
+            "clean",
+            CiState::Passing,
+            ReviewState::Approved,
+        )
+        .await;
+        assert_eq!(tags().await, ["Ready to merge"]);
+        let card = app
+            .get(&format!("/ui/tasks/{}/card", task.id), Some(&cookie))
+            .await;
+        assert_eq!(
+            select_texts(&card, "[data-chip=ship-ready]"),
+            ["Ready to merge"]
+        );
+    }
+
+    /// Review threads are not on the PR rows: only a delivering task (past the engine's
+    /// clean check, threads included) is judged. A claimed task whose PR looks clean is still
+    /// the agent's, on the board and on its card alone.
+    #[tokio::test]
+    async fn a_claimed_task_with_a_clean_looking_pr_is_never_ready() {
+        use axle::domain::{CiState, ReviewState};
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        let task = app.task(&web, "still claimed", None).await;
+        app.claim(&web, task.id).await;
+        app.state
+            .delivery
+            .link_pr(Caller::Agent(&web), task.id, &pr(50))
+            .await
+            .unwrap();
+        read_pr(
+            &app,
+            task.id,
+            50,
+            "clean",
+            CiState::Passing,
+            ReviewState::Approved,
+        )
+        .await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(shipping(&page).1, ["PR open · agent working"]);
+        assert!(select_texts(&page, &format!("{SHIPPING} [data-chip=ship-ready]")).is_empty());
+        let card = app
+            .get(&format!("/ui/tasks/{}/card", task.id), Some(&cookie))
+            .await;
+        assert_eq!(
+            select_texts(&card, ".ship-tag"),
+            ["PR open · agent working"]
+        );
+    }
+
+    /// New unresolved threads after completion: the engine's Reopen sends the task back to
+    /// claimed, and its card leaves Ready.
+    #[tokio::test]
+    async fn a_task_reopened_for_new_threads_drops_ready() {
+        use axle::domain::{CiState, ReviewState, TaskStatus};
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        let task = delivering(&app, &web, "reopened", &pr(60)).await;
+        read_pr(
+            &app,
+            task.id,
+            60,
+            "clean",
+            CiState::Passing,
+            ReviewState::Approved,
+        )
+        .await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(shipping(&page).1, ["Ready to merge"]);
+
+        let task = app.state.store.get_task(task.id).await.unwrap().unwrap();
+        let row = app.state.store.task_pr(task.id).await.unwrap().unwrap();
+        app.state
+            .delivery
+            .engine_reopen(&task, &row, "0000060", 1)
+            .await
+            .unwrap();
+        let task = app.state.store.get_task(task.id).await.unwrap().unwrap();
+        assert_eq!(task.status, TaskStatus::Claimed, "the Reopen rule's effect");
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(shipping(&page).1, ["PR open · agent working"]);
+        assert!(select_texts(&page, &format!("{SHIPPING} [data-chip=ship-ready]")).is_empty());
+        let card = app
+            .get(&format!("/ui/tasks/{}/card", task.id), Some(&cookie))
+            .await;
+        assert!(select_texts(&card, "[data-chip=ship-ready]").is_empty());
+    }
+
+    /// Of several problems, the card names the most important: a conflict over failing CI.
+    #[tokio::test]
+    async fn merge_reason_names_the_most_important_problem() {
+        use axle::domain::{CiState, ReviewState};
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        let task = delivering(&app, &web, "both", &pr(30)).await;
+        read_pr(
+            &app,
+            task.id,
+            30,
+            "dirty",
+            CiState::Failing,
+            ReviewState::ChangesRequested,
+        )
+        .await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(shipping(&page).1, ["needs your merge · conflicts"]);
+    }
+
+    /// A PR in its merge queue is not for the owner to merge: the card says where it is.
+    #[tokio::test]
+    async fn merge_reason_names_the_merge_queue_position() {
+        use axle::domain::{CiState, PrQueue, ReviewState};
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        let task = delivering(&app, &web, "queued", &pr(40)).await;
+        read_pr(
+            &app,
+            task.id,
+            40,
+            "clean",
+            CiState::Passing,
+            ReviewState::Approved,
+        )
+        .await;
+        app.state
+            .store
+            .set_pr_queue(&axle::store::PrQueueWrite {
+                task: task.id,
+                repo: "acme/web".into(),
+                number: 40,
+                head_sha: "0000040".into(),
+                queue: Some(PrQueue {
+                    state: "queued".into(),
+                    position: 2,
+                }),
+                observed_at: axle::clock::Clock::now(&*app.clock),
+            })
+            .await
+            .unwrap();
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(shipping(&page).1, ["needs your merge · in merge queue #2"]);
     }
 
     #[tokio::test]

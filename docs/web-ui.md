@@ -197,16 +197,29 @@ matters more. Each card carries a tag saying what it waits on:
 
 | Tag | Meaning |
 |---|---|
-| `needs your merge` | Delivering and in PR: the pull request waits for you to merge it. |
+| `Ready to merge` | Delivering and in PR, and every open pull request of its stack is ready: GitHub has read it, CI passes, it merges cleanly (`clean`, or `has_hooks`), no reviewer asked for changes, the review cap is not reached, and it is not in the merge queue. A green outline. |
+| `needs your merge · <reason>` | Delivering and in PR: the pull request waits for your merge, and the reason says what still stands in the way (below). Without a GitHub read (or for a project not on GitHub) it says only `needs your merge`. |
 | `PR open · agent working` | Still claimed, with an open PR: the agent is working through review. |
 | `merged · waiting for release` | Merged; waiting for a release. |
 | `released · waiting for deploy` | Released; waiting for a deploy. |
 | `deployed` | Deployed; waiting for the rest of its delivery (its subtasks). |
 | `shipping` | Delivering, but its project has no delivery stages. |
 
-The tag follows the furthest stage the task has reached. Cards that need you come first: the
-ones waiting for your merge and any with urgent mail in their thread. Then `PR open · agent
-working`, then merged, released and deployed; within each, higher priority first; ties keep
+The reason names the most important problem across the stack's open PRs, in this order:
+`in merge queue #N`, `draft`, `conflicts`, `CI failing`, `changes requested`, `review cap
+reached`, `behind <default branch>`, `merge blocked` (a branch protection rule), `CI running`,
+`review pending` (no review yet; a review round Axle asked for on the current head that
+Codex has not answered; a PR Codex reviewed before a push, with no round on the new head and
+no review carried to it; or GitHub's merge state `unstable`), `no CI`. A draft PR says
+`draft` (GitHub reports it as a blocked merge state; the PR row keeps the word `draft`). When the
+problem is on another PR of the stack than the card's own, it is prefixed with that PR
+(`needs your merge · PR #12: conflicts`). The badge is never looser than the engine's own
+clean check for `delivery.auto_complete` on what the PR rows carry; it is stricter in that it
+also wants GitHub's merge state to be clean.
+
+The tag follows the furthest stage the task has reached. Cards that need you come first:
+`Ready to merge`, then the ones waiting for your merge with a reason, then a plain `needs your
+merge`, with any card that has urgent mail among them. Then `PR open · agent working`, then merged, released and deployed; within each, higher priority first; ties keep
 the usual order. Shipping is capped
 like the other columns (below). A board with no delivery stages and nothing in delivery
 shows no Shipping column.
@@ -281,7 +294,7 @@ Click **Key** for the legend.
 | low priority | Picked after normal work. Normal priority shows no chip. |
 | nudge 2 of 3 | Autonomy woke the idle agent holding this task twice; after the third without progress it hands the task to you as **No progress**. |
 | Autonomy: pick up / Autonomy held | The board bar's autonomy chip: the mode and the harness limits (filtered to one project), or how many projects have it on and how many are held. Held names what stops it. Links to Projects. |
-| needs your merge, PR open · agent working, merged · waiting for release, released · waiting for deploy, deployed, shipping | The Shipping column's tags: what a card waits on (see above). |
+| Ready to merge, needs your merge · reason, PR open · agent working, merged · waiting for release, released · waiting for deploy, deployed, shipping | The Shipping column's tags: what a card waits on (see above). |
 | lease | Bar length is the time left on the claim; amber when under a fifth remains. |
 | subtasks | One stop per subtask, in order; hover a stop for its title. |
 | v0.1.9 (subtask), and N more | A parent's subtasks were released in these versions (newest first); the parent's own version is its plain version chip. |

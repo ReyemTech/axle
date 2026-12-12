@@ -1,0 +1,381 @@
+//! Whether a task's PR stack is ready for the owner's merge, read from the PR rows the
+//! delivery engine keeps (`TaskPr`), for the board's Shipping tag ("Ready to merge", or
+//! "needs your merge · conflicts").
+//!
+//! Pure over the rows: the board reads them once per render. The badge is never looser than
+//! the engine's own clean check (`delivery::engine::decide::auto_complete::unclean`) on what
+//! the rows carry; it may be stricter (it also wants GitHub's merge state `clean`).
+//!
+//! Review threads are not on the rows. They are covered by where the badge is shown: only a
+//! `delivering` task is judged (`ui::views::ShipTag::with_readiness`), which the engine's
+//! auto-complete reaches only once `unclean` (unresolved threads included) is clean, and the
+//! engine's Reopen rule sends a delivering task back to claimed when new unresolved threads
+//! arrive, so it leaves Ready. A claimed task with an open PR shows "PR open · agent
+//! working", never Ready.
+
+use crate::domain::{CiState, PrState, ReviewState, TaskPr};
+
+/// Why an open PR is not ready to merge. The order is importance: the most important reason
+/// across a stack's PRs is the one the card names.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Blocker {
+    /// In its base branch's merge queue, at this position (1 is next).
+    InMergeQueue(i64),
+    /// A draft cannot merge.
+    Draft,
+    /// GitHub's merge state `dirty`.
+    Conflicts,
+    CiFailing,
+    ChangesRequested,
+    /// Axle stopped requesting review rounds at `review.max_rounds`.
+    ReviewCap,
+    /// GitHub's merge state `behind`: the default branch moved on (its name when known).
+    Behind(Option<String>),
+    /// GitHub's merge state `blocked` (a branch protection rule).
+    MergeBlocked,
+    CiRunning,
+    /// No review yet, no review on the current head (`review_on_head`), or GitHub's merge
+    /// state `unstable`.
+    ReviewPending,
+    NoCi,
+}
+
+impl Blocker {
+    pub fn text(&self) -> String {
+        match self {
+            Self::InMergeQueue(n) => format!("in merge queue #{n}"),
+            Self::Draft => "draft".into(),
+            Self::Conflicts => "conflicts".into(),
+            Self::CiFailing => "CI failing".into(),
+            Self::ChangesRequested => "changes requested".into(),
+            Self::ReviewCap => "review cap reached".into(),
+            Self::Behind(Some(b)) => format!("behind {b}"),
+            Self::Behind(None) => "behind its base".into(),
+            Self::MergeBlocked => "merge blocked".into(),
+            Self::CiRunning => "CI running".into(),
+            Self::ReviewPending => "review pending".into(),
+            Self::NoCi => "no CI".into(),
+        }
+    }
+}
+
+/// A stack's most important blocker, and the PR it is on when that is not the card's
+/// current PR (`store::current_pr`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeReason {
+    pub blocker: Blocker,
+    pub other_pr: Option<i64>,
+}
+
+impl MergeReason {
+    /// "conflicts", or "PR #12: conflicts" when it is on another PR of the stack.
+    pub fn text(&self) -> String {
+        match self.other_pr {
+            Some(n) => format!("PR #{n}: {}", self.blocker.text()),
+            None => self.blocker.text(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Readiness {
+    /// Every open PR of the stack: read by GitHub, CI passing, merge state clean, no change
+    /// request, review cap not reached, not in the merge queue.
+    Ready,
+    NotReady(MergeReason),
+    /// Nothing to judge by: no open PR, or none read by GitHub yet (or its merge state not
+    /// known yet) and no reason found on the others.
+    Unknown,
+}
+
+/// Whether `pr`'s review stands for its current head, as far as its row can tell, the way
+/// the engine's clean check reads it (`auto_complete::unclean`):
+///
+/// - a review round Axle asked for (or wanted) on this head is answered only by a Codex
+///   round on it (the row's request has no time, so a carried review does not answer it,
+///   as in `requested_unanswered`);
+/// - once Codex reviewed the PR, the head needs its own Codex round or a review carried
+///   forward to it after a rebase-only push ("no review on its head"). Human reviews carry
+///   no head on the row, so a PR Codex never reviewed relies on `review_state` alone.
+fn review_on_head(pr: &TaskPr) -> bool {
+    let Some(head) = pr.head_sha.as_deref().filter(|h| !h.is_empty()) else {
+        return true;
+    };
+    let marks = &pr.review_marks;
+    let on_head = |h: &Option<String>| {
+        h.as_deref()
+            .is_some_and(|h| !h.is_empty() && h.eq_ignore_ascii_case(head))
+    };
+    let rounded = marks.codex_reviewed(head);
+    if (on_head(&marks.requested_head) || on_head(&marks.wanted_head)) && !rounded {
+        return false;
+    }
+    marks.codex_commits.is_empty() || rounded || on_head(&marks.diff_head)
+}
+
+/// The most important reason open PR `pr` cannot merge yet; `Err(())` when its merge state
+/// is not known (not read, or GitHub still computing it) and nothing else stands.
+fn blocker(pr: &TaskPr) -> Result<Option<Blocker>, ()> {
+    let word = pr.mergeable.as_deref();
+    let found = if let Some(q) = &pr.merge_queue {
+        Some(Blocker::InMergeQueue(q.position))
+    } else if word == Some("draft") {
+        Some(Blocker::Draft)
+    } else if word == Some("dirty") {
+        Some(Blocker::Conflicts)
+    } else if pr.ci_state == CiState::Failing {
+        Some(Blocker::CiFailing)
+    } else if pr.review_state == ReviewState::ChangesRequested {
+        Some(Blocker::ChangesRequested)
+    } else if pr.review_marks.cap_reached {
+        Some(Blocker::ReviewCap)
+    } else if word == Some("behind") {
+        Some(Blocker::Behind(
+            pr.default_branch.clone().or_else(|| pr.base_ref.clone()),
+        ))
+    } else if word == Some("blocked") {
+        Some(Blocker::MergeBlocked)
+    } else if pr.ci_state == CiState::Pending {
+        Some(Blocker::CiRunning)
+    } else if pr.review_state == ReviewState::None
+        || !review_on_head(pr)
+        || word == Some("unstable")
+    {
+        Some(Blocker::ReviewPending)
+    } else if pr.ci_state == CiState::None {
+        Some(Blocker::NoCi)
+    } else {
+        None
+    };
+    match (found, word) {
+        (Some(b), _) => Ok(Some(b)),
+        (None, Some("clean" | "has_hooks")) => Ok(None),
+        (None, _) => Err(()),
+    }
+}
+
+/// Whether the PR stack `stack` (a task's `task_prs` rows, in stack order) is ready for the
+/// owner's merge (see `Readiness`).
+pub fn merge_readiness(stack: &[TaskPr]) -> Readiness {
+    let open = |p: &&TaskPr| p.state == PrState::Open && p.merged_at.is_none();
+    let current = crate::store::current_pr(stack).map(|p| p.url.as_str());
+    let mut unknown = false;
+    let mut worst: Option<MergeReason> = None;
+    let mut any = false;
+    for pr in stack.iter().filter(open) {
+        any = true;
+        if pr.checked_at.is_none() {
+            unknown = true;
+            continue;
+        }
+        match blocker(pr) {
+            Ok(Some(b)) => {
+                if worst.as_ref().is_none_or(|w| b < w.blocker) {
+                    worst = Some(MergeReason {
+                        blocker: b,
+                        other_pr: pr.number.filter(|_| Some(pr.url.as_str()) != current),
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(()) => unknown = true,
+        }
+    }
+    match worst {
+        Some(r) => Readiness::NotReady(r),
+        None if !any || unknown => Readiness::Unknown,
+        None => Readiness::Ready,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use time::macros::datetime;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::domain::{PrLinkedBy, PrQueue, ProjectId, ReviewMarks, TaskId};
+
+    /// Open PR `n` of acme/web, read by GitHub: CI passing, merge state clean, approved.
+    pub(crate) fn ready_pr(n: i64) -> TaskPr {
+        TaskPr {
+            task_id: TaskId::from(Uuid::nil()),
+            project_id: ProjectId::from(Uuid::nil()),
+            repo: "acme/web".into(),
+            number: Some(n),
+            url: format!("https://github.com/acme/web/pull/{n}"),
+            linked_by: PrLinkedBy::Agent,
+            head_ref: Some(format!("feat/{n}")),
+            base_ref: Some("main".into()),
+            head_sha: Some("aaaaaaaa1".into()),
+            title: None,
+            state: PrState::Open,
+            merged_at: None,
+            merge_commit_sha: None,
+            ci_state: CiState::Passing,
+            ci_failing: vec![],
+            checked_at: Some(datetime!(2026-12-09 12:00 UTC)),
+            mergeable: Some("clean".into()),
+            review_state: ReviewState::Approved,
+            review_comment_cursor: 0,
+            review_cursor: 0,
+            review_rounds: 0,
+            review_marks: ReviewMarks::default(),
+            linked_at: datetime!(2026-12-09 10:00 UTC),
+            position: 1,
+            of: 1,
+            stacked_on: None,
+            restack_sha: None,
+            default_branch: Some("main".into()),
+            ci_failing_since: None,
+            closed_at: None,
+            merge_queue: None,
+        }
+    }
+
+    fn reason(r: Readiness) -> String {
+        match r {
+            Readiness::NotReady(r) => r.text(),
+            other => panic!("expected a reason, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_clean_pr_is_ready_and_has_hooks_counts_as_clean() {
+        assert_eq!(merge_readiness(&[ready_pr(7)]), Readiness::Ready);
+        let mut p = ready_pr(7);
+        p.mergeable = Some("has_hooks".into());
+        p.review_state = ReviewState::Commented;
+        assert_eq!(merge_readiness(&[p]), Readiness::Ready);
+    }
+
+    #[test]
+    fn unknown_without_an_open_pr_a_read_or_a_merge_state() {
+        assert_eq!(merge_readiness(&[]), Readiness::Unknown);
+        let mut unread = ready_pr(7);
+        unread.checked_at = None;
+        assert_eq!(merge_readiness(&[unread]), Readiness::Unknown);
+        let mut merged = ready_pr(7);
+        merged.state = PrState::Merged;
+        assert_eq!(merge_readiness(&[merged]), Readiness::Unknown);
+        for word in [None, Some("unknown")] {
+            let mut p = ready_pr(7);
+            p.mergeable = word.map(str::to_string);
+            assert_eq!(merge_readiness(&[p]), Readiness::Unknown, "{word:?}");
+        }
+        // A reason on a read PR still shows while another is unread.
+        let mut unread = ready_pr(7);
+        unread.checked_at = None;
+        let mut failing = ready_pr(8);
+        failing.ci_state = CiState::Failing;
+        assert_eq!(
+            merge_readiness(&[unread, failing]),
+            Readiness::NotReady(MergeReason {
+                blocker: Blocker::CiFailing,
+                other_pr: None,
+            })
+        );
+    }
+
+    #[test]
+    fn each_reason_in_words() {
+        type Edit = fn(&mut TaskPr);
+        let cases: [(Edit, &str); 12] = [
+            (
+                |p| {
+                    p.merge_queue = Some(PrQueue {
+                        state: "queued".into(),
+                        position: 2,
+                    })
+                },
+                "in merge queue #2",
+            ),
+            (|p| p.mergeable = Some("draft".into()), "draft"),
+            (|p| p.mergeable = Some("dirty".into()), "conflicts"),
+            (|p| p.ci_state = CiState::Failing, "CI failing"),
+            (
+                |p| p.review_state = ReviewState::ChangesRequested,
+                "changes requested",
+            ),
+            (|p| p.review_marks.cap_reached = true, "review cap reached"),
+            (|p| p.mergeable = Some("behind".into()), "behind main"),
+            (|p| p.mergeable = Some("blocked".into()), "merge blocked"),
+            (|p| p.ci_state = CiState::Pending, "CI running"),
+            (|p| p.review_state = ReviewState::None, "review pending"),
+            (|p| p.mergeable = Some("unstable".into()), "review pending"),
+            (|p| p.ci_state = CiState::None, "no CI"),
+        ];
+        for (edit, want) in cases {
+            let mut p = ready_pr(7);
+            edit(&mut p);
+            assert_eq!(reason(merge_readiness(&[p])), want);
+        }
+    }
+
+    #[test]
+    fn a_review_must_stand_for_the_current_head() {
+        let head = "aaaaaaaa1";
+        // Codex reviewed the earlier head; a push, and Axle asked for a round on this one.
+        let mut p = ready_pr(7);
+        p.review_marks.codex_commits = vec!["0ld00000".into()];
+        p.review_marks.requested_head = Some(head.into());
+        assert_eq!(reason(merge_readiness(&[p.clone()])), "review pending");
+        // A carried review does not answer a request for this head.
+        p.review_marks.diff_head = Some(head.into());
+        assert_eq!(reason(merge_readiness(&[p.clone()])), "review pending");
+        // Codex's round on this head answers it.
+        p.review_marks.codex_commits.push("aaaaaaa".into());
+        assert_eq!(merge_readiness(&[p]), Readiness::Ready);
+        // A round wanted while Axle had no write token waits the same way.
+        let mut w = ready_pr(7);
+        w.review_marks.wanted_head = Some(head.into());
+        assert_eq!(reason(merge_readiness(&[w])), "review pending");
+        // No request yet, but Codex's last round is on an earlier head.
+        let mut old = ready_pr(7);
+        old.review_marks.codex_commits = vec!["0ld00000".into()];
+        assert_eq!(reason(merge_readiness(&[old.clone()])), "review pending");
+        // A rebase-only push carried that review to this head.
+        old.review_marks.diff_head = Some(head.into());
+        assert_eq!(merge_readiness(&[old]), Readiness::Ready);
+        // A request for another head is not this head's.
+        let mut other = ready_pr(7);
+        other.review_marks.requested_head = Some("0ld00000".into());
+        assert_eq!(merge_readiness(&[other]), Readiness::Ready);
+    }
+
+    #[test]
+    fn the_most_important_reason_wins_across_the_stack() {
+        // On one PR: conflicts and CI failing → conflicts.
+        let mut p = ready_pr(7);
+        p.mergeable = Some("dirty".into());
+        p.ci_state = CiState::Failing;
+        assert_eq!(reason(merge_readiness(&[p])), "conflicts");
+        // Across PRs: #7 (lower in the stack) is behind, the current #8 has CI running.
+        let mut lower = ready_pr(7);
+        lower.mergeable = Some("behind".into());
+        let mut top = ready_pr(8);
+        top.ci_state = CiState::Pending;
+        assert_eq!(
+            reason(merge_readiness(&[lower.clone(), top.clone()])),
+            "PR #7: behind main"
+        );
+        // The current PR's own reason has no prefix.
+        top.ci_state = CiState::Failing;
+        assert_eq!(reason(merge_readiness(&[lower, top])), "CI failing");
+        // One clean PR does not make a stack ready.
+        let mut queued = ready_pr(8);
+        queued.merge_queue = Some(PrQueue {
+            state: "awaiting_checks".into(),
+            position: 1,
+        });
+        assert_eq!(
+            reason(merge_readiness(&[ready_pr(7), queued])),
+            "in merge queue #1"
+        );
+        // A merged lower PR is not judged.
+        let mut merged = ready_pr(7);
+        merged.state = PrState::Merged;
+        merged.mergeable = Some("dirty".into());
+        assert_eq!(merge_readiness(&[merged, ready_pr(8)]), Readiness::Ready);
+    }
+}

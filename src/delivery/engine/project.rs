@@ -60,6 +60,18 @@ pub fn mergeable_word(m: MergeState) -> &'static str {
     }
 }
 
+/// The PR row's `mergeable` word for `c`: GitHub's REST word `draft` for a draft (GitHub's
+/// GraphQL folds it into a blocked merge state, which would hide it), except while the merge
+/// state is a conflict or not known yet, which the conflict tracking reads
+/// (`conflict_word`); else `mergeable_word`.
+pub fn row_mergeable(c: &super::model::ChangeRequest) -> &'static str {
+    match c.merge_state {
+        MergeState::Conflict | MergeState::Unknown => mergeable_word(c.merge_state),
+        _ if c.draft => "draft",
+        m => mergeable_word(m),
+    }
+}
+
 /// The neutral snapshot as the PR row records it.
 pub fn row_snapshot(s: &PrSnapshot) -> crate::store::PrSnapshot {
     let c = &s.change;
@@ -78,7 +90,7 @@ pub fn row_snapshot(s: &PrSnapshot) -> crate::store::PrSnapshot {
         default_branch: c.default_branch.clone(),
         merged_at: c.merged_at,
         merge_commit_sha: c.merge_commit_sha.as_deref().map(|m| cap_chars(m, 64)),
-        mergeable: Some(mergeable_word(c.merge_state).to_string()),
+        mergeable: Some(row_mergeable(c).to_string()),
     }
 }
 
