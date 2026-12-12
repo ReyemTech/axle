@@ -3,7 +3,7 @@
 The delivery engine is the part of `axl serve` that follows your tasks' pull requests on
 GitHub after an agent opens them: it reads each PR, keeps the task's delivery state up to
 date, and acts on what it sees (a note to the agent, a review request, a completion, a stage
-move). Since the old GitHub poller was removed (0.1.17), it is the only thing that does.
+move). Since the old GitHub poller was removed (0.2.0), it is the only thing that does.
 This page is for the operator: how it works, how to turn it on, what it guarantees and how
 to run it. What delivery means for a task (stages, PR links, auto-complete) is in
 [Delivery stages](delivery.md).
@@ -215,7 +215,7 @@ the answer.
   **failed** with its error class and next attempt, **skipped**), the credential used and
   how often the same decision was reached. Filter by repository, PR, rule, outcome and
   credential. The task page shows the same per PR under "What Axle did and why".
-- **Shadow**: actions of an embedder's rules that only record. Rows a pre-0.1.17 server wrote
+- **Shadow**: actions of an embedder's rules that only record. Rows a pre-0.2.0 server wrote
   while comparing the engine with the old poller stay until they are pruned.
 
 **Healthy looks like this:** the status line says `running · acts for every delivery rule`,
@@ -264,8 +264,8 @@ what keeps an effect from being sent twice.
 
 ## Upgrade from a poller-era release
 
-A server before 0.1.17 delivered through the old GitHub poller and ran the engine alongside
-it. Before you deploy 0.1.17, check the old server's **Shadow** tab: it should show no
+A server before 0.2.0 delivered through the old GitHub poller and ran the engine alongside
+it. Before you deploy 0.2.0, check the old server's **Shadow** tab: it should show no
 unexplained difference for any rule ([upgrading](delivery.md#the-delivery-engine)).
 
 On its first start the new server:

@@ -314,7 +314,7 @@ impl Engine {
         });
         self.handle.set_running(true);
         self.repair_final_stages().await;
-        // What a pre-0.1.17 server's poller already did (its review marks, its notes),
+        // What a pre-0.2.0 server's poller already did (its review marks, its notes),
         // before the first pass may act.
         let backfilled = self.rules.backfill_all().await.backfilled;
         if backfilled > 0 {
