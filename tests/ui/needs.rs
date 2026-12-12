@@ -2526,7 +2526,7 @@ async fn hiding_and_unhiding_in_place_answer_with_every_counter_of_the_page() {
     assert_eq!(select_texts(&page, "#needs-count-dismissed"), ["0"]);
     // The live counters sink sits in the page, outside the region a draft holds back.
     assert_eq!(
-        select_texts(&page, "#counters[hx-get=\"/ui/counters\"]").len(),
+        select_texts(&page, "#counters[hx-get^=\"/ui/counters\"]").len(),
         1
     );
     assert!(select_texts(&page, "[data-keep-drafts] #counters").is_empty());

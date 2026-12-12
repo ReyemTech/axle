@@ -5,9 +5,10 @@
     hides until the next re-render (app.css).
     Import with {% import "components/counters.html" as counters %}. -#}
 
-{#- A Needs you kind's count on the Needs you page: `#needs-count-<kind>`. -#}
+{#- A Needs you kind's count on the Needs you page: `#needs-count-<kind>`. On the page (not
+    out of band) a hidden input names the kind, so the sink asks for every group the page has. -#}
 {% macro need_kind(kind, n, oob) -%}
-<span id="needs-count-{{ kind }}" class="count"{% if n.to_string() == "0" %} data-empty{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{{ n }}</span>
+{% if !oob %}<input type="hidden" name="kind" value="{{ kind }}" data-counter-kind>{% endif %}<span id="needs-count-{{ kind }}" class="count"{% if n.to_string() == "0" %} data-empty{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{{ n }}</span>
 {%- endmacro %}
 
 {#- The Snoozed or Dismissed list's count (`which`: snoozed, dismissed): `#needs-count-<which>`. -#}
@@ -32,7 +33,8 @@
 
 {#- The counters sink: on each pushed pulse it fetches every counter on this page, out of band.
     It sits in the page's main area, outside any data-keep-drafts region, so a draft never holds
-    it back. -#}
+    it back. It sends the Needs you groups the page has (their hidden `kind` inputs), so a group
+    emptied elsewhere gets its 0 and no count is sent without a target. -#}
 {% macro sink() -%}
-<div id="counters" hidden hx-get="/ui/counters" hx-trigger="sse:pulse delay:150ms" hx-swap="none"></div>
+<div id="counters" hidden hx-get="/ui/counters?kinds=" hx-include="[data-counter-kind]" hx-trigger="sse:pulse delay:150ms" hx-swap="none"></div>
 {%- endmacro %}

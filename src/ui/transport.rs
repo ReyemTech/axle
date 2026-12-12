@@ -510,7 +510,7 @@ fn rows(snap: &Snapshot) -> Vec<Row<'_>> {
 struct Counters {
     bar: Pulse,
     /// The Needs you page: each kind's count, then the Snoozed and Dismissed lists'.
-    kinds: Vec<(&'static str, usize)>,
+    kinds: Vec<(String, usize)>,
     snoozed: Option<usize>,
     dismissed: Option<usize>,
     /// The board: the Needs you strip's count.
@@ -534,6 +534,7 @@ fn counters_html(
     headers: &HeaderMap,
     change: Change<'_>,
     unread: Option<u32>,
+    page_kinds: Option<&[String]>,
 ) -> UiResult<String> {
     let (page, url_project) = current_page(headers);
     let scope = scope_key(snap, url_project.as_deref(), session.scope);
@@ -602,13 +603,26 @@ fn counters_html(
             {
                 kinds.push(need);
             }
-            out.kinds = kinds
+            let mut keys: Vec<String> = kinds.iter().map(|k| k.key().to_string()).collect();
+            // The sink names the groups the page has (`kind`, its hidden inputs): exactly
+            // those, so a group whose last card went elsewhere (another tab, an agent) gets
+            // its 0, and none is sent without a target.
+            if let Some(on_page) = page_kinds {
+                keys = Vec::new();
+                for k in on_page {
+                    let valid = !k.is_empty()
+                        && k.len() <= 32
+                        && k.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+                    if valid && !keys.contains(k) {
+                        keys.push(k.clone());
+                    }
+                }
+            }
+            out.kinds = keys
                 .into_iter()
                 .map(|k| {
-                    (
-                        k.key(),
-                        scoped(&after, &|r| r.shows == Shows::Shown && r.need == k),
-                    )
+                    let n = scoped(&after, &|r| r.shows == Shows::Shown && r.need.key() == k);
+                    (k, n)
                 })
                 .collect();
             out.snoozed = Some(scoped(&after, &|r| r.shows == Shows::Snoozed));
@@ -635,13 +649,26 @@ fn counters_html(
 /// `GET /ui/counters`: every live counter of the page it is asked from, out of band. The
 /// counters sink (`components/counters.html`) asks on each pushed pulse, when the shared
 /// snapshot is current, so this reads nothing from the store.
+///
+/// The Needs you page's sink sends the kinds whose group it shows (`?kind=plan&kind=…`, from
+/// each group's hidden input), and gets exactly those back, 0 for a kind now gone.
 pub async fn counters(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::Extension(session): axum::Extension<SessionCtx>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
 ) -> UiResult<Response> {
     let snap = snapshot(&state).await?;
-    let body = counters_html(&snap, &session, &headers, Change::None, None)?;
+    let pairs: Vec<(String, String)> =
+        serde_urlencoded::from_str(query.as_deref().unwrap_or_default()).unwrap_or_default();
+    let has_kinds = pairs.iter().any(|(k, _)| k == "kinds");
+    let kinds: Vec<String> = pairs
+        .into_iter()
+        .filter_map(|(k, v)| (k == "kind").then_some(v))
+        .collect();
+    // `kinds=` marks a sink that sent its groups, even none.
+    let page_kinds = has_kinds.then_some(kinds.as_slice());
+    let body = counters_html(&snap, &session, &headers, Change::None, None, page_kinds)?;
     Ok((
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -673,7 +700,7 @@ pub async fn answer_item_with_counters(
         let latest = (hub.tx.receiver_count() > 0)
             .then(|| hub.latest.lock().ok().and_then(|l| l.clone()))
             .flatten();
-        match latest.map(|snap| counters_html(&snap, session, headers, change, unread)) {
+        match latest.map(|snap| counters_html(&snap, session, headers, change, unread, None)) {
             Some(Ok(c)) => format!("{extra}{c}"),
             Some(Err(e)) => {
                 eprintln!("axl: ui counters failed: {e}");
