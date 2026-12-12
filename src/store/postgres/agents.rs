@@ -262,11 +262,26 @@ impl PostgresStore {
                 AND s.started_at < $1 AND s.last_heartbeat_at < $1
                 AND s.last_tool_call_at < $1
                 AND NOT EXISTS (SELECT 1 FROM usage_records u WHERE u.session_id = s.id)
+                -- The newest session of its (agent, token) carries that machine's host name
+                -- (`host_uses`): kept while the name is reserved (`HOST_RECENT`), and for
+                -- good on an agent a rename folded an old host name into.
+                AND NOT (
+                    NOT EXISTS (SELECT 1 FROM sessions n
+                                 WHERE n.scope_id = s.scope_id AND n.agent_id = s.agent_id
+                                   AND n.token_id = s.token_id AND n.id <> s.id
+                                   AND (n.last_heartbeat_at > s.last_heartbeat_at
+                                        OR (n.last_heartbeat_at = s.last_heartbeat_at
+                                            AND n.id > s.id)))
+                    AND (s.last_heartbeat_at >= $2
+                         OR EXISTS (SELECT 1 FROM agents f JOIN agents a ON a.id = f.merged_into
+                                     WHERE f.scope_id = s.scope_id AND f.merged_into = s.agent_id
+                                       AND f.host <> a.host)))
                 AND ",
             empty_session!(),
             " FOR UPDATE OF s"
         ))
         .bind(purge_before)
+        .bind(now - crate::store::HOST_RECENT)
         .fetch_all(&mut *tx)
         .await?;
         if !doomed.is_empty() {

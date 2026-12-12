@@ -143,7 +143,9 @@ each one would register a session that dies a minute later.
   is hidden from `agent_list`, the Overview and every other session list. A heartbeat or
   tool call brings it back. A hidden session not heard from for 24 hours is deleted with
   its bookkeeping (last tool, runtime, wake log); one with token usage records is kept
-  hidden instead, so usage history stays whole.
+  hidden instead, so usage history stays whole. A machine's newest session on each agent
+  also stays until its host name's 14-day reservation ends (see machines below), and for
+  good on an agent a rename moved an old host name to, so pruning never frees a name early.
 
 A **machine** is a token: every enrollment mints one for the machine that asked. Two
 machines must not share a host name, or they become one agent with one inbox, claims and

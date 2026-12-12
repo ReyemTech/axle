@@ -296,24 +296,45 @@ impl SqliteStore {
               WHERE s.scope_id = ?1 AND s.hidden_at IS NOT NULL
                 AND s.started_at < ?2 AND s.last_heartbeat_at < ?2
                 AND s.last_tool_call_at < ?2
-                AND NOT EXISTS (SELECT 1 FROM usage_records u WHERE u.session_id = s.id)
+                AND NOT EXISTS (SELECT 1 FROM usage_records u
+                                 WHERE u.scope_id = ?1 AND u.session_id = s.id)
+                -- The newest session of its (agent, token) carries that machine's host name
+                -- (`host_uses`): kept while the name is reserved (`HOST_RECENT`), and for
+                -- good on an agent a rename folded an old host name into.
+                AND NOT (
+                    NOT EXISTS (SELECT 1 FROM sessions n
+                                 WHERE n.scope_id = ?1 AND n.agent_id = s.agent_id
+                                   AND n.token_id = s.token_id AND n.id <> s.id
+                                   AND (n.last_heartbeat_at > s.last_heartbeat_at
+                                        OR (n.last_heartbeat_at = s.last_heartbeat_at
+                                            AND n.id > s.id)))
+                    AND (s.last_heartbeat_at >= ?3
+                         OR EXISTS (SELECT 1 FROM agents f
+                                       JOIN agents a ON a.scope_id = ?1 AND a.id = f.merged_into
+                                     WHERE f.scope_id = ?1 AND f.merged_into = s.agent_id
+                                       AND f.host <> a.host)))
                 AND ",
             empty_session!()
         ))
         .bind(in_scope)
         .bind(ts::enc(purge_before))
+        .bind(ts::enc(now - crate::store::HOST_RECENT))
         .fetch_all(&mut *tx)
         .await?;
         for id in &doomed {
             for sql in [
-                "DELETE FROM session_tools WHERE session_id = ?1",
-                "DELETE FROM session_runtime WHERE session_id = ?1",
-                "DELETE FROM session_limit_accounts WHERE session_id = ?1",
-                "DELETE FROM wake_attempts WHERE session_id = ?1",
-                "UPDATE account_limits SET session_id = NULL WHERE session_id = ?1",
-                "DELETE FROM sessions WHERE id = ?1",
+                "DELETE FROM session_tools WHERE scope_id = ?1 AND session_id = ?2",
+                "DELETE FROM session_runtime WHERE scope_id = ?1 AND session_id = ?2",
+                "DELETE FROM session_limit_accounts WHERE scope_id = ?1 AND session_id = ?2",
+                "DELETE FROM wake_attempts WHERE scope_id = ?1 AND session_id = ?2",
+                "UPDATE account_limits SET session_id = NULL WHERE scope_id = ?1 AND session_id = ?2",
+                "DELETE FROM sessions WHERE scope_id = ?1 AND id = ?2",
             ] {
-                sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+                sqlx::query(sql)
+                    .bind(in_scope)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
             }
         }
         tx.commit().await?;

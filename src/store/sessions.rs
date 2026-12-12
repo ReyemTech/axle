@@ -7,7 +7,10 @@
 //! recipient or ack row, no delegation, no handoff (either side), no pending wake and no
 //! pinned task workspace. Its own bookkeeping (last tool, runtime, wake log, limit
 //! accounts) goes with it. A session with usage records is hidden but never purged: usage
-//! history is kept.
+//! history is kept. Nor is the newest session of an (agent, token) purged while it holds the
+//! machine's host name (`HOST_RECENT` after its last heartbeat, which `host_uses` and the
+//! host clash check read), or ever on an agent a rename folded an old host name into (that
+//! name stays reserved through it).
 
 use time::Duration;
 

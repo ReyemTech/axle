@@ -1478,16 +1478,16 @@ macro_rules! session_cols {
 macro_rules! empty_session {
     () => {
         "NOT EXISTS (SELECT 1 FROM tasks t
-                      WHERE t.owner_session_id = s.id OR t.created_by_session_id = s.id)
-         AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.actor_session_id = s.id)
-         AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.from_session_id = s.id)
+                      WHERE t.scope_id = ?1 AND (t.owner_session_id = s.id OR t.created_by_session_id = s.id))
+         AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.scope_id = ?1 AND (e.actor_session_id = s.id))
+         AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.scope_id = ?1 AND (m.from_session_id = s.id))
          AND NOT EXISTS (SELECT 1 FROM message_recipients r
-                          WHERE r.recipient_session_id = s.id OR r.acked_by_session_id = s.id)
-         AND NOT EXISTS (SELECT 1 FROM delegations d WHERE d.session_id = s.id)
+                          WHERE r.scope_id = ?1 AND (r.recipient_session_id = s.id OR r.acked_by_session_id = s.id))
+         AND NOT EXISTS (SELECT 1 FROM delegations d WHERE d.scope_id = ?1 AND (d.session_id = s.id))
          AND NOT EXISTS (SELECT 1 FROM session_handoffs h
-                          WHERE h.session_id = s.id OR h.to_session_id = s.id)
-         AND NOT EXISTS (SELECT 1 FROM pending_wakes p WHERE p.session_id = s.id)
-         AND NOT EXISTS (SELECT 1 FROM task_workspaces w WHERE w.pin_session = s.id)"
+                          WHERE h.scope_id = ?1 AND (h.session_id = s.id OR h.to_session_id = s.id))
+         AND NOT EXISTS (SELECT 1 FROM pending_wakes p WHERE p.scope_id = ?1 AND (p.session_id = s.id))
+         AND NOT EXISTS (SELECT 1 FROM task_workspaces w WHERE w.scope_id = ?1 AND (w.pin_session = s.id))"
     };
 }
 

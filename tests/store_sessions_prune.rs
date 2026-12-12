@@ -6,7 +6,7 @@ mod common;
 
 use std::sync::Arc;
 
-use axle::clock::TestClock;
+use axle::clock::{Clock, TestClock};
 use axle::domain::{SessionId, TokenId};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, NewTask, TaskService};
@@ -192,3 +192,38 @@ store_matrix!(dead_empty_sessions_are_hidden_then_purged, |store: Arc<
     assert_eq!(back.session.id, oneshot.session.id);
     assert!(listed(&store).await.contains(&oneshot.session.id));
 });
+
+store_matrix!(
+    a_machines_last_session_keeps_its_host_name_reserved,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let hosts = axle::service::hosts::HostService::new(store.clone(), clock.clone());
+        let machine = common::token(&*store).await;
+        let other = common::token(&*store).await;
+        // The machine's only session: one `codex review`, dead and empty from the start.
+        let only = session_as(&store, &clock, machine, SessionId::new()).await;
+        assert!(hosts.check("MacMini", Some(other)).await.is_err());
+
+        // Hidden after 6 h, and past the 24 h purge: still there, so the name stays reserved.
+        for hours in [7, 25] {
+            clock.advance(Duration::hours(hours) - (clock.now() - T0));
+            let p = prune(&store, clock.now()).await;
+            assert_eq!(p.purged, 0, "after {hours} h");
+        }
+        assert!(listed(&store).await.is_empty(), "hidden");
+        assert!(store.get_session(only.session.id).await.unwrap().is_some());
+        assert!(
+            hosts.check("MacMini", Some(other)).await.is_err(),
+            "still reserved inside 14 days"
+        );
+        clock.advance(Duration::days(13) - (clock.now() - T0));
+        assert_eq!(prune(&store, clock.now()).await.purged, 0);
+        assert!(hosts.check("MacMini", Some(other)).await.is_err());
+
+        // Fourteen days after its last heartbeat the reservation ends, and so does the session.
+        clock.advance(Duration::days(14) + Duration::hours(1) - (clock.now() - T0));
+        assert!(hosts.check("MacMini", Some(other)).await.is_ok());
+        assert_eq!(prune(&store, clock.now()).await.purged, 1);
+        assert!(store.get_session(only.session.id).await.unwrap().is_none());
+    }
+);
