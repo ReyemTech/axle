@@ -341,6 +341,58 @@ pub struct PrSnapshot {
     /// `extra`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_errors: BTreeMap<String, String>,
+    /// The repository's default branch head and its checks, read in the same forge query as
+    /// the PR (`None`: not read). See `MainView`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<MainView>,
+}
+
+/// The default branch's head commit and its checks, as one forge read saw them together
+/// with the PR. It is never carried from an older read, so it is exactly as old as the
+/// snapshot that holds it: `ci_note` holds a CI-failure wake while it shows the PR's failing
+/// checks failing on main too ("main is red").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainView {
+    pub branch: String,
+    pub sha: String,
+    /// `required` comes from the default branch's protection rule.
+    pub checks: Checks,
+}
+
+impl MainView {
+    /// The checks that count: the required ones when the protection rule names any that
+    /// ran, else every check.
+    fn counted(&self) -> impl Iterator<Item = &Check> {
+        let any_required = self.checks.items.iter().any(|c| c.required);
+        self.checks
+            .items
+            .iter()
+            .filter(move |c| !any_required || c.required)
+    }
+
+    /// The names of the counted checks failing on main's head: main is red while any is.
+    pub fn failing(&self) -> Vec<&str> {
+        self.counted()
+            .filter(|c| c.state == CheckState::Failing)
+            .map(|c| c.name.as_str())
+            .collect()
+    }
+
+    pub fn is_red(&self) -> bool {
+        !self.failing().is_empty()
+    }
+
+    /// Main's head has settled green: no counted check failing or still running (and,
+    /// without required checks, a combined status that is passing or absent).
+    pub fn is_green(&self) -> bool {
+        let settled = self
+            .counted()
+            .all(|c| !matches!(c.state, CheckState::Failing | CheckState::Pending));
+        let any_required = self.checks.items.iter().any(|c| c.required);
+        settled
+            && (any_required
+                || matches!(self.checks.rollup, CheckRollup::Passing | CheckRollup::None))
+    }
 }
 
 word_enum!(
@@ -631,6 +683,7 @@ mod tests {
             landing: None,
             extra: Default::default(),
             extra_errors: Default::default(),
+            main: None,
         }
     }
 

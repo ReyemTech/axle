@@ -679,6 +679,16 @@ repository only. A project without stages never causes a request.
   a link to the checks and a `Head:` line naming the commit it is about. In a
   task with several PRs every note names the PR with its place in the stack: "CI failing on
   PR #99 (2 of 5)", "New review comments on PR #109 (5 of 5)".
+- **Main is red.** Each read of a PR also reads the default branch's head commit and its
+  checks. Main is red while a check on its head is failing (only the required checks count
+  when its protection rule names any). When every check failing on a PR's head also fails
+  on main, the failure is main's, not the PR's: Axle holds the "CI failing" note and wake
+  (the Engine page records `held: main is red (main at <sha>); test also fails there`). A
+  check that fails on the PR but passes on main still notes and wakes as usual. Once main's
+  head is green again (no counted check failing or running), a PR still failing on the
+  held head gets one note and wake, "Main is fixed: update PR #12", asking to rebase onto
+  main (or merge main in) and push so CI runs again. Each repository is judged by its own
+  main only, so one project's red main never holds another's PRs.
 - **Reviews.** Each reviewer's latest approval or change request counts; one change
   request outweighs any approval. New change requests and new review comments on the diff
   are posted into the task's thread, once each, as a system note: "Changes requested on PR
@@ -937,7 +947,7 @@ for a task that just left the in-flight set (done, or at its last stage):
 
 | Rule | Acts when | Does |
 |---|---|---|
-| `ci_note` | CI is failing on the head | notes the failing checks in the task's thread and wakes the owner |
+| `ci_note` | CI is failing on the head | notes the failing checks in the task's thread and wakes the owner; holds the note while every failing check also fails on the default branch ("main is red"), then nudges once when main is green |
 | `findings_note` | review threads not opened by the PR's author are unresolved, or someone asked for changes | notes the open feedback and wakes the owner (the owner's own replies change nothing, so they post no note) |
 | `review_round` | Codex's last round had findings, every thread is settled, the head is not reviewed and no request is pending (a request lapses after 30 minutes) | comments `review.request_message` with Axle's attribution line (with a write credential, or your token under `review.request_as = pat`), or tells the owner to (without one); at `review.max_rounds`, the cap note |
 | `stack_retarget` | the PR's stacked parent merged (a chain of merged parents is followed to the first branch still open) | retargets the PR (with `delivery.retarget_stacked` and a write credential), or tells the owner the `gh pr edit` command, with restack guidance from the chain's merge methods |
