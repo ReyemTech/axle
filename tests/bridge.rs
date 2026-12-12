@@ -1608,6 +1608,61 @@ store_matrix!(
     }
 );
 
+// A replay longer than one page is sent whole, then `ReplayDone`; the session comes from
+// the `X-Axl-Session` header.
+store_matrix!(a_long_replay_is_paged_and_then_marked_done, |store: Arc<
+    dyn Store,
+>| async move {
+    let state = test_state(store);
+    let token = state.auth.create("wake").await.unwrap().1;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let _srv = serve(state.clone(), listener);
+    let cfg = wake_config(&server, &token);
+    register(&server, &token, &cfg).await;
+    let session = cfg.session_id;
+    for i in 0..1200 {
+        state
+            .bus
+            .publish(Event::WakeRequested {
+                session,
+                task: None,
+                trigger: WakeTrigger::HumanPost,
+                text: format!("w{i}"),
+                steer_ok: false,
+                id: Some(format!("wake-{i}")),
+            })
+            .await
+            .unwrap();
+    }
+    let mut res = reqwest::Client::new()
+        .get(format!("{server}/v1/events?replay_ms=60000"))
+        .bearer_auth(&token)
+        .header("x-axl-session", session.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "{}", res.status());
+    let mut parser = axle::bridge::sse::SseParser::default();
+    let mut wakes = 0;
+    let done = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(chunk) = res.chunk().await.unwrap() {
+            for (event, _) in parser.push(&chunk) {
+                match event.as_str() {
+                    "WakeRequested" => wakes += 1,
+                    "ReplayDone" => return true,
+                    _ => {}
+                }
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(done);
+    assert_eq!(wakes, 1200);
+});
+
 /// What each `/v1/events` request asked: (`replay_ms`, `session` in the query, the
 /// `X-Axl-Session` header).
 type Asked = Arc<Mutex<Vec<(Option<String>, Option<String>, Option<String>)>>>;

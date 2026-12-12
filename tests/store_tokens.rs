@@ -265,7 +265,7 @@ store_matrix!(
                 .unwrap();
         }
         let kinds = ["WakeRequested", "ResetRequested", "WakeCancelled"];
-        let got = store.outbox_since(me, &kinds, at, 100).await.unwrap();
+        let got = store.outbox_since(me, &kinds, at, 0, 100).await.unwrap();
         let seen: Vec<(String, i64)> = got
             .iter()
             .map(|e| (e.kind.clone(), e.payload["n"].as_i64().unwrap()))
@@ -280,18 +280,25 @@ store_matrix!(
         );
         assert_eq!(got[0].created_at, at);
         // The limit keeps the oldest.
-        let first = store.outbox_since(me, &kinds, at, 1).await.unwrap();
+        let first = store.outbox_since(me, &kinds, at, 0, 1).await.unwrap();
         assert_eq!(first[0].payload["n"], 1);
+        // The next page starts after the last one's `seq`.
+        let next = store
+            .outbox_since(me, &kinds, at, first[0].seq, 1)
+            .await
+            .unwrap();
+        assert_eq!(next[0].payload["n"], 4);
+        assert!(next[0].seq > first[0].seq);
         assert!(
             store
-                .outbox_since(me, &[], at, 10)
+                .outbox_since(me, &[], at, 0, 10)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(
             store
-                .outbox_since(me, &kinds, at + Duration::minutes(1), 10)
+                .outbox_since(me, &kinds, at + Duration::minutes(1), 0, 10)
                 .await
                 .unwrap()
                 .is_empty()
@@ -327,14 +334,14 @@ store_matrix!(
             .await
             .unwrap();
         let got = store
-            .outbox_since(me, &["WakeRequested"], at, 1000)
+            .outbox_since(me, &["WakeRequested"], at, 0, 1000)
             .await
             .unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].payload["n"], "mine");
         assert_eq!(
             store
-                .outbox_since(other, &["WakeRequested"], at, 1000)
+                .outbox_since(other, &["WakeRequested"], at, 0, 1000)
                 .await
                 .unwrap()
                 .len(),

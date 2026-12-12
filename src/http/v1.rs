@@ -1783,8 +1783,10 @@ pub struct EventsQuery {
 
 /// The longest replay `/v1/events` serves.
 const REPLAY_MAX: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-/// The most events one replay sends.
-const REPLAY_LIMIT: u32 = 1000;
+/// The events read per page of a replay.
+const REPLAY_PAGE: u32 = 500;
+/// The most events one replay sends; one that would send more ends without `ReplayDone`.
+const REPLAY_MAX_EVENTS: usize = 10_000;
 /// Sent after a replay's events, so the client knows it has all of them.
 pub const REPLAY_DONE: &str = "ReplayDone";
 /// The events a replay covers: those only this session's stream carries.
@@ -1804,11 +1806,24 @@ async fn replay(
 ) -> Result<(Vec<SseEvent>, std::collections::HashSet<String>), ApiError> {
     let window = std::time::Duration::from_millis(replay_ms).min(REPLAY_MAX);
     let since = state.clock.now() - window;
-    let rows = state
-        .store
-        .outbox_since(session, &REPLAY_KINDS, since, REPLAY_LIMIT)
-        .await
-        .map_err(ApiError::internal)?;
+    let mut rows = Vec::new();
+    let mut after = 0;
+    let complete = loop {
+        let page = state
+            .store
+            .outbox_since(session, &REPLAY_KINDS, since, after, REPLAY_PAGE)
+            .await
+            .map_err(ApiError::internal)?;
+        let full = page.len() == REPLAY_PAGE as usize;
+        after = page.last().map_or(after, |r| r.seq);
+        rows.extend(page);
+        if !full {
+            break true;
+        }
+        if rows.len() >= REPLAY_MAX_EVENTS {
+            break false;
+        }
+    };
     let mut events = Vec::new();
     let mut ids = std::collections::HashSet::new();
     for row in rows {
@@ -1823,7 +1838,10 @@ async fn replay(
                 .data(row.payload.to_string()),
         );
     }
-    events.push(SseEvent::default().event(REPLAY_DONE).data("{}"));
+    // Only a replay that sent everything says so: the bridge asks again otherwise.
+    if complete {
+        events.push(SseEvent::default().event(REPLAY_DONE).data("{}"));
+    }
     Ok((events, ids))
 }
 

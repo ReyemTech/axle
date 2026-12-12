@@ -358,11 +358,13 @@ impl Store for MeteredStore {
         session: SessionId,
         kinds: &[&str],
         since: OffsetDateTime,
+        after_seq: i64,
         limit: u32,
     ) -> StoreResult<Vec<OutboxEvent>> {
         self.timed(
             "outbox_since",
-            self.inner.outbox_since(session, kinds, since, limit),
+            self.inner
+                .outbox_since(session, kinds, since, after_seq, limit),
         )
         .await
     }

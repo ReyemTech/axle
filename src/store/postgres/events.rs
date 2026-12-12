@@ -70,12 +70,14 @@ impl PostgresStore {
         session: SessionId,
         kinds: &[&str],
         since: OffsetDateTime,
+        after_seq: i64,
         limit: u32,
     ) -> StoreResult<Vec<OutboxEvent>> {
         let kinds: Vec<String> = kinds.iter().map(|k| (*k).to_string()).collect();
         let rows = sqlx::query(
-            "SELECT kind, payload::text AS payload, created_at FROM outbox
+            "SELECT seq, kind, payload::text AS payload, created_at FROM outbox
               WHERE scope_id = axl_current_scope() AND created_at >= $1 AND kind = ANY($2)
+                AND seq > $5
                 AND payload->>'session' = $4
               ORDER BY seq LIMIT $3",
         )
@@ -83,12 +85,14 @@ impl PostgresStore {
         .bind(&kinds)
         .bind(i64::from(limit))
         .bind(session.to_string())
+        .bind(after_seq)
         .fetch_all(&mut *self.db.read().await?)
         .await?;
         rows.iter()
             .map(|row| {
                 let payload: String = row.try_get("payload")?;
                 Ok(OutboxEvent {
+                    seq: row.try_get("seq")?,
                     kind: row.try_get("kind")?,
                     payload: serde_json::from_str(&payload)
                         .map_err(|e| crate::store::StoreError::Corrupt(e.to_string()))?,
