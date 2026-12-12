@@ -439,7 +439,27 @@ on acme/web"). A server with only the env tokens behaves exactly as before.
 mints an installation token from it, kept until five minutes before it expires. It reads
 the App's installations at start and hourly: `axl serve` binds every installation to its
 one scope; a hosted server binds one only through a signed install link that names the
-scope. The App's bot (`<slug>[bot]`) is the identity Axle writes as.
+scope. The App's bot (`<slug>[bot]`) is the identity Axle writes as. The hourly refresh
+runs on the leader replica only.
+
+**Projects from the App.** Every repository an installation bound to the scope can see
+becomes a project in that scope (workspace), keyed `<host>/<owner>/<repo>` in lowercase, the
+same key an agent's checkout resolves to:
+
+- Both kinds of installation are listed: "all repositories" and "selected repositories".
+- A project an agent already created for the same key is linked, not duplicated. An alias
+  (an adopted or merged project) resolves to its live project. `local/…` projects are never
+  touched.
+- New projects get no delivery stages, so they cost the engine nothing until you turn
+  stages on.
+- A repository the installation no longer lists is marked no longer visible, never deleted;
+  if it comes back, it is visible again. Only a listing read to its end marks anything: a
+  listing cut short by a rate limit, a failed page or the 30-page cap (3,000 repositories)
+  changes no visibility. A removed or suspended installation makes all its repositories no
+  longer visible.
+- When: at start, after each `installation` or `installation_repositories` webhook (Axle
+  lists the installation's repositories again; the payload is only a hint), and in the
+  leader's hourly refresh.
 
 **Stored tokens and secrets** are sealed with `AXL_SECRET_KEY` (XChaCha20-Poly1305), never
 returned by any API, never logged, and wiped when revoked. Storing one is refused without
@@ -558,7 +578,7 @@ What each event does:
 | `push` to a branch | the open PRs from or into that branch (stacks), and the PRs at the new head |
 | `push` of a tag, `create` of a tag, `release`, `deployment_status` | the repository (releases and deployments) |
 | `merge_group` (`checks_requested`, `destroyed`) | the open PRs Axle last saw in that base branch's merge queue, and the PR the group's branch names (`gh-readonly-queue/<base>/pr-<n>-…`), so a dequeue is noted within seconds ([merge queue state](#merge-queue-state)) |
-| `installation`, `installation_repositories` | the App's installations (bindings refresh) |
+| `installation`, `installation_repositories` | the App's installations (bindings refresh), then the named installation's repositories ([projects from the App](#github-credentials)) |
 | `ping` and anything else | nothing (answered `202`, counted as ignored) |
 
 A head or branch Axle has no snapshot for reads the whole repository instead. Only

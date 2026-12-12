@@ -32,8 +32,8 @@ phase below is its own Axle subtask and PR, with the subtask's short id in the b
 
 | # | Phase | Task | PR | Depends on | Status |
 |---|---|---|---|---|---|
-| 1 | Store: `project_forge_repos`, `projects.hidden_at`, `sync_forge_repos`, `set_project_hidden`, spec | axl-fb57da51 | — | — | in review |
-| 2 | GitHub listing and reconcile service | axl-974affe9 | — | 1 | planned |
+| 1 | Store: `project_forge_repos`, `projects.hidden_at`, `sync_forge_repos`, `set_project_hidden`, spec | axl-fb57da51 | #338 | — | in review |
+| 2 | GitHub listing and reconcile service | axl-974affe9 | — | 1 | in review |
 | 3 | `axl github repos sync` CLI and admin API route | axl-4baade84 | — | 2 | planned |
 | 4 | Pickers, MCP `project_list`, engine filter, autonomy skip | axl-baccbc78 | — | 1 | planned |
 | 5 | Projects UI: source chips, filters, Hide/Unhide | axl-141c1b5b | — | 1, 4 | planned |
@@ -66,19 +66,19 @@ UI and MCP. 4 lands before 5 (both change `src/ui/` project lists).
 
 ## Phase 2: GitHub listing and reconcile service (axl-974affe9)
 
-- [ ] List repositories of "all repositories" installations too (the installation's own
+- [x] List repositories of "all repositories" installations too (the installation's own
   repository endpoint), not only "selected".
-- [ ] `installation_repos` returns an error past the page cap instead of stopping silently;
+- [x] `installation_repos` returns an error past the page cap instead of stopping silently;
   the sync then runs with `complete = false`.
-- [ ] Back off on rate limits; an interrupted listing is incomplete.
-- [ ] `service::forge_projects`: list each bound installation, map each repository to
+- [x] Back off on rate limits; an interrupted listing is incomplete.
+- [x] `service::forge_projects`: list each bound installation, map each repository to
   `ForgeRepoSeen` (the key as `normalize_origin` writes it), call `sync_forge_repos` with
   `run_started` taken before the first page. A removed or suspended installation syncs an
   empty, complete listing.
-- [ ] Hooks: the `installation` and `installation_repositories` webhooks re-list; startup;
+- [x] Hooks: the `installation` and `installation_repositories` webhooks re-list; startup;
   a leader-only periodic reconcile (#273), replacing the hourly refresh on every replica.
-- [ ] Decide on a projects-changed event for the UI.
-- [ ] Tests on a stub GitHub: pagination, the cap, all-repositories installations, removal.
+- [ ] A projects-changed event for the UI: deferred to phase 4 (pages re-read projects on load).
+- [x] Tests on a stub GitHub: pagination, the cap, all-repositories installations, removal.
 
 ## Phase 3: CLI and admin API (axl-4baade84)
 

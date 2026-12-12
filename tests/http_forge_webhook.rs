@@ -1018,3 +1018,85 @@ async fn merge_group_is_verified_and_idempotent() {
     assert_eq!(again.status, StatusCode::OK);
     assert_eq!(again.body["outcome"], "duplicate");
 }
+
+/// Waits (up to 5 s) until `check` holds: the webhook reconciles repositories in the
+/// background.
+async fn eventually<F, Fut>(mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..100 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("condition not reached");
+}
+
+#[tokio::test]
+async fn installation_repositories_event_imports_and_retires_projects() {
+    let a = app().await;
+    a.auto();
+    a.stub.on(
+        "GET",
+        "/app/installations?per_page=100&page=1",
+        vec![StubResponse::ok(json!([{
+            "id": 77, "account": { "login": "acme", "type": "Organization" },
+            "repository_selection": "all", "permissions": {}, "events": []
+        }]))],
+    );
+    a.stub.on(
+        "POST",
+        "/app/installations/77/access_tokens",
+        vec![StubResponse::json(
+            201,
+            json!({ "token": "ghs_77", "expires_at": "2099-01-01T00:00:00Z" }),
+        )],
+    );
+    a.stub.on(
+        "GET",
+        "/installation/repositories?per_page=100&page=1",
+        vec![
+            StubResponse::ok(json!({ "repositories": [
+                { "id": 1, "full_name": "Acme/Web" }, { "id": 2, "full_name": "acme/api" }
+            ]})),
+            StubResponse::ok(json!({ "repositories": [ { "id": 1, "full_name": "Acme/Web" } ]})),
+        ],
+    );
+    let added = json!({
+        "action": "added", "installation": { "id": 77 },
+        "repositories_added": [ { "id": 2, "full_name": "acme/api" } ]
+    });
+    let r = send(&a, "installation_repositories", Some("d1"), &added).await;
+    assert_eq!(r.body["outcome"], "accepted");
+    let api = format!("{}/acme/api", a.host);
+    eventually(|| async { a.store.get_project_by_key(&api).await.unwrap().is_some() }).await;
+    let web = a
+        .store
+        .get_project_by_key(&format!("{}/acme/web", a.host))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(web.app_visible, Some(true));
+    let before = a.store.list_projects().await.unwrap().len();
+
+    // The removal re-lists (the payload is only a hint): api is no longer visible, kept.
+    a.clock.advance(time::Duration::minutes(1));
+    let removed = json!({
+        "action": "removed", "installation": { "id": 77 },
+        "repositories_removed": [ { "id": 2, "full_name": "acme/api" } ]
+    });
+    let r = send(&a, "installation_repositories", Some("d2"), &removed).await;
+    assert_eq!(r.body["outcome"], "accepted");
+    eventually(|| async {
+        a.store
+            .get_project_by_key(&api)
+            .await
+            .unwrap()
+            .is_some_and(|p| p.app_visible == Some(false))
+    })
+    .await;
+    assert_eq!(a.store.list_projects().await.unwrap().len(), before);
+}

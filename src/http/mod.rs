@@ -486,6 +486,25 @@ impl AppState {
                                 state.clock.clone(),
                                 term.clone(),
                             ),
+                            {
+                                // The hourly installation and repository refresh (startup
+                                // runs the first one on every replica).
+                                let refresh = state.credentials.clone().map(|resolver| {
+                                    Arc::new(
+                                        crate::service::forge_credentials::ForgeCredentialService::new(
+                                            state.store.clone(),
+                                            state.clock.clone(),
+                                            resolver,
+                                        ),
+                                    )
+                                });
+                                let term = term.clone();
+                                async move {
+                                    if let Some(service) = refresh {
+                                        service.run_refresh(term).await;
+                                    }
+                                }
+                            },
                             async move {
                                 if run_engine && let Some(engine) = Engine::from_state(&state) {
                                     Arc::new(engine).run(term).await;
