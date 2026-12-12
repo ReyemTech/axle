@@ -468,14 +468,17 @@ async fn wake_round(
         }
     };
     let ended = tokio::select! {
+        // An in-place switch: stop taking events, so none is cut off by the exec. Each one
+        // read so far was handed to a lane (or deferred) synchronously. Looked at first, so
+        // a stream that opened after the listeners were counted as stopped takes (or
+        // cancels) nothing either.
+        biased;
+        () = bridge.inner.busy.switch_started() => Ok(()),
         r = read => r,
         () = adapter.closed() => {
             bridge.set_wake_channel(session, WakeChannel::None);
             Ok(())
         }
-        // An in-place switch: stop taking events, so none is cut off by the exec. Each one
-        // read so far was handed to a lane (or deferred) synchronously.
-        () = bridge.inner.busy.switch_started() => Ok(()),
     };
     // Wakes already taken off the stream are still delivered (or reported) by their lanes,
     // which do not hold up the next stream.
@@ -717,8 +720,12 @@ impl Lanes {
         if cancel.session == self.session {
             let cancel_now = self.pending.cancel(&cancel.id);
             if cancel_now {
+                // The id has left the book an in-place switch carries over, so the cleanup
+                // holds off the exec until it is done (`reexec`).
+                let busy = self.bridge.inner.busy.hold();
                 let (bridge, adapter, id) = (self.bridge.clone(), self.adapter.clone(), cancel.id);
                 tokio::spawn(async move {
+                    let _busy = busy;
                     if let Err(reason) = adapter.cancel_delivery(&id).await {
                         bridge.problem(&format!("wake cancellation: {reason}"));
                     }
@@ -1101,6 +1108,74 @@ mod tests {
             busy.track_wakes(SessionId::new(), std::sync::Arc::new(WakeBook::default)),
             WakeBook::default()
         );
+    }
+
+    /// An adapter whose external cancellation runs until `release` is notified.
+    struct SlowCancel {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl WakeAdapter for SlowCancel {
+        fn channel(&self) -> WakeChannel {
+            WakeChannel::None
+        }
+        async fn check(&self) -> bool {
+            true
+        }
+        async fn turn_state(&self) -> Option<TurnState> {
+            None
+        }
+        async fn poke(&self, _text: &str) -> PokeOutcome {
+            PokeOutcome::Failed("stub".into())
+        }
+        async fn cancel_delivery(&self, _id: &str) -> Result<(), String> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+
+    // A cancel that arrives after its delivery settled has already left the book a switch
+    // carries over when its cleanup starts, so the cleanup holds off the switch until done.
+    #[tokio::test]
+    async fn a_late_cancellations_cleanup_holds_off_a_switch() {
+        let home = std::env::temp_dir().join(format!("axl-wake-cancel-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(home.join(".axl")).unwrap();
+        let env = super::super::project::Env::from_pairs([("HOME", home.to_str().unwrap())]);
+        let bridge = Bridge::new(crate::bridge::Config::resolve("opencode", &home, &env));
+        let session = SessionId::new();
+        let slow = Arc::new(SlowCancel {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let adapter: Arc<dyn WakeAdapter> = slow.clone();
+        let lanes = Lanes::new(&bridge, &adapter, session, &reqwest::Client::new());
+        assert!(lanes.pending.insert("wake-1".into()));
+        lanes.pending.begin("wake-1");
+        assert!(!lanes.pending.finish("wake-1", true));
+
+        lanes.cancel(json!({"session": session, "id": "wake-1"}).to_string());
+        let busy = &bridge.inner.busy;
+        assert!(!busy.idle(), "the cleanup counts as busy from the start");
+        assert!(!busy.begin_switch(), "no switch while it runs");
+        slow.started.notified().await;
+        assert!(
+            busy.wake_books().is_empty(),
+            "the id is no longer in the book"
+        );
+        assert!(!busy.idle());
+        slow.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !busy.idle() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("idle once the cleanup is done");
+        assert!(busy.begin_switch());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

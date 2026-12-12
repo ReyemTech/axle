@@ -808,6 +808,13 @@ impl Busy {
         Some((data, BusyGuard(self.0.clone())))
     }
 
+    /// Counts work that must finish in this process even during a switch (a late wake
+    /// cancellation's external cleanup): it cannot be deferred, so an exec waits for it.
+    pub fn hold(&self) -> BusyGuard {
+        lock(&self.0.state).count += 1;
+        BusyGuard(self.0.clone())
+    }
+
     /// No admitted work is unfinished.
     pub fn idle(&self) -> bool {
         lock(&self.0.state).count == 0
@@ -1059,11 +1066,14 @@ pub async fn watch(bridge: Bridge, shared: Arc<Shared>, w: Watch) {
         shared.pause();
         let busy = &bridge.inner.busy;
         // Idle, then gate new wakes and resets, then wait for the listeners to stop reading
-        // and look once more: nothing can start between the last look and the exec.
+        // and look once more: nothing can start between the last look and the exec. A
+        // listener can still have started a cancellation's cleanup (`Busy::hold`) before
+        // it stopped, so the last look counts that too.
         if !wait_idle(&bridge, &shared, HOLD).await
             || !busy.begin_switch()
             || !wait_readers(busy, READERS_STOP).await
             || !shared.idle()
+            || !busy.idle()
         {
             // Busy: let the held requests and wakes through and look again next poll.
             busy.end_switch();
