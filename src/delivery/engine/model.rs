@@ -382,22 +382,50 @@ impl MainView {
         !self.failing().is_empty()
     }
 
-    /// Main's head has settled green: no counted check failing or still running (and,
-    /// without required checks, a combined status that is passing or absent). A check list
-    /// the forge cut short is green only when the combined status itself is passing: a
-    /// check past the cut could still be failing or running.
+    /// Main's head is green on positive evidence: its combined status settled to success,
+    /// or the protection rule's required checks all reported, read in full, and none of
+    /// them is failing or still running. A head whose CI has not reported (no rollup, no
+    /// checks) or is still running is not green.
     pub fn is_green(&self) -> bool {
-        if !self.checks.complete && self.checks.rollup != CheckRollup::Passing {
-            return false;
+        if self.checks.rollup == CheckRollup::Passing {
+            return true;
         }
-        let settled = self
-            .counted()
-            .all(|c| !matches!(c.state, CheckState::Failing | CheckState::Pending));
-        let any_required = self.checks.items.iter().any(|c| c.required);
-        settled
-            && (any_required
-                || matches!(self.checks.rollup, CheckRollup::Passing | CheckRollup::None))
+        let required: Vec<&Check> = self.checks.items.iter().filter(|c| c.required).collect();
+        self.checks.complete && !required.is_empty() && required.iter().all(|c| settled_ok(c))
     }
+
+    /// Main is fixed for a hold of `held` (the checks that failed on both): green
+    /// (`is_green`), or, read in full and not red, every one of `held` reported on main's
+    /// head and passes there.
+    pub fn is_fixed(&self, held: &[&str]) -> bool {
+        self.is_green()
+            || (self.checks.complete
+                && !self.is_red()
+                && !held.is_empty()
+                && held.iter().all(|h| {
+                    self.checks
+                        .items
+                        .iter()
+                        .any(|c| c.name == *h && c.state == CheckState::Passing)
+                }))
+    }
+
+    /// The state `name` has on main's head, if it reported.
+    pub fn state_of(&self, name: &str) -> Option<CheckState> {
+        self.checks
+            .items
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.state)
+    }
+}
+
+/// A check that finished without failing.
+fn settled_ok(c: &Check) -> bool {
+    matches!(
+        c.state,
+        CheckState::Passing | CheckState::Neutral | CheckState::Skipped
+    )
 }
 
 word_enum!(

@@ -663,9 +663,9 @@ mod main_view_tests {
             main_view(&named(json!({"name": "main", "target": {}}))),
             None
         );
-        // No checks on main's head: a view with no checks, never red.
+        // No checks on main's head yet: neither red nor green (CI has not reported).
         let m = main_view(&named(json!({"name": "main", "target": {"oid": "m"}}))).unwrap();
         assert_eq!(m.checks.rollup, CheckRollup::None);
-        assert!(!m.is_red() && m.is_green());
+        assert!(!m.is_red() && !m.is_green());
     }
 }

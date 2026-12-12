@@ -62,6 +62,7 @@ pub fn decide(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
         && failing.iter().all(|f| red_on_main.contains(&f.as_str()));
     // Matched on every failing check (a PR's own failure past the first few must still
     // wake), but carried and shown as the first `MAX_FAILING_NAMES`, like the CI note.
+    let all_failing = failing.clone();
     let failing: Vec<String> = failing.into_iter().take(MAX_FAILING_NAMES).collect();
     let held = held_on(marks, head);
     if main.is_red() && all_main {
@@ -99,7 +100,22 @@ pub fn decide(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
         return None;
     }
     let held_main = mark_str(m, MAIN_RED).unwrap_or_default();
-    if !main.is_green() {
+    let held_names: Vec<&str> = m
+        .detail
+        .get(FAILING)
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    // A failure the hold does not cover that main clearly does not have (the check passes
+    // on main's head) is the PR's own: it gets the usual note while main's other checks
+    // still run.
+    if all_failing
+        .iter()
+        .any(|f| !held_names.contains(&f.as_str()) && main.state_of(f) == Some(CheckState::Passing))
+    {
+        return None;
+    }
+    if !main.is_fixed(&held_names) {
         return Some(Decision::skip(
             RuleId::CI_NOTE,
             format!(
@@ -338,6 +354,94 @@ mod tests {
         assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
         cut.checks.rollup = CheckRollup::Passing;
         assert!(cut.is_green());
+    }
+
+    #[test]
+    fn a_main_head_without_ci_yet_is_not_fixed() {
+        // Main moved to a commit whose CI has not reported anything: no rollup, no checks.
+        // That is not evidence that main is fixed, so the hold continues.
+        let s = pr(&["test"], None);
+        let marks = [hold_mark(&s, HEAD, "mmmmmmmm1")];
+        let empty = main_at("mmmmmmmm2", CheckRollup::None, vec![]);
+        assert!(!empty.is_green());
+        let d = decide(&pr(&["test"], Some(empty)), &marks).unwrap();
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        assert!(d.reason().contains("waiting for CI on main"), "{d:?}");
+        // Checks that started but have not settled are not evidence either.
+        let running = main_at(
+            "mmmmmmmm2",
+            CheckRollup::Pending,
+            vec![check("build", CheckState::Passing, false)],
+        );
+        let d = decide(&pr(&["test"], Some(running)), &marks).unwrap();
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn main_is_fixed_on_positive_evidence_only() {
+        let s = pr(&["test"], None);
+        let marks = [hold_mark(&s, HEAD, "mmmmmmmm1")];
+        let nudged = |main: MainView| {
+            matches!(
+                decide(&pr(&["test"], Some(main)), &marks),
+                Some(Decision::Act(Action {
+                    kind: ActionKind::NoteMainFixed { .. },
+                    ..
+                }))
+            )
+        };
+        // The combined status settled to success.
+        assert!(nudged(green_main()));
+        // Every required check passes, though an optional one still runs.
+        assert!(nudged(main_at(
+            "mmmmmmmm2",
+            CheckRollup::Pending,
+            vec![
+                check("test", CheckState::Passing, true),
+                check("docs", CheckState::Pending, false),
+            ],
+        )));
+        // No required checks: the check that failed before passes now, the rest still run.
+        assert!(nudged(main_at(
+            "mmmmmmmm2",
+            CheckRollup::Pending,
+            vec![
+                check("test", CheckState::Passing, false),
+                check("docs", CheckState::Pending, false),
+            ],
+        )));
+        // ... but not when that check has not reported on the new head.
+        assert!(!nudged(main_at(
+            "mmmmmmmm2",
+            CheckRollup::Pending,
+            vec![check("docs", CheckState::Pending, false)],
+        )));
+    }
+
+    #[test]
+    fn a_failure_main_passes_gets_through_a_hold() {
+        // `test` is held as main's; a rerun adds `lint`, which main passes while its `test`
+        // is still running: `lint` is the PR's own, so the usual CI note goes out.
+        let s = pr(&["test", "lint"], None);
+        let marks = [hold_mark(&s, HEAD, "mmmmmmmm1")];
+        let pending = main_at(
+            "mmmmmmmm2",
+            CheckRollup::Pending,
+            vec![
+                check("test", CheckState::Pending, false),
+                check("lint", CheckState::Passing, false),
+            ],
+        );
+        let s = pr(&["test", "lint"], Some(pending.clone()));
+        assert_eq!(decide(&s, &marks), None);
+        let d = ci_note(&s, &marks, &ctx(TaskStatus::Claimed));
+        assert!(
+            matches!(&d, Decision::Act(a) if a.kind.word() == "note_ci_failing"),
+            "{d:?}"
+        );
+        // Only shared or still-running failures: held.
+        let s = pr(&["test"], Some(pending));
+        assert!(matches!(decide(&s, &marks), Some(Decision::Skip { .. })));
     }
 
     #[test]
