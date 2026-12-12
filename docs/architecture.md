@@ -345,8 +345,9 @@ the engine owns (`owners.rs`: every built-in rule, and an embedder's rule set to
 `delivery.engine_rules`), each claimed in the `engine_sends` ledger first, through
 `perform.rs` (`DeliveryService` effects, `GithubClient` writes); it writes each decision to
 `engine_actions`, one row per PR, head, rule, task and decision (a repeat only bumps `seen_count`).
-An embedder's rule in shadow is recorded only, with an engine-only row in
-`engine_shadow_diffs`. Before acting, the backfill (`backfill.rs`) reads what a pre-0.2.0
+An embedder's rule in shadow is recorded only (the Engine page's Activity tab shows it as
+**not sent (shadow)**), with an engine-only row in `engine_shadow_diffs` that the UI no
+longer shows. Before acting, the backfill (`backfill.rs`) reads what a pre-0.2.0
 server's poller already did (its review marks, notes, completions and stages) so nothing is
 sent twice across the upgrade. Reviewer specifics (Codex's trigger, receipts and badges) sit
 behind the `ReviewService` trait (`review.rs`).
@@ -367,7 +368,8 @@ facts without forking, through `AppState` (each defaults to the built-in behavio
   and stored as the rule word, and the label shows on the Engine page and the task page.
   `RuleContext::extensions` carries embedder data to rules (`RulePass::with_extensions`).
   An embedder's rule is recorded only until `delivery.engine_rules` sets it to `engine`; its
-  actions show as **engine only** with the reason "no legacy rule".
+  actions show on the Engine page's Activity tab as **not sent (shadow)** (the stored
+  `engine_shadow_diffs` row says **engine only**, "no legacy rule").
 - **Actions.** A rule returns `ActionKind::Custom { kind, payload }`, and
   `AppState::with_action_handlers(ActionHandlers)` registers an `ActionHandler` per kind (a
   built-in kind word is refused). In shadow the executor only records the action

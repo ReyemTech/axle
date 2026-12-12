@@ -765,7 +765,10 @@ pub struct EngineDecisionRow {
     pub rule: String,
     pub decision: String,
     pub reason: String,
+    /// The outcome in words, from mode and outcome together (`pending (retrying)`).
     pub outcome: &'static str,
+    /// The stored outcome word, for the chip's `outcome-{word}` class.
+    pub outcome_word: &'static str,
     pub at: Stamp,
 }
 
@@ -775,7 +778,7 @@ impl EngineDecisionRow {
         rules: &crate::delivery::engine::registry::RuleRegistry,
         a: crate::store::EngineAction,
     ) -> Self {
-        use crate::store::{ActionOutcome, DecisionKind};
+        use crate::store::DecisionKind;
         Self {
             pr: format!("{}#{}", a.key.repo_path, a.key.number),
             rule: rules.label_or_id(&a.rule),
@@ -785,12 +788,8 @@ impl EngineDecisionRow {
                 (DecisionKind::Skip, _) => "Skip".into(),
             },
             reason: a.reason,
-            outcome: match a.outcome {
-                ActionOutcome::Pending => "not sent (shadow)",
-                ActionOutcome::Done => "done",
-                ActionOutcome::Failed => "failed",
-                ActionOutcome::Skipped => "skipped",
-            },
+            outcome: super::engine::outcome_label(a.mode, a.outcome),
+            outcome_word: a.outcome.as_str(),
             at: Stamp::new(now, a.last_seen_at),
         }
     }

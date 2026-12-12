@@ -213,19 +213,19 @@ the answer.
 
 ### The Engine page
 
-**Engine** (`/ui/engine`) is read-only ([Web UI](web-ui.md#engine)). It has three tabs:
+**Engine** (`/ui/engine`) is read-only ([Web UI](web-ui.md#engine)). It has two tabs:
 
 - **Health**: the status line, the work queue, the repositories, failures by class and the
   budget per credential.
 - **Activity**: every rule's decision per PR and head, its reason, outcome (**done**,
-  **failed** with its error class and next attempt, **skipped**), the credential used and
-  how often the same decision was reached. Filter by repository, PR, rule, outcome and
+  **failed** with its error class and next attempt, **skipped**, **pending (retrying)** for an
+  action not sent yet, **not sent (shadow)** for an embedder's rule that only records), the
+  credential used and how often the same decision was reached. Filter by repository, PR, rule, outcome and
   credential. The task page shows the same per PR under "What Axle did and why".
-- **Shadow**: actions of an embedder's rules that only record. Rows a pre-0.2.0 server wrote
-  while comparing the engine with the old poller stay until they are pruned. Each row says
-  when the engine **decided** (its first decision to act on that head, or its newest skip)
-  and when the comparison was last **compared**; a pass writes the comparison again each
-  run, so the second time is always recent.
+
+The Shadow tab is gone (`/ui/engine/shadow` redirects to Activity). An embedder's
+recorded-only rules show on Activity; their comparison rows are still written to
+`engine_shadow_diffs` and pruned with the log.
 
 **Healthy looks like this:** the status line says `running · acts for every delivery rule`,
 the reconcile says `webhooks healthy` (if you set them up), the work queue is short with no
@@ -274,7 +274,7 @@ what keeps an effect from being sent twice.
 ## Upgrade from a poller-era release
 
 A server before 0.2.0 delivered through the old GitHub poller and ran the engine alongside
-it. Before you deploy 0.2.0, check the old server's **Shadow** tab: it should show no
+it. Before you deploy 0.2.0, check the old server's **Shadow** tab (a 0.1.x page, removed since): it should show no
 unexplained difference for any rule ([upgrading](delivery.md#the-delivery-engine)).
 
 On its first start the new server:
@@ -310,7 +310,7 @@ defaults to the built-in behaviour:
 
 - **Rules:** `AppState::with_engine_rules(RuleRegistry)`. Start from
   `RuleRegistry::builtin()` and `register` a `Rule` (`id`, `label`, a pure `decide`). An
-  embedder's rule only records (Shadow tab) until `delivery.engine_rules` sets it to `engine`,
+  embedder's rule only records (shown on the Activity tab as **not sent (shadow)**) until `delivery.engine_rules` sets it to `engine`,
   per project or in your defaults, for example `acme.ping=engine`.
 - **Actions:** a rule returns `ActionKind::Custom { kind, payload }`;
   `AppState::with_action_handlers(ActionHandlers)` registers an `ActionHandler` per kind.

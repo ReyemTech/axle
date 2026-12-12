@@ -1,14 +1,14 @@
 //! The Engine page (`/ui/engine`): whether the delivery engine runs and how it is doing
-//! (Health), what it decided and did (Activity) and, for rules recorded in shadow, how their
-//! decisions compare (Shadow). Read-only. Each tab is one entry of [`ENGINE_TABS`]; the page
-//! reads `state.store`, which is bound to the viewer's scope, and `state.engine`, this
-//! process's runtime for that scope.
+//! (Health) and what it decided and did (Activity), including the rows an embedder's rule
+//! only records. Read-only. Each tab is one entry of [`ENGINE_TABS`]; the page reads
+//! `state.store`, which is bound to the viewer's scope, and `state.engine`, this process's
+//! runtime for that scope. The old Shadow tab's URL redirects to Activity.
 
 use super::components::{Nav, PickerOptions, Shell};
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Query, State};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 use time::OffsetDateTime;
 
@@ -21,15 +21,14 @@ use crate::service::engine_health::{
 };
 use crate::service::settings;
 use crate::store::{
-    ActionOutcome, DecisionKind, ENGINE_ACTIONS_LIMIT, EngineAction, EngineActionFilter, PrKey,
-    ShadowCounts, ShadowDiff, ShadowDiffFilter, ShadowVerdict,
+    ActionMode, ActionOutcome, DecisionKind, ENGINE_ACTIONS_LIMIT, EngineAction,
+    EngineActionFilter, PrKey,
 };
 
 /// The Engine page's tabs: (id, label, href). The first is what `/ui/engine` shows.
 pub(super) const ENGINE_TABS: &[(&str, &str, &str)] = &[
     ("health", "Health", "/ui/engine"),
     ("activity", "Activity", "/ui/engine/activity"),
-    ("shadow", "Shadow", "/ui/engine/shadow"),
 ];
 
 const OUTCOMES: [ActionOutcome; 4] = [
@@ -39,13 +38,6 @@ const OUTCOMES: [ActionOutcome; 4] = [
     ActionOutcome::Skipped,
 ];
 
-const VERDICTS: [ShadowVerdict; 4] = [
-    ShadowVerdict::Match,
-    ShadowVerdict::Mismatch,
-    ShadowVerdict::EngineOnly,
-    ShadowVerdict::OldOnly,
-];
-
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct ActivityQuery {
     repo: Option<String>,
@@ -53,13 +45,6 @@ pub(super) struct ActivityQuery {
     rule: Option<String>,
     outcome: Option<String>,
     credential: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub(super) struct ShadowQuery {
-    verdict: Option<String>,
-    repo: Option<String>,
-    rule: Option<String>,
 }
 
 /// A query value, `None` when absent or blank.
@@ -85,15 +70,6 @@ pub(super) struct ActivityView {
     /// The repository picker's first options (it searches `/ui/options/repos`).
     repos: PickerOptions,
     rows: Vec<EngineAction>,
-    capped: bool,
-}
-
-pub(super) struct ShadowView {
-    verdict: String,
-    repo: String,
-    rule: String,
-    counts: ShadowCounts,
-    rows: Vec<ShadowDiff>,
     capped: bool,
 }
 
@@ -141,9 +117,7 @@ struct EnginePage {
     /// Rule labels by id, for the rows (an id the registry no longer has shows as is).
     labels: std::sync::Arc<crate::delivery::engine::registry::RuleRegistry>,
     outcomes: [ActionOutcome; 4],
-    verdicts: [ShadowVerdict; 4],
     activity: Option<ActivityView>,
-    shadow: Option<ShadowView>,
     /// The Health panel, rendered (`HealthPanel`), and its window for the refresh URL.
     health: Option<(String, &'static str)>,
     owners: Vec<OwnerRow>,
@@ -175,29 +149,17 @@ impl EnginePage {
         }
     }
 
-    /// The outcome in words: a shadow action that was not sent says so.
-    fn outcome(&self, o: &ActionOutcome) -> &'static str {
+    /// A row's outcome in words, from its mode and outcome together (see [`outcome_label`]).
+    fn outcome(&self, a: &EngineAction) -> &'static str {
+        outcome_label(a.mode, a.outcome)
+    }
+
+    /// The outcome filter's label: `pending` covers both a recorded-only row and a live one
+    /// still being retried.
+    fn outcome_option(&self, o: &ActionOutcome) -> &'static str {
         match o {
-            ActionOutcome::Pending => "not sent (shadow)",
-            ActionOutcome::Done => "done",
-            ActionOutcome::Failed => "failed",
-            ActionOutcome::Skipped => "skipped",
-        }
-    }
-
-    fn verdict_label(&self, v: &ShadowVerdict) -> &'static str {
-        match v {
-            ShadowVerdict::Match => "match",
-            ShadowVerdict::EngineOnly => "engine only",
-            ShadowVerdict::OldOnly => "old only",
-            ShadowVerdict::Mismatch => "both acted, differently",
-        }
-    }
-
-    fn decision_word(&self, d: &DecisionKind) -> &'static str {
-        match d {
-            DecisionKind::Action => "Action",
-            DecisionKind::Skip => "Skip",
+            ActionOutcome::Pending => "pending or not sent",
+            other => outcome_label(ActionMode::Live, *other),
         }
     }
 
@@ -206,12 +168,24 @@ impl EnginePage {
     }
 }
 
+/// An engine action's outcome in words. `pending` means two things: a recorded-only
+/// (shadow) row that is never sent, and a live action the executor has not finished yet (the
+/// send claim was busy, deferred or lost), which it retries.
+pub(super) fn outcome_label(mode: ActionMode, outcome: ActionOutcome) -> &'static str {
+    match (mode, outcome) {
+        (ActionMode::Shadow, ActionOutcome::Pending) => "not sent (shadow)",
+        (ActionMode::Live, ActionOutcome::Pending) => "pending (retrying)",
+        (_, ActionOutcome::Done) => "done",
+        (_, ActionOutcome::Failed) => "failed",
+        (_, ActionOutcome::Skipped) => "skipped",
+    }
+}
+
 async fn page(
     state: &AppState,
     session: SessionCtx,
     tab: &'static str,
     activity: Option<ActivityView>,
-    shadow: Option<ShadowView>,
     health: Option<(String, &'static str)>,
 ) -> UiResult<Response> {
     let defaults = settings::effective_or_defaults(&*state.store, None).await;
@@ -238,9 +212,7 @@ async fn page(
             .collect(),
         labels: state.engine_rules.clone(),
         outcomes: OUTCOMES,
-        verdicts: VERDICTS,
         activity,
-        shadow,
         health,
         owners,
         overrides,
@@ -346,39 +318,6 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
     })
 }
 
-async fn shadow_view(state: &AppState, q: &ShadowQuery) -> UiResult<ShadowView> {
-    let verdict = match given(&q.verdict) {
-        Some(v) => Some(v.parse::<ShadowVerdict>().map_err(|_| {
-            UiError::BadRequest("Verdict must be match, mismatch, engine_only or old_only.")
-        })?),
-        None => None,
-    };
-    let rule = given(&q.rule);
-    if rule
-        .as_deref()
-        .is_some_and(|r| state.engine_rules.get(r).is_none())
-    {
-        return Err(UiError::BadRequest("Unknown rule."));
-    }
-    let rows = state
-        .store
-        .list_shadow_diffs(&ShadowDiffFilter {
-            verdict,
-            repo_path: given(&q.repo).map(|r| r.to_ascii_lowercase()),
-            rule: rule.clone(),
-            limit: ENGINE_ACTIONS_LIMIT,
-        })
-        .await?;
-    Ok(ShadowView {
-        verdict: verdict.map(|v| v.as_str().to_string()).unwrap_or_default(),
-        repo: given(&q.repo).unwrap_or_default(),
-        rule: rule.unwrap_or_default(),
-        counts: state.store.shadow_diff_counts().await?,
-        capped: rows.len() as u32 >= ENGINE_ACTIONS_LIMIT,
-        rows,
-    })
-}
-
 /// `/ui/engine` (and `/ui/engine/health`): the Health tab.
 pub(super) async fn engine_page(
     State(state): State<AppState>,
@@ -391,7 +330,6 @@ pub(super) async fn engine_page(
         &state,
         session,
         "health",
-        None,
         None,
         Some((panel, window.as_str())),
     )
@@ -626,14 +564,12 @@ pub(super) async fn activity_page(
     Query(q): Query<ActivityQuery>,
 ) -> UiResult<Response> {
     let view = activity_view(&state, &q).await?;
-    page(&state, session, "activity", Some(view), None, None).await
+    page(&state, session, "activity", Some(view), None).await
 }
 
-pub(super) async fn shadow_page(
-    State(state): State<AppState>,
-    Extension(session): Extension<SessionCtx>,
-    Query(q): Query<ShadowQuery>,
-) -> UiResult<Response> {
-    let view = shadow_view(&state, &q).await?;
-    page(&state, session, "shadow", None, Some(view), None).await
+/// `GET /ui/engine/shadow`: the removed Shadow tab. Its rows (an embedder's recorded-only
+/// rules) show on Activity; its filters (`verdict`, …) have no Activity equivalent, so the
+/// query is dropped.
+pub(super) async fn shadow_redirect() -> Response {
+    Redirect::permanent("/ui/engine/activity").into_response()
 }

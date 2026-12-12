@@ -25,7 +25,7 @@
       <label for="engine-outcome">Outcome</label>
       <select id="engine-outcome" name="outcome">
         <option value="">All outcomes</option>
-        {% for o in outcomes %}<option value="{{ o.as_str() }}"{% if o.as_str() == a.filters.outcome %} selected{% endif %}>{{ self.outcome(o) }}</option>{% endfor %}
+        {% for o in outcomes %}<option value="{{ o.as_str() }}"{% if o.as_str() == a.filters.outcome %} selected{% endif %}>{{ self.outcome_option(o) }}</option>{% endfor %}
       </select>
     </div>
     <div class="field">
@@ -60,7 +60,7 @@
           <td>{{ self.rule_label(row.rule) }}</td>
           <td class="mono">{{ self.decision(row) }}</td>
           <td class="engine-reason">{{ row.reason }}</td>
-          <td>{% call ui::chip("outcome-" ~ row.outcome.as_str(), self.outcome(row.outcome)) %}{% endcall %}</td>
+          <td>{% call ui::chip("outcome-" ~ row.outcome.as_str(), self.outcome(row)) %}{% endcall %}</td>
           <td class="mono">{% if let Some(c) = row.credential %}{{ c }}{% else %}<span class="muted">none</span>{% endif %}</td>
           <td class="num" title="first seen {{ row.first_seen_at }}">{{ row.seen_count }}</td>
         </tr>
