@@ -8,7 +8,7 @@
 {#- A Needs you kind's count on the Needs you page: `#needs-count-<kind>`. On the page (not
     out of band) a hidden input names the kind, so the sink asks for every group the page has. -#}
 {% macro need_kind(kind, n, oob) -%}
-{% if !oob %}<input type="hidden" name="kind" value="{{ kind }}" data-counter-kind>{% endif %}<span id="needs-count-{{ kind }}" class="count"{% if n.to_string() == "0" %} data-empty{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{{ n }}</span>
+{% if !oob %}<input type="hidden" name="kind" value="{{ kind }}" data-counter>{% endif %}<span id="needs-count-{{ kind }}" class="count"{% if n.to_string() == "0" %} data-empty{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{{ n }}</span>
 {%- endmacro %}
 
 {#- The Snoozed or Dismissed list's count (`which`: snoozed, dismissed): `#needs-count-<which>`. -#}
@@ -16,9 +16,10 @@
 <span id="needs-count-{{ which }}" class="count"{% if n.to_string() == "0" %} data-empty{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{{ n }}</span>
 {%- endmacro %}
 
-{#- The Needs you strip's count (the board): `#needs-strip-count`. -#}
+{#- The Needs you strip's count (the board): `#needs-strip-count`. On the page a hidden input
+    tells the sink the strip shows it, so a strip whose push waits on a draft still gets its 0. -#}
 {% macro strip(n, oob) -%}
-<span id="needs-strip-count" class="count"{% if n.to_string() == "0" %} data-empty{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{{ n }}</span>
+{% if !oob %}<input type="hidden" name="strip" value="1" data-counter>{% endif %}<span id="needs-strip-count" class="count"{% if n.to_string() == "0" %} data-empty{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>{{ n }}</span>
 {%- endmacro %}
 
 {#- Home's Needs you count (the decisions in scope): `#home-needs-count`. -#}
@@ -38,5 +39,5 @@
     the page with the scope it was rendered in, so a scope remembered since in another tab does
     not change which cards the counts are of. -#}
 {% macro sink(page) -%}
-<div id="counters" hidden hx-get="/ui/counters?kinds={% if !page.is_empty() %}&amp;page={{ page|urlencode }}{% endif %}" hx-include="[data-counter-kind]" hx-trigger="sse:pulse delay:150ms" hx-swap="none"></div>
+<div id="counters" hidden hx-get="/ui/counters?kinds={% if !page.is_empty() %}&amp;page={{ page|urlencode }}{% endif %}" hx-include="[data-counter]" hx-trigger="sse:pulse delay:150ms" hx-swap="none"></div>
 {%- endmacro %}

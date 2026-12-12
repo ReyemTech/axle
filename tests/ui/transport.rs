@@ -860,13 +860,10 @@ async fn a_group_emptied_elsewhere_gets_its_zero_from_the_sink() {
     // both groups; each names its kind for the sink, which includes them.
     let page = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(
-        page.attrs("#needs-you [data-counter-kind]", "value"),
+        page.attrs("#needs-you [data-counter]", "value"),
         ["blocked", "reply"]
     );
-    assert_eq!(
-        page.attrs("#counters", "hx-include"),
-        ["[data-counter-kind]"]
-    );
+    assert_eq!(page.attrs("#counters", "hx-include"), ["[data-counter]"]);
     // The agent resolves the last card of a kind: the next pulse's counters give it 0.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     app.state

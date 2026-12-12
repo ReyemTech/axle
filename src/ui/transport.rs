@@ -515,6 +515,15 @@ fn rows(snap: &Snapshot) -> Vec<Row<'_>> {
     all
 }
 
+/// What a counters sink's page has (its hidden `data-counter` inputs).
+#[derive(Clone, Copy)]
+struct OnPage<'a> {
+    /// The Needs you kinds whose group the page shows.
+    kinds: &'a [String],
+    /// The board's Needs you strip shows its count.
+    strip: bool,
+}
+
 /// Every live counter, out of band.
 #[derive(Template)]
 #[template(path = "_counters.html")]
@@ -545,7 +554,7 @@ fn counters_html(
     headers: &HeaderMap,
     page_url: Option<&str>,
     change: Change<'_>,
-    page_kinds: Option<&[String]>,
+    on_page: Option<OnPage<'_>>,
 ) -> UiResult<String> {
     let (page, url_project) = current_page(headers, page_url);
     let scope = scope_key(snap, url_project.as_deref(), session.scope);
@@ -618,9 +627,9 @@ fn counters_html(
             // The sink names the groups the page has (`kind`, its hidden inputs): exactly
             // those, so a group whose last card went elsewhere (another tab, an agent) gets
             // its 0, and none is sent without a target.
-            if let Some(on_page) = page_kinds {
+            if let Some(on) = on_page {
                 keys = Vec::new();
-                for k in on_page {
+                for k in on.kinds {
                     let valid = !k.is_empty()
                         && k.len() <= 32
                         && k.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
@@ -640,10 +649,17 @@ fn counters_html(
             out.dismissed = Some(scoped(&after, &|r| r.shows == Shows::Dismissed));
         }
         CounterPage::Board => {
-            // The strip shows its count only while something needs you: as of `base`, or the
-            // card the change hid or removed was in it.
-            let had =
-                shown(&base) > 0 || matches!(change, Change::Hide { .. } | Change::Remove { .. });
+            // The strip shows its count only while something needs you. The sink says whether
+            // the page has it (a push the page deferred for a draft may still show an old
+            // count, which then gets its 0); an action's answer goes by `base`, or the card the
+            // change hid or removed was in it.
+            let had = match on_page {
+                Some(on) => on.strip,
+                None => {
+                    shown(&base) > 0
+                        || matches!(change, Change::Hide { .. } | Change::Remove { .. })
+                }
+            };
             if had {
                 out.strip = Some(shown(&after));
             }
@@ -667,8 +683,9 @@ fn counters_html(
 /// counters sink (`components/counters.html`) asks on each pushed pulse, when the shared
 /// snapshot is current, so this reads nothing from the store.
 ///
-/// The Needs you page's sink sends the kinds whose group it shows (`?kind=plan&kind=…`, from
-/// each group's hidden input), and gets exactly those back, 0 for a kind now gone.
+/// The sink sends the counters its page has, from their hidden inputs: the Needs you page's
+/// kinds (`?kind=plan&kind=…`) and the board strip's count (`strip=1`). It gets exactly those
+/// back, 0 for one now gone.
 pub async fn counters(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::Extension(session): axum::Extension<SessionCtx>,
@@ -679,6 +696,7 @@ pub async fn counters(
     let pairs: Vec<(String, String)> =
         serde_urlencoded::from_str(query.as_deref().unwrap_or_default()).unwrap_or_default();
     let has_kinds = pairs.iter().any(|(k, _)| k == "kinds");
+    let has_strip = pairs.iter().any(|(k, v)| k == "strip" && v == "1");
     let page_url = pairs
         .iter()
         .find_map(|(k, v)| (k == "page").then(|| v.clone()));
@@ -686,15 +704,18 @@ pub async fn counters(
         .into_iter()
         .filter_map(|(k, v)| (k == "kind").then_some(v))
         .collect();
-    // `kinds=` marks a sink that sent its groups, even none.
-    let page_kinds = has_kinds.then_some(kinds.as_slice());
+    // `kinds=` marks a sink that sent what its page has, even nothing.
+    let on_page = has_kinds.then_some(OnPage {
+        kinds: &kinds,
+        strip: has_strip,
+    });
     let body = counters_html(
         &snap,
         &session,
         &headers,
         page_url.as_deref(),
         Change::None,
-        page_kinds,
+        on_page,
     )?;
     Ok((
         [

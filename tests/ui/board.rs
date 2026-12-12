@@ -2143,3 +2143,53 @@ async fn ack_in_place_keeps_unseen_and_the_strip_count_right() {
     assert_eq!(oob(&done, "needs-strip-count").as_deref(), Some("1"));
     assert_eq!(oob(&done, "tab-need-count").as_deref(), Some("1"));
 }
+
+#[tokio::test]
+async fn the_strip_count_goes_to_zero_while_its_push_waits_on_a_draft() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let t = app.task(&a, "Waiting", None).await;
+    app.claim(&a, t.id).await;
+    block(&app, &a, t.id, "which?", WaitingOn::Human, "say").await;
+    let cookie = app.login().await;
+    let mut tab = open_live(&app, &cookie).await;
+    pulse_needing(&mut tab, "1").await;
+    // The board's strip tells the sink it shows a count (a hidden input the sink includes).
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(
+        board.attrs("#needs-you input[name=strip][data-counter]", "value"),
+        ["1"]
+    );
+    assert_eq!(board.attrs("#counters", "hx-include"), ["[data-counter]"]);
+    // With a row's Reply open, app.js defers the strip's push. The agent resolves the last
+    // card: the sink still gets the strip's 0.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    app.state
+        .tasks
+        .cancel(axle::service::tasks::Caller::Agent(&a), t.id)
+        .await
+        .unwrap();
+    pulse_needing(&mut tab, "0").await;
+    let c = hx_from(
+        &app,
+        "GET",
+        "/ui/counters?kinds=&strip=1",
+        &cookie,
+        "/ui/board",
+        None,
+    )
+    .await;
+    assert_eq!(oob(&c, "needs-strip-count").as_deref(), Some("0"));
+    assert_eq!(c.attrs("#needs-strip-count", "data-empty").len(), 1);
+    // A board whose strip shows no count (nothing needed you when it rendered) gets none.
+    let c = hx_from(
+        &app,
+        "GET",
+        "/ui/counters?kinds=",
+        &cookie,
+        "/ui/board",
+        None,
+    )
+    .await;
+    assert!(oob(&c, "needs-strip-count").is_none(), "{}", c.body);
+}
