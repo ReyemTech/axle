@@ -1,0 +1,608 @@
+//! "Main is red": `ci_note`'s hold. When every check failing on a PR's head also fails on
+//! the default branch's head (`PrSnapshot::main`, read in the same query as the PR), the
+//! failure is main's, not the PR's: instead of a CI-failing note and wake, the engine holds
+//! it (`HoldCiMainRed`, which leaves a hold mark on the PR's head). Once main's head is
+//! green again, a PR still failing on the held head gets one "main is fixed" nudge
+//! (`NoteMainFixed`) to update its branch and run CI again.
+//!
+//! Everything here is a pure function of the snapshot and the PR's marks. Main's state is
+//! never carried between reads: a snapshot shows main as it was when the PR was read.
+
+use serde_json::json;
+
+use super::{Action, ActionKind, Decision, MAX_FAILING_NAMES, RuleId, pr_label, short};
+use crate::delivery::engine::model::{CheckRollup, CheckState, PrSnapshot};
+use crate::store::EngineMark;
+
+/// The mark rule a hold is recorded under (the `ci_note` rule's own word).
+pub const MARK_RULE: &str = "ci_note";
+/// The hold mark's detail: the main head that was red, its branch, and the PR's failing
+/// checks then. `{"main_red": sha, "branch": name, "failing": [..]}`.
+pub const MAIN_RED: &str = "main_red";
+pub const BRANCH: &str = "branch";
+pub const FAILING: &str = "failing";
+
+/// The hold mark on `head`, if any: the main head that was red when it was held.
+pub fn held_on<'a>(marks: &'a [EngineMark], head: &str) -> Option<&'a EngineMark> {
+    marks.iter().find(|m| {
+        m.rule == MARK_RULE
+            && m.head_sha.eq_ignore_ascii_case(head)
+            && m.detail.get(MAIN_RED).and_then(|v| v.as_str()).is_some()
+    })
+}
+
+fn mark_str<'a>(m: &'a EngineMark, field: &str) -> Option<&'a str> {
+    m.detail.get(field).and_then(|v| v.as_str())
+}
+
+/// The hold mark's detail for a hold on main head `main_sha` of `branch`.
+pub fn mark_detail(branch: &str, main_sha: &str, failing: &[String]) -> serde_json::Value {
+    json!({ MAIN_RED: main_sha, BRANCH: branch, FAILING: failing })
+}
+
+/// `ci_note`'s decision when main's state changes it; `None`: the plain CI note rule
+/// decides. Only for a PR whose CI is failing on its head.
+pub fn decide(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
+    if s.checks.rollup != CheckRollup::Failing {
+        return None;
+    }
+    let head = &s.change.head_sha;
+    let main = s.main.as_ref()?;
+    let failing: Vec<String> = s
+        .checks
+        .items
+        .iter()
+        .filter(|c| c.state == CheckState::Failing)
+        .map(|c| c.name.clone())
+        .collect();
+    let red_on_main = main.failing();
+    // Every failing check is named, read in full, and failing on main too.
+    let all_main = s.checks.complete
+        && !failing.is_empty()
+        && failing.iter().all(|f| red_on_main.contains(&f.as_str()));
+    // Matched on every failing check (a PR's own failure past the first few must still
+    // wake), but carried and shown as the first `MAX_FAILING_NAMES`, like the CI note.
+    let all_failing = failing.clone();
+    let failing: Vec<String> = failing.into_iter().take(MAX_FAILING_NAMES).collect();
+    let held = held_on(marks, head);
+    if main.is_red() && all_main {
+        let names = failing.join(", ");
+        if let Some(m) = held {
+            return Some(Decision::satisfied(
+                RuleId::CI_NOTE,
+                format!(
+                    "held: main is red ({} at {}); {names} also fails there (held since {} at {})",
+                    main.branch,
+                    short(&main.sha),
+                    mark_str(m, BRANCH).unwrap_or(&main.branch),
+                    short(mark_str(m, MAIN_RED).unwrap_or_default()),
+                ),
+            ));
+        }
+        return Some(Decision::Act(Action {
+            rule: RuleId::CI_NOTE,
+            idempotency_key: format!("ci_note:main_red:{}@{head}:main:{}", pr_label(s), main.sha),
+            reason: format!(
+                "held: main is red ({} at {}); {names} also fails there",
+                main.branch,
+                short(&main.sha)
+            ),
+            kind: ActionKind::HoldCiMainRed {
+                branch: main.branch.clone(),
+                main_sha: main.sha.clone(),
+                failing,
+            },
+        }));
+    }
+    let m = held?;
+    let held_main = mark_str(m, MAIN_RED).unwrap_or_default();
+    let held_names: Vec<&str> = m
+        .detail
+        .get(FAILING)
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    if main.is_red() {
+        // Main is still red, but the PR now fails a check main settled without failing:
+        // its own failure. A check main has not reported, or is still running, is no
+        // evidence either way, so the hold stays.
+        if all_failing.iter().any(|f| main.settled_ok(f)) {
+            return None;
+        }
+        return Some(Decision::satisfied(
+            RuleId::CI_NOTE,
+            format!(
+                "held: main is red ({} at {}); waiting for main's result on the PR's other \
+                 failing checks (held since {} at {})",
+                main.branch,
+                short(&main.sha),
+                mark_str(m, BRANCH).unwrap_or(&main.branch),
+                short(held_main),
+            ),
+        ));
+    }
+    // A failure the hold does not cover that main clearly does not have (the check settled
+    // without failing on main's head) is the PR's own: it gets the usual note while main's
+    // other checks still run.
+    if all_failing
+        .iter()
+        .any(|f| !held_names.contains(&f.as_str()) && main.settled_ok(f))
+    {
+        return None;
+    }
+    if !main.is_fixed(&held_names) {
+        return Some(Decision::skip(
+            RuleId::CI_NOTE,
+            format!(
+                "held: main was red at {}; waiting for CI on {} at {} to pass",
+                short(held_main),
+                main.branch,
+                short(&main.sha)
+            ),
+        ));
+    }
+    Some(Decision::Act(Action {
+        rule: RuleId::CI_NOTE,
+        idempotency_key: format!("ci_note:main_fixed:{}@{head}:main:{held_main}", pr_label(s)),
+        reason: format!(
+            "main is fixed ({} green at {}): the held failure on head {} needs an update and \
+             a CI run",
+            main.branch,
+            short(&main.sha),
+            short(head)
+        ),
+        kind: ActionKind::NoteMainFixed {
+            branch: main.branch.clone(),
+            main_sha: main.sha.clone(),
+            failing,
+        },
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use time::macros::datetime;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::delivery::engine::decide::tests::{NOW, ctx};
+    use crate::delivery::engine::decide::{RuleContext, TaskLink, decide as decide_all};
+    use crate::delivery::engine::model::{Check, Checks, MainView};
+    use crate::delivery::engine::registry::RuleRegistry;
+    use crate::delivery::engine::review::tests::snapshot;
+    use crate::domain::TaskStatus;
+    use crate::store::PrKey;
+
+    const HEAD: &str = "aaaaaaaa1";
+
+    fn check(name: &str, state: CheckState, required: bool) -> Check {
+        Check {
+            name: name.into(),
+            source: None,
+            state,
+            required,
+            url: None,
+        }
+    }
+
+    fn main_at(sha: &str, rollup: CheckRollup, items: Vec<Check>) -> MainView {
+        MainView {
+            branch: "main".into(),
+            sha: sha.into(),
+            checks: Checks {
+                rollup,
+                items,
+                complete: true,
+            },
+        }
+    }
+
+    fn red_main() -> MainView {
+        main_at(
+            "mmmmmmmm1",
+            CheckRollup::Failing,
+            vec![
+                check("test", CheckState::Failing, false),
+                check("lint", CheckState::Passing, false),
+            ],
+        )
+    }
+
+    fn green_main() -> MainView {
+        main_at(
+            "mmmmmmmm2",
+            CheckRollup::Passing,
+            vec![
+                check("test", CheckState::Passing, false),
+                check("lint", CheckState::Passing, false),
+            ],
+        )
+    }
+
+    /// PR #7 at `HEAD`, CI failing on `failing`, with `main`.
+    fn pr(failing: &[&str], main: Option<MainView>) -> PrSnapshot {
+        let mut s = snapshot(HEAD);
+        s.checks.rollup = CheckRollup::Failing;
+        s.checks.items = failing
+            .iter()
+            .map(|n| check(n, CheckState::Failing, false))
+            .chain([check("build", CheckState::Passing, false)])
+            .collect();
+        s.main = main;
+        s
+    }
+
+    fn hold_mark(s: &PrSnapshot, head: &str, main_sha: &str) -> EngineMark {
+        EngineMark {
+            key: s.key(),
+            head_sha: head.into(),
+            rule: MARK_RULE.into(),
+            detail: mark_detail("main", main_sha, &["test".into()]),
+            created_at: datetime!(2026-12-09 11:00 UTC),
+        }
+    }
+
+    fn ci_note(s: &PrSnapshot, marks: &[EngineMark], c: &RuleContext) -> Decision {
+        decide_all(&RuleRegistry::builtin(), s, marks, c, NOW)
+            .into_iter()
+            .find(|d| d.rule() == RuleId::CI_NOTE)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_failure_main_also_has_is_held_not_noted() {
+        let s = pr(&["test"], Some(red_main()));
+        let Some(Decision::Act(a)) = decide(&s, &[]) else {
+            panic!("expected a hold")
+        };
+        assert_eq!(
+            a.kind,
+            ActionKind::HoldCiMainRed {
+                branch: "main".into(),
+                main_sha: "mmmmmmmm1".into(),
+                failing: vec!["test".into()],
+            }
+        );
+        assert!(!a.kind.forge_write() && a.kind.needs_open_pr());
+        assert_eq!(
+            a.idempotency_key,
+            "ci_note:main_red:github.com/acme/web#7@aaaaaaaa1:main:mmmmmmmm1"
+        );
+        assert_eq!(
+            a.reason,
+            "held: main is red (main at mmmmmmm); test also fails there"
+        );
+        // Through the rule: no CI-failing note.
+        let d = ci_note(&s, &[], &ctx(TaskStatus::Claimed));
+        assert!(
+            matches!(&d, Decision::Act(a) if a.kind.word() == "hold_ci_main_red"),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn a_failure_in_a_check_green_on_main_still_wakes() {
+        for failing in [&["lint"][..], &["test", "lint"][..]] {
+            let s = pr(failing, Some(red_main()));
+            assert_eq!(decide(&s, &[]), None, "{failing:?}");
+            let d = ci_note(&s, &[], &ctx(TaskStatus::Claimed));
+            assert!(
+                matches!(&d, Decision::Act(a) if a.kind.word() == "note_ci_failing"),
+                "{failing:?}: {d:?}"
+            );
+        }
+        // A failure with no check names, or a check list cut short, cannot be matched.
+        let mut s = pr(&[], Some(red_main()));
+        s.checks.items.clear();
+        assert_eq!(decide(&s, &[]), None);
+        let mut s = pr(&["test"], Some(red_main()));
+        s.checks.complete = false;
+        assert_eq!(decide(&s, &[]), None);
+    }
+
+    #[test]
+    fn every_failing_check_is_matched_but_only_the_first_few_are_carried() {
+        let names = ["t1", "t2", "t3", "t4", "t5", "t6"];
+        let main = main_at(
+            "mmmmmmmm1",
+            CheckRollup::Failing,
+            names
+                .iter()
+                .map(|n| check(n, CheckState::Failing, false))
+                .collect(),
+        );
+        let Some(Decision::Act(a)) = decide(&pr(&names, Some(main.clone())), &[]) else {
+            panic!("expected a hold")
+        };
+        let ActionKind::HoldCiMainRed { failing, .. } = a.kind else {
+            panic!("{a:?}")
+        };
+        assert_eq!(failing.len(), MAX_FAILING_NAMES);
+        // A sixth failure main does not have is the PR's own: it wakes.
+        let mut seven = names.to_vec();
+        seven.push("own");
+        assert_eq!(decide(&pr(&seven, Some(main)), &[]), None);
+    }
+
+    #[test]
+    fn without_main_or_with_main_green_nothing_is_held() {
+        assert_eq!(decide(&pr(&["test"], None), &[]), None);
+        assert_eq!(decide(&pr(&["test"], Some(green_main())), &[]), None);
+        // Passing CI on the PR: nothing to hold.
+        let mut s = pr(&[], Some(red_main()));
+        s.checks.rollup = CheckRollup::Passing;
+        assert_eq!(decide(&s, &[]), None);
+    }
+
+    #[test]
+    fn only_required_checks_make_main_red_when_some_are_required() {
+        let main = main_at(
+            "mmmmmmmm1",
+            CheckRollup::Failing,
+            vec![
+                check("test", CheckState::Failing, false),
+                check("build", CheckState::Passing, true),
+            ],
+        );
+        assert!(!main.is_red() && main.is_green());
+        assert_eq!(decide(&pr(&["test"], Some(main)), &[]), None);
+        let main = main_at(
+            "mmmmmmmm1",
+            CheckRollup::Failing,
+            vec![check("test", CheckState::Failing, true)],
+        );
+        assert!(main.is_red());
+    }
+
+    #[test]
+    fn a_cut_short_main_check_list_is_not_green_unless_its_rollup_passes() {
+        let s = pr(&["test"], None);
+        let marks = [hold_mark(&s, HEAD, "mmmmmmmm1")];
+        let mut cut = main_at(
+            "mmmmmmmm2",
+            CheckRollup::Failing,
+            vec![check("test", CheckState::Passing, true)],
+        );
+        cut.checks.complete = false;
+        assert!(!cut.is_red() && !cut.is_green());
+        let d = decide(&pr(&["test"], Some(cut.clone())), &marks).unwrap();
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        cut.checks.rollup = CheckRollup::Passing;
+        assert!(cut.is_green());
+    }
+
+    #[test]
+    fn a_main_head_without_ci_yet_is_not_fixed() {
+        // Main moved to a commit whose CI has not reported anything: no rollup, no checks.
+        // That is not evidence that main is fixed, so the hold continues.
+        let s = pr(&["test"], None);
+        let marks = [hold_mark(&s, HEAD, "mmmmmmmm1")];
+        let empty = main_at("mmmmmmmm2", CheckRollup::None, vec![]);
+        assert!(!empty.is_green());
+        let d = decide(&pr(&["test"], Some(empty)), &marks).unwrap();
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        assert!(d.reason().contains("waiting for CI on main"), "{d:?}");
+        // Checks that started but have not settled are not evidence either.
+        let running = main_at(
+            "mmmmmmmm2",
+            CheckRollup::Pending,
+            vec![check("build", CheckState::Passing, false)],
+        );
+        let d = decide(&pr(&["test"], Some(running)), &marks).unwrap();
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn main_is_fixed_on_positive_evidence_only() {
+        let s = pr(&["test"], None);
+        let marks = [hold_mark(&s, HEAD, "mmmmmmmm1")];
+        let nudged = |main: MainView| {
+            matches!(
+                decide(&pr(&["test"], Some(main)), &marks),
+                Some(Decision::Act(Action {
+                    kind: ActionKind::NoteMainFixed { .. },
+                    ..
+                }))
+            )
+        };
+        // The combined status settled to success.
+        assert!(nudged(green_main()));
+        // Every required check passes, though an optional one still runs.
+        assert!(nudged(main_at(
+            "mmmmmmmm2",
+            CheckRollup::Pending,
+            vec![
+                check("test", CheckState::Passing, true),
+                check("docs", CheckState::Pending, false),
+            ],
+        )));
+        // No required checks: the check that failed before passes now, the rest still run.
+        assert!(nudged(main_at(
+            "mmmmmmmm2",
+            CheckRollup::Pending,
+            vec![
+                check("test", CheckState::Passing, false),
+                check("docs", CheckState::Pending, false),
+            ],
+        )));
+        // ... but not when that check has not reported on the new head.
+        assert!(!nudged(main_at(
+            "mmmmmmmm2",
+            CheckRollup::Pending,
+            vec![check("docs", CheckState::Pending, false)],
+        )));
+    }
+
+    #[test]
+    fn a_failure_main_passes_gets_through_a_hold() {
+        // `test` is held as main's; a rerun adds `lint`, which main passes while its `test`
+        // is still running: `lint` is the PR's own, so the usual CI note goes out.
+        let s = pr(&["test", "lint"], None);
+        let marks = [hold_mark(&s, HEAD, "mmmmmmmm1")];
+        let pending = main_at(
+            "mmmmmmmm2",
+            CheckRollup::Pending,
+            vec![
+                check("test", CheckState::Pending, false),
+                check("lint", CheckState::Passing, false),
+            ],
+        );
+        let s = pr(&["test", "lint"], Some(pending.clone()));
+        assert_eq!(decide(&s, &marks), None);
+        let d = ci_note(&s, &marks, &ctx(TaskStatus::Claimed));
+        assert!(
+            matches!(&d, Decision::Act(a) if a.kind.word() == "note_ci_failing"),
+            "{d:?}"
+        );
+        // Only shared or still-running failures: held.
+        let s = pr(&["test"], Some(pending));
+        assert!(matches!(decide(&s, &marks), Some(Decision::Skip { .. })));
+    }
+
+    #[test]
+    fn a_held_head_stays_held_while_main_is_red() {
+        let s = pr(&["test"], Some(red_main()));
+        let marks = [hold_mark(&s, HEAD, "mmmmmmmm0")];
+        let d = decide(&s, &marks).unwrap();
+        assert!(matches!(d, Decision::Satisfied { .. }), "{d:?}");
+        assert!(d.reason().starts_with("held: main is red"), "{d:?}");
+        // Main's CI is running on a new head: still held, waiting.
+        let pending = main_at(
+            "mmmmmmmm2",
+            CheckRollup::Pending,
+            vec![check("test", CheckState::Pending, false)],
+        );
+        let s = pr(&["test"], Some(pending));
+        let d = decide(&s, &marks).unwrap();
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        assert!(d.reason().contains("waiting for CI on main"), "{d:?}");
+        // Main still red, but the PR now fails a check main passes: its own note.
+        let s = pr(&["test", "lint"], Some(red_main()));
+        assert_eq!(decide(&s, &marks), None);
+        // ... but not a check main has not reported or is still running: still held.
+        let s = pr(&["test", "e2e"], Some(red_main()));
+        let d = decide(&s, &marks).unwrap();
+        assert!(matches!(d, Decision::Satisfied { .. }), "{d:?}");
+        assert!(d.reason().starts_with("held: main is red"), "{d:?}");
+        let mut running = red_main();
+        running
+            .checks
+            .items
+            .push(check("e2e", CheckState::Pending, false));
+        let s = pr(&["test", "e2e"], Some(running));
+        assert!(matches!(
+            decide(&s, &marks),
+            Some(Decision::Satisfied { .. })
+        ));
+    }
+
+    #[test]
+    fn main_turning_green_nudges_the_held_head_once_per_red_spell() {
+        let s = pr(&["test"], Some(green_main()));
+        let marks = [hold_mark(&s, HEAD, "mmmmmmmm1")];
+        let Some(Decision::Act(a)) = decide(&s, &marks) else {
+            panic!("expected the nudge")
+        };
+        assert_eq!(
+            a.kind,
+            ActionKind::NoteMainFixed {
+                branch: "main".into(),
+                main_sha: "mmmmmmmm2".into(),
+                failing: vec!["test".into()],
+            }
+        );
+        // Keyed on the held main head, so a later green main head is the same nudge.
+        assert_eq!(
+            a.idempotency_key,
+            "ci_note:main_fixed:github.com/acme/web#7@aaaaaaaa1:main:mmmmmmmm1"
+        );
+        let mut later = green_main();
+        later.sha = "mmmmmmmm3".into();
+        let s2 = pr(&["test"], Some(later));
+        let Some(Decision::Act(b)) = decide(&s2, &marks) else {
+            panic!("expected the nudge")
+        };
+        assert_eq!(a.idempotency_key, b.idempotency_key);
+        // A mark on another head (the PR moved on) does not hold or nudge this one.
+        let other = [hold_mark(&s, "bbbbbbbb2", "mmmmmmmm1")];
+        assert_eq!(decide(&s, &other), None);
+        // Nor does another rule's mark at the head.
+        let mut review = hold_mark(&s, HEAD, "mmmmmmmm1");
+        review.rule = "review_round".into();
+        assert_eq!(decide(&s, &[review]), None);
+    }
+
+    #[test]
+    fn keys_carry_the_task_and_repo_identity() {
+        let s = pr(&["test"], Some(red_main()));
+        let key_for = |task_id: Uuid, s: &PrSnapshot| {
+            let c = RuleContext {
+                task: Some(TaskLink {
+                    task_id,
+                    status: TaskStatus::Claimed,
+                    stage: None,
+                    completed_at: None,
+                }),
+                ..ctx(TaskStatus::Claimed)
+            };
+            match ci_note(s, &[], &c) {
+                Decision::Act(a) => a.idempotency_key,
+                d => panic!("{d:?}"),
+            }
+        };
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        assert_eq!(
+            key_for(a, &s),
+            format!("ci_note:main_red:github.com/acme/web#7@aaaaaaaa1:main:mmmmmmmm1:task:{a}")
+        );
+        assert_ne!(key_for(a, &s), key_for(b, &s));
+        let mut other_repo = s.clone();
+        other_repo.repo.path = "acme/api".into();
+        assert_ne!(key_for(a, &s), key_for(a, &other_repo));
+    }
+
+    #[test]
+    fn one_repos_red_main_never_holds_anothers_pr() {
+        // Two repositories (two projects), the same check name: acme/web's main is red,
+        // acme/api's is green. Each PR is decided on its own snapshot's main only, and a
+        // hold mark is keyed by its PR, so the api PR is noted as usual.
+        let web = pr(&["test"], Some(red_main()));
+        let mut api = pr(&["test"], Some(green_main()));
+        api.repo.path = "acme/api".into();
+        assert!(matches!(decide(&web, &[]), Some(Decision::Act(_))));
+        assert_eq!(decide(&api, &[]), None);
+        let d = ci_note(&api, &[], &ctx(TaskStatus::Claimed));
+        assert!(
+            matches!(&d, Decision::Act(a) if a.kind.word() == "note_ci_failing"),
+            "{d:?}"
+        );
+        // A mark rules read is the decided PR's own (`engine_marks` is per PR key); the
+        // matcher also checks the head, so even a stray one for another PR's head is ignored.
+        let stray = EngineMark {
+            key: PrKey {
+                repo_path: "acme/web".into(),
+                ..api.key()
+            },
+            ..hold_mark(&web, "ffffffff9", "mmmmmmmm1")
+        };
+        assert_eq!(decide(&api, &[stray]), None);
+    }
+
+    #[test]
+    fn main_view_round_trips_and_old_snapshots_decode_without_it() {
+        let s = pr(&["test"], Some(red_main()));
+        let back: PrSnapshot = serde_json::from_value(s.to_json()).unwrap();
+        assert_eq!(back, s);
+        let mut old = s.to_json();
+        old.as_object_mut().unwrap().remove("main");
+        let back: PrSnapshot = serde_json::from_value(old).unwrap();
+        assert_eq!(back.main, None);
+        assert!(
+            !pr(&["test"], None)
+                .to_json()
+                .as_object()
+                .unwrap()
+                .contains_key("main")
+        );
+    }
+}

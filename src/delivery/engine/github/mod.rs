@@ -426,14 +426,19 @@ impl Forge for GithubForge {
                 };
                 from_kept = false;
                 let repo_data = data.repository.ok_or(ObserveError::NotFound)?;
+                let main = repo_data
+                    .default_branch_ref
+                    .as_ref()
+                    .and_then(map::main_view);
                 let default_branch = repo_data.default_branch_ref.map(|b| b.name);
                 let query::PrPage { page_info, nodes } = repo_data.pull_requests;
                 for pr in nodes.into_iter().flatten() {
                     let k = known.get(&pr.number);
-                    snapshots.push(
-                        self.snapshot(&r, repo, pr, default_branch.as_deref(), k)
-                            .await?,
-                    );
+                    let mut snap = self
+                        .snapshot(&r, repo, pr, default_branch.as_deref(), k)
+                        .await?;
+                    snap.main = main.clone();
+                    snapshots.push(snap);
                 }
                 if !page_info.has_next_page {
                     done = None;
@@ -487,13 +492,20 @@ impl Forge for GithubForge {
             )
             .await?;
         let repo_data = data.repository.ok_or(ObserveError::NotFound)?;
+        let main = repo_data
+            .default_branch_ref
+            .as_ref()
+            .and_then(map::main_view);
         let default_branch = repo_data.default_branch_ref.map(|b| b.name);
         match repo_data.pull_request {
             None => Ok(None),
-            Some(pr) => Ok(Some(
-                self.snapshot(&r, repo, pr, default_branch.as_deref(), known)
-                    .await?,
-            )),
+            Some(pr) => {
+                let mut snap = self
+                    .snapshot(&r, repo, pr, default_branch.as_deref(), known)
+                    .await?;
+                snap.main = main;
+                Ok(Some(snap))
+            }
         }
     }
     /// One REST page: `GET /pulls?state=all&sort=updated&direction=desc&per_page=50`.

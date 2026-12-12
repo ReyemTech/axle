@@ -16,6 +16,7 @@ pub mod auto_complete;
 pub mod ci_note;
 pub mod conflict_note;
 pub mod findings_note;
+pub mod main_red;
 pub mod release_stage;
 pub mod review_round;
 pub mod stack_retarget;
@@ -111,6 +112,20 @@ pub enum ActionKind {
         environment: String,
         deployment: String,
     },
+    /// No note and no wake: every check failing on the PR's head also fails on `branch`'s
+    /// head `main_sha` ("main is red"). Leaves a hold mark on the PR's head.
+    HoldCiMainRed {
+        branch: String,
+        main_sha: String,
+        failing: Vec<String>,
+    },
+    /// A note in the task's thread and a wake: a held CI failure's `branch` is green again
+    /// at `main_sha`; update the branch and run CI again.
+    NoteMainFixed {
+        branch: String,
+        main_sha: String,
+        failing: Vec<String>,
+    },
     /// An embedder's action, performed by the `ActionHandler` registered for `kind`.
     Custom {
         kind: String,
@@ -134,6 +149,8 @@ pub const BUILTIN_KINDS: &[&str] = &[
     "advance_merged",
     "advance_released",
     "advance_deployed",
+    "hold_ci_main_red",
+    "note_main_fixed",
 ];
 
 /// Whether `kind` is a built-in action-kind word.
@@ -160,6 +177,8 @@ impl ActionKind {
             Self::AdvanceMerged { .. } => "advance_merged",
             Self::AdvanceReleased { .. } => "advance_released",
             Self::AdvanceDeployed { .. } => "advance_deployed",
+            Self::HoldCiMainRed { .. } => "hold_ci_main_red",
+            Self::NoteMainFixed { .. } => "note_main_fixed",
         }
     }
 
@@ -187,6 +206,8 @@ impl ActionKind {
                 | Self::RetargetPr { .. }
                 | Self::NoteRetargetCommand { .. }
                 | Self::NoteConflict { .. }
+                | Self::HoldCiMainRed { .. }
+                | Self::NoteMainFixed { .. }
         )
     }
 
@@ -226,6 +247,16 @@ impl ActionKind {
                 environment,
                 deployment,
             } => json!({ "environment": environment, "deployment": deployment }),
+            Self::HoldCiMainRed {
+                branch,
+                main_sha,
+                failing,
+            }
+            | Self::NoteMainFixed {
+                branch,
+                main_sha,
+                failing,
+            } => json!({ "branch": branch, "main_sha": main_sha, "failing": failing }),
             Self::Custom { payload, .. } => payload.clone(),
         }
     }

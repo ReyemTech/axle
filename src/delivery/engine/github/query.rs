@@ -48,13 +48,29 @@ macro_rules! fragment {
     };
 }
 
+/// The default branch's head commit, its checks and its protection rule's required checks,
+/// read with every PR query so a snapshot's `main` is as old as the PR it describes.
+macro_rules! main_ref {
+    () => {
+        concat!(
+            "target { ... on Commit { oid statusCheckRollup { state ",
+            "contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ",
+            "... on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } } ",
+            "... on StatusContext { context state targetUrl } } } } } } ",
+            "branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } } "
+        )
+    };
+}
+
 /// Open pull requests of one repository, newest first. The order is by creation, which a
 /// PR's activity does not change, so a cursor kept between reconciles (see
 /// `GithubForge::observe_repo`) still marks the same place in the list.
 pub const OPEN_PRS_QUERY: &str = concat!(
     "query($owner: String!, $name: String!, $first: Int!, $after: String) { ",
     "rateLimit { cost remaining resetAt } ",
-    "repository(owner: $owner, name: $name) { defaultBranchRef { name } ",
+    "repository(owner: $owner, name: $name) { defaultBranchRef { name ",
+    main_ref!(),
+    "} ",
     "pullRequests(states: OPEN, first: $first, after: $after, ",
     "orderBy: {field: CREATED_AT, direction: DESC}) { ",
     "pageInfo { hasNextPage endCursor } nodes { ...Cr } } } } ",
@@ -65,7 +81,9 @@ pub const OPEN_PRS_QUERY: &str = concat!(
 pub const ONE_PR_QUERY: &str = concat!(
     "query($owner: String!, $name: String!, $n: Int!) { ",
     "rateLimit { cost remaining resetAt } ",
-    "repository(owner: $owner, name: $name) { defaultBranchRef { name } ",
+    "repository(owner: $owner, name: $name) { defaultBranchRef { name ",
+    main_ref!(),
+    "} ",
     "pullRequest(number: $n) { ...Cr } } } ",
     fragment!()
 );
@@ -142,6 +160,20 @@ pub(crate) struct OneRepo {
 #[derive(Debug, Deserialize)]
 pub(crate) struct Named {
     pub name: String,
+    /// The default branch's head commit (`main_ref!`); absent on other refs.
+    #[serde(default)]
+    pub target: Option<GqlMainCommit>,
+    #[serde(default, rename = "branchProtectionRule")]
+    pub branch_protection_rule: Option<GqlProtection>,
+}
+
+/// The default branch's head commit with its checks.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlMainCommit {
+    #[serde(default)]
+    pub oid: String,
+    pub status_check_rollup: Option<GqlRollup>,
 }
 
 /// A GraphQL connection: GitHub's own count and the nodes it returned (a node can be null).
@@ -428,6 +460,18 @@ mod tests {
             THREADS_QUERY.contains("reviewThreads(first: 50, after: $after) { totalCount pageInfo")
         );
         assert!(THREADS_QUERY.contains("rateLimit { cost remaining resetAt }"));
+    }
+
+    #[test]
+    fn queries_read_the_default_branch_head_and_its_checks() {
+        for q in [OPEN_PRS_QUERY, ONE_PR_QUERY] {
+            assert!(q.contains(
+                "defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { state "
+            ));
+            assert!(q.contains(
+                "branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } } } "
+            ));
+        }
     }
 
     /// Every `{` the queries open is closed.

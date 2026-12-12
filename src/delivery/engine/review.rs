@@ -342,6 +342,7 @@ pub(crate) mod tests {
             landing: None,
             extra: Default::default(),
             extra_errors: Default::default(),
+            main: None,
         }
     }
 
