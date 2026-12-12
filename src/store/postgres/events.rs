@@ -92,7 +92,11 @@ impl PostgresStore {
         })
     }
 
-    pub(super) async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
+    pub(super) async fn relay_outbox_since(
+        &self,
+        after: i64,
+        limit: u32,
+    ) -> StoreResult<Vec<OutboxRow>> {
         let rows = sqlx::query(
             "SELECT seq, kind, payload FROM outbox
               WHERE scope_id = axl_current_scope() AND seq > $1

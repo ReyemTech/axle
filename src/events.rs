@@ -539,7 +539,7 @@ async fn poll_outbox(
 ) -> StoreResult<()> {
     let high = cursor.unwrap_or(0);
     let after = high.saturating_sub(RELAY_LOOKBACK);
-    for row in store.outbox_since(after, RELAY_BATCH).await? {
+    for row in store.relay_outbox_since(after, RELAY_BATCH).await? {
         *cursor = Some(cursor.unwrap_or(0).max(row.seq));
         if !seen.insert(row.seq) {
             continue;

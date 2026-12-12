@@ -85,7 +85,11 @@ impl SqliteStore {
         })
     }
 
-    pub(super) async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
+    pub(super) async fn relay_outbox_since(
+        &self,
+        after: i64,
+        limit: u32,
+    ) -> StoreResult<Vec<OutboxRow>> {
         let in_scope = self.db.scope();
         let rows = sqlx::query(
             "SELECT seq, kind, payload FROM outbox

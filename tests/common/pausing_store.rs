@@ -296,8 +296,8 @@ impl Store for PausingStore {
         self.inner.outbox_start_cursor(lookback).await
     }
 
-    async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
-        self.inner.outbox_since(after, limit).await
+    async fn relay_outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
+        self.inner.relay_outbox_since(after, limit).await
     }
 
     async fn outbox_listener(&self) -> StoreResult<Option<sqlx::postgres::PgListener>> {

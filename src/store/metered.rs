@@ -361,9 +361,12 @@ impl Store for MeteredStore {
         .await
     }
 
-    async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
-        self.timed("outbox_since", self.inner.outbox_since(after, limit))
-            .await
+    async fn relay_outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
+        self.timed(
+            "relay_outbox_since",
+            self.inner.relay_outbox_since(after, limit),
+        )
+        .await
     }
 
     async fn outbox_listener(&self) -> StoreResult<Option<sqlx::postgres::PgListener>> {

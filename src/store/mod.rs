@@ -278,7 +278,7 @@ pub trait Store: Send + Sync {
     /// A consistent startup watermark and the recent committed sequences at that snapshot.
     async fn outbox_start_cursor(&self, lookback: i64) -> StoreResult<OutboxCursor>;
     /// This scope's outbox rows with `seq > after`, ascending and capped by `limit`.
-    async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>>;
+    async fn relay_outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>>;
     /// A listener subscribed to this store's scoped event channel on PostgreSQL. SQLite has
     /// no cross-process notification listener and returns `None`.
     async fn outbox_listener(&self) -> StoreResult<Option<sqlx::postgres::PgListener>>;

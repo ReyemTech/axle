@@ -289,8 +289,8 @@ impl Store for PostgresStore {
         PostgresStore::outbox_start_cursor(self, lookback).await
     }
 
-    async fn outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
-        PostgresStore::outbox_since(self, after, limit).await
+    async fn relay_outbox_since(&self, after: i64, limit: u32) -> StoreResult<Vec<OutboxRow>> {
+        PostgresStore::relay_outbox_since(self, after, limit).await
     }
 
     async fn outbox_listener(&self) -> StoreResult<Option<sqlx::postgres::PgListener>> {
