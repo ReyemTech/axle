@@ -477,7 +477,7 @@ impl ForgeCredentialService {
                 Err(e) => eprintln!("axl: GitHub App: sync: {}: {e}", error_class(&e)),
             }
             if let Err(e) = projects.reconcile_all().await {
-                eprintln!("axl: GitHub App: repositories: {}: {e}", error_class(&e));
+                eprintln!("axl: GitHub App: repositories: {}", error_class(&e));
             }
         }
     }

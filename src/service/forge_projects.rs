@@ -122,11 +122,12 @@ impl ForgeProjectService {
         let accounts = self.store.list_forge_accounts(FORGE, &host).await?;
         let mut failed = 0;
         for a in &accounts {
+            // Only the error's class word is logged: no account login, installation id or
+            // error text (which can name them) reaches the log.
             if let Err(e) = self.reconcile_account(a).await {
                 failed += 1;
                 eprintln!(
-                    "axl: GitHub App: repositories of {}: {}: {e}",
-                    a.account_login,
+                    "axl: GitHub App: an installation's repositories: {}",
                     crate::service::forge_credentials::error_class(&e)
                 );
             }

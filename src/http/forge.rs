@@ -410,7 +410,7 @@ fn reconcile_repos(t: &AppState, installation: Option<String>) {
         .await
         {
             Ok(Ok(_)) => {}
-            Ok(Err(e)) => eprintln!("axl: GitHub App: repositories: {}: {e}", error_class(&e)),
+            Ok(Err(e)) => eprintln!("axl: GitHub App: repositories: {}", error_class(&e)),
             Err(_) => eprintln!("axl: GitHub App: repositories: timed out; retrying hourly"),
         }
     });

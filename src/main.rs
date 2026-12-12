@@ -1147,7 +1147,7 @@ async fn start_github_credentials(state: &AppState) {
     tokio::spawn(async move {
         if let Err(e) = projects.reconcile_all().await {
             eprintln!(
-                "axl: GitHub App: repositories: {}: {e}",
+                "axl: GitHub App: repositories: {}",
                 axle::service::forge_credentials::error_class(&e)
             );
         }
