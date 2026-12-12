@@ -740,6 +740,55 @@ async fn the_counters_follow_the_page_and_its_scope() {
     let c = counters_from(&app, &cookie, "/ui/settings").await;
     assert!(oob(&c, "tab-need-count").is_some(), "{}", c.body);
     assert!(!c.body.contains("needs-count-"), "{}", c.body);
+
+    // The page names the scope it was rendered in, to the sink and in its forms' `back`; the
+    // counts follow it, not `HX-Current-URL` nor a scope remembered since.
+    let page = app
+        .get(&format!("/ui/needs?project={pid}"), Some(&cookie))
+        .await;
+    let sink = page.attrs("#counters", "hx-get").remove(0);
+    assert!(sink.contains("&page=/ui/needs%3Fproject%3D"), "{sink}");
+    let c = hx_from(
+        &app,
+        "GET",
+        &format!("{sink}&kind=blocked"),
+        &cookie,
+        "/ui/needs",
+        None,
+    )
+    .await;
+    assert_eq!(oob(&c, "needs-count-blocked").as_deref(), Some("1"));
+    let mut tab = open_live(&app, &cookie).await;
+    pulse_needing(&mut tab, "3").await;
+    let menu = ".need-card[data-need=\"blocked\"] .need-snooze-menu";
+    let back = input_value(&page, &format!("{menu} input[name=back]"));
+    assert!(back.starts_with("/ui/needs?project="), "{back}");
+    let body = form(
+        &csrf_of(&page),
+        &[
+            (
+                "key",
+                &input_value(&page, &format!("{menu} input[name=key]")),
+            ),
+            (
+                "fingerprint",
+                &input_value(&page, &format!("{menu} input[name=fingerprint]")),
+            ),
+            ("for", "dismiss"),
+            ("back", &back),
+        ],
+    );
+    let done = hx_from(
+        &app,
+        "POST",
+        "/ui/needs/hide",
+        &cookie,
+        "/ui/needs",
+        Some(body),
+    )
+    .await;
+    assert_eq!(oob(&done, "needs-count-blocked").as_deref(), Some("0"));
+    assert_eq!(oob(&done, "tab-need-count").as_deref(), Some("2"));
 }
 
 #[tokio::test]

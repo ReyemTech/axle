@@ -34,7 +34,9 @@
 {#- The counters sink: on each pushed pulse it fetches every counter on this page, out of band.
     It sits in the page's main area, outside any data-keep-drafts region, so a draft never holds
     it back. It sends the Needs you groups the page has (their hidden `kind` inputs), so a group
-    emptied elsewhere gets its 0 and no count is sent without a target. -#}
-{% macro sink() -%}
-<div id="counters" hidden hx-get="/ui/counters?kinds=" hx-include="[data-counter-kind]" hx-trigger="sse:pulse delay:150ms" hx-swap="none"></div>
+    emptied elsewhere gets its 0 and no count is sent without a target. `page` (may be blank) is
+    the page with the scope it was rendered in, so a scope remembered since in another tab does
+    not change which cards the counts are of. -#}
+{% macro sink(page) -%}
+<div id="counters" hidden hx-get="/ui/counters?kinds={% if !page.is_empty() %}&amp;page={{ page|urlencode }}{% endif %}" hx-include="[data-counter-kind]" hx-trigger="sse:pulse delay:150ms" hx-swap="none"></div>
 {%- endmacro %}

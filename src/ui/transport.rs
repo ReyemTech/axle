@@ -405,11 +405,17 @@ enum CounterPage {
     Other,
 }
 
-fn current_page(headers: &HeaderMap) -> (CounterPage, Option<String>) {
-    let url = headers
-        .get("hx-current-url")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
+/// The page the counters are for: `page` when the request names it (the sink's `page=`, an
+/// action's `back`: a UI path that carries the scope the page was rendered in, which the
+/// remembered scope may no longer be), else htmx's `HX-Current-URL`.
+fn current_page(headers: &HeaderMap, page: Option<&str>) -> (CounterPage, Option<String>) {
+    let url = match page.filter(|p| p.starts_with("/ui")) {
+        Some(p) => p,
+        None => headers
+            .get("hx-current-url")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+    };
     let path = url
         .split_once("://")
         .map_or(url, |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
@@ -532,11 +538,12 @@ fn counters_html(
     snap: &Snapshot,
     session: &SessionCtx,
     headers: &HeaderMap,
+    page_url: Option<&str>,
     change: Change<'_>,
     unread: Option<u32>,
     page_kinds: Option<&[String]>,
 ) -> UiResult<String> {
-    let (page, url_project) = current_page(headers);
+    let (page, url_project) = current_page(headers, page_url);
     let scope = scope_key(snap, url_project.as_deref(), session.scope);
     let base = rows(snap);
     let mut after = base.clone();
@@ -662,13 +669,24 @@ pub async fn counters(
     let pairs: Vec<(String, String)> =
         serde_urlencoded::from_str(query.as_deref().unwrap_or_default()).unwrap_or_default();
     let has_kinds = pairs.iter().any(|(k, _)| k == "kinds");
+    let page_url = pairs
+        .iter()
+        .find_map(|(k, v)| (k == "page").then(|| v.clone()));
     let kinds: Vec<String> = pairs
         .into_iter()
         .filter_map(|(k, v)| (k == "kind").then_some(v))
         .collect();
     // `kinds=` marks a sink that sent its groups, even none.
     let page_kinds = has_kinds.then_some(kinds.as_slice());
-    let body = counters_html(&snap, &session, &headers, Change::None, None, page_kinds)?;
+    let body = counters_html(
+        &snap,
+        &session,
+        &headers,
+        page_url.as_deref(),
+        Change::None,
+        None,
+        page_kinds,
+    )?;
     Ok((
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -679,8 +697,9 @@ pub async fn counters(
         .into_response())
 }
 
-/// An item action's answer with every live counter of its page, out of band, after
-/// `change` (see [`answer_item`] for the rest): `extra` first (the item's other parts). The
+/// An item action's answer with every live counter of its page (`back`, the form's page with
+/// its scope, else `HX-Current-URL`), out of band, after `change` (see [`answer_item`] for
+/// the rest): `extra` first (the item's other parts). The
 /// counts come from the shared snapshot (no store read); the push that follows
 /// `PulseHub::invalidate` or the action's event corrects anything else that changed. With no
 /// tab open there is no snapshot kept current, and only `extra` is sent rather than old
@@ -689,6 +708,7 @@ pub async fn answer_item_with_counters(
     state: &AppState,
     session: &SessionCtx,
     headers: &HeaderMap,
+    back: &str,
     done: UiResult<Response>,
     change: Change<'_>,
     unread: Option<u32>,
@@ -700,7 +720,9 @@ pub async fn answer_item_with_counters(
         let latest = (hub.tx.receiver_count() > 0)
             .then(|| hub.latest.lock().ok().and_then(|l| l.clone()))
             .flatten();
-        match latest.map(|snap| counters_html(&snap, session, headers, change, unread, None)) {
+        let counted = latest
+            .map(|snap| counters_html(&snap, session, headers, Some(back), change, unread, None));
+        match counted {
             Some(Ok(c)) => format!("{extra}{c}"),
             Some(Err(e)) => {
                 eprintln!("axl: ui counters failed: {e}");

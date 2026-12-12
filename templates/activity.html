@@ -8,7 +8,7 @@
 {% call layout::page_head("Activity") %}
   <p class="muted">What happened: messages, and tasks that finished. Scope: <strong data-activity-scope>{{ scope_name }}</strong>.</p>
 {% endcall %}
-{% call counters::sink() %}{% endcall %}
+{% call counters::sink("") %}{% endcall %}
 <div class="activity-bar">
   <nav class="segmented" aria-label="Activity views" data-component="activity-tabs">
     {% for t in tabs %}<a href="{{ t.href }}"{% if t.current %} aria-current="page"{% endif %}>{{ t.label }}{% if let Some(n) = t.unread %} {% call counters::activity_unread(n, false) %}{% endcall %}{% endif %}</a>

@@ -7,7 +7,7 @@
 {#- The included partials read the token as `csrf`, as their fragment structs do. -#}
 {% let csrf = shell.csrf %}
 <h1 class="page-title board-title">Board</h1>
-{% call counters::sink() %}{% endcall %}
+{% call counters::sink("") %}{% endcall %}
 {% if let Some(strip) = strip %}{{ strip|safe }}{% else %}{% include "_needs_lazy.html" %}{% endif %}
 <div class="board-bar filter-bar" data-component="filter-bar">
   <nav class="priority-filter" aria-label="Priority filter">
