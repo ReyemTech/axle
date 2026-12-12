@@ -960,8 +960,8 @@ PR row again: if either shows the PR merged or closed, it records a skip ("not s
 is merged now") and sends nothing. Completing the task on merge and the Merged, Released and
 Deployed stages still act on a merged PR.
 
-**Upgrading from a server with the old GitHub poller (before 0.1.16).** Merge the release only
-after the deployed 0.1.15 server's **Shadow** tab shows no unexplained difference for any
+**Upgrading from a server with the old GitHub poller (before 0.1.17).** Merge the release only
+after the deployed 0.1.16 server's **Shadow** tab shows no unexplained difference for any
 rule. At its first start the new server backfills what the old poller did (its review marks,
 and every note, request, completion or stage it made for the same decision), so it never asks
 for a review or posts a note again. `AXL_ENGINE_SHADOW`, `AXL_ENGINE_RULES_FORCE_POLLER` and

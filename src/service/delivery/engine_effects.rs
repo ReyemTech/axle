@@ -1,7 +1,7 @@
 //! What the delivery engine does when it acts for a rule: review requests and the cap note,
 //! completions, reopen, stage moves through guarded writes, releases and deployments through
 //! the signal service, the retarget and its note, and the CI, findings and conflict notes
-//! (under the subjects the old GitHub poller used, so a pre-0.1.16 note is recognised).
+//! (under the subjects the old GitHub poller used, so a pre-0.1.17 note is recognised).
 //!
 //! Every effect is safe to run again after a crash between the effect and the engine's
 //! record of it: notes are checked against the thread since the lost attempt's claim
