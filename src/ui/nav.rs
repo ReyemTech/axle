@@ -113,7 +113,39 @@ const CURSOR_PARAMS: [&str; 2] = ["after", "before"];
 /// (dropped for All projects) and its pagination cursor dropped; a URL without one is
 /// returned as is.
 fn with_project(target: &str, chosen: Option<ProjectId>) -> String {
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (without_fragment, fragment) = target
+        .split_once('#')
+        .map_or((target, None), |(url, fragment)| (url, Some(fragment)));
+    let (path, query) = without_fragment
+        .split_once('?')
+        .unwrap_or((without_fragment, ""));
+
+    // Settings uses an explicit `scope` query parameter to override the remembered
+    // top-bar scope. Keep that parameter aligned with the newly chosen scope so the
+    // page and its forms follow the switch. Preserve the current row anchor and any
+    // other query parameters (for example, the Settings search).
+    if path == "/ui/settings"
+        && query
+            .split('&')
+            .any(|kv| kv.split('=').next() == Some("scope"))
+    {
+        let mut kept: Vec<String> = query
+            .split('&')
+            .filter(|kv| !kv.is_empty() && kv.split('=').next() != Some("scope"))
+            .map(str::to_string)
+            .collect();
+        kept.push(format!(
+            "scope={}",
+            chosen.map_or_else(|| "user".to_string(), |id| id.to_string())
+        ));
+        let mut updated = format!("{path}?{}", kept.join("&"));
+        if let Some(fragment) = fragment {
+            updated.push('#');
+            updated.push_str(fragment);
+        }
+        return updated;
+    }
+
     if !query
         .split('&')
         .any(|kv| kv.split('=').next() == Some("project"))
