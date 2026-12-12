@@ -762,12 +762,14 @@ struct BusyState {
     replayed: HashSet<SessionId>,
     /// Wake and reset ids taken off a stream recently, newest last.
     seen: VecDeque<(SystemTime, String)>,
+    /// The ids in `seen`, to look them up.
+    seen_set: HashSet<String>,
 }
 
-/// How long a seen wake or reset id is remembered: well past any replay's slack.
-const SEEN_KEEP: Duration = Duration::from_secs(120);
-/// At most this many seen ids are remembered.
-const SEEN_MAX: usize = 1024;
+/// How long a seen wake or reset id is remembered: as long as any replay can reach back
+/// (the server replays at most 10 minutes), plus a minute. Ids are dropped by age only,
+/// never to make room, so an id a replay can still send is always recognised.
+const SEEN_KEEP: Duration = Duration::from_secs(11 * 60);
 /// Added to a replay window, for the time between a listener stopping and the server
 /// reading the request (and clock reads on either side).
 const REPLAY_SLACK: Duration = Duration::from_secs(2);
@@ -854,14 +856,14 @@ impl Busy {
     pub fn saw(&self, id: &str) -> bool {
         let mut state = lock(&self.0.state);
         let now = SystemTime::now();
-        while state.seen.len() >= SEEN_MAX
-            || state.seen.front().is_some_and(|(at, _)| {
-                now.duration_since(*at).unwrap_or(Duration::ZERO) > SEEN_KEEP
-            })
+        while let Some((at, _)) = state.seen.front()
+            && now.duration_since(*at).unwrap_or(Duration::ZERO) > SEEN_KEEP
         {
-            state.seen.pop_front();
+            if let Some((_, old)) = state.seen.pop_front() {
+                state.seen_set.remove(&old);
+            }
         }
-        if state.seen.iter().any(|(_, seen)| seen == id) {
+        if !state.seen_set.insert(id.to_string()) {
             return false;
         }
         state.seen.push_back((now, id.to_string()));
@@ -882,7 +884,11 @@ impl Busy {
         state.replay_from = stopped_ms.map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
         state.replayed.clear();
         let now = SystemTime::now();
-        state.seen.extend(seen.iter().map(|id| (now, id.clone())));
+        for id in seen {
+            if state.seen_set.insert(id.clone()) {
+                state.seen.push_back((now, id.clone()));
+            }
+        }
     }
 
     /// Ends a switch that did not happen: listeners read again and take the deferred work.
@@ -1516,6 +1522,13 @@ mod tests {
         assert!((7000..9000).contains(&ms), "{ms}");
         assert!(!next.saw("wake-1"), "taken by the old process: not again");
         assert!(next.saw("wake-2"), "published in the gap: delivered");
+
+        // However many arrive, none still in reach of a replay is forgotten.
+        for i in 0..5000 {
+            assert!(next.saw(&format!("many-{i}")));
+        }
+        assert!(!next.saw("wake-1"));
+        assert!(!next.saw("many-0"));
     }
 
     #[tokio::test]

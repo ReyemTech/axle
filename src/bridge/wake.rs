@@ -438,6 +438,9 @@ async fn wake_round(
             for (event, data) in parser.push(&chunk) {
                 // The whole replay arrived: a stream that drops from now on does not ask
                 // for it again. One that drops before does, and skips what it already took.
+                // Every event before the marker has been handed over by now (to a lane, a
+                // reset worker or the deferred list, which all outlive this stream), since
+                // events are taken one by one, in order, with no await in between.
                 if event == REPLAY_DONE {
                     busy.replayed(session);
                     continue;
