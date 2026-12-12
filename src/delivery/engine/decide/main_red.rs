@@ -204,16 +204,16 @@ pub fn decide_at(
     }
     // A stopped same-head hold never re-enters the initial-hold path. Main-fixed already
     // sent its one nudge; other stop reasons fall through to the ordinary CI note.
-    if held.is_none() {
-        if let Some(mark) = stopped_on(marks, head) {
-            if mark_str(mark, STOP_REASON) == Some(MAIN_FIXED) {
-                return Some(Decision::satisfied(
-                    RuleId::CI_NOTE,
-                    "held CI failure was already reported as fixed on main",
-                ));
-            }
-            return None;
+    if held.is_none()
+        && let Some(mark) = stopped_on(marks, head)
+    {
+        if mark_str(mark, STOP_REASON) == Some(MAIN_FIXED) {
+            return Some(Decision::satisfied(
+                RuleId::CI_NOTE,
+                "held CI failure was already reported as fixed on main",
+            ));
         }
+        return None;
     }
     let main = s.main.as_ref()?;
     let failing: Vec<String> = s
