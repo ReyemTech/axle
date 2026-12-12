@@ -187,7 +187,14 @@ impl ServicePerformer {
         }
         Ok(Some(match &action.kind {
             ActionKind::NoteCiFailing { failing } => {
-                d.engine_ci_note(task, pr, failing, since).await?
+                let effect = d.engine_ci_note(task, pr, failing, since).await?;
+                d.engine_stop_main_red(
+                    t.key,
+                    head,
+                    crate::delivery::engine::decide::main_red::FAILURE_DIVERGED,
+                )
+                .await?;
+                effect
             }
             ActionKind::NoteFindings { .. } => {
                 let items: Vec<Feedback> = findings_note::items(t.snapshot)

@@ -199,13 +199,19 @@ impl DeliveryService {
         if mark.detail.get(main_red::ACTIVE).and_then(|v| v.as_bool()) == Some(false) {
             return Ok(Effect::Already("main-red hold is already stopped".into()));
         }
-        let detail = main_red::stopped_detail(mark.detail, reason, self.clock.now());
+        let now = self.clock.now();
+        let reason = if now - mark.created_at >= main_red::MAX_HOLD {
+            main_red::HOLD_EXPIRED
+        } else {
+            reason
+        };
+        let detail = main_red::stopped_detail(mark.detail, reason, now);
         let write = crate::store::EngineMarkWrite {
             key,
             head_sha: head,
             rule: main_red::MARK_RULE,
             detail: &detail,
-            now: self.clock.now(),
+            now,
         };
         if self.store.update_engine_mark(&write).await? {
             Ok(Effect::Done(format!("main-red hold stopped ({reason})")))

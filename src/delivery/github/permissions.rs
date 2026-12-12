@@ -41,6 +41,7 @@ pub const READ_PERMISSIONS: &[(&str, &str)] = &[
     ("statuses", "read"),
     ("contents", "read"),
     ("deployments", "read"),
+    ("rulesets", "read"),
 ];
 
 /// What a merge token needs on each repository (`docs/delivery.md`, "The merge token");
@@ -61,6 +62,7 @@ pub const APP_PERMISSIONS: &[(&str, &str)] = &[
     ("deployments", "read"),
     // The `merge_group` event needs it ("Merge queues" repository permission).
     ("merge_queues", "read"),
+    ("rulesets", "read"),
 ];
 
 /// Workflows: write, only when the operator opts in (PRs that change workflow files).

@@ -46,6 +46,15 @@ pub fn held_on<'a>(marks: &'a [EngineMark], head: &str) -> Option<&'a EngineMark
     })
 }
 
+fn stopped_on<'a>(marks: &'a [EngineMark], head: &str) -> Option<&'a EngineMark> {
+    marks.iter().find(|m| {
+        m.rule == MARK_RULE
+            && m.head_sha.eq_ignore_ascii_case(head)
+            && m.detail.get(MAIN_RED).and_then(|v| v.as_str()).is_some()
+            && m.detail.get(ACTIVE).and_then(|v| v.as_bool()) == Some(false)
+    })
+}
+
 fn mark_str<'a>(m: &'a EngineMark, field: &str) -> Option<&'a str> {
     m.detail.get(field).and_then(|v| v.as_str())
 }
@@ -173,13 +182,23 @@ pub fn decide_at(
     }
     let held = held_on(marks, head);
     // A hold is a short grace period for a transient main failure, not a permanent way to
-    // suppress CI escalation. Persist its stop before normal CI escalation resumes.
-    if let Some(mark) = held.filter(|mark| now - mark.created_at >= MAX_HOLD) {
-        return Some(stop_hold(
-            s,
-            mark_str(mark, MAIN_RED).unwrap_or_default(),
-            HOLD_EXPIRED,
-        ));
+    // suppress CI escalation. Falling through lets the ordinary CI-note effect stop the
+    // expired mark and post its note in the same pass.
+    if held.is_some_and(|mark| now - mark.created_at >= MAX_HOLD) {
+        return None;
+    }
+    // A stopped same-head hold never re-enters the initial-hold path. Main-fixed already
+    // sent its one nudge; other stop reasons fall through to the ordinary CI note.
+    if held.is_none() {
+        if let Some(mark) = stopped_on(marks, head) {
+            if mark_str(mark, STOP_REASON) == Some(MAIN_FIXED) {
+                return Some(Decision::satisfied(
+                    RuleId::CI_NOTE,
+                    "held CI failure was already reported as fixed on main",
+                ));
+            }
+            return None;
+        }
     }
     let main = s.main.as_ref()?;
     let failing: Vec<String> = s
@@ -239,11 +258,7 @@ pub fn decide_at(
         // its own failure. A check main has not reported, or is still running, is no
         // evidence either way, so the hold stays.
         if all_failing.iter().any(|f| main.settled_ok(f)) {
-            return Some(stop_hold(
-                s,
-                mark_str(m, MAIN_RED).unwrap_or_default(),
-                FAILURE_DIVERGED,
-            ));
+            return None;
         }
         if let Some(d) = extend_hold(s, m, &all_failing, &red_on_main) {
             return Some(d);
@@ -267,7 +282,7 @@ pub fn decide_at(
         .iter()
         .any(|f| !held_names.contains(&f.as_str()) && main.settled_ok(f))
     {
-        return Some(stop_hold(s, held_main, FAILURE_DIVERGED));
+        return None;
     }
     if !main.is_fixed(&held_names) {
         return Some(Decision::skip(
@@ -646,16 +661,10 @@ mod tests {
             ],
         );
         let s = pr(&["test", "lint"], Some(pending.clone()));
-        assert!(matches!(
-            decide(&s, &marks),
-            Some(Decision::Act(Action {
-                kind: ActionKind::StopCiMainRed { .. },
-                ..
-            }))
-        ));
+        assert_eq!(decide(&s, &marks), None);
         let d = ci_note(&s, &marks, &ctx(TaskStatus::Claimed));
         assert!(
-            matches!(&d, Decision::Act(a) if a.kind.word() == "stop_ci_main_red"),
+            matches!(&d, Decision::Act(a) if a.kind.word() == "note_ci_failing"),
             "{d:?}"
         );
         // Only shared or still-running failures: held.
@@ -751,13 +760,7 @@ mod tests {
         assert!(d.reason().contains("waiting for CI on main"), "{d:?}");
         // Main still red, but the PR now fails a check main passes: its own note.
         let s = pr(&["test", "lint"], Some(red_main()));
-        assert!(matches!(
-            decide(&s, &marks),
-            Some(Decision::Act(Action {
-                kind: ActionKind::StopCiMainRed { .. },
-                ..
-            }))
-        ));
+        assert_eq!(decide(&s, &marks), None);
         // ... but not a check main has not reported or is still running: still held.
         let s = pr(&["test", "e2e"], Some(red_main()));
         let d = decide(&s, &marks).unwrap();
