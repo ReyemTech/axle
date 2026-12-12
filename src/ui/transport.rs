@@ -390,8 +390,13 @@ pub enum Change<'a> {
     },
     /// The snoozed or dismissed card `key` shows again.
     Unhide { key: &'a str },
-    /// The card `key` (of kind `need`) is gone (a reply archived).
-    Remove { key: &'a str, need: Need },
+    /// The card `key` (of kind `need`) is gone (a reply archived), with the human inbox's
+    /// unread count as the action left it, when it counted it.
+    Remove {
+        key: &'a str,
+        need: Need,
+        unread: Option<u32>,
+    },
 }
 
 /// The page a counters request comes from, read from htmx's `HX-Current-URL`, with its
@@ -531,7 +536,7 @@ struct Counters {
 /// `change` applied, each swapped out of band by its id: the top bar's counts and the Needs
 /// you tab's count everywhere; each kind's count and the Snoozed and Dismissed counts on the
 /// Needs you page; the strip's count on the board; Home's Needs you count; Activity's
-/// unread count (`unread` when the caller just counted it, else the snapshot's). Only ids
+/// unread count (the change's when it counted it, else the snapshot's). Only ids
 /// the page has are sent (htmx reports an out-of-band element with no target as an error),
 /// and nothing is read from the store.
 fn counters_html(
@@ -540,7 +545,6 @@ fn counters_html(
     headers: &HeaderMap,
     page_url: Option<&str>,
     change: Change<'_>,
-    unread: Option<u32>,
     page_kinds: Option<&[String]>,
 ) -> UiResult<String> {
     let (page, url_project) = current_page(headers, page_url);
@@ -573,7 +577,7 @@ fn counters_html(
                 r.shows = Shows::Shown;
             }
         }
-        Change::Remove { key, need } => {
+        Change::Remove { key, need, .. } => {
             let seen = base.iter().find(|r| r.key == key).map(in_scope);
             after.retain(|r| r.key != key);
             changed = Some((need, seen.unwrap_or(true)));
@@ -647,7 +651,13 @@ fn counters_html(
         CounterPage::Home => {
             out.home_needs = Some(scoped(&after, &|r| r.shows == Shows::Shown && r.decision));
         }
-        CounterPage::Activity => out.unread = Some(unread.unwrap_or(snap.unread)),
+        CounterPage::Activity => {
+            let counted = match change {
+                Change::Remove { unread, .. } => unread,
+                _ => None,
+            };
+            out.unread = Some(counted.unwrap_or(snap.unread));
+        }
         CounterPage::Other => {}
     }
     Ok(out.render()?.replace(['\r', '\n'], ""))
@@ -684,7 +694,6 @@ pub async fn counters(
         &headers,
         page_url.as_deref(),
         Change::None,
-        None,
         page_kinds,
     )?;
     Ok((
@@ -699,8 +708,7 @@ pub async fn counters(
 
 /// An item action's answer with every live counter of its page (`back`, the form's page with
 /// its scope, else `HX-Current-URL`), out of band, after `change` (see [`answer_item`] for
-/// the rest): `extra` first (the item's other parts). The
-/// counts come from the shared snapshot (no store read); the push that follows
+/// the rest): `extra` first (the item's other parts). The counts come from the shared snapshot (no store read); the push that follows
 /// `PulseHub::invalidate` or the action's event corrects anything else that changed. With no
 /// tab open there is no snapshot kept current, and only `extra` is sent rather than old
 /// counts. A failure to count never fails the action that succeeded.
@@ -711,7 +719,6 @@ pub async fn answer_item_with_counters(
     back: &str,
     done: UiResult<Response>,
     change: Change<'_>,
-    unread: Option<u32>,
     extra: String,
 ) -> UiResult<Response> {
     let item = is_item_request(headers);
@@ -720,8 +727,8 @@ pub async fn answer_item_with_counters(
         let latest = (hub.tx.receiver_count() > 0)
             .then(|| hub.latest.lock().ok().and_then(|l| l.clone()))
             .flatten();
-        let counted = latest
-            .map(|snap| counters_html(&snap, session, headers, Some(back), change, unread, None));
+        let counted =
+            latest.map(|snap| counters_html(&snap, session, headers, Some(back), change, None));
         match counted {
             Some(Ok(c)) => format!("{extra}{c}"),
             Some(Err(e)) => {

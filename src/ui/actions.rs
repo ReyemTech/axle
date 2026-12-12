@@ -978,7 +978,6 @@ pub async fn ack_task(
         &form.back,
         done.map(|_| see_other(ack_back(&form.back))),
         super::transport::Change::None,
-        None,
         body,
     )
     .await
@@ -1126,8 +1125,8 @@ pub async fn dismiss(
         super::transport::Change::Remove {
             key: &key,
             need: super::needs::Need::Reply,
+            unread,
         },
-        unread,
         String::new(),
     )
     .await
@@ -1749,7 +1748,6 @@ pub async fn needs_hide(
         &form.back,
         done.map(|(res, _)| res),
         change,
-        None,
         String::new(),
     )
     .await
@@ -1848,7 +1846,6 @@ pub async fn needs_unhide(
         &form.back,
         done,
         super::transport::Change::Unhide { key: &form.key },
-        None,
         String::new(),
     )
     .await
