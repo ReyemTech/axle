@@ -54,7 +54,7 @@ pub fn token_template_url(
     } else {
         (
             "Axle read",
-            "Axle reads pull requests, checks, statuses, rulesets, releases and deployments",
+            "Axle reads pull requests, checks, statuses, releases and deployments",
         )
     };
     let mut params: Vec<(&str, &str)> = vec![

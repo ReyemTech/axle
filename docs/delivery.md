@@ -372,7 +372,6 @@ use, with these repository permissions, all **Read-only**:
 | Pull requests | PR state, head SHA, merge commit, branch, title, changed files, reviews, review comments, review threads (resolved or not, through GraphQL) and the PR's conversation comments (review rounds) |
 | Checks | Check runs on the head SHA |
 | Commit statuses | Legacy commit statuses on the head SHA |
-| Rulesets | Required status checks from active rulesets on the default branch |
 | Contents | Releases, tags, commits and compare (the releases and tags sources) |
 | Deployments | Deployments and their statuses (the deployments source) |
 

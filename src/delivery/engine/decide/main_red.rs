@@ -208,6 +208,17 @@ pub fn decide_at(
         && let Some(mark) = stopped_on(marks, head)
     {
         if mark_str(mark, STOP_REASON) == Some(MAIN_FIXED) {
+            let held_names = held_names(mark);
+            let new_pr_failure = s.checks.items.iter().any(|check| {
+                check.state == CheckState::Failing
+                    && !held_names.contains(&check.name.as_str())
+                    && s.main
+                        .as_ref()
+                        .is_some_and(|main| main.settled_ok(&check.name))
+            });
+            if new_pr_failure {
+                return None;
+            }
             return Some(Decision::satisfied(
                 RuleId::CI_NOTE,
                 "held CI failure was already reported as fixed on main",
