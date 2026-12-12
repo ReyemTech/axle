@@ -285,3 +285,35 @@ async fn a_failed_first_page_is_an_error_and_changes_nothing() {
     // An installation not bound to this scope is not listed.
     assert!(f.svc.reconcile_installation("8").await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn a_rate_limited_token_request_hides_nothing() {
+    let f = fx().await;
+    f.bind(RepoSelection::Selected, AccountStatus::Active).await;
+    f.page(1, vec![StubResponse::ok(repos(&[(1, "acme/web")]))]);
+    assert_eq!(f.reconcile().await.created, 1);
+    for limited in [
+        StubResponse::rate_limited(1_900_000_000),
+        StubResponse::retry_after(60),
+        StubResponse::json(
+            403,
+            json!({ "message": "You have exceeded a secondary rate limit." }),
+        ),
+    ] {
+        f.stub
+            .on("POST", "/app/installations/7/access_tokens", vec![limited]);
+        f.clock.advance(time::Duration::minutes(1));
+        assert!(f.svc.reconcile_installation("7").await.is_err());
+        assert_eq!(f.visible("acme/web").await, Some(true));
+    }
+    // A plain 403 is a suspension: the installation grants nothing now.
+    f.stub.on(
+        "POST",
+        "/app/installations/7/access_tokens",
+        vec![StubResponse::json(
+            403,
+            json!({ "message": "This installation has been suspended" }),
+        )],
+    );
+    assert_eq!(f.reconcile().await.gone, 1);
+}

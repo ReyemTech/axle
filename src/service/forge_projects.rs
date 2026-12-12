@@ -72,7 +72,8 @@ impl ForgeProjectService {
             .await
         {
             Ok(t) => t,
-            // GitHub says the installation is suspended or gone: it grants nothing now.
+            // GitHub says the installation is suspended or gone: it grants nothing now. A
+            // rate-limited mint is another error (`Mint`), so it hides nothing.
             Err(
                 CredentialError::InstallationSuspended { .. }
                 | CredentialError::InstallationMissing { .. },

@@ -332,6 +332,14 @@ pub struct RepoListing {
     pub complete: bool,
 }
 
+/// Whether a 403 body is GitHub's secondary rate limit (`You have exceeded a secondary rate
+/// limit…`), which may come without rate-limit headers.
+fn secondary_limit(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .contains("rate limit")
+}
+
 /// Whether GitHub says the rate limit is spent: `retry-after`, or `x-ratelimit-remaining: 0`.
 fn rate_limited(headers: &reqwest::header::HeaderMap) -> bool {
     headers.contains_key("retry-after")
@@ -707,8 +715,14 @@ impl AppClient {
         now: OffsetDateTime,
     ) -> Result<InstallationToken, CredentialError> {
         let path = format!("/app/installations/{installation_id}/access_tokens");
-        let (status, body, _) = self.send("POST", &path, Auth::App(app, now)).await?;
+        let (status, body, headers) = self
+            .send_body("POST", &path, Auth::App(app, now), None)
+            .await?;
         let named = || (installation_id, account.to_string());
+        // A rate limit is no suspension: GitHub answers both with 403 (or 429).
+        if matches!(status, 403 | 429) && (rate_limited(&headers) || secondary_limit(&body)) {
+            return Err(CredentialError::Mint("rate limited".into()));
+        }
         match status {
             200..=299 => {
                 let wire: WireToken = decode(&body)?;
