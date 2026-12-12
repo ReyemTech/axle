@@ -208,7 +208,10 @@ matters more. Each card carries a tag saying what it waits on:
 The reason names the most important problem across the stack's open PRs, in this order:
 `in merge queue #N`, `draft`, `conflicts`, `CI failing`, `changes requested`, `review cap
 reached`, `behind <default branch>`, `merge blocked` (a branch protection rule), `CI running`,
-`review pending` (no review yet, or GitHub's merge state `unstable`), `no CI`. When the
+`review pending` (no review yet; a review round Axle asked for on the current head that
+Codex has not answered; a PR Codex reviewed before a push, with no round on the new head and
+no review carried to it; or GitHub's merge state `unstable`), `no CI`. A draft PR says
+`draft` (GitHub reports it as a blocked merge state; the PR row keeps the word `draft`). When the
 problem is on another PR of the stack than the card's own, it is prefixed with that PR
 (`needs your merge · PR #12: conflicts`). The badge is never looser than the engine's own
 clean check for `delivery.auto_complete` on what the PR rows carry; it is stricter in that it

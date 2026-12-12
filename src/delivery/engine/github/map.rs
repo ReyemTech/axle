@@ -414,6 +414,32 @@ mod tests {
         );
     }
 
+    /// GitHub folds a draft into `DRAFT` (a blocked merge state); the PR row still says
+    /// `draft`, so the board can name it, and a draft with a conflict stays `dirty` for the
+    /// conflict tracking.
+    #[test]
+    fn a_draft_pr_reads_as_draft_on_its_row() {
+        use crate::delivery::engine::project::row_snapshot;
+        use crate::service::delivery::readiness::{Readiness, merge_readiness, tests::ready_pr};
+        let draft = snap(&pr(json!({"isDraft": true, "mergeStateStatus": "DRAFT"})));
+        assert_eq!(draft.change.merge_state, MergeState::Blocked);
+        let row = row_snapshot(&draft);
+        assert_eq!(row.mergeable.as_deref(), Some("draft"));
+        let mut p = ready_pr(7);
+        p.mergeable = row.mergeable;
+        match merge_readiness(&[p]) {
+            Readiness::NotReady(r) => assert_eq!(r.text(), "draft"),
+            other => panic!("{other:?}"),
+        }
+        let conflicting = snap(&pr(json!({"isDraft": true, "mergeStateStatus": "DIRTY"})));
+        assert_eq!(
+            row_snapshot(&conflicting).mergeable.as_deref(),
+            Some("dirty")
+        );
+        let ready = snap(&pr(json!({})));
+        assert_eq!(row_snapshot(&ready).mergeable.as_deref(), Some("clean"));
+    }
+
     #[test]
     fn check_states_and_rollup() {
         let run = |s: &str, c: Option<&str>| check_state(Some(s), c);

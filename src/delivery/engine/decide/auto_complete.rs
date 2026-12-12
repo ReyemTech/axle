@@ -1306,6 +1306,17 @@ mod tests {
         use crate::delivery::engine::project::{ci_of, review_state_of, row_snapshot};
         use crate::service::delivery::readiness::{Readiness, merge_readiness, tests::ready_pr};
 
+        let c = ctx(TaskStatus::Claimed);
+        // The marks the PR row keeps, as `rules::virtual_marks` reads them back: the head
+        // Axle requested a round for, and the head a review was carried to.
+        let head_of = |marks: &[EngineMark], key: &str| {
+            marks.iter().find_map(|m| {
+                m.detail
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+        };
         let row = |s: &PrSnapshot, marks: &[EngineMark]| {
             let r = row_snapshot(s);
             let mut p = ready_pr(r.number);
@@ -1318,6 +1329,10 @@ mod tests {
             p.ci_state = ci_of(s).0;
             p.review_state = review_state_of(s);
             p.checked_at = Some(s.taken_at);
+            p.review_marks.codex_commits =
+                c.reviewer.rounds(s).into_iter().map(|r| r.sha).collect();
+            p.review_marks.requested_head = head_of(marks, REQUESTED_HEAD);
+            p.review_marks.diff_head = head_of(marks, REVIEWED_HEAD);
             p.review_marks.cap_reached = marks
                 .iter()
                 .any(|m| m.detail.get(CAP_REACHED) == Some(&serde_json::json!(true)));
@@ -1402,8 +1417,20 @@ mod tests {
             vec![mark(serde_json::json!({ CAP_REACHED: true }))],
         ));
         fixtures.push(("no review", snapshot("aaaaaaaa1"), vec![]));
+        // A push after a Codex round: Axle asked for a round on the new head, none came yet.
+        let mut pushed = clean();
+        pushed.reviews.items.push(codex_on("0ld00000", t(5)));
+        fixtures.push((
+            "a requested round not answered",
+            pushed,
+            vec![mark(serde_json::json!({ REQUESTED_HEAD: "aaaaaaaa1" }))],
+        ));
+        // A draft, which GitHub also reports as a blocked merge state.
+        let mut draft = clean();
+        draft.change.draft = true;
+        draft.change.merge_state = MergeState::Blocked;
+        fixtures.push(("a draft", draft, vec![]));
 
-        let c = ctx(TaskStatus::Claimed);
         let mut clean_seen = 0;
         for (case, s, marks) in &fixtures {
             let ready = merge_readiness(&[row(s, marks)]);
@@ -1416,6 +1443,8 @@ mod tests {
                 "conflicting",
                 "changes requested",
                 "the review cap",
+                "a requested round not answered",
+                "a draft",
             ]
             .contains(case)
             {
@@ -1423,6 +1452,14 @@ mod tests {
             }
         }
         assert_eq!(clean_seen, 5, "every clean fixture was checked");
+        let words = |s: &PrSnapshot, marks: &[EngineMark]| match merge_readiness(&[row(s, marks)]) {
+            Readiness::NotReady(r) => r.text(),
+            other => format!("{other:?}"),
+        };
+        let (_, s, marks) = &fixtures[fixtures.len() - 2];
+        assert_eq!(words(s, marks), "review pending");
+        let (_, s, marks) = &fixtures[fixtures.len() - 1];
+        assert_eq!(words(s, marks), "draft");
 
         // Stricter: the rule ignores GitHub's merge state beyond a conflict; the badge waits.
         for (state, want) in [

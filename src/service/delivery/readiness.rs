@@ -27,7 +27,8 @@ pub enum Blocker {
     /// GitHub's merge state `blocked` (a branch protection rule).
     MergeBlocked,
     CiRunning,
-    /// No review yet, or GitHub's merge state `unstable`.
+    /// No review yet, no review on the current head (`review_on_head`), or GitHub's merge
+    /// state `unstable`.
     ReviewPending,
     NoCi,
 }
@@ -80,6 +81,31 @@ pub enum Readiness {
     Unknown,
 }
 
+/// Whether `pr`'s review stands for its current head, as far as its row can tell, the way
+/// the engine's clean check reads it (`auto_complete::unclean`):
+///
+/// - a review round Axle asked for (or wanted) on this head is answered only by a Codex
+///   round on it (the row's request has no time, so a carried review does not answer it,
+///   as in `requested_unanswered`);
+/// - once Codex reviewed the PR, the head needs its own Codex round or a review carried
+///   forward to it after a rebase-only push ("no review on its head"). Human reviews carry
+///   no head on the row, so a PR Codex never reviewed relies on `review_state` alone.
+fn review_on_head(pr: &TaskPr) -> bool {
+    let Some(head) = pr.head_sha.as_deref().filter(|h| !h.is_empty()) else {
+        return true;
+    };
+    let marks = &pr.review_marks;
+    let on_head = |h: &Option<String>| {
+        h.as_deref()
+            .is_some_and(|h| !h.is_empty() && h.eq_ignore_ascii_case(head))
+    };
+    let rounded = marks.codex_reviewed(head);
+    if (on_head(&marks.requested_head) || on_head(&marks.wanted_head)) && !rounded {
+        return false;
+    }
+    marks.codex_commits.is_empty() || rounded || on_head(&marks.diff_head)
+}
+
 /// The most important reason open PR `pr` cannot merge yet; `Err(())` when its merge state
 /// is not known (not read, or GitHub still computing it) and nothing else stands.
 fn blocker(pr: &TaskPr) -> Result<Option<Blocker>, ()> {
@@ -104,7 +130,10 @@ fn blocker(pr: &TaskPr) -> Result<Option<Blocker>, ()> {
         Some(Blocker::MergeBlocked)
     } else if pr.ci_state == CiState::Pending {
         Some(Blocker::CiRunning)
-    } else if pr.review_state == ReviewState::None || word == Some("unstable") {
+    } else if pr.review_state == ReviewState::None
+        || !review_on_head(pr)
+        || word == Some("unstable")
+    {
         Some(Blocker::ReviewPending)
     } else if pr.ci_state == CiState::None {
         Some(Blocker::NoCi)
@@ -274,6 +303,37 @@ pub(crate) mod tests {
             edit(&mut p);
             assert_eq!(reason(merge_readiness(&[p])), want);
         }
+    }
+
+    #[test]
+    fn a_review_must_stand_for_the_current_head() {
+        let head = "aaaaaaaa1";
+        // Codex reviewed the earlier head; a push, and Axle asked for a round on this one.
+        let mut p = ready_pr(7);
+        p.review_marks.codex_commits = vec!["0ld00000".into()];
+        p.review_marks.requested_head = Some(head.into());
+        assert_eq!(reason(merge_readiness(&[p.clone()])), "review pending");
+        // A carried review does not answer a request for this head.
+        p.review_marks.diff_head = Some(head.into());
+        assert_eq!(reason(merge_readiness(&[p.clone()])), "review pending");
+        // Codex's round on this head answers it.
+        p.review_marks.codex_commits.push("aaaaaaa".into());
+        assert_eq!(merge_readiness(&[p]), Readiness::Ready);
+        // A round wanted while Axle had no write token waits the same way.
+        let mut w = ready_pr(7);
+        w.review_marks.wanted_head = Some(head.into());
+        assert_eq!(reason(merge_readiness(&[w])), "review pending");
+        // No request yet, but Codex's last round is on an earlier head.
+        let mut old = ready_pr(7);
+        old.review_marks.codex_commits = vec!["0ld00000".into()];
+        assert_eq!(reason(merge_readiness(&[old.clone()])), "review pending");
+        // A rebase-only push carried that review to this head.
+        old.review_marks.diff_head = Some(head.into());
+        assert_eq!(merge_readiness(&[old]), Readiness::Ready);
+        // A request for another head is not this head's.
+        let mut other = ready_pr(7);
+        other.review_marks.requested_head = Some("0ld00000".into());
+        assert_eq!(merge_readiness(&[other]), Readiness::Ready);
     }
 
     #[test]
