@@ -37,16 +37,16 @@ subtask's short id in the branch name.
 |---|---|---|---|---|---|
 | P0 | Quick wins and the benchmark baseline | axl-1f294e98 | #331 | — | merged |
 | P1 | Rollup framework and `usage_rollup` | axl-dd98ba47 | #337 | P0 | in review |
-| P2 | `task_flow` rollup for `/ui/metrics` | subtask of axl-39925827 | — | P1 | planned |
-| P3 | Indexes for the remaining scans | subtask of axl-39925827 | — | P0 | planned |
-| P4 | Delivery stats | subtask of axl-39925827 | — | P1 | planned |
+| P2 | `task_flow` rollup for `/ui/metrics` | axl-534b9b47 | — | P1 | planned |
+| P3 | Observation indexes for the remaining scans | axl-5b04c02e | — | P0 | planned |
+| P4 | Delivery rollup (relates to axl-2970c7ec) | axl-13b7af98 | — | P1 | planned |
 | — | Day buckets for wide ranges | axl-6fd3d696 | — | P1 | follow-up |
 
 P2 and P4 both touch `src/store/rollup.rs`, the backends' `rollup.rs` and `src/service/stats.rs`.
 They land in that order, rebasing only the head of the queue. P3 touches no rollup file and
 can land in any order after P0.
 
-## P0: quick wins and baseline (merged, #331)
+## P0: quick wins and baseline (axl-1f294e98, merged as #331)
 
 **Paths:** `src/ui/usage.rs`, `src/ui/views.rs`, `src/ui/home.rs`,
 `src/store/{mod,metered}.rs`, `src/store/{sqlite,postgres}/{agents,mod}.rs`,
@@ -65,7 +65,7 @@ can land in any order after P0.
   - `list_live_sessions_is_the_heartbeat_filter`;
   - `migrations`, `ui`, `ui_usage` and `query_count`, on both backends.
 
-## P1: rollup framework and `usage_rollup` (#337)
+## P1: rollup framework and `usage_rollup` (axl-dd98ba47, #337)
 
 **Paths:**
 
@@ -108,7 +108,7 @@ can land in any order after P0.
       and on both backends in release builds.
 - [x] This spec and plan.
 
-## P2: `task_flow` rollup
+## P2: `task_flow` rollup (axl-534b9b47)
 
 **Paths:** `src/store/rollup.rs`, `src/store/{sqlite,postgres}/{rollup,process_metrics,tasks,delivery}.rs`,
 `src/store/process_metrics.rs`, `src/service/stats.rs`, a migration in both directories,
@@ -125,7 +125,7 @@ can land in any order after P0.
 - [ ] Equivalence harness against the current `process_metrics`, concurrency and backfill
       tests, and the bench `process_metrics` line with a target.
 
-## P3: indexes for the remaining scans
+## P3: observation indexes for the remaining scans (axl-5b04c02e)
 
 **Paths:** a migration in both directories, the backend files whose queries change, and
 `tests/bench_stats.rs`.
@@ -134,7 +134,7 @@ can land in any order after P0.
 - [ ] For each, an index (or a narrower query) with an EXPLAIN and a before/after bench line.
 - [ ] Remove the catch-all filters in the touched queries.
 
-## P4: delivery stats
+## P4: delivery rollup (axl-13b7af98, relates to axl-2970c7ec)
 
 **Paths:** decided by its inventory; expected `src/store/{sqlite,postgres}/delivery.rs`, the
 rollup files, a migration, the delivery views, and their tests.
