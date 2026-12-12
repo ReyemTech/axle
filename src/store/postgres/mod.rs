@@ -1906,6 +1906,10 @@ impl Store for PostgresStore {
         PostgresStore::put_engine_mark(self, m).await
     }
 
+    async fn update_engine_mark(&self, m: &super::EngineMarkWrite<'_>) -> StoreResult<bool> {
+        PostgresStore::update_engine_mark(self, m).await
+    }
+
     async fn engine_marks(&self, key: &super::PrKey) -> StoreResult<Vec<super::EngineMark>> {
         PostgresStore::engine_marks(self, key).await
     }

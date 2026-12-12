@@ -4,12 +4,12 @@ use std::collections::HashSet;
 
 use time::OffsetDateTime;
 
-use super::query::{GqlActor, GqlComment, GqlPr};
+use super::query::{GqlActor, GqlComment, GqlPr, GqlProtection, GqlRollup, Named};
 use crate::delivery::engine::merge_queue::{MergeQueueView, QueueEntry, QueueRemoval, QueueState};
 use crate::delivery::engine::model::{
     Access, COMMENT_BODY_MAX, ChangeRequest, ChangedFile, Check, CheckRollup, CheckState, Checks,
-    Comment, Commit, Conversation, CrState, ForgeRepo, MergeMethod, MergeState, Person, PrSnapshot,
-    Review, Reviews, Thread, Threads, Verdict,
+    Comment, Commit, Conversation, CrState, ForgeRepo, MainView, MergeMethod, MergeState, Person,
+    PrSnapshot, Review, Reviews, Thread, Threads, Verdict,
 };
 
 fn parse_time(s: Option<&str>) -> Option<OffsetDateTime> {
@@ -46,11 +46,16 @@ fn access(word: Option<&str>) -> Access {
 
 /// Check names the base branch's protection rule requires; none without a rule.
 fn required_names(pr: &GqlPr) -> HashSet<&str> {
-    let Some(rule) = pr
-        .base_ref
-        .as_ref()
-        .and_then(|b| b.branch_protection_rule.as_ref())
-    else {
+    protection_names(
+        pr.base_ref
+            .as_ref()
+            .and_then(|b| b.branch_protection_rule.as_ref()),
+    )
+}
+
+/// Check names a protection rule requires; none without a rule.
+fn protection_names(rule: Option<&GqlProtection>) -> HashSet<&str> {
+    let Some(rule) = rule else {
         return HashSet::new();
     };
     rule.required_status_check_contexts
@@ -65,12 +70,16 @@ fn required_names(pr: &GqlPr) -> HashSet<&str> {
 }
 
 fn checks(pr: &GqlPr) -> Checks {
-    let required = required_names(pr);
     let rollup_node = pr
         .latest_head_check
         .items()
         .next()
         .and_then(|n| n.commit.status_check_rollup.as_ref());
+    rollup_checks(rollup_node, &required_names(pr))
+}
+
+/// A commit's status rollup as checks, `required` naming the required ones.
+fn rollup_checks(rollup_node: Option<&GqlRollup>, required: &HashSet<&str>) -> Checks {
     let Some(r) = rollup_node else {
         return Checks {
             rollup: CheckRollup::None,
@@ -112,6 +121,21 @@ fn checks(pr: &GqlPr) -> Checks {
         items,
         complete: !r.contexts.page_info.has_next_page,
     }
+}
+
+/// The default branch's head and its checks from the repository's `defaultBranchRef`
+/// (`main_ref!`); `None` when the ref did not name a commit.
+pub(crate) fn main_view(r: &Named) -> Option<MainView> {
+    let commit = r.target.as_ref().filter(|c| !c.oid.is_empty())?;
+    let required = protection_names(r.branch_protection_rule.as_ref());
+    let mut names: Vec<String> = required.iter().map(|n| n.to_string()).collect();
+    names.sort();
+    Some(MainView {
+        branch: r.name.clone(),
+        sha: commit.oid.clone(),
+        checks: rollup_checks(commit.status_check_rollup.as_ref(), &required),
+        required: names,
+    })
 }
 
 pub(crate) fn to_snapshot(
@@ -266,6 +290,7 @@ pub(crate) fn to_snapshot(
         extra: Default::default(),
         extra_errors: Default::default(),
         merge_queue: queue_view(pr),
+        main: None,
     }
 }
 
@@ -640,5 +665,56 @@ mod tests {
         );
         assert_eq!(items[0].access, Access::Unknown);
         assert_eq!(items[0].verdict, Verdict::ChangesRequested);
+    }
+}
+
+#[cfg(test)]
+mod main_view_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn named(v: serde_json::Value) -> Named {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn the_default_branch_head_maps_with_its_required_checks() {
+        let r = named(json!({
+            "name": "main",
+            "target": {"oid": "mmm1", "statusCheckRollup": {"state": "FAILURE",
+                "contexts": {"pageInfo": {"hasNextPage": false}, "nodes": [
+                    {"__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+                     "conclusion": "FAILURE", "checkSuite": {"app": {"slug": "actions"}}},
+                    {"__typename": "StatusContext", "context": "ci/docs", "state": "SUCCESS"}
+                ]}}},
+            "branchProtectionRule": {"requiredStatusCheckContexts": [],
+                "requiredStatusChecks": [{"context": "test"}, {"context": "e2e"}]}
+        }));
+        let m = main_view(&r).expect("a commit target maps");
+        // Every required name, including `e2e`, which has not reported on this head.
+        assert_eq!(m.required, vec!["e2e".to_string(), "test".to_string()]);
+        assert_eq!((m.branch.as_str(), m.sha.as_str()), ("main", "mmm1"));
+        assert_eq!(m.checks.rollup, CheckRollup::Failing);
+        let test = &m.checks.items[0];
+        assert_eq!(
+            (test.name.as_str(), test.state, test.required),
+            ("test", CheckState::Failing, true)
+        );
+        assert!(!m.checks.items[1].required);
+        assert_eq!(m.failing(), vec!["test"]);
+    }
+
+    #[test]
+    fn a_ref_without_a_commit_has_no_main_view() {
+        assert_eq!(main_view(&named(json!({"name": "main"}))), None);
+        assert_eq!(
+            main_view(&named(json!({"name": "main", "target": {}}))),
+            None
+        );
+        // No checks on main's head yet: neither red nor green (CI has not reported).
+        let m = main_view(&named(json!({"name": "main", "target": {"oid": "m"}}))).unwrap();
+        assert_eq!(m.checks.rollup, CheckRollup::None);
+        assert!(!m.is_red() && !m.is_green());
     }
 }

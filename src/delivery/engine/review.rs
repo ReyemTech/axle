@@ -343,6 +343,7 @@ pub(crate) mod tests {
             extra: Default::default(),
             extra_errors: Default::default(),
             merge_queue: None,
+            main: None,
         }
     }
 

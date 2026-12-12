@@ -17,6 +17,7 @@ pub mod ci_note;
 pub mod conflict_note;
 pub mod dequeue_note;
 pub mod findings_note;
+pub mod main_red;
 pub mod queue_pause;
 pub mod release_stage;
 pub mod review_round;
@@ -121,6 +122,23 @@ pub enum ActionKind {
         reason: Option<String>,
         at: time::OffsetDateTime,
     },
+    /// No note and no wake: every check failing on the PR's head also fails on `branch`'s
+    /// head `main_sha` ("main is red"). Leaves a hold mark on the PR's head.
+    HoldCiMainRed {
+        branch: String,
+        main_sha: String,
+        failing: Vec<String>,
+    },
+    /// A note in the task's thread and a wake: a held CI failure's `branch` is green again
+    /// at `main_sha`; update the branch and run CI again. `parent`: an open stacked parent
+    /// whose branch is the PR's `base`, so the PR restacks onto it instead of onto `branch`.
+    NoteMainFixed {
+        branch: String,
+        main_sha: String,
+        failing: Vec<String>,
+        base: String,
+        parent: Option<i64>,
+    },
     /// An embedder's action, performed by the `ActionHandler` registered for `kind`.
     Custom {
         kind: String,
@@ -145,6 +163,8 @@ pub const BUILTIN_KINDS: &[&str] = &[
     "advance_released",
     "advance_deployed",
     "note_dequeued",
+    "hold_ci_main_red",
+    "note_main_fixed",
 ];
 
 /// Whether `kind` is a built-in action-kind word.
@@ -172,6 +192,8 @@ impl ActionKind {
             Self::AdvanceReleased { .. } => "advance_released",
             Self::AdvanceDeployed { .. } => "advance_deployed",
             Self::NoteDequeued { .. } => "note_dequeued",
+            Self::HoldCiMainRed { .. } => "hold_ci_main_red",
+            Self::NoteMainFixed { .. } => "note_main_fixed",
         }
     }
 
@@ -200,6 +222,8 @@ impl ActionKind {
                 | Self::NoteRetargetCommand { .. }
                 | Self::NoteConflict { .. }
                 | Self::NoteDequeued { .. }
+                | Self::HoldCiMainRed { .. }
+                | Self::NoteMainFixed { .. }
         )
     }
 
@@ -242,6 +266,24 @@ impl ActionKind {
             Self::NoteDequeued { reason, at } => json!({
                 "reason": reason,
                 "at": at.format(&time::format_description::well_known::Rfc3339).ok(),
+            }),
+            Self::HoldCiMainRed {
+                branch,
+                main_sha,
+                failing,
+            } => json!({ "branch": branch, "main_sha": main_sha, "failing": failing }),
+            Self::NoteMainFixed {
+                branch,
+                main_sha,
+                failing,
+                base,
+                parent,
+            } => json!({
+                "branch": branch,
+                "main_sha": main_sha,
+                "failing": failing,
+                "base": base,
+                "parent": parent,
             }),
             Self::Custom { payload, .. } => payload.clone(),
         }
@@ -492,6 +534,18 @@ pub fn request_answered(
 }
 
 /// The first 7 characters of a SHA.
+/// The PR's open stacked parent: the nearest stored parent snapshot that is open and whose
+/// source branch is this PR's target. A PR stacked on one restacks onto it, never onto the
+/// default branch.
+pub fn open_parent(s: &PrSnapshot, ctx: &RuleContext) -> Option<i64> {
+    ctx.parents
+        .first()
+        .filter(|p| {
+            p.change.state == CrState::Open && p.change.source_branch == s.change.target_branch
+        })
+        .map(|p| p.change.number)
+}
+
 pub fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
 }

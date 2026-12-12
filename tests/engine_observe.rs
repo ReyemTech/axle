@@ -90,6 +90,7 @@ fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
         extra: Default::default(),
         extra_errors: Default::default(),
         merge_queue: None,
+        main: None,
     }
 }
 

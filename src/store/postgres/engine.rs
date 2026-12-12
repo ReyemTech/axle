@@ -643,6 +643,27 @@ impl PostgresStore {
         Ok(n == 1)
     }
 
+    pub(super) async fn update_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool> {
+        let mut tx = begin(&self.db).await?;
+        let n = sqlx::query(
+            "UPDATE engine_marks SET detail = $1
+              WHERE forge = $2 AND host = $3 AND repo_path = $4 AND number = $5
+                AND head_sha = $6 AND rule = $7 AND detail IS DISTINCT FROM $1",
+        )
+        .bind(m.detail)
+        .bind(&m.key.forge)
+        .bind(&m.key.host)
+        .bind(&m.key.repo_path)
+        .bind(m.key.number)
+        .bind(m.head_sha)
+        .bind(m.rule)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
     pub(super) async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>> {
         let rows = sqlx::query(
             "SELECT forge, host, repo_path, number, head_sha, rule, detail, created_at

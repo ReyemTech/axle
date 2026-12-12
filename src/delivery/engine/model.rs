@@ -345,6 +345,96 @@ pub struct PrSnapshot {
     /// read). See `merge_queue`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_queue: Option<super::merge_queue::MergeQueueView>,
+    /// The repository's default branch head and its checks, read in the same forge query as
+    /// the PR (`None`: not read). See `MainView`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<MainView>,
+}
+
+/// The default branch's head commit and its checks, as one forge read saw them together
+/// with the PR. It is never carried from an older read, so it is exactly as old as the
+/// snapshot that holds it: `ci_note` holds a CI-failure wake while it shows the PR's failing
+/// checks failing on main too ("main is red").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainView {
+    pub branch: String,
+    pub sha: String,
+    /// `required` comes from the default branch's protection rule.
+    pub checks: Checks,
+    /// Every check name the default branch's protection rule requires, whether or not it
+    /// has reported on this head yet (`checks` only holds the ones that did).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required: Vec<String>,
+}
+
+impl MainView {
+    /// The checks that count: the required ones when the protection rule names any that
+    /// ran, else every check.
+    fn counted(&self) -> impl Iterator<Item = &Check> {
+        let any_required = self.checks.items.iter().any(|c| c.required);
+        self.checks
+            .items
+            .iter()
+            .filter(move |c| !any_required || c.required)
+    }
+
+    /// The names of the counted checks failing on main's head: main is red while any is.
+    pub fn failing(&self) -> Vec<&str> {
+        self.counted()
+            .filter(|c| c.state == CheckState::Failing)
+            .map(|c| c.name.as_str())
+            .collect()
+    }
+
+    pub fn is_red(&self) -> bool {
+        !self.failing().is_empty()
+    }
+
+    /// Main's head is green on positive evidence: its combined status settled to success,
+    /// or the protection rule requires checks and every one of them reported on this head,
+    /// read in full, and finished without failing. A head whose CI has not reported (no
+    /// rollup, no checks), or whose required checks have not all reported or still run, is
+    /// not green.
+    pub fn is_green(&self) -> bool {
+        if self.checks.rollup == CheckRollup::Passing {
+            return true;
+        }
+        self.checks.complete && !self.required.is_empty() && self.required_settled_ok()
+    }
+
+    /// Main is fixed for a hold of `held` (the checks that failed on both): green
+    /// (`is_green`), or, read in full and not red, every required check and every one of
+    /// `held` reported on main's head and finished without failing there.
+    pub fn is_fixed(&self, held: &[&str]) -> bool {
+        self.is_green()
+            || (self.checks.complete
+                && !self.is_red()
+                && !held.is_empty()
+                && self.required_settled_ok()
+                && held.iter().all(|h| self.settled_ok(h)))
+    }
+
+    /// Every check the protection rule requires reported and finished without failing
+    /// (true when it requires none).
+    fn required_settled_ok(&self) -> bool {
+        self.required.iter().all(|r| self.settled_ok(r))
+    }
+
+    /// Whether `name` reported on main's head and finished without failing.
+    pub fn settled_ok(&self, name: &str) -> bool {
+        self.checks
+            .items
+            .iter()
+            .any(|c| c.name == name && settled_ok(c))
+    }
+}
+
+/// A check that finished without failing.
+fn settled_ok(c: &Check) -> bool {
+    matches!(
+        c.state,
+        CheckState::Passing | CheckState::Neutral | CheckState::Skipped
+    )
 }
 
 word_enum!(
@@ -636,6 +726,7 @@ mod tests {
             extra: Default::default(),
             extra_errors: Default::default(),
             merge_queue: None,
+            main: None,
         }
     }
 
