@@ -353,6 +353,21 @@ impl Store for PausingStore {
         self.inner.rename_project(id, display_name).await
     }
 
+    async fn sync_forge_repos(&self, sync: ForgeRepoSync<'_>) -> StoreResult<ForgeRepoSyncOutcome> {
+        self.before("sync_forge_repos").await;
+        self.inner.sync_forge_repos(sync).await
+    }
+
+    async fn set_project_hidden(
+        &self,
+        id: ProjectId,
+        hidden: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        self.before("set_project_hidden").await;
+        self.inner.set_project_hidden(id, hidden, now).await
+    }
+
     async fn local_project(
         &self,
         host: &str,

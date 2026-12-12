@@ -315,6 +315,22 @@ pub trait Store: Send + Sync {
     async fn list_projects(&self) -> StoreResult<Vec<Project>>;
     /// Changes only the display name; `NotFound` if the project does not exist.
     async fn rename_project(&self, id: ProjectId, display_name: &str) -> StoreResult<()>;
+    /// Records one App installation's repository listing (see [`ForgeRepoSync`]), in
+    /// transactions of [`FORGE_SYNC_CHUNK`] repositories. Each key resolves as
+    /// `get_project_by_key` does (a live key, then an alias); a project is created only when
+    /// nothing resolves, and `local/` keys are skipped. Each repository's link is upserted
+    /// visible, seen now. Only a `complete` listing then marks this installation's links not
+    /// seen since `run_started` gone; links are never deleted.
+    async fn sync_forge_repos(&self, sync: ForgeRepoSync<'_>) -> StoreResult<ForgeRepoSyncOutcome>;
+    /// Hides the project from the default project lists (`hidden_at = now`), or shows it
+    /// again; `NotFound` if the project does not exist. Hiding an already hidden project
+    /// keeps its first `hidden_at`.
+    async fn set_project_hidden(
+        &self,
+        id: ProjectId,
+        hidden: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<()>;
 
     // ---- delivery settings ----
 

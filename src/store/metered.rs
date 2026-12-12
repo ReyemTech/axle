@@ -467,6 +467,31 @@ impl Store for MeteredStore {
         out
     }
 
+    async fn sync_forge_repos(&self, sync: ForgeRepoSync<'_>) -> StoreResult<ForgeRepoSyncOutcome> {
+        // Creates projects and changes the computed source and visibility of existing ones.
+        let out = self
+            .timed("sync_forge_repos", self.inner.sync_forge_repos(sync))
+            .await;
+        self.clear_identity();
+        out
+    }
+
+    async fn set_project_hidden(
+        &self,
+        id: ProjectId,
+        hidden: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let out = self
+            .timed(
+                "set_project_hidden",
+                self.inner.set_project_hidden(id, hidden, now),
+            )
+            .await;
+        self.clear_identity();
+        out
+    }
+
     async fn local_project(
         &self,
         host: &str,

@@ -25,7 +25,7 @@ use super::{
     StoreResult, StoredUsage, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
     UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
 };
-use super::{AgentMatch, OptionSearch, TaskMatch};
+use super::{AgentMatch, ForgeRepoSync, ForgeRepoSyncOutcome, OptionSearch, TaskMatch};
 use super::{ClaimReceiver, Cover, ReceiverClaim, ReceiverLease};
 use super::{DependencyNotice, NoticeKey, NoticeWoke};
 use super::{LiveReservation, PathsDeclaration, PathsDeclared};
@@ -367,6 +367,19 @@ impl Store for SqliteStore {
 
     async fn rename_project(&self, id: ProjectId, display_name: &str) -> StoreResult<()> {
         SqliteStore::rename_project(self, id, display_name).await
+    }
+
+    async fn sync_forge_repos(&self, sync: ForgeRepoSync<'_>) -> StoreResult<ForgeRepoSyncOutcome> {
+        SqliteStore::sync_forge_repos(self, sync).await
+    }
+
+    async fn set_project_hidden(
+        &self,
+        id: ProjectId,
+        hidden: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        SqliteStore::set_project_hidden(self, id, hidden, now).await
     }
 
     async fn get_project_delivery(
