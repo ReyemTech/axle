@@ -216,10 +216,17 @@ async fn engine_tick_observes_projects_and_decides() {
         .unwrap();
     assert_eq!(row.pr.head_sha.as_deref(), Some("aaa"));
     assert_eq!(row.pr.mergeable.as_deref(), Some("clean"));
-    // Nothing was due on a clean open PR: no note and no mark; the only event is the
-    // projector's record of the PR's changed files.
+    // Nothing was due on a clean open PR: no note, and the only mark is the head's patch
+    // hash (`review_round.patch`, what a later rebase-only head is compared with); the only
+    // event is the projector's record of the PR's changed files.
     let after = counts(&f.raw).await;
-    assert_eq!((after[1], after[2]), (before[1], before[2]));
+    assert_eq!((after[1], after[2]), (before[1], before[2] + 1));
+    assert_eq!(
+        f.raw
+            .count("SELECT count(*) FROM engine_marks WHERE rule = 'review_round.patch'")
+            .await,
+        1
+    );
     let kinds = f
         .raw
         .count("SELECT count(*) FROM task_events WHERE kind <> 'pr_paths'")
