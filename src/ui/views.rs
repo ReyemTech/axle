@@ -560,9 +560,12 @@ impl ShipTag {
     }
 
     /// A merge tag judged by the task's PR stack (`stack`, its `task_prs` rows) when its
-    /// project reads GitHub (`github`); any other tag as it is.
-    pub fn with_readiness(self, stack: &[TaskPr], github: bool) -> Self {
-        if !matches!(self, Self::NeedsMerge(_)) || !github {
+    /// project reads GitHub (`github`); any other tag as it is. Only a `delivering` task is
+    /// judged (`status`): it got there through the engine's clean check, review threads
+    /// included, and the Reopen rule sends it back to claimed on new unresolved threads (see
+    /// `service::delivery::readiness`). A claimed task with an open PR is never Ready.
+    pub fn with_readiness(self, stack: &[TaskPr], github: bool, status: TaskStatus) -> Self {
+        if !matches!(self, Self::NeedsMerge(_)) || !github || status != TaskStatus::Delivering {
             return self;
         }
         match merge_readiness(stack) {
@@ -1990,7 +1993,11 @@ fn ship_tag_one(
     let enabled = delivery.map_or(&[][..], |d| d.stages.as_slice());
     let github = delivery.is_some_and(|d| d.github_enabled);
     if task.status == TaskStatus::Delivering {
-        return Some(ShipTag::of(enabled, task.delivery_stage).with_readiness(stack, github));
+        return Some(ShipTag::of(enabled, task.delivery_stage).with_readiness(
+            stack,
+            github,
+            task.status,
+        ));
     }
     let claimed = task.status == TaskStatus::Claimed && task.parent_id.is_none();
     let open = crate::store::current_pr(stack)
@@ -2174,9 +2181,9 @@ impl StageBoard {
             let mut c = card(labels, ctx, t).await?;
             c.stage = t.delivery_stage.map(|s| s.label());
             let stack = stacks.get(&t.id).map_or(&[][..], Vec::as_slice);
-            let tag = tag
-                .clone()
-                .with_readiness(stack, self.github.contains(&t.project_id));
+            let tag =
+                tag.clone()
+                    .with_readiness(stack, self.github.contains(&t.project_id), t.status);
             c.compact = board.compact;
             c.urgent = board.urgent.contains(&t.id);
             c.overlaps = board.overlaps.of(t.id);

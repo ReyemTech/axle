@@ -927,6 +927,84 @@ mod shipping {
         );
     }
 
+    /// Review threads are not on the PR rows: only a delivering task (past the engine's
+    /// clean check, threads included) is judged. A claimed task whose PR looks clean is still
+    /// the agent's, on the board and on its card alone.
+    #[tokio::test]
+    async fn a_claimed_task_with_a_clean_looking_pr_is_never_ready() {
+        use axle::domain::{CiState, ReviewState};
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        let task = app.task(&web, "still claimed", None).await;
+        app.claim(&web, task.id).await;
+        app.state
+            .delivery
+            .link_pr(Caller::Agent(&web), task.id, &pr(50))
+            .await
+            .unwrap();
+        read_pr(
+            &app,
+            task.id,
+            50,
+            "clean",
+            CiState::Passing,
+            ReviewState::Approved,
+        )
+        .await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(shipping(&page).1, ["PR open · agent working"]);
+        assert!(select_texts(&page, &format!("{SHIPPING} [data-chip=ship-ready]")).is_empty());
+        let card = app
+            .get(&format!("/ui/tasks/{}/card", task.id), Some(&cookie))
+            .await;
+        assert_eq!(
+            select_texts(&card, ".ship-tag"),
+            ["PR open · agent working"]
+        );
+    }
+
+    /// New unresolved threads after completion: the engine's Reopen sends the task back to
+    /// claimed, and its card leaves Ready.
+    #[tokio::test]
+    async fn a_task_reopened_for_new_threads_drops_ready() {
+        use axle::domain::{CiState, ReviewState, TaskStatus};
+        let app = app().await;
+        let cookie = app.login().await;
+        let web = app.agent(WEB, "mac", "claude-code").await;
+        set_stages(&app, &web, &[InPr, Merged]).await;
+        let task = delivering(&app, &web, "reopened", &pr(60)).await;
+        read_pr(
+            &app,
+            task.id,
+            60,
+            "clean",
+            CiState::Passing,
+            ReviewState::Approved,
+        )
+        .await;
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(shipping(&page).1, ["Ready to merge"]);
+
+        let task = app.state.store.get_task(task.id).await.unwrap().unwrap();
+        let row = app.state.store.task_pr(task.id).await.unwrap().unwrap();
+        app.state
+            .delivery
+            .engine_reopen(&task, &row, "0000060", 1)
+            .await
+            .unwrap();
+        let task = app.state.store.get_task(task.id).await.unwrap().unwrap();
+        assert_eq!(task.status, TaskStatus::Claimed, "the Reopen rule's effect");
+        let page = app.get("/ui/board", Some(&cookie)).await;
+        assert_eq!(shipping(&page).1, ["PR open · agent working"]);
+        assert!(select_texts(&page, &format!("{SHIPPING} [data-chip=ship-ready]")).is_empty());
+        let card = app
+            .get(&format!("/ui/tasks/{}/card", task.id), Some(&cookie))
+            .await;
+        assert!(select_texts(&card, "[data-chip=ship-ready]").is_empty());
+    }
+
     /// Of several problems, the card names the most important: a conflict over failing CI.
     #[tokio::test]
     async fn merge_reason_names_the_most_important_problem() {

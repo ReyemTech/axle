@@ -5,6 +5,13 @@
 //! Pure over the rows: the board reads them once per render. The badge is never looser than
 //! the engine's own clean check (`delivery::engine::decide::auto_complete::unclean`) on what
 //! the rows carry; it may be stricter (it also wants GitHub's merge state `clean`).
+//!
+//! Review threads are not on the rows. They are covered by where the badge is shown: only a
+//! `delivering` task is judged (`ui::views::ShipTag::with_readiness`), which the engine's
+//! auto-complete reaches only once `unclean` (unresolved threads included) is clean, and the
+//! engine's Reopen rule sends a delivering task back to claimed when new unresolved threads
+//! arrive, so it leaves Ready. A claimed task with an open PR shows "PR open · agent
+//! working", never Ready.
 
 use crate::domain::{CiState, PrState, ReviewState, TaskPr};
 
