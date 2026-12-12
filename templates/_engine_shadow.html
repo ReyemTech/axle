@@ -21,7 +21,7 @@
   {% call layout::table("Shadow comparisons", "engine-table") %}
       <thead>
         <tr>
-          <th scope="col">Last seen</th>
+          <th scope="col">When</th>
           <th scope="col">PR</th>
           <th scope="col">Head</th>
           <th scope="col">Rule</th>
@@ -33,7 +33,7 @@
       <tbody>
         {% for row in s.rows %}
         <tr>
-          <td><time datetime="{{ row.last_seen_at }}" title="{{ row.last_seen_at }}">{{ self.ago(row.last_seen_at) }}</time></td>
+          <td class="engine-when">{% if let Some(d) = row.decided_at %}decided <time datetime="{{ d }}" title="{{ d }}">{{ self.ago(d) }}</time> · {% endif %}compared <time datetime="{{ row.last_seen_at }}" title="{{ row.last_seen_at }}">{{ self.ago(row.last_seen_at) }}</time></td>
           <td class="mono">{{ self.pr(row.key) }}</td>
           <td class="mono" title="{{ row.head_sha }}">{{ self.short(row.head_sha) }}</td>
           <td>{{ self.rule_label(row.rule) }}</td>

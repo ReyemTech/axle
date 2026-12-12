@@ -181,6 +181,8 @@ word_enum!(Verdict {
     Approved => "approved",
     ChangesRequested => "changes_requested",
     Commented => "commented",
+    /// An approval or change request someone dismissed: it no longer stands.
+    Dismissed => "dismissed",
 });
 
 word_enum!(
@@ -209,10 +211,62 @@ pub struct Review {
     pub comments: Option<i64>,
 }
 
-/// The latest verdict per reviewer.
+/// The PR's reviews, oldest first: every review the forge returned (the last 100 on
+/// GitHub), not only each reviewer's latest, so a reviewer's earlier rounds and verdicts
+/// are there too. `standing` gives each reviewer's verdict that counts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reviews {
     pub items: Vec<Review>,
+    /// Every review the forge holds was read (`false`: older ones are missing). A snapshot
+    /// stored before this was recorded reads as complete.
+    #[serde(default = "complete_default")]
+    pub complete: bool,
+}
+
+/// The login a review without an author is recorded under (GitHub's name for a deleted
+/// account).
+pub const GHOST_LOGIN: &str = "ghost";
+
+fn complete_default() -> bool {
+    true
+}
+
+impl Reviews {
+    /// Each reviewer's standing verdict: their latest approval, change request or dismissal
+    /// (a plain comment does not change it), as GitHub counts it. A dismissed review stands
+    /// for nothing, so it is left out; a reviewer whose latest opinion was dismissed has no
+    /// standing. A review without an author (`ghost`, a deleted account) cannot be told
+    /// apart from another, so each one stands on its own: a later one never replaces an
+    /// earlier change request. Ordered by submission (a review without a time sorts first).
+    pub fn standing(&self) -> Vec<&Review> {
+        let mut latest: Vec<&Review> = Vec::new();
+        for r in self
+            .items
+            .iter()
+            .filter(|r| r.verdict != Verdict::Commented)
+        {
+            let ghost = r.reviewer.login.eq_ignore_ascii_case(GHOST_LOGIN);
+            match latest
+                .iter_mut()
+                .find(|l| !ghost && l.reviewer.login.eq_ignore_ascii_case(&r.reviewer.login))
+            {
+                // Items come oldest first: by time when both have one, else the later item
+                // (the connection's order) wins.
+                Some(l)
+                    if r.submitted_at.is_none()
+                        || l.submitted_at.is_none()
+                        || r.submitted_at >= l.submitted_at =>
+                {
+                    *l = r
+                }
+                Some(_) => {}
+                None => latest.push(r),
+            }
+        }
+        latest.retain(|r| r.verdict != Verdict::Dismissed);
+        latest.sort_by_key(|r| r.submitted_at);
+        latest
+    }
 }
 
 /// Characters kept per comment body.
@@ -441,6 +495,47 @@ mod tests {
         }
     }
 
+    fn review(login: &str, verdict: Verdict, minute: u8) -> Review {
+        Review {
+            reviewer: person(login, false),
+            access: Access::Unknown,
+            verdict,
+            head_sha: Some("aaa".into()),
+            submitted_at: Some(
+                datetime!(2026-12-09 10:00 UTC) + time::Duration::minutes(minute.into()),
+            ),
+            comments: None,
+        }
+    }
+
+    #[test]
+    fn authorless_reviews_stand_apart() {
+        // Two deleted accounts: the second's approval does not replace the first's change
+        // request, while a named reviewer's later approval still replaces their own.
+        let reviews = Reviews {
+            items: vec![
+                review(GHOST_LOGIN, Verdict::ChangesRequested, 0),
+                review("r", Verdict::ChangesRequested, 1),
+                review(GHOST_LOGIN, Verdict::Approved, 2),
+                review("r", Verdict::Approved, 3),
+            ],
+            complete: true,
+        };
+        let standing: Vec<_> = reviews
+            .standing()
+            .iter()
+            .map(|r| (r.reviewer.login.as_str(), r.verdict))
+            .collect();
+        assert_eq!(
+            standing,
+            [
+                (GHOST_LOGIN, Verdict::ChangesRequested),
+                (GHOST_LOGIN, Verdict::Approved),
+                ("r", Verdict::Approved),
+            ]
+        );
+    }
+
     fn comment(id: &str) -> Comment {
         Comment {
             id: id.into(),
@@ -511,6 +606,7 @@ mod tests {
                     submitted_at: Some(datetime!(2026-12-09 10:30 UTC)),
                     comments: Some(0),
                 }],
+                complete: true,
             },
             threads: Threads {
                 items: vec![Thread {

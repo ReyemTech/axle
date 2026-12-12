@@ -252,7 +252,10 @@ pub(crate) mod tests {
                 items: vec![],
                 complete: true,
             },
-            reviews: Reviews { items: vec![] },
+            reviews: Reviews {
+                items: vec![],
+                complete: true,
+            },
             threads: Threads {
                 items: vec![],
                 complete: true,
@@ -329,6 +332,38 @@ pub(crate) mod tests {
             datetime!(2026-12-09 10:00 UTC),
         ));
         assert!(Codex.rounds(&t).is_empty());
+    }
+
+    #[test]
+    fn every_codex_review_is_a_round() {
+        // Two Codex reviews (the reviews hold every round, not only Codex's latest): two
+        // rounds, and the older one with findings stays not clean even when a summary
+        // receipt names that commit without saying whether it found anything.
+        let mut s = snapshot("bbbbbbbb2");
+        s.reviews.items.push(review(
+            codex(),
+            "aaaaaaaa1",
+            Some(2),
+            datetime!(2026-12-09 10:00 UTC),
+        ));
+        s.reviews.items.push(review(
+            codex(),
+            "bbbbbbbb2",
+            Some(0),
+            datetime!(2026-12-09 11:00 UTC),
+        ));
+        s.conversation.comments.push(comment(
+            "c1",
+            codex(),
+            "Codex summary\n\n<!-- codex-review-state:v1 {\"code_review\": {\"status\": \"completed\", \"commit_sha\": \"aaaaaaaa1\"}} -->",
+            datetime!(2026-12-09 10:01 UTC),
+        ));
+        let rounds = Codex.rounds(&s);
+        assert_eq!(rounds.len(), 2, "{rounds:?}");
+        assert_eq!(distinct_rounds(&rounds, &[]), 2);
+        assert_eq!(rounds[0].sha, "aaaaaaaa1");
+        assert!(!rounds[0].clean, "the old round had findings");
+        assert!(rounds[1].clean);
     }
 
     #[test]

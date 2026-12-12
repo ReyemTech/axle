@@ -40,7 +40,7 @@ macro_rules! fragment {
     "contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename ",
     "... on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } } ",
     "... on StatusContext { context state targetUrl } } } } } } } ",
-    "latestReviews(first: 50) { nodes { author { __typename login } authorAssociation state submittedAt commit { oid } comments { totalCount } } } ",
+    "reviews(last: 100) { totalCount nodes { author { __typename login } authorAssociation state submittedAt commit { oid } comments { totalCount } } } ",
     "reviewThreads(first: 50) { ", thread_page!(), "} ",
     "comments(last: 50) { totalCount nodes { id author { __typename login } body createdAt url } } ",
     "files(first: 100) { totalCount nodes { path additions deletions changeType } } }"
@@ -213,8 +213,9 @@ pub(crate) struct GqlPr {
     pub commits: Conn<GqlCommitNode>,
     #[serde(default)]
     pub latest_head_check: Conn<GqlHeadCheck>,
+    /// The last 100 reviews, oldest first: every round, not only each reviewer's latest.
     #[serde(default)]
-    pub latest_reviews: Conn<GqlReview>,
+    pub reviews: Conn<GqlReview>,
     #[serde(default)]
     pub review_threads: Conn<GqlThread>,
     #[serde(default)]

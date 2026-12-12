@@ -465,6 +465,7 @@ fn diff_from(r: &PgRow) -> StoreResult<ShadowDiff> {
         engine_kind: r.try_get("engine_kind")?,
         old_kind: r.try_get("old_kind")?,
         engine_action_id: r.try_get("engine_action_id")?,
+        decided_at: None,
         first_seen_at: r.try_get("first_seen_at")?,
         last_seen_at: r.try_get("last_seen_at")?,
         seen_count: i64::from(r.try_get::<i32, _>("seen_count")?),
@@ -727,10 +728,14 @@ impl PostgresStore {
         &self,
         f: &ShadowDiffFilter,
     ) -> StoreResult<Vec<ShadowDiff>> {
+        // The decision row's first sighting is when the engine decided; it is read here,
+        // not stored on the diff, so a pruned row leaves it unknown.
         let rows = sqlx::query(concat!(
             "SELECT ",
             diff_cols!(),
-            " FROM engine_shadow_diffs
+            ", (SELECT a.first_seen_at FROM engine_actions a
+                 WHERE a.id = engine_shadow_diffs.engine_action_id) AS decided_at
+               FROM engine_shadow_diffs
               WHERE ($1::text IS NULL OR verdict = $1) AND ($2::text IS NULL OR repo_path = $2)
                 AND ($3::text IS NULL OR rule = $3 OR starts_with(rule, $3 || ':'))
               ORDER BY last_seen_at DESC, id DESC
@@ -742,7 +747,13 @@ impl PostgresStore {
         .bind(f.row_limit())
         .fetch_all(&mut *self.db.read().await?)
         .await?;
-        rows.iter().map(diff_from).collect()
+        rows.iter()
+            .map(|r| {
+                let mut d = diff_from(r)?;
+                d.decided_at = r.try_get("decided_at")?;
+                Ok(d)
+            })
+            .collect()
     }
 
     pub(super) async fn shadow_diff_counts(&self) -> StoreResult<ShadowCounts> {

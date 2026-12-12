@@ -71,7 +71,10 @@ fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
             items: vec![],
             complete: true,
         },
-        reviews: Reviews { items: vec![] },
+        reviews: Reviews {
+            items: vec![],
+            complete: true,
+        },
         threads: Threads {
             items: vec![],
             complete: true,

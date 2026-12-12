@@ -391,7 +391,9 @@ It has three tabs:
   `pat:stored/merge/<full id>` for a stored token).
 - **Shadow** (`/ui/engine/shadow`): the actions of rules recorded in shadow (an embedder's),
   per pull request, head and rule, as **engine only** with "no legacy rule" on the other side,
-  a filter by verdict, and the reasons on every row. Rows a pre-0.2.0 server wrote while it
+  a filter by verdict, and the reasons on every row. **When** says when the engine decided
+  ("decided 14m ago", left out once its decision row is pruned) and when the comparison was
+  last written ("compared 0s ago"; every rule pass writes it again). Rows a pre-0.2.0 server wrote while it
   compared the engine with the old GitHub poller (**match**, **both acted, differently**, **engine only**, **old only**)
   stay until they are pruned.
 

@@ -106,14 +106,24 @@ pub fn ci_of(s: &PrSnapshot) -> (CiState, Vec<String>) {
     (state, failing)
 }
 
-/// Where reviews stand: any reviewer's latest change request wins over approvals.
+/// Where reviews stand: by each reviewer's standing verdict (`Reviews::standing`), any
+/// change request wins over approvals; with neither standing, any comment review. With
+/// more than the last 100 reviews (`Reviews::complete` false) it reads those 100, so a
+/// change request older than them is missed here; the rules do not count such a PR as
+/// clean (`auto_complete::unclean`).
 pub fn review_state_of(s: &PrSnapshot) -> ReviewState {
-    let v = |w: Verdict| s.reviews.items.iter().any(|r| r.verdict == w);
+    let standing = s.reviews.standing();
+    let v = |w: Verdict| standing.iter().any(|r| r.verdict == w);
     if v(Verdict::ChangesRequested) {
         ReviewState::ChangesRequested
     } else if v(Verdict::Approved) {
         ReviewState::Approved
-    } else if v(Verdict::Commented) {
+    } else if s
+        .reviews
+        .items
+        .iter()
+        .any(|r| r.verdict == Verdict::Commented)
+    {
         ReviewState::Commented
     } else {
         ReviewState::None
@@ -623,5 +633,67 @@ impl Projector {
             .await?
             .into_iter()
             .find(|p| p.repo == repo && p.number == Some(number)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::delivery::engine::model::{Access, Review};
+    use crate::delivery::engine::review::tests::{person, snapshot};
+
+    fn review(who: &str, verdict: Verdict, min: u8) -> Review {
+        Review {
+            reviewer: person(who, false),
+            access: Access::Member,
+            verdict,
+            head_sha: Some("aaaaaaaa1".into()),
+            submitted_at: Some(
+                datetime!(2026-12-09 10:00 UTC) + time::Duration::minutes(min.into()),
+            ),
+            comments: Some(0),
+        }
+    }
+
+    #[test]
+    fn review_state_follows_each_reviewers_standing_verdict() {
+        let mut s = snapshot("aaaaaaaa1");
+        assert_eq!(review_state_of(&s), ReviewState::None);
+        s.reviews.items = vec![review("rev", Verdict::Commented, 0)];
+        assert_eq!(review_state_of(&s), ReviewState::Commented);
+        // A change request, then the same reviewer's approval: approved.
+        s.reviews.items = vec![
+            review("rev", Verdict::ChangesRequested, 0),
+            review("rev", Verdict::Approved, 5),
+            review("rev", Verdict::Commented, 9),
+        ];
+        assert_eq!(review_state_of(&s), ReviewState::Approved);
+        // Another reviewer's standing change request wins over the approval.
+        s.reviews
+            .items
+            .push(review("other", Verdict::ChangesRequested, 10));
+        assert_eq!(review_state_of(&s), ReviewState::ChangesRequested);
+        // Dismissed, it no longer stands.
+        s.reviews
+            .items
+            .push(review("other", Verdict::Dismissed, 11));
+        assert_eq!(review_state_of(&s), ReviewState::Approved);
+        // Without times, the forge's order (oldest first) decides.
+        let untimed = |v| Review {
+            submitted_at: None,
+            ..review("rev", v, 0)
+        };
+        s.reviews.items = vec![
+            untimed(Verdict::ChangesRequested),
+            untimed(Verdict::Approved),
+        ];
+        assert_eq!(review_state_of(&s), ReviewState::Approved);
+        s.reviews.items = vec![
+            review("rev", Verdict::Approved, 0),
+            untimed(Verdict::ChangesRequested),
+        ];
+        assert_eq!(review_state_of(&s), ReviewState::ChangesRequested);
     }
 }

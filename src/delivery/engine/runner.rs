@@ -33,6 +33,14 @@ pub const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 /// could not finish, or a past-due retry) cannot spin the loop.
 pub const MIN_WAKE: Duration = Duration::from_secs(1);
 
+/// The oldest snapshot of an open PR the rule pass decides on: twice the reconcile interval
+/// (`AXL_ENGINE_RECONCILE_SECS`, the longest gap between two reads of an open PR), so one
+/// missed reconcile is tolerated and a drain that keeps failing stops the rules from acting
+/// on what they saw before it.
+pub fn max_snapshot_age(reconcile: Duration) -> time::Duration {
+    time::Duration::try_from(reconcile.saturating_mul(2)).unwrap_or(time::Duration::minutes(20))
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct TickReport {
     pub enqueued: usize,
@@ -106,7 +114,8 @@ impl Engine {
         )
         .with_rules(state.engine_rules.clone())
         .with_handlers(state.action_handlers.clone())
-        .with_live(performer);
+        .with_live(performer)
+        .with_max_snapshot_age(max_snapshot_age(state.config.engine_reconcile));
         let projector = Projector::new(state.delivery.clone(), Arc::new(Codex))
             .with_forge(forge.clone())
             .with_handle(handle.clone());

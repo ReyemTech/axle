@@ -50,6 +50,9 @@ pub struct PassReport {
     pub diffs: usize,
     /// Marks and sends the backfill wrote.
     pub backfilled: usize,
+    /// Open PRs not decided on because their snapshot was older than the pass allows
+    /// (`RulePass::with_max_snapshot_age`).
+    pub stale: usize,
 }
 
 pub struct RulePass {
@@ -70,6 +73,8 @@ pub struct RulePass {
     live: bool,
     registry: Arc<RuleRegistry>,
     extensions: Arc<Extensions>,
+    /// An open PR whose snapshot is older than this is not decided on (`None`: any age).
+    max_snapshot_age: Option<time::Duration>,
     log: LogSink,
 }
 
@@ -140,6 +145,17 @@ pub fn landing_evidence(
         .or(own.map(str::to_string))
 }
 
+/// How old `snap` is at `now` when that is more than `max` and the PR is open; `None`
+/// otherwise. A merged or closed PR is not read again, so its snapshot ages by design.
+pub fn stale_by(
+    snap: &PrSnapshot,
+    max: time::Duration,
+    now: time::OffsetDateTime,
+) -> Option<time::Duration> {
+    let age = now - snap.taken_at;
+    (snap.change.state == CrState::Open && age > max).then_some(age)
+}
+
 /// The review-cap comment on `s`'s PR, as the comparator's `CAP_COMMENT` evidence entry.
 fn cap_comment(s: &PrSnapshot, reviewer: &dyn ReviewService) -> Option<NoteSeen> {
     s.conversation
@@ -170,6 +186,7 @@ impl RulePass {
             live: false,
             registry: Arc::new(RuleRegistry::builtin()),
             extensions: Arc::new(no_extensions().clone()),
+            max_snapshot_age: None,
             store,
             clock,
             host,
@@ -199,6 +216,14 @@ impl RulePass {
             .with_handlers(self.handlers.clone())
             .live(performer);
         self.live = true;
+        self
+    }
+
+    /// Does not decide on an open PR whose snapshot is older than `max`: the drain did not
+    /// refresh it (a failed read, a stopped observe), so its reviews, CI and threads may be
+    /// out of date. The engine passes twice its reconcile interval.
+    pub fn with_max_snapshot_age(mut self, max: time::Duration) -> Self {
+        self.max_snapshot_age = Some(max);
         self
     }
 
@@ -416,6 +441,17 @@ impl RulePass {
             }
         };
         let now = self.clock.now();
+        if let Some(age) = self
+            .max_snapshot_age
+            .and_then(|max| stale_by(&snap, max, now))
+        {
+            (self.log)(format!(
+                "engine: rule pass {repo}#{number}: skipped, the snapshot is {}m old",
+                age.whole_minutes()
+            ));
+            report.stale += 1;
+            return Ok(());
+        }
         let settings =
             crate::service::settings::effective(&*self.store, Some(f.task.project_id)).await?;
         let max = settings.review_max_rounds();
@@ -520,6 +556,7 @@ impl RulePass {
                     task_id: Some(task_id),
                     credential: credential.as_deref(),
                     decisions: &decisions,
+                    snapshot_taken_at: Some(snap.taken_at),
                 },
                 self.live.then_some(&live),
                 now,

@@ -442,6 +442,12 @@ pub struct ShadowDiff {
     pub engine_kind: Option<String>,
     pub old_kind: Option<String>,
     pub engine_action_id: Option<Uuid>,
+    /// When the engine decided what the diff compares: `first_seen_at` of the decision row
+    /// `engine_action_id` names (its first action for the head, else its newest decision).
+    /// Read by `Store::list_shadow_diffs` only; `None` once that row is pruned.
+    pub decided_at: Option<OffsetDateTime>,
+    /// When the comparison was first and last written. A rule pass writes it again each
+    /// run, so `last_seen_at` is when it was last compared, not when the engine decided.
     pub first_seen_at: OffsetDateTime,
     pub last_seen_at: OffsetDateTime,
     pub seen_count: i64,

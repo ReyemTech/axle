@@ -259,6 +259,7 @@ async fn backfill_then_run_staged(
             task_id: Some(f.task.id.as_uuid()),
             credential: None,
             decisions: &ds,
+            snapshot_taken_at: None,
         },
         Some(&LivePr {
             project: f.task.project_id,
