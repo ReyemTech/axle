@@ -1,7 +1,7 @@
 //! The task page (spec §12): the thread, lease state, paged history, children and evidence,
 //! with the human's actions on the task. Everything peer-written is rendered as escaped text.
 
-use super::components::{Nav, ProjectPicker, Shell};
+use super::components::{Nav, PickerOptions, ProjectPicker, Shell};
 use std::collections::HashMap;
 
 use askama::Template;
@@ -754,6 +754,12 @@ struct TaskPage {
     child_picker: ProjectPicker,
     /// The project to add, from `addable`.
     add_project_picker: ProjectPicker,
+    /// The Link a task picker's first options (it searches `task_src` for the rest).
+    link_targets: PickerOptions,
+    /// The Move under a parent picker's first options.
+    parent_targets: PickerOptions,
+    /// The task pickers' server search.
+    task_src: String,
 }
 
 impl TaskPage {
@@ -1411,6 +1417,10 @@ pub(super) async fn render_task_page_with(
         .into_iter()
         .map(|a| EngineDecisionRow::of(now, &state.engine_rules, a))
         .collect();
+    // The task pickers search the server; they start with nothing chosen (or, after a
+    // refused link, the task that was chosen).
+    let link_targets = super::options::task_choices(state, &labels, &link_form.task).await?;
+    let parent_targets = super::options::task_choices(state, &labels, "").await?;
     html(&TaskPage {
         engine,
         delivery: delivery_panel(state, &task, now, error, notice_of(&q)).await?,
@@ -1444,6 +1454,9 @@ pub(super) async fn render_task_page_with(
             ProjectPicker::new("add-project", "project", "Add a project"),
             &addable,
         ),
+        link_targets,
+        parent_targets,
+        task_src: super::options::task_src(id),
         plan,
         plan_changed: q.plan_changed.is_some(),
         blocked,

@@ -1,0 +1,3 @@
+{#- A picker's server search answer (`ui::options`, `data-picker-src`): `<option>` elements,
+    grouped in `<optgroup>`s where the search groups them. Nothing else. -#}
+{%- for g in options.groups() %}{% if let Some(group) = g.name %}<optgroup label="{{ group }}">{% for o in g.items %}<option value="{{ o.value }}">{{ o.label }}</option>{% endfor %}</optgroup>{% else %}{% for o in g.items %}<option value="{{ o.value }}">{{ o.label }}</option>{% endfor %}{% endif %}{% endfor -%}

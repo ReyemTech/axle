@@ -44,8 +44,9 @@ pub const FEED_PER_PAGE: u32 = 50;
 pub const INBOX_LIMIT: u32 = 100;
 /// Most search results shown.
 pub const SEARCH_LIMIT: u32 = 50;
-/// Most agents offered as compose recipients (newest first).
-pub const COMPOSE_AGENTS: u32 = 200;
+/// Agents the compose "To" picker starts with (most recently active); typing searches the
+/// rest on the server.
+pub const COMPOSE_AGENTS: u32 = 20;
 /// Finished tasks per page.
 pub const FINISHED_PAGE: u32 = 50;
 
@@ -122,14 +123,19 @@ impl Messages {
     pub fn recipients(&self) -> PickerOptions {
         let o = self.projects.iter().fold(PickerOptions::new(), |o, p| {
             o.grouped(
-                "Everyone in a project",
+                super::options::RECIPIENT_PROJECTS,
                 format!("project:{}", p.id),
                 &p.name,
                 p.selected,
             )
         });
         self.agents.iter().fold(o, |o, a| {
-            o.grouped("An agent", format!("agent:{}", a.id), &a.label, false)
+            o.grouped(
+                super::options::RECIPIENT_AGENTS,
+                format!("agent:{}", a.id),
+                &a.label,
+                false,
+            )
         })
     }
 }
@@ -487,16 +493,28 @@ async fn messages(
         None => (None, None, false),
     };
 
-    // Compose targets: projects and the newest `COMPOSE_AGENTS` agents.
+    // Compose targets: every project and the `COMPOSE_AGENTS` most recently active agents;
+    // the picker searches the server (`/ui/options/recipients`) for the rest.
     let mut agents: Vec<AgentOption> = Vec::new();
-    for agent in store.list_agents(COMPOSE_AGENTS).await? {
+    let top = store
+        .agent_options(&crate::store::OptionSearch {
+            project: None,
+            text: None,
+            limit: COMPOSE_AGENTS,
+        })
+        .await?;
+    for m in top {
+        let agent = m.agent;
         let project = agent
             .project_id
             .map(|p| format!(" · {}", labels.project(p).name))
             .unwrap_or_default();
         agents.push(AgentOption {
             id: agent.id.to_string(),
-            label: format!("{}@{}{project}", agent.harness, agent.host),
+            label: format!(
+                "{}{project}",
+                super::options::agent_label(&agent.harness, &agent.host)
+            ),
         });
     }
     agents.sort_by(|a, b| a.label.cmp(&b.label));

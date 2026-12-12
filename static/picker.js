@@ -8,8 +8,8 @@
 // plain, working select.
 //
 // `data-picker-src`: a same-origin URL; the typed text is appended (URI-encoded) and the
-// answer is a fragment of `<option>` elements, merged with the selected options so a
-// selection is never lost.
+// answer is a fragment of `<option>` elements (optionally in `<optgroup>`s, kept), merged
+// with the selected options so a selection is never lost.
 //
 // Self-contained (no app.js hooks): enhances on load and on every htmx:load/afterSettle,
 // once per select (`data-picker-ready`). Styles are classes and attributes, never inline.
@@ -148,6 +148,12 @@
       return row;
     }
 
+    // A blank option (no value, no text) is a required select's "nothing chosen yet": it
+    // keeps the form from submitting the first real option, and is never a row.
+    function blank(opt) {
+      return opt.value === "" && opt.textContent.trim() === "";
+    }
+
     // Rebuilds the listbox from the native select (its options and optgroups).
     function build() {
       rows = [];
@@ -161,10 +167,10 @@
           head.textContent = child.label;
           group.appendChild(head);
           Array.prototype.forEach.call(child.children, function (opt) {
-            if (opt.tagName === "OPTION") group.appendChild(makeRow(opt, i++));
+            if (opt.tagName === "OPTION" && !blank(opt)) group.appendChild(makeRow(opt, i++));
           });
           list.appendChild(group);
-        } else if (child.tagName === "OPTION") {
+        } else if (child.tagName === "OPTION" && !blank(child)) {
           list.appendChild(makeRow(child, i++));
         }
       });
@@ -324,6 +330,20 @@
       }
     }
 
+    // A fetched option joins the select's optgroup of the same label (made at the end when
+    // there is none), so the server's grouping shows and the group's name stays searchable.
+    function groupFor(name) {
+      if (!name) return select;
+      for (var i = 0; i < select.children.length; i++) {
+        var c = select.children[i];
+        if (c.tagName === "OPTGROUP" && c.label === name) return c;
+      }
+      var g = document.createElement("optgroup");
+      g.label = name;
+      select.appendChild(g);
+      return g;
+    }
+
     function merge(html) {
       var tpl = document.createElement("template");
       tpl.innerHTML = html;
@@ -332,7 +352,12 @@
       Array.prototype.forEach.call(tpl.content.querySelectorAll("option"), function (o) {
         var value = o.hasAttribute("value") ? o.getAttribute("value") : o.textContent;
         hits[value] = true;
-        incoming.push({ value: value, label: o.textContent.trim() });
+        var up = o.parentNode;
+        incoming.push({
+          value: value,
+          label: o.textContent.trim(),
+          group: up && up.tagName === "OPTGROUP" ? up.label : ""
+        });
       });
       // Drop earlier server results that are neither selected nor matched now.
       Array.prototype.slice.call(select.querySelectorAll("option[data-picker-fetched]")).forEach(function (o) {
@@ -346,7 +371,7 @@
         o.value = n.value;
         o.textContent = n.label;
         o.setAttribute("data-picker-fetched", "");
-        select.appendChild(o);
+        groupFor(n.group).appendChild(o);
         have[n.value] = true;
       });
       var keep = visible[active] ? visible[active].opt : null;

@@ -2,6 +2,7 @@
 {% import "components/layout.html" as layout %}
 {% import "components/confirm.html" as confirm %}
 {% import "components/ui.html" as ui %}
+{% import "components/picker.html" as picker %}
 {% block title %}{{ task.title }}{% endblock %}
 {% block content %}
 <div class="task-page">
@@ -487,8 +488,7 @@
         <option value="deployed"{% if link_form.until == "deployed" %} selected{% endif %}>deployed</option>
         <option value="done"{% if link_form.until == "done" %} selected{% endif %}>done</option>
       </select>
-      <label for="related-task">Other task <span class="muted">(id or link)</span></label>
-      <input id="related-task" name="task" required autocomplete="off" value="{{ link_form.task }}"{% if link_form.error.is_some() %} aria-invalid="true" aria-describedby="related-error"{% endif %}>
+      {% if link_form.error.is_some() %}{% call picker::select("related-task", "task", "Other task", link_targets, placeholder = "Search by title, id or link", src = task_src, required = true, attrs = "aria-invalid=\"true\" aria-describedby=\"related-error\"") %}{% endcall %}{% else %}{% call picker::select("related-task", "task", "Other task", link_targets, placeholder = "Search by title, id or link", src = task_src, required = true) %}{% endcall %}{% endif %}
       <button type="submit" class="secondary">+ Link task</button>
     </form>
   </section>
@@ -497,8 +497,7 @@
     <h2 class="panel-title">Move under a parent</h2>
     <form class="stack" method="post" action="/ui/tasks/{{ task.id }}/parent">
       {% call ui::csrf(token) %}{% endcall %}
-      <label for="move-parent">Parent task <span class="muted">(id or link)</span></label>
-      <input id="move-parent" name="parent" required autocomplete="off">
+      {% call picker::select("move-parent", "parent", "Parent task", parent_targets, placeholder = "Search by title, id or link", src = task_src, required = true) %}{% endcall %}
       <button type="submit" class="secondary">Make it a subtask</button>
     </form>
     <p class="hint">The parent must be open for subtasks, in this task's project or one it spans.</p>

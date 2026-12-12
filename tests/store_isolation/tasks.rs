@@ -14,6 +14,12 @@ pg_scope_matrix!(
                 .is_empty()
         );
         assert_eq!(w.b.count_tasks(&TaskFilter::default()).await.unwrap(), 0);
+        let search = axle::store::OptionSearch {
+            limit: 50,
+            ..Default::default()
+        };
+        assert!(w.b.task_options(&search).await.unwrap().is_empty());
+        assert_eq!(w.a.task_options(&search).await.unwrap().len(), 1);
         assert!(w.b.task_events(id).await.unwrap().is_empty());
         assert!(w.b.task_projects(id).await.unwrap().is_empty());
         let short = id.to_string()[..8].to_string();

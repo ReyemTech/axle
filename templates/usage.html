@@ -27,7 +27,7 @@
     {{ project_picker }}
   </div>
   <div class="field">
-    {% call picker::select("usage-agent", "agent", "Agents", agents, multiple = true, placeholder = "All agents; type to add") %}{% endcall %}
+    {% call picker::select("usage-agent", "agent", "Agents", agents, multiple = true, placeholder = "All agents; type to add", src = "/ui/options/agents?project=&q=") %}{% endcall %}
   </div>
   <div class="field">
     {% call picker::select("usage-harness", "harness", "Harnesses", harnesses, multiple = true, placeholder = "All harnesses; type to add") %}{% endcall %}

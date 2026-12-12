@@ -31,6 +31,7 @@ mod messages;
 mod metrics;
 mod needs_you;
 mod notices;
+mod options;
 mod process_metrics;
 mod projects;
 mod reservations;
@@ -61,6 +62,7 @@ pub use messages::*;
 pub use metrics::*;
 pub use needs_you::*;
 pub use notices::*;
+pub use options::*;
 pub use process_metrics::*;
 pub use projects::*;
 pub use reservations::*;
@@ -784,6 +786,12 @@ pub trait Store: Send + Sync {
     async fn get_agent(&self, id: AgentId) -> StoreResult<Option<Agent>>;
     /// Up to `limit` agents, newest first (one row per agent, however many sessions).
     async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>>;
+    /// A picker's agents (`OptionSearch`): unmerged agents whose `harness@host`, or whose
+    /// home project's name or key, contains the text; home project `project` when set.
+    /// Those whose `harness@host` or host starts with the text come first, then the most
+    /// recently active (latest session tool call; never active last), then the newest; at
+    /// most `capped()`.
+    async fn agent_options(&self, search: &OptionSearch) -> StoreResult<Vec<AgentMatch>>;
 
     // ---- sessions ----
 
@@ -1191,6 +1199,11 @@ pub trait Store: Send + Sync {
     /// Tasks matching every set filter field, in `filter.order` (oldest first by default). `project` also matches tasks
     /// that list it as an extra participating project.
     async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>>;
+    /// A picker's tasks (`OptionSearch`): tasks whose title contains the text or whose
+    /// short id starts with it (`short_prefix`), of `project` (or spanning it) when set.
+    /// Title prefixes and short-id matches come first, then the most recently updated; at
+    /// most `capped()`.
+    async fn task_options(&self, search: &OptionSearch) -> StoreResult<Vec<TaskMatch>>;
     /// How many tasks `list_tasks(filter)` would return ignoring `after`, `limit` and `order`.
     async fn count_tasks(&self, filter: &TaskFilter) -> StoreResult<u64>;
     /// In one transaction: for each listed id whose task is `done`, sets `acked_at = now` on it

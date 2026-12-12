@@ -182,7 +182,7 @@ suite on both backends:
 
 Both backends use the same layout: `<backend>/mod.rs` connects, runs migrations and holds an
 `impl Store` that only delegates; each area (`tasks`, `messages`, `delivery`, `github`,
-`wake`, `wake_queue`, `workspace`, `reservations`, `review_jobs`, `settings`, `usage`, `links`, `done_ack`, `projects`,
+`wake`, `wake_queue`, `workspace`, `reservations`, `review_jobs`, `settings`, `usage`, `links`, `options`, `done_ack`, `projects`,
 `agents`, `hosts`, `auth`, `events`, `engine`, `forge`) is a module of inherent methods, and helpers more than one area
 uses live in `common.rs`.
 

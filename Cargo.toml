@@ -70,6 +70,8 @@ similar = "3.2.1"
 secrecy = "0.10"
 jsonc-parser = { version = "0.34.0", features = ["cst", "serde_json"] }
 url = "2.5.9"
+# Folds accents in picker searches (`ui::options`); already in Cargo.lock through rmcp.
+unicode-normalization = "0.1.26"
 prometheus-client = "0.26.0"
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 globset = "0.4"

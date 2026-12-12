@@ -567,6 +567,11 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn agent_options(&self, search: &OptionSearch) -> StoreResult<Vec<AgentMatch>> {
+        self.timed("agent_options", self.inner.agent_options(search))
+            .await
+    }
+
     async fn create_session(
         &self,
         id: SessionId,
@@ -1032,6 +1037,11 @@ impl Store for MeteredStore {
 
     async fn list_tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
         self.timed("list_tasks", self.inner.list_tasks(filter))
+            .await
+    }
+
+    async fn task_options(&self, search: &OptionSearch) -> StoreResult<Vec<TaskMatch>> {
+        self.timed("task_options", self.inner.task_options(search))
             .await
     }
 

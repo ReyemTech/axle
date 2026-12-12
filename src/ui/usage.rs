@@ -21,9 +21,9 @@ use super::views::{
 };
 use crate::domain::{AgentId, Billing, ProjectId, TaskId};
 use crate::http::AppState;
-use crate::store::{TaskScope, UsageFilter, UsageGroup, UsageRow};
+use crate::store::{OptionSearch, TaskScope, UsageFilter, UsageGroup, UsageRow};
 
-/// Agents offered in the agent, harness and host selects.
+/// Agents whose harnesses and hosts the harness and host pickers offer.
 const AGENT_OPTIONS: u32 = 500;
 /// The longest gap-filled over-time list; a longer span lists only the days with usage.
 const MAX_FILLED: i64 = 400;
@@ -866,31 +866,52 @@ pub async fn usage_page(
         });
     }
 
+    // The agent picker searches the server (`/ui/options/agents`), so it starts with the
+    // chosen agents and the most recently active few.
     let listed = state.store.list_agents(AGENT_OPTIONS).await?;
-    let mut agent_opts: Vec<(String, String, String, bool)> = Vec::with_capacity(listed.len());
-    for a in &listed {
+    let top = state
+        .store
+        .agent_options(&OptionSearch {
+            project: None,
+            text: None,
+            limit: super::options::DEFAULT_LIMIT,
+        })
+        .await?;
+    let mut agent_opts: Vec<(String, String, String, bool)> = Vec::with_capacity(top.len());
+    for m in &top {
+        let a = &m.agent;
         let project = a
             .project_id
             .map(|p| labels.project(p).name)
             .unwrap_or_else(|| "no project".into());
         agent_opts.push((
             project,
-            format!("{}@{}", a.harness, a.host),
+            super::options::agent_label(&a.harness, &a.host),
             a.id.to_string(),
             agents.contains(&a.id),
         ));
     }
-    // A chosen agent past the listed ones stays chosen, so the URL round-trips.
+    // A chosen agent past the top ones stays chosen, so the URL round-trips.
     for id in agents
         .iter()
-        .filter(|id| !listed.iter().any(|a| a.id == **id))
+        .filter(|id| !top.iter().any(|m| m.agent.id == **id))
     {
-        agent_opts.push((
-            "not listed".into(),
-            labels.agent_label(*id).await?,
-            id.to_string(),
-            true,
-        ));
+        // The harness and host pickers' agents are already read; only a chosen agent past
+        // those costs a read.
+        let known = match listed.iter().find(|a| a.id == *id) {
+            Some(a) => Some(a.clone()),
+            None => state.store.get_agent(*id).await?,
+        };
+        let (group, label) = match known {
+            Some(a) => (
+                a.project_id
+                    .map(|p| labels.project(p).name)
+                    .unwrap_or_else(|| "no project".into()),
+                super::options::agent_label(&a.harness, &a.host),
+            ),
+            None => ("not listed".into(), labels.agent_label(*id).await?),
+        };
+        agent_opts.push((group, label, id.to_string(), true));
     }
     agent_opts.sort();
     let agent_picker = agent_opts.into_iter().fold(

@@ -430,7 +430,10 @@ async fn a_refused_link_shows_its_reason_in_the_form() {
         error[0].contains(&axle::domain::short_id(docs.id)),
         "{error:?}"
     );
-    assert_eq!(input_value(&page, "#related-task"), docs.id.to_string());
+    assert_eq!(
+        page.attrs("select#related-task option[selected]", "value"),
+        [docs.id.to_string()]
+    );
     assert_eq!(
         select_texts(&page, "#related-kind option[selected]"),
         [select_texts(&page, "#related-kind option[value=blocked-by]")[0].clone()]
@@ -454,7 +457,10 @@ async fn a_refused_link_shows_its_reason_in_the_form() {
             "{task}: {}",
             page.body
         );
-        assert_eq!(input_value(&page, "#related-task"), task);
+        assert_eq!(
+            page.attrs("select#related-task option[selected]", "value"),
+            std::slice::from_ref(&task)
+        );
     }
 }
 

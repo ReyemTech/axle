@@ -1,5 +1,6 @@
 {% import "components/ui.html" as ui %}
 {% import "components/layout.html" as layout %}
+{% import "components/picker.html" as picker %}
 <section aria-labelledby="engine-activity">
   <div class="section-head">
     <h2 id="engine-activity" class="section-title">Activity</h2>
@@ -7,8 +8,7 @@
   </div>
   <form class="usage-filters" method="get" action="/ui/engine/activity">
     <div class="field">
-      <label for="engine-repo">Repository</label>
-      <input id="engine-repo" type="text" name="repo" value="{{ a.filters.repo }}" placeholder="owner/name">
+      {% call picker::select("engine-repo", "repo", "Repository", a.repos, placeholder = "owner/name", src = "/ui/options/repos?q=") %}{% endcall %}
     </div>
     <div class="field">
       <label for="engine-pr">PR</label>

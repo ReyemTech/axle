@@ -44,9 +44,10 @@ async fn the_usage_agent_filter_is_a_multiple_picker_over_a_native_select() {
         Some("All agents; type to add")
     );
     assert!(v.attr("multiple").is_some(), "several agents combine");
-    assert!(
-        v.attr("data-picker-src").is_none(),
-        "filters its own options"
+    assert_eq!(
+        v.attr("data-picker-src"),
+        Some("/ui/options/agents?project=&q="),
+        "searches every agent on the server"
     );
     assert_eq!(
         page.attrs("label#usage-agent-label", "for"),
