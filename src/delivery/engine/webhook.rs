@@ -16,6 +16,9 @@ pub enum WebhookHint {
     Branch(String),
     /// The repository's release side (releases, tags, deployments).
     Releases,
+    /// Every open change request the stored snapshots show in the merge queue of this base
+    /// branch: a merge group was formed or destroyed, so their entries moved or one left.
+    Queue(String),
 }
 
 /// What a delivery asks for.

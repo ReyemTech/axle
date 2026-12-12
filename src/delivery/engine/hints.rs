@@ -24,9 +24,13 @@ pub struct HintReport {
 /// - `Pr(n)` → `n`;
 /// - `Head(sha)` → every stored change request whose head is `sha`;
 /// - `Branch(b)` → every stored open change request from or into `b`;
-/// - `Releases` → the repository item.
+/// - `Releases` → the repository item;
+/// - `Queue(base)` → every stored open change request into `base` whose snapshot shows it
+///   in the merge queue.
 ///
-/// A `Head` or `Branch` that matches nothing enqueues the repository item. A repository the
+/// A `Head` or `Branch` that matches nothing enqueues the repository item; so does a
+/// `Queue` that matches nothing when no `Pr` hint came with it (a merge group names the PR
+/// it was built for, so that one is read anyway). A repository the
 /// reconcile does not read (`qualifying_repos`) gets nothing.
 pub async fn enqueue_hints(
     store: &dyn Store,
@@ -41,9 +45,15 @@ pub async fn enqueue_hints(
     if !tracked {
         return Ok(HintReport::default());
     }
-    let needs_snapshots = hints
+    let needs_snapshots = hints.iter().any(|h| {
+        matches!(
+            h,
+            WebhookHint::Head(_) | WebhookHint::Branch(_) | WebhookHint::Queue(_)
+        )
+    });
+    let named_pr = hints
         .iter()
-        .any(|h| matches!(h, WebhookHint::Head(_) | WebhookHint::Branch(_)));
+        .any(|h| matches!(h, WebhookHint::Pr(n) if *n > 0));
     let stored = if needs_snapshots {
         store
             .repo_pr_snapshots(repo.forge.as_str(), &repo.host, &repo.path)
@@ -88,6 +98,23 @@ pub async fn enqueue_hints(
                     .map(|s| s.key.number)
                     .collect();
                 if matched.is_empty() {
+                    numbers.insert(REPO_WORK);
+                }
+                numbers.extend(matched);
+            }
+            WebhookHint::Queue(base) => {
+                let matched: Vec<i64> = stored
+                    .iter()
+                    .filter(|s| s.state == "open")
+                    .filter(|s| branch_of(s, "target_branch").as_deref() == Some(base.as_str()))
+                    .filter(|s| {
+                        s.snapshot
+                            .pointer("/merge_queue/entry")
+                            .is_some_and(|e| !e.is_null())
+                    })
+                    .map(|s| s.key.number)
+                    .collect();
+                if matched.is_empty() && !named_pr {
                     numbers.insert(REPO_WORK);
                 }
                 numbers.extend(matched);
