@@ -76,6 +76,61 @@ pub struct Pending {
     pub cursor: Option<String>,
 }
 
+/// What a server from before the `X-Axl-Session` header answers a `/v1/events` request
+/// without `?session=` (axum's rejection of its `Query<SessionQuery>`).
+const OLD_SERVER_REJECTION: &str = "missing field `session`";
+
+/// Why a server from before the header cannot be subscribed to.
+pub const SERVER_TOO_OLD: &str = "the Axle server is older than this axl (it does not read \
+     the X-Axl-Session header): upgrade the server to the same version (or later) to get \
+     wake-ups";
+
+/// The answer [`open_events`] got.
+#[derive(Debug)]
+pub enum EventsReply {
+    /// The response, whatever its status, body unread.
+    Response(reqwest::Response),
+    /// A server from before the `X-Axl-Session` header ([`SERVER_TOO_OLD`]).
+    TooOld,
+    /// Any other 400, with its body (already read).
+    BadRequest(String),
+}
+
+/// Opens `session`'s `/v1/events` stream on `server_url` (no trailing `/`), with the
+/// replay asked for first, if any. The session goes in the `X-Axl-Session` header, never
+/// in the URL; a server too old to read it is told apart by its 400 ([`EventsReply::TooOld`]).
+/// A send error never carries the URL.
+pub async fn open_events(
+    stream_http: &reqwest::Client,
+    server_url: &str,
+    token: &str,
+    session: SessionId,
+    replay: Option<super::reexec::Replay>,
+) -> Result<EventsReply, reqwest::Error> {
+    use super::reexec::Replay;
+    let url = match replay {
+        Some(Replay::From(at)) => format!("{server_url}/v1/events?replay_from={at}"),
+        Some(Replay::Window(ms)) => format!("{server_url}/v1/events?replay_ms={ms}"),
+        None => format!("{server_url}/v1/events"),
+    };
+    let res = stream_http
+        .get(url)
+        .header(crate::mcp::SESSION_HEADER, session.to_string())
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    if res.status() != StatusCode::BAD_REQUEST {
+        return Ok(EventsReply::Response(res));
+    }
+    let body = res.text().await.unwrap_or_default();
+    Ok(if body.contains(OLD_SERVER_REJECTION) {
+        EventsReply::TooOld
+    } else {
+        EventsReply::BadRequest(body)
+    })
+}
+
 /// One watcher's connection to its session's receiver lease.
 #[derive(Clone)]
 pub struct ReceiverClient {
@@ -266,15 +321,27 @@ impl ReceiverClient {
         &self,
         stream_http: &reqwest::Client,
     ) -> Result<reqwest::Response, Rejected> {
-        let url = format!("{}/v1/events?session={}", self.server_url, self.session);
-        let res = stream_http
-            .get(url)
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|e| {
-                Rejected::Unreachable(format!("axle server unreachable: {}", e.without_url()))
-            })?;
+        // The session goes in a header, never the URL.
+        let reply = open_events(
+            stream_http,
+            &self.server_url,
+            &self.token,
+            self.session,
+            None,
+        )
+        .await
+        .map_err(|e| Rejected::Unreachable(format!("axle server unreachable: {e}")))?;
+        let res = match reply {
+            EventsReply::Response(res) => res,
+            EventsReply::TooOld => return Err(Rejected::Other(SERVER_TOO_OLD.to_string())),
+            EventsReply::BadRequest(body) => {
+                let detail: String = body.chars().take(200).collect();
+                return Err(Rejected::Other(format!(
+                    "axle server answered {}: {detail}",
+                    StatusCode::BAD_REQUEST
+                )));
+            }
+        };
         let status = res.status();
         if status.is_success() {
             return Ok(res);

@@ -17,6 +17,7 @@ pub mod natives;
 pub mod opencode_api;
 pub mod project;
 pub mod receiver;
+pub mod reexec;
 pub mod session_file;
 pub mod sse;
 pub mod wake;
@@ -108,6 +109,9 @@ pub struct Config {
     /// The canonical folder this bridge serves, recorded in the session file for hooks that
     /// pair with their bridge by workspace (OpenHands); `None` for every other harness.
     pub workspace: Option<String>,
+    /// This process took over from an older `axl` in place (`reexec`) and keeps its Axle
+    /// session: the presence loop heartbeats before it registers.
+    pub resumed: bool,
     /// When this bridge enrols its session (`crate::session_mode`).
     pub enrol: Enrol,
 }
@@ -209,7 +213,25 @@ impl Config {
             } else {
                 Enrol::AtStart
             },
+            resumed: false,
         }
+    }
+
+    /// Continues as the bridge this process was before an in-place switch: the same Axle
+    /// session, under the identity the old process resolved.
+    pub fn apply_resume(&mut self, r: &reexec::Resume) {
+        let id = &r.identity;
+        self.session_id = r.session_id;
+        self.host = id.host.clone();
+        self.harness = id.harness.clone();
+        self.project_key = id.project_key.clone();
+        self.folder = id.folder.clone();
+        self.server_url = id.server_url.clone();
+        self.server = id.server.clone();
+        self.scope = id.scope.clone();
+        self.resumed = true;
+        // Only an enrolled bridge switches in place (`run`), so this one is enrolled too.
+        self.enrol = Enrol::AtStart;
     }
 
     /// The bearer token (`AXL_TOKEN`, else this server's token file), or why there is none.
@@ -379,6 +401,13 @@ struct Inner {
     limits_sent: StdMutex<(Option<Vec<u8>>, Option<Instant>)>,
     /// `Enrol::OnFirstCall`: the presence loop the first tool call started.
     late_presence: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Wakes and resets being delivered: an in-place switch waits for them.
+    busy: reexec::Busy,
+    /// Set once the server turned out to be from before the `X-Axl-Session` header: no
+    /// wake stream subscribes again in this process (`wake::wake_loop`).
+    events_too_old: std::sync::atomic::AtomicBool,
+    /// The warnings logged so far (`Bridge::warn`), oldest first.
+    warnings: StdMutex<Vec<String>>,
 }
 
 /// The shortest time between two sends of the statusline's limits file.
@@ -485,8 +514,71 @@ impl Bridge {
                 limits_file,
                 limits_sent: StdMutex::new((None, None)),
                 late_presence: StdMutex::new(None),
+                busy: reexec::Busy::default(),
+                events_too_old: std::sync::atomic::AtomicBool::new(false),
+                warnings: StdMutex::default(),
             }),
         }
+    }
+
+    /// The chat sessions an older `axl` in this process had mapped (`reexec`).
+    /// Each with how long ago it was last active, so the next process keeps idle chats idle.
+    fn restore_chats(&self, chats: &[reexec::ResumedChat]) {
+        let now = Instant::now();
+        let mut seen = self.inner.native_seen.lock().expect("seen lock");
+        let mut mapped = self.inner.chats.lock().expect("chats lock");
+        for c in chats {
+            mapped.insert(c.session, c.native.clone());
+            // Never seen active, or longer ago than this clock can say: not active.
+            let Some(last_seen) = c
+                .idle_ms
+                .and_then(|ms| now.checked_sub(Duration::from_millis(ms)))
+            else {
+                continue;
+            };
+            seen.insert(
+                c.session,
+                NativeSeen {
+                    last_seen,
+                    registered: c.registered,
+                },
+            );
+        }
+    }
+
+    /// Continues the wake listeners of the process this one replaced in place (`reexec`):
+    /// each session's next stream asks the server to replay what was published since
+    /// `stopped_ms` (Unix milliseconds), skipping the wake and reset ids in `seen`, which
+    /// that process already took.
+    pub fn resume_listeners(&self, stopped_ms: Option<u64>, seen: &[String]) {
+        self.inner.busy.resume_from(stopped_ms, seen);
+    }
+
+    /// The mapped chat sessions as an in-place switch hands them over (`reexec`).
+    fn resumed_chats(&self) -> Vec<reexec::ResumedChat> {
+        let now = Instant::now();
+        let seen = self.inner.native_seen.lock().expect("seen lock");
+        let mut chats: Vec<_> = self
+            .inner
+            .chats
+            .lock()
+            .expect("chats lock")
+            .iter()
+            .map(|(id, native)| {
+                let s = seen.get(id);
+                reexec::ResumedChat {
+                    session: *id,
+                    native: native.clone(),
+                    idle_ms: s.map(|s| {
+                        u64::try_from(now.saturating_duration_since(s.last_seen).as_millis())
+                            .unwrap_or(u64::MAX)
+                    }),
+                    registered: s.is_some_and(|s| s.registered),
+                }
+            })
+            .collect();
+        chats.sort_by_key(|c| c.session);
+        chats
     }
 
     fn set_adapter(&self, adapter: Arc<dyn wake::WakeAdapter>) {
@@ -539,6 +631,21 @@ impl Bridge {
             eprintln!("{UNAVAILABLE}: {reason}");
             *last = Some(reason.to_string());
         }
+    }
+
+    /// Logs a warning to stderr (the bridge log) and keeps it ([`Bridge::warnings`]).
+    fn warn(&self, warning: &str) {
+        eprintln!("axl: warning: {warning}");
+        self.inner
+            .warnings
+            .lock()
+            .expect("warnings lock")
+            .push(warning.to_string());
+    }
+
+    /// The warnings this bridge has logged, oldest first.
+    pub fn warnings(&self) -> Vec<String> {
+        self.inner.warnings.lock().expect("warnings lock").clone()
     }
 
     /// Logs that the server is usable again, after a logged problem.
@@ -933,7 +1040,9 @@ impl Bridge {
             }
         };
         let process = self.inner.config.session_id;
-        let mut registered = false;
+        // A resumed bridge's session is registered already: heartbeat it (a server that
+        // forgot it answers 404, and it registers again).
+        let mut registered = self.inner.config.resumed;
         let mut tick = tokio::time::interval(self.inner.config.heartbeat);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -1221,9 +1330,14 @@ fn unavailable(reason: &str) -> CallToolResult {
 
 impl ServerHandler for Bridge {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("axle", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .build(),
+        )
+        .with_server_info(Implementation::new("axle", env!("CARGO_PKG_VERSION")))
+        .with_instructions(INSTRUCTIONS)
     }
 
     async fn list_tools(
@@ -1334,10 +1448,16 @@ impl Bridge {
 pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
     let env = Env::from_process();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let start = reexec::Start::detect(env.get(reexec::RESUME_ENV), std::process::id());
     let mut config = Config::resolve(harness, &cwd, &env);
+    if let Some(r) = start.resumed() {
+        // Only an enrolled bridge switches in place: the one it took over from was one.
+        config.apply_resume(r);
+    }
     // Codex starts its MCP servers for `codex exec` and `codex review` too, with only a few
     // environment variables: its own arguments tell a one-shot run.
     if config.enrol == Enrol::AtStart
+        && !config.resumed
         && config.harness == "codex"
         && let Some(command) =
             crate::session_mode::one_shot_codex_ancestor(std::os::unix::process::parent_id())
@@ -1345,8 +1465,11 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
         config.enrol = Enrol::OnFirstCall(command);
     }
     if config.enrol != Enrol::AtStart {
-        return run_unenrolled(config, stop).await;
+        return run_unenrolled(config, start, stop).await;
     }
+    let watch = reexec::enabled(env.get(reexec::AUTO_ENV))
+        .then(|| watch_setup(&env, &cwd, start.resumed()))
+        .flatten();
     // A Codex bridge marks itself live, so a hook can tell whether its thread can be tied
     // to exactly one bridge under the shared daemon.
     let session_id = config.session_id;
@@ -1376,6 +1499,12 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
     let adapter: Arc<dyn wake::WakeAdapter> =
         Arc::from(wake::select_adapter(&config, &env, config.state_pid()));
     let bridge = Bridge::new(config);
+    if let Some(r) = start.resumed() {
+        bridge.restore_chats(&r.chats);
+        bridge.inner.busy.restore(r.deferred.clone());
+        bridge.resume_listeners(r.listeners_stopped_ms, &r.seen);
+        bridge.inner.busy.restore_wake_books(r.wake_books.clone());
+    }
     let presence = tokio::spawn(bridge.clone().presence_loop());
     let wakes = if bridge.inner.config.harness == "opencode" {
         tokio::spawn(adapters::opencode_wakes(bridge.clone(), env))
@@ -1385,7 +1514,7 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
     };
 
     tokio::select! {
-        served = serve_stdio(bridge) => {
+        served = serve_stdio(bridge, start, watch) => {
             if let Err(e) = served {
                 eprintln!("axl: stdio MCP session ended: {e}");
             }
@@ -1402,7 +1531,7 @@ pub async fn run(harness: &str, stop: impl Future<Output = ()>) {
 
 /// A bridge that has not enrolled (`Enrol::OnFirstCall` or `Never`): no session file, no
 /// Codex mark, no presence and no wakes; it serves the tools until stdin closes.
-async fn run_unenrolled(config: Config, stop: impl Future<Output = ()>) {
+async fn run_unenrolled(config: Config, start: reexec::Start, stop: impl Future<Output = ()>) {
     match &config.enrol {
         Enrol::Never => eprintln!("axl: AXL_SESSION=off: no Axle session for this run"),
         Enrol::OnFirstCall(command) => eprintln!(
@@ -1413,7 +1542,8 @@ async fn run_unenrolled(config: Config, stop: impl Future<Output = ()>) {
     }
     let bridge = Bridge::new(config);
     tokio::select! {
-        served = serve_stdio(bridge.clone()) => {
+        // No in-place switch: a run this short is not worth one.
+        served = serve_stdio(bridge.clone(), start, None) => {
             if let Err(e) = served {
                 eprintln!("axl: stdio MCP session ended: {e}");
             }
@@ -1431,13 +1561,58 @@ async fn run_unenrolled(config: Config, stop: impl Future<Output = ()>) {
     }
 }
 
-async fn serve_stdio(bridge: Bridge) -> Result<(), String> {
+/// How the in-place switch watches this process's binary; `None` when it cannot tell
+/// which file that is.
+fn watch_setup(env: &Env, cwd: &Path, resumed: Option<&reexec::Resume>) -> Option<reexec::Watch> {
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let path_env = env.get("PATH").map(std::ffi::OsStr::new);
+    let launch = argv
+        .first()
+        .and_then(|a0| reexec::launch_path(a0, path_env, cwd))
+        .or_else(|| std::env::current_exe().ok())?;
+    Some(reexec::Watch {
+        launch,
+        argv,
+        poll: reexec::millis(env.get(reexec::POLL_ENV), reexec::POLL),
+        min_age: reexec::millis(env.get(reexec::MIN_AGE_ENV), reexec::MIN_AGE),
+        last_switch: resumed.map(|r| std::time::UNIX_EPOCH + Duration::from_secs(r.at)),
+    })
+}
+
+/// Serves MCP on stdin and stdout. With the switch on (or after one), through
+/// `reexec::StdioTransport`, which can hand the pipes to a new binary; with it off, through
+/// rmcp's own stdio transport.
+async fn serve_stdio(
+    bridge: Bridge,
+    start: reexec::Start,
+    watch: Option<reexec::Watch>,
+) -> Result<(), String> {
+    if watch.is_none() && !start.is_switch() {
+        let service = bridge
+            .serve(rmcp::transport::stdio())
+            .await
+            .map_err(|e| e.to_string())?;
+        service.waiting().await.map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let (transport, shared) = reexec::StdioTransport::start(&start);
     let service = bridge
-        .serve(rmcp::transport::stdio())
+        .clone()
+        .serve(transport)
         .await
         .map_err(|e| e.to_string())?;
-    service.waiting().await.map_err(|e| e.to_string())?;
-    Ok(())
+    if start.is_switch() {
+        // The tools may differ in this version: the client lists them again.
+        if let Err(e) = service.peer().notify_tool_list_changed().await {
+            eprintln!("axl: cannot tell the client the tools changed: {e}");
+        }
+    }
+    let watcher = watch.map(|w| tokio::spawn(reexec::watch(bridge, shared, w)));
+    let served = service.waiting().await.map_err(|e| e.to_string());
+    if let Some(w) = watcher {
+        w.abort();
+    }
+    served.map(|_| ())
 }
 
 #[cfg(test)]
@@ -1613,6 +1788,58 @@ mod tests {
         async fn poke(&self, _text: &str) -> wake::PokeOutcome {
             wake::PokeOutcome::Failed("stub".into())
         }
+    }
+
+    #[test]
+    fn a_switch_keeps_idle_chats_idle() {
+        let home = TempHome::new();
+        let env = Env::from_pairs([("HOME", home.0.to_str().unwrap())]);
+        let old = Bridge::new(Config::resolve("opencode", &home.0, &env));
+        let (active, idle, unseen) = (SessionId::new(), SessionId::new(), SessionId::new());
+        let now = Instant::now();
+        {
+            let mut chats = old.inner.chats.lock().unwrap();
+            chats.insert(active, "ses_active".into());
+            chats.insert(idle, "ses_idle".into());
+            chats.insert(unseen, "ses_unseen".into());
+            let mut seen = old.inner.native_seen.lock().unwrap();
+            seen.insert(
+                active,
+                NativeSeen {
+                    last_seen: now - Duration::from_secs(5),
+                    registered: true,
+                },
+            );
+            seen.insert(
+                idle,
+                NativeSeen {
+                    last_seen: now - NATIVE_IDLE - Duration::from_secs(60),
+                    registered: true,
+                },
+            );
+        }
+        assert_eq!(old.active_chat_sessions(), [active]);
+        let handed: Vec<reexec::ResumedChat> =
+            serde_json::from_value(serde_json::to_value(old.resumed_chats()).unwrap()).unwrap();
+
+        let new = Bridge::new(Config::resolve("opencode", &home.0, &env));
+        new.restore_chats(&handed);
+        assert_eq!(new.active_chat_sessions(), [active], "idle chats stay idle");
+        assert_eq!(new.inner.chats.lock().unwrap().len(), 3, "all stay mapped");
+        let (due, gone) = due_natives(
+            &new.inner.native_seen.lock().unwrap(),
+            Instant::now(),
+            NATIVE_IDLE,
+        );
+        assert_eq!(due, [(active, true)], "only the active chat heartbeats");
+        assert_eq!(gone, [idle]);
+        let seen = new.inner.native_seen.lock().unwrap();
+        let ago = Instant::now().saturating_duration_since(seen[&active].last_seen);
+        assert!(
+            ago >= Duration::from_secs(5) && ago < Duration::from_secs(10),
+            "{ago:?}"
+        );
+        assert!(!seen.contains_key(&unseen));
     }
 
     #[tokio::test]

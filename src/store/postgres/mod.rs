@@ -284,6 +284,17 @@ impl Store for PostgresStore {
         PostgresStore::prune_outbox(self, before, batch).await
     }
 
+    async fn outbox_since(
+        &self,
+        session: SessionId,
+        kinds: &[&str],
+        since: OffsetDateTime,
+        after_seq: i64,
+        limit: u32,
+    ) -> StoreResult<Vec<crate::store::OutboxEvent>> {
+        PostgresStore::outbox_since(self, session, kinds, since, after_seq, limit).await
+    }
+
     async fn upsert_project(
         &self,
         key: &str,

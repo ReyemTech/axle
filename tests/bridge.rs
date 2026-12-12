@@ -1542,10 +1542,392 @@ store_matrix!(
     }
 );
 
-/// A fake `/v1/events` whose streams end by themselves (a server restart, as the bridge
-/// sees it): the first connection ends at once, the second delivers a wake for the
-/// session and ends, and `/v1/wake/result` reports are recorded.
-async fn fake_restarting_events(connections: Arc<Mutex<u32>>, reports: Seen) -> String {
+// A bridge that switched binaries in place (`reexec`) loses nothing published while its
+// listener was stopped: its first stream asks the server for a replay, and what the old
+// process already took is not delivered twice.
+store_matrix!(
+    resumed_bridge_replays_wakes_published_in_the_gap,
+    |store: Arc<dyn Store>| async move {
+        let state = test_state(store);
+        let token = state.auth.create("wake").await.unwrap().1;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let _srv = serve(state.clone(), listener);
+
+        let cfg = wake_config(&server, &token);
+        register(&server, &token, &cfg).await;
+        let session = cfg.session_id;
+        let wake = |s, text: &str, id: &str| Event::WakeRequested {
+            session: s,
+            task: None,
+            trigger: WakeTrigger::HumanPost,
+            text: text.into(),
+            steer_ok: false,
+            id: Some(id.into()),
+        };
+        let stopped = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        // Taken by the old process just before it stopped; then, with no listener at all,
+        // one wake for this session and one for another.
+        for event in [
+            wake(session, "already taken", "wake-old"),
+            wake(session, "in the gap", "wake-gap"),
+            wake(axle::domain::SessionId::new(), "not for us", "wake-other"),
+        ] {
+            state.bus.publish(event).await.unwrap();
+        }
+        let adapter = Arc::new(Recording {
+            steers: Mutex::new(Vec::new()),
+            pokes: Mutex::default(),
+            outcome: PokeOutcome::Sent,
+        });
+        let bridge = axle::bridge::Bridge::new(cfg);
+        bridge.resume_listeners(Some(stopped - 500), &["wake-old".to_string()]);
+        let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+
+        wait_for("the gap's wake", || {
+            !adapter.pokes.lock().unwrap().is_empty()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        state
+            .bus
+            .publish(wake(session, "live", "wake-live"))
+            .await
+            .unwrap();
+        wait_for("the live wake", || adapter.pokes.lock().unwrap().len() >= 2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            *adapter.pokes.lock().unwrap(),
+            ["in the gap".to_string(), "live".to_string()],
+            "the gap's wake once, nothing taken before, nothing twice"
+        );
+        looped.abort();
+    }
+);
+
+// A replay longer than one page is sent whole, page by page, then `ReplayDone`, then the
+// live events on the same stream; the session comes from the `X-Axl-Session` header.
+store_matrix!(a_long_replay_is_paged_and_then_marked_done, |store: Arc<
+    dyn Store,
+>| async move {
+    let state = test_state(store);
+    let token = state.auth.create("wake").await.unwrap().1;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let _srv = serve(state.clone(), listener);
+    let cfg = wake_config(&server, &token);
+    register(&server, &token, &cfg).await;
+    let session = cfg.session_id;
+    for i in 0..1200 {
+        state
+            .bus
+            .publish(Event::WakeRequested {
+                session,
+                task: None,
+                trigger: WakeTrigger::HumanPost,
+                text: format!("w{i}"),
+                steer_ok: false,
+                id: Some(format!("wake-{i}")),
+            })
+            .await
+            .unwrap();
+    }
+    let mut res = reqwest::Client::new()
+        .get(format!("{server}/v1/events?replay_ms=60000"))
+        .bearer_auth(&token)
+        .header("x-axl-session", session.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "{}", res.status());
+    let mut parser = axle::bridge::sse::SseParser::default();
+    let mut wakes = 0;
+    let mut texts = Vec::new();
+    let done = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(chunk) = res.chunk().await.unwrap() {
+            for (event, data) in parser.push(&chunk) {
+                match event.as_str() {
+                    "WakeRequested" => {
+                        wakes += 1;
+                        let v: Value = serde_json::from_str(&data).unwrap();
+                        texts.push(v["text"].as_str().unwrap().to_string());
+                    }
+                    "ReplayDone" => return true,
+                    _ => {}
+                }
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(done);
+    assert_eq!(wakes, 1200);
+    let want: Vec<String> = (0..1200).map(|i| format!("w{i}")).collect();
+    assert_eq!(texts, want, "every page, in order, once");
+
+    // After the replay the same stream carries live events: none is lost behind it.
+    state
+        .bus
+        .publish(Event::WakeRequested {
+            session,
+            task: None,
+            trigger: WakeTrigger::HumanPost,
+            text: "live".into(),
+            steer_ok: false,
+            id: Some("wake-live".into()),
+        })
+        .await
+        .unwrap();
+    let live = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(chunk) = res.chunk().await.unwrap() {
+            for (event, data) in parser.push(&chunk) {
+                if event == "WakeRequested" {
+                    return data;
+                }
+            }
+        }
+        String::new()
+    })
+    .await
+    .unwrap();
+    assert!(live.contains("wake-live"), "{live}");
+});
+
+/// The events of one `/v1/events` stream, as (name, data), until `until` names one or 10 s
+/// pass.
+async fn read_events(res: &mut reqwest::Response, until: &str) -> Vec<(String, String)> {
+    let mut parser = axle::bridge::sse::SseParser::default();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(chunk) = res.chunk().await.unwrap() {
+            for (event, data) in parser.push(&chunk) {
+                let done = event == until;
+                out.push((event, data));
+                if done {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    out
+}
+
+/// A `/v1/events` request for `session`, named by its header, with `query`.
+async fn open_stream(
+    server: &str,
+    token: &str,
+    session: axle::domain::SessionId,
+    query: &str,
+) -> reqwest::Response {
+    let res = reqwest::Client::new()
+        .get(format!("{server}/v1/events{query}"))
+        .bearer_auth(token)
+        .header("x-axl-session", session.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "{}", res.status());
+    res
+}
+
+// A replay from the stream's last position (its `Cursor`) is counted by the server's clock
+// from that position, so a request that takes longer than any allowance to arrive still
+// gets the events published early in the gap; a window counted back from when the request
+// arrives does not.
+store_matrix!(
+    a_slow_replay_request_still_gets_the_whole_gap,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(axle::clock::TestClock::new(time::OffsetDateTime::now_utc()));
+        let config = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+            _ => None,
+        })
+        .unwrap();
+        let state = AppState::new(store, clock.clone(), config);
+        let token = state.auth.create("wake").await.unwrap().1;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let _srv = serve(state.clone(), listener);
+        let cfg = wake_config(&server, &token);
+        register(&server, &token, &cfg).await;
+        let session = cfg.session_id;
+
+        // The old listener's stream: its position is the last thing it read.
+        let mut res = open_stream(&server, &token, session, "").await;
+        let seen = read_events(&mut res, "Cursor").await;
+        let cursor: Value = serde_json::from_str(&seen.last().unwrap().1).unwrap();
+        let at = cursor["at"].as_u64().unwrap();
+        drop(res);
+
+        // Published one second into the gap; the new listener's request then takes 5 s.
+        clock.advance(time::Duration::seconds(1));
+        state
+            .bus
+            .publish(Event::WakeRequested {
+                session,
+                task: None,
+                trigger: WakeTrigger::HumanPost,
+                text: "early in the gap".into(),
+                steer_ok: false,
+                id: Some("wake-gap".into()),
+            })
+            .await
+            .unwrap();
+        clock.advance(time::Duration::seconds(5));
+
+        // The old way: the client's window (its own gap plus a 2 s allowance) counted back from
+        // when the server reads the request misses it.
+        let mut res = open_stream(&server, &token, session, "?replay_ms=3000").await;
+        let old = read_events(&mut res, "ReplayDone").await;
+        assert!(
+            !old.iter().any(|(e, _)| e == "WakeRequested"),
+            "the window misses it: {old:?}"
+        );
+        drop(res);
+
+        let mut res = open_stream(&server, &token, session, &format!("?replay_from={at}")).await;
+        let got = read_events(&mut res, "Cursor").await;
+        let names: Vec<&str> = got.iter().map(|(e, _)| e.as_str()).collect();
+        assert_eq!(names, ["WakeRequested", "ReplayDone", "Cursor"], "{got:?}");
+        assert!(got[0].1.contains("wake-gap"));
+        let next: Value = serde_json::from_str(&got[2].1).unwrap();
+        assert!(
+            next["at"].as_u64().unwrap() >= at + 6000,
+            "a fresh position: {got:?}"
+        );
+    }
+);
+
+// An event stamped before a position but written to the outbox after it (a slow commit:
+// the SQLite write lock held past the allowance) is still replayed from the client's
+// position: no position is issued while a publish is under way, so the client's last one
+// stays before the event's time.
+store_matrix!(
+    a_slow_outbox_write_is_never_stamped_before_a_position,
+    |store: Arc<dyn Store>| async move {
+        use common::pausing_store::PausingStore;
+
+        let paused_store = PausingStore::new(store);
+        let clock = Arc::new(axle::clock::TestClock::new(time::OffsetDateTime::now_utc()));
+        let config = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+            _ => None,
+        })
+        .unwrap();
+        let state = AppState::new(paused_store.clone(), clock.clone(), config);
+        let token = state.auth.create("wake").await.unwrap().1;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let _srv = serve(state.clone(), listener);
+        let cfg = wake_config(&server, &token);
+        register(&server, &token, &cfg).await;
+        let session = cfg.session_id;
+
+        // The client's position before the event.
+        let mut res = open_stream(&server, &token, session, "").await;
+        let seen = read_events(&mut res, "Cursor").await;
+        let at: u64 = serde_json::from_str::<Value>(&seen.last().unwrap().1).unwrap()["at"]
+            .as_u64()
+            .unwrap();
+        drop(res);
+
+        // A publish stamped one second later whose outbox write is held.
+        clock.advance(time::Duration::seconds(1));
+        let mut held = paused_store.pause_at("insert_outbox");
+        let publishing = {
+            let bus = state.bus.clone();
+            tokio::spawn(async move {
+                bus.publish(Event::WakeRequested {
+                    session,
+                    task: None,
+                    trigger: WakeTrigger::HumanPost,
+                    text: "written late".into(),
+                    steer_ok: false,
+                    id: Some("wake-late".into()),
+                })
+                .await
+                .unwrap();
+            })
+        };
+        held.reached().await;
+        // Held well past the 2 s allowance while a stream opens: it gives no position.
+        clock.advance(time::Duration::seconds(10));
+        let mut res = open_stream(&server, &token, session, "").await;
+        let early = tokio::time::timeout(Duration::from_millis(500), res.chunk()).await;
+        let early = match early {
+            Ok(Ok(Some(chunk))) => String::from_utf8_lossy(&chunk).to_string(),
+            _ => String::new(),
+        };
+        assert!(
+            !early.contains("Cursor"),
+            "no position while a publish is under way: {early}"
+        );
+        drop(res);
+
+        // The write commits; the client asks from the last position it has.
+        held.resume();
+        publishing.await.unwrap();
+        let mut res = open_stream(&server, &token, session, &format!("?replay_from={at}")).await;
+        let got = read_events(&mut res, "ReplayDone").await;
+        assert!(
+            got.iter()
+                .any(|(e, d)| e == "WakeRequested" && d.contains("wake-late")),
+            "replayed: {got:?}"
+        );
+
+        // Settled again: a new stream gets a position at once.
+        let mut res = open_stream(&server, &token, session, "").await;
+        let first = read_events(&mut res, "Cursor").await;
+        assert_eq!(first.last().map(|(e, _)| e.as_str()), Some("Cursor"));
+    }
+);
+
+// A position older than the outbox keeps is not replayed as if nothing were missing: the
+// server says `ReplayGone`, so the client reconciles instead.
+store_matrix!(a_position_past_retention_is_reported_gone, |store: Arc<
+    dyn Store,
+>| async move {
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        "AXL_OUTBOX_RETENTION_DAYS" => Some("1".into()),
+        _ => None,
+    })
+    .unwrap();
+    let state = AppState::new(store, Arc::new(SystemClock), config);
+    let token = state.auth.create("wake").await.unwrap().1;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let _srv = serve(state.clone(), listener);
+    let cfg = wake_config(&server, &token);
+    register(&server, &token, &cfg).await;
+    let two_days_ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        - 2 * 24 * 3600 * 1000;
+    let mut res = open_stream(
+        &server,
+        &token,
+        cfg.session_id,
+        &format!("?replay_from={two_days_ago}"),
+    )
+    .await;
+    let got = read_events(&mut res, "Cursor").await;
+    let names: Vec<&str> = got.iter().map(|(e, _)| e.as_str()).collect();
+    assert_eq!(names, ["ReplayGone", "Cursor"], "{got:?}");
+});
+
+/// A fake `/v1/events` whose first stream answers a replay with `ReplayGone`, then idles;
+/// later ones idle. Records what each request asked.
+async fn fake_gone_events(asked: Asked) -> String {
     use axum::extract::Query;
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::{get, post};
@@ -1554,24 +1936,461 @@ async fn fake_restarting_events(connections: Arc<Mutex<u32>>, reports: Seen) -> 
         .route(
             "/v1/events",
             get(
-                move |Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                move |headers: HeaderMap,
+                      Query(q): Query<std::collections::HashMap<String, String>>| async move {
                     let n = {
-                        let mut c = connections.lock().unwrap();
-                        *c += 1;
-                        *c
+                        let mut a = asked.lock().unwrap();
+                        a.push((
+                            q.get("replay_from").or(q.get("replay_ms")).cloned(),
+                            q.get("session").cloned(),
+                            headers
+                                .get("x-axl-session")
+                                .map(|v| v.to_str().unwrap().to_string()),
+                        ));
+                        a.len()
                     };
                     let body = if n == 1 {
-                        ": hello\n\n".to_string()
+                        "event: ReplayGone\ndata: {}\n\nevent: Cursor\ndata: {\"at\": 5}\n\n"
                     } else {
-                        let data = serde_json::json!({
-                            "session": q["session"], "task": null,
-                            "trigger": "queue", "text": "after restart",
-                        });
-                        format!("event: WakeRequested\ndata: {data}\n\n")
+                        ": nothing new\n\n"
                     };
                     ([("content-type", "text/event-stream")], body)
                 },
             ),
+        )
+        .route("/v1/wake/result", post(|| async { StatusCode::NO_CONTENT }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+// `ReplayGone` ends the replay for good (the bridge falls back to durable state: the inbox
+// on the next turn) instead of asking for the same lost gap again.
+#[tokio::test]
+async fn a_gone_replay_is_not_asked_for_again() {
+    let asked: Asked = Arc::default();
+    let server = fake_gone_events(asked.clone()).await;
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    let adapter = Arc::new(Recording {
+        steers: Mutex::default(),
+        pokes: Mutex::default(),
+        outcome: PokeOutcome::Sent,
+    });
+    let bridge = axle::bridge::Bridge::new(cfg.clone());
+    let stopped = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    bridge.resume_listeners(Some(stopped), &[]);
+    let looped = tokio::spawn(wake_loop(bridge, adapter, cfg.session_id));
+    wait_for("a stream after the gone replay", || {
+        asked.lock().unwrap().len() >= 3
+    })
+    .await;
+    looped.abort();
+    let asked = asked.lock().unwrap().clone();
+    assert!(
+        asked[0].0.is_some(),
+        "the first asks for a replay: {asked:?}"
+    );
+    for (i, a) in asked.iter().enumerate().skip(1) {
+        assert_eq!(a.0, None, "request {i}: no replay again: {asked:?}");
+    }
+}
+
+/// The session a bridge's `/v1/events` request names (its `X-Axl-Session` header).
+fn session_of(h: &axum::http::HeaderMap) -> String {
+    h.get("x-axl-session")
+        .expect("the bridge names its session in a header")
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+/// What each `/v1/events` request asked: (`replay_ms`, `session` in the query, the
+/// `X-Axl-Session` header).
+type Asked = Arc<Mutex<Vec<(Option<String>, Option<String>, Option<String>)>>>;
+
+/// A fake `/v1/events` for a resumed bridge: the first stream drops in the middle of its
+/// replay (no `ReplayDone`), the second replays it all and ends with `ReplayDone`, and later
+/// ones send nothing. Wake reports are accepted.
+async fn fake_dropping_replay(asked: Asked) -> String {
+    use axum::extract::Query;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, post};
+
+    let app = axum::Router::new()
+        .route(
+            "/v1/events",
+            get(
+                move |headers: HeaderMap,
+                      Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    let session = headers
+                        .get("x-axl-session")
+                        .map(|v| v.to_str().unwrap().to_string());
+                    let n = {
+                        let mut a = asked.lock().unwrap();
+                        a.push((
+                            q.get("replay_ms").cloned(),
+                            q.get("session").cloned(),
+                            session.clone(),
+                        ));
+                        a.len()
+                    };
+                    let s = session.or_else(|| q.get("session").cloned()).unwrap();
+                    let wake = |id: &str, text: &str| {
+                        let data = serde_json::json!({
+                            "session": s, "task": null, "trigger": "queue",
+                            "text": text, "id": id,
+                        });
+                        format!("event: WakeRequested\ndata: {data}\n\n")
+                    };
+                    let body = match n {
+                        1 => wake("wake-1", "first"),
+                        2 => format!(
+                            "{}{}event: ReplayDone\ndata: {{}}\n\n",
+                            wake("wake-1", "first"),
+                            wake("wake-2", "second")
+                        ),
+                        _ => ": nothing new\n\n".to_string(),
+                    };
+                    ([("content-type", "text/event-stream")], body)
+                },
+            ),
+        )
+        .route("/v1/wake/result", post(|| async { StatusCode::NO_CONTENT }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+// A replay that drops before its `ReplayDone` is asked for again on the next stream; what
+// the first one delivered is not delivered twice, and once it is complete no stream asks
+// for it again. The replay names the session in a header, never in the URL.
+#[tokio::test]
+async fn a_replay_cut_off_midway_is_asked_for_again() {
+    let asked: Asked = Arc::default();
+    let server = fake_dropping_replay(asked.clone()).await;
+    let cfg = wake_config(&server, "tok-1");
+    let session = cfg.session_id;
+    let adapter = Arc::new(Recording {
+        steers: Mutex::default(),
+        pokes: Mutex::default(),
+        outcome: PokeOutcome::Sent,
+    });
+    let bridge = axle::bridge::Bridge::new(cfg);
+    let stopped = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    bridge.resume_listeners(Some(stopped), &[]);
+    let looped = tokio::spawn(wake_loop(bridge, adapter.clone(), session));
+
+    wait_for("both wakes", || adapter.pokes.lock().unwrap().len() >= 2).await;
+    wait_for("a stream after the replay", || {
+        asked.lock().unwrap().len() >= 4
+    })
+    .await;
+    looped.abort();
+    assert_eq!(
+        *adapter.pokes.lock().unwrap(),
+        ["first".to_string(), "second".to_string()]
+    );
+    let asked = asked.lock().unwrap().clone();
+    for (i, (replay, query_session, header)) in asked.iter().enumerate() {
+        if i < 2 {
+            assert!(
+                replay.is_some(),
+                "stream {i} asks for the replay: {asked:?}"
+            );
+            assert_eq!(*query_session, None, "no session id in the URL");
+            assert_eq!(header.as_deref(), Some(session.to_string().as_str()));
+        } else {
+            assert_eq!(
+                *replay, None,
+                "stream {i}: the replay was complete: {asked:?}"
+            );
+        }
+    }
+}
+
+/// A fake `/v1/events` from before the `X-Axl-Session` header and the replay: it reads
+/// only `?session=` and answers 400 without it, like the old `Query<SessionQuery>` (a
+/// request that did name it would get one wake, then nothing).
+async fn fake_old_events(asked: Asked) -> String {
+    use axum::extract::Query;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+
+    let accepted = Arc::new(Mutex::new(0u32));
+    let app = axum::Router::new()
+        .route(
+            "/v1/events",
+            get(
+                move |headers: HeaderMap,
+                      Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    asked.lock().unwrap().push((
+                        q.get("replay_ms").cloned(),
+                        q.get("session").cloned(),
+                        headers
+                            .get("x-axl-session")
+                            .map(|v| v.to_str().unwrap().to_string()),
+                    ));
+                    let Some(s) = q.get("session").cloned() else {
+                        // axum's rejection of the old `Query<SessionQuery>`, word for word.
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            "Failed to deserialize query string: missing field `session`",
+                        )
+                            .into_response();
+                    };
+                    let n = {
+                        let mut a = accepted.lock().unwrap();
+                        *a += 1;
+                        *a
+                    };
+                    let body = if n == 1 {
+                        let data = serde_json::json!({
+                            "session": s, "task": null, "trigger": "queue",
+                            "text": "from an old server", "id": "wake-old",
+                        });
+                        format!("event: WakeRequested\ndata: {data}\n\n")
+                    } else {
+                        ": nothing new\n\n".to_string()
+                    };
+                    ([("content-type", "text/event-stream")], body).into_response()
+                },
+            ),
+        )
+        .route("/v1/wake/result", post(|| async { StatusCode::NO_CONTENT }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+// What an old server's `/v1/events` answered without `?session=` is axum's rejection of
+// `Query<SessionQuery>`, which `/v1/session` still uses: the bridge recognises exactly
+// that text, so an axum upgrade that changes it shows up here.
+store_matrix!(
+    an_old_servers_missing_session_rejection_is_recognised,
+    |store: Arc<dyn Store>| async move {
+        let state = test_state(store);
+        let token = state.auth.create("old").await.unwrap().1;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let _srv = serve(state.clone(), listener);
+        let res = reqwest::Client::new()
+            .get(format!("{server}/v1/session"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body = res.text().await.unwrap();
+        assert!(body.contains("missing field `session`"), "{body}");
+    }
+);
+
+/// A fake `/v1/events` that answers every request 400 for a reason of its own.
+async fn fake_bad_request_events(asked: Asked) -> String {
+    use axum::extract::Query;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::get;
+
+    let app = axum::Router::new().route(
+        "/v1/events",
+        get(
+            move |headers: HeaderMap,
+                  Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                asked.lock().unwrap().push((
+                    q.get("replay_ms").cloned(),
+                    q.get("session").cloned(),
+                    headers
+                        .get("x-axl-session")
+                        .map(|v| v.to_str().unwrap().to_string()),
+                ));
+                (StatusCode::BAD_REQUEST, "something else")
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+// A server from before the `X-Axl-Session` header answers the header alone with 400: the
+// bridge stops subscribing to it for the rest of the process after that one request (no
+// fail-and-retry loop), warns once that the server needs upgrading, and never puts the
+// session id in a URL.
+#[tokio::test]
+async fn a_server_older_than_the_session_header_is_asked_once_then_left_alone() {
+    let asked: Asked = Arc::default();
+    let server = fake_old_events(asked.clone()).await;
+    let mut cfg = wake_config(&server, "tok-1");
+    // Reconnects would come fast: a retry loop would show within the window below.
+    cfg.heartbeat = Duration::from_millis(20);
+    let session = cfg.session_id.to_string();
+    let adapter = Arc::new(Recording {
+        steers: Mutex::default(),
+        pokes: Mutex::default(),
+        outcome: PokeOutcome::Sent,
+    });
+    let bridge = axle::bridge::Bridge::new(cfg.clone());
+    // Resumed after a switch, so the stream asks for a replay too.
+    let stopped = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    bridge.resume_listeners(Some(stopped), &[]);
+    let looped = tokio::spawn(wake_loop(bridge.clone(), adapter.clone(), cfg.session_id));
+
+    wait_for("the first request", || !asked.lock().unwrap().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !looped.is_finished(),
+        "the listener waits, it does not exit"
+    );
+    looped.abort();
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "one request, then none: {asked:?}");
+    let (replay, query, header) = &asked[0];
+    assert!(replay.is_some(), "{asked:?}");
+    assert_eq!(*query, None, "no session id in the URL");
+    assert_eq!(header.as_deref(), Some(session.as_str()));
+    let warnings = bridge.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("upgrade the server"), "{warnings:?}");
+    assert!(adapter.pokes.lock().unwrap().is_empty());
+}
+
+// Any other 400 is not an old server's: the stream is retried as before (the replay is
+// dropped), with no upgrade warning and no session id in a URL.
+#[tokio::test]
+async fn another_bad_request_is_retried_without_the_replay() {
+    let asked: Asked = Arc::default();
+    let server = fake_bad_request_events(asked.clone()).await;
+    let mut cfg = wake_config(&server, "tok-1");
+    cfg.heartbeat = Duration::from_millis(20);
+    let session = cfg.session_id.to_string();
+    let adapter = Arc::new(Recording {
+        steers: Mutex::default(),
+        pokes: Mutex::default(),
+        outcome: PokeOutcome::Sent,
+    });
+    let bridge = axle::bridge::Bridge::new(cfg.clone());
+    let stopped = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    bridge.resume_listeners(Some(stopped), &[]);
+    let looped = tokio::spawn(wake_loop(bridge.clone(), adapter, cfg.session_id));
+    wait_for("a retry", || asked.lock().unwrap().len() >= 3).await;
+    looped.abort();
+    let asked = asked.lock().unwrap().clone();
+    assert!(
+        asked[0].0.is_some(),
+        "the first asks for the replay: {asked:?}"
+    );
+    for (i, (replay, query, header)) in asked.iter().enumerate() {
+        if i > 0 {
+            assert_eq!(*replay, None, "request {i}: {asked:?}");
+        }
+        assert_eq!(*query, None, "request {i}: no session id in the URL");
+        assert_eq!(header.as_deref(), Some(session.as_str()));
+    }
+    assert!(bridge.warnings().is_empty());
+}
+
+// `axl watch` against a server from before the header fails at once with an error that says
+// the server needs upgrading; any other 400 is reported as it is; a current server gets
+// the header alone. None of them sees the session id in a URL.
+#[tokio::test]
+async fn a_watch_stream_asks_for_a_server_upgrade_from_an_old_server() {
+    use axle::bridge::receiver::{ReceiverClient, Rejected};
+
+    let session = axle::domain::SessionId::new();
+    let me = Some(session.to_string());
+    let http = reqwest::Client::new();
+    let client_for = |server: &str| {
+        ReceiverClient::new(
+            server,
+            "tok-1".into(),
+            session,
+            ReceiverClient::new_receiver_id(),
+            reqwest::header::HeaderMap::new(),
+        )
+        .unwrap()
+    };
+
+    let asked: Asked = Arc::default();
+    let client = client_for(&fake_old_events(asked.clone()).await);
+    match client.events(&http).await {
+        Err(Rejected::Other(why)) => assert!(why.contains("upgrade the server"), "{why}"),
+        other => panic!("expected the upgrade error, got {other:?}"),
+    }
+    assert_eq!(*asked.lock().unwrap(), [(None, None, me.clone())]);
+
+    let asked: Asked = Arc::default();
+    let client = client_for(&fake_bad_request_events(asked.clone()).await);
+    for _ in 0..2 {
+        match client.events(&http).await {
+            Err(Rejected::Other(why)) => {
+                assert!(why.contains("something else"), "{why}");
+                assert!(!why.contains("upgrade"), "{why}");
+            }
+            other => panic!("expected the server's own 400, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [(None, None, me.clone()), (None, None, me.clone())]
+    );
+
+    let asked: Asked = Arc::default();
+    let client = client_for(&fake_dropping_replay(asked.clone()).await);
+    for _ in 0..2 {
+        assert!(client.events(&http).await.unwrap().status().is_success());
+    }
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [(None, None, me.clone()), (None, None, me.clone())]
+    );
+}
+
+/// A fake `/v1/events` whose streams end by themselves (a server restart, as the bridge
+/// sees it): the first connection ends at once, the second delivers a wake for the
+/// session and ends, and `/v1/wake/result` reports are recorded.
+async fn fake_restarting_events(connections: Arc<Mutex<u32>>, reports: Seen) -> String {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, post};
+
+    let app = axum::Router::new()
+        .route(
+            "/v1/events",
+            get(move |h: axum::http::HeaderMap| async move {
+                let q = session_of(&h);
+                let n = {
+                    let mut c = connections.lock().unwrap();
+                    *c += 1;
+                    *c
+                };
+                let body = if n == 1 {
+                    ": hello\n\n".to_string()
+                } else {
+                    let data = serde_json::json!({
+                        "session": q, "task": null,
+                        "trigger": "queue", "text": "after restart",
+                    });
+                    format!("event: WakeRequested\ndata: {data}\n\n")
+                };
+                ([("content-type", "text/event-stream")], body)
+            }),
         )
         .route(
             "/v1/wake/result",
@@ -1823,7 +2642,6 @@ async fn fake_dropping_events(
     connections: Arc<Mutex<u32>>,
     reports: Seen,
 ) -> String {
-    use axum::extract::Query;
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
@@ -1833,39 +2651,38 @@ async fn fake_dropping_events(
     let app = axum::Router::new()
         .route(
             "/v1/events",
-            get(
-                move |Query(q): Query<std::collections::HashMap<String, String>>| async move {
-                    let n = {
-                        let mut c = connections.lock().unwrap();
-                        *c += 1;
-                        *c as usize
-                    };
-                    let headers = [("content-type", "text/event-stream")];
-                    match streams.get(n - 1) {
-                        Some(wakes) => {
-                            let body: String = wakes
-                                .iter()
-                                .map(|(id, text, steer_ok)| {
-                                    let data = serde_json::json!({
-                                        "session": q["session"], "task": null,
-                                        "trigger": "human_post", "text": text,
-                                        "steer_ok": steer_ok, "id": id,
-                                    });
-                                    format!("event: WakeRequested\ndata: {data}\n\n")
-                                })
-                                .collect();
-                            (headers, body).into_response()
-                        }
-                        None => {
-                            let silent = futures_util::stream::once(async {
-                                Ok::<_, std::convert::Infallible>(": hello\n\n".to_string())
+            get(move |h: axum::http::HeaderMap| async move {
+                let q = session_of(&h);
+                let n = {
+                    let mut c = connections.lock().unwrap();
+                    *c += 1;
+                    *c as usize
+                };
+                let headers = [("content-type", "text/event-stream")];
+                match streams.get(n - 1) {
+                    Some(wakes) => {
+                        let body: String = wakes
+                            .iter()
+                            .map(|(id, text, steer_ok)| {
+                                let data = serde_json::json!({
+                                    "session": q, "task": null,
+                                    "trigger": "human_post", "text": text,
+                                    "steer_ok": steer_ok, "id": id,
+                                });
+                                format!("event: WakeRequested\ndata: {data}\n\n")
                             })
-                            .chain(futures_util::stream::pending());
-                            (headers, axum::body::Body::from_stream(silent)).into_response()
-                        }
+                            .collect();
+                        (headers, body).into_response()
                     }
-                },
-            ),
+                    None => {
+                        let silent = futures_util::stream::once(async {
+                            Ok::<_, std::convert::Infallible>(": hello\n\n".to_string())
+                        })
+                        .chain(futures_util::stream::pending());
+                        (headers, axum::body::Body::from_stream(silent)).into_response()
+                    }
+                }
+            }),
         )
         .route(
             "/v1/wake/result",
@@ -2258,7 +3075,6 @@ const PANE_SESSION: &str = "11111111-2222-4333-8444-555555555555";
 /// `ResetRequested` (after `after`) for whichever session opens it (asking for `expect`), and
 /// `/v1/handoff/reset` reports are recorded.
 async fn reset_server(seen: Seen, expect: String, still_wanted: bool, after: Duration) -> String {
-    use axum::extract::Query;
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::sse::{Event as Sse, KeepAlive};
     use axum::routing::{get, post};
@@ -2303,33 +3119,32 @@ async fn reset_server(seen: Seen, expect: String, still_wanted: bool, after: Dur
         )
         .route(
             "/v1/events",
-            get(
-                move |_h: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>| {
-                    let expect = expect.clone();
-                    async move {
-                        let data = serde_json::json!({
-                            "session": q["session"],
-                            "handoff": "01a23300-0000-7000-8000-000000000001",
-                            "driver": "herdr",
-                            "expect": expect,
-                            "id": "reset-1",
-                        });
-                        let first = futures_util::stream::once(async move {
-                            tokio::time::sleep(after).await;
-                            Ok::<_, std::convert::Infallible>(
-                                Sse::default()
-                                    .event("ResetRequested")
-                                    .data(data.to_string()),
-                            )
-                        });
-                        axum::response::Sse::new(futures_util::StreamExt::chain(
-                            first,
-                            futures_util::stream::pending(),
-                        ))
-                        .keep_alive(KeepAlive::default())
-                    }
-                },
-            ),
+            get(move |_h: HeaderMap| {
+                let q = session_of(&_h);
+                let expect = expect.clone();
+                async move {
+                    let data = serde_json::json!({
+                        "session": q,
+                        "handoff": "01a23300-0000-7000-8000-000000000001",
+                        "driver": "herdr",
+                        "expect": expect,
+                        "id": "reset-1",
+                    });
+                    let first = futures_util::stream::once(async move {
+                        tokio::time::sleep(after).await;
+                        Ok::<_, std::convert::Infallible>(
+                            Sse::default()
+                                .event("ResetRequested")
+                                .data(data.to_string()),
+                        )
+                    });
+                    axum::response::Sse::new(futures_util::StreamExt::chain(
+                        first,
+                        futures_util::stream::pending(),
+                    ))
+                    .keep_alive(KeepAlive::default())
+                }
+            }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());

@@ -171,6 +171,13 @@ The bridge also runs a presence loop: `POST /v1/register` at start and
 `POST /v1/heartbeat` every 30 seconds. If the server is unreachable it keeps serving the
 tool list and answers calls with `axle unavailable: <reason>` while it retries.
 
+The bridge also switches to a newly installed `axl` in place (`src/bridge/reexec.rs`): it reads
+stdin through its own line reader, so it can pause input at a line boundary, wait until no
+request, reply, wake or reset is in flight, write a resume file and `execv` the new binary with
+the same pid and pipes. The new process replays the client's `initialize` to itself, keeps the
+same Axle session and sends `notifications/tools/list_changed`. See
+[the CLI reference](cli.md#the-bridge-switches-to-a-new-axl-in-place).
+
 ## Stores
 
 The `Store` trait has two implementations with the same behavior, covered by the same test

@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::project::Env;
+use super::reexec::{BusyGuard, DeferredKind};
 use super::sse::SseParser;
 use super::{Bridge, Config, HTTP_TIMEOUT, Rejected};
 use crate::domain::{SessionId, TaskId, TurnState, WakeChannel, WakeTrigger};
@@ -320,6 +321,17 @@ pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>, session: S
     // that has not ended, up to 15 minutes) keeps running while the stream reconnects.
     let lanes = Lanes::new(&bridge, &adapter, session, &post_http);
     loop {
+        // A server from before the `X-Axl-Session` header cannot send wake-ups: this
+        // session waits without a stream (and without asking again) for the rest of the
+        // process; the tools and the in-place switch carry on.
+        if bridge
+            .inner
+            .events_too_old
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            bridge.set_wake_channel(session, WakeChannel::None);
+            std::future::pending::<()>().await;
+        }
         let round = AssertUnwindSafe(wake_round(&bridge, &adapter, session, &stream_http, &lanes))
             .catch_unwind()
             .await;
@@ -328,8 +340,29 @@ pub async fn wake_loop(bridge: Bridge, adapter: Arc<dyn WakeAdapter>, session: S
             Ok(Err(reason)) => bridge.problem(&reason),
             Err(_) => bridge.problem("wake listener failed unexpectedly; retrying"),
         }
+        // Stopped for an in-place switch that did not happen: listen again at once.
+        if bridge.inner.busy.switching() {
+            bridge.inner.busy.no_switch().await;
+            continue;
+        }
         tokio::time::sleep(delay).await;
     }
+}
+
+/// The server's marker after a replay (`/v1/events?replay_from=` or `?replay_ms=`).
+const REPLAY_DONE: &str = "ReplayDone";
+/// The server's answer to a `replay_from` older than its outbox keeps.
+const REPLAY_GONE: &str = "ReplayGone";
+/// The stream's position by the server's clock (`{"at": <Unix ms>}`).
+const CURSOR: &str = "Cursor";
+
+/// The `id` of a wake or reset event's data.
+fn event_id(data: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(data)
+        .ok()?
+        .get("id")?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// One subscription: re-checks the adapter, then reads the stream until it ends, fails, or
@@ -341,6 +374,8 @@ async fn wake_round(
     stream_http: &reqwest::Client,
     lanes: &Lanes,
 ) -> Result<(), String> {
+    // Never open a stream while an in-place switch is under way (`reexec`).
+    bridge.inner.busy.no_switch().await;
     let usable = adapter.check().await;
     // This session's resets are handled on every stream it opens: the pane's locator can
     // appear after the stream did (SessionStart writes `pane.json`), and `reset` looks the
@@ -366,16 +401,63 @@ async fn wake_round(
     }
     let config = &bridge.inner.config;
     let token = config.token()?;
-    let url = format!("{}/v1/events?session={session}", config.server_url);
-    let mut response = stream_http
-        .get(&url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| format!("wake stream: cannot reach the server at {url}: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("wake stream rejected ({})", response.status()));
+    let busy = &bridge.inner.busy;
+    // After the listeners stopped for an in-place switch (`reexec`): what was published
+    // since, replayed by the server; what was already taken is skipped below by its id.
+    let replay = busy.replay_for(session);
+    // The session goes in a header, never the URL.
+    let reply =
+        super::receiver::open_events(stream_http, &config.server_url, &token, session, replay)
+            .await
+            .map_err(|e| {
+                format!(
+                    "wake stream: cannot reach the server at {}: {e}",
+                    config.server_url
+                )
+            })?;
+    let mut response = match reply {
+        super::receiver::EventsReply::Response(r) if r.status().is_success() => r,
+        super::receiver::EventsReply::Response(r) => {
+            return Err(format!("wake stream rejected ({})", r.status()));
+        }
+        super::receiver::EventsReply::TooOld => {
+            // Said once per process, however many sessions find it.
+            if !bridge
+                .inner
+                .events_too_old
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                bridge.warn(super::receiver::SERVER_TOO_OLD);
+            }
+            return Ok(());
+        }
+        super::receiver::EventsReply::BadRequest(_) => {
+            // A 400 that is not an old server's: never a replay again (a retry would only
+            // repeat it), the stream itself is retried as before.
+            if replay.is_some() {
+                busy.replayed(session);
+            }
+            return Err(format!(
+                "wake stream rejected ({})",
+                reqwest::StatusCode::BAD_REQUEST
+            ));
+        }
+    };
+    // Wakes and resets deferred during a switch that did not happen, or handed over by the
+    // process before this one.
+    for d in bridge.inner.busy.take_deferred(session) {
+        match d.kind {
+            DeferredKind::Wake if usable => lanes.send(d.data),
+            DeferredKind::Reset => {
+                if let Some(r) = &resets {
+                    r.send(d.data);
+                }
+            }
+            // No wake channel now: kept for a round that has one.
+            DeferredKind::Wake => bridge.inner.busy.restore(vec![d]),
+        }
     }
+    let _reading = bridge.inner.busy.reading();
     let mut parser = SseParser::default();
     let read = async {
         loop {
@@ -387,6 +469,47 @@ async fn wake_round(
                 return Ok(());
             };
             for (event, data) in parser.push(&chunk) {
+                // The whole replay arrived: a stream that drops from now on does not ask
+                // for it again. One that drops before does, and skips what it already took.
+                // Every event before the marker has been handed over by now (to a lane, a
+                // reset worker or the deferred list, which all outlive this stream), since
+                // events are taken one by one, in order, with no await in between.
+                if event == REPLAY_DONE {
+                    busy.replayed(session);
+                    continue;
+                }
+                // The switch gap is older than the server keeps events: what it held is
+                // gone. Durable state is what is left: the session's mail stays in its
+                // inbox for the next turn (the hooks show it), and its tasks are unchanged.
+                if event == REPLAY_GONE {
+                    busy.replayed(session);
+                    bridge.problem(
+                        "wake stream: the server no longer has the events from before this \
+                         bridge switched in place; wake-ups from that gap are lost, unread \
+                         mail waits in the inbox for the next turn",
+                    );
+                    continue;
+                }
+                // Every event before this position has been taken (see `ReplayDone`).
+                if event == CURSOR {
+                    if let Some(at) = serde_json::from_str::<serde_json::Value>(&data)
+                        .ok()
+                        .and_then(|v| v.get("at")?.as_u64())
+                    {
+                        busy.cursor(session, at);
+                    }
+                    continue;
+                }
+                // A wake or reset this process (or the one before it) already took: a
+                // replay overlapping the live stream.
+                if matches!(
+                    event.as_str(),
+                    "WakeRequested" | "AutonomyWakeRequested" | "ResetRequested"
+                ) && let Some(id) = event_id(&data)
+                    && !busy.saw(&id)
+                {
+                    continue;
+                }
                 match event.as_str() {
                     "WakeRequested" | "AutonomyWakeRequested" if usable => lanes.send(data),
                     "WakeCancelled" => lanes.cancel(data),
@@ -401,6 +524,12 @@ async fn wake_round(
         }
     };
     let ended = tokio::select! {
+        // An in-place switch: stop taking events, so none is cut off by the exec. Each one
+        // read so far was handed to a lane (or deferred) synchronously. Looked at first, so
+        // a stream that opened after the listeners were counted as stopped takes (or
+        // cancels) nothing either.
+        biased;
+        () = bridge.inner.busy.switch_started() => Ok(()),
         r = read => r,
         () = adapter.closed() => {
             bridge.set_wake_channel(session, WakeChannel::None);
@@ -469,6 +598,27 @@ impl Default for Pending {
 }
 
 impl Pending {
+    /// What an in-place switch carries over (`reexec::WakeBook`).
+    fn book(&self) -> crate::bridge::reexec::WakeBook {
+        let state = self.state.lock().expect("pending lock");
+        crate::bridge::reexec::WakeBook {
+            settled_cleanup: state.settled_cleanup.order.iter().cloned().collect(),
+            cancelled: state.cancelled.order.iter().cloned().collect(),
+            cursor: None,
+        }
+    }
+
+    /// Starts from the book the process before this one left.
+    fn seed(&self, book: &crate::bridge::reexec::WakeBook) {
+        let mut state = self.state.lock().expect("pending lock");
+        for id in &book.settled_cleanup {
+            state.settled_cleanup.insert(id.clone());
+        }
+        for id in &book.cancelled {
+            state.cancelled.insert(id.clone());
+        }
+    }
+
     fn insert(&self, id: String) -> bool {
         let mut state = self.state.lock().expect("pending lock");
         if state.ids.contains(&id) {
@@ -552,8 +702,8 @@ impl Pending {
 /// One lane each means at most one steer in flight per session. The lanes live as long as
 /// the listener, so no held wake delays the stream's reconnect.
 struct Lanes {
-    steer: tokio::sync::mpsc::UnboundedSender<String>,
-    idle: tokio::sync::mpsc::UnboundedSender<String>,
+    steer: tokio::sync::mpsc::UnboundedSender<(String, BusyGuard)>,
+    idle: tokio::sync::mpsc::UnboundedSender<(String, BusyGuard)>,
     pending: Pending,
     http: reqwest::Client,
     session: SessionId,
@@ -569,6 +719,13 @@ impl Lanes {
         http: &reqwest::Client,
     ) -> Self {
         let pending = Pending::default();
+        // What these lanes remember of ids lives on across an in-place switch (`reexec`).
+        let reader = pending.clone();
+        let book = bridge
+            .inner
+            .busy
+            .track_wakes(session, Arc::new(move || reader.book()));
+        pending.seed(&book);
         Self {
             steer: lane(bridge, adapter, session, http, &pending),
             idle: lane(bridge, adapter, session, http, &pending),
@@ -586,7 +743,18 @@ impl Lanes {
 
     /// Queues one `WakeRequested` payload on its lane, unless the same wake is already
     /// queued or in flight. An unreadable payload still goes to a lane, which reports it.
+    /// During an in-place switch (`reexec`) it is deferred instead, never started, and
+    /// delivered by the process that runs next.
     fn send(&self, data: String) {
+        // Queued or delivering, an admitted wake holds off a switch.
+        let Some((data, busy)) =
+            self.bridge
+                .inner
+                .busy
+                .admit(self.session, DeferredKind::Wake, data)
+        else {
+            return;
+        };
         let wake = serde_json::from_str::<WakeData>(&data).ok();
         if let Some(id) = wake.as_ref().and_then(|w| w.id.clone())
             && !self.pending.insert(id)
@@ -598,7 +766,7 @@ impl Lanes {
         } else {
             &self.idle
         };
-        let _ = lane.send(data);
+        let _ = lane.send((data, busy));
     }
 
     /// Cancels a queued or in-flight wake, if the id belongs to this session's lanes.
@@ -609,8 +777,12 @@ impl Lanes {
         if cancel.session == self.session {
             let cancel_now = self.pending.cancel(&cancel.id);
             if cancel_now {
+                // The id has left the book an in-place switch carries over, so the cleanup
+                // holds off the exec until it is done (`reexec`).
+                let busy = self.bridge.inner.busy.hold();
                 let (bridge, adapter, id) = (self.bridge.clone(), self.adapter.clone(), cancel.id);
                 tokio::spawn(async move {
+                    let _busy = busy;
                     if let Err(reason) = adapter.cancel_delivery(&id).await {
                         bridge.problem(&format!("wake cancellation: {reason}"));
                     }
@@ -628,8 +800,8 @@ fn lane(
     session: SessionId,
     http: &reqwest::Client,
     pending: &Pending,
-) -> tokio::sync::mpsc::UnboundedSender<String> {
-    let (queue, mut work) = tokio::sync::mpsc::unbounded_channel::<String>();
+) -> tokio::sync::mpsc::UnboundedSender<(String, BusyGuard)> {
+    let (queue, mut work) = tokio::sync::mpsc::unbounded_channel::<(String, BusyGuard)>();
     let (bridge, adapter, http, pending) = (
         bridge.clone(),
         adapter.clone(),
@@ -637,7 +809,7 @@ fn lane(
         pending.clone(),
     );
     tokio::spawn(async move {
-        while let Some(data) = work.recv().await {
+        while let Some((data, _busy)) = work.recv().await {
             let id = serde_json::from_str::<WakeData>(&data)
                 .ok()
                 .and_then(|wake| wake.id);
@@ -824,16 +996,19 @@ struct ResetData {
 /// Pane resets, one at a time, each request once (by its id). Lives for one stream round;
 /// a reset in flight keeps running when the stream reconnects.
 struct Resets {
-    queue: tokio::sync::mpsc::UnboundedSender<String>,
+    queue: tokio::sync::mpsc::UnboundedSender<(String, BusyGuard)>,
+    busy: crate::bridge::reexec::Busy,
+    session: SessionId,
 }
 
 impl Resets {
     fn new(bridge: &Bridge, session: SessionId, http: &reqwest::Client) -> Self {
-        let (queue, mut work) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (queue, mut work) = tokio::sync::mpsc::unbounded_channel::<(String, BusyGuard)>();
+        let busy = bridge.inner.busy.clone();
         let (bridge, http) = (bridge.clone(), http.clone());
         tokio::spawn(async move {
             let mut done = std::collections::HashSet::new();
-            while let Some(data) = work.recv().await {
+            while let Some((data, _busy)) = work.recv().await {
                 let Ok(r) = serde_json::from_str::<ResetData>(&data) else {
                     bridge.problem("a reset event could not be read; ignoring it");
                     continue;
@@ -850,11 +1025,18 @@ impl Resets {
                 }
             }
         });
-        Self { queue }
+        Self {
+            queue,
+            busy,
+            session,
+        }
     }
 
+    /// Queues one reset, or defers it during an in-place switch (`reexec`).
     fn send(&self, data: String) {
-        let _ = self.queue.send(data);
+        if let Some(admitted) = self.busy.admit(self.session, DeferredKind::Reset, data) {
+            let _ = self.queue.send(admitted);
+        }
     }
 }
 
@@ -935,6 +1117,123 @@ mod tests {
         assert!(!pending.cancel("wake-1"));
         pending.begin("wake-1");
         assert!(!pending.finish("wake-1", false));
+    }
+
+    #[test]
+    fn a_switch_keeps_what_the_lanes_remember() {
+        use crate::bridge::reexec::{Busy, WakeBook};
+        let session = SessionId::new();
+        // The old process: one delivery that may have left a prompt queued, and one cancel
+        // that came before its wake.
+        let old = Pending::default();
+        assert!(old.insert("wake-2".into()));
+        old.begin("wake-2");
+        assert!(!old.finish("wake-2", true));
+        assert!(!old.cancel("wake-3"));
+        let old_busy = Busy::default();
+        let reader = old.clone();
+        old_busy.track_wakes(session, std::sync::Arc::new(move || reader.book()));
+        let books = old_busy.wake_books();
+        assert_eq!(
+            books,
+            [(
+                session,
+                WakeBook {
+                    settled_cleanup: vec!["wake-2".into()],
+                    cancelled: vec!["wake-3".into()],
+                    cursor: None,
+                }
+            )]
+        );
+        let books: Vec<(SessionId, WakeBook)> =
+            serde_json::from_value(serde_json::to_value(&books).unwrap()).unwrap();
+
+        // The new process: its lanes start from that book.
+        let busy = Busy::default();
+        busy.restore_wake_books(books);
+        let new = Pending::default();
+        let reader = new.clone();
+        new.seed(&busy.track_wakes(session, std::sync::Arc::new(move || reader.book())));
+        assert!(
+            new.cancel("wake-2"),
+            "a late cancel still cleans up the queued prompt"
+        );
+        assert!(
+            !new.insert("wake-3".into()),
+            "a wake cancelled before it arrived stays dropped"
+        );
+        assert_eq!(
+            busy.track_wakes(SessionId::new(), std::sync::Arc::new(WakeBook::default)),
+            WakeBook::default()
+        );
+    }
+
+    /// An adapter whose external cancellation runs until `release` is notified.
+    struct SlowCancel {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl WakeAdapter for SlowCancel {
+        fn channel(&self) -> WakeChannel {
+            WakeChannel::None
+        }
+        async fn check(&self) -> bool {
+            true
+        }
+        async fn turn_state(&self) -> Option<TurnState> {
+            None
+        }
+        async fn poke(&self, _text: &str) -> PokeOutcome {
+            PokeOutcome::Failed("stub".into())
+        }
+        async fn cancel_delivery(&self, _id: &str) -> Result<(), String> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+
+    // A cancel that arrives after its delivery settled has already left the book a switch
+    // carries over when its cleanup starts, so the cleanup holds off the switch until done.
+    #[tokio::test]
+    async fn a_late_cancellations_cleanup_holds_off_a_switch() {
+        let home = std::env::temp_dir().join(format!("axl-wake-cancel-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(home.join(".axl")).unwrap();
+        let env = super::super::project::Env::from_pairs([("HOME", home.to_str().unwrap())]);
+        let bridge = Bridge::new(crate::bridge::Config::resolve("opencode", &home, &env));
+        let session = SessionId::new();
+        let slow = Arc::new(SlowCancel {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let adapter: Arc<dyn WakeAdapter> = slow.clone();
+        let lanes = Lanes::new(&bridge, &adapter, session, &reqwest::Client::new());
+        assert!(lanes.pending.insert("wake-1".into()));
+        lanes.pending.begin("wake-1");
+        assert!(!lanes.pending.finish("wake-1", true));
+
+        lanes.cancel(json!({"session": session, "id": "wake-1"}).to_string());
+        let busy = &bridge.inner.busy;
+        assert!(!busy.idle(), "the cleanup counts as busy from the start");
+        assert!(!busy.begin_switch(), "no switch while it runs");
+        slow.started.notified().await;
+        assert!(
+            busy.wake_books().is_empty(),
+            "the id is no longer in the book"
+        );
+        assert!(!busy.idle());
+        slow.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !busy.idle() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("idle once the cleanup is done");
+        assert!(busy.begin_switch());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

@@ -2,8 +2,9 @@
 
 use time::OffsetDateTime;
 
-use crate::domain::ProjectId;
-use crate::store::StoreResult;
+use crate::domain::{ProjectId, SessionId};
+use crate::store::{OutboxEvent, StoreError, StoreResult};
+use sqlx::Row;
 
 use super::SqliteStore;
 use super::common::ts;
@@ -69,5 +70,42 @@ impl SqliteStore {
                 return Ok(deleted);
             }
         }
+    }
+
+    pub(super) async fn outbox_since(
+        &self,
+        session: SessionId,
+        kinds: &[&str],
+        since: OffsetDateTime,
+        after_seq: i64,
+        limit: u32,
+    ) -> StoreResult<Vec<OutboxEvent>> {
+        let kinds = serde_json::to_string(kinds).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        let q = sqlx::query(
+            "SELECT seq, kind, payload, created_at FROM outbox
+              WHERE scope_id = ?1 AND created_at >= ?2 AND seq > ?6
+                AND kind IN (SELECT value FROM json_each(?3))
+                AND json_extract(payload, '$.session') = ?5
+              ORDER BY seq LIMIT ?4",
+        )
+        .bind(self.db.scope())
+        .bind(ts::enc(since))
+        .bind(kinds)
+        .bind(i64::from(limit))
+        .bind(session.to_string())
+        .bind(after_seq);
+        let rows = q.fetch_all(&mut *self.db.read().await?).await?;
+        rows.iter()
+            .map(|row| {
+                let payload: String = row.try_get("payload")?;
+                Ok(OutboxEvent {
+                    seq: row.try_get("seq")?,
+                    kind: row.try_get("kind")?,
+                    payload: serde_json::from_str(&payload)
+                        .map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                    created_at: ts::dec(&row.try_get::<String, _>("created_at")?)?,
+                })
+            })
+            .collect()
     }
 }

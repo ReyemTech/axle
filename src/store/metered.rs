@@ -353,6 +353,22 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn outbox_since(
+        &self,
+        session: SessionId,
+        kinds: &[&str],
+        since: OffsetDateTime,
+        after_seq: i64,
+        limit: u32,
+    ) -> StoreResult<Vec<OutboxEvent>> {
+        self.timed(
+            "outbox_since",
+            self.inner
+                .outbox_since(session, kinds, since, after_seq, limit),
+        )
+        .await
+    }
+
     async fn upsert_project(
         &self,
         key: &str,

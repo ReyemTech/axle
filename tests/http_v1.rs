@@ -203,7 +203,10 @@ async fn next_event(
                     data = Some(serde_json::from_str(d).unwrap());
                 }
             }
-            if let (Some(n), Some(d)) = (name, data) {
+            // The stream's positions (`Cursor`) are not what these tests look for.
+            if let (Some(n), Some(d)) = (name, data)
+                && n != "Cursor"
+            {
                 return Some((n, d));
             }
         }

@@ -1766,14 +1766,217 @@ pub struct SessionQuery {
 /// its JSON. A subscriber that falls behind gets a `Lagged` event (data: how many were
 /// dropped) and should re-read its inbox; the server re-resolves the session's agent and
 /// project at that point, in case a dropped event was a merge. The stream ends when the server shuts down.
+/// `/v1/events`' query: the session, and optionally a replay window.
+#[derive(Debug, Deserialize)]
+pub struct EventsQuery {
+    /// The session; without it, the `X-Axl-Session` header names it (what a bridge sends,
+    /// so its session id is not in the URL).
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    /// Replays this session's wake, cancel and reset events published in the last this many
+    /// milliseconds (at most `REPLAY_MAX`) before the live ones: a bridge that switched
+    /// binaries in place asks for the time its listener was stopped, so nothing published
+    /// in that gap is lost. Live events already replayed are not sent again.
+    #[serde(default)]
+    pub replay_ms: Option<u64>,
+    /// Replays from an outbox position this stream's server named before (a `Cursor`
+    /// event's `at`, Unix milliseconds by the server's clock), however long ago, as long as
+    /// the outbox still holds it; otherwise sends `ReplayGone`. Wins over `replay_ms`.
+    #[serde(default)]
+    pub replay_from: Option<u64>,
+}
+
+/// The longest replay `/v1/events` serves.
+const REPLAY_MAX: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// The events read per page of a replay; one page at a time is held in memory.
+const REPLAY_PAGE: u32 = 500;
+/// Sent after a replay's events, so the client knows it has all of them.
+pub const REPLAY_DONE: &str = "ReplayDone";
+/// Sent instead of a replay whose `replay_from` is older than the outbox keeps: the events
+/// may be gone, so the client reconciles from durable state.
+pub const REPLAY_GONE: &str = "ReplayGone";
+/// The stream's position in the outbox (`{"at": <Unix ms>}` by the server's clock): every
+/// event this session's stream carries from before `at` (less `CURSOR_SLACK`) was sent
+/// ahead of it. Issued only while no publish is under way (`EventBus::settled`), so a slow
+/// outbox write is never stamped before it. A client keeps the last one it read to ask for
+/// `replay_from` after a gap.
+pub const CURSOR: &str = "Cursor";
+/// How far back of a cursor a replay starts: the time between an event's outbox row
+/// getting its timestamp and its broadcast, inside this server (never a client's latency).
+const CURSOR_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often a live stream that has caught up sends a fresh `Cursor`.
+const CURSOR_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A `Cursor` event at `at`.
+fn cursor_event(at: time::OffsetDateTime) -> SseEvent {
+    let ms = i64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
+    SseEvent::default()
+        .event(CURSOR)
+        .data(serde_json::json!({ "at": ms }).to_string())
+}
+/// The events a replay covers: those only this session's stream carries.
+const REPLAY_KINDS: [&str; 4] = [
+    "WakeRequested",
+    "AutonomyWakeRequested",
+    "WakeCancelled",
+    "ResetRequested",
+];
+
+/// The ids of the wakes and resets a replay sent, so the live stream skips them.
+type ReplayedIds = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
+/// One page of a replay as SSE events, recording the wake and reset ids in `ids`.
+fn replay_page(rows: Vec<crate::store::OutboxEvent>, ids: &ReplayedIds) -> Vec<SseEvent> {
+    let mut seen = ids.lock().expect("replayed ids lock");
+    rows.into_iter()
+        .map(|row| {
+            if row.kind != "WakeCancelled"
+                && let Some(id) = row.payload.get("id").and_then(serde_json::Value::as_str)
+            {
+                seen.insert(id.to_string());
+            }
+            SseEvent::default()
+                .event(row.kind)
+                .data(row.payload.to_string())
+        })
+        .collect()
+}
+
+/// This session's replayable events from the outbox since `since`, read page by
+/// page as the client takes them, every page until the outbox has no more, then
+/// `ReplayDone`. Its first page is read before responding (a store error is a 500); a
+/// later store error yields `None`, which ends the whole response without `ReplayDone`
+/// so the client asks again, rather than continuing live after a partial replay.
+async fn replay(
+    state: &AppState,
+    session: SessionId,
+    since: time::OffsetDateTime,
+    ids: ReplayedIds,
+) -> Result<impl Stream<Item = Option<SseEvent>> + use<>, ApiError> {
+    let first = state
+        .store
+        .outbox_since(session, &REPLAY_KINDS, since, 0, REPLAY_PAGE)
+        .await
+        .map_err(ApiError::internal)?;
+    let store = state.store.clone();
+    // (the page in hand, whether more may follow, done)
+    let init = (Some(first), false);
+    let pages = futures_util::stream::unfold(init, move |(page, done)| {
+        let (store, ids) = (store.clone(), ids.clone());
+        async move {
+            if done {
+                return None;
+            }
+            let Some(page) = page else {
+                // A later page failed: end everything here.
+                return Some((vec![None], (None, true)));
+            };
+            let full = page.len() == REPLAY_PAGE as usize;
+            let after = page.last().map_or(0, |r| r.seq);
+            let mut events: Vec<Option<SseEvent>> =
+                replay_page(page, &ids).into_iter().map(Some).collect();
+            if !full {
+                events.push(Some(SseEvent::default().event(REPLAY_DONE).data("{}")));
+                return Some((events, (None, true)));
+            }
+            let next = match store
+                .outbox_since(session, &REPLAY_KINDS, since, after, REPLAY_PAGE)
+                .await
+            {
+                Ok(next) => Some(next),
+                Err(e) => {
+                    eprintln!("axl: replaying events for session {session}: {e}");
+                    None
+                }
+            };
+            Some((events, (next, false)))
+        }
+    });
+    Ok(futures_util::StreamExt::flat_map(
+        pages,
+        futures_util::stream::iter,
+    ))
+}
+
+/// The id of a live wake or reset event, to match against a replay.
+fn replayable_id(event: &Event) -> Option<&str> {
+    match event {
+        Event::WakeRequested { id, .. } | Event::AutonomyWakeRequested { id, .. } => id.as_deref(),
+        Event::ResetRequested { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
 async fn events(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
-    Query(q): Query<SessionQuery>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<EventsQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    let r = session_for(&state, token, q.session).await?;
+    let from_header = headers
+        .get(crate::mcp::SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<SessionId>().ok());
+    let Some(session) = q.session.or(from_header) else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "name the session: ?session=<id> or the X-Axl-Session header",
+        ));
+    };
+    let r = session_for(&state, token, session).await?;
     // Subscribe before responding, so nothing published after this request is missed.
     let rx = state.bus.subscribe();
+    // Read after subscribing: everything published from now on is in `rx`, so this is the
+    // stream's first position (sent once the replay is through).
+    let opened = state.clock.now();
+    // A position is issued only once no publish that might be stamped before it is still
+    // writing (`EventBus::settled`) and nothing broadcast since the subscription waits to
+    // be sent after it; otherwise this stream's first one is the periodic one.
+    let opened_settled = state.bus.settled() && rx.is_empty();
+    // Read after subscribing: an event published in between is in both, and the live copy
+    // is skipped by its id (the live part starts only after the whole replay was sent).
+    let replayed_ids = ReplayedIds::default();
+    use futures_util::StreamExt as _;
+    let replayed: Option<futures_util::stream::BoxStream<'static, Option<SseEvent>>> =
+        match (q.replay_from, q.replay_ms) {
+            // From the client's last position, by this server's clock: how long its request
+            // took to arrive does not move it.
+            (Some(from), _) => {
+                let from =
+                    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(from) * 1_000_000)
+                        .map_err(|_| {
+                        ApiError::new(StatusCode::BAD_REQUEST, "replay_from is out of range")
+                    })?;
+                let kept = state.config.outbox_retention_days;
+                if kept > 0 && from < opened - time::Duration::days(i64::from(kept)) {
+                    // Older than the outbox keeps: events may be gone, and a partial replay
+                    // must not pass for a whole one.
+                    let gone = SseEvent::default().event(REPLAY_GONE).data("{}");
+                    Some(futures_util::stream::iter([Some(gone)]).boxed())
+                } else {
+                    Some(
+                        replay(
+                            &state,
+                            r.session.id,
+                            from - CURSOR_SLACK,
+                            replayed_ids.clone(),
+                        )
+                        .await?
+                        .boxed(),
+                    )
+                }
+            }
+            // No position known: a window back from now.
+            (None, Some(ms)) => {
+                let since = opened - std::time::Duration::from_millis(ms).min(REPLAY_MAX);
+                Some(
+                    replay(&state, r.session.id, since, replayed_ids.clone())
+                        .await?
+                        .boxed(),
+                )
+            }
+            (None, None) => None,
+        };
     let watcher = Watcher {
         store: state.store.clone(),
         session: r.session.id,
@@ -1783,39 +1986,74 @@ async fn events(
     let shutdown = state.shutdown.clone();
     // Counted while the stream lives: dropped when it ends or the client goes away.
     let counted = state.metrics.sse_subscriber(crate::metrics::SseStream::V1);
-    let init = (rx, watcher, counted);
-    let stream = futures_util::stream::unfold(init, move |(mut rx, mut w, counted)| {
-        let shutdown = shutdown.clone();
-        async move {
-            loop {
-                let received = tokio::select! {
-                    received = rx.recv() => received,
-                    // End the response so graceful shutdown is not held open by this client.
-                    () = shutdown.wait() => return None,
-                };
-                match received {
-                    Ok(event) => {
-                        if w.wants(&event).await {
-                            let sse = SseEvent::default()
-                                .event(event.name())
-                                .data(event.into_sse_data());
-                            return Some((Ok(sse), (rx, w, counted)));
+    let mut cursors = tokio::time::interval(CURSOR_EVERY);
+    cursors.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is now: the opening cursor is sent separately.
+    cursors.reset();
+    let clock = state.clock.clone();
+    let bus = state.bus.clone();
+    let init = (rx, watcher, counted, cursors);
+    let stream =
+        futures_util::stream::unfold(init, move |(mut rx, mut w, counted, mut cursors)| {
+            let shutdown = shutdown.clone();
+            let replayed_ids = replayed_ids.clone();
+            let clock = clock.clone();
+            let bus = bus.clone();
+            async move {
+                loop {
+                    let received = tokio::select! {
+                        received = rx.recv() => received,
+                        _ = cursors.tick() => {
+                            // Only once every event stamped before it has been broadcast (no
+                            // publish under way) and taken (sent, or not wanted): read the
+                            // clock first, then look.
+                            let at = clock.now();
+                            if bus.settled() && rx.is_empty() {
+                                return Some((Ok(cursor_event(at)), (rx, w, counted, cursors)));
+                            }
+                            continue;
                         }
-                    }
-                    Err(RecvError::Lagged(n)) => {
-                        // A dropped `ProjectMerged` would leave the watcher on retired ids, so
-                        // re-resolve the session rather than rely on having seen the hint.
-                        if let Err(e) = w.reload().await {
-                            eprintln!("axl: reloading session {} after lag: {e}", w.session);
+                        // End the response so graceful shutdown is not held open by this client.
+                        () = shutdown.wait() => return None,
+                    };
+                    match received {
+                        Ok(event) => {
+                            if replayable_id(&event).is_some_and(|id| {
+                                replayed_ids.lock().expect("replayed ids lock").contains(id)
+                            }) {
+                                continue;
+                            }
+                            if w.wants(&event).await {
+                                let sse = SseEvent::default()
+                                    .event(event.name())
+                                    .data(event.into_sse_data());
+                                return Some((Ok(sse), (rx, w, counted, cursors)));
+                            }
                         }
-                        let sse = SseEvent::default().event("Lagged").data(n.to_string());
-                        return Some((Ok(sse), (rx, w, counted)));
+                        Err(RecvError::Lagged(n)) => {
+                            // A dropped `ProjectMerged` would leave the watcher on retired ids, so
+                            // re-resolve the session rather than rely on having seen the hint.
+                            if let Err(e) = w.reload().await {
+                                eprintln!("axl: reloading session {} after lag: {e}", w.session);
+                            }
+                            let sse = SseEvent::default().event("Lagged").data(n.to_string());
+                            return Some((Ok(sse), (rx, w, counted, cursors)));
+                        }
+                        Err(RecvError::Closed) => return None,
                     }
-                    Err(RecvError::Closed) => return None,
                 }
             }
-        }
-    });
+        });
+    // The replay, then the stream's first position, then the live events; a `None` (a
+    // replay that could not finish) ends the response there, before any position.
+    let stream = futures_util::stream::iter(replayed)
+        .flatten()
+        .chain(futures_util::stream::iter(
+            opened_settled.then(|| Some(cursor_event(opened))),
+        ))
+        .chain(stream.map(|live: Result<SseEvent, Infallible>| live.ok()))
+        .take_while(|e| std::future::ready(e.is_some()))
+        .filter_map(|e| std::future::ready(e.map(Ok::<_, Infallible>)));
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 

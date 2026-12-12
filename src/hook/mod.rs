@@ -1348,6 +1348,7 @@ async fn upgrade_notices(
             server.as_deref(),
             latest.as_deref(),
         ),
+        in_place: upgrade::upgrades_in_place(env(crate::bridge::reexec::AUTO_ENV).as_deref()),
     };
     let record = session
         .as_ref()
@@ -3161,7 +3162,7 @@ mod tests {
     fn upgrade_notices_take_priority_over_the_rules() {
         use super::budget::{PART_SEP, json_len};
         use super::{RULES_POINTER, StartExtra, compose_start, upgrade};
-        let notice = upgrade::outdated_text("0.1.0", "0.2.0");
+        let notice = upgrade::outdated_text("0.1.0", "0.2.0", true);
         let x = StartExtra {
             upgrade: vec![notice.clone()],
             ..StartExtra::default()
