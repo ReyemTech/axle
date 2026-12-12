@@ -3,8 +3,8 @@
 //! number series (one statement per table, so a million rows take seconds, not minutes).
 //!
 //! The sizes are the full-scale dataset times `AXL_BENCH_SCALE` (default `0.1`):
-//! 1,000,000 usage records over 400 days (about 17% split across two tasks), 30 agents in
-//! 5 projects, 5 models, 6,000 sessions (30 live, a tenth hidden), 50,000 tasks with their
+//! 1,000,000 usage records over 400 days (five sessions at a time; about 17% split across
+//! two tasks), 30 agents in 5 projects, 5 models, 6,000 sessions (30 live, a tenth hidden), 50,000 tasks with their
 //! events and delivery stages, 200,000 engine observations over 30 days and 6,000 PR
 //! snapshots. `AXL_BENCH_SCALE=1` is the full dataset.
 //!
@@ -281,17 +281,23 @@ impl Seeder {
         }
     }
 
-    /// Usage records spread evenly over 400 days (newest first), each by session `i % S`
-    /// (so by that session's agent and project), in 5 models; every fifth record not on
-    /// "no task" is split across two tasks. Seed `base` and `tasks` first.
+    /// Usage records spread evenly over 400 days (newest first), about 104 an hour. Five
+    /// sessions work at a time, each for 8 hours (session `(h / 8) * 5 + i % 5` of hour `h`,
+    /// modulo the sessions seeded), each in one model, billed by its agent (every fourth
+    /// agent `api`), on a task that changes every two hours; a seventh of the records are on
+    /// "no task" and a fifth of the rest split across two tasks. Seed `base` and `tasks`
+    /// first.
     pub async fn usage(&self) {
         let scope = &self.scope;
         let (u, s, t) = (self.sizes.usage, self.sizes.sessions, self.sizes.tasks);
+        let hours = 400 * 24;
         let n = self.numbers(u);
-        let (id, session) = (self.uid(10, "i"), self.uid(3, &format!("i % {s}")));
+        let hour = format!("(i * {hours} / {u})");
+        let sess = format!("((({hour} / 8) * 5 + i % 5) % {s})");
+        let (id, session) = (self.uid(10, "i"), self.uid(3, &sess));
         let (agent, project) = (
-            self.uid(2, &format!("(i % {s}) % 30")),
-            self.uid(1, &format!("((i % {s}) % 30) % 5")),
+            self.uid(2, &format!("({sess} % 30)")),
+            self.uid(1, &format!("(({sess} % 30) % 5)")),
         );
         let at = self.ago(&format!("i * {} / {u}", 400 * DAY));
         let token = self.text_uuid(&self.token.to_string());
@@ -303,24 +309,25 @@ impl Seeder {
                      cache_write_5m_tokens, cache_write_1h_tokens, cache_read_tokens,
                      reasoning_tokens, billing, cost_micros, parser, occurred_at, received_at)
              SELECT {scope}, {id},
-                    CASE ((i % {s}) % 30) % 3 WHEN 0 THEN 'claude-code' WHEN 1 THEN 'codex'
+                    CASE ({sess} % 30) % 3 WHEN 0 THEN 'claude-code' WHEN 1 THEN 'codex'
                          ELSE 'opencode' END,
                     'k' || i, {session}, {agent}, {project}, {token},
-                    CASE i % 5 WHEN 0 THEN 'claude-opus-5-5' WHEN 1 THEN 'claude-sonnet-5'
+                    CASE {sess} % 5 WHEN 0 THEN 'claude-opus-5-5' WHEN 1 THEN 'claude-sonnet-5'
                          WHEN 2 THEN 'gpt-6-codex' WHEN 3 THEN 'gpt-6-mini'
                          ELSE 'claude-haiku-5' END,
                     100 + i % 900, 50 + i % 400, (i % 3) * 100, 0, 1000 + i % 5000, 0,
-                    CASE WHEN i % 4 = 0 THEN 'api' ELSE 'subscription' END,
+                    CASE WHEN ({sess} % 30) % 4 = 0 THEN 'api' ELSE 'subscription' END,
                     CASE WHEN i % 50 = 0 THEN NULL ELSE 10 + i % 1000 END,
                     'bench/1', {at}, {at}
                FROM n"
             ),
         )
         .await;
-        let split = "i % 5 = 0 AND i % 7 <> 0";
+        let split = "i % 7 <> 0 AND (i / 5) % 5 = 0";
+        let task = format!("((({hour} / 2) * 5 + i % 5) % {t})");
         let (first, second) = (
-            self.uid(20, &format!("i % {t}")),
-            self.uid(20, &format!("(i + 1) % {t}")),
+            self.uid(20, &task),
+            self.uid(20, &format!("(({task} + 1) % {t})")),
         );
         self.run(
             "usage_allocations",
@@ -339,6 +346,14 @@ impl Seeder {
             ),
         )
         .await;
+    }
+
+    /// The usage rollup computed from the seeded raw rows (a seed writes no deltas).
+    pub async fn usage_rollup(&self, store: &dyn axle::store::Store) {
+        store
+            .rebuild_rollup(axle::store::rollup::RollupDomain::Usage, None, self.now)
+            .await
+            .expect("rebuild the usage rollup");
     }
 
     /// Engine observations over 30 days across 20 repos (a quarter repo reads, `number = 0`;

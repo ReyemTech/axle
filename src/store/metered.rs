@@ -1516,6 +1516,39 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn usage_summary_raw(
+        &self,
+        filter: &UsageFilter,
+        group: UsageGroup,
+    ) -> StoreResult<Vec<UsageRow>> {
+        self.timed(
+            "usage_summary_raw",
+            self.inner.usage_summary_raw(filter, group),
+        )
+        .await
+    }
+
+    async fn rebuild_rollup(
+        &self,
+        domain: crate::store::rollup::RollupDomain,
+        since: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> StoreResult<crate::store::rollup::RollupRebuilt> {
+        self.timed(
+            "rebuild_rollup",
+            self.inner.rebuild_rollup(domain, since, now),
+        )
+        .await
+    }
+
+    async fn rollup_state(
+        &self,
+        domain: crate::store::rollup::RollupDomain,
+    ) -> StoreResult<Option<crate::store::rollup::RollupState>> {
+        self.timed("rollup_state", self.inner.rollup_state(domain))
+            .await
+    }
+
     async fn usage_to_reprice(
         &self,
         since: Option<OffsetDateTime>,

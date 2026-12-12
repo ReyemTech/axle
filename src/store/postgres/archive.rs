@@ -755,6 +755,10 @@ impl PostgresStore {
                 )
             })
             .collect();
+        // The rollups are derived, never exported: recomputed from the rows as they now stand
+        // (the import already holds `MERGE_LOCK` exclusively, so no writer holds a rollup lock).
+        super::rollup::lock_rollup(&mut tx, crate::store::rollup::RollupDomain::Usage).await?;
+        super::rollup::rebuild_usage(&mut tx, None, time::OffsetDateTime::now_utc()).await?;
         verify_counts(&before, &written, &counts(&mut tx).await?)?;
         let Some(mut report) = report else {
             tx.commit().await.map_err(StoreError::from)?;

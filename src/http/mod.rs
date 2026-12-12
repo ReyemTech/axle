@@ -481,6 +481,11 @@ impl AppState {
                             state.wake.clone().run_pruner(term.clone()),
                             state.handoff.clone().run_ticker(term.clone()),
                             state.autonomy.clone().run_ticker(term.clone()),
+                            crate::service::stats::run_reconciler(
+                                state.store.clone(),
+                                state.clock.clone(),
+                                term.clone(),
+                            ),
                             async move {
                                 if run_engine && let Some(engine) = Engine::from_state(&state) {
                                     Arc::new(engine).run(term).await;

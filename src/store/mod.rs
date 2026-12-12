@@ -14,6 +14,7 @@ pub mod archive;
 pub mod cache;
 pub mod metered;
 pub mod postgres;
+pub mod rollup;
 pub mod sqlite;
 
 mod auth;
@@ -1629,6 +1630,29 @@ pub trait Store: Send + Sync {
         filter: &UsageFilter,
         group: UsageGroup,
     ) -> StoreResult<Vec<UsageRow>>;
+    /// `usage_summary` computed from the raw records and allocations only, never the rollup:
+    /// the reference the rollup read must equal (tests, benches, and the task-and-subtasks
+    /// filter, which the rollup cannot answer).
+    async fn usage_summary_raw(
+        &self,
+        filter: &UsageFilter,
+        group: UsageGroup,
+    ) -> StoreResult<Vec<UsageRow>>;
+    /// Recomputes `domain`'s rollup from the raw rows (`store::rollup`): every bucket holding
+    /// a row received at or after `since`, or the whole rollup for `None`; then stores the
+    /// reconcile cursor and `rebuilt_at = now` in `rollup_state`. One transaction, exclusive
+    /// of the domain's writers. Idempotent.
+    async fn rebuild_rollup(
+        &self,
+        domain: rollup::RollupDomain,
+        since: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> StoreResult<rollup::RollupRebuilt>;
+    /// `domain`'s `rollup_state` row, if it has one.
+    async fn rollup_state(
+        &self,
+        domain: rollup::RollupDomain,
+    ) -> StoreResult<Option<rollup::RollupState>>;
     /// Up to `limit` rows in id order after `after`, `occurred_at >= since` when set, only
     /// NULL-cost rows when `unpriced_only`.
     async fn usage_to_reprice(

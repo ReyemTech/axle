@@ -1,6 +1,8 @@
 //! Stats read benchmarks: the baseline for the stats performance work. Ignored by default;
 //! they seed a large dataset (`tests/common/bench.rs`, sized by `AXL_BENCH_SCALE`, default
-//! `0.1` of the full million usage records) and print timings without asserting on them:
+//! `0.1` of the full million usage records) and print timings. The usage bench times every
+//! read both raw and through the rollup, and asserts the rollup's targets (usage page under
+//! 300 ms, the API budget under 20 ms) in release builds, and on Postgres in any build:
 //!
 //! ```sh
 //! AXL_BENCH_SCALE=1 cargo test --release --test bench_stats -- --ignored --nocapture
@@ -14,6 +16,7 @@ mod common;
 
 use std::sync::Arc;
 
+use axle::domain::Billing;
 use axle::store::{ProcessMetricsFilter, Store, UsageFilter, UsageGroup};
 use common::RawDb;
 use common::bench::{Seeder, Sizes, timed};
@@ -79,6 +82,8 @@ bench_matrix!(usage_page, |store: Arc<dyn Store>, raw: RawDb| async move {
     seeded(&s, "tasks", s.tasks()).await;
     seeded(&s, "usage", s.usage()).await;
     s.analyze().await;
+    seeded(&s, "usage rollup (full rebuild)", s.usage_rollup(&*store)).await;
+    s.analyze().await;
     let b = s.backend();
     let week = UsageFilter {
         from: Some(s.now - Duration::days(7)),
@@ -89,39 +94,93 @@ bench_matrix!(usage_page, |store: Arc<dyn Store>, raw: RawDb| async move {
         to: Some(s.now + Duration::days(1)),
         ..UsageFilter::default()
     };
-    let st = &store;
-    let sum = |f: &UsageFilter, g: UsageGroup| {
-        let (st, f) = (st.clone(), f.clone());
-        async move { st.usage_summary(&f, g).await.unwrap() }
+    // The autonomy gate's API budget: today's API-billed spend, and by model when unpriced.
+    let budget = UsageFilter {
+        from: Some(s.now - Duration::hours(10)),
+        billing: Some(Billing::Api),
+        ..UsageFilter::default()
     };
-    timed(b, "usage 7d Total", RUNS, || sum(&week, UsageGroup::Total)).await;
-    timed(b, "usage 7d by Project", RUNS, || {
-        sum(&week, UsageGroup::Project)
-    })
-    .await;
-    timed(b, "usage 7d by Day", RUNS, || sum(&week, UsageGroup::Day)).await;
-    let days = timed(b, "usage heatmap 53w by Day", RUNS, || {
-        sum(&heat, UsageGroup::Day)
-    })
-    .await;
-    timed(b, "usage page, 4 sums one after another", RUNS, || async {
-        sum(&week, UsageGroup::Total).await;
-        sum(&week, UsageGroup::Project).await;
-        sum(&week, UsageGroup::Day).await;
-        sum(&heat, UsageGroup::Day).await;
-    })
-    .await;
-    timed(b, "usage page, 4 sums at once (try_join)", RUNS, || async {
+    let st = &store;
+    let sum = |f: &UsageFilter, g: UsageGroup, raw: bool| {
+        let (st, f) = (st.clone(), f.clone());
+        async move {
+            if raw {
+                st.usage_summary_raw(&f, g).await.unwrap()
+            } else {
+                st.usage_summary(&f, g).await.unwrap()
+            }
+        }
+    };
+    let (sum, week, heat, budget) = (&sum, &week, &heat, &budget);
+    let page = |raw: bool| async move {
         tokio::join!(
-            sum(&week, UsageGroup::Total),
-            sum(&week, UsageGroup::Project),
-            sum(&week, UsageGroup::Day),
-            sum(&heat, UsageGroup::Day),
+            sum(week, UsageGroup::Total, raw),
+            sum(week, UsageGroup::Project, raw),
+            sum(week, UsageGroup::Day, raw),
+            sum(heat, UsageGroup::Day, raw),
         );
-    })
-    .await;
-    println!("BENCH {b:<8} heatmap days {}", days.len());
+    };
+    let api = |raw: bool| async move {
+        sum(budget, UsageGroup::Total, raw).await;
+        sum(budget, UsageGroup::Model, raw).await;
+    };
+    for (raw, how) in [(true, "raw"), (false, "rollup")] {
+        timed(b, &format!("usage 7d Total ({how})"), RUNS, || {
+            sum(week, UsageGroup::Total, raw)
+        })
+        .await;
+        timed(b, &format!("usage 7d by Project ({how})"), RUNS, || {
+            sum(week, UsageGroup::Project, raw)
+        })
+        .await;
+        timed(b, &format!("usage 7d by Day ({how})"), RUNS, || {
+            sum(week, UsageGroup::Day, raw)
+        })
+        .await;
+        timed(
+            b,
+            &format!("usage heatmap 53w by Day ({how})"),
+            RUNS,
+            || sum(heat, UsageGroup::Day, raw),
+        )
+        .await;
+        timed(
+            b,
+            &format!("usage page, 4 sums at once ({how})"),
+            RUNS,
+            || page(raw),
+        )
+        .await;
+        timed(b, &format!("api_budget Total+Model ({how})"), RUNS, || {
+            api(raw)
+        })
+        .await;
+    }
+    let page_ms = best_ms(RUNS, || page(false)).await;
+    let api_ms = best_ms(RUNS, || api(false)).await;
+    println!("BENCH {b:<8} rollup page {page_ms:.1} ms, api_budget {api_ms:.1} ms");
+    // The targets hold in release builds; a dev build runs SQLite's C code unoptimised, so
+    // only Postgres (a server of its own) is held to them there.
+    if !cfg!(debug_assertions) || b == "postgres" {
+        assert!(page_ms < 300.0, "usage page {page_ms:.1} ms (target 300)");
+        assert!(api_ms < 20.0, "api_budget {api_ms:.1} ms (target 20)");
+    }
 });
+
+/// The best of `runs` runs of `f`, in milliseconds.
+async fn best_ms<F, Fut>(runs: usize, mut f: F) -> f64
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut best = f64::MAX;
+    for _ in 0..runs {
+        let start = std::time::Instant::now();
+        f().await;
+        best = best.min(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    best
+}
 
 // The top bar's and Home's live-session read: every session then filtered (before), and the
 // heartbeat range (`list_live_sessions`).

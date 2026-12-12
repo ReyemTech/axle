@@ -1202,6 +1202,33 @@ impl Store for PausingStore {
         self.inner.usage_summary(filter, group).await
     }
 
+    async fn usage_summary_raw(
+        &self,
+        filter: &UsageFilter,
+        group: UsageGroup,
+    ) -> StoreResult<Vec<UsageRow>> {
+        self.before("usage_summary_raw").await;
+        self.inner.usage_summary_raw(filter, group).await
+    }
+
+    async fn rebuild_rollup(
+        &self,
+        domain: axle::store::rollup::RollupDomain,
+        since: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> StoreResult<axle::store::rollup::RollupRebuilt> {
+        self.before("rebuild_rollup").await;
+        self.inner.rebuild_rollup(domain, since, now).await
+    }
+
+    async fn rollup_state(
+        &self,
+        domain: axle::store::rollup::RollupDomain,
+    ) -> StoreResult<Option<axle::store::rollup::RollupState>> {
+        self.before("rollup_state").await;
+        self.inner.rollup_state(domain).await
+    }
+
     async fn usage_to_reprice(
         &self,
         since: Option<OffsetDateTime>,

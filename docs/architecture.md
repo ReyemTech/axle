@@ -80,6 +80,39 @@ the checksums match the vendored files.
 
 The hook (`Stop` and `SessionEnd`) reads the harness's own session logs on the agent machine, turns new lines into usage records and sends them to `POST /v1/usage`. The server stores each record once, with its allocations to the tasks the session held at the time. Costs are derived from the price table when a record is stored and are rewritten only by `axl usage reprice`.
 
+### Stats rollups
+
+The usage page and the autonomy gate's API budget read **rollups** (`src/store/rollup.rs`,
+`<backend>/rollup.rs`) instead of every usage record:
+
+- **Cells:** `usage_rollup` holds one row per UTC hour (`bucket`, `YYYY-MM-DDTHH`), session,
+  model, billing and task, with the record's agent, project and harness copied. Its
+  measures are additive only: token and cost sums already divided by the allocation's
+  `parts`, and request and unpriced counts, both per allocation and per record (counted on
+  the record's lead allocation, the one with the lowest task id). The row's `cell_key` is
+  built in Rust (`UsageCell::key`); the migration's backfill and the rebuild build the same
+  text in SQL.
+- **Writers:** `insert_usage` and `set_usage_costs` add the difference they make to the cells
+  in their own transaction: merged per cell, sorted by `cell_key`, then `INSERT … ON CONFLICT
+  DO UPDATE SET m = m + excluded.m`. A merge or a reprice reads the record first and adds the
+  change.
+- **Reads:** `usage_summary` splits its range into whole hours, read from the rollup, and the
+  two partial hours at its edges, read from the raw rows. Merged agents and projects, and
+  hosts, are resolved at read time by joining the small tables. The WHERE clause names only
+  the filters that are set (no `($n IS NULL OR …)`, which would pin Postgres to a poor
+  generic plan). A task-and-subtasks filter counts a record once across several tasks, which
+  cells cannot answer, so it reads the raw rows (`usage_summary_raw`, also the reference the
+  tests compare against).
+- **Locks:** on Postgres a writer holds the domain's rollup lock shared, after `MERGE_LOCK`;
+  a rebuild holds it exclusively, so a rebuild never interleaves with a writer. SQLite's
+  single writer needs nothing more.
+- **Rebuild and reconcile:** `rebuild_rollup` recomputes the hours that received rows since a
+  time (or all of them) and stores the cursor in `rollup_state`. The leader reconciles every
+  10 minutes from the cursor minus 15 minutes; a state of an older cell version is rebuilt
+  in full. An archive import (`axl move`, merges included) rebuilds in its own transaction.
+  The rollup tables are never exported, and a scope purge deletes them first.
+  `axl stats rebuild` runs a rebuild by hand.
+
 ### Delegations
 
 Axle records the subagents a session dispatches through its harness (Claude Code's `Agent`

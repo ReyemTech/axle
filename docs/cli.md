@@ -1205,6 +1205,7 @@ axl serve [--bind ADDR] [--trusted-header NAME]
 axl token create --label NAME | list | revoke ID
 axl token scopes ID | grant ID SCOPE | ungrant ID SCOPE
 axl usage reprice [--since DATE] [--unpriced]
+axl stats rebuild [--domain usage] [--since DATE]
 ```
 
 `axl serve` runs the server in the foreground and needs `DATABASE_URL`; the flags override
@@ -1232,6 +1233,15 @@ records at or after a date (`YYYY-MM-DD`, UTC midnight, or an RFC 3339 timestamp
 they were. It prints `axl: repriced N records (M without a price)` to stderr, where M counts
 the records whose model the table still does not know. Run it after changing the price table
 or the prices file; the server does not need to stop.
+
+`axl stats rebuild` recomputes the stats rollups (the hourly sums behind the usage page and
+the autonomy API budget) from the raw records. It needs `DATABASE_URL` and works on the
+database's own scope, like `axl usage reprice`. `--domain` picks one rollup (today only
+`usage`; the default is every one). `--since` rebuilds only the hours that received records at
+or after a date (`YYYY-MM-DD`, UTC midnight, or an RFC 3339 timestamp); without it the whole
+rollup is rebuilt. It prints how many hours and rows it wrote. The server keeps a rollup
+exact as it writes and reconciles it every 10 minutes, so this is for repairs (say, after
+editing records by hand); it is safe while the server runs, whose usage writes wait for it.
 
 ## Files on the client
 

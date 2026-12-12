@@ -584,13 +584,39 @@ pub async fn seed_later(raw: &RawDb) {
     }
 }
 
-/// `seed`, `seed_rest`, `seed_later` and `seed_forge`: a row in every scoped table.
+/// `seed`, `seed_rest`, `seed_later`, `seed_forge`, `seed_webhooks` and `seed_rollups`: a
+/// row in every scoped table.
 pub async fn seed_all(raw: &RawDb) {
     seed(raw).await;
     seed_rest(raw).await;
     seed_later(raw).await;
     seed_forge(raw).await;
     seed_webhooks(raw).await;
+    seed_rollups(raw).await;
+}
+
+/// The derived rollup rows of `seed`'s usage record (its "no task" allocation's cell) and
+/// the rollup state. The archive never exports them, so only a purge needs them.
+pub async fn seed_rollups(raw: &RawDb) {
+    let stmts = [
+        format!(
+            "INSERT INTO usage_rollup (cell_key, bucket, session_id, model, billing, task_id, \
+             agent_id, project_id, harness, input, output, cache_write, cache_read, \
+             cost_micros, alloc_requests, lead_requests, alloc_unpriced, lead_unpriced) \
+             VALUES ('2026-11-27T09|{S1}|-|{A1}|{P1}|api|11:claude-code|claude-opus-5-5', \
+             '2026-11-27T09', '{S1}', 'claude-opus-5-5', 'api', NULL, '{A1}', '{P1}', \
+             'claude-code', 50, 1000, 15, 4500000000, 61728, 1, 1, 0, 0)"
+        ),
+        format!(
+            "INSERT INTO rollup_state (domain, version, cursor, rebuilt_at) \
+             VALUES ('usage', 1, {}, {})",
+            ts(17),
+            ts(40)
+        ),
+    ];
+    for s in stmts {
+        raw.execute(&s).await;
+    }
 }
 
 /// Rows in the webhook tables (skipped by the archive, so not in `seed_forge`).
