@@ -1,6 +1,6 @@
-//! Settings → GitHub credentials: every credential the server uses for GitHub (the App,
+//! Tokens → GitHub tokens: every credential the server uses for GitHub (the App,
 //! the stored read and write tokens, the env tokens), adding or replacing a stored token,
-//! and removing one. A thin page over `service::forge_credentials::ForgeCredentialService`:
+//! removing one, and links that open GitHub's own token form pre-filled. A thin page over `service::forge_credentials::ForgeCredentialService`:
 //! the same `check_pat`, `store_pat`, `revoke` and `list` the `axl github token` routes
 //! (`http::forge_admin`) call.
 //!
@@ -34,7 +34,8 @@ use crate::service::forge_credentials::{
 use crate::service::forge_status;
 use crate::store::{CredentialPurpose, ForgeCredentialInfo, ForgeCredentialKind};
 
-/// The section's anchor on the Settings page.
+/// The section's anchor on the Tokens page (`/ui/tokens#github-credentials`); Settings keeps
+/// an element with the same id, a line that links here.
 pub const ANCHOR: &str = "github-credentials";
 
 /// One repository's result from a token check.
@@ -148,9 +149,94 @@ pub struct GithubCredentialsView {
     pub review_fallback: bool,
     /// `review.request_as = pat` is set in your defaults or some project.
     pub review_pat: bool,
+    /// "Create a … token on GitHub" links, read then write.
+    pub create: Vec<CreateLink>,
 }
 
 impl askama::filters::HtmlSafe for GithubCredentialsView {}
+
+/// A link that opens GitHub's new-token form for one role, pre-filled.
+pub struct CreateLink {
+    /// `read` or `write`, the add form's role.
+    pub role: &'static str,
+    pub label: &'static str,
+    /// GitHub's fine-grained token form with name, description, expiry and permissions.
+    pub href: String,
+    /// The permissions it asks for, in words.
+    pub why: &'static str,
+    /// GitHub's classic token form with the `repo` scope, for an owner who cannot use a
+    /// fine-grained token (an organization that disallows them).
+    pub classic_href: String,
+}
+
+/// How long a pre-filled token lives, in days (GitHub accepts 1 to 366).
+const CREATE_EXPIRES_IN: &str = "90";
+
+/// The "Create a … token on GitHub" links for the GitHub that `api_url`
+/// (`AXL_GITHUB_API_URL`) names: `https://api.github.com` opens github.com, a GitHub
+/// Enterprise Server `https://ghe.example/api/v3` opens `https://ghe.example`.
+///
+/// The fine-grained form takes `name`, `description`, `expires_in` and one
+/// `<permission>=<level>` per permission, as GitHub documents in "Pre-filling fine-grained
+/// personal access token details using URL parameters". It has no Checks permission
+/// (fine-grained tokens cannot call the Checks API), so none is asked for. Metadata: read
+/// is always granted. The classic form's `description` and `scopes` are not documented by
+/// GitHub, but its form reads them.
+pub fn create_links(api_url: &str) -> Vec<CreateLink> {
+    let web = crate::delivery::github::verify::web_url(api_url);
+    let web = web.trim_end_matches('/');
+    let url = |path: &str, params: &[(&str, &str)]| {
+        let base = format!("{web}{path}");
+        reqwest::Url::parse_with_params(&base, params)
+            .map(|u| u.to_string())
+            .unwrap_or(base)
+    };
+    let fine = |name: &str, description: &str, perms: &[(&str, &str)]| {
+        let mut params = vec![
+            ("name", name),
+            ("description", description),
+            ("expires_in", CREATE_EXPIRES_IN),
+        ];
+        params.extend_from_slice(perms);
+        url("/settings/personal-access-tokens/new", &params)
+    };
+    let classic = |description: &str| {
+        url(
+            "/settings/tokens/new",
+            &[("description", description), ("scopes", "repo")],
+        )
+    };
+    vec![
+        CreateLink {
+            role: "read",
+            label: "Create a read token on GitHub",
+            href: fine(
+                "Axle read",
+                "Axle reads pull requests, contents, commit statuses and deployments",
+                &[
+                    ("pull_requests", "read"),
+                    ("contents", "read"),
+                    ("statuses", "read"),
+                    ("deployments", "read"),
+                ],
+            ),
+            why: "Pull requests, contents, commit statuses and deployments: read.",
+            classic_href: classic("Axle read"),
+        },
+        CreateLink {
+            role: "write",
+            label: "Create a write token on GitHub",
+            href: fine(
+                "Axle write",
+                "Axle merges and retargets pull requests and posts review requests",
+                &[("contents", "write"), ("pull_requests", "write")],
+            ),
+            why: "Contents and pull requests: write. Used to merge, retarget, and post review \
+                  requests (review.request_as = pat).",
+            classic_href: classic("Axle write"),
+        },
+    ]
+}
 
 /// The last 4 characters of a token's text.
 fn last4_of(text: &str) -> String {
@@ -228,6 +314,7 @@ pub async fn load(
     // The resolver reads only its own forge and host (`AXL_GITHUB_API_URL`): a credential
     // stored for another host serves nothing, so it never counts as current.
     let host = svc.resolver().host().to_string();
+    let create = create_links(svc.resolver().api_url());
     let (stored, elsewhere): (Vec<ForgeCredentialInfo>, Vec<ForgeCredentialInfo>) = listed
         .into_iter()
         .partition(|c| c.forge == FORGE && c.host == host);
@@ -452,6 +539,7 @@ pub async fn load(
         flash,
         review_fallback: review_pat && !has_stored_merge && env_merge.is_none(),
         review_pat,
+        create,
     })
 }
 
@@ -577,8 +665,7 @@ async fn check_and_store(state: &AppState, form: AddForm) -> CheckResult {
 }
 
 /// `POST /ui/settings/github/tokens`: `role` (`read` or `write`) and `pat`. With htmx it
-/// answers with the section; without, with the whole Settings page (your defaults) showing
-/// the result. The token is never written back into either.
+/// answers with the section; without, with the whole Tokens page showing the result. The token is never written back into either.
 pub async fn add_token(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
@@ -590,8 +677,15 @@ pub async fn add_token(
         let view = load(&state, &session.csrf, Some(result), None).await?;
         Html(view.render()?).into_response()
     } else {
-        super::settings::page_with(&state, &session, Some("user".into()), None, Some(result))
-            .await?
+        let panel = super::connect::idle_panel(&state, &headers);
+        super::admin::tokens_page_with(
+            &state,
+            session,
+            panel,
+            Some(result),
+            axum::http::StatusCode::OK,
+        )
+        .await?
     };
     // The answer to a POST that carried a token: never kept by a cache.
     res.headers_mut().insert(
@@ -643,5 +737,73 @@ pub async fn remove_token(
         let view = load(&state, &session.csrf, None, Some(what)).await?;
         return Ok(Html(view.render()?).into_response());
     }
-    Ok(Redirect::to(&format!("/ui/settings?scope=user#{ANCHOR}")).into_response())
+    Ok(Redirect::to(&format!("/ui/tokens#{ANCHOR}")).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::create_links;
+
+    #[test]
+    fn create_links_for_github_com() {
+        let links = create_links("https://api.github.com");
+        assert_eq!(links.len(), 2);
+        let read = &links[0];
+        assert_eq!(read.role, "read");
+        assert!(
+            read.href
+                .starts_with("https://github.com/settings/personal-access-tokens/new?"),
+            "{}",
+            read.href
+        );
+        for want in [
+            "name=Axle+read",
+            "expires_in=90",
+            "pull_requests=read",
+            "contents=read",
+            "statuses=read",
+            "deployments=read",
+        ] {
+            assert!(
+                read.href.contains(want),
+                "{want} missing from {}",
+                read.href
+            );
+        }
+        assert!(!read.href.contains("=write"), "{}", read.href);
+        assert_eq!(
+            read.classic_href,
+            "https://github.com/settings/tokens/new?description=Axle+read&scopes=repo"
+        );
+        let write = &links[1];
+        assert_eq!(write.role, "write");
+        for want in ["name=Axle+write", "contents=write", "pull_requests=write"] {
+            assert!(
+                write.href.contains(want),
+                "{want} missing from {}",
+                write.href
+            );
+        }
+    }
+
+    #[test]
+    fn create_links_for_enterprise_server() {
+        for api in ["https://ghe.example/api/v3", "https://ghe.example/api/v3/"] {
+            let links = create_links(api);
+            assert!(
+                links[0]
+                    .href
+                    .starts_with("https://ghe.example/settings/personal-access-tokens/new?"),
+                "{}",
+                links[0].href
+            );
+            assert!(
+                links[1]
+                    .classic_href
+                    .starts_with("https://ghe.example/settings/tokens/new?"),
+                "{}",
+                links[1].classic_href
+            );
+        }
+    }
 }

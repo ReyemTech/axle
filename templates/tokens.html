@@ -7,10 +7,17 @@
 {#- The included partials read the token as `csrf`, as their fragment structs do. -#}
 {% let csrf = shell.csrf %}
 {% call layout::page_head("Tokens") %}
-  <p class="muted">One bearer token per host and harness. Connect a machine below, or create one with <code>axl token create --label &lt;name&gt;</code>; the secret is shown only once.</p>
+  <p class="muted">The credentials Axle works with: <a href="#machine-tokens">machine tokens</a> its agents sign in with, and <a href="#{{ github.anchor }}">GitHub tokens</a> it reads and merges with.</p>
 {% endcall %}
+{#- Fleet tokens are not shown: no fleet credential exists yet. When fleets land
+    (docs/superpowers/specs/2026-12-11-fleets-design.md), they get a third section here. -#}
+<section class="tokens-section" id="machine-tokens" aria-labelledby="machine-tokens-title">
+<div class="section-head">
+  <h2 class="section-title" id="machine-tokens-title">Machine tokens</h2>
+</div>
+<p class="settings-scope">Bearer tokens your agents' machines sign in to Axle with: one per host and harness. Connect a machine below, or create one with <code>axl token create --label &lt;name&gt;</code>; the secret is shown only once.</p>
 <section class="panel connect" id="connect">
-  <h2 class="panel-title">Connect a machine</h2>
+  <h3 class="panel-title">Connect a machine</h3>
 {% if let Some(hint) = connect.hint %}
   <p class="callout">{% call ui::state_with("stale") %}{{ hint }} Until then the install command would point at an address other machines cannot reach, so none is offered.{% endcall %}</p>
 {% else %}
@@ -30,9 +37,7 @@
 {% include "_pending.html" %}
   </div>
 </section>
-<div class="section-head">
-  <h2 class="section-title">Active tokens</h2>
-</div>
+<h3 class="panel-subtitle">Active tokens</h3>
 {% if tokens.is_empty() %}
 {% call ui::empty_with() %}No tokens yet. Create one with <code>axl token create --label &lt;name&gt;</code> on the server.{% endcall %}
 {% else %}
@@ -77,4 +82,6 @@
 {% endfor %}
 </ul>
 {% endif %}
+</section>
+{{ github }}
 {% endblock %}

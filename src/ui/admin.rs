@@ -434,6 +434,8 @@ struct TokensPage {
     /// Enrollments waiting to be used or approved.
     pending: Vec<PendingRow>,
     connect: ConnectPanel,
+    /// The GitHub tokens section (`github_credentials`), server-wide.
+    github: super::github_credentials::GithubCredentialsView,
 }
 
 pub async fn tokens(
@@ -450,6 +452,18 @@ pub(super) async fn tokens_page(
     state: &AppState,
     session: SessionCtx,
     connect: ConnectPanel,
+    status: StatusCode,
+) -> UiResult<Response> {
+    tokens_page_with(state, session, connect, None, status).await
+}
+
+/// [`tokens_page`] with the GitHub tokens section showing `github_result` (a no-script
+/// token add answers with it).
+pub(super) async fn tokens_page_with(
+    state: &AppState,
+    session: SessionCtx,
+    connect: ConnectPanel,
+    github_result: Option<super::github_credentials::CheckResult>,
     status: StatusCode,
 ) -> UiResult<Response> {
     let now = state.clock.now();
@@ -517,8 +531,10 @@ pub(super) async fn tokens_page(
     // Live tokens first, newest first within each group.
     tokens.reverse();
     tokens.sort_by_key(|t| t.revoked.is_some());
+    let github = super::github_credentials::load(state, &session.csrf, github_result, None).await?;
     let mut res = html(&TokensPage {
         shell: Shell::load(state, &session, Nav::Tokens).await?,
+        github,
         tokens,
         pending: connect::pending_rows(state).await?,
         connect,

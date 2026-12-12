@@ -1098,6 +1098,18 @@ next good poll.
 
 <img src="images/tokens.webp" width="1440" alt="The Tokens page: Connect a machine with a one-time code form, then the active tokens, each with its state in words, last use, host, a Rename host field and a Revoke button that opens a confirm.">
 
+`/ui/tokens` holds every credential Axle works with, in labelled sections, each with a line
+saying what its tokens are for:
+
+- **Machine tokens** (`#machine-tokens`): the bearer tokens your agents' machines sign in
+  to Axle with. **Connect a machine**, **Waiting to connect** and **Active tokens**.
+- **GitHub tokens** (`#github-credentials`): the credentials Axle reads and merges with on
+  GitHub, see [GitHub tokens](#github-tokens).
+
+Fleet tokens are not shown yet: no fleet credential exists.
+
+### Machine tokens
+
 One row per agent token: label, state, last use and creation time. The last use is
 recorded at most every 5 minutes per token, so it can lag a busy token by that much.
 **Revoke** cuts a token off at once, after a confirmation: every request checks the token
@@ -1138,6 +1150,55 @@ has no `AXL_PUBLIC_URL` the form is replaced by a hint to set it.
 When someone runs `axl login` without a code, it prints a short code and opens `/ui/connect`.
 Sign in, enter or confirm the code, check the machine name, and **Approve** or **Deny**. The
 CLI then collects its token. Requests expire after 10 minutes.
+
+### GitHub tokens
+
+The **GitHub tokens** section (`/ui/tokens#github-credentials`; it was under Settings before)
+holds the credentials Axle reads pull requests, checks and deployments with, and merges
+with. It lists every credential the server uses for [GitHub](delivery.md#github-credentials),
+server-wide, in the order Axle tries them: the GitHub App (env or stored),
+the stored **Read token** and **Write (merge) token**, then the environment tokens
+`AXL_GITHUB_TOKEN` and `AXL_GITHUB_MERGE_TOKEN`, which read "Set by the server's
+environment; change it there". Each row shows the login (the App's `<slug>[bot]`; an
+environment token's login is not read), the token's **last 4 characters only**, its expiry
+if GitHub gave one, when a stored token was last checked with the result per project
+repository ("Has every permission Axle needs", "Missing Checks: read", "Cannot reach it"),
+and what it is used for: reading, writing and merging, and posting review requests when
+`review.request_as = pat`. An environment token that a stored token of the same role
+replaces says "Not used while a stored … token is set".
+
+**Create a token on GitHub.** Above the add form, **Create a read token on GitHub** and
+**Create a write token on GitHub** open GitHub's new fine-grained token form in a new tab,
+on the GitHub that `AXL_GITHUB_API_URL` names (`https://api.github.com` opens github.com; a
+GitHub Enterprise Server `https://ghe.example/api/v3` opens `https://ghe.example`). The form
+comes pre-filled with a name (**Axle read**, **Axle write**), a description, a 90-day expiry
+and the permissions: read asks for Pull requests, Contents, Commit statuses and Deployments
+(read); write asks for Contents and Pull requests (write), which merging, retargeting and
+review requests with `review.request_as = pat` need. Choose the resource owner and the
+repositories there. GitHub's form has no Checks permission for fine-grained tokens, so
+none is asked for. Beside each, **or a classic token (repo scope)** opens the classic token
+form with the `repo` scope, for an organization that does not allow fine-grained tokens.
+
+**Add or replace a token.** Choose the role (**Read** or **Write**), paste the token into the
+password field and press **Check and store**. Axle checks it against every project
+repository first, exactly as `axl github token` does, and stores it only when GitHub accepts
+it; it replaces the stored token of that role. The section then shows the login, the
+permissions per repository and any repository the token cannot reach; a failed check says
+why ("GitHub rejected the token: it is mistyped, expired or revoked.") and stores nothing.
+The token is never shown again, written to a log or an event, or kept in the field. Storing
+needs `AXL_SECRET_KEY` on the server; without it the section says plainly that GitHub
+tokens can't be stored here, in place of the form and the create links.
+A token stored while the server runs without that kind of credential is used from its next
+restart, and the result says so.
+
+**Remove** a stored token with **Remove…** and its confirm dialog: Axle stops using it at
+once (its sealed value is wiped) and falls back to the environment token, else the App. When
+`review.request_as` is `pat` somewhere and no other write token is set, the dialog says
+review requests will then be posted with the GitHub App, and the section keeps a warning
+until a write token is added. Environment tokens cannot be removed here. With JavaScript the
+add answers in place; without it the Tokens page reloads with the result. The forms post
+to the same addresses as before (`/ui/settings/github/tokens`,
+`/ui/settings/github/credentials/<id>/remove`).
 
 ## Settings
 
@@ -1182,39 +1243,11 @@ change takes effect at once and is kept in an append-only log. Agents can read t
 A project's settings do not repeat the project's [delivery stages](delivery.md): it links to
 the Delivery section of [that project's page](#a-projects-page), where they are set.
 
-### GitHub credentials
+### GitHub tokens moved
 
-The last section, **GitHub credentials** (`/ui/settings#github-credentials`), lists every
-credential the server uses for [GitHub](delivery.md#github-credentials), the same on your
-defaults and on every project, in the order Axle tries them: the GitHub App (env or stored),
-the stored **Read token** and **Write (merge) token**, then the environment tokens
-`AXL_GITHUB_TOKEN` and `AXL_GITHUB_MERGE_TOKEN`, which read "Set by the server's
-environment; change it there". Each row shows the login (the App's `<slug>[bot]`; an
-environment token's login is not read), the token's **last 4 characters only**, its expiry
-if GitHub gave one, when a stored token was last checked with the result per project
-repository ("Has every permission Axle needs", "Missing Checks: read", "Cannot reach it"),
-and what it is used for: reading, writing and merging, and posting review requests when
-`review.request_as = pat`. An environment token that a stored token of the same role
-replaces says "Not used while a stored … token is set". The **More…** of
-`review.request_as` links here.
-
-**Add or replace a token.** Choose the role (**Read** or **Write**), paste the token into the
-password field and press **Check and store**. Axle checks it against every project
-repository first, exactly as `axl github token` does, and stores it only when GitHub accepts
-it; it replaces the stored token of that role. The section then shows the login, the
-permissions per repository and any repository the token cannot reach; a failed check says
-why ("GitHub rejected the token: it is mistyped, expired or revoked.") and stores nothing.
-The token is never shown again, written to a log or an event, or kept in the field. Storing
-needs `AXL_SECRET_KEY` on the server; without it the section says so in place of the form.
-A token stored while the server runs without that kind of credential is used from its next
-restart, and the result says so.
-
-**Remove** a stored token with **Remove…** and its confirm dialog: Axle stops using it at
-once (its sealed value is wiped) and falls back to the environment token, else the App. When
-`review.request_as` is `pat` somewhere and no other write token is set, the dialog says
-review requests will then be posted with the GitHub App, and the section keeps a warning
-until a write token is added. Environment tokens cannot be removed here. With JavaScript the
-add answers in place; without it the page reloads with the result.
+GitHub tokens are no longer set here: they moved to [Tokens › GitHub](#github-tokens). The
+place they used to be (`/ui/settings#github-credentials`) says so in one line and links
+there, so the **More…** of `review.request_as` and old bookmarks still lead to them.
 
 | Key | Values (built-in default first) | What it does |
 |---|---|---|
