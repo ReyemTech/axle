@@ -106,12 +106,20 @@ you press the mouse button, before you release it. A link opened in a new tab, a
 bookmark and a browser without JavaScript get the whole page as before. The project scope,
 **Wake-ups** and **Log out** reload the page.
 
-Ack on a done card, and Snooze, Dismiss and Archive on a Needs you card, act in place: the card
-goes and the rest of the page, its scroll position and anything you opened stay. If the action
-is refused (the card changed since the page showed it), a short note says why and the card
-stays. The top bar's counts update with the action: Snooze and Dismiss lower "need you" at
-once, and Ack lowers the Done column's "N unseen". Without JavaScript the same buttons post and
-come back to the page.
+Ack on a done card, Snooze, Dismiss and Archive on a Needs you card, and Unsnooze and Restore
+in its Snoozed and Dismissed lists act in place: the card or row goes and the rest of the page,
+its scroll position and anything you opened stay. If the action is refused (the card changed
+since the page showed it), a short note says why and the card stays. Every count on the page
+updates with the action: the top bar's "need you" and the Needs you tab's count, the card's
+kind and the Snoozed or Dismissed count on the Needs you page, the board's Needs you strip and
+Done column's "N unseen", and Activity's "N unread". A kind whose count reaches 0 hides its
+section until the page next refreshes; a restored card comes back with that refresh. Without
+JavaScript the same buttons post and come back to the page.
+
+Counts stay live in every tab, including while you are writing a reply or have a card focused
+or a list open (which hold back the refresh of the cards themselves): each push of the top
+bar's counts also refreshes every count on the Needs you page, the board, Activity and Home,
+from the same computation.
 
 The bar's counts are pushed by the server: after a change it works them out once for every open
 tab (at most once a second, and every 30 seconds while a tab is open) and each tab swaps them in.

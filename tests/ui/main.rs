@@ -566,3 +566,67 @@ async fn with_rows(app: &App, path: &str, cookie: &str) -> Page {
     page.body.replace_range(start..end, &rows.body);
     page
 }
+
+/// An htmx request (not boosted) from the page at `current` (a path), as an item action
+/// (`body`: a form) or the counters sink (`GET /ui/counters`) sends it.
+async fn hx_from(
+    app: &App,
+    method: &str,
+    path: &str,
+    cookie: &str,
+    current: &str,
+    body: Option<String>,
+) -> Page {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::COOKIE, cookie)
+        .header("HX-Request", "true")
+        .header("HX-Current-URL", format!("http://localhost{current}"));
+    let body = match body {
+        Some(b) => {
+            req = req.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            Body::from(b)
+        }
+        None => Body::empty(),
+    };
+    app.send(req.body(body).unwrap()).await
+}
+
+/// The live counters (`GET /ui/counters`) as the page at `current` asks for them.
+async fn counters_from(app: &App, cookie: &str, current: &str) -> Page {
+    let page = hx_from(app, "GET", "/ui/counters", cookie, current, None).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    page
+}
+
+/// The text of the out-of-band element `#id` in an htmx answer, if it carries one.
+fn oob(page: &Page, id: &str) -> Option<String> {
+    let sel = Selector::parse(&format!("#{id}[hx-swap-oob]")).unwrap();
+    page.html()
+        .select(&sel)
+        .next()
+        .map(|e| e.text().collect::<String>().trim().to_string())
+}
+
+/// The "need you" count of a pushed `pulse` frame.
+fn need_of(pulse: &str) -> Option<String> {
+    let f = Html::parse_fragment(pulse);
+    let sel = Selector::parse("a.pulse-item[href=\"/ui/needs\"] .num").unwrap();
+    f.select(&sel).next().map(|e| e.text().collect::<String>())
+}
+
+/// The first `pulse` push whose "need you" count is `n`.
+async fn pulse_needing(
+    stream: &mut (impl futures_util::Stream<Item = String> + Unpin),
+    n: &str,
+) -> String {
+    loop {
+        let p = wait_for_event(stream, "pulse", Duration::from_secs(4))
+            .await
+            .unwrap_or_else(|| panic!("no pulse with {n} need you"));
+        if need_of(&p).as_deref() == Some(n) {
+            return p;
+        }
+    }
+}

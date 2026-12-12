@@ -2,14 +2,16 @@
 {% import "components/layout.html" as layout %}
 {% import "components/ui.html" as ui %}
 {% import "components/picker.html" as picker %}
+{% import "components/counters.html" as counters %}
 {% block title %}Activity{% endblock %}
 {% block content %}
 {% call layout::page_head("Activity") %}
   <p class="muted">What happened: messages, and tasks that finished. Scope: <strong data-activity-scope>{{ scope_name }}</strong>.</p>
 {% endcall %}
+{% call counters::sink() %}{% endcall %}
 <div class="activity-bar">
   <nav class="segmented" aria-label="Activity views" data-component="activity-tabs">
-    {% for t in tabs %}<a href="{{ t.href }}"{% if t.current %} aria-current="page"{% endif %}>{{ t.label }}{% if let Some(n) = t.note %} <span class="tab-note">· {{ n }}</span>{% endif %}</a>
+    {% for t in tabs %}<a href="{{ t.href }}"{% if t.current %} aria-current="page"{% endif %}>{{ t.label }}{% if let Some(n) = t.unread %} {% call counters::activity_unread(n, false) %}{% endcall %}{% endif %}</a>
     {% endfor %}
   </nav>
   <form class="filter" method="get" action="/ui/activity" role="search">

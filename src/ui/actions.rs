@@ -951,6 +951,7 @@ fn ack_back(back: &str) -> &str {
 /// removed and the card with it, out of band, and the Done column's "N unseen" follows.
 pub async fn ack_task(
     State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
     Form(form): Form<AckForm>,
@@ -970,7 +971,16 @@ pub async fn ack_task(
         ),
         _ => String::new(),
     };
-    super::transport::answer_item(item, done.map(|_| see_other(ack_back(&form.back))), body)
+    super::transport::answer_item_with_counters(
+        &state,
+        &session,
+        &headers,
+        done.map(|_| see_other(ack_back(&form.back))),
+        super::transport::Change::None,
+        None,
+        body,
+    )
+    .await
 }
 
 /// `POST /ui/done/ack` (`csrf`, `back`, repeated `id`): marks exactly the listed finished
@@ -1088,15 +1098,37 @@ pub struct DismissForm {
 
 /// Marks a message handled without answering it: archived for the human only, then back
 /// to the page that showed it.
+///
+/// With htmx (a reply card's Archive) the card goes in place and the page's counters come
+/// back out of band, the unread count counted again after the archive.
 pub async fn dismiss(
     State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
     Form(form): Form<DismissForm>,
 ) -> UiResult<Response> {
-    let item = super::transport::is_item_request(&headers);
     let done = dismiss_one(&state, &id, &form).await;
-    super::transport::answer_item(item, done, String::new())
+    let key = format!("reply:{}", id.trim());
+    let unread = match &done {
+        Ok(_) if super::transport::is_item_request(&headers) => {
+            state.messages.human_unread_count(None).await.ok()
+        }
+        _ => None,
+    };
+    super::transport::answer_item_with_counters(
+        &state,
+        &session,
+        &headers,
+        done,
+        super::transport::Change::Remove {
+            key: &key,
+            need: super::needs::Need::Reply,
+        },
+        unread,
+        String::new(),
+    )
+    .await
 }
 
 async fn dismiss_one(state: &AppState, id: &str, form: &DismissForm) -> UiResult<Response> {
@@ -1690,24 +1722,38 @@ pub struct HideForm {
 /// the inbox's). A card that changed since the page showed it is refused, so the human never
 /// hides a situation they did not see.
 ///
-/// With htmx the card goes in place (its button's `hx-swap="delete"`), and the top bar's
-/// counts come back out of band (from the shared counts, no store read); every open tab
-/// gets them pushed too.
+/// With htmx the card goes in place (its button's `hx-swap="delete"`), and every counter of
+/// the page comes back out of band (the top bar's, its kind's, Snoozed or Dismissed; from
+/// the shared counts, no store read); every open tab gets them pushed too.
 pub async fn needs_hide(
     State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
     headers: axum::http::HeaderMap,
     Form(form): Form<HideForm>,
 ) -> UiResult<Response> {
-    let item = super::transport::is_item_request(&headers);
     let done = hide_one(&state, &form).await;
-    let body = match &done {
-        Ok(_) if item => super::transport::counts_without(&state, &form.key)?,
-        _ => String::new(),
+    let change = match &done {
+        Ok((_, need)) => super::transport::Change::Hide {
+            key: &form.key,
+            need: *need,
+            snooze: form.hide_for != "dismiss",
+        },
+        Err(_) => super::transport::Change::None,
     };
-    super::transport::answer_item(item, done, body)
+    super::transport::answer_item_with_counters(
+        &state,
+        &session,
+        &headers,
+        done.map(|(res, _)| res),
+        change,
+        None,
+        String::new(),
+    )
+    .await
 }
 
-async fn hide_one(state: &AppState, form: &HideForm) -> UiResult<Response> {
+/// Hides the card; answers with the no-JS redirect and the card's kind.
+async fn hide_one(state: &AppState, form: &HideForm) -> UiResult<(Response, super::needs::Need)> {
     use super::needs::{Need, card_by_key, local_minute, snooze_until};
     let until = match form.hide_for.as_str() {
         "dismiss" => None,
@@ -1769,7 +1815,7 @@ async fn hide_one(state: &AppState, form: &HideForm) -> UiResult<Response> {
         .await?;
     // A hide publishes no event: the shared counts are stale and the open tabs get new ones.
     state.ui.pulse.invalidate();
-    Ok(back_to_needs(&form.back))
+    Ok((back_to_needs(&form.back), card.need))
 }
 
 #[derive(Deserialize)]
@@ -1782,10 +1828,29 @@ pub struct UnhideForm {
 
 /// **Unsnooze** or **Restore** on the Needs you page: the card shows again now. Nothing to
 /// undo (already back) is not an error.
+///
+/// With htmx the row goes in place and the page's counters come back out of band; the card
+/// itself returns with the page's re-fetch (`needs-changed`, pushed after the change).
 pub async fn needs_unhide(
     State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+    headers: axum::http::HeaderMap,
     Form(form): Form<UnhideForm>,
 ) -> UiResult<Response> {
+    let done = unhide_one(&state, &form).await;
+    super::transport::answer_item_with_counters(
+        &state,
+        &session,
+        &headers,
+        done,
+        super::transport::Change::Unhide { key: &form.key },
+        None,
+        String::new(),
+    )
+    .await
+}
+
+async fn unhide_one(state: &AppState, form: &UnhideForm) -> UiResult<Response> {
     let Some(hide) = state
         .store
         .needs_you_hides()
@@ -1795,7 +1860,7 @@ pub async fn needs_unhide(
     else {
         return Ok(back_to_needs(&form.back));
     };
-    let card = super::needs::card_by_key(&state, &hide.card_key).await?;
+    let card = super::needs::card_by_key(state, &hide.card_key).await?;
     let event = card.as_ref().and_then(|c| {
         let task = c.about?;
         Some(crate::domain::TaskEvent {

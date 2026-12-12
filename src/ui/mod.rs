@@ -282,6 +282,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/ui/tasks/{id}/related/{other}/remove",
             post(actions::remove_related),
         )
+        .route("/ui/counters", get(transport::counters))
         .route("/ui/needs-you", get(needs::needs_fragment))
         .route("/ui/needs-you/rows", get(needs::needs_rows))
         .route("/ui/needs", get(needs::needs_page))

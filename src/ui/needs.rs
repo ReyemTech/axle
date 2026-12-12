@@ -278,11 +278,6 @@ impl NeedsCount {
     pub fn is_empty(&self) -> bool {
         self.shown.is_empty()
     }
-
-    /// The count once the card under `key` is hidden.
-    pub fn without(&self, key: &str) -> usize {
-        self.shown.iter().filter(|(k, _)| k != key).count()
-    }
 }
 
 /// One kind's run of cards in `Needs::cards`.

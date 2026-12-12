@@ -91,8 +91,9 @@ pub struct AgentOption {
 /// One tab of the page.
 pub struct Tab {
     pub label: &'static str,
-    /// A count in words beside the label ("3 unread"), when there is one.
-    pub note: Option<String>,
+    /// The For you tab's unread count, shown beside its label as "· 3 unread" and kept live
+    /// (`#activity-unread`, `transport::counters_html`); `None` on the other tabs.
+    pub unread: Option<u32>,
     pub href: String,
     pub current: bool,
 }
@@ -287,11 +288,22 @@ pub async fn activity(
         (Some(m), None)
     };
 
-    let unread = state
-        .messages
-        .human_unread_count(None)
-        .await
-        .map_err(internal)?;
+    // A full page reads the unread count with the top bar's shared counts (one computation,
+    // `transport::snapshot`); a boosted one, which has no top bar, counts it alone.
+    let (shell, unread) = if session.partial {
+        let unread = state
+            .messages
+            .human_unread_count(None)
+            .await
+            .map_err(internal)?;
+        (Shell::content_only(&session, Nav::Activity), unread)
+    } else {
+        let snap = super::transport::snapshot(&state).await?;
+        (
+            Shell::with_pulse(&session, Nav::Activity, snap.pulse.clone()),
+            snap.unread,
+        )
+    };
     let tab = |v: &str| -> String {
         let mut pairs: Vec<(&str, &str)> = Vec::new();
         if v != "for-you" {
@@ -305,26 +317,26 @@ pub async fn activity(
     let tabs = vec![
         Tab {
             label: "For you",
-            note: (unread > 0).then(|| format!("{unread} unread")),
+            unread: Some(unread),
             href: tab("for-you"),
             current: view == "for-you",
         },
         Tab {
             label: "All messages",
-            note: None,
+            unread: None,
             href: tab("all"),
             current: view == "all",
         },
         Tab {
             label: "Finished tasks",
-            note: None,
+            unread: None,
             href: tab("finished"),
             current: view == "finished",
         },
     ];
 
     html(&ActivityPage {
-        shell: Shell::load(&state, &session, Nav::Activity).await?,
+        shell,
         tabs,
         view,
         q: search,

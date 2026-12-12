@@ -2115,3 +2115,31 @@ async fn board_has_a_title_and_one_filter_row() {
     let cols = app.get("/ui/board/columns", Some(&cookie)).await;
     assert!(!cols.body.contains("hx-swap-oob"), "{}", cols.body);
 }
+
+#[tokio::test]
+async fn ack_in_place_keeps_unseen_and_the_strip_count_right() {
+    let app = app().await;
+    let (tasks, cookie, csrf) = board_with_done(&app, &["one", "two"]).await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let t = app.task(&a, "Waiting", None).await;
+    app.claim(&a, t.id).await;
+    block(&app, &a, t.id, "which?", WaitingOn::Human, "say").await;
+    let mut tab = open_live(&app, &cookie).await;
+    pulse_needing(&mut tab, "1").await;
+    let board = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(select_texts(&board, "#needs-strip-count"), ["1"]);
+    assert_eq!(select_texts(&board, "#done-unseen"), ["2 unseen"]);
+    let done = hx_from(
+        &app,
+        "POST",
+        &format!("/ui/tasks/{}/ack", tasks[0].id),
+        &cookie,
+        "/ui/board",
+        Some(form(&csrf, &[("back", "/ui/board")])),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(oob(&done, "done-unseen").as_deref(), Some("1 unseen"));
+    assert_eq!(oob(&done, "needs-strip-count").as_deref(), Some("1"));
+    assert_eq!(oob(&done, "tab-need-count").as_deref(), Some("1"));
+}

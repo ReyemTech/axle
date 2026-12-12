@@ -448,6 +448,18 @@ async fn store_calls_per_route() {
     let (strip_shared, _) = board
         .in_session("GET", "/ui/needs-you", &cookie, &item, None)
         .await;
+    // The counters sink re-fetches on every pushed pulse: from the shared snapshot only.
+    let counters_item = [
+        ("HX-Request", "true"),
+        ("HX-Current-URL", "http://localhost/ui/needs"),
+    ];
+    let (counters_shared, counters_html) = board
+        .in_session("GET", "/ui/counters", &cookie, &counters_item, None)
+        .await;
+    assert!(
+        counters_html.contains(r#"id="needs-count-snoozed""#),
+        "{counters_html}"
+    );
     // UI rework 4/6: Home reads Needs you and the top bar from the shared snapshot, so a
     // boosted Home (a tab is open whenever one is boosted) builds no Needs you of its own;
     // its live regions re-fetch from it too.
@@ -644,6 +656,7 @@ async fn store_calls_per_route() {
         ("GET /ui/pulse (cold)", &pulse_cold),
         ("GET /ui/pulse (shared)", &pulse_shared),
         ("GET /ui/needs-you (shared)", &strip_shared),
+        ("GET /ui/counters (shared)", &counters_shared),
         ("POST /ui/needs/hide (htmx)", &snooze),
         ("POST /ui/tasks/{id}/ack", &ack),
         ("POST /v1/heartbeat", &heartbeat),
@@ -656,6 +669,8 @@ async fn store_calls_per_route() {
 
     // Budgets: none of these grows with the number of tasks, agents or sessions (each was
     // several reads per row before). Raise one only with a reason.
+    // A full page computes the top bar's shared counts when no tab is open; they include the
+    // human inbox's unread count (one read) since the live counters (Activity's "N unread").
     let budget = |route: &str, cost: &Cost, max: u64| {
         assert!(
             cost.calls <= max,
@@ -664,10 +679,13 @@ async fn store_calls_per_route() {
             cost.by_method
         );
     };
-    budget("top bar", &pulse, 19);
-    budget("top bar, computed", &pulse_cold, 19);
+    // The computed counts include the human inbox's unread count (one read), so the counters
+    // sink answers Activity's "N unread" from the shared snapshot.
+    budget("top bar", &pulse, 20);
+    budget("top bar, computed", &pulse_cold, 20);
     budget("top bar, shared", &pulse_shared, 0);
     budget("strip summary, shared", &strip_shared, 0);
+    budget("counters, shared", &counters_shared, 0);
     // UI rework 6/6: the board has no project picker of its own (the top bar's scope), so
     // it no longer reads which projects have board work.
     budget("board, boosted", &board_boosted, 35);
@@ -675,8 +693,8 @@ async fn store_calls_per_route() {
     budget("ack in place", &ack, 6);
 
     // Home: the shared counts (computed here, no tab open), the panel's task lists by state,
-    // its agents' sessions and Recent.
-    budget("home", &overview, 33);
+    // its agents' sessions and Recent (the shared counts include the unread count).
+    budget("home", &overview, 34);
     budget("home, boosted", &home_boosted, 14);
     budget("home attention re-fetch", &home_attention, 3);
     budget("home panel re-fetch", &home_panel, 14);
@@ -687,7 +705,8 @@ async fn store_calls_per_route() {
     budget("activity, finished", &finished, 22);
     budget("activity, boosted", &activity_boosted, 5);
     budget("activity finished, boosted", &finished_boosted, 2);
-    budget("board", &board_page, 54);
+    // The strip's shared counts include the unread count (one read).
+    budget("board", &board_page, 55);
     // Projects: one read each for the projects, deliveries, settings and webhook health,
     // the task lists by state Home reads too, and the top bar; nothing per project.
     budget("projects", &projects, 30);
@@ -697,17 +716,17 @@ async fn store_calls_per_route() {
     budget("project page, boosted", &project_boosted, 14);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar (GitHub credentials moved to the Tokens page).
-    budget("settings", &settings, 20);
-    budget("settings, a project", &settings_project, 20);
+    budget("settings", &settings, 21);
+    budget("settings, a project", &settings_project, 21);
     budget("settings, boosted", &settings_boosted, 2);
     // A save in place: the scope's rows before, the write, its outbox row; the row it
     // answers with reads the (just cleared, then cached) settings once.
     budget("setting saved in place", &setting_saved, 4);
     budget("needs", &needs, 20);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
-    budget("task page", &task, 45);
+    budget("task page", &task, 46);
     // Engine: the top bar and one read per panel (queue, repos, failures, budget).
-    budget("engine", &engine, 25);
+    budget("engine", &engine, 26);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     budget("mcp whoami", &whoami, 7);

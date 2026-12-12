@@ -1215,6 +1215,11 @@ button.quick-reply { white-space: normal; height: auto; min-height: 30px; paddin
   border: 1px solid var(--sig-amber);
   border-radius: 6px;
 }
+/* A live count that reached 0 (`data-empty`, components/counters.html): its section hides
+   until the next re-render rather than showing an empty band. */
+.need-group:has(> .needs-head .count[data-empty]),
+.needs-hidden-list:has(> summary .count[data-empty]),
+.needs-hidden:not(:has(.count:not([data-empty]))) { display: none; }
 .needs-empty { padding: 12px; color: var(--muted); background: var(--card); border: 1px solid var(--card-border); border-radius: 6px; }
 
 /* ---------------------------------------------------------------- task page */
