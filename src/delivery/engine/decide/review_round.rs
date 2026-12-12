@@ -272,10 +272,14 @@ pub fn rule(
             "waiting for {name}'s first round; round 1 is its own"
         ));
     }
+    // The old poller's reviewed patch (`{"reviewed_head", "patch_hash"}`) carries only
+    // from the reviewer's newest round, as `carry_from` does: going back to the patch of an
+    // older round after a later one is a change to review.
+    let newest = |h: &str| rounds.last().is_none_or(|r| same(&r.sha, h));
     if let Some(patch) = s.change.patch_hash.as_deref()
         && let Some(m) = marks.iter().rev().find(|m| {
             mark_str(m, PATCH_HASH) == Some(patch)
-                && mark_str(m, REVIEWED_HEAD).is_some_and(|h| !same(h, head))
+                && mark_str(m, REVIEWED_HEAD).is_some_and(|h| !same(h, head) && newest(h))
         })
     {
         return skip(format!(
@@ -824,6 +828,16 @@ pub(crate) mod tests {
         );
         let other = mark(json!({"reviewed_head": "aaaaaaaa1", "patch_hash": "hash-0"}));
         assert!(matches!(rule(&due(), &[other], &c, NOW), Decision::Act(_)));
+        // A later round reviewed another head: the old patch is not carried back.
+        let mut later = due();
+        later.reviews.items.push(review(
+            codex(),
+            "cccccccc3",
+            Some(1),
+            datetime!(2026-12-09 10:30 UTC),
+        ));
+        let carry = mark(json!({"reviewed_head": "aaaaaaaa1", "patch_hash": "hash-1"}));
+        assert!(matches!(rule(&later, &[carry], &c, NOW), Decision::Act(_)));
     }
 
     #[test]
