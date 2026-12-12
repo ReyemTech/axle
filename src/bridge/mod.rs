@@ -403,6 +403,9 @@ struct Inner {
     late_presence: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     /// Wakes and resets being delivered: an in-place switch waits for them.
     busy: reexec::Busy,
+    /// Whether the server needs the session in the wake streams' URL (a server from before
+    /// the `X-Axl-Session` header; `receiver::open_events`).
+    events_session_in_query: receiver::SessionInQuery,
 }
 
 /// The shortest time between two sends of the statusline's limits file.
@@ -510,6 +513,7 @@ impl Bridge {
                 limits_sent: StdMutex::new((None, None)),
                 late_presence: StdMutex::new(None),
                 busy: reexec::Busy::default(),
+                events_session_in_query: receiver::SessionInQuery::default(),
             }),
         }
     }

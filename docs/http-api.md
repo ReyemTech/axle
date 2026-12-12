@@ -1074,7 +1074,10 @@ through the inbox and the tasks.
 
 The session can also be named by the `X-Axl-Session` header instead of `?session=`. The
 bridge and `axl watch` use the header, so the session id never appears in a URL (or in a
-proxy's access log); `?session=` stays accepted for older clients.
+proxy's access log); `?session=` stays accepted for older clients. Against a server older
+than the header, which answers 400 ``missing field `session` `` without `?session=`, they
+ask once more with `?session=` (and no `replay_ms`, which such a server cannot serve) and
+keep asking that way until the process exits. No other 400 makes them do that.
 
 `replay_ms=<n>` (optional) first replays this session's `WakeRequested`,
 `AutonomyWakeRequested`, `WakeCancelled` and `ResetRequested` events published in the last

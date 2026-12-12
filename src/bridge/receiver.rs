@@ -76,6 +76,93 @@ pub struct Pending {
     pub cursor: Option<String>,
 }
 
+/// Whether the server needs `/v1/events`' session in the URL. A server older than the
+/// `X-Axl-Session` header (and the replay) only reads `?session=` and answers 400 without
+/// it. Shared by clones; learned once, it stays for the life of the process.
+#[derive(Debug, Clone, Default)]
+pub struct SessionInQuery(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl SessionInQuery {
+    pub fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What a server from before the `X-Axl-Session` header answers a request without
+/// `?session=` (axum's rejection of its `Query<SessionQuery>`).
+const OLD_SERVER_REJECTION: &str = "missing field `session`";
+
+/// The answer [`open_events`] got.
+#[derive(Debug)]
+pub enum EventsReply {
+    /// The response, whatever its status, body unread.
+    Response(reqwest::Response),
+    /// A 400 that is not an old server's, with its body (already read).
+    BadRequest(String),
+}
+
+impl EventsReply {
+    pub fn status(&self) -> StatusCode {
+        match self {
+            EventsReply::Response(r) => r.status(),
+            EventsReply::BadRequest(_) => StatusCode::BAD_REQUEST,
+        }
+    }
+}
+
+/// Opens `session`'s `/v1/events` stream on `server_url` (no trailing `/`), replaying the
+/// last `replay_ms` first when asked. The session goes in the `X-Axl-Session` header and
+/// never in the URL, unless the server is one that does not read the header: then the
+/// 400 is answered by one more request with `?session=` (and the header), without the
+/// replay that such a server cannot serve, and `legacy` remembers it so later streams ask
+/// that way at once. Only an old server's own 400 does that. Returns the answer and
+/// whether it came from the `?session=` form. A send error never carries the URL.
+pub async fn open_events(
+    stream_http: &reqwest::Client,
+    server_url: &str,
+    token: &str,
+    session: SessionId,
+    replay_ms: Option<u64>,
+    legacy: &SessionInQuery,
+) -> Result<(EventsReply, bool), reqwest::Error> {
+    let send = |url: String| {
+        stream_http
+            .get(url)
+            .header(crate::mcp::SESSION_HEADER, session.to_string())
+            .bearer_auth(token)
+            .send()
+    };
+    if !legacy.get() {
+        let url = match replay_ms {
+            Some(ms) => format!("{server_url}/v1/events?replay_ms={ms}"),
+            None => format!("{server_url}/v1/events"),
+        };
+        let res = send(url).await.map_err(reqwest::Error::without_url)?;
+        if res.status() != StatusCode::BAD_REQUEST {
+            return Ok((EventsReply::Response(res), false));
+        }
+        // Only an old server's 400 (axum's query rejection) asks for the fallback: a
+        // current one that answers 400 for any other reason never sees the id in the URL.
+        let body = res.text().await.unwrap_or_default();
+        if !body.contains(OLD_SERVER_REJECTION) {
+            return Ok((EventsReply::BadRequest(body), false));
+        }
+    }
+    // Compatibility with servers from before the header: only sent after one of them
+    // answered 400 to the header alone.
+    let res = send(format!("{server_url}/v1/events?session={session}"))
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    if res.status().is_success() {
+        legacy.set();
+    }
+    Ok((EventsReply::Response(res), true))
+}
+
 /// One watcher's connection to its session's receiver lease.
 #[derive(Clone)]
 pub struct ReceiverClient {
@@ -85,6 +172,8 @@ pub struct ReceiverClient {
     token: String,
     session: SessionId,
     receiver_id: String,
+    /// Whether this server needs the session in the events URL ([`open_events`]).
+    legacy_events: SessionInQuery,
 }
 
 impl std::fmt::Debug for ReceiverClient {
@@ -119,6 +208,7 @@ impl ReceiverClient {
             token,
             session,
             receiver_id,
+            legacy_events: SessionInQuery::default(),
         })
     }
 
@@ -266,17 +356,27 @@ impl ReceiverClient {
         &self,
         stream_http: &reqwest::Client,
     ) -> Result<reqwest::Response, Rejected> {
-        // The session goes in a header, never the URL.
-        let url = format!("{}/v1/events", self.server_url);
-        let res = stream_http
-            .get(url)
-            .header(crate::mcp::SESSION_HEADER, self.session.to_string())
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|e| {
-                Rejected::Unreachable(format!("axle server unreachable: {}", e.without_url()))
-            })?;
+        // The session goes in a header, not the URL, unless the server is too old for it.
+        let (reply, _) = open_events(
+            stream_http,
+            &self.server_url,
+            &self.token,
+            self.session,
+            None,
+            &self.legacy_events,
+        )
+        .await
+        .map_err(|e| Rejected::Unreachable(format!("axle server unreachable: {e}")))?;
+        let res = match reply {
+            EventsReply::Response(res) => res,
+            EventsReply::BadRequest(body) => {
+                let detail: String = body.chars().take(200).collect();
+                return Err(Rejected::Other(format!(
+                    "axle server answered {}: {detail}",
+                    StatusCode::BAD_REQUEST
+                )));
+            }
+        };
         let status = res.status();
         if status.is_success() {
             return Ok(res);

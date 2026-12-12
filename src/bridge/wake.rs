@@ -390,25 +390,33 @@ async fn wake_round(
     // After the listeners stopped for an in-place switch (`reexec`): what was published
     // since, replayed by the server; what was already taken is skipped below by its id.
     let replay = busy.replay_for(session);
-    // The session goes in a header, never the URL (`/v1/events` reads either).
-    let url = match replay {
-        Some(ms) => format!("{}/v1/events?replay_ms={ms}", config.server_url),
-        None => format!("{}/v1/events", config.server_url),
-    };
-    let mut response = stream_http
-        .get(&url)
-        .header(crate::mcp::SESSION_HEADER, session.to_string())
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| format!("wake stream: cannot reach the server at {url}: {e}"))?;
-    if !response.status().is_success() {
-        // A server from before the replay: listen without it.
-        if replay.is_some() && response.status() == reqwest::StatusCode::BAD_REQUEST {
-            busy.replayed(session);
-        }
-        return Err(format!("wake stream rejected ({})", response.status()));
+    // The session goes in a header, not the URL, unless the server is from before the
+    // header (`receiver::open_events`).
+    let (reply, legacy) = super::receiver::open_events(
+        stream_http,
+        &config.server_url,
+        &token,
+        session,
+        replay,
+        &bridge.inner.events_session_in_query,
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "wake stream: cannot reach the server at {}: {e}",
+            config.server_url
+        )
+    })?;
+    // A server from before the header is from before the replay too: it cannot send one,
+    // so none is asked for again (nor after any other 400, which a retry would only
+    // repeat). Each round sends at most two requests.
+    if replay.is_some() && (legacy || reply.status() == reqwest::StatusCode::BAD_REQUEST) {
+        busy.replayed(session);
     }
+    let mut response = match reply {
+        super::receiver::EventsReply::Response(r) if r.status().is_success() => r,
+        other => return Err(format!("wake stream rejected ({})", other.status())),
+    };
     // Wakes and resets deferred during a switch that did not happen, or handed over by the
     // process before this one.
     for d in bridge.inner.busy.take_deferred(session) {
