@@ -542,10 +542,8 @@ impl Projector {
                     && (f.pr.head_sha.as_deref() != Some(row.head_sha.as_str())
                         || f.pr.base_ref.as_deref() != Some(row.base_ref.as_str()))
             });
-            if moved {
-                if !self.restack(snap, &rows).await? {
-                    return Ok(None);
-                }
+            if moved && !self.restack(snap, &rows).await? {
+                return Ok(None);
             }
             self.noticed_retarget(snap, &rows).await?;
         }
