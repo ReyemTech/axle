@@ -81,6 +81,38 @@ pub struct Project {
     pub local_host: Option<String>,
     /// The git key this local project's folder now has, waiting for the human to adopt it.
     pub adopt_key: Option<String>,
+    /// Where the project came from, computed from its forge links and local folder.
+    pub source: ProjectSource,
+    /// When the human hid the project from the default project lists.
+    pub hidden_at: Option<OffsetDateTime>,
+    /// Whether a GitHub App installation can see the project's repository now: `None` when
+    /// no installation ever listed it, `Some(false)` when every installation that did has
+    /// stopped listing it.
+    pub app_visible: Option<bool>,
+}
+
+/// Where a project came from (computed, never stored): a GitHub App installation listed its
+/// repository, it is a folder without a git remote, or an agent's checkout named it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectSource {
+    /// Linked to a repository an App installation listed; `account` is the installation's
+    /// account login (its external id when the installation row is gone).
+    GithubApp { account: String },
+    /// A `local/<host>/<folder>` project.
+    Local,
+    /// Created on an agent's first contact from a git checkout.
+    AgentCheckout,
+}
+
+impl ProjectSource {
+    /// The source of a project with `local_host` and, when it has forge links, `app_account`.
+    pub fn of(app_account: Option<String>, local_host: Option<&str>) -> Self {
+        match (app_account, local_host) {
+            (Some(account), _) => Self::GithubApp { account },
+            (None, Some(_)) => Self::Local,
+            (None, None) => Self::AgentCheckout,
+        }
+    }
 }
 
 /// What adopting a local project's git remote did.

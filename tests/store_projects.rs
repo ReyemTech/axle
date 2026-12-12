@@ -1,0 +1,370 @@
+//! GitHub App projects, phase 1: `sync_forge_repos`, `set_project_hidden`, and the computed
+//! source and visibility of projects
+//! (docs/superpowers/specs/2026-12-12-github-app-projects-design.md).
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::domain::{Project, ProjectId, ProjectSource};
+use axle::store::{ForgeRepoSeen, ForgeRepoSync, ForgeRepoSyncOutcome, Store, StoreError};
+use time::OffsetDateTime;
+use time::macros::datetime;
+
+const T0: OffsetDateTime = datetime!(2026-12-12 9:00 UTC);
+const T1: OffsetDateTime = datetime!(2026-12-12 10:00 UTC);
+const T2: OffsetDateTime = datetime!(2026-12-12 11:00 UTC);
+
+fn repo(name: &str, id: i64) -> ForgeRepoSeen {
+    ForgeRepoSeen {
+        key: format!("github.com/acme/{name}"),
+        display_name: name.to_string(),
+        repo_id: id,
+        full_name: format!("acme/{name}"),
+        archived: false,
+    }
+}
+
+/// A sync of installation `7` on github.com, started and finished at `at`.
+async fn sync(
+    store: &dyn Store,
+    repos: &[ForgeRepoSeen],
+    complete: bool,
+    at: OffsetDateTime,
+) -> ForgeRepoSyncOutcome {
+    store
+        .sync_forge_repos(ForgeRepoSync {
+            forge: "github",
+            host: "github.com",
+            account_external_id: "7",
+            repos,
+            complete,
+            run_started: at,
+            now: at,
+        })
+        .await
+        .expect("sync")
+}
+
+async fn by_key(store: &dyn Store, key: &str) -> Project {
+    store
+        .get_project_by_key(key)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("{key}: no project"))
+}
+
+fn app(account: &str) -> ProjectSource {
+    ProjectSource::GithubApp {
+        account: account.into(),
+    }
+}
+
+store_matrix!(sync_is_idempotent, |store: Arc<dyn Store>| async move {
+    let repos = [repo("web", 1), repo("api", 2)];
+    let first = sync(&*store, &repos, true, T0).await;
+    assert_eq!(
+        first,
+        ForgeRepoSyncOutcome {
+            created: 2,
+            ..Default::default()
+        }
+    );
+    let ids: Vec<ProjectId> = store
+        .list_projects()
+        .await
+        .unwrap()
+        .iter()
+        .map(|p| p.id)
+        .collect();
+    let again = sync(&*store, &repos, true, T1).await;
+    assert_eq!(
+        again,
+        ForgeRepoSyncOutcome {
+            refreshed: 2,
+            ..Default::default()
+        }
+    );
+    let projects = store.list_projects().await.unwrap();
+    assert_eq!(projects.iter().map(|p| p.id).collect::<Vec<_>>(), ids);
+    let web = by_key(&*store, "github.com/acme/web").await;
+    assert_eq!(web.display_name, "web");
+    assert_eq!(web.source, app("7"));
+    assert_eq!(web.app_visible, Some(true));
+});
+
+store_matrix!(
+    sync_links_an_agent_project_instead_of_duplicating_it,
+    |store: Arc<dyn Store>| async move {
+        let agent = store
+            .upsert_project("github.com/acme/web", "My web", T0)
+            .await
+            .unwrap();
+        assert_eq!(agent.source, ProjectSource::AgentCheckout);
+        assert_eq!(agent.app_visible, None);
+        let out = sync(&*store, &[repo("web", 1)], true, T1).await;
+        assert_eq!(
+            out,
+            ForgeRepoSyncOutcome {
+                linked: 1,
+                ..Default::default()
+            }
+        );
+        let projects = store.list_projects().await.unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, agent.id);
+        // The display name the agent's project had is kept.
+        assert_eq!(projects[0].display_name, "My web");
+        assert_eq!(projects[0].source, app("7"));
+        assert_eq!(projects[0].app_visible, Some(true));
+    }
+);
+
+store_matrix_raw!(
+    sync_resolves_an_alias_to_its_live_project,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let live = store
+            .upsert_project("github.com/acme/web-next", "web", T0)
+            .await
+            .unwrap();
+        raw.execute(&format!(
+            "INSERT INTO project_aliases (id, key, project_id, created_at) VALUES \
+             ('01900000-0000-7000-8000-00000000aa01', 'github.com/acme/web', '{}', \
+             '2026-12-12T09:00:00.000000Z')",
+            live.id
+        ))
+        .await;
+        let out = sync(&*store, &[repo("web", 1)], true, T1).await;
+        assert_eq!(out.linked, 1);
+        assert_eq!(out.created, 0);
+        assert_eq!(store.list_projects().await.unwrap().len(), 1);
+        let p = by_key(&*store, "github.com/acme/web").await;
+        assert_eq!(p.id, live.id);
+        assert_eq!(p.source, app("7"));
+        assert_eq!(
+            raw.count(&format!(
+                "SELECT COUNT(*) FROM project_forge_repos WHERE project_id = '{}'",
+                live.id
+            ))
+            .await,
+            1
+        );
+    }
+);
+
+store_matrix_raw!(
+    sync_never_touches_local_keys,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let local = store
+            .local_project("mac", "0123456789abcdef", "local/mac/web", "web", T0)
+            .await
+            .unwrap();
+        let listed = ForgeRepoSeen {
+            key: "local/mac/web".into(),
+            ..repo("web", 1)
+        };
+        let out = sync(&*store, &[listed], true, T1).await;
+        assert_eq!(
+            out,
+            ForgeRepoSyncOutcome {
+                skipped_local: 1,
+                ..Default::default()
+            }
+        );
+        let p = store.get_project(local.id).await.unwrap().unwrap();
+        assert_eq!(p.source, ProjectSource::Local);
+        assert_eq!(p.app_visible, None);
+        assert_eq!(store.list_projects().await.unwrap().len(), 1);
+        assert_eq!(
+            raw.count("SELECT COUNT(*) FROM project_forge_repos").await,
+            0
+        );
+    }
+);
+
+store_matrix!(a_partial_sync_marks_nothing_gone, |store: Arc<
+    dyn Store,
+>| async move {
+    sync(&*store, &[repo("web", 1), repo("api", 2)], true, T0).await;
+    let out = sync(&*store, &[repo("web", 1)], false, T1).await;
+    assert_eq!(
+        out,
+        ForgeRepoSyncOutcome {
+            refreshed: 1,
+            ..Default::default()
+        }
+    );
+    let api = by_key(&*store, "github.com/acme/api").await;
+    assert_eq!(api.app_visible, Some(true));
+});
+
+store_matrix_raw!(
+    a_repository_goes_and_comes_back,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        sync(&*store, &[repo("web", 1), repo("api", 2)], true, T0).await;
+        let out = sync(&*store, &[repo("web", 1)], true, T1).await;
+        assert_eq!(
+            out,
+            ForgeRepoSyncOutcome {
+                refreshed: 1,
+                gone: 1,
+                ..Default::default()
+            }
+        );
+        let api = by_key(&*store, "github.com/acme/api").await;
+        // Still an App project, no longer visible to any installation; never deleted.
+        assert_eq!(api.source, app("7"));
+        assert_eq!(api.app_visible, Some(false));
+        assert_eq!(
+            raw.count(
+                "SELECT COUNT(*) FROM project_forge_repos WHERE repo_id = 2 AND gone_at IS NOT NULL"
+            )
+            .await,
+            1
+        );
+        // A link already gone is not counted again.
+        let again = sync(&*store, &[repo("web", 1)], true, T1).await;
+        assert_eq!(again.gone, 0);
+
+        let archived = ForgeRepoSeen {
+            archived: true,
+            ..repo("api", 2)
+        };
+        let back = sync(&*store, &[repo("web", 1), archived], true, T2).await;
+        assert_eq!(
+            back,
+            ForgeRepoSyncOutcome {
+                refreshed: 1,
+                back: 1,
+                ..Default::default()
+            }
+        );
+        let api = by_key(&*store, "github.com/acme/api").await;
+        assert_eq!(api.app_visible, Some(true));
+        assert_eq!(
+            raw.count(
+                "SELECT COUNT(*) FROM project_forge_repos WHERE repo_id = 2 AND gone_at IS NULL \
+                 AND visible = TRUE AND archived_upstream = TRUE"
+            )
+            .await,
+            1
+        );
+        assert_eq!(store.list_projects().await.unwrap().len(), 2);
+    }
+);
+
+store_matrix_raw!(
+    a_complete_sync_over_several_chunks_marks_only_the_unseen_gone,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let all: Vec<ForgeRepoSeen> = (1..=450).map(|i| repo(&format!("r{i:03}"), i)).collect();
+        let first = sync(&*store, &all, true, T0).await;
+        assert_eq!(first.created, 450);
+        // Another installation's link of a repository outside this listing is not touched.
+        store
+            .sync_forge_repos(ForgeRepoSync {
+                forge: "github",
+                host: "github.com",
+                account_external_id: "8",
+                repos: &[repo("other", 9000)],
+                complete: true,
+                run_started: T0,
+                now: T0,
+            })
+            .await
+            .unwrap();
+        // 250 repositories: two chunks, both seen before the gone pass runs.
+        let out = sync(&*store, &all[..250], true, T1).await;
+        assert_eq!(
+            out,
+            ForgeRepoSyncOutcome {
+                refreshed: 250,
+                gone: 200,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            raw.count("SELECT COUNT(*) FROM project_forge_repos WHERE visible = TRUE")
+                .await,
+            251
+        );
+        assert_eq!(
+            raw.count(
+                "SELECT COUNT(*) FROM project_forge_repos WHERE visible = FALSE AND repo_id > 250"
+            )
+            .await,
+            200
+        );
+        assert_eq!(store.list_projects().await.unwrap().len(), 451);
+    }
+);
+
+store_matrix!(set_project_hidden, |store: Arc<dyn Store>| async move {
+    let p = store
+        .upsert_project("github.com/acme/web", "web", T0)
+        .await
+        .unwrap();
+    assert_eq!(p.hidden_at, None);
+    store.set_project_hidden(p.id, true, T1).await.unwrap();
+    assert_eq!(
+        store.get_project(p.id).await.unwrap().unwrap().hidden_at,
+        Some(T1)
+    );
+    // Hiding again keeps the first time.
+    store.set_project_hidden(p.id, true, T2).await.unwrap();
+    let listed = store.list_projects().await.unwrap();
+    assert_eq!(listed[0].hidden_at, Some(T1));
+    store.set_project_hidden(p.id, false, T2).await.unwrap();
+    assert_eq!(
+        store.get_project(p.id).await.unwrap().unwrap().hidden_at,
+        None
+    );
+    assert!(matches!(
+        store.set_project_hidden(ProjectId::new(), true, T2).await,
+        Err(StoreError::NotFound(_))
+    ));
+});
+
+store_matrix_raw!(
+    list_projects_carries_source_and_visibility,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        raw.execute(
+            "INSERT INTO forge_accounts (id, forge, host, external_id, account_login, \
+             account_kind, app_id, repo_selection, repositories, permissions, events, status, \
+             binding, bound_at, refreshed_at, created_at, updated_at) VALUES \
+             ('01900000-0000-7000-8000-00000000ab01', 'github', 'github.com', '7', 'acme', \
+             'organization', '123', 'all', '[]', '{}', '[]', 'active', 'auto', \
+             '2026-12-12T09:00:00.000000Z', '2026-12-12T09:00:00.000000Z', \
+             '2026-12-12T09:00:00.000000Z', '2026-12-12T09:00:00.000000Z')",
+        )
+        .await;
+        store
+            .upsert_project("github.com/acme/checkout", "checkout", T0)
+            .await
+            .unwrap();
+        store
+            .local_project("mac", "0123456789abcdef", "local/mac/notes", "notes", T0)
+            .await
+            .unwrap();
+        sync(&*store, &[repo("web", 1)], true, T0).await;
+        let listed: Vec<(String, ProjectSource, Option<bool>)> = store
+            .list_projects()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.key, p.source, p.app_visible))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (
+                    "github.com/acme/checkout".to_string(),
+                    ProjectSource::AgentCheckout,
+                    None
+                ),
+                ("github.com/acme/web".to_string(), app("acme"), Some(true)),
+                ("local/mac/notes".to_string(), ProjectSource::Local, None),
+            ]
+        );
+    }
+);

@@ -184,6 +184,7 @@ pub const REFERENCES: &[(&str, &str, &[&str], RefKind)] = {
     &[
         ("projects", "merged_into", &["projects"], C),
         ("project_aliases", "project_id", &["projects"], C),
+        ("project_forge_repos", "project_id", &["projects"], C),
         ("tokens", "replaced_by", &["tokens"], C),
         ("host_aliases", "token_id", &["tokens"], C),
         ("host_releases", "token_id", &["tokens"], C),
@@ -910,6 +911,34 @@ impl Merger {
                     Step::Skip
                 } else {
                     Step::Insert
+                }
+            }
+            "project_forge_repos" => {
+                let by: &[(&str, Col)] = &[
+                    ("forge", Col::Text),
+                    ("host", Col::Text),
+                    ("account_external_id", Col::Text),
+                    ("repo_id", Col::Int),
+                ];
+                let cols: &[(&str, Col)] = &[("project_id", Col::Uuid)];
+                match db.find(table, cols, by, row, false, "").await? {
+                    None => Step::Insert,
+                    Some(_) => {
+                        let key = format!(
+                            "{} {} {} {}",
+                            s(row, "forge").unwrap_or(""),
+                            s(row, "host").unwrap_or(""),
+                            s(row, "account_external_id").unwrap_or(""),
+                            s(row, "full_name").unwrap_or("")
+                        );
+                        self.note(
+                            table,
+                            key,
+                            MergeAction::KeptTarget,
+                            "the target's repository link is kept".into(),
+                        );
+                        Step::Skip
+                    }
                 }
             }
             "forge_accounts" => {

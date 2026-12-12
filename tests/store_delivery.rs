@@ -2748,6 +2748,9 @@ store_matrix!(
             created_at: T0,
             local_host: None,
             adopt_key: None,
+            source: axle::domain::ProjectSource::AgentCheckout,
+            hidden_at: None,
+            app_visible: None,
         };
         let err = svc
             .set_stages(&ghost, vec![DeliveryStage::InPr])

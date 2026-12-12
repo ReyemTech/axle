@@ -5,8 +5,11 @@ use sqlx::{PgConnection, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::domain::{Adoption, Project, ProjectDelivery, ProjectId, TokenId};
-use crate::store::{StoreError, StoreResult};
+use crate::domain::{Adoption, Project, ProjectDelivery, ProjectId, ProjectSource, TokenId};
+use crate::store::{
+    FORGE_SYNC_CHUNK, ForgeRepoSeen, ForgeRepoSync, ForgeRepoSyncOutcome, StoreError, StoreResult,
+    is_local_key,
+};
 
 use super::PostgresStore;
 use super::common::{
@@ -19,16 +22,131 @@ fn project_from(row: &PgRow) -> StoreResult<Project> {
         key: row.try_get("key")?,
         display_name: row.try_get("display_name")?,
         created_at: row.try_get("created_at")?,
+        source: ProjectSource::of(
+            row.try_get("app_account")?,
+            row.try_get::<Option<&str>, _>("local_host")?,
+        ),
         local_host: row.try_get("local_host")?,
         adopt_key: row.try_get("adopt_key")?,
+        hidden_at: row.try_get("hidden_at")?,
+        app_visible: row.try_get("app_visible")?,
     })
 }
 
-/// The columns `project_from` reads (a macro so queries can `concat!` it statically).
+/// The columns `project_from` reads (a macro so queries can `concat!` it statically), from
+/// `FROM projects` (unaliased). As SQLite's: the account of the most recently seen visible
+/// forge link and whether any link is visible, aggregated in the same statement.
 macro_rules! project_cols {
     () => {
-        "id, key, display_name, created_at, local_host, adopt_key"
+        "id, key, display_name, created_at, local_host, adopt_key, hidden_at,
+         (SELECT COALESCE(a.account_login, f.account_external_id)
+            FROM project_forge_repos f
+            LEFT JOIN forge_accounts a
+              ON a.scope_id = f.scope_id AND a.forge = f.forge AND a.host = f.host
+             AND a.external_id = f.account_external_id
+           WHERE f.scope_id = projects.scope_id AND f.project_id = projects.id
+           ORDER BY f.visible DESC, f.last_seen_at DESC, f.repo_id LIMIT 1) AS app_account,
+         (SELECT bool_or(f.visible) FROM project_forge_repos f
+           WHERE f.scope_id = projects.scope_id AND f.project_id = projects.id) AS app_visible"
     };
+}
+
+/// As SQLite's: the live project of the key, else an alias's, else the existing link's;
+/// merged projects resolve to their survivor.
+async fn resolve_forge_project(
+    c: &mut PgConnection,
+    sync: &ForgeRepoSync<'_>,
+    repo: &ForgeRepoSeen,
+) -> StoreResult<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT COALESCE(p.merged_into, p.id) FROM projects p
+          WHERE p.id = COALESCE(
+              (SELECT id FROM projects WHERE key = $1 AND merged_into IS NULL),
+              (SELECT project_id FROM project_aliases WHERE key = $1
+                ORDER BY created_at DESC, id DESC LIMIT 1),
+              (SELECT project_id FROM project_forge_repos
+                WHERE forge = $2 AND host = $3 AND account_external_id = $4 AND repo_id = $5))",
+    )
+    .bind(&repo.key)
+    .bind(sync.forge)
+    .bind(sync.host)
+    .bind(sync.account_external_id)
+    .bind(repo.repo_id)
+    .fetch_optional(&mut *c)
+    .await?)
+}
+
+/// One listed repository: resolve or create its project, then upsert its link.
+async fn sync_forge_repo(
+    c: &mut PgConnection,
+    sync: &ForgeRepoSync<'_>,
+    repo: &ForgeRepoSeen,
+    out: &mut ForgeRepoSyncOutcome,
+) -> StoreResult<()> {
+    let mut created = false;
+    let project = match resolve_forge_project(c, sync, repo).await? {
+        Some(id) => id,
+        None => {
+            // A racing insert of the same key wins; the lookup below then finds its row (or,
+            // for a retired project holding the key, its survivor).
+            let inserted: Option<Uuid> = sqlx::query_scalar(
+                "INSERT INTO projects (id, key, display_name, created_at)
+                 VALUES ($1, $2, $3, $4) ON CONFLICT (scope_id, key) DO NOTHING RETURNING id",
+            )
+            .bind(ProjectId::new().as_uuid())
+            .bind(&repo.key)
+            .bind(&repo.display_name)
+            .bind(sync.now)
+            .fetch_optional(&mut *c)
+            .await?;
+            created = inserted.is_some();
+            sqlx::query_scalar("SELECT COALESCE(merged_into, id) FROM projects WHERE key = $1")
+                .bind(&repo.key)
+                .fetch_one(&mut *c)
+                .await?
+        }
+    };
+    let was: Option<bool> = sqlx::query_scalar(
+        "SELECT visible FROM project_forge_repos
+          WHERE forge = $1 AND host = $2 AND account_external_id = $3 AND repo_id = $4
+          FOR UPDATE",
+    )
+    .bind(sync.forge)
+    .bind(sync.host)
+    .bind(sync.account_external_id)
+    .bind(repo.repo_id)
+    .fetch_optional(&mut *c)
+    .await?;
+    // `xmax = 0`: the row was inserted, not updated (a racing sync may have inserted it
+    // after the read above).
+    let inserted: bool = sqlx::query_scalar(
+        "INSERT INTO project_forge_repos (project_id, forge, host, account_external_id,
+                                          repo_id, full_name, visible, archived_upstream,
+                                          first_seen_at, last_seen_at, gone_at)
+         VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8, $8, NULL)
+         ON CONFLICT (scope_id, forge, host, account_external_id, repo_id) DO UPDATE
+            SET project_id = excluded.project_id, full_name = excluded.full_name,
+                visible = true, archived_upstream = excluded.archived_upstream,
+                last_seen_at = excluded.last_seen_at, gone_at = NULL
+         RETURNING (xmax = 0)",
+    )
+    .bind(project)
+    .bind(sync.forge)
+    .bind(sync.host)
+    .bind(sync.account_external_id)
+    .bind(repo.repo_id)
+    .bind(&repo.full_name)
+    .bind(repo.archived)
+    .bind(sync.now)
+    .fetch_one(&mut *c)
+    .await?;
+    match (created, inserted, was) {
+        (true, _, _) => out.created += 1,
+        (false, true, _) => out.linked += 1,
+        (false, false, Some(false)) => out.back += 1,
+        (false, false, _) => out.refreshed += 1,
+    }
+    Ok(())
 }
 
 /// What `adopt_project` and `move_project` read of the local project they move.
@@ -654,6 +772,67 @@ impl PostgresStore {
         self.get_project(target)
             .await?
             .ok_or(StoreError::NotFound("target project"))
+    }
+
+    pub(super) async fn sync_forge_repos(
+        &self,
+        sync: ForgeRepoSync<'_>,
+    ) -> StoreResult<ForgeRepoSyncOutcome> {
+        let mut out = ForgeRepoSyncOutcome::default();
+        for chunk in sync.repos.chunks(FORGE_SYNC_CHUNK) {
+            let mut tx = self.db.write().await?;
+            for repo in chunk {
+                if is_local_key(&repo.key) {
+                    out.skipped_local += 1;
+                    continue;
+                }
+                sync_forge_repo(&mut tx, &sync, repo, &mut out).await?;
+            }
+            tx.commit().await?;
+        }
+        if sync.complete {
+            let mut tx = self.db.write().await?;
+            let gone = sqlx::query(
+                "UPDATE project_forge_repos SET visible = false, gone_at = $4
+                  WHERE forge = $1 AND host = $2 AND account_external_id = $3
+                    AND visible AND last_seen_at < $5",
+            )
+            .bind(sync.forge)
+            .bind(sync.host)
+            .bind(sync.account_external_id)
+            .bind(sync.now)
+            .bind(sync.run_started)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            out.gone = gone.rows_affected();
+        }
+        Ok(out)
+    }
+
+    pub(super) async fn set_project_hidden(
+        &self,
+        id: ProjectId,
+        hidden: bool,
+        now: OffsetDateTime,
+    ) -> StoreResult<()> {
+        // A merged project's id names the project it was merged into, as `get_project`.
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query(
+            "UPDATE projects
+                SET hidden_at = CASE WHEN $2 THEN COALESCE(hidden_at, $3) END
+              WHERE id = COALESCE((SELECT merged_into FROM projects WHERE id = $1), $1)",
+        )
+        .bind(id.as_uuid())
+        .bind(hidden)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if done.rows_affected() == 0 {
+            return Err(StoreError::NotFound("project"));
+        }
+        Ok(())
     }
 
     pub(super) async fn rename_project(

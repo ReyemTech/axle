@@ -111,12 +111,22 @@ pub const TABLES: &[TableSpec] = &[
         identity: None, columns: [
         "id" => Uuid, "key" => Text, "display_name" => Text, "created_at" => Ts,
         "local_host" => Text, "local_folder" => Text, "adopt_key" => Text,
-        "merged_into" => Uuid,
+        "merged_into" => Uuid, "hidden_at" => Ts,
     ]),
     export!("project_aliases", key: ["id"], order: "created_at, id", deferred: [],
         identity: None, columns: [
         "id" => Uuid, "key" => Text, "project_id" => Uuid, "local_host" => Text,
         "local_folder" => Text, "created_at" => Ts,
+    ]),
+    // The repositories App installations listed, linked to their projects. The next sync
+    // refreshes them; a merge keeps the target's link of the same repository.
+    export!("project_forge_repos", key: ["forge", "host", "account_external_id", "repo_id"],
+        order: "forge, host, account_external_id, repo_id", deferred: [], identity: None,
+        columns: [
+        "project_id" => Uuid, "forge" => Text, "host" => Text,
+        "account_external_id" => Text, "repo_id" => Int, "full_name" => Text,
+        "visible" => Bool, "archived_upstream" => Bool, "first_seen_at" => Ts,
+        "last_seen_at" => Ts, "gone_at" => Ts,
     ]),
     export!("tokens", key: ["id"], order: "created_at, id", deferred: ["replaced_by"],
         identity: None, columns: [

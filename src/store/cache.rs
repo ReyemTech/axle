@@ -383,6 +383,9 @@ mod tests {
             created_at: T0,
             local_host: None,
             adopt_key: None,
+            source: crate::domain::ProjectSource::AgentCheckout,
+            hidden_at: None,
+            app_visible: None,
         }
     }
 

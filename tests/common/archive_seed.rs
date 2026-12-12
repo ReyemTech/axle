@@ -414,7 +414,7 @@ pub async fn seed(raw: &RawDb) {
 
 /// Rows in the forge tables, created after the scope migrations (so `seed`, which the
 /// backfill test runs on an older schema, cannot write them): an App installation bound to
-/// the scope, a current stored token and a revoked one (sealed values travel as they are;
+/// the scope with one repository link, a current stored token and a revoked one (sealed values travel as they are;
 /// revoked rows hold none).
 pub async fn seed_forge(raw: &RawDb) {
     let stmts = [
@@ -430,6 +430,16 @@ pub async fn seed_forge(raw: &RawDb) {
             ts(31),
             ts(30),
             ts(31)
+        ),
+        // The installation's repository, linked to the live project; seen, then gone.
+        format!(
+            "INSERT INTO project_forge_repos (project_id, forge, host, account_external_id, \
+             repo_id, full_name, visible, archived_upstream, first_seen_at, last_seen_at, \
+             gone_at) VALUES ('{P1}', 'github', 'github.com', '7', 4242, 'acme/web', FALSE, \
+             TRUE, {}, {}, {})",
+            ts(30),
+            ts(31),
+            ts(33)
         ),
         format!(
             "INSERT INTO forge_credentials (id, forge, host, kind, purpose, sealed, key_id, \
