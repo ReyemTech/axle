@@ -77,8 +77,20 @@ pub struct Pending {
 }
 
 /// What a server from before the `X-Axl-Session` header answers a `/v1/events` request
-/// without `?session=` (axum's rejection of its `Query<SessionQuery>`).
+/// (or a `/v1/session`, `/v1/project`, `/v1/leases`, `/v1/inbox/summary` or `/v1/tasks`
+/// read) without `?session=`: axum's rejection of its `Query<SessionQuery>`.
 const OLD_SERVER_REJECTION: &str = "missing field `session`";
+
+/// Whether a 400's `body` is a server from before the `X-Axl-Session` header refusing a
+/// request that named the session only in the header.
+pub fn is_old_server_rejection(body: &str) -> bool {
+    body.contains(OLD_SERVER_REJECTION)
+}
+
+/// Why a server from before the header refuses the session reads of the hooks and
+/// `axl status`.
+pub const SERVER_LACKS_SESSION_HEADER: &str = "the Axle server is older than this axl (it \
+     does not read the X-Axl-Session header): upgrade the server to the same version (or later)";
 
 /// Why a server from before the header cannot be subscribed to.
 pub const SERVER_TOO_OLD: &str = "the Axle server is older than this axl (it does not read \
@@ -124,7 +136,7 @@ pub async fn open_events(
         return Ok(EventsReply::Response(res));
     }
     let body = res.text().await.unwrap_or_default();
-    Ok(if body.contains(OLD_SERVER_REJECTION) {
+    Ok(if is_old_server_rejection(&body) {
         EventsReply::TooOld
     } else {
         EventsReply::BadRequest(body)
