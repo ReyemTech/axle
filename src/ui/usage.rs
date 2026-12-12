@@ -896,7 +896,13 @@ pub async fn usage_page(
         .iter()
         .filter(|id| !top.iter().any(|m| m.agent.id == **id))
     {
-        let (group, label) = match state.store.get_agent(*id).await? {
+        // The harness and host pickers' agents are already read; only a chosen agent past
+        // those costs a read.
+        let known = match listed.iter().find(|a| a.id == *id) {
+            Some(a) => Some(a.clone()),
+            None => state.store.get_agent(*id).await?,
+        };
+        let (group, label) = match known {
             Some(a) => (
                 a.project_id
                     .map(|p| labels.project(p).name)

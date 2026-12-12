@@ -309,16 +309,20 @@ wake count covers the selected period. [Metric definitions](process-metrics.md)
 ## Searchable pickers
 
 Pickers over lists that grow (Usage's **Agents**, New message's **To**, a task's **Link a
-task** and **Move under a parent**, Engine's **Repository**) start with a short list and,
-as you type, ask the server for matches (`GET /ui/options/{kind}?q=`, signed in like any
+task** and **Move under a parent**, Engine's **Repository**) start short (Agents and To
+with the 20 most recently active agents, the task and repository pickers with only the
+current choice) and, as you type, ask the server for matches (`GET /ui/options/{kind}?q=`, signed in like any
 page). The answer is the best matches first, at most 20 (`limit=`, up to 50): names that
 start with what you typed, then those that contain it, then the most recently active agents
 and most recently updated tasks. Case never matters; project and repository names also
 ignore accents (`senal` finds "Señal"), while agent and task names match accents as typed.
-A task matches its title, its short id, or a pasted id or page link. A search follows the
+A task matches its title, its short id, or a pasted id or page link. A repository is a
+project's `owner/name` (`github.com/acme/mono/web` is `acme/mono`), listed once however many
+projects share it. A search follows the
 project scope like a page does: `project=` in the request picks a project (blank for All
 projects), else the remembered scope applies; the pickers above search All projects.
-Without JavaScript each picker is a plain select of its short list.
+Without JavaScript each picker is a plain select of what it started with, so linking or
+moving a task under a parent needs JavaScript.
 
 ## Component gallery
 
@@ -387,7 +391,7 @@ It has three tabs:
   **done**, **failed** with its error class and next attempt, or **skipped**, such as "already
   done by the old poller"), the credential the action would
   use (`none` without a write credential) and how many runs reached the same decision. Filter
-  by repository (`owner/name`: a picker of the projects' repositories, which also keeps a repository typed into the URL), PR number, rule, outcome and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or `pat:stored/merge/<full id>` for a stored token).
+  by repository (`owner/name`: a picker that searches the projects' repositories as you type and keeps a repository given in the URL), PR number, rule, outcome and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or `pat:stored/merge/<full id>` for a stored token).
 - **Shadow** (`/ui/engine/shadow`): how each decision compares with what the GitHub poller
   did, per pull request, head and rule: counts of **match**, **both acted, differently** (both acted with different
   actions), **engine only** and **old only**, a filter by verdict, and both sides' reasons on
@@ -803,7 +807,7 @@ the claim and the task reopens; a cancelled task stops for good).
 - **Link a task**: pick what this task is (*related to*, *a follow-up of*, *a duplicate of*,
   *blocked by*, *blocking*) and choose the other task: type part of its title, its short id
   (`axl-1a2b3c4d`) or paste its id or page link, and the picker searches every project's
-  tasks (the 20 most recently updated are offered before you type). For *blocked by* and
+  tasks. For *blocked by* and
   *blocking*, **Waits until the blocker is** picks the stage (*merged*, *released*,
   *deployed*, *done*); the default is *released* for a blocker in another project that
   publishes releases, else *merged*. *A duplicate of* cancels this task. A refused link (an unknown task, one that would close a cycle of

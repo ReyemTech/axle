@@ -28,6 +28,7 @@ use axum::response::Response;
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::delivery::links::repo_of_key;
 use crate::domain::{Project, ProjectId, TaskId, short_id};
 use crate::http::AppState;
 use crate::store::{OPTION_LIMIT_MAX, OptionSearch};
@@ -96,14 +97,14 @@ fn limit_of(raw: Option<&str>) -> u32 {
         .clamp(1, OPTION_LIMIT_MAX)
 }
 
-/// The repository path (`owner/name`) of a project with a git key, lowercased as the engine
-/// stores it; `None` for a local project.
+/// The repository (`owner/name`, lowercased as the engine stores it) of a project with a git
+/// key, by the same rule as delivery (`repo_of_key`: `github.com/acme/mono/web` is
+/// `acme/mono`); `None` for a local project.
 pub fn repo_of(p: &Project) -> Option<String> {
     if p.local_host.is_some() || p.key.starts_with("local/") {
         return None;
     }
-    let (_, path) = p.key.split_once('/')?;
-    (path.contains('/')).then(|| path.to_ascii_lowercase())
+    repo_of_key(&p.key).map(|r| format!("{}/{}", r.owner, r.name))
 }
 
 /// The task a pasted id or link names (`…/ui/tasks/<id>`), like the link forms accept.
@@ -137,55 +138,33 @@ fn ranked_projects<'a>(all: &'a [&'a Project], needle: &str) -> Vec<&'a Project>
 }
 
 /// A task picker's first options (a page's own select, with `src` = [`task_src`]): a blank
-/// placeholder (selected when nothing is chosen, so a required picker needs a choice), the
-/// chosen task (`chosen`: what a refused form sent, kept as sent when it names no task),
-/// and the most recently updated tasks of every project but `exclude`, grouped by project.
+/// placeholder (selected when nothing is chosen, so a required picker needs a choice) and
+/// the chosen task (`chosen`: what a refused form sent, kept as sent when it names no task).
+/// The picker searches the server for every other task, so the page reads nothing for it
+/// unless a form came back refused.
 pub(super) async fn task_choices(
     state: &AppState,
     labels: &Labels<'_>,
-    exclude: TaskId,
     chosen: &str,
 ) -> UiResult<PickerOptions> {
     let chosen = chosen.trim();
-    let mut out = PickerOptions::new().option("", "", chosen.is_empty());
+    let out = PickerOptions::new().option("", "", chosen.is_empty());
+    if chosen.is_empty() {
+        return Ok(out);
+    }
     let found = match pasted_task(chosen) {
         Some(id) => state.store.get_task(id).await?,
         None => None,
     };
-    match &found {
-        Some(t) => {
-            out = out.grouped(
-                labels.project(t.project_id).name,
-                t.id,
-                task_label(&t.title, t.id, t.status.as_str()),
-                true,
-            );
-        }
-        None if !chosen.is_empty() => out = out.option(chosen, chosen, true),
-        None => {}
-    }
-    let chosen_id = found.map(|t| t.id);
-    let top = state
-        .store
-        .task_options(&OptionSearch {
-            project: None,
-            text: None,
-            limit: DEFAULT_LIMIT + 2,
-        })
-        .await?;
-    for m in top
-        .into_iter()
-        .filter(|m| m.id != exclude && Some(m.id) != chosen_id)
-        .take(DEFAULT_LIMIT as usize)
-    {
-        out = out.grouped(
-            labels.project(m.project_id).name,
-            m.id,
-            task_label(&m.title, m.id, m.status.as_str()),
-            false,
-        );
-    }
-    Ok(out)
+    Ok(match found {
+        Some(t) => out.grouped(
+            labels.project(t.project_id).name,
+            t.id,
+            task_label(&t.title, t.id, t.status.as_str()),
+            true,
+        ),
+        None => out.option(chosen, chosen, true),
+    })
 }
 
 /// The `src` of a task picker on `exclude`'s page: every project's tasks but that one.
@@ -193,26 +172,15 @@ pub fn task_src(exclude: TaskId) -> String {
     format!("/ui/options/tasks?project=&exclude={exclude}&q=")
 }
 
-/// A repository filter's first options: "Any repository" (blank), the chosen repository
-/// (even one no project has) and the repositories of the newest projects.
-pub(super) async fn repo_choices(state: &AppState, chosen: &str) -> UiResult<PickerOptions> {
-    let mut projects = state.store.list_projects().await?;
-    projects.sort_by_key(|p| std::cmp::Reverse(p.created_at));
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = PickerOptions::new().option("", "Any repository", chosen.is_empty());
-    if !chosen.is_empty() {
-        seen.insert(chosen.to_ascii_lowercase());
-        out = out.option(chosen, chosen, true);
+/// A repository filter's first options: "Any repository" (blank) and the chosen repository
+/// (even one no project has). The picker searches the server for the projects' repositories.
+pub(super) fn repo_choices(chosen: &str) -> PickerOptions {
+    let out = PickerOptions::new().option("", "Any repository", chosen.is_empty());
+    if chosen.is_empty() {
+        out
+    } else {
+        out.option(chosen, chosen, true)
     }
-    for repo in projects
-        .iter()
-        .filter_map(repo_of)
-        .filter(|r| seen.insert(r.clone()))
-        .take(DEFAULT_LIMIT as usize)
-    {
-        out = out.option(&repo, &repo, false);
-    }
-    Ok(out)
 }
 
 /// `GET /ui/options/{kind}`: a picker's server search (see the module docs).

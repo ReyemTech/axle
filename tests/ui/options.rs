@@ -268,6 +268,16 @@ async fn projects_and_repos_fold_accents_like_the_picker() {
         .upsert_project("local/mbp/scratch", "Scratch", now)
         .await
         .unwrap();
+    // Two projects in one monorepo share its repository (`repo_of_key`), listed once.
+    for (key, name) in [
+        ("github.com/Acme/Mono/web", "Mono web"),
+        ("github.com/acme/mono/api", "Mono api"),
+    ] {
+        store
+            .upsert_project(key, name, now - time::Duration::seconds(1))
+            .await
+            .unwrap();
+    }
     let cookie = app.login().await;
 
     let page = fetch(&app, &cookie, "/ui/options/projects?q=SENAL").await;
@@ -277,9 +287,11 @@ async fn projects_and_repos_fold_accents_like_the_picker() {
     let page = fetch(&app, &cookie, "/ui/options/projects?q=se%C3%B1").await;
     assert_eq!(options(&page).len(), 1, "accents typed match too");
 
-    // Repositories are the projects' git paths, newest first; local projects have none.
+    // Repositories are the projects' `owner/name`, newest first; local projects have none.
     let page = fetch(&app, &cookie, "/ui/options/repos?q=").await;
-    assert_eq!(values(&page), ["acme/web", "reyem/senal"]);
+    assert_eq!(values(&page), ["acme/web", "reyem/senal", "acme/mono"]);
+    let page = fetch(&app, &cookie, "/ui/options/repos?q=mono").await;
+    assert_eq!(values(&page), ["acme/mono"]);
     let page = fetch(&app, &cookie, "/ui/options/repos?q=SE%C3%91").await;
     assert_eq!(values(&page), ["reyem/senal"]);
     let page = fetch(&app, &cookie, "/ui/options/repos?q=zzz").await;
@@ -312,18 +324,18 @@ async fn pickers_over_growing_lists_search_the_server() {
         engine.attrs("select#engine-repo", "data-picker-src"),
         ["/ui/options/repos?q="]
     );
-    // "Any repository", the chosen one (no project has it) selected, then the projects'.
+    // "Any repository" and the chosen one (no project has it); typing searches the rest.
     assert_eq!(
         engine.attrs("select#engine-repo option", "value"),
-        ["", "acme/elsewhere", "acme/platform-infra"]
+        ["", "acme/elsewhere"]
     );
     assert_eq!(
         engine.attrs("select#engine-repo option[selected]", "value"),
         ["acme/elsewhere"]
     );
 
-    // The task page's Link a task and Move under a parent pickers: required, a blank
-    // placeholder first, the page's own task left out.
+    // The task page's Link a task and Move under a parent pickers: required, only a blank
+    // placeholder until you type (the server search leaves the page's own task out).
     let page = app
         .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
         .await;
@@ -338,11 +350,14 @@ async fn pickers_over_growing_lists_search_the_server() {
         );
         assert_eq!(page.attrs(&css, "required").len(), 1, "{id}");
         let values = page.attrs(&format!("{css} option"), "value");
-        assert_eq!(values, ["".to_string(), other.id.to_string()], "{id}");
+        assert_eq!(values, [""], "{id}");
         assert_eq!(
             page.attrs(&format!("{css} option[selected]"), "value"),
             [""],
             "{id}: nothing chosen yet"
         );
     }
+    // Its server search offers the other tasks, never the page's own.
+    let page = fetch(&app, &cookie, &src).await;
+    assert_eq!(values(&page), [other.id.to_string()]);
 }

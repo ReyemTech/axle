@@ -334,7 +334,7 @@ async fn activity_view(state: &AppState, q: &ActivityQuery) -> UiResult<Activity
         ..EngineActionFilter::default()
     };
     let rows = state.store.list_engine_actions(&filter).await?;
-    let repos = super::options::repo_choices(state, &given(&q.repo).unwrap_or_default()).await?;
+    let repos = super::options::repo_choices(&given(&q.repo).unwrap_or_default());
     Ok(ActivityView {
         repos,
         capped: rows.len() as u32 >= ENGINE_ACTIONS_LIMIT,
