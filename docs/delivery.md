@@ -684,9 +684,11 @@ repository only. A project without stages never causes a request.
   when its protection rule names any). When every check failing on a PR's head also fails
   on main, the failure is main's, not the PR's: Axle holds the "CI failing" note and wake
   (the Engine page records `held: main is red (main at <sha>); test also fails there`). A
-  check that fails on the PR but passes on main still notes and wakes as usual. Once main's
-  head is green again (no counted check failing or running), a PR still failing on the
-  held head gets one note and wake, "Main is fixed: update PR #12", asking to rebase onto
+  check that fails on the PR but passes on main still notes and wakes as usual, even on a
+  held head. Once main's head is green again on positive evidence (its combined status
+  passed, or every required check passed, or the checks that failed on both now pass
+  there; a new main commit whose CI has not reported yet does not count), a PR still
+  failing on the held head gets one note and wake, "Main is fixed: update PR #12", asking to rebase onto
   main (or merge main in) and push so CI runs again. Each repository is judged by its own
   main only, so one project's red main never holds another's PRs.
 - **Reviews.** Each reviewer's latest approval or change request counts; one change

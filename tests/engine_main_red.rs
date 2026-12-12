@@ -247,6 +247,19 @@ store_matrix!(
         pass.run().await;
         assert_eq!(f.notes(web, CI_FAILING).await, 0);
         assert_eq!(f.hold_marks("acme/web").await, 1);
+        // Main's fix landed but its CI has not reported yet (no rollup, no checks): that is
+        // no evidence main is fixed, so no nudge yet (and none used up for later).
+        f.clock.advance(Duration::minutes(1));
+        f.observe(&snapshot(
+            "acme/web",
+            &["test"],
+            "mmmmmmmm3",
+            checks("none", &[]),
+        ))
+        .await;
+        pass.run().await;
+        assert_eq!(f.notes(web, CI_FAILING).await, 0);
+        assert_eq!(f.notes(web, MAIN_FIXED).await, 0);
         // Main's fix is still running: still held.
         f.clock.advance(Duration::minutes(1));
         let running = checks("pending", &[("test", "pending"), ("lint", "passing")]);
@@ -313,4 +326,29 @@ store_matrix!(one_projects_red_main_never_holds_anothers, |store: Arc<
     assert_eq!(f.hold_marks("acme/web").await, 1);
     assert_eq!(f.hold_marks("acme/api").await, 0);
     assert_eq!(f.notes(api, MAIN_FIXED).await, 0);
+});
+
+store_matrix!(a_failure_main_passes_gets_through_a_hold, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store);
+    let web = project(&f, "acme/web").await;
+    let pass = f.pass();
+    f.observe(&snapshot("acme/web", &["test"], "mmmmmmmm1", red()))
+        .await;
+    pass.run().await;
+    assert_eq!(f.hold_marks("acme/web").await, 1);
+    // A rerun on the held head adds `lint`, which main passes while its `test` runs.
+    f.clock.advance(Duration::minutes(1));
+    let running = checks("pending", &[("test", "pending"), ("lint", "passing")]);
+    f.observe(&snapshot(
+        "acme/web",
+        &["test", "lint"],
+        "mmmmmmmm2",
+        running,
+    ))
+    .await;
+    pass.run().await;
+    assert_eq!(f.notes(web, CI_FAILING).await, 1, "lint is the PR's own");
+    assert_eq!(f.notes(web, MAIN_FIXED).await, 0);
 });
