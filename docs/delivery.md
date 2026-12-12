@@ -616,7 +616,9 @@ now** and after a merge from the task page:
    read in turns): state, draft, branches and head, `mergeable` and the merge state, the last
    30 commits, the CI rollup with each check, the latest review per reviewer, the review
    threads (resolved, outdated, first comment and who else replied), the last 50
-   conversation comments and the changed files.
+   conversation comments and the changed files. A PR with more than 50 review threads reads
+   the rest in further pages of 50 (up to 500 threads); past that, or when a later page
+   fails, its threads count as incomplete, so it is not completed as clean.
 2. For an open PR whose head (or target branch) moved since its last read: its changed files
    over REST (pages of 100, up to 3,000), for the patch hash that lets a rebase-only push
    carry a review forward, and the full file list (renames name their old path too, up to

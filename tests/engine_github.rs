@@ -1897,3 +1897,123 @@ async fn landing_reads_compare_with_the_default_branch_and_merged_prs_from_a_bra
         Some(vec![])
     );
 }
+
+// ---- review threads past the first page ----
+
+/// Review threads `first..first + count` as GitHub lists them, each with one comment.
+fn gql_threads(first: i64, count: i64, total: i64, next: bool, end: &str) -> Value {
+    let nodes: Vec<Value> = (first..first + count)
+        .map(|n| {
+            json!({"isResolved": false, "isOutdated": false, "path": "src/a.rs", "line": n,
+                "comments": {"nodes": [{"id": format!("C_{n}"), "databaseId": n,
+                    "author": {"__typename": "Bot", "login": "codex"}, "body": format!("finding {n}"),
+                    "createdAt": "2026-12-09T09:00:00Z", "url": "u"}]}})
+        })
+        .collect();
+    json!({"totalCount": total, "pageInfo": {"hasNextPage": next, "endCursor": end},
+        "nodes": nodes})
+}
+
+/// A merged PR (so no files are read) whose query answer holds `threads` as its first page.
+fn merged_with_threads(stub: &GithubStub, threads: Value) {
+    let mut pr = gql_pr(7, "aaa");
+    pr["state"] = json!("MERGED");
+    pr["mergedAt"] = json!("2026-12-09T11:00:00Z");
+    pr["reviewThreads"] = threads;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({"data": {"repository": {
+            "defaultBranchRef": {"name": "main"}, "pullRequest": pr}}}))],
+    );
+}
+
+fn thread_page(threads: Value) -> StubResponse {
+    StubResponse::ok(json!({"data": {
+        "rateLimit": {"cost": 1, "remaining": 4999, "resetAt": "2026-12-09T10:00:00Z"},
+        "repository": {"pullRequest": {"reviewThreads": threads}}}}))
+}
+
+const THREADS_NEEDLE: &str = "reviewThreads(first: 50, after: $after)";
+
+/// A PR with more than 50 review threads follows the threads cursor, so its threads are all
+/// read and marked complete.
+#[tokio::test]
+async fn review_threads_past_the_first_page_are_read() {
+    let stub = GithubStub::start().await;
+    merged_with_threads(&stub, gql_threads(1, 50, 120, true, "t1"));
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "\"after\":\"t1\"",
+        vec![thread_page(gql_threads(51, 50, 120, true, "t2"))],
+    );
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "\"after\":\"t2\"",
+        vec![thread_page(gql_threads(101, 20, 120, false, "t3"))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.threads.items.len(), 120);
+    assert!(s.threads.complete);
+    assert_eq!(s.threads.items[119].number, Some(120));
+    let bodies: Vec<String> = stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[1..].iter().all(|b| b.contains(THREADS_NEEDLE)));
+    assert!(bodies[1].contains("\"n\":7"));
+}
+
+/// The threads read stops at `MAX_THREAD_PAGES` pages, leaving the threads incomplete.
+#[tokio::test]
+async fn review_threads_stop_at_the_page_cap() {
+    let stub = GithubStub::start().await;
+    merged_with_threads(&stub, gql_threads(1, 50, 10_000, true, "t"));
+    stub.on_body(
+        "POST",
+        "/graphql",
+        THREADS_NEEDLE,
+        vec![thread_page(gql_threads(1, 50, 10_000, true, "t"))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(posts(&stub), 10, "the first page and nine more");
+    assert_eq!(s.threads.items.len(), 500);
+    assert!(!s.threads.complete);
+}
+
+/// A later threads page that fails leaves the threads incomplete; the snapshot is still
+/// taken.
+#[tokio::test]
+async fn a_failed_threads_page_leaves_them_incomplete() {
+    let stub = GithubStub::start().await;
+    merged_with_threads(&stub, gql_threads(1, 50, 60, true, "t1"));
+    stub.on_body(
+        "POST",
+        "/graphql",
+        THREADS_NEEDLE,
+        vec![StubResponse::json(502, json!({}))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.threads.items.len(), 50);
+    assert!(!s.threads.complete);
+}

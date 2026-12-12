@@ -29,7 +29,7 @@ pub mod transport;
 pub mod webhook;
 
 #[doc(hidden)]
-pub use query::{ONE_PR_QUERY, OPEN_PRS_QUERY};
+pub use query::{ONE_PR_QUERY, OPEN_PRS_QUERY, THREADS_QUERY};
 
 use transport::Transport;
 
@@ -227,6 +227,50 @@ impl GithubForge {
         })
     }
 
+    /// Follows `pr`'s `reviewThreads` cursor, appending each later page to its threads, for
+    /// at most `MAX_THREAD_PAGES` pages in all. The threads are complete (`Conn::is_complete`)
+    /// once every page is read. A page that fails for this PR alone (`NotFound`, `Transient`,
+    /// `Query`, `Decode`) stops the read and leaves the threads incomplete, as do the page cap
+    /// and a PR that is gone; a limit, the budget or a credential error fails the snapshot.
+    async fn read_threads(&self, r: &RepoRef, pr: &mut query::GqlPr) -> Result<(), ObserveError> {
+        let mut pages = 1;
+        while pr.review_threads.page_info.has_next_page && pages < query::MAX_THREAD_PAGES {
+            let Some(after) = pr.review_threads.page_info.end_cursor.clone() else {
+                break;
+            };
+            let read = self
+                .transport
+                .graphql::<query::ThreadsData>(
+                    r,
+                    query::THREADS_QUERY,
+                    json!({"owner": r.owner, "name": r.name, "n": pr.number, "after": after}),
+                )
+                .await;
+            let data = match read {
+                Ok(d) => d,
+                Err(
+                    ObserveError::NotFound
+                    | ObserveError::Transient(_)
+                    | ObserveError::Query { .. }
+                    | ObserveError::Decode,
+                ) => break,
+                Err(e) => return Err(e),
+            };
+            let Some(next) = data
+                .repository
+                .and_then(|repo| repo.pull_request)
+                .map(|p| p.review_threads)
+            else {
+                break;
+            };
+            pr.review_threads.nodes.extend(next.nodes);
+            pr.review_threads.total_count = next.total_count;
+            pr.review_threads.page_info = next.page_info;
+            pages += 1;
+        }
+        Ok(())
+    }
+
     /// A PR whose head and target branch are the recorded ones carries the recorded patch
     /// hash and file list. An open PR whose head moved or that was retargeted (or was never
     /// recorded, or recorded without its file list) reads its files; a closed or merged one
@@ -245,14 +289,19 @@ impl GithubForge {
     /// marked `files_listed`, so a later observation at the same head carries it whole: a
     /// PR linked to a task after it was first seen still reserves every file, renames with
     /// their old path.
+    ///
+    /// The review threads past the query's first page are read first (`read_threads`), so
+    /// a PR with more than one page of threads is complete once every page is read.
     async fn snapshot(
         &self,
         r: &RepoRef,
         repo: &ForgeRepo,
-        pr: &query::GqlPr,
+        mut pr: query::GqlPr,
         default_branch: Option<&str>,
         known: Option<&KnownHead>,
     ) -> Result<PrSnapshot, ObserveError> {
+        self.read_threads(r, &mut pr).await?;
+        let pr = &pr;
         let now = self.clock.now();
         let recorded = known.filter(|k| {
             k.head_sha == pr.head_ref_oid
@@ -378,27 +427,22 @@ impl Forge for GithubForge {
                 from_kept = false;
                 let repo_data = data.repository.ok_or(ObserveError::NotFound)?;
                 let default_branch = repo_data.default_branch_ref.map(|b| b.name);
-                let prs = repo_data.pull_requests;
-                for pr in prs.nodes.iter().flatten() {
+                let query::PrPage { page_info, nodes } = repo_data.pull_requests;
+                for pr in nodes.into_iter().flatten() {
+                    let k = known.get(&pr.number);
                     snapshots.push(
-                        self.snapshot(
-                            &r,
-                            repo,
-                            pr,
-                            default_branch.as_deref(),
-                            known.get(&pr.number),
-                        )
-                        .await?,
+                        self.snapshot(&r, repo, pr, default_branch.as_deref(), k)
+                            .await?,
                     );
                 }
-                if !prs.page_info.has_next_page {
+                if !page_info.has_next_page {
                     done = None;
                     return Ok(());
                 }
                 if page == query::MAX_PAGES {
                     truncated = true;
                 }
-                cursor = prs.page_info.end_cursor;
+                cursor = page_info.end_cursor;
                 done = cursor.clone();
                 page += 1;
             }
@@ -447,7 +491,7 @@ impl Forge for GithubForge {
         match repo_data.pull_request {
             None => Ok(None),
             Some(pr) => Ok(Some(
-                self.snapshot(&r, repo, &pr, default_branch.as_deref(), known)
+                self.snapshot(&r, repo, pr, default_branch.as_deref(), known)
                     .await?,
             )),
         }
