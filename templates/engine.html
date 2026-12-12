@@ -3,7 +3,7 @@
 {% block title %}Engine{% endblock %}
 {% block content %}
 {% call layout::page_head("Engine") %}
-  <p class="muted">The delivery engine records what it would do and compares it with the GitHub poller. It acts only for the rules set to engine in Settings (delivery engine rules); the poller skips those.</p>
+  <p class="muted">The delivery engine tracks every pull request of a task in flight and acts for each built-in rule. An embedder's rule is recorded only, unless it is set to engine in Settings (delivery engine rules).</p>
 {% endcall %}
 {% if self.tab_strip() %}
 <nav class="segmented engine-tabs" aria-label="Engine views">

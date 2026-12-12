@@ -342,13 +342,11 @@ pub static KEYS: [KeySpec; 36] = [
     KeySpec {
         key: "delivery.engine_rules",
         label: "Delivery engine rules",
-        help: "Which system acts for each delivery rule: poller (the old GitHub poller acts \
-               and the engine only records what it would do), shadow (the engine records \
-               only) or engine (the engine acts and the poller skips that rule). Rules not \
-               listed stay with the poller (an embedder's own rules: shadow). Takes effect \
-               only while the engine runs (AXL_ENGINE_SHADOW); AXL_ENGINE_RULES_FORCE_POLLER=1 \
-               hands every rule back to the poller. Enter rule=owner pairs, such as \
-               ci_note=engine, review_round=shadow.",
+        help: "Whether the delivery engine acts for an embedder's own rule: engine (it acts) \
+               or shadow (it records what it would do; the default). Built-in rules always run \
+               on the engine and an entry for one is ignored; poller, a word from before the \
+               old GitHub poller was removed, reads as shadow. Enter rule=owner pairs, such as \
+               acme.ping=engine.",
         kind: Kind::EngineRules,
         per_project: true,
         enforced: true,

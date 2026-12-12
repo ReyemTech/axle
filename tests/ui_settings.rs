@@ -778,7 +778,7 @@ async fn engine_rules_save_from_rule_owner_pairs() {
     let page = app.get("/ui/settings").await;
     assert_eq!(
         page.texts(&format!("{} .setting-value", row("delivery.engine_rules"))),
-        vec!["Every rule on the poller (the engine records only)"]
+        vec!["Built-in rules on the engine; embedder rules in shadow"]
     );
     let saved = app
         .post(

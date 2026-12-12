@@ -133,7 +133,7 @@ pub enum Event {
         /// Unique to this request (`reset-<uuid>`), so a bridge acts on it once.
         id: String,
     },
-    /// A shadow engine tick did something: queued, finished or failed work items. At most
+    /// A delivery engine tick did something: queued, finished or failed work items. At most
     /// one per tick. Only the Engine page re-reads on it; no agent stream gets it.
     EngineActivity {
         enqueued: usize,

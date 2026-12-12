@@ -176,7 +176,11 @@ impl App {
     }
 
     fn listen(&self) {
-        self.state.poller.as_ref().expect("poller").listen_engine();
+        self.state
+            .engine_handle
+            .as_ref()
+            .expect("engine")
+            .set_running(true);
     }
 
     fn auto(&self) {
@@ -610,15 +614,14 @@ async fn hook_secret_feeds_its_project_only() {
 async fn accepted_delivery_wakes_only_the_engine() {
     let a = app().await;
     a.auto();
-    let poller = a.state.poller.clone().unwrap();
+    let engine = a.state.engine_handle.clone().unwrap();
     send(&a, "pull_request", Some("d1"), &pr_body(7, Some(77))).await;
-    tokio::time::timeout(std::time::Duration::from_secs(1), poller.engine_nudged())
+    tokio::time::timeout(std::time::Duration::from_secs(1), engine.nudged())
         .await
         .expect("engine woken");
-    // The webhook wakes the engine through the store and `wake_engine`, not `nudge` (which
-    // would also record a repo for the old poller and the engine's nudge set); see
-    // `wake_engine_leaves_poller_nudges_empty`.
-    assert!(poller.take_engine_nudges().is_empty());
+    // The webhook wakes the engine through the store and `wake`, not `nudge` (which would
+    // record a repo for a whole-repo read).
+    assert!(engine.take_nudges().is_empty());
 }
 
 struct Scopes(Mutex<Vec<AppState>>);

@@ -115,8 +115,8 @@ pub enum MergeError {
     #[error("Not ready to merge: {}", .0.join(" "))]
     NotReady(Vec<String>),
     #[error(
-        "The PR's head moved since Axle read its CI; nothing was merged. Wait for the poller \
-         to read the new commit (or press Recheck now), then try again."
+        "The PR's head moved since Axle read its CI; nothing was merged. Wait for the delivery \
+         engine to read the new commit (or press Recheck now), then try again."
     )]
     Stale,
     #[error("GitHub says the PR is not ready ({0}); nothing was merged. Open the PR on GitHub.")]
@@ -137,7 +137,9 @@ pub enum MergeError {
 
 fn refusal_hint(r: &MergeRefused) -> &'static str {
     match r {
-        MergeRefused::HeadMoved => "wait for the poller to read the new head, then try again.",
+        MergeRefused::HeadMoved => {
+            "wait for the delivery engine to read the new head, then try again."
+        }
         MergeRefused::NotMergeable | MergeRefused::Invalid => {
             "open the PR on GitHub to see what it needs."
         }
@@ -203,8 +205,41 @@ pub enum MergeOutcome {
     },
 }
 
+/// What GitHub's single-PR read says of a PR, as its row records it.
+fn rest_snapshot(repo: &RepoRef, pr: &PullRequest) -> crate::store::PrSnapshot {
+    let state = if pr.merged_at.is_some() {
+        crate::domain::PrState::Merged
+    } else if pr.state == "closed" {
+        crate::domain::PrState::Closed
+    } else {
+        crate::domain::PrState::Open
+    };
+    let word = |s: &str| {
+        let s = crate::store::cap_chars(s, 32);
+        s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'_')
+            .then_some(s)
+    };
+    crate::store::PrSnapshot {
+        repo: repo.to_string(),
+        number: pr.number,
+        state,
+        title: pr.title.clone(),
+        head_ref: crate::store::cap_chars(&pr.head.ref_, 255),
+        head_sha: crate::store::cap_chars(&pr.head.sha, 64),
+        base_ref: crate::store::cap_chars(&pr.base.ref_, 255),
+        default_branch: pr.base.repo.as_ref().map(|r| r.default_branch.clone()),
+        merged_at: crate::delivery::github::api::parse_time(pr.merged_at.as_deref()),
+        merge_commit_sha: pr
+            .merge_commit_sha
+            .as_deref()
+            .map(|s| crate::store::cap_chars(s, 64)),
+        mergeable: pr.mergeable_state.as_deref().and_then(word),
+    }
+}
+
 impl DeliveryService {
-    /// A pending request is checked for its original PR even if the poller has since moved the
+    /// A pending request is checked for its original PR even if the engine has since moved the
     /// task or its stack ahead. A new merge uses the first open GitHub PR in stack order.
     async fn mergeable_pr(
         &self,
@@ -437,7 +472,7 @@ impl DeliveryService {
             Fetched::Fresh { body, .. } => body,
             Fetched::NotModified => return Err(MergeError::Read(GhError::Unexpected(304))),
         };
-        self.apply_pr(repo, &live, true).await?;
+        self.apply_change(&rest_snapshot(repo, &live)).await?;
 
         if live.merged_at.is_some() {
             let merged = Merged {
@@ -514,9 +549,8 @@ impl DeliveryService {
             Fetched::NotModified => return Err(MergeError::Read(GhError::Unexpected(304))),
         };
         if live.state != "open" || live.merged_at.is_some() {
-            // Record what GitHub says, so the next attempt selects the stack's next open PR:
-            // the poller may follow only the stack's current PR, not this one.
-            self.apply_pr(repo, &live, true).await?;
+            // Record what GitHub says, so the next attempt selects the stack's next open PR.
+            self.apply_change(&rest_snapshot(repo, &live)).await?;
             return Err(MergeError::GithubNotReady("it is no longer open".into()));
         }
         if live.head.sha != head {
@@ -642,8 +676,8 @@ impl DeliveryService {
             format!(
                 "The human pressed Merge PR for PR #{} ({}); its base branch requires a merge \
                  queue, so Axle added it to the queue{place}. GitHub merges it once the \
-                 queue's checks pass, and Axle records the Merged stage when the poller reads \
-                 the merge.",
+                 queue's checks pass, and Axle records the Merged stage when the delivery engine \
+                 reads the merge.",
                 q.number, pr.url,
             ),
             false,
@@ -652,16 +686,16 @@ impl DeliveryService {
             .await
     }
 
-    /// Reads the PR just merged and records its snapshot (state, merge commit, Merged stage)
-    /// now: the poller may follow only the stack's current PR, and the bottom PR merged here
-    /// is not always that one. A failed read leaves it to the poller.
+    /// Reads the PR just merged and records its row (state, merge commit) now; the engine's
+    /// `stage_merged` rule moves the stage on its next pass (the UI nudges it). A failed read
+    /// leaves it to the engine's observation.
     async fn refresh_merged(&self, merger: &GithubClient, repo: &RepoRef, number: i64) {
         let read = merger.get_fresh(repo, &format!("/pulls/{number}")).await;
         if let Ok(Fetched::Fresh { body, .. }) = read {
             let body: PullRequest = body;
-            // The merge happened: a failed write is not the human's error, and the poller
-            // records it when it reads the PR.
-            let _ = self.apply_pr(repo, &body, true).await;
+            // The merge happened: a failed write is not the human's error, and the engine
+            // records it when it observes the PR.
+            let _ = self.apply_change(&rest_snapshot(repo, &body)).await;
         }
     }
 
@@ -702,7 +736,7 @@ impl DeliveryService {
             format!("PR #{} merged from the task page", m.number),
             format!(
                 "The human merged PR #{} ({}) from the task page with {how}{}. Axle records \
-                 the Merged stage when the poller reads the merge.",
+                 the Merged stage when the delivery engine reads the merge.",
                 m.number,
                 pr.url,
                 m.sha

@@ -173,9 +173,11 @@ pub(crate) fn to_snapshot(
                 additions: f.additions,
                 deletions: f.deletions,
                 change: f.change_type.as_deref().unwrap_or_default().to_lowercase(),
+                previous_path: None,
             })
             .collect(),
         files_complete: pr.files.is_complete(),
+        files_listed: false,
         patch_hash,
         patch_failed_at: None,
         merge_commit_sha: pr.merge_commit.as_ref().map(|m| m.oid.clone()),
@@ -224,6 +226,19 @@ pub(crate) fn to_snapshot(
                 path: t.path.clone(),
                 line: t.line,
                 first: t.comments.items().next().and_then(comment),
+                number: t.comments.items().next().and_then(|c| c.database_id),
+                repliers: t
+                    .repliers
+                    .items()
+                    .skip(1)
+                    .filter_map(|r| r.author.as_ref().map(|a| a.login.clone()))
+                    .collect(),
+                last: t
+                    .latest
+                    .items()
+                    .next()
+                    .and_then(comment)
+                    .filter(|l| t.comments.items().next().is_none_or(|f| f.id != l.id)),
             })
             .collect(),
         complete: pr.review_threads.is_complete(),
@@ -244,6 +259,7 @@ pub(crate) fn to_snapshot(
         taken_at,
         observed_with: label.to_string(),
         delivery: None,
+        landing: None,
         extra: Default::default(),
         extra_errors: Default::default(),
     }

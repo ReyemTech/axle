@@ -88,8 +88,8 @@ pub struct AppState {
     /// Extensions that attach an embedder's facts to each PR snapshot the engine observes
     /// (`with_observer_extensions`; none by default).
     pub observer_extensions: crate::delivery::engine::extend::ObserverExtensions,
-    /// What this process knows about the scope's shadow engine (start, last reconcile,
-    /// budget use), attached by `ShadowEngine::from_state`; detached when the engine does
+    /// What this process knows about the scope's delivery engine (start, last reconcile,
+    /// budget use), attached by `Engine::from_state`; detached when the engine does
     /// not run here. In memory, per state: `with_scope_id` gives a state its own.
     pub engine: crate::delivery::engine::status::EngineRuntime,
     /// This state's scope, when the embedder says (`with_scope_id`); the install callback
@@ -104,8 +104,9 @@ pub struct AppState {
     /// `None` when no GitHub credential can exist (no env token, no env App, no
     /// `AXL_SECRET_KEY`).
     pub credentials: Option<Arc<crate::delivery::github::resolver::CredentialResolver>>,
-    /// The GitHub poller's handle (Recheck now, link candidates); `None` without a token.
-    pub poller: Option<crate::delivery::github::poller::PollerHandle>,
+    /// The delivery engine's handle (Recheck now, link candidates, token expiry); `None`
+    /// without a GitHub credential.
+    pub engine_handle: Option<crate::delivery::engine::handle::EngineHandle>,
     /// The client the task page's **Merge PR** uses: set only with both a read provider (it
     /// reads the PR again first) and a merge provider (`AXL_GITHUB_TOKEN` and
     /// `AXL_GITHUB_MERGE_TOKEN` in the binary).
@@ -314,7 +315,7 @@ impl AppState {
             ))),
             github: None,
             credentials,
-            poller: None,
+            engine_handle: None,
             merger: None,
             admin_grants: Arc::new(admin::AdminGrants::default()),
             backup_lock: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -364,7 +365,7 @@ impl AppState {
     /// Turns the GitHub source on from stored credentials: when `github` is `None` and a
     /// stored App or token exists, installs the resolver; when `merger` is `None` and a
     /// stored App or merge token exists, adds the merge provider. Reads the store once. Call
-    /// it before starting the poller (it replaces the poller handle when it installs).
+    /// it before starting the engine (it replaces the engine handle when it installs).
     pub async fn adopt_stored_credentials(self) -> Self {
         use crate::delivery::github::credentials::GithubCredentials;
         let Some(resolver) = self.credentials.clone() else {
@@ -384,9 +385,9 @@ impl AppState {
         }
     }
 
-    /// Replaces the GitHub credentials of this scope's state: sets `github`, a fresh `poller`
-    /// handle, and `merger` (a client over `ByPurpose`) when `merge` is given, else `None`.
-    /// Call it before starting the poller (`Poller::from_state`). `AppState::new` calls it
+    /// Replaces the GitHub credentials of this scope's state: sets `github`, a fresh
+    /// `engine_handle`, and `merger` (a client over `ByPurpose`) when `merge` is given, else `None`.
+    /// Call it before starting the engine (`Engine::from_state`). `AppState::new` calls it
     /// with `AXL_GITHUB_TOKEN` (and `AXL_GITHUB_MERGE_TOKEN`) when the token is set.
     pub fn with_github(
         mut self,
@@ -403,7 +404,7 @@ impl AppState {
                 self.clock.clone(),
             ))
         });
-        self.poller = Some(crate::delivery::github::poller::PollerHandle::new());
+        self.engine_handle = Some(crate::delivery::engine::handle::EngineHandle::new());
         self.github = Some(providers);
         self
     }
@@ -511,7 +512,7 @@ impl AppState {
 
     /// Records which scope this state serves. The state gets its own, detached engine
     /// runtime, so a state cloned from another scope's never shows that scope's engine; call
-    /// it before `ShadowEngine::from_state`.
+    /// it before `Engine::from_state`.
     pub fn with_scope_id(mut self, scope: crate::domain::ScopeId) -> Self {
         self.scope_id = Some(scope);
         self.engine = crate::delivery::engine::status::EngineRuntime::detached();

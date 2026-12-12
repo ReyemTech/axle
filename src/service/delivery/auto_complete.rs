@@ -1,6 +1,5 @@
-//! `delivery.auto_complete`: the GitHub poller finishes a task its agent left `claimed`.
-//!
-//! A task can hold several PRs (a stack); the rules look at all of them (`stack_verdict`).
+//! `delivery.auto_complete`: the guarded completions and reopen the delivery engine's
+//! `auto_complete` rule performs (`delivery::engine::decide::auto_complete` decides).
 //!
 //! - **Clean stack.** A `claimed` task whose every open PR's head has green CI, a review,
 //!   and no unresolved review threads (the others merged, or closed and ignored) is
@@ -14,249 +13,17 @@
 //!   for its owner, who is woken as for any review. A merge never reopens anything.
 //!
 //! Every move is a guarded store write (status, owner session, `version`), so the same
-//! state polled twice writes once. The verdicts themselves (`verdict`, `stack_verdict`) are
-//! pure.
+//! state observed twice writes once.
 
-use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{DeliveryError, DeliveryService};
-use crate::delivery::github::api::{GqlPull, parse_time};
-use crate::delivery::github::findings::{is_codex, is_review_request};
 use crate::domain::{
-    Actor, CiState, DeliveryStage, PrState, Task, TaskEvent, TaskEventKind, TaskPr, TaskStatus,
-    WakeTrigger,
+    Actor, PrState, Task, TaskEvent, TaskEventKind, TaskPr, TaskStatus, WakeTrigger,
 };
 use crate::service::settings;
 use crate::service::tasks::TaskError;
-use crate::store::{CompleteRequest, LeaseUpdate, TransitionRequest, completes_into_delivering};
-
-/// What one GraphQL read says of a PR's review state, reduced to what the rules need.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Verdict {
-    pub head_sha: String,
-    pub open: bool,
-    pub draft: bool,
-    /// GitHub says the PR conflicts with its base (`UNKNOWN` is not a conflict).
-    pub conflicting: bool,
-    /// A review on the head by someone other than the PR's author, or a bot's receipt for a
-    /// clean round on it (a carried-forward review is the caller's, see `pr_clean`).
-    pub reviewed_on_head: bool,
-    /// Codex's review rounds as this read shows them, oldest first.
-    pub codex_rounds: Vec<CodexRound>,
-    /// Someone (not a bot) asked for a review after Codex's last round: Codex has not
-    /// answered yet.
-    pub request_pending: bool,
-    /// Axle's "review cap reached" comment is in the conversation.
-    pub cap_marker: bool,
-    /// A reviewer's latest decision is `CHANGES_REQUESTED`.
-    pub changes_requested: bool,
-    /// Every thread was read (no further page).
-    pub threads_complete: bool,
-    pub threads: Vec<ThreadSeen>,
-}
-
-/// One commit Codex reviewed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CodexRound {
-    /// Lowercase; a receipt may give a prefix.
-    pub sha: String,
-    /// No findings: a receipt, or a summary with no Codex review comments on the commit.
-    pub clean: bool,
-    /// When it was posted (the latest, for a commit with several); `None` when GitHub did
-    /// not say.
-    pub at: Option<OffsetDateTime>,
-}
-
-/// One review thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThreadSeen {
-    pub resolved: bool,
-    pub outdated: bool,
-    /// When its first comment was written; `None` when GitHub did not say.
-    pub opened_at: Option<OffsetDateTime>,
-}
-
-impl Verdict {
-    /// Clean on its head: open, not a draft, not conflicting with its base, reviewed there, no change request, every thread
-    /// read and resolved (outdated ones too). CI is the caller's (the stored word).
-    pub fn clean(&self) -> bool {
-        self.open
-            && !self.draft
-            && !self.conflicting
-            && self.reviewed_on_head
-            && !self.changes_requested
-            && self.threads_complete
-            && self.threads.iter().all(|t| t.resolved)
-    }
-
-    /// Codex's last round, if any.
-    pub fn last_round(&self) -> Option<&CodexRound> {
-        self.codex_rounds.last()
-    }
-
-    /// Whether Codex reviewed `sha` (a prefix on either side matches).
-    pub fn codex_reviewed(&self, sha: &str) -> bool {
-        let sha = sha.to_ascii_lowercase();
-        self.codex_rounds
-            .iter()
-            .any(|r| r.sha.starts_with(&sha) || sha.starts_with(r.sha.as_str()))
-    }
-
-    /// Every thread was read and each is resolved or no longer on the diff.
-    pub fn threads_settled(&self) -> bool {
-        self.threads_complete && self.threads.iter().all(|t| t.resolved || t.outdated)
-    }
-
-    /// The unresolved threads still on the diff that were opened after `since`.
-    pub fn new_findings(&self, since: OffsetDateTime) -> usize {
-        self.threads
-            .iter()
-            .filter(|t| !t.resolved && !t.outdated && t.opened_at.is_some_and(|at| at > since))
-            .count()
-    }
-}
-
-/// The verdict of `p`.
-pub fn verdict(p: &GqlPull) -> Verdict {
-    use std::collections::HashMap;
-    let head = p.head_ref_oid.to_ascii_lowercase();
-    let author = p.author.as_ref().map(|a| a.login.as_str());
-    let reviewed_by_review = p.reviews.nodes.iter().any(|r| {
-        let who = r.author.as_ref().map(|a| a.login.as_str());
-        matches!(r.state.as_str(), "APPROVED" | "COMMENTED")
-            && who.is_some()
-            && who != author
-            && r.commit
-                .as_ref()
-                .is_some_and(|c| c.oid.eq_ignore_ascii_case(&head))
-    });
-    let rounds = codex_rounds(p);
-    let reviewed_by_receipt = rounds
-        .iter()
-        .any(|r| r.clean && head.starts_with(r.sha.as_str()));
-    let last_at = rounds.iter().filter_map(|r| r.at).max();
-    let is_bot = |c: &crate::delivery::github::api::GqlComment| {
-        c.author
-            .as_ref()
-            .is_some_and(|a| a.typename.as_deref() == Some("Bot"))
-    };
-    let request_pending = p
-        .comments
-        .nodes
-        .iter()
-        .rev()
-        .find(|c| !is_bot(c) && is_review_request(&c.body))
-        .is_some_and(|c| match (parse_time(c.created_at.as_deref()), last_at) {
-            (_, None) => rounds.is_empty(),
-            (Some(asked), Some(last)) => asked > last,
-            (None, Some(_)) => false,
-        });
-    let cap_marker = p
-        .comments
-        .nodes
-        .iter()
-        .any(|c| c.body.contains(super::review_rounds::CAP_MARKER));
-    let mut latest: HashMap<&str, &str> = HashMap::new();
-    for r in &p.reviews.nodes {
-        if let Some(who) = r.author.as_ref().map(|a| a.login.as_str())
-            && matches!(
-                r.state.as_str(),
-                "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
-            )
-        {
-            latest.insert(who, r.state.as_str());
-        }
-    }
-    let threads: Vec<ThreadSeen> = p
-        .review_threads
-        .nodes
-        .iter()
-        .map(|t| ThreadSeen {
-            resolved: t.is_resolved,
-            outdated: t.is_outdated,
-            opened_at: t
-                .comments
-                .nodes
-                .first()
-                .and_then(|c| parse_time(c.created_at.as_deref())),
-        })
-        .collect();
-    Verdict {
-        head_sha: head,
-        open: p.state == "OPEN",
-        draft: p.is_draft,
-        conflicting: p.mergeable.as_deref() == Some("CONFLICTING"),
-        reviewed_on_head: reviewed_by_review || reviewed_by_receipt,
-        codex_rounds: rounds,
-        request_pending,
-        cap_marker,
-        changes_requested: latest.values().any(|s| *s == "CHANGES_REQUESTED"),
-        threads_complete: !p.review_threads.page_info.has_next_page
-            && threads.len() as i64 >= p.review_threads.total_count,
-        threads,
-    }
-}
-
-/// Codex's rounds on `p`, oldest first: each commit one of its reviews was left on (clean
-/// when the review holds no comments), and each commit a bot's receipt names (clean) or its
-/// summary names (clean when it says `has_any_findings: false`, or, when it does not say,
-/// unless a Codex review with comments is on that commit). A commit
-/// seen more than once is one round, clean only if every sighting is.
-pub fn codex_rounds(p: &GqlPull) -> Vec<CodexRound> {
-    let mut seen: Vec<CodexRound> = Vec::new();
-    let mut add = |sha: String, clean: bool, at: Option<OffsetDateTime>| match seen
-        .iter_mut()
-        .find(|r| r.sha.starts_with(&sha) || sha.starts_with(r.sha.as_str()))
-    {
-        Some(r) => {
-            r.clean &= clean;
-            r.at = r.at.max(at);
-            if sha.len() > r.sha.len() {
-                r.sha = sha;
-            }
-        }
-        None => seen.push(CodexRound { sha, clean, at }),
-    };
-    let findings_on = |sha: &str| {
-        p.reviews.nodes.iter().any(|r| {
-            r.author.as_ref().is_some_and(|a| is_codex(&a.login))
-                && r.comments.as_ref().is_none_or(|c| c.total_count > 0)
-                && r.commit.as_ref().is_some_and(|c| {
-                    let oid = c.oid.to_ascii_lowercase();
-                    oid.starts_with(sha) || sha.starts_with(oid.as_str())
-                })
-        })
-    };
-    for r in &p.reviews.nodes {
-        if r.state == "PENDING" || !r.author.as_ref().is_some_and(|a| is_codex(&a.login)) {
-            continue;
-        }
-        if let Some(c) = &r.commit {
-            let clean = r.comments.as_ref().is_some_and(|c| c.total_count == 0);
-            add(
-                c.oid.to_ascii_lowercase(),
-                clean,
-                parse_time(r.submitted_at.as_deref()),
-            );
-        }
-    }
-    for c in &p.comments.nodes {
-        if !c
-            .author
-            .as_ref()
-            .is_some_and(|a| a.typename.as_deref() == Some("Bot"))
-        {
-            continue;
-        }
-        for r in receipts(&c.body) {
-            let clean = !r.summary || r.findings.map_or_else(|| !findings_on(&r.sha), |f| !f);
-            add(r.sha, clean, parse_time(c.created_at.as_deref()));
-        }
-    }
-    seen.sort_by_key(|r| r.at);
-    seen
-}
+use crate::store::{CompleteRequest, LeaseUpdate, TransitionRequest};
 
 /// A commit a review bot's conversation comment says it reviewed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,76 +89,6 @@ pub fn receipt_commits(body: &str) -> Vec<String> {
     receipts(body).into_iter().map(|r| r.sha).collect()
 }
 
-/// Where a task's stack of PRs stands (see `stack_verdict`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StackVerdict {
-    /// Every open PR is clean on its head with CI passing (the others merged or closed).
-    Clean,
-    /// Every PR that was not closed unmerged is merged, and there is at least one.
-    Merged,
-    /// Anything else, with the first PR that holds it (its number), when one does.
-    Pending(Option<i64>),
-}
-
-/// Whether `pr`'s head counts as reviewed by `v` (read on that head): a review or a clean
-/// round's receipt on it, or a review Axle carried forward to it after a rebase-only push
-/// (`ReviewMarks::diff_head`), and no review request on it still unanswered (one Axle
-/// posted, or anyone's after Codex's last round).
-pub fn reviewed_on_head(pr: &TaskPr, v: &Verdict) -> bool {
-    let head = v.head_sha.as_str();
-    let marks = &pr.review_marks;
-    let same = |h: &Option<String>| h.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(head));
-    let pending = (same(&marks.requested_head) && !v.codex_reviewed(head)) || v.request_pending;
-    !pending && (v.reviewed_on_head || same(&marks.diff_head))
-}
-
-/// Whether the open PR `pr` is clean by `v`: read on the head whose CI Axle read, CI
-/// passing, not seen conflicting by the last single read, reviewed on that head
-/// (`reviewed_on_head`), not stopped at the review cap, and clean by its review state.
-fn pr_clean(pr: &TaskPr, v: Option<&Verdict>) -> bool {
-    let Some(v) = v else {
-        return false;
-    };
-    let on_head = pr
-        .head_sha
-        .as_deref()
-        .is_some_and(|h| v.head_sha.eq_ignore_ascii_case(h));
-    on_head
-        && v.open
-        && pr.ci_state == CiState::Passing
-        && pr.mergeable.as_deref() != Some("dirty")
-        && !pr.review_marks.cap_reached
-        && !pr.review_marks.cap_noted
-        && Verdict {
-            reviewed_on_head: reviewed_on_head(pr, v),
-            ..v.clone()
-        }
-        .clean()
-}
-
-/// The task-level rule over each linked PR (in stack order) and its review state as read
-/// this cycle (`None`: not read). Closed, unmerged PRs (superseded) are ignored; an open PR
-/// not read is never clean; a task whose PRs are all closed is pending.
-pub fn stack_verdict(prs: &[(TaskPr, Option<Verdict>)]) -> StackVerdict {
-    let live: Vec<&(TaskPr, Option<Verdict>)> = prs
-        .iter()
-        .filter(|(p, _)| p.state != PrState::Closed)
-        .collect();
-    if live.is_empty() {
-        return StackVerdict::Pending(None);
-    }
-    if live.iter().all(|(p, _)| p.state == PrState::Merged) {
-        return StackVerdict::Merged;
-    }
-    match live
-        .iter()
-        .find(|(p, v)| p.state == PrState::Open && !pr_clean(p, v.as_ref()))
-    {
-        Some((p, _)) => StackVerdict::Pending(p.number),
-        None => StackVerdict::Clean,
-    }
-}
-
 /// " (k of N)" naming `pr`'s place in its task's stack, or nothing for a task with one PR.
 pub fn place(pr: &TaskPr) -> String {
     if pr.of > 1 {
@@ -426,64 +123,14 @@ impl DeliveryService {
             .auto_complete())
     }
 
-    /// Applies the review state of `task`'s PRs as read this cycle (`reads`: every linked
-    /// PR as stored, in stack order, each with its GraphQL read or `None`): completes a
-    /// `claimed` task whose stack is clean, or reopens a `delivering` one with new findings
-    /// on any open PR (see the module comment). Anything else, or the setting off, does
-    /// nothing.
-    pub async fn apply_stack_verdict(
-        &self,
-        task: &Task,
-        reads: &[(TaskPr, Option<Verdict>)],
-    ) -> Result<AutoOutcome, DeliveryError> {
-        if !self.auto_complete_on(task).await? {
-            return Ok(AutoOutcome::Nothing);
-        }
-        // The engine owns `auto_complete`: nothing is written, and the verdict is not
-        // remembered (`Missed`), so a switch back to the poller applies it at once.
-        if !self.poller_acts(task.project_id, "auto_complete").await? {
-            return Ok(AutoOutcome::Missed);
-        }
-        match task.status {
-            TaskStatus::Claimed if stack_verdict(reads) == StackVerdict::Clean => {
-                self.complete_clean(task, reads).await
-            }
-            TaskStatus::Delivering => {
-                for (pr, v) in reads {
-                    let (Some(number), Some(head), Some(v)) =
-                        (pr.number, pr.head_sha.as_deref(), v.as_ref())
-                    else {
-                        continue;
-                    };
-                    // Only the head whose CI Axle read counts.
-                    if pr.state != PrState::Open
-                        || !v.open
-                        || !v.head_sha.eq_ignore_ascii_case(head)
-                    {
-                        continue;
-                    }
-                    match self.reopen_on_findings(task, pr, number, v).await? {
-                        AutoOutcome::Nothing => {}
-                        done => return Ok(done),
-                    }
-                }
-                Ok(AutoOutcome::Nothing)
-            }
-            _ => Ok(AutoOutcome::Nothing),
-        }
-    }
-
-    /// Completes `task`, whose stack is clean (`reads`, see `apply_stack_verdict`).
+    /// Completes `task`, whose stack `prs` (its PR rows, in stack order) the engine's
+    /// `auto_complete` rule found clean.
     pub(super) async fn complete_clean(
         &self,
         task: &Task,
-        reads: &[(TaskPr, Option<Verdict>)],
+        prs: &[TaskPr],
     ) -> Result<AutoOutcome, DeliveryError> {
-        let open: Vec<&TaskPr> = reads
-            .iter()
-            .map(|(p, _)| p)
-            .filter(|p| p.state == PrState::Open)
-            .collect();
+        let open: Vec<&TaskPr> = prs.iter().filter(|p| p.state == PrState::Open).collect();
         let Some(top) = open.last() else {
             return Ok(AutoOutcome::Nothing);
         };
@@ -491,10 +138,10 @@ impl DeliveryService {
             return Ok(AutoOutcome::Nothing);
         };
         let short = &head[..head.len().min(7)];
-        let links: Vec<String> = reads
+        let links: Vec<String> = prs
             .iter()
-            .filter(|(p, _)| p.state != PrState::Closed)
-            .map(|(p, _)| p.url.clone())
+            .filter(|p| p.state != PrState::Closed)
+            .map(|p| p.url.clone())
             .collect();
         let (body, summary) = if let [pr] = open.as_slice() {
             (
@@ -676,44 +323,6 @@ impl DeliveryService {
         Ok(Some(t.task.clone()))
     }
 
-    /// The reverse path: `task` is `delivering` before Merged, and review threads opened after
-    /// its completion are unresolved on the head. Back to `claimed` for its owner (a fresh
-    /// lease), a high-importance note, a `reopened` event, and the review wake.
-    async fn reopen_on_findings(
-        &self,
-        task: &Task,
-        pr: &TaskPr,
-        number: i64,
-        v: &Verdict,
-    ) -> Result<AutoOutcome, DeliveryError> {
-        let own = self
-            .store
-            .task_stages(task.id)
-            .await?
-            .iter()
-            .map(|r| r.stage)
-            .max();
-        if task.delivery_stage.max(own) >= Some(DeliveryStage::Merged)
-            || task.owner_session_id.is_none()
-        {
-            return Ok(AutoOutcome::Nothing);
-        }
-        let Some(completed_at) = self
-            .store
-            .task_events(task.id)
-            .await?
-            .iter()
-            .rev()
-            .find(|e| completes_into_delivering(e))
-            .map(|e| e.at)
-        else {
-            return Ok(AutoOutcome::Nothing);
-        };
-        let found = v.new_findings(completed_at);
-        self.reopen_counted(task, pr, number, &v.head_sha, found)
-            .await
-    }
-
     /// `reopen_on_findings` once the new findings are counted (`found`, on head `head`): the
     /// guards on the stage and owner are the caller's.
     pub(super) async fn reopen_counted(
@@ -807,79 +416,9 @@ impl DeliveryService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delivery::github::api::GqlResponse;
-    use serde_json::json;
+    use crate::domain::CiState;
 
     const HEAD: &str = "324d055fd60a83401e6d79767ec44871d1ccf699";
-
-    fn pull(reviews: Value, comments: Value, threads: Value, more: bool) -> GqlPull {
-        let n = threads.as_array().map_or(0, Vec::len);
-        let r: GqlResponse = serde_json::from_value(json!({ "data": { "repository": {
-            "pullRequest": {
-                "state": "OPEN", "isDraft": false, "headRefOid": HEAD,
-                "author": { "login": "agent" },
-                "reviews": { "nodes": reviews },
-                "comments": { "nodes": comments },
-                "reviewThreads": {
-                    "totalCount": n, "pageInfo": { "hasNextPage": more }, "nodes": threads
-                }
-            }
-        }}}))
-        .unwrap();
-        r.data.unwrap().repository.unwrap().pull_request.unwrap()
-    }
-
-    use serde_json::Value;
-
-    fn review(who: &str, state: &str, sha: &str) -> Value {
-        json!({ "state": state, "author": { "login": who }, "commit": { "oid": sha } })
-    }
-
-    fn thread(resolved: bool, outdated: bool, at: &str) -> Value {
-        json!({ "isResolved": resolved, "isOutdated": outdated,
-                "comments": { "nodes": [{ "createdAt": at }] } })
-    }
-
-    #[test]
-    fn a_review_on_the_head_by_someone_else_counts() {
-        let v = verdict(&pull(
-            json!([review("codex", "COMMENTED", HEAD)]),
-            json!([]),
-            json!([thread(true, false, "2026-11-30T04:00:00Z")]),
-            false,
-        ));
-        assert!(v.reviewed_on_head && v.clean(), "{v:?}");
-        // The author's own reply (a COMMENTED review) is not a review.
-        let v = verdict(&pull(
-            json!([review("agent", "COMMENTED", HEAD)]),
-            json!([]),
-            json!([]),
-            false,
-        ));
-        assert!(!v.reviewed_on_head);
-        // A review of an older commit says nothing of the head.
-        let v = verdict(&pull(
-            json!([review("codex", "APPROVED", "e2c79055aaaa")]),
-            json!([]),
-            json!([]),
-            false,
-        ));
-        assert!(!v.clean());
-    }
-
-    #[test]
-    fn a_bot_receipt_for_the_head_counts() {
-        let receipt = "<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major \
-                       issues.\n\n**Reviewed commit:** `324d055fd6`\n";
-        let bot = json!([{ "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
-                           "body": receipt }]);
-        let v = verdict(&pull(json!([]), bot, json!([]), false));
-        assert!(v.clean(), "{v:?}");
-        // The same words from a user (an agent) do not count.
-        let user =
-            json!([{ "author": { "__typename": "User", "login": "agent" }, "body": receipt }]);
-        assert!(!verdict(&pull(json!([]), user, json!([]), false)).reviewed_on_head);
-    }
 
     #[test]
     fn receipts_parse_both_codex_forms() {
@@ -897,106 +436,6 @@ mod tests {
             ["7489cb6a991cf22bf68c6bf35b3335f8aed3522a"]
         );
         assert!(receipt_commits(&summary.replace("completed", "running")).is_empty());
-    }
-
-    #[test]
-    fn a_summary_counts_only_for_a_clean_round() {
-        let summary = |findings: &str| {
-            format!(
-                "<!-- codex-review-state:v1 {{\"code_review\":{{\"commit_sha\":\"{HEAD}\",\
-                 \"has_any_findings\":{findings},\"status\":\"completed\"}}}} -->"
-            )
-        };
-        let bot = |body: String| {
-            json!([{ "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
-                     "body": body }])
-        };
-        let v = verdict(&pull(json!([]), bot(summary("true")), json!([]), false));
-        assert!(
-            !v.reviewed_on_head,
-            "a round with findings is not a clean receipt"
-        );
-        assert_eq!(v.codex_rounds.len(), 1);
-        assert!(!v.codex_rounds[0].clean);
-        let v = verdict(&pull(json!([]), bot(summary("false")), json!([]), false));
-        assert!(v.reviewed_on_head && v.codex_rounds[0].clean);
-    }
-
-    #[test]
-    fn a_request_after_codex_last_round_is_pending() {
-        let comments = json!([
-            { "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
-              "body": "Reviewed commit: `e2c79055aaaa`", "createdAt": "2026-11-30T04:00:00Z" },
-            { "author": { "__typename": "User", "login": "mario" },
-              "body": "@codex review", "createdAt": "2026-11-30T05:00:00Z" }
-        ]);
-        let v = verdict(&pull(json!([]), comments.clone(), json!([]), false));
-        assert!(v.request_pending);
-        assert_eq!(v.last_round().map(|r| r.sha.as_str()), Some("e2c79055aaaa"));
-        // Answered: a later round.
-        let mut answered = comments.as_array().unwrap().clone();
-        answered.push(
-            json!({ "author": { "__typename": "Bot", "login": "chatgpt-codex-connector" },
-            "body": format!("Reviewed commit: `{HEAD}`"), "createdAt": "2026-11-30T06:00:00Z" }),
-        );
-        let v = verdict(&pull(json!([]), json!(answered), json!([]), false));
-        assert!(!v.request_pending && v.reviewed_on_head);
-    }
-
-    #[test]
-    fn unresolved_threads_and_change_requests_block() {
-        let reviewed = json!([review("codex", "COMMENTED", HEAD)]);
-        let open = verdict(&pull(
-            reviewed.clone(),
-            json!([]),
-            json!([thread(false, true, "2026-11-30T04:00:00Z")]),
-            false,
-        ));
-        assert!(!open.clean(), "an outdated unresolved thread still blocks");
-        let more = verdict(&pull(reviewed.clone(), json!([]), json!([]), true));
-        assert!(!more.clean(), "threads beyond one read are unknown");
-        let changes = verdict(&pull(
-            json!([
-                review("codex", "COMMENTED", HEAD),
-                review("human", "CHANGES_REQUESTED", "e2c79055aaaa")
-            ]),
-            json!([]),
-            json!([]),
-            false,
-        ));
-        assert!(changes.changes_requested && !changes.clean());
-    }
-
-    #[test]
-    fn a_conflicting_pr_is_never_clean() {
-        let mut p = pull(
-            json!([review("codex", "APPROVED", HEAD)]),
-            json!([]),
-            json!([]),
-            false,
-        );
-        assert!(verdict(&p).clean());
-        p.mergeable = Some("CONFLICTING".into());
-        assert!(!verdict(&p).clean());
-        p.mergeable = Some("UNKNOWN".into());
-        assert!(verdict(&p).clean(), "unknown is not a conflict");
-    }
-
-    #[test]
-    fn new_findings_are_unresolved_current_and_later() {
-        let v = verdict(&pull(
-            json!([]),
-            json!([]),
-            json!([
-                thread(false, false, "2026-11-30T10:00:00Z"),
-                thread(false, true, "2026-11-30T10:00:00Z"),
-                thread(true, false, "2026-11-30T10:00:00Z"),
-                thread(false, false, "2026-11-30T08:00:00Z"),
-            ]),
-            false,
-        ));
-        let since = time::macros::datetime!(2026-11-30 9:00 UTC);
-        assert_eq!(v.new_findings(since), 1);
     }
 
     fn pr(n: i64, state: PrState, ci: CiState) -> TaskPr {
@@ -1033,70 +472,6 @@ mod tests {
             ci_failing_since: None,
             closed_at: None,
         }
-    }
-
-    fn clean_read() -> Option<Verdict> {
-        Some(verdict(&pull(
-            json!([review("codex", "APPROVED", HEAD)]),
-            json!([]),
-            json!([]),
-            false,
-        )))
-    }
-
-    #[test]
-    fn stack_verdict_rules() {
-        let open = |n| pr(n, PrState::Open, CiState::Passing);
-        let merged = |n| pr(n, PrState::Merged, CiState::Passing);
-        let closed = |n| pr(n, PrState::Closed, CiState::Passing);
-        // Every open PR clean and green, the rest merged or closed: clean.
-        assert_eq!(
-            stack_verdict(&[
-                (merged(1), None),
-                (open(2), clean_read()),
-                (open(3), clean_read()),
-                (closed(4), None),
-            ]),
-            StackVerdict::Clean
-        );
-        // All merged or closed, one merged at least: merged.
-        assert_eq!(
-            stack_verdict(&[(merged(1), None), (closed(2), None), (merged(3), None)]),
-            StackVerdict::Merged
-        );
-        // An open PR not read this cycle is never clean.
-        assert_eq!(
-            stack_verdict(&[(open(1), clean_read()), (open(2), None)]),
-            StackVerdict::Pending(Some(2))
-        );
-        // A draft is never clean.
-        let mut draft = clean_read().unwrap();
-        draft.draft = true;
-        assert_eq!(
-            stack_verdict(&[(open(1), Some(draft))]),
-            StackVerdict::Pending(Some(1))
-        );
-        // CI not green on one PR holds the stack.
-        assert_eq!(
-            stack_verdict(&[
-                (open(1), clean_read()),
-                (pr(2, PrState::Open, CiState::Failing), clean_read())
-            ]),
-            StackVerdict::Pending(Some(2))
-        );
-        // All closed: nothing to follow, pending.
-        assert_eq!(
-            stack_verdict(&[(closed(1), None), (closed(2), None)]),
-            StackVerdict::Pending(None)
-        );
-        assert_eq!(stack_verdict(&[]), StackVerdict::Pending(None));
-        // A read of another head says nothing of this one.
-        let mut old = open(1);
-        old.head_sha = Some("e2c79055aaaa".into());
-        assert_eq!(
-            stack_verdict(&[(old, clean_read())]),
-            StackVerdict::Pending(Some(1))
-        );
     }
 
     #[test]

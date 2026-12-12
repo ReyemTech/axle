@@ -240,6 +240,7 @@ pub(crate) mod tests {
                 commits_complete: true,
                 files: vec![],
                 files_complete: true,
+                files_listed: false,
                 patch_hash: Some("hash-1".into()),
                 patch_failed_at: None,
                 merge_commit_sha: None,
@@ -263,6 +264,7 @@ pub(crate) mod tests {
             taken_at: datetime!(2026-12-09 12:00 UTC),
             observed_with: "env:AXL_GITHUB_TOKEN".into(),
             delivery: None,
+            landing: None,
             extra: Default::default(),
             extra_errors: Default::default(),
         }

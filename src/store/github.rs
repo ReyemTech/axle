@@ -16,7 +16,7 @@ pub struct PendingPrMerge {
     pub method: MergeMethod,
 }
 
-/// A task the GitHub poller follows (see `Store::delivery_in_flight`).
+/// A task the delivery engine follows (see `Store::delivery_in_flight`).
 #[derive(Debug, Clone)]
 pub struct InFlight {
     pub task: Task,

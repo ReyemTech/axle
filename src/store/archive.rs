@@ -400,7 +400,7 @@ pub const TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "github_cache",
-        decision: Decision::Rebuilt("ETag cache; the GitHub poller fills it again"),
+        decision: Decision::Rebuilt("ETag cache; the GitHub client fills it again"),
     },
     TableSpec {
         name: "github_health",

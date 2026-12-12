@@ -617,7 +617,7 @@ pub trait Store: Send + Sync {
         note: Option<&Message>,
         pending_uuid: Option<&str>,
     ) -> StoreResult<bool>;
-    /// What the poller follows: tasks that are not `done` / `cancelled` with a linked GitHub
+    /// What the delivery engine follows: tasks that are not `done` / `cancelled` with a linked GitHub
     /// PR (a number), in projects with enabled stages, `github_enabled` and a repo, whose
     /// furthest stage is before the project's last enabled stage. Oldest waiting first:
     /// `waiting_since` is the task's newest `task_stages.reached_at` (its `updated_at`
@@ -625,7 +625,7 @@ pub trait Store: Send + Sync {
     async fn delivery_in_flight(&self) -> StoreResult<Vec<InFlight>>;
     /// The rows `delivery_in_flight` would list for tasks that just left it: `done`, or at
     /// their project's last stage (never `cancelled`), with `updated_at` at or after `since`.
-    /// The shadow engine decides and compares them a while longer.
+    /// The delivery engine decides on them a while longer.
     async fn delivery_settled(&self, since: OffsetDateTime) -> StoreResult<Vec<InFlight>>;
     /// Fallback-match candidates in `repo` (`owner/name`): tasks that are not `done` /
     /// `cancelled`, with or without PRs (a branch match adds to a task's stack), in projects

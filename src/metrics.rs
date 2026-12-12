@@ -237,7 +237,7 @@ fn http_request_histogram() -> Histogram {
     Histogram::new(HTTP_REQUEST_BUCKETS)
 }
 
-/// The buckets of `axl_tick_seconds`, in seconds: 1 ms to 30 s (a GitHub poller cycle
+/// The buckets of `axl_tick_seconds`, in seconds: 1 ms to 30 s (a delivery engine tick
 /// waits on the network).
 pub const TICK_BUCKETS: [f64; 8] = [0.001, 0.005, 0.025, 0.1, 0.5, 2.5, 10.0, 30.0];
 
@@ -255,8 +255,8 @@ pub enum TickLoop {
     Autonomy,
     /// `HandoffService::tick`: handoff expiry, dead sessions and continue prompts.
     Handoff,
-    /// `Poller::cycle`: one GitHub poller cycle.
-    GithubPoller,
+    /// `Engine::tick_once`: one delivery engine tick (drain, project, rule pass).
+    DeliveryEngine,
 }
 
 impl TickLoop {
@@ -264,7 +264,7 @@ impl TickLoop {
         Self::Wake,
         Self::Autonomy,
         Self::Handoff,
-        Self::GithubPoller,
+        Self::DeliveryEngine,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -272,7 +272,7 @@ impl TickLoop {
             Self::Wake => "wake",
             Self::Autonomy => "autonomy",
             Self::Handoff => "handoff",
-            Self::GithubPoller => "github_poller",
+            Self::DeliveryEngine => "delivery_engine",
         }
     }
 }
@@ -329,8 +329,6 @@ pub struct Metrics {
     autonomy_actions: Family<ActionLabels, Counter>,
     handoff_transitions: Family<TransitionLabels, Counter>,
     github_requests: Family<GithubLabels, Counter>,
-    github_cycle_requests: Gauge,
-    github_cycle_deferred: Gauge,
     github_rate_remaining: Family<Unlabelled, Gauge>,
     store_queries: Family<StoreLabels, Histogram, fn() -> Histogram>,
     http_requests: Family<HttpLabels, Histogram, fn() -> Histogram>,
@@ -476,28 +474,16 @@ impl Metrics {
         let github_requests = Family::<GithubLabels, Counter>::default();
         registry.register(
             "github_requests",
-            "Requests the GitHub poller sent, by how GitHub answered",
+            "Conditional GitHub reads the GitHub client sent, by how GitHub answered",
             github_requests.clone(),
         );
         for result in [GithubResult::Sent, GithubResult::NotModified] {
             let _ = github_requests.get_or_create(&GithubLabels { result });
         }
-        let github_cycle_requests = Gauge::default();
-        registry.register(
-            "github_cycle_requests",
-            "Requests the GitHub poller's last cycle sent (304s included)",
-            github_cycle_requests.clone(),
-        );
-        let github_cycle_deferred = Gauge::default();
-        registry.register(
-            "github_cycle_deferred",
-            "Planned GitHub reads the poller's last cycle left for the next one",
-            github_cycle_deferred.clone(),
-        );
         let github_rate_remaining = Family::<Unlabelled, Gauge>::default();
         registry.register(
             "github_rate_limit_remaining",
-            "GitHub's x-ratelimit-remaining on the poller's last response that carried it",
+            "GitHub's x-ratelimit-remaining on the GitHub client's last response that carried it",
             github_rate_remaining.clone(),
         );
         let store_queries =
@@ -567,8 +553,6 @@ impl Metrics {
             autonomy_actions,
             handoff_transitions,
             github_requests,
-            github_cycle_requests,
-            github_cycle_deferred,
             github_rate_remaining,
             store_queries,
             http_requests,
@@ -761,12 +745,6 @@ impl Metrics {
         self.github_requests
             .get_or_create(&GithubLabels { result })
             .inc();
-    }
-
-    /// The last poller cycle's requests and deferred work.
-    pub fn github_cycle(&self, requests: u32, deferred: u32) {
-        self.github_cycle_requests.set(i64::from(requests));
-        self.github_cycle_deferred.set(i64::from(deferred));
     }
 
     /// GitHub's last `x-ratelimit-remaining`.

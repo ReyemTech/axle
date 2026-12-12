@@ -1177,7 +1177,7 @@ pub struct TaskPr {
     /// How many PRs the task's stack holds (computed on read).
     pub of: u32,
     /// The parent PR (task and number) when this PR's base is another task's PR head; `None`
-    /// when not stacked or stacked inside its own task. Written by the poller.
+    /// when not stacked or stacked inside its own task. Written by the delivery engine.
     pub stacked_on: Option<(TaskId, i64)>,
     /// The parent head SHA this PR was last told to restack onto (one wake per force-push).
     pub restack_sha: Option<String>,
@@ -1415,11 +1415,11 @@ pub enum TaskEventKind {
     /// `auto` or `explicit`).
     Workspace,
     /// The human merged the linked PR from the task page (payload: `number`, `head_sha`,
-    /// `method` and the merge commit `sha`); the poller then records the Merged stage.
+    /// `method` and the merge commit `sha`); the delivery engine then records the Merged stage.
     MergedFromUi,
     /// The human pressed **Merge PR** and, the base branch requiring a merge queue, Axle
     /// added the PR to it (payload: `number`, `head_sha`, `position`, `state`); GitHub
-    /// merges it once the queue's checks pass, and the poller records the Merged stage.
+    /// merges it once the queue's checks pass, and the delivery engine records the Merged stage.
     QueuedFromUi,
     /// GitHub finished processing a merge request from the task page without merging the PR.
     MergeFailedFromUi,
@@ -1432,7 +1432,7 @@ pub enum TaskEventKind {
     PrPaths,
     /// A `delivering` task went back to `claimed` for its owner: a review after its
     /// completion left unresolved findings on the PR's head (payload: `number`, `head_sha`,
-    /// `threads`). Recorded by the GitHub poller (`delivery.auto_complete_on_clean_pr`).
+    /// `threads`). Recorded by the delivery engine (`auto_complete`).
     Reopened,
     /// The linked PR started (payload `conflicting: true`) or stopped (`false`) conflicting
     /// with its base, at `head_sha` (payload also `number`, `base`). Recorded by the GitHub
@@ -1440,7 +1440,7 @@ pub enum TaskEventKind {
     PrConflict,
     /// The linked PR started (payload `overlapping: true`, with up to 10 shared `files`) or
     /// stopped (`false`) changing the same files as another task's open PR (`other_task`,
-    /// `other_number`; `number` is this PR). Recorded by the GitHub poller when either PR's
+    /// `other_number`; `number` is this PR). Recorded by the delivery engine when either PR's
     /// files are read or its reservations end; Needs you shows a lasting overlap.
     PrOverlap,
     /// The parent of a stacked PR was force-pushed; the note carries restack instructions.

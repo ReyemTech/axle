@@ -259,6 +259,9 @@ pub(crate) mod tests {
             datetime!(2026-12-09 10:00 UTC),
         ));
         s.threads.items.push(Thread {
+            last: None,
+            number: None,
+            repliers: Vec::new(),
             resolved: true,
             outdated: false,
             path: None,

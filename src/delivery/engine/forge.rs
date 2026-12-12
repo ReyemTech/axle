@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use time::OffsetDateTime;
 
-use super::model::{DeploymentSeen, ForgeKind, ForgeRepo, PrSnapshot, ReleaseSeen};
+use super::model::{
+    ChangedFile, DeploymentSeen, ForgeKind, ForgeRepo, LandedVia, PrSnapshot, ReleaseSeen,
+};
 
 /// What the engine already holds for a change request, so the adapter can skip the patch
 /// fetch when neither the head nor the target branch has changed.
@@ -20,6 +22,18 @@ pub struct KnownHead {
     /// unknown by nature. A failed hash is carried only until it is `PATCH_RETRY_AFTER`
     /// old, then the files are read again.
     pub patch_failed_at: Option<OffsetDateTime>,
+    /// The forge's file list read for this head and target (`ChangeRequest::files_listed`);
+    /// `None` when the stored snapshot holds none. An open change request without one reads
+    /// its files again.
+    pub files: Option<ListedFiles>,
+}
+
+/// A change request's files as the forge listed them for one head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedFiles {
+    pub files: Vec<ChangedFile>,
+    /// The list holds every file; `false` when it was cut at `MAX_PR_FILES`.
+    pub complete: bool,
 }
 
 /// Known heads by change request number.
@@ -191,6 +205,15 @@ pub trait Forge: Send + Sync {
         Ok(None)
     }
 
+    /// The repository's `RECENT_CHANGES` most recently updated change requests, open,
+    /// merged or closed, newest first. `Ok(None)`: not supported.
+    async fn recent_changes(
+        &self,
+        _repo: &ForgeRepo,
+    ) -> Result<Option<Vec<RecentChange>>, ObserveError> {
+        Ok(None)
+    }
+
     /// Whether `target` (a commit or ref) contains `commit`. `Ok(None)`: not supported.
     async fn contains(
         &self,
@@ -200,7 +223,36 @@ pub trait Forge: Send + Sync {
     ) -> Result<Option<bool>, ObserveError> {
         Ok(None)
     }
+
+    /// Every change request from `branch` (in `repo` itself) merged into `base`, in any
+    /// order; an error rather than a partial list when there are more than the adapter
+    /// reads (`MERGED_FROM` per page, `MERGED_FROM_PAGES` pages). `Ok(None)`: not supported.
+    async fn merged_from(
+        &self,
+        _repo: &ForgeRepo,
+        _branch: &str,
+        _base: &str,
+    ) -> Result<Option<Vec<LandedVia>>, ObserveError> {
+        Ok(None)
+    }
 }
+
+/// Change requests `Forge::merged_from` reads per page.
+pub const MERGED_FROM: usize = 100;
+/// Pages `Forge::merged_from` reads before it gives up.
+pub const MERGED_FROM_PAGES: u32 = 3;
+
+/// A recently updated change request in any state, for the fallback match by short id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentChange {
+    pub number: i64,
+    pub title: String,
+    pub source_branch: String,
+    pub open: bool,
+}
+
+/// How many recently updated change requests `Forge::recent_changes` reads.
+pub const RECENT_CHANGES: usize = 50;
 
 /// Which release list `Forge::releases` reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

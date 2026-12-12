@@ -1,0 +1,315 @@
+# Delivery engine
+
+The delivery engine is the part of `axl serve` that follows your tasks' pull requests on
+GitHub after an agent opens them: it reads each PR, keeps the task's delivery state up to
+date, and acts on what it sees (a note to the agent, a review request, a completion, a stage
+move). Since the old GitHub poller was removed (0.2.0), it is the only thing that does.
+This page is for the operator: how it works, how to turn it on, what it guarantees and how
+to run it. What delivery means for a task (stages, PR links, auto-complete) is in
+[Delivery stages](delivery.md).
+
+- [How it works](#how-it-works)
+- [Turn it on](#turn-it-on)
+- [The rules](#the-rules)
+- [Guarantees](#guarantees)
+- [Operate it](#operate-it)
+- [Upgrade from a poller-era release](#upgrade-from-a-poller-era-release)
+- [Extend it](#extend-it)
+
+## How it works
+
+Four steps, in order: **observe** the forge, store a **snapshot**, **decide**, **act**.
+
+- **Observe.** Something puts a repository or a PR on the work queue (`engine_work`): a
+  [webhook](delivery.md#webhooks), the periodic **reconcile**, or a nudge (**Recheck now** on
+  the task page, a merge from the task page). The observer claims the item and reads the
+  forge, mostly one GraphQL query per page of open PRs
+  ([what it reads](delivery.md#what-it-reads)).
+- **Snapshot.** What it read is stored as one forge-neutral snapshot per PR
+  (`pr_snapshots`): state, head, CI, reviews, threads, files and, for merged PRs waiting on
+  later stages, releases and deployments.
+- **Project.** Right after a snapshot is stored, the **projector** writes what it says to
+  Axle's own rows: the PR row's state and `mergeable` word, CI, review state, rounds and
+  findings, file reservations, stack parents, the fallback match by short id, and the
+  source's health. It records state; it never decides.
+- **Decide and act.** After each drain the rule pass runs every rule on every in-flight PR
+  that has a snapshot (and for 30 minutes more on a task that just left the in-flight set).
+  Each rule returns an action or a skip with its reason. The executor claims each action in
+  the send ledger (`engine_sends`), performs it, and records the decision in
+  `engine_actions`.
+
+```mermaid
+flowchart LR
+    W[Webhooks] --> Q[(engine_work)]
+    R[Reconcile timer] --> Q
+    N[Nudges: Recheck now, UI merge] --> Q
+    Q --> O[Observer]
+    O -->|GitHub adapter| F[(GitHub)]
+    O --> S[(pr_snapshots)]
+    S --> P[Projector] --> T[(Axle's task and PR rows)]
+    S --> D[Rules]
+    T --> D
+    D --> E[Executor]
+    E --> L[(engine_sends ledger)]
+    E --> X[Effects: notes, wakes, PR comments, retargets, completions, stage moves]
+    E --> A[(engine_actions)]
+```
+
+The engine itself knows nothing about GitHub. It works on a neutral model (`PrSnapshot`,
+`ForgeRepo`) through a `Forge` trait; everything GitHub-specific (GraphQL, REST, webhooks,
+the rate budget) is the GitHub adapter. GitHub is the only adapter today. The module map is
+in [Architecture](architecture.md#delivery-engine).
+
+## Turn it on
+
+The engine runs whenever the server has a GitHub credential. There is no other switch. It
+reads only repositories of projects that have [delivery stages](delivery.md#turn-stages-on)
+turned on; a project without stages never causes a request.
+
+**Credentials.** For each repository and purpose (read, or write) Axle picks one credential,
+in this order ([GitHub credentials](delivery.md#github-credentials)):
+
+| Credential | Reads | Writes | Set up with |
+|---|---|---|---|
+| GitHub App installation that covers the repo | yes | yes, unless the project sets `delivery.write_credential` to `pat` | `axl github app create`, or `AXL_GITHUB_APP_ID` and `AXL_GITHUB_APP_PRIVATE_KEY` |
+| Stored token | read token | merge token | `axl github token` and `axl github token --merge` |
+| Env token | `AXL_GITHUB_TOKEN` | `AXL_GITHUB_MERGE_TOKEN` | the environment |
+
+A read credential is enough for the engine to track delivery. Without a write credential it
+still runs, but posts nothing on GitHub: no `@codex review` requests (the owner's agent is
+asked instead), no review-cap comment, no stacked retargets (the agent gets the `gh pr edit`
+command) and no **Merge PR**. The App is the recommended setup: one identity, its own rate
+limit, and webhooks in the same place ([onboarding](delivery.md#onboarding-with-an-app-or-a-token)).
+A credential stored into a server that started with none of its kind is used from the next
+restart. `axl github status` shows, per repository, which credential reads and which writes.
+
+**`AXL_SECRET_KEY`.** Needed to store tokens or the App in the database and for repository
+webhooks (`?hook=`); without it a stored credential reports `no_secret_key`. Keep the same
+key across restarts and upgrades ([configuration](configuration.md#server-axl-serve)).
+
+**Webhooks and the reconcile.** Webhooks make the engine react within seconds; the reconcile
+is the safety net. While webhooks are healthy (a verified delivery in the last 24 hours, and
+no bad signature or unreadable body since), the engine reconciles every
+`AXL_ENGINE_RECONCILE_SECS` (default 600). Otherwise it reconciles every
+`AXL_GITHUB_POLL_SECS` (default 90). Point the App's webhook (or a repository webhook) at
+`<AXL_PUBLIC_URL>/v1/forge/github/webhook`; the events to subscribe to are in
+[Webhooks](delivery.md#webhooks).
+
+**Settings in the environment** (full rows in [Configuration](configuration.md#server-axl-serve)):
+
+| Variable | Default | For |
+|---|---|---|
+| `AXL_GITHUB_TOKEN`, `AXL_GITHUB_MERGE_TOKEN` | unset | env read and write tokens |
+| `AXL_GITHUB_APP_ID`, `AXL_GITHUB_APP_PRIVATE_KEY` | unset | the GitHub App |
+| `AXL_GITHUB_APP_CLIENT_ID`, `AXL_GITHUB_APP_CLIENT_SECRET` | unset | the install callback on a hosted server |
+| `AXL_GITHUB_WEBHOOK_SECRET` | unset | the App's webhook secret |
+| `AXL_GITHUB_API_URL` | `https://api.github.com` | GitHub Enterprise Server |
+| `AXL_ENGINE_RECONCILE_SECS` | `600` | reconcile interval with healthy webhooks |
+| `AXL_GITHUB_POLL_SECS` | `90` | reconcile interval without them |
+| `AXL_ENGINE_LOG_RETENTION_DAYS` | `30` | how long the engine's logs are kept ([retention](#retention)) |
+| `AXL_SECRET_KEY` | unset | sealing stored credentials and webhook secrets |
+
+**Helm.** The chart mounts the env tokens and the secret key from Secrets you create:
+`github.tokenSecret`, `github.mergeTokenSecret` and `secretKeySecret`. Everything else (the
+App variables, the webhook secret, the intervals) goes in `extraEnv`, with
+`valueFrom.secretKeyRef` for the secret ones
+([values](deploy/kubernetes.md#values-summary)). Run one replica: the engine's runtime
+figures and the event bus live in the process.
+
+## The rules
+
+Nine built-in rules. Each runs on every pass for every in-flight PR and records an action or
+a skip. The details of when each acts are in
+[The delivery engine](delivery.md#the-delivery-engine).
+
+| Rule | Decides | Effect |
+|---|---|---|
+| `ci_note` | CI is failing on the head | note in the task's thread and a wake, once per head |
+| `findings_note` | review threads are unresolved or someone asked for changes | note and a wake, once per set of open feedback |
+| `review_round` | another Codex review round is due, or the cap is reached | `@codex review` comment on the PR (no write credential: a note asking the agent to post it); at `review.max_rounds`, the cap comment |
+| `stack_retarget` | the PR's stacked parent merged | retarget the PR's base (with `delivery.retarget_stacked` and a write credential), else a note with the command |
+| `conflict_note` | the PR conflicts with its base while the task is `claimed` or `delivering` | note and a wake, once per head |
+| `auto_complete` | with `delivery.auto_complete`: the stack is clean, or merged, or got new findings after completion | complete the task, or send it back to `claimed` |
+| `stage_merged` | the PR's work landed on the default branch ([how](#guarantees)) and no PR of the stack is open | stage move to Merged |
+| `release_stage` | a GitHub release or tag contains the merge commit | stage move to Released, with the version |
+| `deploy_stage` | a successful deployment to the required environment contains the merge commit | stage move to Deployed (another environment: a note on the task) |
+
+Built-in rules always act. `delivery.engine_rules` only matters for an embedder's rules
+([Extend it](#extend-it)); an entry for a built-in rule is ignored, and the Engine page says
+so.
+
+## Guarantees
+
+**Each effect happens once.** Every action has an idempotency key that names the rule and
+what the action is about: the PR (with its forge host) and its head, or the task and the
+release or deployment (for example `ci_note:github.com/acme/web#12@<head sha>`). An action
+about a task (a note, a completion, a stage move) also carries the task id
+(`…:task:<id>`), so a PR moved to another task acts again for that task; a GitHub write (a
+review request, the cap comment, a retarget) is once per PR. The executor:
+
+1. **claims** the key in `engine_sends` in one guarded write, with a two-minute lease;
+2. **sends** the effect;
+3. **finishes** the claim as sent, skipped or failed.
+
+A key that is already sent, held by another attempt, waiting for its retry or given up is
+recorded and not sent. A claim whose lease ran out (the server stopped between sending and
+finishing) is taken over, and the performer first checks whether the earlier attempt's effect
+already landed. A stage move whose follow-up signal failed is finished on the next pass.
+
+**Retries and give-up.** A failed send is retried after 1, 2, 4, … minutes, at most an hour
+apart, and given up after 6 attempts. It stays on the Activity tab as **failed** with its
+error class. A later decision about something new (a new head, a new release) has its own key
+and is tried afresh.
+
+**Reads back off too.** A failed work item is retried at the forge's reset time for rate
+limits, after `max(reconcile, 15 min)` for credential, permission and not-found errors, and
+otherwise after 60 s doubling to at most 30 minutes.
+
+**Rate budget.** Each credential has its own lane: four requests in flight at most, and a
+budget of 20 % of what GitHub reported remaining at the start of each rate window, for
+GraphQL and REST separately. When the share is spent the lane waits for the reset
+(`budget_capped`), so the engine never eats the budget your agents' own `gh` calls use.
+
+**Failures stay where they happen.** A rate limit or a rejected credential stops only the
+repositories that credential serves. A repository GitHub does not show (`not_found`,
+`missing_permission`) waits on its own; the others go on. A projector error on one PR does
+not stop the other PRs of the same read. Executor work is serialized per repository. Nothing
+is lost while paused: the next good read sees the current state.
+
+**Landing is what the default branch holds.** `stage_merged`, `auto_complete` (for a merged
+stack) and the release and deploy compares all ask the same question: did this merged PR's
+work reach the default branch, and with which commit? It is decided in two steps:
+
+1. **The stack walk.** A PR merged into the default branch landed with its merge commit. A
+   PR merged into a stack parent's branch follows the parents the engine has stored: an
+   open parent means it follows that PR until it merges; a chain of merged parents that
+   reaches the default branch means it landed with the last parent's merge commit.
+2. **What GitHub says.** When the walk does not reach the default branch (no stored parent
+   for the branch it merged into, because no task links that PR or it merged before the
+   engine started; a parent closed without merging; or a merge into the parent's branch
+   after the parent merged, as a merge queue does when it lands a stack in one batch), the
+   observer reads, for each linked merged PR, whether the default branch contains the PR's
+   merge commit (`compare`) and which PR from the branch it merged into merged into the
+   default branch (`pulls?head=…&base=…`). Contained means landed, with the PR's own merge
+   commit, at the time of the first such PR merged after it (else its own merge time). Not
+   contained, but a PR from that branch merged into the default branch after it (a squash
+   or rebase merge rewrites the commits): landed with that PR's merge commit. Neither: the
+   skip names why, and a failed read says "couldn't verify landing: <class>" rather than
+   guessing.
+
+The answer is kept on the PR's snapshot for its merge commit and default branch only. Once it
+says landed it is final and not read again; otherwise it is read again at most once a
+minute, at most ten PRs per repository read, and not at all for a PR merged more than 14
+days ago. A failed read stays on its own PR. A PR read again on its own (a webhook) keeps
+the answer.
+
+## Operate it
+
+### The Engine page
+
+**Engine** (`/ui/engine`) is read-only ([Web UI](web-ui.md#engine)). It has three tabs:
+
+- **Health**: the status line, the work queue, the repositories, failures by class and the
+  budget per credential.
+- **Activity**: every rule's decision per PR and head, its reason, outcome (**done**,
+  **failed** with its error class and next attempt, **skipped**), the credential used and
+  how often the same decision was reached. Filter by repository, PR, rule, outcome and
+  credential. The task page shows the same per PR under "What Axle did and why".
+- **Shadow**: actions of an embedder's rules that only record. Rows a pre-0.2.0 server wrote
+  while comparing the engine with the old poller stay until they are pruned.
+
+**Healthy looks like this:** the status line says `running · acts for every delivery rule`,
+the reconcile says `webhooks healthy` (if you set them up), the work queue is short with no
+**retrying** or **lease expired** rows that stay, every repository's last observe is **ok**,
+and Failures is near zero for the last 24 hours. `off: no GitHub credential` means no
+credential is configured; `not running: not started in this process` means this process did
+not start the engine.
+
+Elsewhere: a warn banner under the top bar and a health line in each project's **Delivery**
+panel ([Health](delivery.md#health)), `axl github status` per repository, and the metric
+`axl_tick_seconds{loop="delivery_engine"}` for pass timing
+([metrics](configuration.md#metrics)). The engine logs to stderr, on lines that start
+`axl: github: engine:`.
+
+### Failure classes
+
+The class shows on the Health tab (failed observes), the Activity tab (failed sends) and the
+work queue.
+
+| Class | Means | Do |
+|---|---|---|
+| `no_credential` | no credential covers the repository | configure one ([Turn it on](#turn-it-on)) |
+| `no_write_credential` | an action that writes to GitHub found no write credential | install the App with write access, store a merge token (`axl github token --merge`) or set `AXL_GITHUB_MERGE_TOKEN` |
+| `invalid_credential` | GitHub rejected the token | store a new one; a rejected stored token stays invalid until you do |
+| `missing_permission` | the credential lacks a permission ("App missing Pull requests: write on acme/web") | grant it ([the token](delivery.md#the-token), [the merge token](delivery.md#the-merge-token)) |
+| `not_found` | the credential cannot see the repository | add the repository to the token or the App installation |
+| `installation_suspended`, `installation_missing` | the App installation is suspended or was removed | unsuspend or reinstall the App on GitHub |
+| `rate_limited`, `secondary_limit` | GitHub's limits | wait for the reset; set up webhooks so the reconcile runs every 10 minutes; use the App for its own limit |
+| `budget_capped` | the engine's 20 % share is spent | normally nothing; the lane resumes at the reset |
+| `key_mismatch`, `no_secret_key` | a stored credential was sealed under another `AXL_SECRET_KEY`, or the key is unset | restore the original key, or store the credential again |
+| `token_mint_failed`, `app_auth_failed`, `app_key_invalid` | the App's key or ID is wrong, or GitHub would not mint a token | check `AXL_GITHUB_APP_ID` and the private key |
+| `transient`, `query`, `decode` | GitHub unreachable, a GraphQL error, or an unreadable answer | retried with backoff; persistent ones are worth a bug report |
+
+Axle never falls back to the next credential when the chosen one fails; it reports the
+failure by name, so fix that credential.
+
+### Retention
+
+Once an hour the engine deletes, in batches, rows older than `AXL_ENGINE_LOG_RETENTION_DAYS`
+(default 30; `0` keeps them forever): decisions (`engine_actions`), snapshots
+(`pr_snapshots`), shadow comparisons (`engine_shadow_diffs`) and the observe log
+(`engine_observations`). Webhook delivery ids and health counts follow the same setting. The
+send ledger (`engine_sends`) and the review marks (`engine_marks`) are not pruned: they are
+what keeps an effect from being sent twice.
+
+## Upgrade from a poller-era release
+
+A server before 0.2.0 delivered through the old GitHub poller and ran the engine alongside
+it. Before you deploy 0.2.0, check the old server's **Shadow** tab: it should show no
+unexplained difference for any rule ([upgrading](delivery.md#the-delivery-engine)).
+
+On its first start the new server:
+
+- **backfills** what the old poller already did (its review marks, and every note, review
+  request, completion or stage it made for the same decision) into the marks and the send
+  ledger, so nothing is asked or posted twice; the log says
+  `axl: github: engine: backfilled N marks and sends`. The backfill also runs on every
+  pass, keeping rows that exist;
+- re-applies each project's stages once, repairing delivering tasks already parked at their
+  final stage (the poller did this once per process);
+- reads each open PR's changed files once more over REST, since snapshots from before did not
+  keep a full file list;
+- warns at startup for each of `AXL_ENGINE_SHADOW`, `AXL_ENGINE_RULES_FORCE_POLLER` and
+  `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE` that is still set: they are no longer read. Remove them
+  (in Helm, from `extraEnv`).
+
+Also changed:
+
+- The `axl_github_cycle_*` metrics are gone; the `github_poller` tick loop is now
+  `delivery_engine` in `axl_tick_seconds`.
+- `delivery.engine_rules` entries for built-in rules are ignored; `poller` reads as `shadow`.
+- The poller's "skipped wake" log row for an owner's own review replies is no longer written.
+  The behaviour is the same: no note, no wake.
+- Left in place for a later cleanup: the `github_etags` table, the frozen
+  `task_prs.review_cursor` and `review_comment_cursor` columns, and the old shadow rows
+  (pruned by retention).
+
+## Extend it
+
+For embedders (a crate that uses `axle` as a library). Each hook goes on `AppState` and
+defaults to the built-in behaviour:
+
+- **Rules:** `AppState::with_engine_rules(RuleRegistry)`. Start from
+  `RuleRegistry::builtin()` and `register` a `Rule` (`id`, `label`, a pure `decide`). An
+  embedder's rule only records (Shadow tab) until `delivery.engine_rules` sets it to `engine`,
+  per project or in your defaults, for example `acme.ping=engine`.
+- **Actions:** a rule returns `ActionKind::Custom { kind, payload }`;
+  `AppState::with_action_handlers(ActionHandlers)` registers an `ActionHandler` per kind.
+  Custom actions go through the same send ledger.
+- **Snapshot facts:** `AppState::with_observer_extensions(...)` adds `ObserverExtension`s
+  that attach extra facts to each snapshot (`PrSnapshot::extra`) for your rules to read.
+- **Driving it yourself:** `Engine::from_state` builds a scope's engine; `Engine::tick_once`
+  runs one pass and `Engine::next_wake_in` says when queued work is next due.
+
+The contracts are in [Extending the engine](architecture.md#extending-the-engine) and
+[Extension points](architecture.md#extension-points).

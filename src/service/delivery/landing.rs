@@ -4,7 +4,7 @@
 //! unrelated branch.
 //!
 //! A PR's stack parent is a PR of the same repository whose head branch is the PR's base
-//! (another task's PR, which the poller records as `stacked_on`, or an earlier PR of the same
+//! (another task's PR, which the engine records as `stacked_on`, or an earlier PR of the same
 //! task). `landing` is pure over a set of known rows; `lineage` loads that set from the store.
 
 use std::collections::HashSet;

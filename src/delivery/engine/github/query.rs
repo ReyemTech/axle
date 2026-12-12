@@ -8,6 +8,23 @@ pub(crate) const PR_PAGE: u32 = 20;
 /// turns, each reconcile going on from where the last one stopped.
 pub(crate) const MAX_PAGES: u32 = 5;
 
+/// Pages of review threads (50 each) read per PR, the fragment's first page included: 500
+/// threads. A PR with more keeps its threads marked incomplete.
+pub(crate) const MAX_THREAD_PAGES: u32 = 10;
+
+/// The inside of a `reviewThreads` connection: its count, its cursor and each thread's
+/// fields. Shared by the `Cr` fragment's first page and `THREADS_QUERY`'s later ones.
+macro_rules! thread_page {
+    () => {
+        concat!(
+    "totalCount pageInfo { hasNextPage endCursor } nodes { isResolved isOutdated path line ",
+    "comments(first: 1) { nodes { id databaseId author { __typename login } body createdAt url } } ",
+    "repliers: comments(first: 20) { nodes { author { login } } } ",
+    "latest: comments(last: 1) { nodes { id databaseId author { __typename login } body createdAt url } } } "
+        )
+    };
+}
+
 /// The `Cr` fragment, shared by both queries. Required checks come from the base branch's
 /// protection rule (`baseRef`), not from `isRequired`, whose argument cannot name a node's
 /// own id in a batched query.
@@ -24,8 +41,7 @@ macro_rules! fragment {
     "... on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } } ",
     "... on StatusContext { context state targetUrl } } } } } } } ",
     "latestReviews(first: 50) { nodes { author { __typename login } authorAssociation state submittedAt commit { oid } comments { totalCount } } } ",
-    "reviewThreads(first: 50) { totalCount nodes { isResolved isOutdated path line ",
-    "comments(first: 1) { nodes { id author { __typename login } body createdAt url } } } } ",
+    "reviewThreads(first: 50) { ", thread_page!(), "} ",
     "comments(last: 50) { totalCount nodes { id author { __typename login } body createdAt url } } ",
     "files(first: 100) { totalCount nodes { path additions deletions changeType } } }"
         )
@@ -53,6 +69,35 @@ pub const ONE_PR_QUERY: &str = concat!(
     "pullRequest(number: $n) { ...Cr } } } ",
     fragment!()
 );
+
+/// The review threads of one pull request after `$after`: the pages past the fragment's
+/// first, read by `GithubForge::read_threads` while `hasNextPage` holds.
+pub const THREADS_QUERY: &str = concat!(
+    "query($owner: String!, $name: String!, $n: Int!, $after: String) { ",
+    "rateLimit { cost remaining resetAt } ",
+    "repository(owner: $owner, name: $name) { pullRequest(number: $n) { ",
+    "reviewThreads(first: 50, after: $after) { ",
+    thread_page!(),
+    "} } } }"
+);
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ThreadsData {
+    pub repository: Option<ThreadsRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ThreadsRepo {
+    pub pull_request: Option<ThreadsPr>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ThreadsPr {
+    #[serde(default)]
+    pub review_threads: Conn<GqlThread>,
+}
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct OpenData {
@@ -107,6 +152,9 @@ pub(crate) struct Conn<T> {
     pub total_count: i64,
     #[serde(default = "Vec::new")]
     pub nodes: Vec<Option<T>>,
+    /// Asked for only where a connection is paged (`reviewThreads`); absent elsewhere.
+    #[serde(default)]
+    pub page_info: PageInfo,
 }
 
 impl<T> Default for Conn<T> {
@@ -114,6 +162,7 @@ impl<T> Default for Conn<T> {
         Self {
             total_count: 0,
             nodes: Vec::new(),
+            page_info: PageInfo::default(),
         }
     }
 }
@@ -322,6 +371,15 @@ pub(crate) struct GqlThread {
     pub line: Option<i64>,
     #[serde(default)]
     pub comments: Conn<GqlComment>,
+    #[serde(default)]
+    pub repliers: Conn<GqlReplier>,
+    #[serde(default)]
+    pub latest: Conn<GqlComment>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlReplier {
+    pub author: Option<GqlLogin>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -329,6 +387,8 @@ pub(crate) struct GqlThread {
 pub(crate) struct GqlComment {
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub database_id: Option<i64>,
     pub author: Option<GqlActor>,
     #[serde(default)]
     pub body: String,
@@ -359,6 +419,21 @@ mod tests {
             assert!(q.contains("rateLimit { cost remaining resetAt }"));
             assert!(q.contains("branchProtectionRule"));
             assert!(q.contains("authors(first: 3) { nodes { user { login } email } }"));
+            assert!(q.contains(
+                "reviewThreads(first: 50) { totalCount pageInfo { hasNextPage endCursor } nodes {"
+            ));
+        }
+        assert!(
+            THREADS_QUERY.contains("reviewThreads(first: 50, after: $after) { totalCount pageInfo")
+        );
+        assert!(THREADS_QUERY.contains("rateLimit { cost remaining resetAt }"));
+    }
+
+    /// Every `{` the queries open is closed.
+    #[test]
+    fn queries_balance_their_braces() {
+        for q in [OPEN_PRS_QUERY, ONE_PR_QUERY, THREADS_QUERY] {
+            assert_eq!(q.matches('{').count(), q.matches('}').count(), "{q}");
         }
     }
 }

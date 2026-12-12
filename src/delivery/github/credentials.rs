@@ -45,7 +45,7 @@ impl fmt::Debug for SecretToken {
     }
 }
 
-/// What a token is wanted for. The poller only reads; the task page's **Merge PR** asks for
+/// What a token is wanted for. The delivery engine reads with `Read`; the task page's **Merge PR** asks for
 /// `Merge`, which a provider may answer with a different (write-capable) credential or none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenPurpose {
@@ -321,7 +321,7 @@ impl GithubCredentials for StaticToken {
 /// With no `merge` provider nothing can merge, so **Merge PR** is not offered.
 #[derive(Clone)]
 pub struct GithubProviders {
-    /// What the poller and every read use.
+    /// What every read uses (the delivery engine's observations).
     pub read: Arc<dyn GithubCredentials>,
     /// What **Merge PR** uses; `None` turns merging off.
     pub merge: Option<Arc<dyn GithubCredentials>>,

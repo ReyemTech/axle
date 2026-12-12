@@ -528,7 +528,7 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
         Kind::EngineRules => {
             let pairs = engine_rules_text(v);
             if pairs.is_empty() {
-                "Every rule on the poller (the engine records only)".into()
+                "Built-in rules on the engine; embedder rules in shadow".into()
             } else {
                 pairs
             }
@@ -639,7 +639,7 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
         ],
         Kind::EngineRules => vec![Field {
             name: "rules",
-            label: "Rules (rule=poller, shadow or engine)",
+            label: "Embedder rules (rule=shadow or engine)",
             control: "text",
             options: vec![],
             value: engine_rules_text(v),

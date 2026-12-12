@@ -1,0 +1,627 @@
+//! The projector: Axle's own records of what the forge says, written from each snapshot the
+//! observer stores. It is the engine's half of what the old poller did besides its rules:
+//! the PR row (state, head, base, title, mergeable, merge commit), the end of a merged or
+//! closed PR's file reservations, conflict episodes, the CI word, changed files as `pr`
+//! reservations, the review state, rounds and findings. It records state, never decides:
+//! notes, wakes, review requests, retargets, completions and stage moves are the rules'
+//! (`decide`), which run on the rows it writes.
+
+use std::sync::Arc;
+
+use super::forge::{Forge, ObserveError, RecentChange};
+use super::handle::EngineHandle;
+use super::model::{CheckRollup, CheckState, CrState, ForgeRepo, MergeState, PrSnapshot, Verdict};
+use super::restack;
+use super::review::ReviewService;
+use crate::delivery::github::findings::{finding_title, severity_badge};
+use crate::delivery::links::RepoRef;
+use crate::domain::{
+    CiState, FindingState, HealthState, PrState, ReviewState, Task, TaskEventKind, TaskPr,
+    TaskStatus,
+};
+use crate::service::delivery::github::{MAX_FAILING, ReviewFacts};
+use crate::service::delivery::{DeliveryError, DeliveryService};
+use crate::store::{BranchSide, InFlight};
+use crate::store::{FINDING_TEXT_MAX, NewFinding, cap_chars};
+
+/// The health scope of the read credential (project scopes are project ids).
+pub const TOKEN_SCOPE: &str = "token";
+
+/// The longest check name kept in a failing list.
+const CHECK_NAME_MAX: usize = 100;
+
+pub struct Projector {
+    delivery: Arc<DeliveryService>,
+    reviewer: Arc<dyn ReviewService>,
+    /// Where the fallback match's candidates go (the task page reads them).
+    handle: Option<EngineHandle>,
+    /// Answers whether a force-pushed parent's new head contains its old one.
+    forge: Option<Arc<dyn Forge>>,
+}
+
+/// `owner/name` the way Axle's PR rows hold it (lowercased by `RepoRef`).
+pub fn row_repo(path: &str) -> String {
+    RepoRef::parse(path).map_or_else(|| path.to_string(), |r| r.to_string())
+}
+
+/// The forge's merge state as the PR row's `mergeable` word (GitHub's REST words, which
+/// `conflict_word` and the UI read).
+pub fn mergeable_word(m: MergeState) -> &'static str {
+    match m {
+        MergeState::Clean => "clean",
+        MergeState::Behind => "behind",
+        MergeState::Conflict => "dirty",
+        MergeState::Blocked => "blocked",
+        MergeState::Unstable => "unstable",
+        MergeState::Unknown => "unknown",
+    }
+}
+
+/// The neutral snapshot as the PR row records it.
+pub fn row_snapshot(s: &PrSnapshot) -> crate::store::PrSnapshot {
+    let c = &s.change;
+    crate::store::PrSnapshot {
+        repo: row_repo(&s.repo.path),
+        number: c.number,
+        state: match c.state {
+            CrState::Open => PrState::Open,
+            CrState::Merged => PrState::Merged,
+            CrState::Closed => PrState::Closed,
+        },
+        title: c.title.clone(),
+        head_ref: cap_chars(&c.source_branch, 255),
+        head_sha: cap_chars(&c.head_sha, 64),
+        base_ref: cap_chars(&c.target_branch, 255),
+        default_branch: c.default_branch.clone(),
+        merged_at: c.merged_at,
+        merge_commit_sha: c.merge_commit_sha.as_deref().map(|m| cap_chars(m, 64)),
+        mergeable: Some(mergeable_word(c.merge_state).to_string()),
+    }
+}
+
+/// The CI word and up to `MAX_FAILING` failing check names.
+pub fn ci_of(s: &PrSnapshot) -> (CiState, Vec<String>) {
+    let mut failing: Vec<String> = Vec::new();
+    for c in s
+        .checks
+        .items
+        .iter()
+        .filter(|c| c.state == CheckState::Failing)
+    {
+        let name = cap_chars(&c.name, CHECK_NAME_MAX);
+        if !failing.contains(&name) {
+            failing.push(name);
+        }
+    }
+    failing.truncate(MAX_FAILING);
+    let state = match s.checks.rollup {
+        CheckRollup::Failing => CiState::Failing,
+        CheckRollup::Pending => CiState::Pending,
+        CheckRollup::Passing => CiState::Passing,
+        CheckRollup::None => CiState::None,
+    };
+    if state != CiState::Failing {
+        failing.clear();
+    }
+    (state, failing)
+}
+
+/// Where reviews stand: any reviewer's latest change request wins over approvals.
+pub fn review_state_of(s: &PrSnapshot) -> ReviewState {
+    let v = |w: Verdict| s.reviews.items.iter().any(|r| r.verdict == w);
+    if v(Verdict::ChangesRequested) {
+        ReviewState::ChangesRequested
+    } else if v(Verdict::Approved) {
+        ReviewState::Approved
+    } else if v(Verdict::Commented) {
+        ReviewState::Commented
+    } else {
+        ReviewState::None
+    }
+}
+
+/// The review facts of `s`: findings are review threads whose first comment carries a
+/// severity badge (any author); one is answered once someone other than its author replied,
+/// outdated once the forge no longer places it on a line.
+pub fn review_facts(s: &PrSnapshot, reviewer: &dyn ReviewService) -> ReviewFacts {
+    let mut findings = Vec::new();
+    let mut settled = Vec::new();
+    let mut present = Vec::new();
+    for t in &s.threads.items {
+        let (Some(id), Some(first)) = (t.number, t.first.as_ref()) else {
+            continue;
+        };
+        present.push(id);
+        let Some(severity) = severity_badge(&first.body) else {
+            continue;
+        };
+        let author = first
+            .author
+            .as_ref()
+            .map(|a| a.login.clone())
+            .unwrap_or_default();
+        findings.push(NewFinding {
+            comment_id: id,
+            severity,
+            author: cap_chars(&author, FINDING_TEXT_MAX),
+            title: cap_chars(&finding_title(&first.body), FINDING_TEXT_MAX),
+            path: t.path.as_deref().map(|p| cap_chars(p, FINDING_TEXT_MAX)),
+            line: t.line,
+            url: first.url.clone(),
+        });
+        if t.outdated {
+            settled.push((id, FindingState::Outdated));
+        } else if t.repliers.iter().any(|r| *r != author) {
+            settled.push((id, FindingState::Answered));
+        }
+    }
+    ReviewFacts {
+        state: review_state_of(s),
+        codex_commits: reviewer.rounds(s).into_iter().map(|r| r.sha).collect(),
+        findings,
+        settled,
+        present: s.threads.complete.then_some(present),
+    }
+}
+
+/// The paths `s` changes (a renamed file names its old path too), at most `MAX_PR_FILES`
+/// of them as the old poller kept (a rename's two paths are never split), and whether the
+/// list is cut short.
+pub fn files_of(s: &PrSnapshot) -> (Vec<String>, bool) {
+    let mut names = Vec::new();
+    let mut cut = false;
+    for f in &s.change.files {
+        // A rename is reserved by both paths or, past the cap, not at all.
+        let need = 1 + usize::from(f.previous_path.is_some());
+        if names.len() + need > crate::store::MAX_PR_FILES {
+            cut = true;
+            break;
+        }
+        names.push(f.path.clone());
+        names.extend(f.previous_path.clone());
+    }
+    (names, cut || !s.change.files_complete)
+}
+
+impl Projector {
+    pub fn new(delivery: Arc<DeliveryService>, reviewer: Arc<dyn ReviewService>) -> Self {
+        Self {
+            delivery,
+            reviewer,
+            handle: None,
+            forge: None,
+        }
+    }
+
+    /// Records the GitHub source's health from one observation of `repo` (`err`: why it
+    /// failed): the read credential's scope (`token`) for the env token's and limit errors,
+    /// each project of the repo for access errors and for a failing App installation or
+    /// stored token (the token stays healthy), and both back to healthy on success. A failure to record is logged by the caller.
+    pub async fn report_health(
+        &self,
+        repo: &ForgeRepo,
+        err: Option<&ObserveError>,
+    ) -> Result<(), DeliveryError> {
+        let d = &self.delivery;
+        let projects = || async {
+            let want = row_repo(&repo.path);
+            Ok::<_, DeliveryError>(
+                d.store()
+                    .list_project_delivery()
+                    .await?
+                    .into_iter()
+                    .filter(|p| {
+                        p.github_enabled
+                            && !p.stages.is_empty()
+                            && p.repo.as_deref().map(row_repo).as_deref() == Some(want.as_str())
+                    })
+                    .map(|p| p.project_id.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let token = |state: HealthState, until| d.set_health(TOKEN_SCOPE, state, until);
+        match err {
+            None => {
+                token(HealthState::Ok, None).await?;
+                for p in projects().await? {
+                    d.set_health(&p, HealthState::Ok, None).await?;
+                }
+            }
+            Some(ObserveError::NoCredential) => {
+                token(HealthState::Missing, None).await?;
+            }
+            // An App installation or a stored token that fails (suspended, rejected, cannot
+            // mint or open) concerns only the repositories it serves: their projects show
+            // it, and the source stays healthy. The env or configured token is the source.
+            Some(ObserveError::Credential { .. }) => {
+                for p in projects().await? {
+                    d.set_health(&p, HealthState::Rejected, None).await?;
+                }
+            }
+            Some(ObserveError::InvalidCredential { credential })
+                if credential == "App" || credential.starts_with("Stored ") =>
+            {
+                for p in projects().await? {
+                    d.set_health(&p, HealthState::Rejected, None).await?;
+                }
+            }
+            Some(ObserveError::InvalidCredential { .. }) => {
+                token(HealthState::Rejected, None).await?;
+            }
+            Some(
+                e @ (ObserveError::RateLimited { .. }
+                | ObserveError::SecondaryLimit { .. }
+                | ObserveError::BudgetCapped { .. }),
+            ) => {
+                token(HealthState::RateLimited, e.until()).await?;
+            }
+            Some(ObserveError::Transient(_)) => {
+                token(HealthState::Unreachable, None).await?;
+            }
+            Some(ObserveError::NotFound | ObserveError::MissingPermission { .. }) => {
+                for p in projects().await? {
+                    d.set_health(&p, HealthState::NoAccess, None).await?;
+                }
+            }
+            Some(ObserveError::Query { .. } | ObserveError::Decode) => {}
+        }
+        Ok(())
+    }
+
+    /// Asks `forge` whether a parent's head moved by a force-push (`restack`).
+    pub fn with_forge(mut self, forge: Arc<dyn Forge>) -> Self {
+        self.forge = Some(forge);
+        self
+    }
+
+    /// A parent PR force-pushed (its new head does not contain the head its row holds) with
+    /// open PRs stacked on it: each leaf's task gets the restack note, its markers and a
+    /// wake, once per new parent tip (`claim_restack`). `false` when that could not be done
+    /// in full (the containment could not be read, an owner could not be woken): the row is
+    /// then left at its old head, so the next observation tries again.
+    async fn restack(&self, snap: &PrSnapshot, rows: &[InFlight]) -> Result<bool, DeliveryError> {
+        if snap.change.state != CrState::Open {
+            return Ok(true);
+        }
+        let store = self.delivery.store();
+        let repo = row_repo(&snap.repo.path);
+        let number = snap.change.number;
+        let new_head = snap.change.head_sha.as_str();
+        let Some(parent) = rows.iter().find(|f| {
+            f.pr.repo == repo && f.pr.number == Some(number) && f.pr.state == PrState::Open
+        }) else {
+            return Ok(true);
+        };
+        let (Some(old_head), Some(parent_ref)) =
+            (parent.pr.head_sha.as_deref(), parent.pr.head_ref.as_deref())
+        else {
+            return Ok(true);
+        };
+        if old_head.eq_ignore_ascii_case(new_head) {
+            return Ok(true);
+        }
+        let children = restack::stack_descendants(rows, parent, parent_ref);
+        if children.is_empty() {
+            return Ok(true);
+        }
+        // A fast-forward keeps the old head: nothing to restack.
+        if snap
+            .change
+            .commits
+            .iter()
+            .any(|c| c.sha.eq_ignore_ascii_case(old_head))
+        {
+            return Ok(true);
+        }
+        let contained = match &self.forge {
+            Some(f) => match f.contains(&snap.repo, old_head, new_head).await {
+                Ok(c) => c,
+                Err(_) => return Ok(false),
+            },
+            None => None,
+        };
+        if contained != Some(false) {
+            return Ok(true);
+        }
+        let mut complete = true;
+        for leaf in restack::leaves(&children) {
+            if leaf.pr.restack_sha.as_deref() == Some(new_head) {
+                continue;
+            }
+            let current = store.task_prs(&[leaf.task.id]).await?;
+            if current
+                .iter()
+                .any(|p| p.url == leaf.pr.url && p.restack_sha.as_deref() == Some(new_head))
+            {
+                continue;
+            }
+            let chain = restack::stack_chain(rows, parent, parent_ref, leaf);
+            let tip = |n: i64| (n == number).then(|| new_head.to_string());
+            let markers = restack::markers(rows, &children, &chain, (number, new_head), &tip);
+            self.delivery
+                .notify_restack(
+                    &leaf.task, number, parent_ref, old_head, new_head, &chain, &markers,
+                )
+                .await?;
+            if !self
+                .delivery
+                .wake_restack_owner(&leaf.task, new_head)
+                .await?
+            {
+                complete = false;
+                continue;
+            }
+            store.claim_restack(&leaf.pr.url, new_head).await?;
+        }
+        Ok(complete)
+    }
+
+    /// The forge retargeted a stacked PR itself after its parent merged (its row's base was
+    /// the merged parent's branch, and it now targets where that chain landed): its owner is
+    /// told once, with the restack guidance, and its cross-task stack parent is cleared.
+    async fn noticed_retarget(
+        &self,
+        snap: &PrSnapshot,
+        rows: &[InFlight],
+    ) -> Result<(), DeliveryError> {
+        if snap.change.state != CrState::Open {
+            return Ok(());
+        }
+        let store = self.delivery.store();
+        let repo = row_repo(&snap.repo.path);
+        let number = snap.change.number;
+        let Some(child) = rows
+            .iter()
+            .find(|f| f.pr.repo == repo && f.pr.number == Some(number))
+        else {
+            return Ok(());
+        };
+        let Some(old_base) = child.pr.base_ref.as_deref() else {
+            return Ok(());
+        };
+        let target = snap.change.target_branch.as_str();
+        if old_base == target {
+            return Ok(());
+        }
+        let Some(parent) = store
+            .prs_by_branch(&repo, old_base, BranchSide::Head)
+            .await?
+            .into_iter()
+            .find(|p| p.state == PrState::Merged)
+        else {
+            return Ok(());
+        };
+        let Some(parent_number) = parent.number else {
+            return Ok(());
+        };
+        let all: Vec<PrSnapshot> = store
+            .repo_pr_snapshots(snap.repo.forge.as_str(), &snap.repo.host, &snap.repo.path)
+            .await?
+            .iter()
+            .filter_map(|s| PrSnapshot::from_stored(s).ok())
+            .collect();
+        let Some(parent_snap) = all.iter().find(|s| s.change.number == parent_number) else {
+            return Ok(());
+        };
+        let chain = restack::merged_chain(&all, parent_snap);
+        let landing = chain
+            .last()
+            .map_or(parent_snap.change.target_branch.as_str(), |p| {
+                p.change.target_branch.as_str()
+            });
+        if landing != target {
+            return Ok(());
+        }
+        let guidance = restack::restack_guidance(&chain, target);
+        self.delivery
+            .notify_retarget(
+                &child.task,
+                number,
+                parent_number,
+                target,
+                false,
+                &guidance,
+                &child.pr.url,
+            )
+            .await?;
+        store.clear_pr_stack_parent(&child.pr.url).await?;
+        Ok(())
+    }
+
+    /// Hands the fallback match's candidates to `handle`.
+    pub fn with_handle(mut self, handle: EngineHandle) -> Self {
+        self.handle = Some(handle);
+        self
+    }
+
+    /// The fallback match over `repo`'s recently updated PRs: links what matches (its state
+    /// follows from its own observation), and keeps the tasks with several matches as
+    /// candidates.
+    pub async fn link_recent(
+        &self,
+        repo: &ForgeRepo,
+        recent: &[RecentChange],
+    ) -> Result<(), DeliveryError> {
+        let Some(r) = RepoRef::parse(&repo.path) else {
+            return Ok(());
+        };
+        let several = self.delivery.link_fallback(&r, recent).await?;
+        if let Some(h) = &self.handle {
+            h.set_candidates(&r, several);
+        }
+        Ok(())
+    }
+
+    /// Records cross-task stack parents from the open PRs just observed (`snaps`): an open
+    /// PR of another open task whose head branch is this PR's target is its parent; none
+    /// clears it. A merged PR keeps its record (it follows that parent to the default
+    /// branch); a PR not in `snaps` is left alone (a partial read says nothing of it).
+    pub async fn sync_stack_parents(
+        &self,
+        repo: &ForgeRepo,
+        snaps: &[PrSnapshot],
+    ) -> Result<(), DeliveryError> {
+        let repo_row = row_repo(&repo.path);
+        let store = self.delivery.store();
+        let rows = store.delivery_in_flight().await?;
+        for child in rows.iter().filter(|f| f.pr.repo == repo_row) {
+            let Some(snap) = snaps
+                .iter()
+                .find(|s| Some(s.change.number) == child.pr.number)
+            else {
+                continue;
+            };
+            if snap.change.state == CrState::Merged {
+                continue;
+            }
+            let parent = (snap.change.state == CrState::Open)
+                .then(|| {
+                    rows.iter().find(|c| {
+                        c.pr.repo == child.pr.repo
+                            && c.task.id != child.task.id
+                            && c.pr.state == PrState::Open
+                            && !matches!(c.task.status, TaskStatus::Done | TaskStatus::Cancelled)
+                            && c.pr.head_ref.as_deref() == Some(snap.change.target_branch.as_str())
+                            && c.pr.number != child.pr.number
+                    })
+                })
+                .flatten();
+            match parent.and_then(|p| p.pr.number.map(|n| (p.task.id, n))) {
+                Some((task, number)) => {
+                    store
+                        .set_pr_stack_parent(&child.pr.url, task, number)
+                        .await?;
+                }
+                None => {
+                    store.clear_pr_stack_parent(&child.pr.url).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes what `snap` says to the PR row it is linked to (nothing for a PR no task
+    /// holds). `previous` is the snapshot stored before it. What is pending is read from the
+    /// PR row and the task's records, never from `previous` alone: the snapshot is stored
+    /// before it is projected, so a projection that failed part-way would otherwise never
+    /// be tried again.
+    ///
+    /// - Stack upkeep (restack, a retarget the forge made) is due while the row's head or
+    ///   base differs from the snapshot's; it runs before the row moves, and a restack that
+    ///   could not finish leaves the row where it was, so the next pass tries again.
+    /// - The changed files are applied when the head their reservations were last recorded
+    ///   at is not this head (a PR linked after it was observed, or a failed write), or the
+    ///   head or target moved since `previous`, or this snapshot holds the forge's own file
+    ///   list (`files_listed`) and the reservations at this head were recorded from a
+    ///   stand-in (the query's first page, kept when the files read failed). A listed list
+    ///   is applied once at its head, however incomplete (an oversized PR) it is.
+    pub async fn project(
+        &self,
+        snap: &PrSnapshot,
+        previous: Option<&PrSnapshot>,
+    ) -> Result<Option<Task>, DeliveryError> {
+        let row = row_snapshot(snap);
+        if snap.change.state == CrState::Open {
+            let rows = self.delivery.store().delivery_in_flight().await?;
+            let moved = rows.iter().any(|f| {
+                f.pr.repo == row.repo
+                    && f.pr.number == Some(row.number)
+                    && (f.pr.head_sha.as_deref() != Some(row.head_sha.as_str())
+                        || f.pr.base_ref.as_deref() != Some(row.base_ref.as_str()))
+            });
+            if moved {
+                if !self.restack(snap, &rows).await? {
+                    return Ok(None);
+                }
+                self.noticed_retarget(snap, &rows).await?;
+            }
+        }
+        let Some(task) = self.delivery.apply_change(&row).await? else {
+            return Ok(None);
+        };
+        if snap.change.state != CrState::Open {
+            return Ok(Some(task));
+        }
+        let Some(pr) = self.row(&task, &row.repo, row.number).await? else {
+            return Ok(Some(task));
+        };
+        let head = row.head_sha.as_str();
+        let (state, failing) = ci_of(snap);
+        self.delivery
+            .record_ci(&task, &pr, head, state, failing)
+            .await?;
+        let new_head = previous.is_none_or(|p| {
+            p.change.head_sha != snap.change.head_sha
+                || p.change.target_branch != snap.change.target_branch
+        });
+        let applied = self.files_head(&task, &row.repo, row.number).await?;
+        let stale = match &applied {
+            Some((at, listed)) => at != head || (snap.change.files_listed && !listed),
+            None => true,
+        };
+        if new_head || stale {
+            let (names, truncated) = files_of(snap);
+            self.delivery
+                .apply_pr_files(
+                    &task,
+                    &pr,
+                    head,
+                    &names,
+                    truncated,
+                    snap.change.files_listed,
+                )
+                .await?;
+        }
+        // The CI write may have moved the row; read it again for the review write.
+        let pr = self.row(&task, &row.repo, row.number).await?.unwrap_or(pr);
+        self.delivery
+            .record_reviews(&task, &pr, review_facts(snap, &*self.reviewer))
+            .await?;
+        Ok(Some(task))
+    }
+
+    /// The head this PR's file reservations were last recorded at (its newest `pr_paths`
+    /// event; `None`: never, or cleared since), and whether that list was the forge's own
+    /// (`PrPathsWrite::listed`).
+    async fn files_head(
+        &self,
+        task: &Task,
+        repo: &str,
+        number: i64,
+    ) -> Result<Option<(String, bool)>, DeliveryError> {
+        Ok(self
+            .delivery
+            .store()
+            .task_events(task.id)
+            .await?
+            .iter()
+            .rev()
+            .filter(|e| e.kind == TaskEventKind::PrPaths)
+            .filter_map(|e| e.payload.as_ref())
+            .find(|p| {
+                p["number"].as_i64() == Some(number)
+                    && p["repo"]
+                        .as_str()
+                        .is_none_or(|r| r.eq_ignore_ascii_case(repo))
+            })
+            .and_then(|p| {
+                let listed = p["listed"].as_bool().unwrap_or(false);
+                p["head_sha"].as_str().map(|h| (h.to_string(), listed))
+            }))
+    }
+
+    async fn row(
+        &self,
+        task: &Task,
+        repo: &str,
+        number: i64,
+    ) -> Result<Option<TaskPr>, DeliveryError> {
+        Ok(self
+            .delivery
+            .store()
+            .task_prs(&[task.id])
+            .await?
+            .into_iter()
+            .find(|p| p.repo == repo && p.number == Some(number)))
+    }
+}

@@ -34,7 +34,7 @@ fn config(env: &[(&str, &str)]) -> ServerConfig {
 }
 
 fn on() -> ServerConfig {
-    config(&[("AXL_ENGINE_SHADOW", "true")])
+    config(&[])
 }
 
 fn key(repo: &str, number: i64) -> PrKey {
@@ -160,10 +160,8 @@ store_matrix!(health_not_running_names_the_token, |store: Arc<
         T0,
     )
     .await;
-    match h.mode {
-        EngineMode::NotRunning { reason } => assert!(reason.contains("AXL_GITHUB_TOKEN")),
-        m => panic!("{m:?}"),
-    }
+    // Without a GitHub credential the engine is off.
+    assert_eq!(h.mode, EngineMode::Off);
     let h = health(
         &*store,
         &on(),

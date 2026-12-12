@@ -72,8 +72,9 @@ publicUrl: ""
 trustedProxyHeader: null
 
 # The GitHub delivery source (docs/delivery.md#github). A read-only, fine-grained token in an
-# existing Secret, mounted as AXL_GITHUB_TOKEN. Empty name: the GitHub source is off. The
-# poller's other settings (AXL_GITHUB_POLL_SECS, ...) go in extraEnv.
+# existing Secret, mounted as AXL_GITHUB_TOKEN. Empty name: the GitHub source (the delivery
+# engine) is off. Its other settings (AXL_GITHUB_POLL_SECS, AXL_ENGINE_RECONCILE_SECS, ...) go
+# in extraEnv.
 #
 # mergeTokenSecret: a second, write-capable token (contents and pull requests read and write)
 # in an existing Secret, mounted as AXL_GITHUB_MERGE_TOKEN for the task page's Merge PR

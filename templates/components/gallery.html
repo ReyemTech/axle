@@ -93,7 +93,7 @@
 <section class="gallery-group" id="gallery-flash" data-gallery="flash">
   {% call layout::section_head("g-flash", "Flash and toast", "ui::flash (warn, ok); toasts in the shell") %}{% endcall %}
   {% call ui::flash("Your session was refreshed, please try again.") %}{% endcall %}
-  {% call ui::flash("Merged on GitHub. The poller records the Merged stage on its next turn.", "ok") %}{% endcall %}
+  {% call ui::flash("Merged on GitHub. The delivery engine records the Merged stage on its next pass.", "ok") %}{% endcall %}
   <p class="toast" data-tone="ok" role="status">Saved. <button type="button" class="link">Undo</button></p>
 </section>
 

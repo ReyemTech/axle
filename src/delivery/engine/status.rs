@@ -1,7 +1,7 @@
-//! What this process knows about its own shadow engine: when it started, its last reconcile
+//! What this process knows about its own delivery engine: when it started, its last reconcile
 //! and each credential lane's budget use. In memory only, so each server (each replica) has
 //! its own and a restart clears it; the Engine page labels these figures "this server".
-//! `ShadowEngine::from_state` attaches the scope's `AppState::engine`; nothing else writes it.
+//! `Engine::from_state` attaches the scope's `AppState::engine`; nothing else writes it.
 
 use std::sync::{Arc, Mutex};
 

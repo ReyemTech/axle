@@ -49,7 +49,7 @@ flowchart TB
 | Services | `src/service/` | Business rules shared by MCP, `/v1` and the UI: identity, tasks and leases, receiver leases for `axl watch` (`receiver.rs`, on the session row), messages, tokens, token usage (ingest, totals, repricing), settings. |
 | Settings registry | `src/settings.rs` | Every settings key with its type, validator and default, and how the owner's defaults and project overrides resolve. |
 | Store | `src/store/` | A `Store` trait (`mod.rs`), the shared request and outcome types by area (`tasks.rs`, `delivery.rs`, …), and the `sqlite/` and `postgres/` implementations, each split into the same area modules plus `common.rs`; migrations in `migrations/`; `metered.rs` wraps any `Store` to time each call into `axl_store_query_seconds`, and serves the settings and per-host `account_limits` reads from `cache.rs` (30 s and 60 s TTLs, cleared by this process's writes and by `SettingsChanged`). |
-| Delivery engine | `src/delivery/engine/` | The forge-neutral delivery engine (shadow only so far): neutral model and `Forge` trait, the GitHub adapter (`github/`), the work queue (`queue.rs`), the observer (`observe.rs`), the decider (`decide/`), the record-only executor (`execute.rs`), the comparator (`compare.rs`), the rule pass (`rules.rs`), the review-service seam (`review.rs`) and the shadow loop (`shadow.rs`). Off unless `AXL_ENGINE_SHADOW`. |
+| Delivery engine | `src/delivery/engine/` | The forge-neutral delivery engine, the one system that tracks delivery: neutral model and `Forge` trait, the GitHub adapter (`github/`), the work queue (`queue.rs`), the observer (`observe.rs`), the projector that writes Axle's PR rows from snapshots (`project.rs`, with stack upkeep in `restack.rs`), the decider (`decide/`), the executor (`execute.rs`) and performer (`perform.rs`), rule owners (`owners.rs`), the backfill from pre-0.2.0 poller state (`backfill.rs`), the comparator for rules in shadow (`compare.rs`), the rule pass (`rules.rs`), the review-service seam (`review.rs`), the handle (`handle.rs`) and the loop (`runner.rs`). On whenever a GitHub credential is configured. |
 | Engine store area | `src/store/engine.rs`, `src/store/{sqlite,postgres}/engine.rs` | `engine_work` (queue), `pr_snapshots`, `engine_marks`, `engine_actions`, `engine_shadow_diffs` and the observe log `engine_observations` (one row per finished work item, keyed by its lease token); the log prune. |
 | GitHub credentials | `src/delivery/github/{credentials,resolver,app,permissions}.rs`, `src/delivery/seal.rs`, `src/delivery/install_state.rs`, `src/service/forge_credentials.rs` | Per-repo resolution (App installation, stored token, env token; no fallback after a failure), App JWT and cached installation tokens, credential sealing under `AXL_SECRET_KEY`, the signed install `state`, and storing, revoking and syncing credentials. |
 | GitHub onboarding | `src/cli/github/{mod,app,token,status}.rs`, `src/http/forge_admin.rs`, `src/service/forge_status.rs`, `src/delivery/github/verify.rs` | `axl github app create` (manifest flow on a loopback callback), `token` and `status`; the owner routes under `/v1/admin/github` they call; per-repo status (credential per purpose, missing permissions, rate limit); token checks by read probes and write probes on PR #0. |
@@ -254,10 +254,11 @@ An embedder that serves several scopes from one process builds one `AppState` pe
 (over `Storage::scope`) and uses these instead of the binary's environment and tickers:
 
 - **GitHub credentials.** `AppState::with_github(read, merge)` sets the scope's providers
-  (`GithubCredentials`, asked per repository and purpose): `state.github`, a fresh poller
+  (`GithubCredentials`, asked per repository and purpose): `state.github`, a fresh engine
   handle, and the **Merge PR** client (`ByPurpose`, only when a merge provider is given).
-  `Poller::from_state` builds the scope's poller over the read provider. The binary calls
-  `with_github` with `AXL_GITHUB_TOKEN` and `AXL_GITHUB_MERGE_TOKEN`.
+  `delivery::engine::runner::Engine::from_state` builds the scope's delivery engine over the
+  read provider. The binary calls `with_github` with `AXL_GITHUB_TOKEN` and
+  `AXL_GITHUB_MERGE_TOKEN`.
 - **Forge webhooks.** One URL serves every scope. `AppState::with_forge_scopes` takes a
   `http::forge::ForgeScopes`: `for_installation(forge, host, external_id)` returns the
   scope states a verified delivery from that installation goes to (from the embedder's own
@@ -266,14 +267,14 @@ An embedder that serves several scopes from one process builds one `AppState` pe
   receiving state is the only target; `with_scope_id` tells it which scope it serves, for
   the install callback. A repository webhook's `?hook=` id routes like
   `/hooks/delivery/{hook_id}` (`Storage::scope_of_key`). `service::forge_webhooks::run_prune`
-  prunes the webhook log; `ShadowEngine::reconcile_every` reads webhook health.
+  prunes the webhook log; `Engine::reconcile_every` reads webhook health.
 - **Scheduling.** `AppState::tick_once` runs one pass of the wake, handoff and autonomy
   loops `axl serve` runs on timers. `WakeService::next_due` says when the wake loop next has
   timed work (a receiver lease or reservation end, a task lease expiry, a settled flush);
   it does not cover work that waits for a free session, so call `tick_once` at
-  `min(next_due, last tick + TICK)`. `Poller::cycle_once(cap)` runs one GitHub cycle under
-  a caller's request cap and reports the budget left (`remaining`) and when the token may
-  be used again (`retry_at`). The handoff bus subscriber stays a task per `AppState`.
+  `min(next_due, last tick + TICK)`. `Engine::tick_once(reconcile)` runs one delivery engine
+  pass (enqueue, drain, project, rule pass) and `Engine::next_wake_in` says when queued work
+  is next due. The handoff bus subscriber stays a task per `AppState`.
 - **Archive sequence numbers.** `messages.seq` and `setting_events.seq` are identities
   shared by every scope of a Postgres database, so an import (plain or merge) shifts the
   archive's numbers (`SeqShift`) past the highest any scope has used: `MergeDb::max_of`
@@ -294,7 +295,7 @@ An embedder that serves several scopes from one process builds one `AppState` pe
   row (`done`). Purging an active scope is refused (`ScopeActive`). Every scoped table has
   an index leading with `scope_id`, so each batch and each parent's foreign-key check is an
   index range.
-- **Stale handles.** Stop a scope's `AppState` (tickers, poller, SSE) before purging it.
+- **Stale handles.** Stop a scope's `AppState` (tickers, engine, SSE) before purging it.
   `check_token` already refuses requests in a disabled scope; a write by a loop still running
   is deleted by a later purge call, but one that commits after the final call keeps the
   deleted scope's id. Nothing guards every write against that.
@@ -305,20 +306,33 @@ pending lower version even after a higher one ran (see `AGENTS.md`, "Migration v
 History is append-only: task events and
 messages are never rewritten; an edit records the previous value.
 
-## Delivery engine (shadow)
+## Delivery engine
 
-A forge-neutral engine is being built beside the GitHub poller (design:
-`docs/superpowers/specs/2026-12-09-delivery-engine-design.md`). In shadow mode
-(`AXL_ENGINE_SHADOW=true`) a trigger (a reconcile every `AXL_ENGINE_RECONCILE_SECS`, or a nudge
-from the poller handle) enqueues repo work in `engine_work`; the observer claims it, reads the
-forge through the `Forge` trait and stores neutral `PrSnapshot`s in `pr_snapshots`. Everything
+For running it (credentials, webhooks, failure classes, retention, upgrading), see the
+operator guide, [Delivery engine](engine.md).
+
+The forge-neutral delivery engine (design:
+`docs/superpowers/specs/2026-12-09-delivery-engine-design.md`) is the one system that tracks
+delivery; it runs whenever a GitHub credential is configured (DE 8/8 removed the old GitHub
+poller). A trigger (a reconcile every `AXL_ENGINE_RECONCILE_SECS` while webhooks are healthy,
+else every `AXL_GITHUB_POLL_SECS`; a webhook; a nudge from the engine handle: **Recheck now**,
+a UI merge) enqueues work in `engine_work`; the observer claims it, reads the forge through
+the `Forge` trait and stores neutral `PrSnapshot`s in `pr_snapshots`. Everything
 GitHub-specific (GraphQL, REST, the 20 % rate-budget cap) lives behind the adapter in
-`src/delivery/engine/github/`. Shadow writes only snapshots and its own queue: no task, event,
-message, note, mark or forge write. Snapshots age out under `AXL_ENGINE_LOG_RETENTION_DAYS`.
-Each repository is read with the credential `CredentialResolver` picks for it (the GitHub App
-installation, a stored token or the env token); the adapter's transport keeps one lane of
-permits, backoff and rate-budget share per credential, and `pr_snapshots.credential` records
-which one read the snapshot (a label such as `app:installation/7`, never token text).
+`src/delivery/engine/github/`. Each repository is read with the credential
+`CredentialResolver` picks for it (the GitHub App installation, a stored token or the env
+token); the adapter's transport keeps one lane of permits, backoff and rate-budget share per
+credential, and `pr_snapshots.credential` records which one read the snapshot (a label such
+as `app:installation/7`, never token text). Snapshots age out under
+`AXL_ENGINE_LOG_RETENTION_DAYS`.
+
+Right after a snapshot is stored, the **projector** (`project.rs`) writes what it says to
+Axle's own rows through `DeliveryService`: the PR row's state, head, base and `mergeable`
+word, conflict episodes, CI, file reservations (once per head), review state, rounds and
+findings, cross-task stack parents, the fallback match by short id (with its candidates on the
+engine handle), the source's health, and two notes that need the row's previous state (the
+restack note after a stacked parent is force-pushed and the note when GitHub retargeted a
+stacked PR itself). It records state and never decides.
 
 After each drain the rule pass (`rules.rs`) runs the pure decider (`decide/`: one module per
 rule, `decide(registry, snapshot, marks, ctx, now)` returns one `Action`, `Skip` or
@@ -326,11 +340,20 @@ rule, `decide(registry, snapshot, marks, ctx, now)` returns one `Action`, `Skip`
 `SETTLED_FOLLOW` (30 minutes) for tasks that just left the in-flight set
 (`Store::delivery_settled`). For merged PRs of projects with a GitHub Released or Deployed
 stage the observer also reads releases, deployments and compares into `PrSnapshot::delivery`,
-so the release rules stay pure. The record-only executor (`execute.rs`) writes each decision to
-`engine_actions`, one row per PR, head, rule, task and decision (a repeat only bumps `seen_count`),
-and the comparator (`compare.rs`) writes how it compares with what the old poller did to
-`engine_shadow_diffs`. Reviewer specifics (Codex's trigger, receipts and badges) sit behind the
-`ReviewService` trait (`review.rs`).
+so the release rules stay pure. The executor (`execute.rs`) performs the actions of the rules
+the engine owns (`owners.rs`: every built-in rule, and an embedder's rule set to `engine` in
+`delivery.engine_rules`), each claimed in the `engine_sends` ledger first, through
+`perform.rs` (`DeliveryService` effects, `GithubClient` writes); it writes each decision to
+`engine_actions`, one row per PR, head, rule, task and decision (a repeat only bumps `seen_count`).
+An embedder's rule in shadow is recorded only, with an engine-only row in
+`engine_shadow_diffs`. Before acting, the backfill (`backfill.rs`) reads what a pre-0.2.0
+server's poller already did (its review marks, notes, completions and stages) so nothing is
+sent twice across the upgrade. Reviewer specifics (Codex's trigger, receipts and badges) sit
+behind the `ReviewService` trait (`review.rs`).
+
+Left from the poller for a future cleanup: the `github_etags` table (its conditional-GET
+cache, now used only by `GithubClient::get`) and the `task_prs.review_cursor` /
+`review_comment_cursor` columns (frozen).
 
 ### Extending the engine
 
@@ -343,13 +366,13 @@ facts without forking, through `AppState` (each defaults to the built-in behavio
   `RuleRegistry::builtin()` and `register` yours: ids are unique (`RegistryError::DuplicateRule`)
   and stored as the rule word, and the label shows on the Engine page and the task page.
   `RuleContext::extensions` carries embedder data to rules (`RulePass::with_extensions`).
-  Rules the old poller does not have get no shadow comparison for skips; their actions are
-  **engine only** with the reason "no legacy rule".
+  An embedder's rule is recorded only until `delivery.engine_rules` sets it to `engine`; its
+  actions show as **engine only** with the reason "no legacy rule".
 - **Actions.** A rule returns `ActionKind::Custom { kind, payload }`, and
   `AppState::with_action_handlers(ActionHandlers)` registers an `ActionHandler` per kind (a
   built-in kind word is refused). In shadow the executor only records the action
   (`pending`); a custom kind without a handler is recorded `skipped`, "no handler for action
-  kind …". Live mode (the cutover) calls `execute`.
+  kind …". Once the rule is set to `engine`, the executor calls `execute`.
 - **Snapshot facts.** `AppState::with_observer_extensions(vec![...])`. An
   `ObserverExtension` (`key`, async `extend(repo, snapshot)`) runs after each forge read and
   before the snapshot is stored, four calls at a time, each bounded by 5 seconds; its value

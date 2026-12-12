@@ -229,9 +229,12 @@ impl SqliteStore {
         }
         let id = task.id.to_string();
         // The head the last `pr_paths` event of this PR recorded (`None`: never, or cleared
-        // since). An event from before stacks names no repo: it was the task's one PR's.
-        let last: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT json_extract(payload, '$.head_sha') FROM task_events
+        // since), and whether its list was listed (an event from before `listed` was not).
+        // An event from before stacks names no repo: it was the task's one PR's.
+        let last: Option<(Option<String>, bool)> = sqlx::query_as(
+            "SELECT json_extract(payload, '$.head_sha'),
+                    COALESCE(json_extract(payload, '$.listed'), 0) = 1
+               FROM task_events
               WHERE scope_id = ?1 AND task_id = ?2 AND kind = 'pr_paths'
                 AND json_extract(payload, '$.number') = ?3
                 AND COALESCE(json_extract(payload, '$.repo'), ?4) = ?4
@@ -257,7 +260,8 @@ impl SqliteStore {
         .into_iter()
         .collect();
         let next: BTreeSet<String> = w.paths.iter().cloned().collect();
-        let changed = last.flatten() != w.head_sha || current != next;
+        let (last_head, last_listed) = last.unwrap_or((None, false));
+        let changed = last_head != w.head_sha || current != next || (w.listed && !last_listed);
         if !changed {
             tx.rollback().await?;
             return Ok(Some(PrPathsRecorded {

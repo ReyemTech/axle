@@ -263,7 +263,7 @@ Neither the archive nor `axl move` carries:
 
 - pending one-time codes and device logins (create new ones);
 - generic deploy webhook secrets (rotate each hook on the new server);
-- the GitHub poller's cache and health, the outbox and the SQLite search index (rebuilt);
+- the delivery engine's GitHub cache and health, the outbox and the SQLite search index (rebuilt);
 - live session state and rate-limit readings (agents report them again within minutes);
 - configuration outside the database: the admin secret, `AXL_SECRET_KEY`, the GitHub token,
   and UI sessions and owner grants, which live in memory.

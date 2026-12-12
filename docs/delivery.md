@@ -54,7 +54,7 @@ projects may share one. The owner or creator may report a PR in any status excep
 `cancelled`. A task holds a stack of PRs: each PR reported is added to it, never replacing
 the others, until the task is merged. The stack is ordered by base branches (a PR whose base
 is another PR's head branch follows it), then by when each PR was linked; a closed, unmerged
-PR sits last. The GitHub poller follows every PR of the stack
+PR sits last. The delivery engine follows every PR of the stack
 ([PR stacks](#pr-stacks)). Where one PR stands for the task (the card's chip, the stall
 rules), it is the last open PR of the stack, else the last merged one; **Merge PR** merges
 the first open one. `task_update`'s response says where a reported PR landed
@@ -347,8 +347,13 @@ same trust as any agent on the server.
 
 ## GitHub
 
-With `AXL_GITHUB_TOKEN` set ([configuration](configuration.md)), `axl serve` polls GitHub
-for the tasks in flight: tasks with a linked GitHub PR, in a project with stages on, whose
+Running the engine that does this (credentials, webhooks, failures, retention, upgrading):
+see the operator guide, [Delivery engine](engine.md).
+
+With a GitHub credential configured (a GitHub App installation, a stored token or
+`AXL_GITHUB_TOKEN`, see [GitHub credentials](#github-credentials)), `axl serve` runs the
+delivery engine, which reads GitHub (webhooks, plus a periodic reconcile) for the tasks in
+flight: tasks with a linked GitHub PR, in a project with stages on, whose
 furthest stage is before the project's last one, in any status but `done` and `cancelled`
 (so CI shows while the task is still in review). It moves a task to **Merged** when its PR
 merges, tracks CI, reviews and mergeability, and posts review feedback into the task's
@@ -376,7 +381,7 @@ through a second token, `AXL_GITHUB_MERGE_TOKEN`, so this one can stay read-only
 #### The merge token
 
 `AXL_GITHUB_MERGE_TOKEN` is optional: a second fine-grained token for the same repositories.
-Axle uses it for every write: **Merge PR** on the task page, the poller's `@codex review`
+Axle uses it for every write: **Merge PR** on the task page, the engine's `@codex review`
 requests and review-cap note ([review rounds](#review-rounds-and-findings)), and
 retargeting stacked child PRs ([stacked pull requests](#stacked-pull-requests)). It needs
 these repository permissions:
@@ -402,7 +407,7 @@ Secret and set `github.tokenSecret.name` (and `github.mergeTokenSecret.name`) in
 credential seam (`GithubCredentials`, asked per repository and purpose), which also serves
 the GitHub App and stored tokens ([GitHub credentials](#github-credentials)): an embedder
 can pass its own read and merge providers to
-`AppState::with_github`, and the poller and **Merge PR** use them instead of the tokens
+`AppState::with_github`, and the engine and **Merge PR** use them instead of the tokens
 (see [architecture](architecture.md#extension-points)).
 
 ### GitHub credentials
@@ -523,9 +528,8 @@ commands say so.
 ### Webhooks
 
 GitHub can tell Axle when something changes instead of waiting for the next read. Webhooks
-feed the new delivery engine, which runs in shadow (`AXL_ENGINE_SHADOW`): it only reads and
-records, and the old poller above is not affected. A webhook never decides anything; it
-only queues the PRs to read again.
+feed the delivery engine. A webhook never decides anything; it only queues the PRs to read
+again.
 
 **Endpoint:** `POST <AXL_PUBLIC_URL>/v1/forge/github/webhook`, content type
 `application/json`. No token: each delivery is checked against its
@@ -597,57 +601,43 @@ body came after it. While they are healthy the engine reconciles every
 | `200` | `{"outcome":"duplicate"}`: this delivery id was applied already |
 | `202` | `{"outcome":"accepted","enqueued":N}`, `{"outcome":"ignored"}` or `{"outcome":"unbound"}` |
 
-With the engine off, deliveries are still checked and counted (`enqueued` is 0), so the
-setup can be tested before the engine is switched on.
+Without a GitHub credential the engine is off; deliveries are still checked and counted
+(`enqueued` is 0), so the setup can be tested before a credential is configured.
 
 ### What it reads
 
-Every `AXL_GITHUB_POLL_SECS` (default 90 s), per repository:
+The delivery engine runs whenever a GitHub credential is configured (a token or the App).
+It reads each repository of a project with stages on a **reconcile** (every
+`AXL_ENGINE_RECONCILE_SECS`, default 10 min, while [webhooks](#webhooks) are healthy;
+otherwise every `AXL_GITHUB_POLL_SECS`, default 90 s, at most), on a webhook, after **Recheck
+now** and after a merge from the task page:
 
-1. The 50 most recently updated PRs (state, merge, branch and title, for the fallback
-   match), and each open linked PR on its own (it carries `mergeable`). Every PR of a
-   task's stack counts as its own linked PR here and below.
-2. Then, from what step 1 wrote, for each open linked PR: the check runs and combined
-   status of its head commit, its reviews (every page; GitHub lists them oldest first), its
-   review comments, and its conversation comments (every page, oldest first), which count
-   its [review rounds](#review-rounds-and-findings). When its head commit moved since the
-   last read (and once after a server restart), also its changed files (pages of 100, up
-   to 300 files), which become the task's
-   [file reservations](mcp-tools.md#file-reservations) from the PR; they end when the PR
-   merges or closes.
-3. For a PR whose task [auto-complete](#auto-complete) could move (a `claimed` task whose
-   open PRs all have passing CI, or a `delivering` one after new review activity on that
-   PR), one GraphQL query for
-   its review state: reviews and their commits, the conversation, and whether each review
-   thread is resolved (REST does not say), with a further request per 100 threads past the
-   first 100 (up to 1,000). It needs no permission beyond **Pull requests** and counts
-   against the cycle's cap like any request. A read cut short, or a move that lost a race
-   with another change to the task, is tried again next cycle.
-4. Last, only while merged tasks wait for them, the repository's releases (or tags) and
-   deployments, with the commit and compare reads they need
-   ([Released and Deployed from GitHub](#released-and-deployed-from-github)).
+1. One GraphQL query per page of 20 open PRs (up to 5 pages a pass; a bigger repository is
+   read in turns): state, draft, branches and head, `mergeable` and the merge state, the last
+   30 commits, the CI rollup with each check, the latest review per reviewer, the review
+   threads (resolved, outdated, first comment and who else replied), the last 50
+   conversation comments and the changed files. A PR with more than 50 review threads reads
+   the rest in further pages of 50 (up to 500 threads); past that, or when a later page
+   fails, its threads count as incomplete, so it is not completed as clean.
+2. For an open PR whose head (or target branch) moved since its last read: its changed files
+   over REST (pages of 100, up to 3,000), for the patch hash that lets a rebase-only push
+   carry a review forward, and the full file list (renames name their old path too, up to
+   300 files), which becomes the task's
+   [file reservations](mcp-tools.md#file-reservations) from the PR; they end when it merges
+   or closes.
+3. Each linked PR that is not open (merged or closed) once, on its own, until its merge or
+   close is stored; and the 50 most recently updated PRs over REST (state, branch and title),
+   for the [fallback match](#fallback-match-by-short-id).
+4. Only while merged tasks wait for them, the releases (or tags) and deployments, with up to
+   10 compares a pass ([Released and Deployed from GitHub](#released-and-deployed-from-github)).
 
-Every request is conditional (`If-None-Match` with the stored ETag); a `304` changes nothing
-and does not count against GitHub's rate limit. A `304` is trusted only when the task's PR link already
-holds that result: until then the read goes out unconditionally. So a PR linked again
-after an unlink is read in full, CI is read in full for a second PR on the same commit or
-a push back to an earlier commit, and everything (the PR list, which rebuilds the
-fallback candidates, included) is read in full once after a server restart. **Recheck
-now** reads the repository unconditionally. Reviews, review comments, check runs and
-commit statuses are read page by page past 100; review comments (newest first) only back
-to the newest one already posted, and nothing is posted until every newer page is read.
-The PR list is the one read kept to its first page (the 50 most recently updated PRs):
-every linked PR is also read on its own. One cycle makes at most a tenth of GitHub's
-last reported remaining budget, never more than `AXL_GITHUB_MAX_REQUESTS_PER_CYCLE`, and
-every request counts, further review pages and CI re-reads included; a request the cap
-leaves no room for is not sent, and its work goes first next cycle. Both steps' work is
-planned together: work not yet done goes first (an open PR whose head moved since its CI
-was read, then a PR reviewed but not clean, then the rest; oldest waiting first within
-each), then the work done longest ago, one repository at a time in turn; the rest rolls to
-the next cycle, where it goes ahead of what this cycle did. So a low cap slows the source
-down but starves neither step nor any PR: a task with five PRs costs five times one PR's
-reads, spread over cycles when the cap is low. A project without stages never causes a
-request.
+What it read is stored as a snapshot per PR (`pr_snapshots`) and written to the task's PR
+rows (state, head, `mergeable`, CI, review state and rounds, findings, file reservations,
+stack parents): the task card, the task page, Needs you and `/v1` read those rows. Then the
+rules decide (see [The delivery engine](#the-delivery-engine)). Reads run four at a time per
+credential, within a fifth of GitHub's remaining budget per window; a rate limit or failure
+backs off that credential only, and a repository GitHub does not show backs off that
+repository only. A project without stages never causes a request.
 
 ### What it does
 
@@ -667,10 +657,13 @@ request.
   Merged too, with the parent's merge commit, and on through Released and Deployed like any
   other merge. A longer chain is followed to its root. A child merged into a parent's branch
   after that parent already merged is "merged into" that branch (the commits stayed there).
-  While the parent (or the open PR its chain waits on) is open and in flight, the poller
-  does not read the merged child again: the parent's own read, when it sees the merge,
-  moves the child. A child whose parent closed unmerged, is not tracked or belongs to a
-  closed task is read every cycle as before.
+  The merged child is read once, until its merge is stored; the parent's merge, when the
+  engine reads it, moves the child. When the engine has no stored parent to follow (a parent
+  PR no task links, or one merged before the engine started), or a merge queue landed the
+  child while its base still named the parent's branch, it asks GitHub whether the default
+  branch contains the child's merge commit, or which PR merged that branch into the default
+  branch after the child merged: either one moves the child to Merged
+  ([how landing is decided](engine.md#guarantees)).
 - **Stalls.** A PR closed without merging, merged into an unrelated branch (`release/1.4`),
   or merged into a stack whose parent PR was then closed unmerged, leaves the task in In PR
   with a chip "PR closed unmerged", "merged into release/1.4" or "stack closed at #12" and a
@@ -720,7 +713,7 @@ either way. A conflicting PR is never [auto-completed](#auto-complete).
 ### Auto-complete
 
 With the project setting [`delivery.auto_complete`](web-ui.md#settings) on (the default),
-the poller finishes work its agent left `claimed`:
+the engine finishes work its agent left `claimed`:
 
 - **Clean PR.** A `claimed` task is completed, exactly as `task_complete` would (into
   `delivering`, with a `done` event whose summary links its PRs, and delivery tracking going
@@ -735,8 +728,8 @@ the poller finishes work its agent left `claimed`:
   the PR is open, not a draft and not conflicting; and the PR has not stopped at the
   review cap.
   The thread gets "Auto-completed: review clean, CI green". A new push resets everything:
-  the new head needs its own CI and review. An open PR whose review state the cycle had no
-  room to read keeps the task `claimed` until a cycle reads them all.
+  the new head needs its own CI and review. An open PR the engine has no snapshot of, or
+  whose review threads were not all read, keeps the task `claimed`.
 - **Merged PR.** A `claimed` or `blocked` task whose last open PR is merged into the default
   branch is completed (into `delivering` at Merged, or `done` at the last stage), with
   "Auto-completed: PR merged", whatever the review said: the merge is the owner's decision.
@@ -748,12 +741,10 @@ the poller finishes work its agent left `claimed`:
   when the task was completed never send it back, and a merge never does.
 
 `blocked`, `planning`, `review`, `requested` and `open` tasks are never completed by a clean
-PR. Every move is a guarded write, so polling the same state twice does nothing the second
-time. Whether review threads are resolved is read with one GraphQL request per candidate PR
-(`POST /graphql`, `/api/graphql` on GitHub Enterprise; the same token and permissions),
-under the cycle's cap: each cycle for a `claimed` task with passing CI, and for a
-`delivering` one only after new review activity. A repository without reviewers turns the
-setting off; there is no "CI alone" mode.
+PR. Every move is a guarded write, so reading the same state twice does nothing the second
+time. Whether review threads are resolved comes from the engine's GraphQL read of the
+repository's open PRs. A repository without reviewers turns the setting off; there is no
+"CI alone" mode.
 
 ### Review rounds and findings
 
@@ -769,16 +760,15 @@ rules; the server counts and shows what they act on.
   count, the PR closes or merges, or the task ends. The task page's status line shows "2 of
   5 review rounds".
 - **Requests.** Codex reviews round 1 by itself when a PR opens. For each later round the
-  poller posts `@codex review` on the PR with `AXL_GITHUB_MERGE_TOKEN`, once per head, when
-  the task is `claimed`, the PR is open and not a draft, CI is not failing, the head is past
+  engine posts `@codex review` on the PR with the write credential, once per head, whatever
+  the task's status, when the PR is open and not a draft, CI is not failing, the head is past
   every commit Codex reviewed, Codex's last round had findings and every review thread is
   resolved (or outdated), no request is pending (Axle's for this head, or anyone's posted
   after Codex's last round), and the PR has fewer than `review.max_rounds` rounds. The head
   is claimed in the database before the comment goes out, so a lost race posts nothing; a
-  post GitHub refuses gives the claim back for a later cycle. After a clean round nothing
-  is requested. The state comes from the GraphQL read auto-complete uses: each cycle for a
-  project with `delivery.auto_complete`, otherwise again once the PR moved or every 10
-  minutes, for a `claimed` task with passing CI once Codex reviewed a commit of the PR.
+  post GitHub refuses gives the claim back for a later pass. After a clean round nothing
+  is requested. A request Codex has not answered after 30 minutes lapses, and the engine
+  asks again and says why. The state comes from the engine's snapshot of the PR.
 - **Rebase-only pushes.** Each head's changed files (already read for
   [file reservations](mcp-tools.md#file-reservations)) are hashed with their hunk headers left out. A head
   whose hash equals the last reviewed head's carries that review forward: nothing is
@@ -789,7 +779,7 @@ rules; the server counts and shows what they act on.
   gets a high-importance note "Review round needed on PR #12" and a wake asking it to
   comment `@codex review` itself (once per head), and **Needs you** shows "Review round
   needed" until Codex reviews the head. The Projects page says so under each project that
-  uses GitHub ("Review rounds not requested"). The poller writes only with the merge
+  uses GitHub ("Review rounds not requested"). The engine writes only with the merge
   token, never with `AXL_GITHUB_TOKEN`, so a read-only `AXL_GITHUB_TOKEN` is enough.
 - **The cap.** When a round would be due at `review.max_rounds` rounds, Axle stops and
   never auto-completes the task (with or without a write token): the owner decides. With
@@ -798,14 +788,9 @@ rules; the server counts and shows what they act on.
 - **Findings.** A review comment that starts a thread and carries Codex's severity badge
   (`![P1 Badge](…)`, P0 to P3) is a finding, kept with its severity, title, file and line.
   It stays open until someone other than its author replies in its thread (answered) or
-  GitHub no longer places it on a line of the diff (outdated). GitHub's REST API does not say
-  whether a thread is resolved, so a reply stands in for that (replies are new comments, so
-  the review comment read sees them). The review comment list is read only back to what was
-  already posted, so each open finding is also read again on its own
-  (`GET /pulls/comments/{id}`, up to five per PR each cycle, taking turns so each comes up
-  within a few cycles, within the request cap): outdated when that copy has no line, outdated too when it
-  answers `404` (deleted) while the repository otherwise answers. A finding is settled only
-  from its own fresh copy or a reply, never because a partial list leaves it out. The task
+  GitHub no longer places it on a line of the diff (outdated). A finding whose thread is gone
+  from a complete read of the PR's threads (the comment was deleted) is outdated too; one
+  missing from a partial read is never settled for that. The task
   page lists the open findings as **Blocking**
   (at or above `review.blocking_severity`; P0 always blocks) and **Not blocking**.
 - The server creates no subtasks for findings below the cutoff: filing them as follow-up
@@ -818,7 +803,7 @@ With the [`delivery.allow_ui_merge`](web-ui.md#settings) setting on for a projec
 task page of an open task with an open GitHub PR shows **Merge PR**. It uses the merge token
 ([permissions](#the-merge-token)).
 
-A new request requires the PR to be ready based on what the poller last read. It requires CI
+A new request requires the PR to be ready based on what the engine last read. It requires CI
 `passing`, GitHub's mergeable state `clean` (so not a draft, no conflicts, branch rules met,
 not behind), and no open [finding](#review-rounds-and-findings) on that PR at or above
 `review.blocking_severity`. A PR marked `blocked` can still be submitted when CI passes and
@@ -847,13 +832,13 @@ failed when the PR is neither merged nor queued. If a required reconciliation re
 GitHub returns an unrecognized PR state, Axle keeps the UUID so a later click can check again
 without submitting another merge request.
 On a merge the task history records `merged_from_ui` and the thread gets a note. Axle
-refreshes the merged PR immediately, with the poller as a fallback if that refresh fails.
+refreshes the merged PR immediately, with the engine's next read as a fallback if that refresh fails.
 An enqueue records `queued_from_ui` and a failed result records `merge_failed_from_ui`.
 The page also reports refusals.
 
 | GitHub answers | What the page says |
 |---|---|
-| head moved (before sending, or GitHub reports a head mismatch) | Wait for the poller to read the new commit, then try again. |
+| head moved (before sending, or GitHub reports a head mismatch) | Wait for the engine to read the new commit, then try again. |
 | an async response is missing its request UUID | Axle could not read GitHub's response. Try again shortly. |
 | `400` (not mergeable), `405`, or `422` | Open the PR on GitHub to see what it needs. |
 | `403` | Give the merge token the permissions in [the merge token](#the-merge-token): **Contents** read and write, and **Workflows** read and write if the PR changes workflow files. |
@@ -904,132 +889,90 @@ PR's own findings hold it.
 
 ### Health
 
-When GitHub fails, the poller pauses instead of retrying hard, and a warn banner under the
+When GitHub fails, the engine backs off instead of retrying hard, and a warn banner under the
 top bar says why:
 
 | Failure | What happens | Banner |
 |---|---|---|
-| No token | The source is off | GitHub token missing — delivery stages are paused. |
-| `401` (the env token) | Polling stops; retried every 15 minutes | GitHub token rejected since 10:02 — … |
-| Rate limit (`403`/`429` with remaining 0, or `retry-after`) | Paused until the reset | GitHub rate limited until 10:40 — … |
-| Secondary rate limit, `5xx`, unreachable | Back off 1, 2, 4, 8, then every 15 minutes | GitHub rate limited / unreachable since 10:02 — … |
-| `404` for one repository | That repository is skipped for 15 minutes | GitHub: no access to acme/web-app — its delivery stages are paused. |
-| An App installation or stored token fails (suspended, rejected, cannot mint or open) | Only the repositories that credential serves are skipped for 15 minutes; the others keep polling | The project shows `GitHub token rejected`; the log names the credential once |
+| No credential | The engine is off | GitHub token missing — delivery stages are paused. |
+| `401`, or a credential that cannot be used | That credential waits; retried with backoff | GitHub token rejected since 10:02 — … |
+| Rate limit, secondary limit, or the engine's own budget share | That credential waits until GitHub's reset | GitHub rate limited until 10:40 — … |
+| `5xx`, unreachable | Backoff, doubling | GitHub unreachable since 10:02 — … |
+| `404` or a missing permission for one repository | That repository waits; the others go on | GitHub: no access to acme/web-app — its delivery stages are paused. |
+| An App installation or stored token fails (suspended, rejected, cannot mint or open) | Only the repositories that credential serves wait; the others go on | The project shows `GitHub token rejected`; the log names the credential once |
 
-The banner clears on the next good poll. Nothing is lost while paused: the next good poll
+The banner clears on the next good read. Nothing is lost while paused: the next good read
 reads the current state. Cards of affected projects show `stalled · GitHub token rejected`
 (or the failure in the same words), and the Projects page's Delivery panel has a health line
 ("GitHub: ok, checked 40s ago") and the token's expiry, if GitHub reports one (highlighted
-within 7 days). **Recheck now** on the task page asks the poller to read the task's
+within 7 days). **Recheck now** on the task page asks the engine to read the task's
 repository at once.
 
-### Shadow decisions (delivery engine)
+### The delivery engine
 
-With `AXL_ENGINE_SHADOW=true` the new delivery engine runs beside the poller above and only
-records what it would do. After each read it runs its rules for every in-flight PR it has a
-snapshot of, whatever the task's status, and for 30 minutes more for a task that just left
-the poller's list (done, or at its last stage), so a quick poller action is still compared:
+How to turn it on, its guarantees and how to operate it: [Delivery engine](engine.md).
 
-| Rule | Acts when | Would do |
+The engine is the one system that tracks delivery. After each read it runs its rules for
+every in-flight PR it has a snapshot of, whatever the task's status, and for 30 minutes more
+for a task that just left the in-flight set (done, or at its last stage):
+
+| Rule | Acts when | Does |
 |---|---|---|
-| `ci_note` | CI is failing on the head | note the failing checks in the task's thread and wake the owner |
-| `findings_note` | review threads not opened by the PR's author are unresolved, or someone asked for changes | note the open feedback and wake the owner |
-| `review_round` | Codex's last round had findings, every thread is settled, the head is not reviewed and no request is pending (a request lapses after 30 minutes) | comment `@codex review` (with a write credential), or tell the owner to (without one); at `review.max_rounds`, the cap note |
-| `stack_retarget` | the PR's stacked parent merged (a chain of merged parents is followed to the first branch still open) | retarget the PR (with `delivery.retarget_stacked` and a write credential), or tell the owner the `gh pr edit` command |
-| `conflict_note` | the PR conflicts with its base while the task is `claimed` or `delivering` (once per head) | note it and wake the owner; a PR on an open stacked parent is told to restack |
-| `auto_complete` | `delivery.auto_complete`: every open PR of a `claimed` task is clean; or the stack merged into the default branch while the task is `claimed` or `blocked`; or new unresolved threads appear on a `delivering` task before Merged | complete the task, or send it back to `claimed` |
-| `stage_merged` | the PR merged into the default branch (or through merged stacked parents) and no PR of the stack is open | record Merged |
-| `release_stage` | a GitHub release (or tag, per the release source) that is not a draft or prerelease and matches the tag pattern contains the merge commit | record Released with that version |
-| `deploy_stage` | a successful GitHub deployment to the required environment contains the merge commit | record Deployed |
+| `ci_note` | CI is failing on the head | notes the failing checks in the task's thread and wakes the owner |
+| `findings_note` | review threads not opened by the PR's author are unresolved, or someone asked for changes | notes the open feedback and wakes the owner (the owner's own replies change nothing, so they post no note) |
+| `review_round` | Codex's last round had findings, every thread is settled, the head is not reviewed and no request is pending (a request lapses after 30 minutes) | comments `@codex review` (with a write credential), or tells the owner to (without one); at `review.max_rounds`, the cap note |
+| `stack_retarget` | the PR's stacked parent merged (a chain of merged parents is followed to the first branch still open) | retargets the PR (with `delivery.retarget_stacked` and a write credential), or tells the owner the `gh pr edit` command, with restack guidance from the chain's merge methods |
+| `conflict_note` | the PR conflicts with its base while the task is `claimed` or `delivering` (once per head) | notes it and wakes the owner; a PR on an open stacked parent is told to restack |
+| `auto_complete` | `delivery.auto_complete`: every open PR of a `claimed` task is clean; or the stack merged into the default branch while the task is `claimed` or `blocked`; or new unresolved threads appear on a `delivering` task before Merged | completes the task, or sends it back to `claimed` |
+| `stage_merged` | the PR merged into the default branch (or through merged stacked parents) and no PR of the stack is open | records Merged |
+| `release_stage` | a GitHub release (or tag, per the release source) that is not a draft or prerelease and matches the tag pattern contains the merge commit | records Released with that version (a released task that waits for Deployed is recorded in later versions that contain it too) |
+| `deploy_stage` | a successful GitHub deployment to the required environment contains the merge commit (another environment: its exact commit) | records Deployed (another environment: an `environment_deployed` note) |
 
 For `release_stage` and `deploy_stage` the engine reads, per repository and pass, one release
 (or tag) list, one deployment list (and up to 5 deployment statuses) and at most 10 compares,
 and keeps what it learned on the merged PR's snapshot. Releases and deployments fail
 separately: when one cannot be read (a token without the Deployments permission, a limit),
 the other is still kept and used, and that rule skips with "deployments unreadable:
-missing_permission" (or the class that failed) until a read works. A rule whose condition holds but whose
-effect is already there (the PR already targets the base, the task is already done or at the
-stage) records a skip that says so ("already …"), and that counts as a match for the poller's
-action; when its condition does not hold it skips with the reason, so a poller action the
-engine would not have taken shows as **old only**. Not compared yet: the restack note after a
-parent is rewritten.
+missing_permission" (or the class that failed) until a read works.
+
+Besides the rules, each read writes what GitHub says to the task's rows, and two notes come
+from what changed between reads: the **restack note** when a stacked parent was force-pushed
+(its new head does not contain the old one), and **"PR #N now targets X"** when GitHub
+retargeted a stacked PR itself after its parent merged.
 
 Every rule records a decision on every run, an action or a skip with its reason, in
-`engine_actions` (one row per PR, head, rule, task and decision; a repeat only counts). Unless a
-rule is on the engine (see the cutover below) nothing is sent: shadow actions show as "not
-sent (shadow)". The engine then compares each decision with
-what the poller did (its notes in the task's thread, the task's conflict, completion and
-reopen events and its stages, and the review marks it keeps) and stores
-the result in `engine_shadow_diffs` as **match**, **both acted, differently** (both acted, with
-different actions), **engine only** or **old only**, with both sides' reasons and actions; a
-one-sided result waits 15 minutes for the other side first. A task can be completed and then
-reopened on one head, so `auto_complete` compares the two apart: the completion with the
-poller's completion, and the reopen (shown as **Auto-complete (reopen)**, rule
-`auto_complete:reopen`, listed under the `auto_complete` filter) with the poller's `reopened`
-event after that completion; the reopen row appears only once either side reopened. Both are kept
-for `AXL_ENGINE_LOG_RETENTION_DAYS`. See them on the **Engine** page (`/ui/engine`) and, per PR,
-under "What Axle did and why" on the task page.
+`engine_actions` (one row per PR, head, rule, task and decision; a repeat only counts). Each action
+is claimed in a send ledger (`engine_sends`) before it is sent and marked sent, skipped or
+failed after, so a retry or a restart never sends it twice; a failure is retried after 1, 2, 4
+… minutes (at most an hour) and given up after 6 attempts, with its error class (a credential
+error keeps its own name, such as `installation_suspended` or `no_write_credential`) on the
+Engine page. Writes use the repository's write credential (the GitHub App, a stored merge
+token or `AXL_GITHUB_MERGE_TOKEN`). See the decisions on the **Engine** page (`/ui/engine`)
+and, per PR, under "What Axle did and why" on the task page.
 
-### Cutover from the poller to the engine
+**An embedder's rules** (`AppState::with_engine_rules`) are recorded only, as **engine only**
+rows on the **Shadow** tab, until `delivery.engine_rules` sets them to `engine` (Settings,
+per project or in your defaults: `acme.ping=engine`). Built-in rules always run on the engine;
+an entry for one is ignored (the Engine page says so).
 
-Each rule moves from the poller to the engine on its own, with the `delivery.engine_rules`
-setting (Settings, per project or in your defaults). Exactly one system acts per rule: one
-lookup decides, for each project and rule, whether the poller or the engine owns it, and both
-ask it.
+**Open PRs only:** review requests, the review-cap comment, retargets and the CI, findings,
+conflict and review-wanted notes are about an open PR. The engine never decides one for a
+merged or closed PR, and just before sending one it reads the PR's newest snapshot and Axle's
+PR row again: if either shows the PR merged or closed, it records a skip ("not sent: the PR
+is merged now") and sends nothing. Completing the task on merge and the Merged, Released and
+Deployed stages still act on a merged PR.
 
-| Owner | The poller | The engine |
-|---|---|---|
-| `poller` (every built-in rule by default) | acts as before | records what it would do |
-| `shadow` | acts (a built-in rule in shadow stays on the poller) | records only; the default for an embedder's rule, which the poller does not have |
-| `engine` | skips that rule's action, keeps observing | acts for real |
-
-- **What the poller keeps doing** for a rule on the engine: it still reads the PR and records
-  CI state, review cursors and findings, conflict episodes, review marks and patch hashes;
-  only the note, wake, comment, retarget, completion or stage move is skipped. So handing a
-  rule back to the poller picks up from those records and never repeats the engine's work.
-- **What the engine does** for a rule on the engine: the same effect as the poller (the same
-  review-request and cap comments, completions, reopen and stage moves, and notes under the
-  poller's subjects), with the repository's write credential (the GitHub App, a stored merge
-  token or `AXL_GITHUB_MERGE_TOKEN`). Each action is claimed in a send ledger
-  (`engine_sends`) before it is sent and marked sent, skipped or failed after, so a retry or a
-  restart never sends it twice; a failure is retried after 1, 2, 4 … minutes (at most an hour)
-  and given up after 6 attempts, with its error class (a credential error keeps its own name,
-  such as `installation_suspended` or `no_write_credential`) on the Engine page.
-- **Open PRs only:** review requests, the review-cap comment, retargets and the CI, findings,
-  conflict and review-wanted notes are about an open PR. The engine never decides one for a
-  merged or closed PR, and just before sending one it reads the PR's newest snapshot and
-  Axle's PR row again: if either shows the PR merged or closed, it records a skip ("not
-  sent: the PR is merged now") and sends nothing. Completing the task on merge and the
-  Merged, Released and Deployed stages still act on a merged PR.
-- **The switch:** after a rule moves to the engine, the engine only records it for two poller
-  intervals (at least 2 minutes) while a poller cycle that read the old setting may still be
-  acting. Then, before its first action on each PR, it backfills what the poller already did
-  (its review marks, and every note, request, completion or stage the poller made for the
-  same decision), so it never asks for a review or posts a note again. It also backfills once
-  at start.
-- **The engine must run** (`AXL_ENGINE_SHADOW=true` with a GitHub credential). Without it every
-  built-in rule stays on the poller, whatever the setting says.
-- **Kill switch:** `AXL_ENGINE_RULES_FORCE_POLLER=1` and a restart put every rule back on the
-  poller at once ([configuration](configuration.md)).
-- Not moved by a rule: the restack note after a stacked parent is force-pushed stays with the
-  poller.
-
-**Runbook.** Flip one rule, watch, then flip the next, lowest risk first:
-
-1. Run the engine in shadow (`AXL_ENGINE_SHADOW=true`) and let the **Shadow** tab
-   (`/ui/engine/shadow`) collect a day or more of comparisons. Explain or fix every **old
-   only** row for the rule you are about to move.
-2. Set the rule to `engine`, in one project first (Settings, the project's tab,
-   **Delivery engine rules**: `ci_note=engine`). The Engine page's **Rule owners** shows it as
-   **engine**.
-3. Watch the **Activity** tab filtered by that rule: after the switch wait its rows read
-   **done** (or "already done by the old poller" for what the poller had sent), not
-   **failed**. Check a task thread or PR for the note or comment.
-4. Leave it a day, then the same rule in your defaults, then the next rule. The suggested
-   order: `ci_note` and `findings_note`; `review_round`; `stack_retarget`; `conflict_note`;
-   `auto_complete`; `stage_merged`; `release_stage` and `deploy_stage`.
-5. If anything goes wrong, set the rule back to `poller` (it takes effect on the next cycle),
-   or set `AXL_ENGINE_RULES_FORCE_POLLER=1` and restart to move every rule back at once.
+**Upgrading from a server with the old GitHub poller (before 0.2.0).** Merge the release only
+after the deployed 0.1.16 server's **Shadow** tab shows no unexplained difference for any
+rule. At its first start the new server backfills what the old poller did (its review marks,
+and every note, request, completion or stage it made for the same decision), so it never asks
+for a review or posts a note again. `AXL_ENGINE_SHADOW`, `AXL_ENGINE_RULES_FORCE_POLLER` and
+`AXL_GITHUB_MAX_REQUESTS_PER_CYCLE` are no longer read (set, startup names them in a warning);
+the `axl_github_cycle_*` metrics are gone and the `github_poller` tick loop is now
+`delivery_engine`. The one thing the old poller recorded that the engine does not is the
+"skipped wake" log entry for an owner's own review replies (neither ever posted a note or woke
+anyone for them). An embedder that drove `Poller::cycle_once(cap)` per scope calls
+`Engine::tick_once` instead.
 
 ## Stacked pull requests
 
@@ -1052,88 +995,63 @@ with `gh stack rebase` or `git rebase --onto`.
 
 ## Released and Deployed from GitHub
 
-For a `github.com` project with stages that reach Released or Deployed, the poller reads
+For a `github.com` project with stages that reach Released or Deployed, the engine reads
 GitHub's releases, tags and deployments, but only while a merged task waits for that stage
 (releases also while a released task waits for Deployed, so a newer release records it in its
-version): a repository with nothing waiting costs no request for them. It needs the **Contents** and
-**Deployments** read permissions ([the token](#the-token)) and GitHub PR polling on for the
-project (the merge commit comes from it).
+version): a repository with nothing waiting costs no request for them. It needs the
+**Contents** and **Deployments** read permissions ([the token](#the-token)) and GitHub PR
+reads on for the project (the merge commit comes from them). A stacked PR that followed its
+parent into the default branch is matched by the commit its task's Merged stage recorded (the
+parent's squash or rebase commit), not by its own merge into the parent's branch.
 
 ### Releases or tags
 
-- **GitHub releases** (the default): the 20 newest releases. Drafts and prereleases never
-  count; a draft counts once it is published.
-- **GitHub tags**: the 50 tags GitHub lists, for repositories that tag without making
-  releases. A tag carries no date, so the first time a tag is seen its commit is read once to
-  date it.
+- **GitHub releases** (the default): the newest releases. Drafts and prereleases never count;
+  a draft counts once it is published.
+- **GitHub tags**: the tags GitHub lists, for repositories that tag without making releases.
 - **Tag prefix**: with `v*`, only tags starting with `v` count; with `web-v*`, only `web-v…`.
   The `*` may only come last, and a prefix without `*` matches that one tag. Use it in a
   **monorepo** where several projects share one repository: give `web` the prefix `web-v*`
   and `api` the prefix `api-v*`, and a `web-v2.0.0` release never moves an `api` task.
-- Only releases published (or tags committed) after the oldest waiting task merged count, so
-  turning the source on does not replay the repository's history. Each counts once: its
-  delivery id (`github:release:<id>`, `github:tag:<name>`) goes into the signal log. The
-  poller also checks already recorded GitHub releases in the current list for waiting merges
-  it has yet to verify, including merges Axle discovered late. A task whose version was
-  recorded before its stage advanced can finish the transition on a later poll.
+- Only releases published after the task merged count, so turning the source on does not
+  replay the repository's history.
 
-A release moves each waiting task whose merge commit it **contains**, records the version
-with those tasks (a later deploy of that version moves them), and logs a `released` signal
-with source `github`. A task the release does not contain stays at Merged for the next one.
-Tasks already at Released that still wait for Deployed are checked against each new release
-too, and the version records those it contains (they do not move), whatever released them
-first (an older release, a generic report) and whatever was released in between (a hotfix
-from an older line). So a deploy report that names only the newest version moves every task
-that version contains.
+The oldest eligible release that **contains** a task's merge commit moves it to Released:
+the engine applies it as a `released` signal with source `github` and delivery id
+`github:<release id>:<task short id>`, which records the version with the task (a later deploy
+of that version moves it) and logs the signal once per task. A task the release does not
+contain stays at Merged for the next one. A task already at Released that still waits for
+Deployed is recorded in every later eligible release that contains it (it does not move),
+whatever released it first (an older release, a generic report) and whatever was released in
+between (a hotfix from an older line). So a deploy report that names only the newest version
+moves every task that version contains.
 
 ### What "contains" means
 
 A release contains a merge commit when GitHub's compare of the two
 (`compare/{merge}...{release}`) says `ahead` or `identical`; `behind` or `diverged` (a
-hotfix release cut from an old tag, say) do not. To save requests, a new release is first
-compared with the project's previous release (with a prefix, its previous `web-v*` one):
-every merge commit in that list is contained, and a task merged after the previous release
-but absent from the list is not. When the list is cut off (more than 250 commits), the new
-release does not descend from the previous one, there is no previous release, or a task
-merged before the previous one, that task gets a compare of its own.
+hotfix release cut from an old tag, say) do not. An answer is kept on the merged PR's
+snapshot and reused while its merge commit stays the same.
 
 ### Deployments
 
-**GitHub deployments** reads the 30 newest deployments and, for each one created after the
-oldest waiting task merged, its latest status. It counts once that status is `success`;
-`queued`, `pending` and `in_progress` are read again next cycle and write nothing, and
-`failure`, `error` and `inactive` never count. A counted deployment is never read again, so
-a later failure moves nothing back.
+**GitHub deployments** reads the newest deployments with their latest status. One counts once
+that status is `success`; `queued`, `pending` and `in_progress` write nothing, and `failure`,
+`error` and `inactive` never count.
 
-- To the project's **required environment** (default `production`, any letter case), each
-  waiting task whose merge commit the deployed commit contains (same test as releases) moves
-  to **Deployed**, with the tasks of a stored version the deployment's `ref` names (no
-  compare needed). A task not yet released gets Released as implied. At the last stage the
-  task is done.
-- To another environment, the deployment is logged and noted on the tasks its version or
-  exact commit names (`deployed staging` on the card); nothing moves, and no compare is
-  spent on it.
-- The deploy link on the card is the status's environment URL, else its log URL, else its
-  target URL.
+- To the project's **required environment** (default `production`, any letter case), a
+  deployment created after the task merged whose commit contains the merge commit (same test
+  as releases) moves the task to **Deployed**. A task not yet released gets Released as
+  implied. At the last stage the task is done.
+- To another environment, a deployment of the task's exact merge commit is noted on the task
+  (`deployed staging` on the card); nothing moves, and no compare is spent on it.
 
 ### Rate-limit cost
 
-These reads come out of the same per-cycle cap as PR reads and take turns with them. Per
-repository and cycle, while something waits: one list read per source (a `304` when nothing
-changed, which GitHub does not count), plus, for a new release, one read of its tag's commit
-and one compare against the previous release (one per waiting task when that cannot decide),
-plus one per task at Released still waiting for Deployed that the list does not settle,
-and for a new deployment one status read per cycle until it settles and one compare per
-waiting task. Compares are never conditional. A release or deployment whose compares the cap
-cuts short moves the tasks it could check, and the rest are checked against it next cycle,
-each with its own compare (the compare against the previous release is not repeated). A list
-is read in full again whenever the set of projects reading it, or their sources or prefixes,
-changes. A release list is also read in full when a task starts waiting or its merge commit
-or date changes. The poller reuses negative compare results for unchanged merges during the
-same server run. A release whose compares are cut short stays in hand until it is finished, even
-if newer releases push it off the 20-entry list (until a server restart). A
-`404` on any of these reads skips only that read; it never marks the repository as
-inaccessible.
+Per repository and pass, while something waits: one release (or tag) list, one deployment
+list, and at most 10 compares, oldest candidate first, skipping those already answered. A
+read that fails (a missing **Contents** permission, a limit) is logged and never holds back
+the PR reads.
 
 ## History
 

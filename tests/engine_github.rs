@@ -8,7 +8,7 @@ mod common;
 use std::sync::Arc;
 
 use axle::clock::TestClock;
-use axle::delivery::engine::forge::{KnownHead, KnownHeads};
+use axle::delivery::engine::forge::{KnownHead, KnownHeads, ListedFiles};
 use axle::delivery::engine::github::{GithubForge, GithubForgeOptions};
 use axle::delivery::engine::model::{CrState, ForgeKind, ForgeRepo, MergeMethod};
 use axle::delivery::engine::{Forge, ObserveError};
@@ -493,6 +493,10 @@ fn script_rotation(stub: &GithubStub) -> KnownHeads {
                     target_branch: Some("main".into()),
                     patch_hash: Some("p".into()),
                     patch_failed_at: None,
+                    files: Some(ListedFiles {
+                        files: vec![],
+                        complete: true,
+                    }),
                 },
             )
         })
@@ -675,6 +679,7 @@ async fn cold_repo_completes_across_budget_windows() {
                     target_branch: Some(s.change.target_branch.clone()),
                     patch_hash: s.change.patch_hash.clone(),
                     patch_failed_at: None,
+                    files: listed(s),
                 },
             );
         }
@@ -729,6 +734,10 @@ async fn patch_hash_only_when_head_moved() {
             target_branch: Some("main".into()),
             patch_hash: Some("h".into()),
             patch_failed_at: None,
+            files: Some(ListedFiles {
+                files: vec![],
+                complete: true,
+            }),
         },
     );
     let obs = f.observe_repo(&repo, &known).await.unwrap();
@@ -859,6 +868,7 @@ async fn observe_merged_pr() {
         target_branch: Some("main".into()),
         patch_hash: Some("h".into()),
         patch_failed_at: None,
+        files: None,
     };
     let s = f
         .observe_one(&forge_repo(&stub), 7, Some(&known))
@@ -891,6 +901,7 @@ async fn closed_pr_carries_hash_only_for_the_recorded_head() {
         target_branch: Some("main".into()),
         patch_hash: Some("h".into()),
         patch_failed_at: None,
+        files: None,
     };
     let moved = f
         .observe_one(&forge_repo(&stub), 7, Some(&known("aaa")))
@@ -926,6 +937,7 @@ async fn retargeted_pr_rereads_its_files() {
                 target_branch: Some("main".into()),
                 patch_hash: Some("h".into()),
                 patch_failed_at: None,
+                files: None,
             },
         );
         k
@@ -966,6 +978,14 @@ async fn retargeted_pr_rereads_its_files() {
 }
 
 /// The engine's known head for `s`, as the observer reads it back from storage.
+/// The file list `s` carries forward, as the observer reads it back from storage.
+fn listed(s: &axle::delivery::engine::model::PrSnapshot) -> Option<ListedFiles> {
+    s.change.files_listed.then(|| ListedFiles {
+        files: s.change.files.clone(),
+        complete: s.change.files_complete,
+    })
+}
+
 fn known_from(s: &axle::delivery::engine::model::PrSnapshot) -> KnownHeads {
     let mut k = KnownHeads::new();
     k.insert(
@@ -975,6 +995,7 @@ fn known_from(s: &axle::delivery::engine::model::PrSnapshot) -> KnownHeads {
             target_branch: Some(s.change.target_branch.clone()),
             patch_hash: s.change.patch_hash.clone(),
             patch_failed_at: s.change.patch_failed_at,
+            files: listed(s),
         },
     );
     k
@@ -1065,6 +1086,8 @@ async fn hash_unknown_by_nature_is_carried_without_a_reread() {
         &files_path(7, 1),
         vec![StubResponse::ok(json!([file("bin", None)]))],
     );
+    // The files are carried, so they are checked against the head even with no hash.
+    pr_head(&stub, 7, "aaa");
     let clock = Arc::new(TestClock::new(T0));
     let f = GithubForge::new(
         stub.url.clone(),
@@ -1625,4 +1648,372 @@ async fn deployment_cursors_are_kept_per_environment() {
     let s2 = f.deployments(&r, Some("staging")).await.unwrap().unwrap();
     assert_eq!(state(&p2, "deployment:1"), Some(DeployState::Success));
     assert_eq!(state(&s2, "deployment:11"), Some(DeployState::Success));
+}
+
+#[tokio::test]
+async fn token_expiry_follows_the_latest_answer() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![
+            StubResponse::ok(json!({ "data": { "x": 1 } })).header(
+                "github-authentication-token-expiration",
+                "2026-12-31 00:00:00 UTC",
+            ),
+            // The token was replaced by one that does not expire.
+            StubResponse::ok(json!({ "data": { "x": 1 } })),
+        ],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    query(&f, "web").await.unwrap();
+    assert_eq!(
+        f.transport().token_expires(),
+        Some(datetime!(2026-12-31 0:00 UTC))
+    );
+    query(&f, "web").await.unwrap();
+    assert_eq!(f.transport().token_expires(), None);
+}
+
+/// A PR touching more files than `MAX_PR_FILES` keeps the leading files naming at most
+/// `MAX_PR_FILES` paths, marked incomplete, as the removed poller reserved them; not the
+/// query's first page. A rename's two paths are kept together, and an unchanged head
+/// carries the cut list without reading it again.
+#[tokio::test]
+async fn oversized_pr_keeps_the_capped_file_list() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    for p in 1..=4u32 {
+        let mut names: Vec<Value> = (0..if p < 4 { 100 } else { 50 })
+            .map(|i| file(&format!("f{p}_{i}"), Some("+x")))
+            .collect();
+        if p == 3 {
+            // The 300th file is a rename: its two paths do not fit in the one slot left.
+            names[99]["status"] = json!("renamed");
+            names[99]["previous_filename"] = json!("old/f3_99");
+        }
+        let mut res = StubResponse::ok(json!(names));
+        if p < 4 {
+            res = res.header(
+                "link",
+                &format!(
+                    "<http://x/repos/acme/web/pulls/7/files?per_page=100&page={}>; rel=\"next\"",
+                    p + 1
+                ),
+            );
+        }
+        stub.get(&files_path(7, p), vec![res]);
+    }
+    pr_head(&stub, 7, "aaa");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f
+        .observe_repo(&forge_repo(&stub), &KnownHeads::new())
+        .await
+        .unwrap();
+    let s = obs.snapshots[0].clone();
+    let c = &s.change;
+    assert_eq!(c.files.len(), axle::store::MAX_PR_FILES - 1);
+    assert_eq!(c.files[0].path, "f1_0");
+    assert_eq!(c.files[298].path, "f3_98", "the rename's pair is not split");
+    assert!(!c.files_complete, "the cut list is marked incomplete");
+    assert!(c.files_listed);
+    let (names, truncated) = axle::delivery::engine::project::files_of(&s);
+    assert_eq!(names.len(), axle::store::MAX_PR_FILES - 1);
+    assert!(truncated);
+
+    // The same head again: the cut list is carried, not read again.
+    stub.clear();
+    let again = f
+        .observe_repo(&forge_repo(&stub), &known_from(&s))
+        .await
+        .unwrap();
+    assert_eq!(
+        file_gets(&stub),
+        0,
+        "an unchanged oversized PR reads no files"
+    );
+    assert_eq!(again.snapshots[0].change.files, s.change.files);
+    assert!(!again.snapshots[0].change.files_complete);
+
+    // Projection never splits a rename at the cap either.
+    let mut full = s.clone();
+    full.change
+        .files
+        .push(axle::delivery::engine::model::ChangedFile {
+            path: "new.rs".into(),
+            additions: 0,
+            deletions: 0,
+            change: "renamed".into(),
+            previous_path: Some("old.rs".into()),
+        });
+    full.change.files_complete = true;
+    let (names, truncated) = axle::delivery::engine::project::files_of(&full);
+    assert_eq!(names.len(), axle::store::MAX_PR_FILES - 1);
+    assert!(!names.contains(&"new.rs".to_string()));
+    assert!(truncated);
+}
+
+/// An open PR observed again at the same head and target carries the file list it read
+/// (renames with their old path) instead of falling back to the query's first page, and a
+/// list read for another head is never carried.
+#[tokio::test]
+async fn listed_files_are_carried_for_the_same_head_only() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    let mut renamed = file("src/new.rs", Some("+x"));
+    renamed["status"] = json!("renamed");
+    renamed["previous_filename"] = json!("src/old.rs");
+    stub.get(&files_path(7, 1), vec![StubResponse::ok(json!([renamed]))]);
+    pr_head(&stub, 7, "aaa");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let repo = forge_repo(&stub);
+    let first = f.observe_repo(&repo, &KnownHeads::new()).await.unwrap();
+    let s = first.snapshots[0].clone();
+    assert!(s.change.files_listed);
+    assert_eq!(
+        s.change.files[0].previous_path.as_deref(),
+        Some("src/old.rs")
+    );
+
+    stub.clear();
+    let second = f.observe_repo(&repo, &known_from(&s)).await.unwrap();
+    assert_eq!(file_gets(&stub), 0, "the same head reads no files");
+    let c = &second.snapshots[0].change;
+    assert!(c.files_listed);
+    assert_eq!(c.files, s.change.files);
+    assert!(c.files_complete);
+    let (names, _) = axle::delivery::engine::project::files_of(&second.snapshots[0]);
+    assert_eq!(names, vec!["src/new.rs", "src/old.rs"]);
+
+    // A new head reads its own files; the old head's list is not carried.
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "bbb")], false)],
+    );
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([file("src/other.rs", Some("+y"))]))],
+    );
+    pr_head(&stub, 7, "bbb");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let third = f
+        .observe_repo(&forge_repo(&stub), &known_from(&s))
+        .await
+        .unwrap();
+    assert_eq!(file_gets(&stub), 1);
+    let paths: Vec<&str> = third.snapshots[0]
+        .change
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["src/other.rs"]);
+}
+
+/// Renames name two paths each: 151 of them pass `MAX_PR_FILES` paths, so the list keeps
+/// 150 and is marked incomplete.
+#[tokio::test]
+async fn rename_heavy_pr_is_cut_by_paths() {
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    let renames: Vec<Value> = (0..151)
+        .map(|i| {
+            let mut f = file(&format!("new{i}"), Some("+x"));
+            f["status"] = json!("renamed");
+            f["previous_filename"] = json!(format!("old{i}"));
+            f
+        })
+        .collect();
+    stub.get(&files_path(7, 1), vec![StubResponse::ok(json!(renames))]);
+    pr_head(&stub, 7, "aaa");
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let obs = f
+        .observe_repo(&forge_repo(&stub), &KnownHeads::new())
+        .await
+        .unwrap();
+    let c = &obs.snapshots[0].change;
+    assert_eq!(c.files.len(), 150);
+    assert!(!c.files_complete);
+    let (names, truncated) = axle::delivery::engine::project::files_of(&obs.snapshots[0]);
+    assert_eq!(names.len(), axle::store::MAX_PR_FILES);
+    assert!(truncated);
+}
+
+#[tokio::test]
+async fn landing_reads_compare_with_the_default_branch_and_merged_prs_from_a_branch() {
+    let stub = GithubStub::start().await;
+    // Production case signudoc#16: its merge commit is in main through #17's merge.
+    stub.on(
+        "GET",
+        "/repos/acme/web/compare/m16...main?per_page=1",
+        vec![StubResponse::ok(json!({ "status": "ahead" }))],
+    );
+    stub.on(
+        "GET",
+        "/repos/acme/web/pulls?state=closed&head=acme%3Apr%2Fartifacthub-fork&base=main&per_page=100&page=1",
+        vec![StubResponse::ok(json!([
+            { "number": 17, "merged_at": "2026-12-08T13:50:37Z", "merge_commit_sha": "m17" },
+            // Closed without merging: not a landing.
+            { "number": 12, "merged_at": null, "merge_commit_sha": "x12" }
+        ]))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let r = ForgeRepo {
+        forge: ForgeKind::Github,
+        host: "github.com".into(),
+        path: "acme/web".into(),
+    };
+    assert_eq!(f.contains(&r, "m16", "main").await.unwrap(), Some(true));
+    let via = f
+        .merged_from(&r, "pr/artifacthub-fork", "main")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        via,
+        vec![axle::delivery::engine::model::LandedVia {
+            number: 17,
+            merge_commit_sha: Some("m17".into()),
+            merged_at: Some(time::macros::datetime!(2026-12-08 13:50:37 UTC)),
+        }]
+    );
+    // A branch name that is not a plain ref is never put in a request.
+    assert_eq!(
+        f.merged_from(&r, "a/../b", "main").await.unwrap(),
+        Some(vec![])
+    );
+}
+
+// ---- review threads past the first page ----
+
+/// Review threads `first..first + count` as GitHub lists them, each with one comment.
+fn gql_threads(first: i64, count: i64, total: i64, next: bool, end: &str) -> Value {
+    let nodes: Vec<Value> = (first..first + count)
+        .map(|n| {
+            json!({"isResolved": false, "isOutdated": false, "path": "src/a.rs", "line": n,
+                "comments": {"nodes": [{"id": format!("C_{n}"), "databaseId": n,
+                    "author": {"__typename": "Bot", "login": "codex"}, "body": format!("finding {n}"),
+                    "createdAt": "2026-12-09T09:00:00Z", "url": "u"}]}})
+        })
+        .collect();
+    json!({"totalCount": total, "pageInfo": {"hasNextPage": next, "endCursor": end},
+        "nodes": nodes})
+}
+
+/// A merged PR (so no files are read) whose query answer holds `threads` as its first page.
+fn merged_with_threads(stub: &GithubStub, threads: Value) {
+    let mut pr = gql_pr(7, "aaa");
+    pr["state"] = json!("MERGED");
+    pr["mergedAt"] = json!("2026-12-09T11:00:00Z");
+    pr["reviewThreads"] = threads;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({"data": {"repository": {
+            "defaultBranchRef": {"name": "main"}, "pullRequest": pr}}}))],
+    );
+}
+
+fn thread_page(threads: Value) -> StubResponse {
+    StubResponse::ok(json!({"data": {
+        "rateLimit": {"cost": 1, "remaining": 4999, "resetAt": "2026-12-09T10:00:00Z"},
+        "repository": {"pullRequest": {"reviewThreads": threads}}}}))
+}
+
+const THREADS_NEEDLE: &str = "reviewThreads(first: 50, after: $after)";
+
+/// A PR with more than 50 review threads follows the threads cursor, so its threads are all
+/// read and marked complete.
+#[tokio::test]
+async fn review_threads_past_the_first_page_are_read() {
+    let stub = GithubStub::start().await;
+    merged_with_threads(&stub, gql_threads(1, 50, 120, true, "t1"));
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "\"after\":\"t1\"",
+        vec![thread_page(gql_threads(51, 50, 120, true, "t2"))],
+    );
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "\"after\":\"t2\"",
+        vec![thread_page(gql_threads(101, 20, 120, false, "t3"))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.threads.items.len(), 120);
+    assert!(s.threads.complete);
+    assert_eq!(s.threads.items[119].number, Some(120));
+    let bodies: Vec<String> = stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[1..].iter().all(|b| b.contains(THREADS_NEEDLE)));
+    assert!(bodies[1].contains("\"n\":7"));
+}
+
+/// The threads read stops at `MAX_THREAD_PAGES` pages, leaving the threads incomplete.
+#[tokio::test]
+async fn review_threads_stop_at_the_page_cap() {
+    let stub = GithubStub::start().await;
+    merged_with_threads(&stub, gql_threads(1, 50, 10_000, true, "t"));
+    stub.on_body(
+        "POST",
+        "/graphql",
+        THREADS_NEEDLE,
+        vec![thread_page(gql_threads(1, 50, 10_000, true, "t"))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(posts(&stub), 10, "the first page and nine more");
+    assert_eq!(s.threads.items.len(), 500);
+    assert!(!s.threads.complete);
+}
+
+/// A later threads page that fails leaves the threads incomplete; the snapshot is still
+/// taken.
+#[tokio::test]
+async fn a_failed_threads_page_leaves_them_incomplete() {
+    let stub = GithubStub::start().await;
+    merged_with_threads(&stub, gql_threads(1, 50, 60, true, "t1"));
+    stub.on_body(
+        "POST",
+        "/graphql",
+        THREADS_NEEDLE,
+        vec![StubResponse::json(502, json!({}))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let s = f
+        .observe_one(&forge_repo(&stub), 7, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.threads.items.len(), 50);
+    assert!(!s.threads.complete);
 }

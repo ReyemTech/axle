@@ -1,4 +1,4 @@
-//! The Engine page's Health tab: whether the shadow engine runs, its reconcile timing, the
+//! The Engine page's Health tab: whether the delivery engine runs, its reconcile timing, the
 //! work queue, per-repo observe results, failures by class over a window and each credential
 //! lane's budget use. It joins what the scope's store holds (`engine_work`, `pr_snapshots`,
 //! `engine_observations`, the webhook health) with what this process knows
@@ -82,9 +82,9 @@ impl HealthWindow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineMode {
-    /// `AXL_ENGINE_SHADOW` is off.
+    /// No GitHub credential: the engine does not run.
     Off,
-    /// On, but this process does not run it.
+    /// A credential exists, but this process does not run it.
     NotRunning {
         reason: &'static str,
     },
@@ -390,14 +390,10 @@ pub async fn health(
     now: OffsetDateTime,
 ) -> EngineHealth {
     let view = runtime.view();
-    let mode = if !config.engine_shadow {
-        EngineMode::Off
-    } else if view.is_some() {
+    let mode = if view.is_some() {
         EngineMode::Running
     } else if !has_github {
-        EngineMode::NotRunning {
-            reason: "no GitHub read token (AXL_GITHUB_TOKEN)",
-        }
+        EngineMode::Off
     } else {
         EngineMode::NotRunning {
             reason: "not started in this process",

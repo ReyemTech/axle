@@ -354,4 +354,297 @@ mod tests {
             "PR #7 of the task's stack is still open"
         );
     }
+
+    mod landing {
+        use time::OffsetDateTime;
+        use time::macros::datetime;
+
+        use super::*;
+        use crate::delivery::engine::decide::auto_complete::{
+            self, Landed, landing_commit, needs_landing_check,
+        };
+        use crate::delivery::engine::model::{LandedVia, LandingView};
+
+        const NOW: OffsetDateTime = datetime!(2026-12-08 15:00 UTC);
+
+        fn merged_at(number: i64, source: &str, target: &str, at: OffsetDateTime) -> PrSnapshot {
+            let mut s = merged(number, source, target);
+            s.change.merged_at = Some(at);
+            s
+        }
+
+        fn view(s: &PrSnapshot, contained: Option<bool>, via: Option<LandedVia>) -> LandingView {
+            LandingView {
+                read_at: NOW,
+                commit: s.change.merge_commit_sha.clone().unwrap(),
+                default_branch: "main".into(),
+                contained,
+                via,
+                error: None,
+            }
+        }
+
+        fn via(number: i64, at: OffsetDateTime) -> LandedVia {
+            LandedVia {
+                number,
+                merge_commit_sha: Some(format!("m{number:0>8}")),
+                merged_at: Some(at),
+            }
+        }
+
+        /// signudoc#16: merged into `pr/artifacthub-fork` (#17's branch, unlinked and never
+        /// observed) at 13:50:23; #17 merged it into main with a merge commit at 13:50:37.
+        fn signudoc_16() -> PrSnapshot {
+            merged_at(
+                16,
+                "pr/field-navigation-fork",
+                "pr/artifacthub-fork",
+                datetime!(2026-12-08 13:50:23 UTC),
+            )
+        }
+
+        #[test]
+        fn an_unobserved_parent_that_merged_into_main_lands_the_child() {
+            let mut s = signudoc_16();
+            // Before the observer reads it: the walk's skip.
+            assert_eq!(
+                rule(&s, &ctx(TaskStatus::Delivering)).reason(),
+                "merged into `pr/artifacthub-fork`, not the default branch"
+            );
+            assert!(needs_landing_check(&s, &[]));
+            s.landing = Some(view(
+                &s,
+                Some(true),
+                Some(via(17, datetime!(2026-12-08 13:50:37 UTC))),
+            ));
+            assert!(!needs_landing_check(&s, &[]), "contained stops the checks");
+            assert_eq!(
+                landing_commit(&s, &[]),
+                Ok(Landed {
+                    by: 17,
+                    sha: Some("m00000016".into()),
+                    at: Some(datetime!(2026-12-08 13:50:37 UTC)),
+                })
+            );
+            let Decision::Act(a) = rule(&s, &ctx(TaskStatus::Delivering)) else {
+                panic!("expected an action")
+            };
+            assert_eq!(
+                a.kind,
+                ActionKind::AdvanceMerged {
+                    sha: Some("m00000016".into())
+                }
+            );
+            // Auto-complete reaches CompleteMerged through the same landing.
+            let on = RuleContext {
+                auto_complete: true,
+                ..ctx(TaskStatus::Claimed)
+            };
+            let Decision::Act(a) = auto_complete::rule(&s, &[], &on, NOW) else {
+                panic!("expected an action")
+            };
+            assert!(matches!(
+                a.kind,
+                ActionKind::CompleteMerged { number: 16, .. }
+            ));
+        }
+
+        #[test]
+        fn a_sibling_landed_through_an_unobserved_parent_holds_nothing() {
+            // signudoc#18, decided while #16 (the same task) is the sibling above.
+            let mut sixteen = signudoc_16();
+            let eighteen = merged_at(18, "feat/eighteen", "main", datetime!(2026-12-08 14:00 UTC));
+            let stack = |sixteen: &PrSnapshot| {
+                [
+                    StackMember {
+                        repo: "acme/web".into(),
+                        number: 16,
+                        snapshot: Some(sixteen.clone()),
+                        marks: vec![],
+                        parents: vec![],
+                    },
+                    StackMember {
+                        repo: "acme/web".into(),
+                        number: 18,
+                        snapshot: Some(eighteen.clone()),
+                        marks: vec![],
+                        parents: vec![],
+                    },
+                ]
+            };
+            let before = stack(&sixteen);
+            let c = RuleContext {
+                stack: &before,
+                ..ctx(TaskStatus::Delivering)
+            };
+            assert_eq!(
+                rule(&eighteen, &c).reason(),
+                "PR #16 of the task's stack merged into `pr/artifacthub-fork`, not the default \
+                 branch"
+            );
+            sixteen.landing = Some(view(
+                &sixteen,
+                Some(true),
+                Some(via(17, datetime!(2026-12-08 13:50:37 UTC))),
+            ));
+            let after = stack(&sixteen);
+            let c = RuleContext {
+                stack: &after,
+                ..ctx(TaskStatus::Delivering)
+            };
+            let Decision::Act(a) = rule(&eighteen, &c) else {
+                panic!("expected an action")
+            };
+            // #18 merged last (14:00): the stage records its commit.
+            assert_eq!(
+                a.kind,
+                ActionKind::AdvanceMerged {
+                    sha: Some("m00000018".into())
+                }
+            );
+        }
+
+        #[test]
+        fn a_merge_queue_landing_on_main_counts_though_the_base_names_the_parent() {
+            // axle#270: base is its parent #269's branch; both went through the merge queue in
+            // one batch, and #270's own merge commit is on main. #269 is stored as merged a
+            // second earlier, so the walk says "after that PR merged".
+            let mut parent = merged_at(
+                269,
+                "feat/axl-34a9697e-engine-health",
+                "main",
+                datetime!(2026-12-08 19:30:00 UTC),
+            );
+            parent.change.merge_commit_sha = Some("m269".into());
+            let mut s = merged_at(
+                270,
+                "feat/axl-next",
+                "feat/axl-34a9697e-engine-health",
+                datetime!(2026-12-08 19:30:01 UTC),
+            );
+            let parents = [parent];
+            assert!(
+                landing_commit(&s, &parents)
+                    .unwrap_err()
+                    .contains("after that PR merged")
+            );
+            assert!(needs_landing_check(&s, &parents));
+            // Containment is ground truth; #269 merged before #270, so it is not the via.
+            s.landing = Some(view(
+                &s,
+                Some(true),
+                Some(via(269, datetime!(2026-12-08 19:30:00 UTC))),
+            ));
+            assert_eq!(
+                landing_commit(&s, &parents),
+                Ok(Landed {
+                    by: 270,
+                    sha: Some("m00000270".into()),
+                    at: Some(datetime!(2026-12-08 19:30:01 UTC)),
+                })
+            );
+            // Without any parent snapshot (the production case): the same.
+            assert_eq!(landing_commit(&s, &[]).map(|l| l.by), Ok(270));
+            let on = RuleContext {
+                auto_complete: true,
+                ..ctx(TaskStatus::Claimed)
+            };
+            let Decision::Act(a) = auto_complete::rule(&s, &[], &on, NOW) else {
+                panic!("expected an action")
+            };
+            assert_eq!(
+                a.kind,
+                ActionKind::CompleteMerged {
+                    number: 270,
+                    merge_sha: Some("m00000270".into())
+                }
+            );
+        }
+
+        #[test]
+        fn a_squashed_unobserved_parent_lands_the_child_with_its_merge() {
+            let mut s = signudoc_16();
+            s.landing = Some(view(
+                &s,
+                Some(false),
+                Some(via(17, datetime!(2026-12-08 13:50:37 UTC))),
+            ));
+            assert!(!needs_landing_check(&s, &[]));
+            assert_eq!(
+                landing_commit(&s, &[]),
+                Ok(Landed {
+                    by: 17,
+                    sha: Some("m00000017".into()),
+                    at: Some(datetime!(2026-12-08 13:50:37 UTC)),
+                })
+            );
+            // A PR from that branch merged before the child did not take the child along.
+            s.landing = Some(view(
+                &s,
+                Some(false),
+                Some(via(17, datetime!(2026-12-08 13:00 UTC))),
+            ));
+            assert!(needs_landing_check(&s, &[]));
+            assert!(landing_commit(&s, &[]).is_err());
+        }
+
+        #[test]
+        fn a_branch_that_never_reaches_main_stays_skipped() {
+            let mut s = merged(7, "feat", "release");
+            s.landing = Some(view(&s, Some(false), None));
+            assert_eq!(
+                rule(&s, &ctx(TaskStatus::Claimed)).reason(),
+                "merged into `release`, not the default branch; `main` does not contain its \
+                 merge commit m000000"
+            );
+            assert!(needs_landing_check(&s, &[]), "re-checked while false");
+        }
+
+        #[test]
+        fn a_failed_check_skips_with_why() {
+            let mut s = signudoc_16();
+            s.landing = Some(LandingView {
+                error: Some("transient".into()),
+                ..view(&s, None, None)
+            });
+            let d = rule(&s, &ctx(TaskStatus::Delivering));
+            assert!(!matches!(d, Decision::Act(_)));
+            assert_eq!(
+                d.reason(),
+                "merged into `pr/artifacthub-fork`, not the default branch; couldn't verify \
+                 landing: transient"
+            );
+        }
+
+        #[test]
+        fn an_open_parent_still_means_follows() {
+            let mut parent = merged(5, "feat/parent", "main");
+            parent.change.state = CrState::Open;
+            let mut s = merged(8, "feat/child", "feat/parent");
+            s.landing = Some(view(&s, Some(true), None));
+            let parents = [parent];
+            assert!(!needs_landing_check(&s, &parents));
+            assert_eq!(
+                landing_commit(&s, &parents),
+                Err(
+                    "merged into PR #5's branch `feat/parent`; it follows that PR until it merges"
+                        .into()
+                )
+            );
+        }
+
+        #[test]
+        fn a_view_of_another_merge_commit_or_default_branch_is_ignored() {
+            let mut s = signudoc_16();
+            let mut v = view(&s, Some(true), None);
+            v.commit = "0ther".into();
+            s.landing = Some(v);
+            assert!(landing_commit(&s, &[]).is_err());
+            assert!(needs_landing_check(&s, &[]));
+            let mut v = view(&s, Some(true), None);
+            v.default_branch = "trunk".into();
+            s.landing = Some(v);
+            assert!(landing_commit(&s, &[]).is_err());
+        }
+    }
 }

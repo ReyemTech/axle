@@ -674,6 +674,11 @@ pub struct PrPathsWrite {
     pub paths: Vec<String>,
     /// The list was cut at `MAX_PR_FILES`.
     pub truncated: bool,
+    /// The list is the forge's own file list for this head (renames with their old path),
+    /// not a stand-in such as a query's first page. A listed write at the head an unlisted
+    /// one was recorded at records its event even when the set is the same, so the event
+    /// says the full list was applied.
+    pub listed: bool,
     /// File names `pr_file_globs` skipped.
     pub skipped: usize,
     /// Notes to the human about other open PRs these files overlap; inserted only when the
@@ -687,8 +692,8 @@ pub struct PrPathsWrite {
 pub struct PrPathsRecorded {
     pub task: Task,
     pub paths: Vec<String>,
-    /// The head or the set changed: rows replaced, a `pr_paths` event recorded, the notes
-    /// inserted.
+    /// The head or the set changed, or a listed write followed an unlisted one at the same
+    /// head: rows replaced, a `pr_paths` event recorded, the notes inserted.
     pub changed: bool,
 }
 
@@ -701,6 +706,7 @@ pub fn pr_paths_payload(w: &PrPathsWrite) -> serde_json::Value {
         "count": w.paths.len(),
         "truncated": w.truncated,
         "skipped": w.skipped,
+        "listed": w.listed,
     })
 }
 
@@ -988,6 +994,7 @@ mod tests {
             paths: (0..n).map(|i| format!("f{i}")).collect(),
             truncated,
             skipped,
+            listed: true,
             notes: Vec::new(),
             now: OffsetDateTime::UNIX_EPOCH,
         };

@@ -1,10 +1,7 @@
-//! The engine: the reconcile loop, nudges, the rule pass and the hourly prune. It reads
-//! through the forge and writes its own queue, `pr_snapshots`, its observe log
-//! (`engine_observations`), the decisions its rules make (`engine_actions`) and how they
-//! compare with the old poller (`engine_shadow_diffs`). For a rule nobody set to `engine`
-//! (the default) that is all: it never writes a task, message, note or mark, and never sends
-//! a forge write. A rule set to `engine` in `delivery.engine_rules` is performed for real
-//! (`execute`, `perform`), after its marks are backfilled from the old poller (`backfill`).
+//! The delivery engine's loop: the reconcile timer, nudges and webhook wakes, the drain
+//! (observe, store the snapshot, project it into Axle's rows), the rule pass (decide, perform
+//! the actions of the rules the engine owns, record the rest) and the hourly prune. It runs
+//! whenever a GitHub credential is configured; it is the only system that tracks delivery.
 //! It attaches the state's `EngineRuntime` (start, last reconcile, budgets) and sends one
 //! `EngineActivity` hint per busy tick.
 
@@ -12,40 +9,32 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::github::{GithubForge, GithubForgeOptions};
+use super::handle::EngineHandle;
+use super::log::{LogSink, stderr_log};
 use super::model::{ForgeKind, ForgeRepo};
 use super::observe::Observer;
+use super::project::Projector;
 use super::queue::{enqueue_nudge, enqueue_reconcile};
 use super::review::Codex;
 use super::rules::RulePass;
 use super::status::EngineRuntime;
 use crate::clock::Clock;
-use crate::delivery::github::poller::{LogSink, PollerHandle, stderr_log};
 use crate::http::{AppState, Shutdown};
+use crate::service::delivery::DeliveryService;
 use crate::store::{ENGINE_PRUNE_BATCH, EnginePruned, Store, StoreResult};
 
-/// The share of the remaining rate budget the shadow may spend per window.
-pub const SHADOW_BUDGET_PERCENT: u8 = 20;
-/// Requests in flight at once on the shadow's credential.
-pub const SHADOW_CONCURRENCY: usize = 4;
+/// The share of the remaining rate budget the engine may spend per window.
+pub const ENGINE_BUDGET_PERCENT: u8 = 20;
+/// Requests in flight at once on the engine's credential.
+pub const ENGINE_CONCURRENCY: usize = 4;
 /// How often the engine log is pruned.
 pub const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 /// The shortest wait between ticks for queued work, so an item already due (one a drain
 /// could not finish, or a past-due retry) cannot spin the loop.
 pub const MIN_WAKE: Duration = Duration::from_secs(1);
 
-/// The shortest wait after a rule switches to the engine before the engine acts for it.
-pub const MIN_SWITCH_GRACE: Duration = Duration::from_secs(120);
-
-/// How long the engine only records a rule after it switched to the engine: two old-poller
-/// intervals (a cycle that read the old setting may still be acting), at least
-/// `MIN_SWITCH_GRACE`.
-pub fn switch_grace(poll: Duration) -> time::Duration {
-    let grace = (poll * 2).max(MIN_SWITCH_GRACE);
-    time::Duration::try_from(grace).unwrap_or(time::Duration::minutes(2))
-}
-
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct ShadowReport {
+pub struct TickReport {
     pub enqueued: usize,
     pub finished: usize,
     pub failed: usize,
@@ -53,9 +42,11 @@ pub struct ShadowReport {
     pub decided: usize,
 }
 
-pub struct ShadowEngine {
+pub struct Engine {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
+    delivery: Arc<DeliveryService>,
+    forge: Arc<GithubForge>,
     observer: Observer,
     rules: RulePass,
     host: String,
@@ -63,40 +54,48 @@ pub struct ShadowEngine {
     /// The reconcile interval while webhooks are not healthy (`AXL_GITHUB_POLL_SECS`).
     fallback: Duration,
     retention_days: u32,
-    handle: PollerHandle,
+    handle: EngineHandle,
+    metrics: Arc<crate::metrics::Metrics>,
     log: LogSink,
     runtime: EngineRuntime,
     bus: crate::events::EventBus,
 }
 
-impl ShadowEngine {
-    /// `None` unless `config.engine_shadow` and `state.github` are both set.
+impl Engine {
+    /// `None` without a GitHub credential (`state.github`).
     pub fn from_state(state: &AppState) -> Option<Self> {
-        if !state.config.engine_shadow {
-            return None;
-        }
         let github = state.github.as_ref()?;
         let forge = Arc::new(GithubForge::new(
             state.config.github.api_url.clone(),
             github.read.clone(),
             state.clock.clone(),
             GithubForgeOptions {
-                concurrency: SHADOW_CONCURRENCY,
-                budget_percent: Some(SHADOW_BUDGET_PERCENT),
+                concurrency: ENGINE_CONCURRENCY,
+                budget_percent: Some(ENGINE_BUDGET_PERCENT),
             },
         ));
         let host = forge.host().to_string();
         state
             .engine
             .attach(state.clock.now(), host.clone(), forge.clone());
-        let handle = state.poller.clone().unwrap_or_default();
-        handle.listen_engine();
+        let handle = state.engine_handle.clone().unwrap_or_default();
         let log = stderr_log();
-        // The write credential is resolved only to decide as live mode would (see
-        // `RulePass::write`); shadow mode never sends with it.
         let write: Arc<dyn crate::delivery::github::credentials::GithubCredentials> = Arc::new(
             crate::delivery::github::credentials::ByPurpose(github.clone()),
         );
+        // Writes go with the merge-purpose credential (App or token, per repo), effects
+        // through the delivery service.
+        let writer = Arc::new(crate::delivery::github::client::GithubClient::new(
+            state.config.github.api_url.clone(),
+            write.clone(),
+            state.store.clone(),
+            state.clock.clone(),
+        ));
+        let performer = Arc::new(super::perform::ServicePerformer::new(
+            state.delivery.clone(),
+            Some(writer),
+            state.action_handlers.clone(),
+        ));
         let rules = RulePass::new(
             state.store.clone(),
             state.clock.clone(),
@@ -106,40 +105,65 @@ impl ShadowEngine {
             log.clone(),
         )
         .with_rules(state.engine_rules.clone())
-        .with_handlers(state.action_handlers.clone());
-        // Live mode for the rules set to `engine`: writes with the merge-purpose credential
-        // (App or token, per repo), effects through the delivery service.
-        let writer = Arc::new(crate::delivery::github::client::GithubClient::new(
-            state.config.github.api_url.clone(),
-            Arc::new(crate::delivery::github::credentials::ByPurpose(
-                github.clone(),
-            )),
+        .with_handlers(state.action_handlers.clone())
+        .with_live(performer);
+        let projector = Projector::new(state.delivery.clone(), Arc::new(Codex))
+            .with_forge(forge.clone())
+            .with_handle(handle.clone());
+        let observer = Observer::new(
             state.store.clone(),
             state.clock.clone(),
-        ));
-        let performer = Arc::new(super::perform::ServicePerformer::new(
-            state.delivery.clone(),
-            Some(writer),
-            state.action_handlers.clone(),
-        ));
-        let cutover = state.delivery.cutover().clone();
-        cutover.set_engine_running(true);
-        let rules = rules.with_live(cutover, performer, switch_grace(state.config.github.poll));
+            forge.clone(),
+            log.clone(),
+        )
+        .with_extensions(state.observer_extensions.clone())
+        .with_projector(Arc::new(projector));
         Some(Self {
             rules,
             store: state.store.clone(),
             clock: state.clock.clone(),
-            observer: Observer::new(state.store.clone(), state.clock.clone(), forge, log.clone())
-                .with_extensions(state.observer_extensions.clone()),
+            delivery: state.delivery.clone(),
+            forge,
+            observer,
             host,
             reconcile: state.config.engine_reconcile,
             fallback: state.config.github.poll,
             retention_days: state.config.engine_log_retention_days,
             handle,
+            metrics: state.metrics.clone(),
             log,
             runtime: state.engine.clone(),
             bus: state.bus.clone(),
         })
+    }
+
+    /// The handle the server nudges and reads (Recheck now, candidates, token expiry).
+    pub fn handle(&self) -> &EngineHandle {
+        &self.handle
+    }
+
+    /// Re-applies each project's current stages once, through the same guarded path as a
+    /// settings save, which repairs delivering tasks already parked at their final stage
+    /// (the old poller did this once per process). How many projects it repaired.
+    pub async fn repair_final_stages(&self) -> usize {
+        let deliveries = match self.store.list_project_delivery().await {
+            Ok(d) => d,
+            Err(e) => {
+                (self.log)(format!("engine: read delivery settings: {e}"));
+                return 0;
+            }
+        };
+        let mut done = 0;
+        for d in deliveries.iter().filter(|d| !d.stages.is_empty()) {
+            match self.delivery.reconcile_final_stages(d.project_id).await {
+                Ok(_) => done += 1,
+                Err(e) => (self.log)(format!(
+                    "engine: reconcile final delivery stage for {}: {e}",
+                    d.project_id
+                )),
+            }
+        }
+        done
     }
 
     /// How long until the next reconcile: `AXL_ENGINE_RECONCILE_SECS` while this scope's
@@ -165,8 +189,11 @@ impl ShadowEngine {
 
     /// Enqueues a reconcile when `reconcile`, enqueues each pending nudge, drains, then runs
     /// the rule pass.
-    pub async fn tick_once(&self, reconcile: bool) -> ShadowReport {
-        let mut report = ShadowReport::default();
+    pub async fn tick_once(&self, reconcile: bool) -> TickReport {
+        let _timer = self
+            .metrics
+            .tick_timer(crate::metrics::TickLoop::DeliveryEngine);
+        let mut report = TickReport::default();
         let now = self.clock.now();
         if reconcile {
             match enqueue_reconcile(&*self.store, &self.host, now).await {
@@ -177,7 +204,7 @@ impl ShadowEngine {
                 Err(e) => (self.log)(format!("engine: enqueue reconcile: {e}")),
             }
         }
-        for repo in self.handle.take_engine_nudges() {
+        for repo in self.handle.take_nudges() {
             let repo = ForgeRepo {
                 forge: ForgeKind::Github,
                 host: self.host.clone(),
@@ -190,11 +217,13 @@ impl ShadowEngine {
         }
         let (finished, failed) = self
             .observer
-            .drain(SHADOW_CONCURRENCY, self.reconcile_gap())
+            .drain(ENGINE_CONCURRENCY, self.reconcile_gap())
             .await;
         report.finished = finished;
         report.failed = failed;
         report.decided = self.rules.run().await.prs;
+        self.handle
+            .set_token_expires(self.forge.transport().token_expires());
         if (report.enqueued, report.finished, report.failed) != (0, 0, 0) {
             let hint = crate::events::Event::EngineActivity {
                 enqueued: report.enqueued,
@@ -258,7 +287,7 @@ impl ShadowEngine {
     async fn guarded_tick(self: &Arc<Self>, reconcile: bool) {
         let me = self.clone();
         match tokio::spawn(async move { me.tick_once(reconcile).await }).await {
-            Err(e) if e.is_panic() => (self.log)("engine: shadow tick panicked; continuing".into()),
+            Err(e) if e.is_panic() => (self.log)("engine: tick panicked; continuing".into()),
             _ => {}
         }
     }
@@ -283,8 +312,10 @@ impl ShadowEngine {
                 }
             }
         });
-        // What the old poller already did for the rules already on the engine, before the
-        // first pass may act.
+        self.handle.set_running(true);
+        self.repair_final_stages().await;
+        // What a pre-0.2.0 server's poller already did (its review marks, its notes),
+        // before the first pass may act.
         let backfilled = self.rules.backfill_all().await.backfilled;
         if backfilled > 0 {
             (self.log)(format!("engine: backfilled {backfilled} marks and sends"));
@@ -307,7 +338,7 @@ impl ShadowEngine {
                     .await;
             tokio::select! {
                 () = tokio::time::sleep_until(wake) => {}
-                () = self.handle.engine_nudged() => {}
+                () = self.handle.nudged() => {}
                 () = shutdown.wait() => return,
             }
         }

@@ -1,6 +1,6 @@
 //! Ending a closed task's PR overlaps. A task that becomes `done` or `cancelled` while a PR
 //! of it stays open loses its `pr` reservations (they are live only for open tasks), so the
-//! GitHub poller never sees the overlap end. `close_overlaps` records the stop instead.
+//! delivery engine never sees the overlap end. `close_overlaps` records the stop instead.
 
 use std::collections::{BTreeSet, HashMap};
 

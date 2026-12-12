@@ -334,25 +334,22 @@ change in both themes. It is off by default.
 
 ## Engine
 
-**Engine** (`/ui/engine`) shows whether the delivery engine runs and what it decided while it
-runs (`AXL_ENGINE_SHADOW=true`, see
-[Delivery](delivery.md#shadow-decisions-delivery-engine)). It only reads; nothing on it
-changes a task or a pull request.
+**Engine** (`/ui/engine`) shows whether the delivery engine runs (Health) and what it
+decided and did (it runs whenever a GitHub credential is configured, see
+[Delivery](delivery.md#the-delivery-engine)). It only reads; nothing on it changes a task or
+a pull request.
 
 On the **Health** tab, under its panel, **Rule owners** lists every rule with who acts for it under your defaults,
-as a word and in words: **poller** (the GitHub poller acts, the engine records), **shadow**
-(the engine records only: an embedder's rule) or **engine** (the engine acts, the poller skips
-it), and why (not set, set in `delivery.engine_rules`, the engine is not running, or the
-`AXL_ENGINE_RULES_FORCE_POLLER` kill switch is on). Projects with their own
-`delivery.engine_rules` are listed under it with their value. See the
-[cutover runbook](delivery.md#cutover-from-the-poller-to-the-engine).
+as a word and in words: **engine** (the engine acts: every built-in rule) or **shadow** (the
+engine records only: an embedder's rule until it is set to engine), and why (built-in, not
+set, set in `delivery.engine_rules`, or an ignored entry for a built-in rule). Projects with
+their own `delivery.engine_rules` are listed under it with their value.
 
 It has three tabs:
 
 - **Health** (`/ui/engine`, also `/ui/engine/health`): one status line, then four sections.
-  - The status line: **Engine** (`off`; `on, not running` and why, such as no
-    `AXL_GITHUB_TOKEN`; `shadow · reading only`; or, once a rule is set to engine in
-    `delivery.engine_rules`, `running · acts for the rules set to engine, records the rest`), **Reconcile** (the interval in use and
+  - The status line: **Engine** (`off: no GitHub credential`; `not running: not started in
+    this process`; or `running · acts for every delivery rule`), **Reconcile** (the interval in use and
     whether [webhooks](delivery.md#webhooks) are healthy: while they are not, it is at most
     `AXL_GITHUB_POLL_SECS`), **Last reconcile** (when, how many repos, when the next is due),
     **Started**, **App settings** (once the server has checked its GitHub App: `in sync` or
@@ -379,25 +376,24 @@ It has three tabs:
   Off with nothing stored, it says how to turn the engine on. Off or not running with rows
   stored, it shows them under "Not running. Showing what it stored before." A section that
   cannot be read says so and leaves the others. The observe log (`engine_observations`)
-  follows `AXL_ENGINE_LOG_RETENTION_DAYS`. The panel re-renders when a shadow tick did work
+  follows `AXL_ENGINE_LOG_RETENTION_DAYS`. The panel re-renders when an engine tick did work
   and every 30 seconds.
 - **Activity** (`/ui/engine/activity`): each rule's decision per
   pull request and head, newest first, up to the latest 200. A row shows when it was last
   seen, the PR and head, the rule (**CI note**, **Findings note**, **Review round**, **Stack retarget**, **Conflict
   note**, **Auto-complete**, **Merged stage**, **Released stage**, **Deployed stage**, and any
   rule an embedder registered, by its label), the
-  decision (**Action:** and what it would do, or **Skip**), the reason, the outcome (**not sent
-  (shadow)** for every shadow action, **skipped** for a skip; for a rule on the engine,
-  **done**, **failed** with its error class and next attempt, or **skipped**, such as "already
-  done by the old poller"), the credential the action would
-  use (`none` without a write credential) and how many runs reached the same decision. Filter
-  by repository (`owner/name`: a picker that searches the projects' repositories as you type and keeps a repository given in the URL), PR number, rule, outcome and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or `pat:stored/merge/<full id>` for a stored token).
-- **Shadow** (`/ui/engine/shadow`): how each decision compares with what the GitHub poller
-  did, per pull request, head and rule: counts of **match**, **both acted, differently** (both acted with different
-  actions), **engine only** and **old only**, a filter by verdict, and both sides' reasons on
-  every row, with each side's action when it acted. A one-sided result appears only
-  after both sides had 15 minutes to act. A rule the poller does not have (an embedder's) shows its actions as
-  **engine only** with the poller's side "no legacy rule".
+  decision (**Action:** and what it does, or **Skip**), the reason, the outcome (**done**,
+  **failed** with its error class and next attempt, or **skipped**, such as "already done";
+  **not sent (shadow)** for a rule in shadow), the credential the action uses (`none`
+  without a write credential) and how many runs reached the same decision. Filter by
+  repository (`owner/name`: a picker that searches the projects' repositories as you type and keeps a repository given in the URL), PR number, rule, outcome and credential key (`app:installation/7`, `env:AXL_GITHUB_MERGE_TOKEN`, or
+  `pat:stored/merge/<full id>` for a stored token).
+- **Shadow** (`/ui/engine/shadow`): the actions of rules recorded in shadow (an embedder's),
+  per pull request, head and rule, as **engine only** with "no legacy rule" on the other side,
+  a filter by verdict, and the reasons on every row. Rows a pre-0.2.0 server wrote while it
+  compared the engine with the old GitHub poller (**match**, **both acted, differently**, **engine only**, **old only**)
+  stay until they are pruned.
 
 Rows follow `AXL_ENGINE_LOG_RETENTION_DAYS` (30 days by default). Reasons can quote check
 names and logins from GitHub; they are shown as text.
@@ -724,19 +720,19 @@ The task page shows, top to bottom:
   refusal is shown above the panel. GitHub applies its branch rules and may add the PR to
   the merge queue. The panel reports a queued or pending request and shows any known
   queue state. While a request is pending, **Merge PR** checks that request, including
-  after a reload. **Recheck now** asks the poller to read the repository immediately. When
+  after a reload. **Recheck now** asks the delivery engine to read the repository immediately. When
   several PRs mention the task's short id, each is listed with a **Link** button.
   [Merge queue state](delivery.md#merge-queue-state)
-  While the [delivery engine](#engine) runs in shadow, **What Axle did and why** lists its
-  newest decision per PR (`owner/name#number`) and rule: the decision, its reason, the outcome (**not sent
-  (shadow)**) and when it was last seen. It is left out until the engine has decided anything
+  **What Axle did and why** lists the [delivery engine](#engine)'s newest decision per PR
+  (`owner/name#number`) and rule: the decision, its reason, the outcome (**done**, **skipped**, **failed**, or
+  **not sent (shadow)** for a rule in shadow) and when it was last seen. It is left out until the engine has decided anything
   for the task.
 - **Subtasks**: children with their status and progress; a subtask a release reached
   shows `released v0.1.9`, linking to the release.
 - **Paths** (only when the task has some): the files the task touches
   ([file reservations](mcp-tools.md#file-reservations): they warn, never block). **Declared**
   lists what the agent declared with `paths`; **From PR #N** lists the files its open PR
-  changes, as the GitHub poller read them (collapsed when there are more than 20; "the first
+  changes, as the delivery engine read them (collapsed when there are more than 20; "the first
   300 files" when the PR changes more). **Overlaps**: each other live task in the project
   whose reservations overlap, linked, with its status, holder, where its paths come from
   (*declared*, *in PR #N*, or both) and which of its paths overlap which of yours (the first
@@ -1181,10 +1177,10 @@ the Delivery section of [that project's page](#a-projects-page), where they are 
 | `review.local` | on, off (default on) | Review locally before pushing: agents review their own diff before each push of a pull request branch and fix what it finds, when the reviewer's subscription has headroom. |
 | `review.local_rounds` | 1 to 5, default 2 | Most local review rounds before a push; agents stop early once a round finds nothing at the blocking severity or worse. They do not count toward `review.max_rounds`. |
 | `review.local_reviewer` | Auto, Codex, Claude | Who reviews locally. Auto uses the other vendor when this machine has a reading for it under `work.autonomy_limit_percent`, else the agent's own. |
-| `delivery.auto_complete` | on, off | The GitHub poller completes a `claimed` task by itself once its PR's head has passing CI, a review and no unresolved review threads, or once the PR is merged (a `blocked` task too), and sends a `delivering` task back to its owner when a later review leaves new findings before merge. See [Auto-complete](delivery.md#auto-complete). |
+| `delivery.auto_complete` | on, off | The delivery engine completes a `claimed` task by itself once its PR's head has passing CI, a review and no unresolved review threads, or once the PR is merged (a `blocked` task too), and sends a `delivering` task back to its owner when a later review leaves new findings before merge. See [Auto-complete](delivery.md#auto-complete). |
 | `delivery.allow_ui_merge` | off, on | Show **Merge PR** on the task page (needs a write credential: the GitHub App, a stored merge token or `AXL_GITHUB_MERGE_TOKEN`). It can be pressed only for a ready PR: CI passing, mergeable and clean (or `blocked` with passing CI and no review blockers), not a draft, no open finding at or above `review.blocking_severity`. For a blocked PR, the page says GitHub may still queue or reject the request under branch rules. On a branch with a merge queue it adds the PR to the queue. |
-| `delivery.retarget_stacked` | on, off; default on | After a parent PR merges, let the GitHub poller retarget its open stacked children to the parent's base (needs a write credential: the GitHub App, a stored merge token or `AXL_GITHUB_MERGE_TOKEN`). Off, or without a write credential: the child task gets a `gh pr edit` command. |
-| `delivery.engine_rules` | rule=owner pairs; default none (every rule on the poller) | Which system acts for each delivery rule: **poller** (the GitHub poller acts, the engine records), **shadow** (the engine records only) or **engine** (the engine acts and the poller skips that rule). Enter pairs such as `ci_note=engine, review_round=shadow`; rule ids are on the Engine page. A built-in rule in shadow stays on the poller; an embedder's rule not listed is in shadow. A project's value replaces your defaults' as a whole. Takes effect only while the engine runs (`AXL_ENGINE_SHADOW`); `AXL_ENGINE_RULES_FORCE_POLLER=1` hands every rule back to the poller. See the [cutover runbook](delivery.md#cutover-from-the-poller-to-the-engine). |
+| `delivery.retarget_stacked` | on, off; default on | After a parent PR merges, let the delivery engine retarget its open stacked children to the parent's base (needs a write credential: the GitHub App, a stored merge token or `AXL_GITHUB_MERGE_TOKEN`). Off, or without a write credential: the child task gets a `gh pr edit` command. |
+| `delivery.engine_rules` | rule=owner pairs; default none | Whether the delivery engine acts for an embedder's own rule: **engine** (it acts) or **shadow** (it records what it would do; the default). Built-in rules always run on the engine and an entry for one is ignored; **poller**, a word from before the old GitHub poller was removed, reads as shadow. Enter pairs such as `acme.ping=engine`; rule ids are on the Engine page. |
 | `delivery.write_credential` | app, pat; default app | Which GitHub credential writes and merges in the project's repository. **app** uses the GitHub App where it is installed, else a token; **pat** always uses a token (a stored merge token or `AXL_GITHUB_MERGE_TOKEN`), for branch rules that let only named people merge. When projects share a repository, **pat** in any of them wins. See [GitHub credentials](delivery.md#github-credentials). |
 | `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** section of a project's page shows it and links here. |
 | `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, messages, replies, plan decisions, **Start now** and approved requests still wake agents. |

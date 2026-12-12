@@ -9,14 +9,18 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::forge::{
-    Capabilities, Forge, KnownHead, KnownHeads, ObserveError, ReleaseList, RepoObservation,
+    Capabilities, Forge, KnownHead, KnownHeads, ListedFiles, ObserveError, ReleaseList,
+    RepoObservation,
 };
-use super::model::{DeployState, DeploymentSeen, ForgeKind, ForgeRepo, PrSnapshot, ReleaseSeen};
+use super::model::{
+    ChangedFile, DeployState, DeploymentSeen, ForgeKind, ForgeRepo, PrSnapshot, ReleaseSeen,
+};
 use crate::clock::Clock;
 use crate::delivery::github::api::PrFile;
 use crate::delivery::github::credentials::GithubCredentials;
 use crate::delivery::links::RepoRef;
 use crate::delivery::patch::{self, FilePatch};
+use crate::store::MAX_PR_FILES;
 
 mod map;
 mod query;
@@ -25,7 +29,7 @@ pub mod transport;
 pub mod webhook;
 
 #[doc(hidden)]
-pub use query::{ONE_PR_QUERY, OPEN_PRS_QUERY};
+pub use query::{ONE_PR_QUERY, OPEN_PRS_QUERY, THREADS_QUERY};
 
 use transport::Transport;
 
@@ -112,6 +116,16 @@ pub const PATCH_RETRY_AFTER: time::Duration = time::Duration::minutes(10);
 /// Pages of a pull request's files read before the patch is called unknown (3 000 files).
 const MAX_FILE_PAGES: u32 = 30;
 
+/// One read of a pull request's files.
+struct FilesRead {
+    /// `None` when a file's patch is unknown or the list ran past `MAX_FILE_PAGES`.
+    hash: Option<String>,
+    /// The leading files naming at most `MAX_PR_FILES` paths, renames with their old path.
+    files: Vec<ChangedFile>,
+    /// `files` is every file the PR changes.
+    complete: bool,
+}
+
 /// The part of `GET /repos/{o}/{r}/pulls/{n}` the head check reads.
 #[derive(Deserialize)]
 struct PrHead {
@@ -136,39 +150,42 @@ impl GithubForge {
     }
 
     /// The patch hash of `number` at `head_sha` against `target_branch`, read from its
-    /// files; `None` when any file's patch is unknown, the list is longer than we read, or
-    /// the head or target branch is no longer the snapshot's once the files are read (a push
-    /// or retarget before or during the read would hash another patch).
+    /// files, with the files as GitHub lists them (renames with their old path, cut at
+    /// `MAX_PR_FILES`). The hash is `None` when any file's patch is unknown or the list is
+    /// longer than we read. `None` in all when the head or target branch is no longer the
+    /// snapshot's once the files are read (a push or retarget before or during the read
+    /// lists another head's files).
     async fn fetch_patch_hash(
         &self,
         r: &RepoRef,
         number: i64,
         head_sha: &str,
         target_branch: &str,
-    ) -> Result<Option<String>, ObserveError> {
-        let Some(hash) = self.read_files_hash(r, number).await? else {
-            return Ok(None);
-        };
+    ) -> Result<Option<FilesRead>, ObserveError> {
+        let read = self.read_files(r, number).await?;
         let path = format!("/repos/{}/{}/pulls/{number}", r.owner, r.name);
         let (pr, _): (PrHead, _) = self.transport.rest_get(r, &path).await?;
-        Ok((pr.head.sha == head_sha && pr.base.name == target_branch).then_some(hash))
+        let same = pr.head.sha == head_sha && pr.base.name == target_branch;
+        Ok(same.then_some(read))
     }
 
-    /// The patch hash of `number`'s files as GitHub lists them now.
-    async fn read_files_hash(
-        &self,
-        r: &RepoRef,
-        number: i64,
-    ) -> Result<Option<String>, ObserveError> {
+    /// The patch hash of `number`'s files as GitHub lists them now, and the leading files
+    /// that name at most `MAX_PR_FILES` paths, a rename's old path included (`complete` when
+    /// that is all of them).
+    async fn read_files(&self, r: &RepoRef, number: i64) -> Result<FilesRead, ObserveError> {
         let mut digests = Vec::new();
+        let mut files: Vec<ChangedFile> = Vec::new();
+        // Paths `files` names (a rename names two), at most `MAX_PR_FILES`.
+        let mut names = 0;
+        let mut full = false;
         let mut page = 1;
         for _ in 0..MAX_FILE_PAGES {
             let path = format!(
                 "/repos/{}/{}/pulls/{number}/files?per_page=100&page={page}",
                 r.owner, r.name
             );
-            let (files, next): (Vec<PrFile>, _) = self.transport.rest_get(r, &path).await?;
-            digests.extend(files.iter().map(|f| {
+            let (got, next): (Vec<PrFile>, _) = self.transport.rest_get(r, &path).await?;
+            digests.extend(got.iter().map(|f| {
                 patch::file_digest(&FilePatch {
                     filename: &f.filename,
                     previous_filename: f.previous_filename.as_deref(),
@@ -176,35 +193,115 @@ impl GithubForge {
                     patch: f.patch.as_deref(),
                 })
             }));
+            for f in got {
+                // A rename counts its old path too; a pair is kept whole or left out.
+                let need = 1 + usize::from(f.previous_filename.is_some());
+                if full || names + need > MAX_PR_FILES {
+                    full = true;
+                    continue;
+                }
+                names += need;
+                files.push(ChangedFile {
+                    path: f.filename,
+                    additions: 0,
+                    deletions: 0,
+                    change: f.status.unwrap_or_default(),
+                    previous_path: f.previous_filename,
+                });
+            }
             match next {
                 Some(n) => page = n,
-                None => return Ok(patch::patch_hash(&digests)),
+                None => {
+                    return Ok(FilesRead {
+                        hash: patch::patch_hash(&digests),
+                        complete: !full,
+                        files,
+                    });
+                }
             }
         }
-        Ok(None)
+        Ok(FilesRead {
+            hash: None,
+            files,
+            complete: false,
+        })
+    }
+
+    /// Follows `pr`'s `reviewThreads` cursor, appending each later page to its threads, for
+    /// at most `MAX_THREAD_PAGES` pages in all. The threads are complete (`Conn::is_complete`)
+    /// once every page is read. A page that fails for this PR alone (`NotFound`, `Transient`,
+    /// `Query`, `Decode`) stops the read and leaves the threads incomplete, as do the page cap
+    /// and a PR that is gone; a limit, the budget or a credential error fails the snapshot.
+    async fn read_threads(&self, r: &RepoRef, pr: &mut query::GqlPr) -> Result<(), ObserveError> {
+        let mut pages = 1;
+        while pr.review_threads.page_info.has_next_page && pages < query::MAX_THREAD_PAGES {
+            let Some(after) = pr.review_threads.page_info.end_cursor.clone() else {
+                break;
+            };
+            let read = self
+                .transport
+                .graphql::<query::ThreadsData>(
+                    r,
+                    query::THREADS_QUERY,
+                    json!({"owner": r.owner, "name": r.name, "n": pr.number, "after": after}),
+                )
+                .await;
+            let data = match read {
+                Ok(d) => d,
+                Err(
+                    ObserveError::NotFound
+                    | ObserveError::Transient(_)
+                    | ObserveError::Query { .. }
+                    | ObserveError::Decode,
+                ) => break,
+                Err(e) => return Err(e),
+            };
+            let Some(next) = data
+                .repository
+                .and_then(|repo| repo.pull_request)
+                .map(|p| p.review_threads)
+            else {
+                break;
+            };
+            pr.review_threads.nodes.extend(next.nodes);
+            pr.review_threads.total_count = next.total_count;
+            pr.review_threads.page_info = next.page_info;
+            pages += 1;
+        }
+        Ok(())
     }
 
     /// A PR whose head and target branch are the recorded ones carries the recorded patch
-    /// hash. An open PR whose head moved or that was retargeted (or was never recorded)
-    /// reads its files; a closed or merged one leaves the hash unknown, since the recorded
-    /// hash describes another patch. A files read that fails for this PR alone (`NotFound`,
-    /// `Transient`, `Query`, `Decode`) leaves the hash unknown and records when it failed
-    /// (`patch_failed_at`), so one bad PR does not stall its repository; a limit, the budget
-    /// or a credential error fails the snapshot. A recorded failure is carried for
-    /// `PATCH_RETRY_AFTER`, then an open PR reads its files again, so a hash lost to a
-    /// transient error comes back once the forge recovers. A hash unknown by nature (a
-    /// missing patch, too many files) records no failure and is carried like a read one.
-    /// The base SHA is not compared: it is the target branch's tip, which moves on every
-    /// merge into it without changing the PR's merge-base diff, so comparing it would
-    /// re-read every open PR's files after each merge.
+    /// hash and file list. An open PR whose head moved or that was retargeted (or was never
+    /// recorded, or recorded without its file list) reads its files; a closed or merged one
+    /// leaves the hash unknown, since the recorded hash describes another patch. A files read
+    /// that fails for this PR alone (`NotFound`, `Transient`, `Query`, `Decode`) leaves the
+    /// hash unknown and records when it failed (`patch_failed_at`), so one bad PR does not
+    /// stall its repository; a limit, the budget or a credential error fails the snapshot. A
+    /// recorded failure is carried for `PATCH_RETRY_AFTER`, then an open PR reads its files
+    /// again, so a hash lost to a transient error comes back once the forge recovers. A hash
+    /// unknown by nature (a missing patch, too many files) records no failure and is carried
+    /// like a read one. The base SHA is not compared: it is the target branch's tip, which
+    /// moves on every merge into it without changing the PR's merge-base diff, so comparing
+    /// it would re-read every open PR's files after each merge.
+    ///
+    /// The file list read (or carried) replaces the query's first page in the snapshot,
+    /// marked `files_listed`, so a later observation at the same head carries it whole: a
+    /// PR linked to a task after it was first seen still reserves every file, renames with
+    /// their old path.
+    ///
+    /// The review threads past the query's first page are read first (`read_threads`), so
+    /// a PR with more than one page of threads is complete once every page is read.
     async fn snapshot(
         &self,
         r: &RepoRef,
         repo: &ForgeRepo,
-        pr: &query::GqlPr,
+        mut pr: query::GqlPr,
         default_branch: Option<&str>,
         known: Option<&KnownHead>,
     ) -> Result<PrSnapshot, ObserveError> {
+        self.read_threads(r, &mut pr).await?;
+        let pr = &pr;
         let now = self.clock.now();
         let recorded = known.filter(|k| {
             k.head_sha == pr.head_ref_oid
@@ -213,27 +310,36 @@ impl GithubForge {
         let open = pr.state == "OPEN";
         let carried = recorded.filter(|k| match (&k.patch_hash, k.patch_failed_at) {
             (None, Some(failed)) => !open || now - failed < PATCH_RETRY_AFTER,
-            _ => true,
+            _ => !open || k.files.is_some(),
         });
-        let (hash, failed_at) = match carried {
+        let (hash, failed_at, files) = match carried {
             Some(k) => (
                 k.patch_hash.clone(),
                 k.patch_failed_at.filter(|_| k.patch_hash.is_none()),
+                k.files.clone(),
             ),
             None if open => match self
                 .fetch_patch_hash(r, pr.number, &pr.head_ref_oid, &pr.base_ref_name)
                 .await
             {
-                Ok(hash) => (hash, None),
+                Ok(Some(read)) => (
+                    read.hash,
+                    None,
+                    Some(ListedFiles {
+                        files: read.files,
+                        complete: read.complete,
+                    }),
+                ),
+                Ok(None) => (None, None, None),
                 Err(
                     ObserveError::NotFound
                     | ObserveError::Transient(_)
                     | ObserveError::Query { .. }
                     | ObserveError::Decode,
-                ) => (None, Some(now)),
+                ) => (None, Some(now), None),
                 Err(e) => return Err(e),
             },
-            None => (None, None),
+            None => (None, None, None),
         };
         let mut snap = map::to_snapshot(
             repo,
@@ -244,6 +350,12 @@ impl GithubForge {
             &self.transport.served_by(r),
         );
         snap.change.patch_failed_at = failed_at;
+        // The listed files (renames with their old path) replace the query's first page.
+        if let Some(listed) = files {
+            snap.change.files = listed.files;
+            snap.change.files_complete = listed.complete;
+            snap.change.files_listed = true;
+        }
         Ok(snap)
     }
 }
@@ -315,27 +427,22 @@ impl Forge for GithubForge {
                 from_kept = false;
                 let repo_data = data.repository.ok_or(ObserveError::NotFound)?;
                 let default_branch = repo_data.default_branch_ref.map(|b| b.name);
-                let prs = repo_data.pull_requests;
-                for pr in prs.nodes.iter().flatten() {
+                let query::PrPage { page_info, nodes } = repo_data.pull_requests;
+                for pr in nodes.into_iter().flatten() {
+                    let k = known.get(&pr.number);
                     snapshots.push(
-                        self.snapshot(
-                            &r,
-                            repo,
-                            pr,
-                            default_branch.as_deref(),
-                            known.get(&pr.number),
-                        )
-                        .await?,
+                        self.snapshot(&r, repo, pr, default_branch.as_deref(), k)
+                            .await?,
                     );
                 }
-                if !prs.page_info.has_next_page {
+                if !page_info.has_next_page {
                     done = None;
                     return Ok(());
                 }
                 if page == query::MAX_PAGES {
                     truncated = true;
                 }
-                cursor = prs.page_info.end_cursor;
+                cursor = page_info.end_cursor;
                 done = cursor.clone();
                 page += 1;
             }
@@ -384,11 +491,38 @@ impl Forge for GithubForge {
         match repo_data.pull_request {
             None => Ok(None),
             Some(pr) => Ok(Some(
-                self.snapshot(&r, repo, &pr, default_branch.as_deref(), known)
+                self.snapshot(&r, repo, pr, default_branch.as_deref(), known)
                     .await?,
             )),
         }
     }
+    /// One REST page: `GET /pulls?state=all&sort=updated&direction=desc&per_page=50`.
+    async fn recent_changes(
+        &self,
+        repo: &ForgeRepo,
+    ) -> Result<Option<Vec<super::forge::RecentChange>>, ObserveError> {
+        let r = Self::repo_ref(repo)?;
+        let path = format!(
+            "/repos/{}/{}/pulls?state=all&sort=updated&direction=desc&per_page={}",
+            r.owner,
+            r.name,
+            super::forge::RECENT_CHANGES
+        );
+        let (pulls, _): (Vec<crate::delivery::github::api::PullRequest>, _) =
+            self.transport.rest_get(&r, &path).await?;
+        Ok(Some(
+            pulls
+                .into_iter()
+                .map(|p| super::forge::RecentChange {
+                    number: p.number,
+                    open: p.state == "open" && p.merged_at.is_none(),
+                    title: p.title,
+                    source_branch: p.head.ref_,
+                })
+                .collect(),
+        ))
+    }
+
     async fn releases(
         &self,
         repo: &ForgeRepo,
@@ -412,6 +546,15 @@ impl Forge for GithubForge {
         target: &str,
     ) -> Result<Option<bool>, ObserveError> {
         self.read_contains(repo, commit, target).await
+    }
+
+    async fn merged_from(
+        &self,
+        repo: &ForgeRepo,
+        branch: &str,
+        base: &str,
+    ) -> Result<Option<Vec<super::model::LandedVia>>, ObserveError> {
+        self.read_merged_from(repo, branch, base).await
     }
 }
 

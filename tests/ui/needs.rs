@@ -292,7 +292,7 @@ async fn pr_files(app: &App, task: &Task, n: i64, sha: &str, files: &[&str]) {
     assert!(
         app.state
             .delivery
-            .apply_pr_files(task, &pr, sha, &files, false)
+            .apply_pr_files(task, &pr, sha, &files, false, true)
             .await
             .unwrap()
     );
@@ -473,22 +473,26 @@ async fn read_pr(app: &App, n: i64, sha: &str, state: &str) {
     read_pr_word(app, n, sha, state, None).await;
 }
 
-/// `read_pr`, from the single-PR endpoint with `mergeable_state` `word`.
+/// `read_pr`, with the merge-state word `word` (the engine records the forge's merge state).
 async fn read_pr_word(app: &App, n: i64, sha: &str, state: &str, word: Option<&str>) {
-    let pr: axle::delivery::github::api::PullRequest = serde_json::from_value(serde_json::json!({
-        "mergeable_state": word,
-        "number": n,
-        "state": state,
-        "title": "t",
-        "html_url": format!("https://github.com/acme/web-app/pull/{n}"),
-        "merged_at": null,
-        "merge_commit_sha": null,
-        "head": { "ref": "feat/x", "sha": sha },
-        "base": { "ref": "main", "repo": { "default_branch": "main" } },
-    }))
-    .unwrap();
-    let repo = axle::delivery::links::RepoRef::parse("acme/web-app").unwrap();
-    app.state.delivery.apply_pr(&repo, &pr, true).await.unwrap();
+    let snapshot = axle::store::PrSnapshot {
+        repo: "acme/web-app".into(),
+        number: n,
+        state: if state == "open" {
+            axle::domain::PrState::Open
+        } else {
+            axle::domain::PrState::Closed
+        },
+        title: "t".into(),
+        head_ref: "feat/x".into(),
+        head_sha: sha.into(),
+        base_ref: "main".into(),
+        default_branch: Some("main".into()),
+        merged_at: None,
+        merge_commit_sha: None,
+        mergeable: word.map(str::to_string),
+    };
+    app.state.delivery.apply_change(&snapshot).await.unwrap();
 }
 
 // Regression (review): closing a PR ends its overlaps, so reopening it starts a new episode

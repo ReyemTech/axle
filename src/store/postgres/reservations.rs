@@ -216,9 +216,12 @@ impl PostgresStore {
         }
         let id = task.id.as_uuid();
         // The head the last `pr_paths` event of this PR recorded (`None`: never, or cleared
-        // since). An event from before stacks names no repo: it was the task's one PR's.
-        let last: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT payload->>'head_sha' FROM task_events
+        // since), and whether its list was listed (an event from before `listed` was not).
+        // An event from before stacks names no repo: it was the task's one PR's.
+        let last: Option<(Option<String>, bool)> = sqlx::query_as(
+            "SELECT payload->>'head_sha',
+                    COALESCE(payload->>'listed', 'false') = 'true'
+               FROM task_events
               WHERE task_id = $1 AND kind = 'pr_paths'
                 AND payload->>'number' = $2::text
                 AND COALESCE(payload->>'repo', $3) = $3
@@ -241,7 +244,8 @@ impl PostgresStore {
         .into_iter()
         .collect();
         let next: BTreeSet<String> = w.paths.iter().cloned().collect();
-        let changed = last.flatten() != w.head_sha || current != next;
+        let (last_head, last_listed) = last.unwrap_or((None, false));
+        let changed = last_head != w.head_sha || current != next || (w.listed && !last_listed);
         if !changed {
             let task = live_task(&mut tx, &task).await?;
             tx.rollback().await?;

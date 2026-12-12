@@ -636,6 +636,9 @@ pub(crate) mod tests {
                 "please fix",
                 datetime!(2026-12-09 10:00 UTC),
             )),
+            number: None,
+            repliers: Vec::new(),
+            last: None,
         });
         let mut conflict = snapshot("aaaaaaaa1");
         conflict.change.merge_state = MergeState::Conflict;

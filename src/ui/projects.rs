@@ -345,7 +345,7 @@ pub async fn render_detail(
         })
         .collect();
     let token_expiry = state
-        .poller
+        .engine_handle
         .as_ref()
         .and_then(|p| p.token_expires())
         .map(|t| {

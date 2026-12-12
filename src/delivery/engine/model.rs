@@ -102,6 +102,9 @@ pub struct ChangedFile {
     pub additions: i64,
     pub deletions: i64,
     pub change: String,
+    /// The path a renamed file had before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -122,6 +125,11 @@ pub struct ChangeRequest {
     pub commits_complete: bool,
     pub files: Vec<ChangedFile>,
     pub files_complete: bool,
+    /// `files` is the forge's own per-file list read for this head and target (a renamed
+    /// file with its old path, cut at `MAX_PR_FILES`), not the query's first page. The next
+    /// observation of the same head and target carries it instead of reading it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_listed: bool,
     pub patch_hash: Option<String>,
     /// When reading this head's patch last failed (a transient or per-PR error, not a patch
     /// unknown by nature such as a missing or truncated file list). Set only while
@@ -227,6 +235,18 @@ pub struct Thread {
     pub path: Option<String>,
     pub line: Option<i64>,
     pub first: Option<Comment>,
+    /// The first comment's numeric id, the one the forge's REST API also uses (Axle's
+    /// review findings are keyed by it); `None` when the forge did not give one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<i64>,
+    /// Who else commented in the thread (logins, in order, first page only): a reply from
+    /// someone other than the first comment's author answers a finding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repliers: Vec<String>,
+    /// The thread's latest comment when it is not the first (a reply): a reviewer's new
+    /// reply is new feedback, which `findings_note` keys on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<Comment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +276,10 @@ pub struct PrSnapshot {
     /// Releases and deployments read for a merged PR (`None`: not read).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryView>,
+    /// Whether a merged PR whose stack walk does not reach the default branch landed there
+    /// anyway (`None`: not checked). See `LandingView`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing: Option<LandingView>,
     /// Facts observer extensions attached, by extension key (see `ObserverExtension`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -327,7 +351,61 @@ pub struct DeliveryView {
     pub commit: Option<String>,
 }
 
+/// Where a merged change request that did not merge into the default branch went, as the
+/// observer read it from the forge: whether the default branch contains its merge commit
+/// (a parent PR the engine never observed merged it there, or a merge queue landed it while
+/// its base still named the parent's branch), and the PR that merged its target branch into
+/// the default branch (a squash or rebase merge of that parent rewrites the commits, so the
+/// containment is false yet the work landed with it).
+///
+/// It describes `commit` against `default_branch` only: a snapshot with another merge commit
+/// or default branch ignores it. Containment only moves from false to true, so the observer
+/// reads it again while it is not true and stops once it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingView {
+    #[serde(with = "time::serde::rfc3339")]
+    pub read_at: OffsetDateTime,
+    /// The change request's own merge commit, the one checked.
+    pub commit: String,
+    pub default_branch: String,
+    /// The default branch contains `commit`; `None`: not answered (`error`, or the forge
+    /// cannot compare).
+    pub contained: Option<bool>,
+    /// The change request whose source branch is the one this one merged into and which
+    /// merged into the default branch, the latest such (`None`: none found or not read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<LandedVia>,
+    /// The error class of the read that failed on this check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// A change request that merged a branch into the default branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandedVia {
+    pub number: i64,
+    pub merge_commit_sha: Option<String>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub merged_at: Option<OffsetDateTime>,
+}
+
+impl LandingView {
+    /// Whether this view describes `s` as it is now: the same merge commit and default branch.
+    pub fn describes(&self, s: &PrSnapshot) -> bool {
+        s.change
+            .merge_commit_sha
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case(&self.commit))
+            && s.change.default_branch.as_deref() == Some(self.default_branch.as_str())
+    }
+}
+
 impl PrSnapshot {
+    /// The landing view that describes this snapshot (`LandingView::describes`).
+    pub fn current_landing(&self) -> Option<&LandingView> {
+        self.landing.as_ref().filter(|v| v.describes(self))
+    }
+
     pub fn key(&self) -> store::PrKey {
         self.repo.key(self.change.number)
     }
@@ -399,12 +477,14 @@ mod tests {
                 }],
                 commits_complete: true,
                 files: vec![ChangedFile {
+                    previous_path: None,
                     path: "src/a.rs".into(),
                     additions: 3,
                     deletions: 1,
                     change: "modified".into(),
                 }],
                 files_complete: true,
+                files_listed: false,
                 patch_hash: Some("deadbeef".into()),
                 patch_failed_at: None,
                 merge_commit_sha: Some("ccc".into()),
@@ -434,11 +514,14 @@ mod tests {
             },
             threads: Threads {
                 items: vec![Thread {
+                    number: None,
+                    repliers: Vec::new(),
                     resolved: false,
                     outdated: true,
                     path: Some("src/a.rs".into()),
                     line: Some(12),
                     first: Some(comment("t1")),
+                    last: None,
                 }],
                 complete: true,
             },
@@ -449,6 +532,7 @@ mod tests {
             taken_at: datetime!(2026-12-09 12:00 UTC),
             observed_with: "env:AXL_GITHUB_TOKEN".into(),
             delivery: None,
+            landing: None,
             extra: Default::default(),
             extra_errors: Default::default(),
         }

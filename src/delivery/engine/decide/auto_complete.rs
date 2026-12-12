@@ -20,7 +20,9 @@ use time::format_description::well_known::Rfc3339;
 
 use super::marks::{AT, CAP_REACHED, REQUESTED_HEAD, REVIEWED_HEAD};
 use super::{Action, ActionKind, Decision, RuleContext, RuleId, StackMember, short};
-use crate::delivery::engine::model::{CheckRollup, CrState, MergeState, PrSnapshot, Verdict};
+use crate::delivery::engine::model::{
+    CheckRollup, CrState, LandedVia, LandingView, MergeState, PrSnapshot, Verdict,
+};
 use crate::domain::{DeliveryStage, TaskStatus};
 use crate::store::EngineMark;
 
@@ -212,11 +214,23 @@ pub struct Landed {
     pub at: Option<OffsetDateTime>,
 }
 
-/// Where `s` (merged) landed, directly or through its merged `parents` (nearest first): the
-/// legacy `landing`'s rule on snapshots. Merging into a parent's branch after that parent
-/// merged leaves the commits on that branch; an open parent's branch is still waiting; a
-/// closed parent's never lands.
-pub fn landing_commit(s: &PrSnapshot, parents: &[PrSnapshot]) -> Result<Landed, String> {
+/// What the walk over a merged PR's stack parents found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Walk {
+    /// The chain of merged parents reached the default branch.
+    Landed(Landed),
+    /// It merged into an open parent's branch: it follows that PR until it merges.
+    Follows(String),
+    /// The walk does not reach the default branch (no parent snapshot for the branch it
+    /// merged into, a parent closed without merging, or a merge into a parent's branch after
+    /// that parent merged); the observer's `LandingView` may still show it landed.
+    NotReached(String),
+}
+
+/// The walk over `s`'s (merged) snapshot `parents` (nearest first): the legacy `landing`'s
+/// rule. Merging into a parent's branch after that parent merged leaves the commits on that
+/// branch; an open parent's branch is still waiting; a closed parent's never lands.
+pub fn walk(s: &PrSnapshot, parents: &[PrSnapshot]) -> Walk {
     let default = s.change.default_branch.as_deref();
     let mut cur = s;
     for p in std::iter::once(None).chain(parents.iter().map(Some)) {
@@ -227,13 +241,13 @@ pub fn landing_commit(s: &PrSnapshot, parents: &[PrSnapshot]) -> Result<Landed, 
             }
             match p.change.state {
                 CrState::Open => {
-                    return Err(format!(
+                    return Walk::Follows(format!(
                         "merged into PR #{}'s branch `{branch}`; it follows that PR until it merges",
                         p.change.number
                     ));
                 }
                 CrState::Closed => {
-                    return Err(format!(
+                    return Walk::NotReached(format!(
                         "merged into PR #{}'s branch `{branch}`, which was closed without merging",
                         p.change.number
                     ));
@@ -243,7 +257,7 @@ pub fn landing_commit(s: &PrSnapshot, parents: &[PrSnapshot]) -> Result<Landed, 
             if let (Some(mine), Some(theirs)) = (cur.change.merged_at, p.change.merged_at)
                 && mine > theirs
             {
-                return Err(format!(
+                return Walk::NotReached(format!(
                     "merged into PR #{}'s branch `{branch}` after that PR merged; the commits \
                      stayed on that branch",
                     p.change.number
@@ -252,17 +266,87 @@ pub fn landing_commit(s: &PrSnapshot, parents: &[PrSnapshot]) -> Result<Landed, 
             cur = p;
         }
         if default.is_some() && Some(cur.change.target_branch.as_str()) == default {
-            return Ok(Landed {
+            return Walk::Landed(Landed {
                 by: cur.change.number,
                 sha: cur.change.merge_commit_sha.clone(),
                 at: cur.change.merged_at,
             });
         }
     }
-    Err(format!(
+    Walk::NotReached(format!(
         "merged into `{}`, not the default branch",
         s.change.target_branch
     ))
+}
+
+/// Whether the observer should read where merged `s` landed (`LandingView`): its walk does
+/// not reach the default branch (an open parent still means it follows that PR, and nothing
+/// is read), and no view already shows it landed for good.
+pub fn needs_landing_check(s: &PrSnapshot, parents: &[PrSnapshot]) -> bool {
+    s.change.state == CrState::Merged
+        && matches!(walk(s, parents), Walk::NotReached(_))
+        && s.current_landing()
+            .is_none_or(|v| v.contained != Some(true) && via_after(v, s).is_none())
+}
+
+/// `v`'s PR that merged `s`'s target branch into the default branch at or after `s` merged
+/// (an unknown time counts: GitHub lists only merged ones).
+fn via_after<'a>(v: &'a LandingView, s: &PrSnapshot) -> Option<&'a LandedVia> {
+    v.via
+        .as_ref()
+        .filter(|p| match (p.merged_at, s.change.merged_at) {
+            (Some(theirs), Some(mine)) => theirs >= mine,
+            _ => true,
+        })
+}
+
+/// Where `s` (merged) landed, directly or through its merged `parents` (nearest first).
+///
+/// The walk over the parents' snapshots decides first (`walk`): landed, or following an
+/// open parent. When it does not reach the default branch, the observer's `LandingView`
+/// (what the forge says now) decides, as ground truth:
+///
+/// - the default branch contains `s`'s merge commit (a parent the engine never observed
+///   merged it there, or a merge queue landed it while its base still named the parent's
+///   branch): landed with that commit, by the PR that merged its target branch into the
+///   default branch after it when one is known, else by `s` itself;
+/// - it does not, but a PR from the branch `s` merged into merged into the default branch
+///   after `s` merged (a squash or rebase merge rewrote the commits): landed with that PR's
+///   merge commit;
+/// - the read failed: not landed, with why ("couldn't verify landing").
+pub fn landing_commit(s: &PrSnapshot, parents: &[PrSnapshot]) -> Result<Landed, String> {
+    let why = match walk(s, parents) {
+        Walk::Landed(l) => return Ok(l),
+        Walk::Follows(why) => return Err(why),
+        Walk::NotReached(why) => why,
+    };
+    let Some(v) = s.current_landing() else {
+        return Err(why);
+    };
+    let via = via_after(v, s);
+    if v.contained == Some(true) {
+        return Ok(Landed {
+            by: via.map_or(s.change.number, |p| p.number),
+            sha: Some(v.commit.clone()),
+            at: via.and_then(|p| p.merged_at).or(s.change.merged_at),
+        });
+    }
+    if let Some(p) = via {
+        return Ok(Landed {
+            by: p.number,
+            sha: p.merge_commit_sha.clone(),
+            at: p.merged_at,
+        });
+    }
+    match (&v.error, v.contained) {
+        (Some(class), _) => Err(format!("{why}; couldn't verify landing: {class}")),
+        (None, Some(false)) => Err(format!(
+            "{why}; `{}` does not contain its merge commit {}",
+            v.default_branch,
+            short(&v.commit)
+        )),
+        (None, _) => Err(why),
+    }
 }
 
 /// `s`'s stack parents among `candidates` (snapshots of the same repository), nearest
@@ -1003,6 +1087,9 @@ mod tests {
         );
         let mut threads = clean();
         threads.threads.items.push(Thread {
+            last: None,
+            number: None,
+            repliers: Vec::new(),
             resolved: false,
             outdated: true,
             path: None,
@@ -1113,6 +1200,9 @@ mod tests {
         );
         c.created_at = datetime!(2026-12-09 11:00 UTC);
         s.threads.items.push(Thread {
+            last: None,
+            number: None,
+            repliers: Vec::new(),
             resolved: false,
             outdated: false,
             path: None,
