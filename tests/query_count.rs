@@ -672,7 +672,7 @@ async fn store_calls_per_route() {
     // A full page computes the top bar's shared counts when no tab is open; they include the
     // human inbox's unread count (one read) since the live counters (Activity's "N unread").
     // Quick scope choices add one constant-time project_activity read to rank the five
-    // projects with the newest activity.
+    // projects with the newest activity on each full-page request.
     let budget = |route: &str, cost: &Cost, max: u64| {
         assert!(
             cost.calls <= max,
@@ -690,46 +690,46 @@ async fn store_calls_per_route() {
     budget("counters, shared", &counters_shared, 0);
     // UI rework 6/6: the board has no project picker of its own (the top bar's scope), so
     // it no longer reads which projects have board work.
-    budget("board, boosted", &board_boosted, 35);
+    budget("board, boosted", &board_boosted, 36);
     budget("snooze in place", &snooze, 4);
     budget("ack in place", &ack, 6);
 
     // Home: the shared counts (computed here, no tab open), the panel's task lists by state,
     // its agents' sessions and Recent (the shared counts include the unread count).
-    budget("home", &overview, 34);
-    budget("home, boosted", &home_boosted, 14);
+    budget("home", &overview, 35);
+    budget("home, boosted", &home_boosted, 15);
     budget("home attention re-fetch", &home_attention, 3);
     budget("home panel re-fetch", &home_panel, 14);
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
-    budget("activity", &activity, 24);
-    budget("activity, all messages", &activity_all, 24);
+    budget("activity", &activity, 25);
+    budget("activity, all messages", &activity_all, 25);
     // The cross-replica event relay adds one outbox page read on each request.
-    budget("activity, finished", &finished, 22);
-    budget("activity, boosted", &activity_boosted, 5);
-    budget("activity finished, boosted", &finished_boosted, 2);
+    budget("activity, finished", &finished, 23);
+    budget("activity, boosted", &activity_boosted, 6);
+    budget("activity finished, boosted", &finished_boosted, 3);
     // The strip's shared counts include the unread count (one read).
-    budget("board", &board_page, 55);
+    budget("board", &board_page, 56);
     // Projects: one read each for the projects, deliveries, settings and webhook health,
     // the task lists by state Home reads too, and the top bar; nothing per project.
-    budget("projects", &projects, 30);
-    budget("projects, boosted", &projects_boosted, 10);
+    budget("projects", &projects, 31);
+    budget("projects, boosted", &projects_boosted, 11);
     // A project's page: its delivery, webhook, signals, autonomy status and recent wakes.
-    budget("project page", &project_page, 36);
-    budget("project page, boosted", &project_boosted, 14);
+    budget("project page", &project_page, 37);
+    budget("project page, boosted", &project_boosted, 15);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page).
-    budget("settings", &settings, 20);
-    budget("settings, a project", &settings_project, 20);
-    budget("settings, boosted", &settings_boosted, 2);
+    budget("settings", &settings, 21);
+    budget("settings, a project", &settings_project, 21);
+    budget("settings, boosted", &settings_boosted, 3);
     // A save in place: the scope's rows before, the write, its outbox row; the row it
     // answers with reads the (just cleared, then cached) settings once.
     budget("setting saved in place", &setting_saved, 4);
-    budget("needs", &needs, 20);
+    budget("needs", &needs, 21);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
-    budget("task page", &task, 46);
+    budget("task page", &task, 47);
     // Engine: the top bar and one read per panel (queue, repos, failures, budget).
-    budget("engine", &engine, 26);
+    budget("engine", &engine, 27);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     budget("mcp whoami", &whoami, 7);
