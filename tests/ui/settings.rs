@@ -111,11 +111,11 @@ async fn the_review_request_settings_render_with_the_tooltip_and_save() {
             "review.reviewer_login"
         ]
     );
-    // The message and the login are text fields with their values.
+    // The message is a textarea (it may hold line breaks), the login a text field.
     assert_eq!(
-        page.attrs(
-            &format!("{} input[type=text]", row("review.request_message")),
-            "value"
+        select_texts(
+            &page,
+            &format!("{} textarea", row("review.request_message"))
         ),
         ["@codex review"]
     );
@@ -650,4 +650,73 @@ async fn without_script_a_section_saves_only_what_changed() {
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_multiline_review_message_survives_a_section_save() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let message = "@codex review\nFocus on the store changes.";
+    axle::service::settings::set(
+        &*app.state.store,
+        app.state.clock.now(),
+        SettingScope::User,
+        "review.request_message",
+        &json!(message),
+    )
+    .await
+    .unwrap();
+    // It renders in a textarea with its line break, not a one-line input that drops it.
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    let field = format!("{} textarea", row("review.request_message"));
+    assert_eq!(page.attrs(&field, "name"), ["review.request_message:value"]);
+    assert_eq!(select_texts(&page, &field), [message]);
+    assert!(
+        page.attrs(
+            &format!("{} input[type=text]", row("review.request_message")),
+            "value"
+        )
+        .is_empty()
+    );
+    // Without script the section posts every row as the browser sends it (a textarea's
+    // line breaks as CRLF); changing another setting keeps the message's line break.
+    let r = app
+        .post_form(
+            "/ui/settings/section",
+            Some(&cookie),
+            &form(
+                &csrf,
+                &[
+                    ("scope", "user"),
+                    ("section", "review"),
+                    ("review.max_rounds:value", "7"),
+                    (
+                        "review.request_message:value",
+                        "@codex review\r\nFocus on the store changes.",
+                    ),
+                    ("review.request_as:value", "app"),
+                    (
+                        "review.reviewer_login:value",
+                        "chatgpt-codex-connector[bot]",
+                    ),
+                    ("review.blocking_severity:value", "P2"),
+                    ("review.local:value", "true"),
+                    ("review.local_rounds:value", "2"),
+                    ("review.local_reviewer:value", "auto"),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(
+        stored(&app, SettingScope::User, "review.max_rounds").await,
+        Some(json!(7))
+    );
+    assert_eq!(
+        stored(&app, SettingScope::User, "review.request_message").await,
+        Some(json!(message))
+    );
+    let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert_eq!(select_texts(&page, &field), [message]);
 }

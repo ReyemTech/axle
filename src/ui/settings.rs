@@ -643,10 +643,15 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                 placeholder: "",
             },
         ],
+        // Free text may hold line breaks, which a one-line input would drop on save.
         Kind::Text { .. } | Kind::Login => vec![Field {
             name: "value",
             label: "Value",
-            control: "text",
+            control: if matches!(e.spec.kind, Kind::Text { .. }) {
+                "textarea"
+            } else {
+                "text"
+            },
             options: vec![],
             value: v.as_str().unwrap_or_default().to_string(),
             min: 0,
@@ -793,7 +798,9 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
             Ok(n) => json!(n),
             Err(_) => return Err(UiError::Invalid("Not saved: enter a whole number.".into())),
         },
-        Kind::Choice(_) | Kind::Text { .. } | Kind::Login => json!(get("value")),
+        Kind::Choice(_) | Kind::Login => json!(get("value")),
+        // A textarea posts its line breaks as CRLF; store them as LF.
+        Kind::Text { .. } => json!(get("value").replace("\r\n", "\n")),
         Kind::DefaultView => json!({
             "page": get("page"),
             "layout": get("layout"),

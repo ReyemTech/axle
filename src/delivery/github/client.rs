@@ -438,7 +438,17 @@ impl GithubClient {
             self.count(crate::metrics::GithubResult::Sent);
             return Ok(());
         }
-        Err(classify(resp.status(), resp.headers(), self.clock.now()))
+        let status = resp.status();
+        if poster == Poster::Pat && status == StatusCode::FORBIDDEN {
+            // A 403 with no rate-limit signal refuses the owner's token on this repo
+            // (`NotFound`, so the caller falls back to the App); a rate limit stays one.
+            let headers = resp.headers().clone();
+            let body = resp.bytes().await.unwrap_or_default();
+            return Err(
+                rate_limit(403, &headers, &body, self.clock.now()).unwrap_or(GhError::NotFound)
+            );
+        }
+        Err(classify(status, resp.headers(), self.clock.now()))
     }
 
     async fn fetch<T: DeserializeOwned>(

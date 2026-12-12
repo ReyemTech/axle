@@ -1027,3 +1027,83 @@ store_matrix!(engine_review_request_follows_the_settings, |store: Arc<
     assert!(!body.contains("Posted with the GitHub App"), "{body}");
     assert_eq!(posted().len(), 4);
 });
+
+store_matrix!(
+    engine_review_request_falls_back_when_github_refuses_the_pat,
+    |store: Arc<dyn Store>| async move {
+        use axle::delivery::github::client::GithubClient;
+        use common::github_stub::{GithubStub, StubResponse};
+        use serde_json::json;
+        let f = fx(store).await;
+        let stub = GithubStub::start().await;
+        let created = || StubResponse::json(201, json!({ "id": 1 }));
+        // The owner's token resolves, but GitHub gives it no access to the repo: a 404, then a
+        // plain 403 (no rate-limit signal). Each time the App posts instead.
+        stub.on(
+            "POST",
+            COMMENTS,
+            vec![
+                StubResponse::json(404, json!({ "message": "Not Found" })),
+                created(),
+                StubResponse::json(403, json!({ "message": "Resource not accessible" })),
+                created(),
+            ],
+        );
+        let client = GithubClient::new(
+            stub.url.clone(),
+            Arc::new(AppAndPat { pat: true }),
+            f.store.clone(),
+            f.clock.clone(),
+        );
+        let t = f.task().await;
+        axle::service::settings::set(
+            &*f.store,
+            f.clock.now(),
+            axle::settings::SettingScope::Project(t.project_id),
+            "review.request_as",
+            &json!("pat"),
+        )
+        .await
+        .unwrap();
+        let posted = || {
+            stub.requests()
+                .into_iter()
+                .filter(|r| r.method == "POST" && r.path_and_query == COMMENTS)
+                .map(|r| {
+                    let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+                    (
+                        r.authorization.unwrap_or_default(),
+                        body["body"].as_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let note = "_Posted with the GitHub App: review.request_as is pat, but GitHub refused \
+                your token on this repository (the server log says why)._";
+
+        for (round, sent) in [(2, 2), (3, 4)] {
+            let e = f
+                .delivery
+                .engine_request_review(&client, &t, &f.pr().await, "aaaaaaaa1", round, round > 2)
+                .await
+                .unwrap();
+            match &e {
+                Effect::Done(d) => assert!(d.contains("Posted with the GitHub App"), "{d}"),
+                other => panic!("{other:?}"),
+            }
+            let all = posted();
+            assert_eq!(all.len(), sent);
+            let (pat_auth, pat_body) = &all[sent - 2];
+            assert_eq!(pat_auth, "Bearer pat-tok");
+            assert!(
+                !pat_body.contains("Posted with the GitHub App"),
+                "{pat_body}"
+            );
+            let (auth, body) = &all[sent - 1];
+            assert_eq!(auth, "Bearer app-tok");
+            assert!(body.contains(note), "{body}");
+            assert!(body.contains(&format!("round {round} of 5")), "{body}");
+            assert!(body.ends_with("<!-- axl:review-request -->"), "{body}");
+        }
+    }
+);

@@ -75,6 +75,16 @@ pub fn request_body(
     body
 }
 
+/// Whether `e`, from a post with the owner's token, is a definitive refusal of that token
+/// (no access to the repo, not accepted, or no longer resolvable), so the App should post.
+fn refuses_token(e: &crate::delivery::github::client::GhError) -> bool {
+    use crate::delivery::github::client::GhError;
+    matches!(
+        e,
+        GhError::NotFound | GhError::Unauthorized | GhError::NoToken | GhError::Credential(_)
+    )
+}
+
 /// What `request_round` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Requested {
@@ -224,19 +234,33 @@ impl DeliveryService {
             .pat_login()
             .await
             .unwrap_or_else(|| repo.owner.clone());
-        let body = request_body(
-            &settings.review_request_message(),
-            &owner,
-            rounds,
-            settings.review_max_rounds(),
-            head,
-            note.as_deref(),
-        );
+        let message = settings.review_request_message();
+        let max = settings.review_max_rounds();
+        let body = request_body(&message, &owner, rounds, max, head, note.as_deref());
         match client.post_comment_as(repo, number, &body, poster).await {
             Ok(()) => match note {
                 Some(note) => Requested::PostedWithApp(note),
                 None => Requested::Posted,
             },
+            // GitHub refused the owner's token on this repo (no access, or not accepted):
+            // the App posts instead, as when there is no token, and the log says why.
+            Err(e) if poster == Poster::Pat && refuses_token(&e) => {
+                eprintln!(
+                    "axl: github: review.request_as is pat, but GitHub refused the token on \
+                     PR #{number} of {repo}: {e}; posting with the GitHub App"
+                );
+                let note = "Posted with the GitHub App: review.request_as is pat, but GitHub \
+                            refused your token on this repository (the server log says why)."
+                    .to_string();
+                let body = request_body(&message, &owner, rounds, max, head, Some(&note));
+                match client
+                    .post_comment_as(repo, number, &body, Poster::Write)
+                    .await
+                {
+                    Ok(()) => Requested::PostedWithApp(note),
+                    Err(e) => Requested::Failed(e),
+                }
+            }
             Err(e) => Requested::Failed(e),
         }
     }
