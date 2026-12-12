@@ -13,7 +13,7 @@ use axle::delivery::engine::perform::{PerformTarget, Performed, Performer, Servi
 use axle::delivery::engine::registry::ActionHandlers;
 use axle::domain::{DeliveryStage, MessageKind, SessionId, Task, TaskId, TaskStatus};
 use axle::service::delivery::DeliveryService;
-use axle::service::delivery::engine_effects::{Effect, Feedback};
+use axle::service::delivery::engine_effects::{Effect, Feedback, MainFixed};
 use axle::service::identity::{IdentityInput, IdentityService};
 use axle::service::tasks::{Caller, NewTask, TaskService};
 use axle::store::{PrKey, Store};
@@ -308,6 +308,65 @@ store_matrix!(
             .await
             .unwrap();
         assert_eq!(f.notes(subject).await, 1);
+    }
+);
+
+store_matrix!(
+    engine_effect_main_fixed_respects_an_open_parent,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let (t, pr) = (f.task().await, f.pr().await);
+        let failing = vec!["test".to_string()];
+        let body = |subject: &'static str| {
+            let f = &f;
+            async move {
+                f.store
+                    .task_thread(f.task)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .rev()
+                    .find(|m| m.subject.as_deref() == Some(subject))
+                    .expect("the owner is told")
+                    .body
+            }
+        };
+        let stacked = MainFixed {
+            branch: "main",
+            main_sha: "mmmmmmmm2",
+            failing: &failing,
+            base: "feat/parent",
+            parent: Some(8),
+        };
+        f.delivery
+            .engine_main_fixed_note(&t, &pr, "aaaaaaaa1", &stacked, None)
+            .await
+            .unwrap();
+        let note = body("Main is fixed: update PR #9").await;
+        assert!(note.contains("stacked on open parent PR #8"), "{note}");
+        assert!(
+            note.contains("git rebase --onto origin/feat/parent"),
+            "{note}"
+        );
+        assert!(!note.contains("Rebase the branch onto main"), "{note}");
+        // Without an open parent: rebase onto main, as before.
+        f.delivery
+            .engine_main_fixed_note(
+                &t,
+                &pr,
+                "bbbbbbbb2",
+                &MainFixed {
+                    parent: None,
+                    base: "main",
+                    ..stacked
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let note = body("Main is fixed: update PR #9").await;
+        assert!(note.contains("Rebase the branch onto main"), "{note}");
+        assert!(!note.contains("stacked"), "{note}");
     }
 );
 

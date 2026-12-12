@@ -16,7 +16,7 @@ use super::registry::{ActionHandlers, ActionTarget, HandlerOutcome};
 use super::restack::{merged_chain, restack_guidance};
 use crate::delivery::github::client::{GhError, GithubClient};
 use crate::domain::{Task, TaskPr};
-use crate::service::delivery::engine_effects::{Effect, Feedback};
+use crate::service::delivery::engine_effects::{Effect, Feedback, MainFixed};
 use crate::service::delivery::{DeliveryError, DeliveryService};
 use crate::store::PrKey;
 
@@ -304,8 +304,17 @@ impl ServicePerformer {
                 branch,
                 main_sha,
                 failing,
+                base,
+                parent,
             } => {
-                d.engine_main_fixed_note(task, pr, head, branch, main_sha, failing, since)
+                let fixed = MainFixed {
+                    branch,
+                    main_sha,
+                    failing,
+                    base,
+                    parent: *parent,
+                };
+                d.engine_main_fixed_note(task, pr, head, &fixed, since)
                     .await?
             }
             ActionKind::Custom { .. } => unreachable!("custom kinds go to their handler"),

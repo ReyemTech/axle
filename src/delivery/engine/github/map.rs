@@ -127,13 +127,14 @@ fn rollup_checks(rollup_node: Option<&GqlRollup>, required: &HashSet<&str>) -> C
 /// (`main_ref!`); `None` when the ref did not name a commit.
 pub(crate) fn main_view(r: &Named) -> Option<MainView> {
     let commit = r.target.as_ref().filter(|c| !c.oid.is_empty())?;
+    let required = protection_names(r.branch_protection_rule.as_ref());
+    let mut names: Vec<String> = required.iter().map(|n| n.to_string()).collect();
+    names.sort();
     Some(MainView {
         branch: r.name.clone(),
         sha: commit.oid.clone(),
-        checks: rollup_checks(
-            commit.status_check_rollup.as_ref(),
-            &protection_names(r.branch_protection_rule.as_ref()),
-        ),
+        checks: rollup_checks(commit.status_check_rollup.as_ref(), &required),
+        required: names,
     })
 }
 
@@ -688,9 +689,11 @@ mod main_view_tests {
                     {"__typename": "StatusContext", "context": "ci/docs", "state": "SUCCESS"}
                 ]}}},
             "branchProtectionRule": {"requiredStatusCheckContexts": [],
-                "requiredStatusChecks": [{"context": "test"}]}
+                "requiredStatusChecks": [{"context": "test"}, {"context": "e2e"}]}
         }));
         let m = main_view(&r).expect("a commit target maps");
+        // Every required name, including `e2e`, which has not reported on this head.
+        assert_eq!(m.required, vec!["e2e".to_string(), "test".to_string()]);
         assert_eq!((m.branch.as_str(), m.sha.as_str()), ("main", "mmm1"));
         assert_eq!(m.checks.rollup, CheckRollup::Failing);
         let test = &m.checks.items[0];

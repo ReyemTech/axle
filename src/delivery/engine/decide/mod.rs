@@ -130,11 +130,14 @@ pub enum ActionKind {
         failing: Vec<String>,
     },
     /// A note in the task's thread and a wake: a held CI failure's `branch` is green again
-    /// at `main_sha`; update the branch and run CI again.
+    /// at `main_sha`; update the branch and run CI again. `parent`: an open stacked parent
+    /// whose branch is the PR's `base`, so the PR restacks onto it instead of onto `branch`.
     NoteMainFixed {
         branch: String,
         main_sha: String,
         failing: Vec<String>,
+        base: String,
+        parent: Option<i64>,
     },
     /// An embedder's action, performed by the `ActionHandler` registered for `kind`.
     Custom {
@@ -268,12 +271,20 @@ impl ActionKind {
                 branch,
                 main_sha,
                 failing,
-            }
-            | Self::NoteMainFixed {
+            } => json!({ "branch": branch, "main_sha": main_sha, "failing": failing }),
+            Self::NoteMainFixed {
                 branch,
                 main_sha,
                 failing,
-            } => json!({ "branch": branch, "main_sha": main_sha, "failing": failing }),
+                base,
+                parent,
+            } => json!({
+                "branch": branch,
+                "main_sha": main_sha,
+                "failing": failing,
+                "base": base,
+                "parent": parent,
+            }),
             Self::Custom { payload, .. } => payload.clone(),
         }
     }
@@ -523,6 +534,18 @@ pub fn request_answered(
 }
 
 /// The first 7 characters of a SHA.
+/// The PR's open stacked parent: the nearest stored parent snapshot that is open and whose
+/// source branch is this PR's target. A PR stacked on one restacks onto it, never onto the
+/// default branch.
+pub fn open_parent(s: &PrSnapshot, ctx: &RuleContext) -> Option<i64> {
+    ctx.parents
+        .first()
+        .filter(|p| {
+            p.change.state == CrState::Open && p.change.source_branch == s.change.target_branch
+        })
+        .map(|p| p.change.number)
+}
+
 pub fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
 }

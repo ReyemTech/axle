@@ -55,7 +55,7 @@ impl crate::delivery::engine::registry::Rule for CiNote {
         if let Some(reason) = super::open_skip(s, ctx) {
             return Decision::skip(RuleId("ci_note"), reason);
         }
-        if let Some(d) = super::main_red::decide(s, marks) {
+        if let Some(d) = super::main_red::decide(s, marks, super::open_parent(s, ctx)) {
             return d;
         }
         rule(s)

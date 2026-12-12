@@ -687,11 +687,14 @@ repository only. A project without stages never causes a request.
   check that fails on the PR but passes on main still notes and wakes as usual, even on a
   held head; on a held head, a failing check main has not reported yet or is still running
   stays held. Once main's head is green again on positive evidence (its combined status
-  passed, or every required check passed, or the checks that failed on both now pass
-  there; a new main commit whose CI has not reported yet does not count), a PR still
-  failing on the held head gets one note and wake, "Main is fixed: update PR #12", asking to rebase onto
-  main (or merge main in) and push so CI runs again. Each repository is judged by its own
-  main only, so one project's red main never holds another's PRs.
+  passed, or every check the protection rule requires reported and passed, or the checks
+  that failed on both now pass there with no required check missing or failing; a new main
+  commit whose CI has not reported yet does not count), a PR still failing on the held head
+  gets one note and wake, "Main is fixed: update PR #12", asking to rebase onto main (or
+  merge main in) and push so CI runs again. A PR stacked on an open parent PR is instead
+  told to restack onto the parent's branch (`gh stack rebase`), never onto main while the
+  parent is open. Each repository is judged by its own main only, so one project's red main
+  never holds another's PRs.
 - **Reviews.** Each reviewer's latest approval or change request counts; one change
   request outweighs any approval. New change requests and new review comments on the diff
   are posted into the task's thread, once each, as a system note: "Changes requested on PR

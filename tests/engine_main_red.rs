@@ -287,7 +287,7 @@ store_matrix!(
             .find(|m| m.subject.as_deref() == Some(MAIN_FIXED))
             .unwrap();
         assert!(
-            note.body.contains("rebase the branch onto main"),
+            note.body.contains("Rebase the branch onto main"),
             "{}",
             note.body
         );

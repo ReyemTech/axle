@@ -4,8 +4,10 @@
 //! on an open parent is told to restack onto the parent, not to rebase onto the default
 //! branch.
 
-use super::{Action, ActionKind, Decision, RuleContext, RuleId, open_skip, pr_label, short};
-use crate::delivery::engine::model::{CrState, MergeState, PrSnapshot};
+use super::{
+    Action, ActionKind, Decision, RuleContext, RuleId, open_parent, open_skip, pr_label, short,
+};
+use crate::delivery::engine::model::{MergeState, PrSnapshot};
 use crate::domain::TaskStatus;
 use crate::store::EngineMark;
 
@@ -41,11 +43,7 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
             ));
         }
     }
-    let parent = ctx
-        .parents
-        .first()
-        .filter(|p| p.change.state == CrState::Open && p.change.source_branch == base)
-        .map(|p| p.change.number);
+    let parent = open_parent(s, ctx);
     let reason = match parent {
         Some(p) => format!(
             "head {} conflicts with its open parent PR #{p} (`{base}`): restack onto it",
@@ -139,7 +137,7 @@ mod tests {
             "task is blocked; conflicts are noted only while it is claimed or delivering"
         );
         let mut s = conflicting();
-        s.change.state = CrState::Merged;
+        s.change.state = crate::delivery::engine::model::CrState::Merged;
         assert_eq!(rule(&s, &ctx(TaskStatus::Claimed)).reason(), "PR is merged");
     }
 

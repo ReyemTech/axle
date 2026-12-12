@@ -41,8 +41,9 @@ pub fn mark_detail(branch: &str, main_sha: &str, failing: &[String]) -> serde_js
 }
 
 /// `ci_note`'s decision when main's state changes it; `None`: the plain CI note rule
-/// decides. Only for a PR whose CI is failing on its head.
-pub fn decide(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
+/// decides. Only for a PR whose CI is failing on its head. `parent`: the PR's open stacked
+/// parent (`open_parent`), which the "main is fixed" nudge restacks onto instead of main.
+pub fn decide(s: &PrSnapshot, marks: &[EngineMark], parent: Option<i64>) -> Option<Decision> {
     if s.checks.rollup != CheckRollup::Failing {
         return None;
     }
@@ -141,12 +142,17 @@ pub fn decide(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
             ),
         ));
     }
+    let base = s.change.target_branch.clone();
+    let restack = match parent {
+        Some(p) => format!("; stacked on open parent PR #{p} (`{base}`): restack onto it"),
+        None => String::new(),
+    };
     Some(Decision::Act(Action {
         rule: RuleId::CI_NOTE,
         idempotency_key: format!("ci_note:main_fixed:{}@{head}:main:{held_main}", pr_label(s)),
         reason: format!(
             "main is fixed ({} green at {}): the held failure on head {} needs an update and \
-             a CI run",
+             a CI run{restack}",
             main.branch,
             short(&main.sha),
             short(head)
@@ -155,6 +161,8 @@ pub fn decide(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
             branch: main.branch.clone(),
             main_sha: main.sha.clone(),
             failing,
+            base,
+            parent,
         },
     }))
 }
@@ -175,6 +183,11 @@ mod tests {
 
     const HEAD: &str = "aaaaaaaa1";
 
+    /// `decide` for a PR without an open stacked parent.
+    fn decide(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
+        super::decide(s, marks, None)
+    }
+
     fn check(name: &str, state: CheckState, required: bool) -> Check {
         Check {
             name: name.into(),
@@ -189,6 +202,11 @@ mod tests {
         MainView {
             branch: "main".into(),
             sha: sha.into(),
+            required: items
+                .iter()
+                .filter(|c| c.required)
+                .map(|c| c.name.clone())
+                .collect(),
             checks: Checks {
                 rollup,
                 items,
@@ -431,6 +449,30 @@ mod tests {
             CheckRollup::Pending,
             vec![check("docs", CheckState::Pending, false)],
         )));
+        // Protection requires `build` and `test`: `build` passing alone is not enough while
+        // the held `test` has not reported on the new head.
+        let mut partial = main_at(
+            "mmmmmmmm2",
+            CheckRollup::Pending,
+            vec![check("build", CheckState::Passing, true)],
+        );
+        partial.required = vec!["build".into(), "test".into()];
+        assert!(!partial.is_green());
+        assert!(!nudged(partial.clone()));
+        // ... nor a held check passing while a required one still has not reported.
+        partial
+            .checks
+            .items
+            .push(check("test", CheckState::Passing, false));
+        partial.required = vec!["build".into(), "deploy".into()];
+        assert!(!nudged(partial.clone()));
+        // Once every required check reported and passed, main is fixed.
+        partial
+            .checks
+            .items
+            .push(check("deploy", CheckState::Passing, true));
+        assert!(partial.is_green());
+        assert!(nudged(partial));
     }
 
     #[test]
@@ -509,6 +551,8 @@ mod tests {
                 branch: "main".into(),
                 main_sha: "mmmmmmmm2".into(),
                 failing: vec!["test".into()],
+                base: "main".into(),
+                parent: None,
             }
         );
         // Keyed on the held main head, so a later green main head is the same nudge.
@@ -530,6 +574,43 @@ mod tests {
         let mut review = hold_mark(&s, HEAD, "mmmmmmmm1");
         review.rule = "review_round".into();
         assert_eq!(decide(&s, &[review]), None);
+    }
+
+    #[test]
+    fn a_stacked_pr_is_told_to_restack_onto_its_open_parent() {
+        // PR #7 is stacked on open PR #5 (`feat/parent`); main was red and is green now.
+        let mut s = pr(&["test"], Some(green_main()));
+        s.change.target_branch = "feat/parent".into();
+        let marks = [hold_mark(&s, HEAD, "mmmmmmmm1")];
+        let mut parent = snapshot("ppppppp1");
+        parent.change.number = 5;
+        parent.change.source_branch = "feat/parent".into();
+        let nudge = |parents: &[PrSnapshot]| {
+            let c = RuleContext {
+                parents,
+                ..ctx(TaskStatus::Claimed)
+            };
+            match ci_note(&s, &marks, &c) {
+                Decision::Act(a) => a,
+                d => panic!("{d:?}"),
+            }
+        };
+        let a = nudge(std::slice::from_ref(&parent));
+        let ActionKind::NoteMainFixed {
+            base, parent: p, ..
+        } = &a.kind
+        else {
+            panic!("{a:?}")
+        };
+        assert_eq!((base.as_str(), *p), ("feat/parent", Some(5)));
+        assert!(a.reason.contains("open parent PR #5"), "{}", a.reason);
+        // A merged parent is no longer one to restack onto.
+        parent.change.state = crate::delivery::engine::model::CrState::Merged;
+        let a = nudge(std::slice::from_ref(&parent));
+        assert!(
+            matches!(a.kind, ActionKind::NoteMainFixed { parent: None, .. }),
+            "{a:?}"
+        );
     }
 
     #[test]

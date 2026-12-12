@@ -361,6 +361,10 @@ pub struct MainView {
     pub sha: String,
     /// `required` comes from the default branch's protection rule.
     pub checks: Checks,
+    /// Every check name the default branch's protection rule requires, whether or not it
+    /// has reported on this head yet (`checks` only holds the ones that did).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required: Vec<String>,
 }
 
 impl MainView {
@@ -387,31 +391,33 @@ impl MainView {
     }
 
     /// Main's head is green on positive evidence: its combined status settled to success,
-    /// or the protection rule's required checks all reported, read in full, and none of
-    /// them is failing or still running. A head whose CI has not reported (no rollup, no
-    /// checks) or is still running is not green.
+    /// or the protection rule requires checks and every one of them reported on this head,
+    /// read in full, and finished without failing. A head whose CI has not reported (no
+    /// rollup, no checks), or whose required checks have not all reported or still run, is
+    /// not green.
     pub fn is_green(&self) -> bool {
         if self.checks.rollup == CheckRollup::Passing {
             return true;
         }
-        let required: Vec<&Check> = self.checks.items.iter().filter(|c| c.required).collect();
-        self.checks.complete && !required.is_empty() && required.iter().all(|c| settled_ok(c))
+        self.checks.complete && !self.required.is_empty() && self.required_settled_ok()
     }
 
     /// Main is fixed for a hold of `held` (the checks that failed on both): green
-    /// (`is_green`), or, read in full and not red, every one of `held` reported on main's
-    /// head and passes there.
+    /// (`is_green`), or, read in full and not red, every required check and every one of
+    /// `held` reported on main's head and finished without failing there.
     pub fn is_fixed(&self, held: &[&str]) -> bool {
         self.is_green()
             || (self.checks.complete
                 && !self.is_red()
                 && !held.is_empty()
-                && held.iter().all(|h| {
-                    self.checks
-                        .items
-                        .iter()
-                        .any(|c| c.name == *h && c.state == CheckState::Passing)
-                }))
+                && self.required_settled_ok()
+                && held.iter().all(|h| self.settled_ok(h)))
+    }
+
+    /// Every check the protection rule requires reported and finished without failing
+    /// (true when it requires none).
+    fn required_settled_ok(&self) -> bool {
+        self.required.iter().all(|r| self.settled_ok(r))
     }
 
     /// Whether `name` reported on main's head and finished without failing.
