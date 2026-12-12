@@ -900,3 +900,98 @@ async fn a_group_emptied_elsewhere_gets_its_zero_from_the_sink() {
     assert!(!none.body.contains("needs-count-reply"), "{}", none.body);
     assert_eq!(oob(&none, "needs-count-snoozed").as_deref(), Some("0"));
 }
+
+#[tokio::test]
+async fn an_unscoped_page_keeps_counting_all_projects_after_a_scope_is_remembered() {
+    let app = app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent(WEB_APP, "mini", "codex").await;
+    for (by, title) in [(&infra, "infra"), (&web, "web one")] {
+        let t = app.task(by, title, None).await;
+        app.claim(by, t.id).await;
+        block(&app, by, t.id, "which?", WaitingOn::Human, "say").await;
+    }
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    // Tab A opens Needs you and Home with no scope remembered: All projects, said explicitly
+    // to its sink and its item forms.
+    let needs = app.get("/ui/needs", Some(&cookie)).await;
+    let needs_sink = needs.attrs("#counters", "hx-get").remove(0);
+    assert!(
+        needs_sink.ends_with("&page=/ui/needs%3Fproject%3D"),
+        "{needs_sink}"
+    );
+    assert_eq!(
+        needs.attrs("#counters-page", "value"),
+        ["/ui/needs?project="]
+    );
+    let include = needs.attrs("form[hx-post=\"/ui/needs/hide\"]", "hx-include");
+    assert!(!include.is_empty() && include.iter().all(|i| i == "#counters-page"));
+    let home = app.get("/ui/", Some(&cookie)).await;
+    let home_sink = home.attrs("#counters", "hx-get").remove(0);
+    assert!(
+        home_sink.ends_with("&page=/ui/%3Fproject%3D"),
+        "{home_sink}"
+    );
+    // Tab B remembers the infra project.
+    let pid = infra.agent.project_id.unwrap();
+    let (_, cookies) = super::nav::post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &pid.to_string())]),
+        "http://localhost/ui/board",
+    )
+    .await;
+    let scoped = format!("{cookie}; {}", super::nav::scope_pair(&cookies));
+    // Tab A's sinks still count every project.
+    let c = hx_from(
+        &app,
+        "GET",
+        &format!("{needs_sink}&kind=blocked"),
+        &scoped,
+        "/ui/needs",
+        None,
+    )
+    .await;
+    assert_eq!(oob(&c, "needs-count-blocked").as_deref(), Some("2"));
+    let c = hx_from(&app, "GET", &home_sink, &scoped, "/ui/", None).await;
+    assert_eq!(oob(&c, "home-needs-count").as_deref(), Some("2"));
+    // So does an item action's answer from it.
+    let mut tab = open_live(&app, &scoped).await;
+    pulse_needing(&mut tab, "2").await;
+    let menu = ".need-card[data-need=\"blocked\"] .need-snooze-menu";
+    let body = form(
+        &csrf,
+        &[
+            (
+                "key",
+                &input_value(&needs, &format!("{menu} input[name=key]")),
+            ),
+            (
+                "fingerprint",
+                &input_value(&needs, &format!("{menu} input[name=fingerprint]")),
+            ),
+            ("for", "dismiss"),
+            ("back", "/ui/needs"),
+            ("counters_page", "/ui/needs?project="),
+        ],
+    );
+    let done = hx_from(
+        &app,
+        "POST",
+        "/ui/needs/hide",
+        &scoped,
+        "/ui/needs",
+        Some(body),
+    )
+    .await;
+    assert_eq!(oob(&done, "needs-count-blocked").as_deref(), Some("1"));
+    // A page opened in the remembered scope names that scope.
+    let page = app.get("/ui/needs", Some(&scoped)).await;
+    let own = page.attrs("#counters-page", "value").remove(0);
+    assert!(
+        own.starts_with("/ui/needs?project=") && own.len() > "/ui/needs?project=".len(),
+        "{own}"
+    );
+}

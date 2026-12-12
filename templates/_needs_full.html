@@ -31,7 +31,7 @@
         <span class="card-meta">{% if let Some((l, iso)) = h.until %}<span class="need-until">until <time datetime="{{ iso }}">{{ l }}</time></span>{% endif %}</span>
         {% if let Some(token) = csrf %}
         <span class="need-actions">
-          <form method="post" action="/ui/needs/unhide" hx-post="/ui/needs/unhide" hx-target="closest .need-row" hx-swap="delete">
+          <form method="post" action="/ui/needs/unhide" hx-post="/ui/needs/unhide" hx-include="#counters-page" hx-target="closest .need-row" hx-swap="delete">
             {% call ui::csrf(token) %}{% endcall %}
             <input type="hidden" name="back" value="{{ back }}">
             <input type="hidden" name="key" value="{{ h.card.key }}">
@@ -52,7 +52,7 @@
         <span class="card-title"><a class="card-link" href="{{ h.card.href }}" title="{{ h.card.title }}">{{ h.card.title }}</a></span>
         {% if let Some(token) = csrf %}
         <span class="need-actions">
-          <form method="post" action="/ui/needs/unhide" hx-post="/ui/needs/unhide" hx-target="closest .need-row" hx-swap="delete">
+          <form method="post" action="/ui/needs/unhide" hx-post="/ui/needs/unhide" hx-include="#counters-page" hx-target="closest .need-row" hx-swap="delete">
             {% call ui::csrf(token) %}{% endcall %}
             <input type="hidden" name="back" value="{{ back }}">
             <input type="hidden" name="key" value="{{ h.card.key }}">

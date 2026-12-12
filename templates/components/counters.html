@@ -36,8 +36,9 @@
     It sits in the page's main area, outside any data-keep-drafts region, so a draft never holds
     it back. It sends the Needs you groups the page has (their hidden `kind` inputs), so a group
     emptied elsewhere gets its 0 and no count is sent without a target. `page` (may be blank) is
-    the page with the scope it was rendered in, so a scope remembered since in another tab does
-    not change which cards the counts are of. -#}
+    the page with the scope it was rendered in, All projects included (`?project=`), so a scope
+    remembered since in another tab does not change which cards the counts are of. Item forms
+    send it too (`hx-include="#counters-page"`), so their answers count the same cards. -#}
 {% macro sink(page) -%}
-<div id="counters" hidden hx-get="/ui/counters?kinds={% if !page.is_empty() %}&amp;page={{ page|urlencode }}{% endif %}" hx-include="[data-counter]" hx-trigger="sse:pulse delay:150ms" hx-swap="none"></div>
+<div id="counters" hidden hx-get="/ui/counters?kinds={% if !page.is_empty() %}&amp;page={{ page|urlencode }}{% endif %}" hx-include="[data-counter]" hx-trigger="sse:pulse delay:150ms" hx-swap="none"><input type="hidden" id="counters-page" name="counters_page" value="{{ page }}"></div>
 {%- endmacro %}

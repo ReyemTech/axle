@@ -2342,6 +2342,9 @@ struct NeedsPage {
     /// The project key the page is scoped to (blank: All projects chosen explicitly; `None`:
     /// no scope at all), kept on its re-fetch.
     scope: Option<String>,
+    /// The page with the scope it shows, All projects included (`?project=`): what its live
+    /// counters are counted in, whatever scope is remembered later.
+    counters_page: String,
 }
 
 /// The full page's own path, which its forms send as `back` (with `?project=` when scoped).
@@ -2428,12 +2431,14 @@ pub async fn needs_page(
     if !scope_key.is_empty() {
         needs = needs.in_project(&scope_key);
     }
+    let counters_page = page_back(NEEDS_PAGE, Some(&scope_key));
     let scope = scoped.then_some(scope_key);
     html(&NeedsPage {
         shell,
         needs,
         back: page_back(NEEDS_PAGE, scope.as_deref()),
         scope,
+        counters_page,
     })
 }
 

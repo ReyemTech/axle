@@ -1090,10 +1090,19 @@ pub async fn send_message(
     }))
 }
 
+/// The page an item action's live counters are counted for: the page's own
+/// (`counters_page`, its scope explicit), else the form's `back`.
+fn counters_page<'a>(page: &'a str, back: &'a str) -> &'a str {
+    if page.is_empty() { back } else { page }
+}
+
 #[derive(Deserialize)]
 pub struct DismissForm {
     #[serde(default)]
     back: String,
+    /// The page the live counters are counted for (`#counters-page`), else `back`.
+    #[serde(default)]
+    counters_page: String,
 }
 
 /// Marks a message handled without answering it: archived for the human only, then back
@@ -1120,7 +1129,7 @@ pub async fn dismiss(
         &state,
         &session,
         &headers,
-        &form.back,
+        counters_page(&form.counters_page, &form.back),
         done,
         super::transport::Change::Remove {
             key: &key,
@@ -1716,6 +1725,9 @@ pub struct HideForm {
     hide_for: String,
     #[serde(default)]
     back: String,
+    /// The page the live counters are counted for (`#counters-page`), else `back`.
+    #[serde(default)]
+    counters_page: String,
 }
 
 /// **Snooze** (1 hour, 4 hours, tomorrow 09:00, 1 week) or **Dismiss** on a Needs you card:
@@ -1745,7 +1757,7 @@ pub async fn needs_hide(
         &state,
         &session,
         &headers,
-        &form.back,
+        counters_page(&form.counters_page, &form.back),
         done.map(|(res, _)| res),
         change,
         String::new(),
@@ -1825,6 +1837,9 @@ pub struct UnhideForm {
     key: String,
     #[serde(default)]
     back: String,
+    /// The page the live counters are counted for (`#counters-page`), else `back`.
+    #[serde(default)]
+    counters_page: String,
 }
 
 /// **Unsnooze** or **Restore** on the Needs you page: the card shows again now. Nothing to
@@ -1843,7 +1858,7 @@ pub async fn needs_unhide(
         &state,
         &session,
         &headers,
-        &form.back,
+        counters_page(&form.counters_page, &form.back),
         done,
         super::transport::Change::Unhide { key: &form.key },
         String::new(),
