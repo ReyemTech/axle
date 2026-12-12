@@ -1296,4 +1296,147 @@ mod tests {
             "delivery.auto_complete is off"
         );
     }
+
+    /// The board's "Ready to merge" badge (`service::delivery::readiness`) reads the PR rows
+    /// the projector writes from these same snapshots. Whenever this rule calls a PR clean,
+    /// the badge says Ready: it may be stricter (it also wants GitHub's merge state
+    /// `clean`), never looser.
+    #[test]
+    fn the_ready_badge_agrees_with_clean() {
+        use crate::delivery::engine::project::{ci_of, review_state_of, row_snapshot};
+        use crate::service::delivery::readiness::{Readiness, merge_readiness, tests::ready_pr};
+
+        let row = |s: &PrSnapshot, marks: &[EngineMark]| {
+            let r = row_snapshot(s);
+            let mut p = ready_pr(r.number);
+            p.state = r.state;
+            p.merged_at = r.merged_at;
+            p.head_sha = Some(r.head_sha);
+            p.base_ref = Some(r.base_ref);
+            p.default_branch = r.default_branch;
+            p.mergeable = r.mergeable;
+            p.ci_state = ci_of(s).0;
+            p.review_state = review_state_of(s);
+            p.checked_at = Some(s.taken_at);
+            p.review_marks.cap_reached = marks
+                .iter()
+                .any(|m| m.detail.get(CAP_REACHED) == Some(&serde_json::json!(true)));
+            assert!(s.merge_queue.is_none(), "the fixtures are not queued");
+            p
+        };
+        let mark = |detail: serde_json::Value| EngineMark {
+            key: crate::store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 7,
+            },
+            head_sha: "aaaaaaaa1".into(),
+            rule: "review_round".into(),
+            detail,
+            created_at: NOW,
+        };
+        let codex_on = |sha: &str, at: OffsetDateTime| Review {
+            reviewer: person("chatgpt-codex-connector[bot]", true),
+            access: Access::None,
+            verdict: Verdict::Commented,
+            head_sha: Some(sha.into()),
+            submitted_at: Some(at),
+            comments: Some(0),
+        };
+        let t = |m: i64| datetime!(2026-12-09 10:00 UTC) + time::Duration::minutes(m);
+
+        let mut fixtures: Vec<(&str, PrSnapshot, Vec<EngineMark>)> = Vec::new();
+        fixtures.push(("approved on its head", clean(), vec![]));
+        let mut over = clean();
+        over.reviews.items.insert(
+            0,
+            Review {
+                reviewer: person("rev", false),
+                access: Access::Collaborator,
+                verdict: Verdict::ChangesRequested,
+                head_sha: Some("0ld00000".into()),
+                submitted_at: Some(t(-60)),
+                comments: Some(1),
+            },
+        );
+        fixtures.push(("a change request approved over", over, vec![]));
+        let mut codex_only = snapshot("aaaaaaaa1");
+        codex_only.reviews.items.push(codex_on("aaaaaaaa1", t(5)));
+        fixtures.push(("a Codex round on its head", codex_only, vec![]));
+        let mut answered = clean();
+        answered.conversation.comments.push(comment(
+            "c1",
+            person("octo", false),
+            "@codex review",
+            t(5),
+        ));
+        answered.reviews.items.push(codex_on("aaaaaaaa1", t(10)));
+        fixtures.push(("a request answered on its head", answered, vec![]));
+        // A rebase-only push: the review of the earlier head is carried to this one.
+        let mut carried = clean();
+        carried.reviews.items[0].head_sha = Some("0ld00000".into());
+        fixtures.push((
+            "a review carried forward",
+            carried,
+            vec![mark(
+                serde_json::json!({ REVIEWED_HEAD: "aaaaaaaa1", "patch_hash": "h" }),
+            )],
+        ));
+        // Not clean: the rule and the badge both say so where the rows can tell.
+        let mut failing = clean();
+        failing.checks.rollup = CheckRollup::Failing;
+        fixtures.push(("CI failing", failing, vec![]));
+        let mut pending = clean();
+        pending.checks.rollup = CheckRollup::Pending;
+        fixtures.push(("CI pending", pending, vec![]));
+        let mut conflict = clean();
+        conflict.change.merge_state = MergeState::Conflict;
+        fixtures.push(("conflicting", conflict, vec![]));
+        let mut asked = clean();
+        asked.reviews.items[0].verdict = Verdict::ChangesRequested;
+        fixtures.push(("changes requested", asked, vec![]));
+        fixtures.push((
+            "the review cap",
+            clean(),
+            vec![mark(serde_json::json!({ CAP_REACHED: true }))],
+        ));
+        fixtures.push(("no review", snapshot("aaaaaaaa1"), vec![]));
+
+        let c = ctx(TaskStatus::Claimed);
+        let mut clean_seen = 0;
+        for (case, s, marks) in &fixtures {
+            let ready = merge_readiness(&[row(s, marks)]);
+            if unclean(s, marks, &c).is_none() {
+                clean_seen += 1;
+                assert_eq!(ready, Readiness::Ready, "{case}");
+            } else if [
+                "CI failing",
+                "CI pending",
+                "conflicting",
+                "changes requested",
+                "the review cap",
+            ]
+            .contains(case)
+            {
+                assert!(matches!(ready, Readiness::NotReady(_)), "{case}: {ready:?}");
+            }
+        }
+        assert_eq!(clean_seen, 5, "every clean fixture was checked");
+
+        // Stricter: the rule ignores GitHub's merge state beyond a conflict; the badge waits.
+        for (state, want) in [
+            (MergeState::Behind, "behind main"),
+            (MergeState::Blocked, "merge blocked"),
+            (MergeState::Unstable, "review pending"),
+        ] {
+            let mut s = clean();
+            s.change.merge_state = state;
+            assert_eq!(unclean(&s, &[], &c), None);
+            match merge_readiness(&[row(&s, &[])]) {
+                Readiness::NotReady(r) => assert_eq!(r.text(), want),
+                other => panic!("{state:?}: {other:?}"),
+            }
+        }
+    }
 }

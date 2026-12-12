@@ -10,6 +10,7 @@ pub mod github;
 pub mod hooks;
 pub mod landing;
 pub mod merge;
+pub mod readiness;
 pub mod review_rounds;
 pub mod signals;
 

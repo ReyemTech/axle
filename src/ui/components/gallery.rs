@@ -120,7 +120,8 @@ pub async fn gallery(
             ("ci-warn", "CI pending"),
             ("merged", "merged 2h ago"),
             ("stalled", "stalled · GitHub token rejected"),
-            ("ship-merge", "needs your merge"),
+            ("ship-ready", "Ready to merge"),
+            ("ship-merge", "needs your merge · CI failing"),
         ],
         projects,
         adopt: SampleAdopt {
