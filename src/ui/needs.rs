@@ -1180,6 +1180,18 @@ async fn delivery_needs(
         // from (`checked_at` moves every poll, so it is only a fallback).
         let fallback = pr.checked_at.unwrap_or(t.updated_at);
         let ended = |p: &crate::domain::TaskPr| p.closed_at.or(p.merged_at).unwrap_or(fallback);
+        let held_main_red =
+            if stalled.is_none() && pr.state == PrState::Open && pr.ci_state == CiState::Failing {
+                super::delivery::main_red_hold_active(
+                    &*state.store,
+                    &labels.project(t.project_id).key,
+                    pr,
+                    now,
+                )
+                .await?
+            } else {
+                false
+            };
         let (need, preview, at) = match stalled.map(|(_, s)| s) {
             Some(Stall::ClosedUnmerged) => (Need::PrClosedUnmerged, None, ended(pr)),
             Some(Stall::ParentClosed { parent, closed }) => (
@@ -1199,12 +1211,17 @@ async fn delivery_needs(
                 Some(format!("Merged into {b}")),
                 ended(pr),
             ),
-            None if pr.state == PrState::Open && pr.ci_state == CiState::Failing => (
-                Need::CiFailing,
-                (!pr.ci_failing.is_empty())
-                    .then(|| format!("Failing: {}", pr.ci_failing.join(", "))),
-                pr.ci_failing_since.unwrap_or(fallback),
-            ),
+            None if pr.state == PrState::Open
+                && pr.ci_state == CiState::Failing
+                && !held_main_red =>
+            {
+                (
+                    Need::CiFailing,
+                    (!pr.ci_failing.is_empty())
+                        .then(|| format!("Failing: {}", pr.ci_failing.join(", "))),
+                    pr.ci_failing_since.unwrap_or(fallback),
+                )
+            }
             None => continue,
         };
         if !escalated(all, t.project_id, need, at, now) {
