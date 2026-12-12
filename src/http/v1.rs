@@ -835,6 +835,12 @@ async fn heartbeat(
     Extension(AuthToken(token)): Extension<AuthToken>,
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
+    if req.wake_channel == Some(WakeChannel::Extension) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "extension wake channels are not writable in this release",
+        ));
+    }
     let r = session_for(&state, token, req.session_id).await?;
     // Presence is written at most every 30 s per session, the bridge's own beat.
     state
