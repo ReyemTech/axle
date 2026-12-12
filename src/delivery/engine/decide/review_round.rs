@@ -44,10 +44,18 @@ fn when(t: OffsetDateTime) -> String {
 /// changes, such as a retarget without a push: the diff against another base is another
 /// patch. `patch_hash` is null when the head's patch was not known in that context.
 pub const PATCH_MARK: &str = "review_round.patch";
-/// The mark (its `rule` column) of a review the engine carried forward to a head:
-/// `{"reviewed_head", "carried_from", "carried_at"}`. It names no patch hash, so a later
-/// head is judged against the reviewer's newest round, never against a carried head.
+/// The mark (its `rule` column, followed by `#<seq>` of the head's patch context it was
+/// carried in) of a review the engine carried forward to a head:
+/// `{"reviewed_head", "carried_from", "carried_at", "carried_target", "carried_hash"}`. It
+/// holds only while the head's patch context is the one it was carried in (`carry_holds`):
+/// a retarget without a push that changes the patch makes it stale, so the head gets its
+/// round. It names no `patch_hash`, so a later head is judged against the reviewer's newest
+/// round, never against a carried head.
 pub const CARRY_MARK: &str = "review_round.carry";
+/// The target branch a `CARRY_MARK` was carried against.
+pub const CARRIED_TARGET: &str = "carried_target";
+/// The patch hash a `CARRY_MARK` was carried with.
+pub const CARRIED_HASH: &str = "carried_hash";
 /// The head a `PATCH_MARK` records.
 pub const PATCH_HEAD: &str = "patch_head";
 /// The target branch a `PATCH_MARK`'s hash was read against.
@@ -192,6 +200,29 @@ pub fn carry_from(s: &PrSnapshot, rounds: &[Round], marks: &[EngineMark]) -> Opt
     })
 }
 
+/// Whether `m` still holds for `s`'s head: any mark but a `CARRY_MARK`, or a `CARRY_MARK`
+/// whose carried target branch and patch hash are the snapshot's. A carry whose context
+/// changed since (a retarget without a push), or whose context it does not name, certifies
+/// nothing.
+pub fn carry_holds(m: &EngineMark, s: &PrSnapshot) -> bool {
+    if !m.rule.starts_with(CARRY_MARK) {
+        return true;
+    }
+    let hash = s.change.patch_hash.as_deref().filter(|h| !h.is_empty());
+    hash.is_some()
+        && mark_str(m, CARRIED_HASH) == hash
+        && mark_str(m, CARRIED_TARGET) == Some(s.change.target_branch.as_str())
+}
+
+/// `marks` without the carries that no longer hold for `s` (`carry_holds`).
+pub fn live_marks(s: &PrSnapshot, marks: &[EngineMark]) -> Vec<EngineMark> {
+    marks
+        .iter()
+        .filter(|m| carry_holds(m, s))
+        .cloned()
+        .collect()
+}
+
 pub fn rule(
     s: &PrSnapshot,
     marks: &[EngineMark],
@@ -199,6 +230,7 @@ pub fn rule(
     now: OffsetDateTime,
 ) -> Decision {
     let skip = |reason: String| Decision::skip(RuleId::REVIEW_ROUND, reason);
+    let marks = &live_marks(s, marks)[..];
     let name = ctx.reviewer.name();
     let head = s.change.head_sha.as_str();
     if s.change.draft {

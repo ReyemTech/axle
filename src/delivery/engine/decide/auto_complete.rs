@@ -33,8 +33,11 @@ fn when(t: OffsetDateTime) -> String {
 }
 
 /// Why open PR `s` is not clean, or `None` when it is. `marks` are `s`'s own (a review
-/// carried forward to its head counts).
+/// carried forward to its head counts while its target branch and patch are the ones it was
+/// carried with).
 pub fn unclean(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Option<String> {
+    // A carried review counts only in the patch context it was carried in.
+    let marks = &super::review_round::live_marks(s, marks)[..];
     let n = s.change.number;
     let head = s.change.head_sha.as_str();
     if s.change.draft {
@@ -879,6 +882,46 @@ mod tests {
                 assert_ne!(got.as_deref(), pending, "{case}");
             }
         }
+    }
+
+    #[test]
+    fn a_carried_review_counts_only_in_the_patch_context_it_was_carried_in() {
+        use super::super::review_round::{CARRIED_HASH, CARRIED_TARGET, CARRY_MARK};
+        // No review on the head but a review carried to it (against main, patch h).
+        let mut s = clean();
+        s.reviews.items.clear();
+        s.change.target_branch = "main".into();
+        s.change.patch_hash = Some("h".into());
+        let carry = EngineMark {
+            key: crate::store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: 7,
+            },
+            head_sha: "aaaaaaaa1".into(),
+            rule: format!("{CARRY_MARK}#0"),
+            detail: serde_json::json!({
+                REVIEWED_HEAD: "aaaaaaaa1",
+                "carried_from": "0ld00000",
+                CARRIED_TARGET: "main",
+                CARRIED_HASH: "h",
+            }),
+            created_at: NOW,
+        };
+        let ctx = ctx(TaskStatus::Claimed);
+        let marks = vec![carry];
+        assert_eq!(unclean(&s, &marks, &ctx), None);
+        let no_review = Some("PR #7 has no review on head aaaaaaa".to_string());
+        // Retargeted without a push: another base, another patch.
+        let mut retargeted = s.clone();
+        retargeted.change.target_branch = "dev".into();
+        retargeted.change.patch_hash = Some("x".into());
+        assert_eq!(unclean(&retargeted, &marks, &ctx), no_review);
+        // The patch unknown in the current context.
+        let mut unknown = s.clone();
+        unknown.change.patch_hash = None;
+        assert_eq!(unclean(&unknown, &marks, &ctx), no_review);
     }
 
     #[test]

@@ -174,7 +174,10 @@ pub async fn record_review_carry(
     log: &LogSink,
 ) {
     use super::decide::marks::CARRIED_AT;
-    use super::decide::review_round::{CARRIED_FROM, CARRY_MARK, carry_from, patch_mark_due};
+    use super::decide::review_round::{
+        CARRIED_FROM, CARRIED_HASH, CARRIED_TARGET, CARRY_MARK, carry_from, carry_holds,
+        patch_contexts, patch_mark_due,
+    };
     if snap.change.state != CrState::Open {
         return;
     }
@@ -214,7 +217,8 @@ pub async fn record_review_carry(
     }
     // A review already carried to this head (this engine's `CARRY_MARK`, or the old
     // poller's reviewed-head mark).
-    let carried = marks.iter().any(|m| {
+    // A carry from another patch context (a retarget since) no longer holds.
+    let carried = marks.iter().filter(|m| carry_holds(m, snap)).any(|m| {
         m.detail
             .get(REVIEWED_HEAD)
             .and_then(|v| v.as_str())
@@ -229,8 +233,22 @@ pub async fn record_review_carry(
     let at = now
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default();
-    let detail = json!({ REVIEWED_HEAD: head, CARRIED_FROM: c.from, CARRIED_AT: at });
-    if let Some(m) = put(CARRY_MARK.to_string(), detail, "carry").await {
+    // Bound to the head's current patch context (its `seq` names the mark, so a later
+    // context that carries again gets its own).
+    let target = snap.change.target_branch.as_str();
+    let Some(ctx) = patch_contexts(marks, head).pop().filter(|p| {
+        p.target.as_deref() == Some(target) && p.hash.as_deref() == Some(c.hash.as_str())
+    }) else {
+        return;
+    };
+    let detail = json!({
+        REVIEWED_HEAD: head,
+        CARRIED_FROM: c.from,
+        CARRIED_AT: at,
+        CARRIED_TARGET: target,
+        CARRIED_HASH: c.hash,
+    });
+    if let Some(m) = put(format!("{CARRY_MARK}#{}", ctx.seq), detail, "carry").await {
         marks.push(m);
     }
 }

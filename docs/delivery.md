@@ -794,7 +794,9 @@ rules; the server counts and shows what they act on.
   the hash Codex's newest round reviewed (the head's hash as it stood when the round was
   posted; a rebase, or a restack onto a moved parent) carries that review forward: nothing
   is requested, no round is spent against `review.max_rounds`, and the head counts as
-  reviewed for auto-complete. The decision says "a review was carried forward to head …
+  reviewed for auto-complete, for as long as its target branch and hash stay the ones the review
+  was carried with (a retarget without a push that changes the patch drops the carry, so the
+  head gets its round and auto-complete waits for it). The decision says "a review was carried forward to head …
   from reviewed head … (the same patch)". Only the newest round carries: going back to the
   patch of an older round is reviewed again. Open review threads still hold the PR as
   before. When the reviewed patch is not certain, the next head gets its round: the
