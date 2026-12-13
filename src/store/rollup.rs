@@ -18,9 +18,10 @@
 //!   [`RECONCILE_MARGIN`]; `axl stats rebuild` runs it by hand; an archive import rebuilds
 //!   in its own transaction.
 //!
-//! The domains: `usage` (`usage_rollup`, see [`UsageCell`]) and `task_flow`
+//! The domains: `usage` (`usage_rollup`, see [`UsageCell`]), `task_flow`
 //! (`task_flow_rollup` over the `task_flow` fact rows, see
-//! [`TaskFlowFacts`](crate::store::TaskFlowFacts)).
+//! [`TaskFlowFacts`](crate::store::TaskFlowFacts)) and `ci_episodes` (fact rows only, one
+//! per CI failure episode; see `store::process_metrics::episodes`).
 
 use time::{Duration, OffsetDateTime, Time, UtcOffset};
 
@@ -40,16 +41,24 @@ pub enum RollupDomain {
     /// `task_flow` (one fact row per task) and `task_flow_rollup` over `tasks`,
     /// `task_events` and `task_stages`.
     TaskFlow,
+    /// `ci_episodes` (one fact row per CI failure episode of a PR head) over the CI rows of
+    /// `process_observations`: the process metrics' flakes.
+    CiEpisodes,
 }
 
 impl RollupDomain {
-    pub const ALL: [RollupDomain; 2] = [RollupDomain::Usage, RollupDomain::TaskFlow];
+    pub const ALL: [RollupDomain; 3] = [
+        RollupDomain::Usage,
+        RollupDomain::TaskFlow,
+        RollupDomain::CiEpisodes,
+    ];
 
     /// The `rollup_state.domain` text.
     pub fn as_str(self) -> &'static str {
         match self {
             RollupDomain::Usage => "usage",
             RollupDomain::TaskFlow => "task_flow",
+            RollupDomain::CiEpisodes => "ci_episodes",
         }
     }
 
@@ -59,6 +68,7 @@ impl RollupDomain {
         match self {
             RollupDomain::Usage => 1,
             RollupDomain::TaskFlow => 1,
+            RollupDomain::CiEpisodes => 1,
         }
     }
 }
@@ -69,7 +79,9 @@ impl std::str::FromStr for RollupDomain {
         RollupDomain::ALL
             .into_iter()
             .find(|d| d.as_str() == s)
-            .ok_or_else(|| format!("unknown rollup domain {s:?} (known: usage, task_flow)"))
+            .ok_or_else(|| {
+                format!("unknown rollup domain {s:?} (known: usage, task_flow, ci_episodes)")
+            })
     }
 }
 

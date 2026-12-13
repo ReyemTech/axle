@@ -82,9 +82,9 @@ The hook (`Stop` and `SessionEnd`) reads the harness's own session logs on the a
 
 ### Stats rollups
 
-The usage page, the autonomy gate's API budget and the Metrics page's stage durations read
-**rollups** (`src/store/rollup.rs`, `<backend>/rollup.rs`, `<backend>/task_flow.rs`) instead
-of every raw row:
+The usage page, the autonomy gate's API budget and the Metrics page's stage durations and
+flake rate read **rollups** (`src/store/rollup.rs`, `<backend>/rollup.rs`,
+`<backend>/task_flow.rs`, `<backend>/ci_episodes.rs`) instead of every raw row:
 
 - **Cells:** `usage_rollup` holds one row per UTC hour (`bucket`, `YYYY-MM-DDTHH`), session,
   model, billing and task, with the record's agent, project and harness copied. Its
@@ -126,6 +126,13 @@ of every raw row:
   task writer takes the task-flow rollup lock shared when it records the event, after its
   row locks: a rebuild only reads raw rows, so it never waits on them. The reconcile finds
   the tasks updated (or given a stage) since its cursor, the newest `tasks.updated_at`.
+- **CI episodes** (`store/process_metrics/episodes.rs`): `ci_episodes` holds one fact row
+  per CI failure episode of a PR head (its first failing observation and the head's next
+  passing one), no hourly cells. `observe_ci` recomputes the head's episodes in the
+  transaction that records a failing or passing observation (on Postgres under the domain's
+  rollup lock, shared). The every-project flake rate reads three index range counts over
+  it; a one-project report, and `process_metrics_raw`, read the window-function query. The reconcile recomputes the heads with
+  a CI observation since its cursor, the newest CI `observed_at`.
 
 ### Delegations
 

@@ -489,6 +489,9 @@ impl SqliteStore {
             RollupDomain::TaskFlow => {
                 super::task_flow::rebuild_task_flow(&mut tx, in_scope, since, now).await?
             }
+            RollupDomain::CiEpisodes => {
+                super::ci_episodes::rebuild_ci_episodes(&mut tx, in_scope, since, now).await?
+            }
         };
         tx.commit().await?;
         Ok(out)

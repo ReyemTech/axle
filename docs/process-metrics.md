@@ -45,6 +45,11 @@ changes and does not have GitHub's rerun counts. Review and CI observations
 start when this feature begins collecting them. Existing PR snapshots do
 not backfill the history.
 
+For all projects, the episodes are kept as Axle records each CI observation, so the flake
+rate costs the same however much CI history the server holds; `axl stats rebuild --domain
+ci_episodes` recomputes them if they ever drift. A single-project report reads that
+project's own observations.
+
 ## Current stalls and refused wakes
 
 **Stalled tasks now** lists claimed tasks whose idle age reaches the project's

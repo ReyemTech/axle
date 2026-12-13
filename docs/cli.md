@@ -1220,7 +1220,7 @@ axl serve [--bind ADDR] [--trusted-header NAME]
 axl token create --label NAME | list | revoke ID
 axl token scopes ID | grant ID SCOPE | ungrant ID SCOPE
 axl usage reprice [--since DATE] [--unpriced]
-axl stats rebuild [--domain usage|task_flow] [--since DATE]
+axl stats rebuild [--domain usage|task_flow|ci_episodes] [--since DATE]
 ```
 
 `axl serve` runs the server in the foreground and needs `DATABASE_URL`; the flags override
@@ -1250,12 +1250,13 @@ the records whose model the table still does not know. Run it after changing the
 or the prices file; the server does not need to stop.
 
 `axl stats rebuild` recomputes the stats rollups (the hourly sums behind the usage page, the
-autonomy API budget and the Metrics page's stage durations) from the raw records. It needs
+autonomy API budget and the Metrics page's stage durations, and the CI failure episodes
+behind its flake rate) from the raw records. It needs
 `DATABASE_URL` and works on the database's own scope, like `axl usage reprice`. `--domain`
-picks one rollup (`usage` or `task_flow`; the default is every one). `--since` rebuilds only
+picks one rollup (`usage`, `task_flow` or `ci_episodes`; the default is every one). `--since` rebuilds only
 the hours that received records at or after a date (`YYYY-MM-DD`, UTC midnight, or an RFC
 3339 timestamp); for `task_flow`, the tasks updated since then and the hours their stage
-spans end in. Without it the whole rollup is rebuilt. It prints how many hours and rows it
+spans end in; for `ci_episodes`, the pull request heads with a CI observation since then. Without it the whole rollup is rebuilt. It prints how many hours and rows it
 wrote. The server keeps a rollup exact as it writes and reconciles it every 10 minutes, so
 this is for repairs (say, after editing records by hand); it is safe while the server runs,
 whose usage and task writes wait for it.

@@ -365,6 +365,18 @@ impl Seeder {
             .expect("rebuild the task-flow rollup");
     }
 
+    /// The CI episodes computed from the seeded observations (a seed writes no episodes).
+    pub async fn ci_episodes(&self, store: &dyn axle::store::Store) {
+        store
+            .rebuild_rollup(
+                axle::store::rollup::RollupDomain::CiEpisodes,
+                None,
+                self.now,
+            )
+            .await
+            .expect("rebuild the CI episodes");
+    }
+
     /// Engine observations over 30 days across 20 repos (a quarter repo reads, `number = 0`;
     /// a tenth failed, in three error classes) and PR snapshots of those repos (a quarter
     /// open, each with a 1 KB snapshot).
@@ -405,6 +417,65 @@ impl Seeder {
                     1 + i / {REPOS}, 'h' || i, 'b' || i,
                     CASE WHEN i % 4 = 0 THEN 'open' ELSE 'merged' END, FALSE, 'passing',
                     'clean', {snapshot}, 'app', {taken}
+               FROM n"
+            ),
+        )
+        .await;
+    }
+
+    /// What `/ui/metrics` reads besides the stage spans, over 120 days: the poller's PR
+    /// observations (`sizes.observations`) and the wake log (half as many). Observation `i`
+    /// is of repo `i % 20`; ten consecutive rows of a repo share a PR and five a head, so a
+    /// head has a CI history to read flakes from. A fifth are review rounds (one to three);
+    /// the CI rows alternate failing (two checks) and passing. A quarter of the wake
+    /// attempts were refused, and a third are about no task. Seed `base` and `tasks` first.
+    pub async fn process(&self) {
+        let scope = &self.scope;
+        let (o, t, s) = (
+            self.sizes.observations,
+            self.sizes.tasks,
+            self.sizes.sessions,
+        );
+        let n = self.numbers(o);
+        let (id, task) = (self.uid(40, "i"), self.uid(20, &format!("(i % {t})")));
+        let at = self.ago(&format!("i * {} / {o}", 120 * DAY));
+        let (failing, passing) = (self.json(r#"["build","test"]"#), self.json("[]"));
+        self.run(
+            "process_observations",
+            format!(
+                "{n} INSERT INTO process_observations (scope_id, id, task_id, repo, pr_number,
+                     head_sha, observed_at, kind, ci_state, item_count, check_names)
+             SELECT {scope}, {id}, {task}, 'bench/r' || (i % {REPOS}),
+                    1 + ((i / {REPOS}) / 10) % 2000, 'h' || ((i / {REPOS}) / 5), {at},
+                    CASE WHEN (i / {REPOS}) % 5 = 4 THEN 'review' ELSE 'ci' END,
+                    CASE WHEN (i / {REPOS}) % 5 = 4 THEN NULL
+                         WHEN (i / {REPOS}) % 2 = 0 THEN 'failing' ELSE 'passing' END,
+                    CASE WHEN (i / {REPOS}) % 5 = 4 THEN 1 + i % 3
+                         WHEN (i / {REPOS}) % 2 = 0 THEN 2 ELSE 0 END,
+                    CASE WHEN (i / {REPOS}) % 5 = 4 THEN NULL
+                         WHEN (i / {REPOS}) % 2 = 0 THEN {failing} ELSE {passing} END
+               FROM n"
+            ),
+        )
+        .await;
+        let w = o / 2;
+        let n = self.numbers(w);
+        let (id, task, session) = (
+            self.uid(41, "i"),
+            self.uid(20, &format!("(i % {t})")),
+            self.uid(3, &format!("(i % {s})")),
+        );
+        let at = self.ago(&format!("i * {} / {w}", 120 * DAY));
+        self.run(
+            "wake_attempts",
+            format!(
+                "{n} INSERT INTO wake_attempts (scope_id, id, kind, trigger, task_id, session_id,
+                     outcome, created_at)
+             SELECT {scope}, {id}, CASE WHEN i % 10 = 9 THEN 'headless' ELSE 'wake' END,
+                    'new_task', CASE WHEN i % 3 = 0 THEN NULL ELSE {task} END, {session},
+                    CASE i % 4 WHEN 0 THEN 'refused' WHEN 1 THEN 'sent'
+                         WHEN 2 THEN 'delivered' ELSE 'failed' END,
+                    {at}
                FROM n"
             ),
         )

@@ -64,6 +64,10 @@ mod needs_you;
 mod notices;
 mod options;
 mod process_metrics;
+/// The process-metrics statements, for the stats benches only.
+#[doc(hidden)]
+pub use process_metrics::QUERIES as PROCESS_METRICS_QUERIES;
+mod ci_episodes;
 mod projects;
 mod reservations;
 mod review_jobs;
@@ -73,6 +77,9 @@ mod scopes;
 mod settings;
 mod signals;
 mod task_flow;
+/// The every-project flakes read over the CI episodes, for the stats benches only.
+#[doc(hidden)]
+pub use ci_episodes::FLAKES_ALL as CI_EPISODE_FLAKES;
 mod tasks;
 mod untracked;
 mod usage;

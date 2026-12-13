@@ -5,6 +5,7 @@ use time::OffsetDateTime;
 
 use crate::domain::{CiState, ProjectId, TaskId};
 
+mod episodes;
 mod flow;
 mod queries;
 pub use flow::*;
@@ -169,7 +170,11 @@ pub(super) fn failing_names(state: CiState, failing: &[String]) -> Vec<&str> {
     names
 }
 
-pub(super) struct ProcessMetricsQueries {
+/// The statements behind `process_metrics`, one per read; each backend has its own
+/// (`sqlite::PROCESS_METRICS_QUERIES`, `postgres::PROCESS_METRICS_QUERIES`). Public only so
+/// the stats benches (`tests/bench_stats.rs`) can time each read on its own.
+#[doc(hidden)]
+pub struct ProcessMetricsQueries {
     pub stages: &'static str,
     pub review_rounds: &'static str,
     pub ci_causes: &'static str,

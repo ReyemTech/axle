@@ -12,7 +12,7 @@ use super::SqliteStore;
 use super::common::{ts, uuid_of};
 use super::task_flow::completed_stages;
 
-const QUERIES: ProcessMetricsQueries = process_metrics_queries!(
+pub const QUERIES: ProcessMetricsQueries = process_metrics_queries!(
     "WITH params AS (
         SELECT CAST(?1 AS TEXT) AS scope_id, CAST(?2 AS TEXT) AS project,
                CAST(?3 AS TEXT) AS since, CAST(?4 AS TEXT) AS snapshot
@@ -104,9 +104,15 @@ impl SqliteStore {
         let ci_causes = bind_filter!(sqlx::query_as(QUERIES.ci_causes), scope, filter)
             .fetch_all(&mut *tx)
             .await?;
-        let flakes = bind_filter!(sqlx::query_as(QUERIES.flakes), scope, filter)
-            .fetch_one(&mut *tx)
-            .await?;
+        // The raw reference and a one-project report read the observations; every project
+        // reads the episodes.
+        let flakes = if raw || filter.project.is_some() {
+            bind_filter!(sqlx::query_as(QUERIES.flakes), scope, filter)
+                .fetch_one(&mut *tx)
+                .await?
+        } else {
+            super::ci_episodes::flakes(&mut tx, scope, filter).await?
+        };
         let claim_activity = bind_filter!(
             sqlx::query_as::<_, (String, String, String, String)>(QUERIES.claim_activity),
             scope,
@@ -145,7 +151,8 @@ pub(super) async fn observe_ci(
 ) -> StoreResult<()> {
     let names = failing_names(w.state, &w.failing);
     let checks = serde_json::to_string(&names).expect("strings serialize");
-    sqlx::query(
+    let id = uuid::Uuid::now_v7().to_string();
+    let inserted = sqlx::query(
         "INSERT INTO process_observations
            (id, scope_id, task_id, repo, pr_number, head_sha, observed_at, kind, ci_state,
             item_count, check_names)
@@ -160,7 +167,7 @@ pub(super) async fn observe_ci(
           )",
     )
     .bind(in_scope)
-    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(&id)
     .bind(w.task.to_string())
     .bind(&w.repo)
     .bind(w.number)
@@ -170,7 +177,11 @@ pub(super) async fn observe_ci(
     .bind(names.len() as i64)
     .bind(checks)
     .execute(&mut **tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if inserted > 0 {
+        super::ci_episodes::record(tx, in_scope, w).await?;
+    }
     Ok(())
 }
 

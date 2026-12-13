@@ -26,11 +26,14 @@ use super::common::{begin, opt_id, parse_text, scope_lock, scope_lock_shared};
 const USAGE_ROLLUP_LOCK: i32 = 0x6178_6c72; // "axlr"
 /// The task-flow rollup's advisory-lock class.
 const TASK_FLOW_ROLLUP_LOCK: i32 = 0x6178_6c74; // "axlt"
+/// The CI-episode facts' advisory-lock class.
+const CI_EPISODES_LOCK: i32 = 0x6178_6c65; // "axle"
 
 fn rollup_lock(domain: RollupDomain) -> i32 {
     match domain {
         RollupDomain::Usage => USAGE_ROLLUP_LOCK,
         RollupDomain::TaskFlow => TASK_FLOW_ROLLUP_LOCK,
+        RollupDomain::CiEpisodes => CI_EPISODES_LOCK,
     }
 }
 
@@ -480,6 +483,9 @@ impl PostgresStore {
             RollupDomain::Usage => rebuild_usage(&mut tx, since, now).await?,
             RollupDomain::TaskFlow => {
                 super::task_flow::rebuild_task_flow(&mut tx, since, now).await?
+            }
+            RollupDomain::CiEpisodes => {
+                super::ci_episodes::rebuild_ci_episodes(&mut tx, since, now).await?
             }
         };
         tx.commit().await?;

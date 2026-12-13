@@ -13,7 +13,7 @@ use crate::store::{
 use super::PostgresStore;
 use super::task_flow::completed_stages;
 
-const QUERIES: ProcessMetricsQueries = process_metrics_queries!(
+pub const QUERIES: ProcessMetricsQueries = process_metrics_queries!(
     "WITH params AS (
         SELECT CAST($1 AS UUID) AS scope_id, CAST($2 AS UUID) AS project,
                CAST($3 AS TIMESTAMPTZ) AS since, CAST($4 AS TIMESTAMPTZ) AS snapshot
@@ -102,9 +102,15 @@ impl PostgresStore {
         let ci_causes = bind_filter!(sqlx::query_as(QUERIES.ci_causes), scope, filter)
             .fetch_all(&mut *tx)
             .await?;
-        let flakes = bind_filter!(sqlx::query_as(QUERIES.flakes), scope, filter)
-            .fetch_one(&mut *tx)
-            .await?;
+        // The raw reference and a one-project report read the observations; every project
+        // reads the episodes.
+        let flakes = if raw || filter.project.is_some() {
+            bind_filter!(sqlx::query_as(QUERIES.flakes), scope, filter)
+                .fetch_one(&mut *tx)
+                .await?
+        } else {
+            super::ci_episodes::flakes(&mut tx, filter).await?
+        };
         let claim_activity = bind_filter!(
             sqlx::query_as::<_, (Uuid, Uuid, String, OffsetDateTime)>(QUERIES.claim_activity),
             scope,
@@ -138,7 +144,8 @@ impl PostgresStore {
 
 pub(super) async fn observe_ci(tx: &mut Transaction<'_, Postgres>, w: &CiWrite) -> StoreResult<()> {
     let names = failing_names(w.state, &w.failing);
-    sqlx::query(
+    let id = Uuid::now_v7();
+    let inserted = sqlx::query(
         "INSERT INTO process_observations
            (id, task_id, repo, pr_number, head_sha, observed_at, kind, ci_state, item_count, check_names)
          SELECT $1, $2, $3, $4, $5, $6, 'ci', $7, $8, $9
@@ -151,7 +158,7 @@ pub(super) async fn observe_ci(tx: &mut Transaction<'_, Postgres>, w: &CiWrite) 
               ) AS last WHERE last.ci_state = $7 AND last.check_names = $9
           )",
     )
-    .bind(Uuid::now_v7())
+    .bind(id)
     .bind(w.task.as_uuid())
     .bind(&w.repo)
     .bind(w.number)
@@ -161,7 +168,11 @@ pub(super) async fn observe_ci(tx: &mut Transaction<'_, Postgres>, w: &CiWrite) 
     .bind(names.len() as i64)
     .bind(Json(names))
     .execute(&mut **tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if inserted > 0 {
+        super::ci_episodes::record(tx, w).await?;
+    }
     Ok(())
 }
 
