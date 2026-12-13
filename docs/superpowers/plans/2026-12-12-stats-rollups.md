@@ -37,7 +37,7 @@ subtask's short id in the branch name.
 |---|---|---|---|---|---|
 | P0 | Quick wins and the benchmark baseline | axl-1f294e98 | #331 | — | merged |
 | P1 | Rollup framework and `usage_rollup` | axl-dd98ba47 | #337 | P0 | in review |
-| P2 | `task_flow` rollup for `/ui/metrics` | axl-534b9b47 | — | P1 | planned |
+| P2 | `task_flow` rollup for `/ui/metrics` | axl-534b9b47 | — | P1 | built |
 | P3 | Observation indexes for the remaining scans | axl-5b04c02e | — | P0 | planned |
 | P4 | Delivery rollup (relates to axl-2970c7ec) | axl-13b7af98 | — | P1 | planned |
 | — | Day buckets for wide ranges | axl-6fd3d696 | — | P1 | follow-up |
@@ -115,14 +115,15 @@ can land in any order after P0.
 `tests/store_rollup.rs` (or `tests/store_task_flow.rs`), `tests/bench_stats.rs`,
 `docs/architecture.md`, `docs/process-metrics.md`.
 
-- [ ] Fix the grain and measures: per UTC hour and project, stage counts and duration sums
-      (additive only).
-- [ ] Deltas from the task writers: task events, stage moves, status transitions.
-- [ ] `process_metrics` reads through the rollup with raw edges; the current queries are kept
+- [x] Fix the grain and measures: per UTC hour, project and stage, the completed spans'
+      count and microsecond sum (additive only), counted in the hour the span ends. A
+      `task_flow` fact row per task holds the marks; it also serves the raw edges.
+- [x] Deltas from the task writers: task events, stage moves, status transitions.
+- [x] `process_metrics` reads through the rollup with raw edges; the current queries are kept
       as the reference.
-- [ ] Migration and backfill. Add the domain to `RollupDomain::ALL` so the reconciler and
+- [x] Migration and backfill. Add the domain to `RollupDomain::ALL` so the reconciler and
       `axl stats rebuild --domain task_flow` cover it.
-- [ ] Equivalence harness against the current `process_metrics`, concurrency and backfill
+- [x] Equivalence harness against the current `process_metrics`, concurrency and backfill
       tests, and the bench `process_metrics` line with a target.
 
 ## P3: observation indexes for the remaining scans (axl-5b04c02e)

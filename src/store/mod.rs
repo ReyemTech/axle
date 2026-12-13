@@ -1808,7 +1808,14 @@ pub trait Store: Send + Sync {
     async fn sweep_account_limits(&self, before: OffsetDateTime) -> StoreResult<u64>;
 
     /// One scope-bound, set-based snapshot of lifecycle, PR observations and wake activity.
+    /// The completed stage durations come from the task-flow rollup (`RollupDomain::TaskFlow`).
     async fn process_metrics(&self, filter: &ProcessMetricsFilter) -> StoreResult<ProcessMetrics>;
+    /// `process_metrics` with the stage durations computed from the raw task rows, never the
+    /// rollup: the reference the rollup read must equal (tests and benches).
+    async fn process_metrics_raw(
+        &self,
+        filter: &ProcessMetricsFilter,
+    ) -> StoreResult<ProcessMetrics>;
 
     // ---- metrics (scrape-time gauges; see `store::metrics`) ----
 

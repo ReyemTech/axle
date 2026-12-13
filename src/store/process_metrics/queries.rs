@@ -162,3 +162,72 @@ macro_rules! process_metrics_queries {
     }};
 }
 pub(in crate::store) use process_metrics_queries;
+
+/// The stage samples still in progress, from the open tasks only (the completed ones come
+/// from the task-flow rollup). The same spans and rules as `stages`; `$project` is the
+/// project condition, empty for every project, so the statement carries no catch-all.
+macro_rules! in_progress_query {
+    ($params:literal, $duration:literal, $project:literal) => {
+        concat!(
+            $params,
+            ", selected AS (
+                SELECT t.id, t.scope_id, t.created_at, t.done_at, t.status, t.delivery_stage
+                  FROM params p CROSS JOIN tasks t
+                 WHERE t.scope_id = p.scope_id ",
+            $project,
+            " AND t.status IN ('requested', 'open', 'planning', 'claimed', 'blocked', 'review',
+                                'delivering')
+                   AND t.created_at <= p.snapshot
+            ), claims AS (
+                SELECT t.id, MIN(e.created_at) AS claimed_at
+                  FROM selected t CROSS JOIN params p
+                  JOIN task_events e ON e.scope_id = t.scope_id AND e.task_id = t.id
+                   AND e.kind = 'claimed' AND e.created_at <= p.snapshot
+                 GROUP BY t.id
+            ), delivery AS (
+                SELECT t.id,
+                       MAX(CASE WHEN s.stage = 'in_pr' THEN s.reached_at END) AS in_pr_at,
+                       MAX(CASE WHEN s.stage = 'merged' THEN s.reached_at END) AS merged_at,
+                       MAX(CASE WHEN s.stage = 'released' THEN s.reached_at END) AS released_at
+                  FROM selected t CROSS JOIN params p
+                  JOIN task_stages s ON s.scope_id = t.scope_id AND s.task_id = t.id
+                   AND NOT s.implied AND s.reached_at <= p.snapshot
+                 GROUP BY t.id
+            ), marks AS (
+                SELECT t.*, c.claimed_at, d.in_pr_at, d.merged_at, d.released_at
+                  FROM selected t
+                  LEFT JOIN claims c ON c.id = t.id
+                  LEFT JOIN delivery d ON d.id = t.id
+            ), spans(stage, start_at, end_at, ongoing) AS (
+                SELECT 'cycle_time', created_at, done_at, status NOT IN ('done', 'cancelled')
+                  FROM marks
+                UNION ALL
+                SELECT 'open_to_claimed', created_at, claimed_at, status IN ('open', 'requested')
+                  FROM marks
+                UNION ALL
+                SELECT 'claimed_to_in_pr', claimed_at, in_pr_at,
+                       delivery_stage IS NULL AND status IN ('planning', 'claimed', 'review', 'blocked', 'delivering')
+                  FROM marks
+                UNION ALL
+                SELECT 'in_pr_to_merged', in_pr_at, merged_at,
+                       status NOT IN ('done', 'cancelled') AND delivery_stage = 'in_pr'
+                  FROM marks
+                UNION ALL
+                SELECT 'merged_to_released', merged_at, released_at,
+                       status NOT IN ('done', 'cancelled') AND delivery_stage = 'merged'
+                  FROM marks
+            ), samples AS (
+                SELECT stage, start_at, p.snapshot AS end_at
+                  FROM spans CROSS JOIN params p
+                 WHERE end_at IS NULL AND ongoing AND start_at <= p.snapshot
+            ), durations AS (
+                SELECT stage, ",
+            $duration,
+            " AS micros FROM samples
+            )
+            SELECT stage, COUNT(*) AS samples, CAST(SUM(micros) AS BIGINT) AS micros
+              FROM durations GROUP BY stage"
+        )
+    };
+}
+pub(in crate::store) use in_progress_query;

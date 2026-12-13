@@ -24,10 +24,13 @@ use super::common::{begin, opt_id, parse_text, scope_lock, scope_lock_shared};
 /// The usage rollup's advisory-lock class (per scope, `scope_lock`). Apart from every other
 /// two-key class.
 const USAGE_ROLLUP_LOCK: i32 = 0x6178_6c72; // "axlr"
+/// The task-flow rollup's advisory-lock class.
+const TASK_FLOW_ROLLUP_LOCK: i32 = 0x6178_6c74; // "axlt"
 
 fn rollup_lock(domain: RollupDomain) -> i32 {
     match domain {
         RollupDomain::Usage => USAGE_ROLLUP_LOCK,
+        RollupDomain::TaskFlow => TASK_FLOW_ROLLUP_LOCK,
     }
 }
 
@@ -475,6 +478,9 @@ impl PostgresStore {
         lock_rollup(&mut tx, domain).await?;
         let out = match domain {
             RollupDomain::Usage => rebuild_usage(&mut tx, since, now).await?,
+            RollupDomain::TaskFlow => {
+                super::task_flow::rebuild_task_flow(&mut tx, since, now).await?
+            }
         };
         tx.commit().await?;
         Ok(out)

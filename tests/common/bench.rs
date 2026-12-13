@@ -356,6 +356,15 @@ impl Seeder {
             .expect("rebuild the usage rollup");
     }
 
+    /// The task-flow facts and rollup computed from the seeded task rows (a seed writes no
+    /// deltas).
+    pub async fn task_flow(&self, store: &dyn axle::store::Store) {
+        store
+            .rebuild_rollup(axle::store::rollup::RollupDomain::TaskFlow, None, self.now)
+            .await
+            .expect("rebuild the task-flow rollup");
+    }
+
     /// Engine observations over 30 days across 20 repos (a quarter repo reads, `number = 0`;
     /// a tenth failed, in three error classes) and PR snapshots of those repos (a quarter
     /// open, each with a 1 KB snapshot).

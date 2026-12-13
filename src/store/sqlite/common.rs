@@ -430,7 +430,10 @@ pub(super) async fn insert_event(
     .bind(ts::enc(event.at))
     .execute(&mut *conn)
     .await?;
-    close_task_delegations(conn, in_scope, event.task_id, event.at).await
+    close_task_delegations(&mut *conn, in_scope, event.task_id, event.at).await?;
+    // Every change to a task's flow marks (created, claimed, done, reopened, a stage)
+    // records an event after it: the task-flow rollup follows in this transaction.
+    super::task_flow::refresh_task_flow(conn, in_scope, event.task_id).await
 }
 
 /// The task's outcome closes its delegations: when `task` is `done` or `cancelled`, every

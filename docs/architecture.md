@@ -82,8 +82,9 @@ The hook (`Stop` and `SessionEnd`) reads the harness's own session logs on the a
 
 ### Stats rollups
 
-The usage page and the autonomy gate's API budget read **rollups** (`src/store/rollup.rs`,
-`<backend>/rollup.rs`) instead of every usage record:
+The usage page, the autonomy gate's API budget and the Metrics page's stage durations read
+**rollups** (`src/store/rollup.rs`, `<backend>/rollup.rs`, `<backend>/task_flow.rs`) instead
+of every raw row:
 
 - **Cells:** `usage_rollup` holds one row per UTC hour (`bucket`, `YYYY-MM-DDTHH`), session,
   model, billing and task, with the record's agent, project and harness copied. Its
@@ -112,6 +113,19 @@ The usage page and the autonomy gate's API budget read **rollups** (`src/store/r
   in full. An archive import (`axl move`, merges included) rebuilds in its own transaction.
   The rollup tables are never exported, and a scope purge deletes them first.
   `axl stats rebuild` runs a rebuild by hand.
+- **Task flow** (`store/process_metrics/flow.rs`): `task_flow` holds one row per task with
+  the marks its stage durations run between (created, first claim, its own In PR, Merged
+  and Released stages, done) and its project. `task_flow_rollup` holds, per UTC hour,
+  project and stage, the count and microsecond sum of the completed spans that end in that
+  hour. `insert_event` and the stage inserts recompute the task's marks from the raw rows in
+  their transaction and add the difference (old spans out, new ones in), so a reopen that
+  clears `done_at` takes its span back out. A project merge moves the facts and recomputes
+  both projects' cells. `process_metrics` reads the whole hours of its window from the
+  rollup and the two partial hours from `task_flow`; in-progress samples are read live from
+  the open tasks. `process_metrics_raw` keeps the raw query as the reference. On Postgres a
+  task writer takes the task-flow rollup lock shared when it records the event, after its
+  row locks: a rebuild only reads raw rows, so it never waits on them. The reconcile finds
+  the tasks updated (or given a stage) since its cursor, the newest `tasks.updated_at`.
 
 ### Delegations
 

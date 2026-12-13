@@ -111,7 +111,7 @@ async fn insert_stage(
     stage: DeliveryStage,
     at: OffsetDateTime,
 ) -> StoreResult<()> {
-    sqlx::query(
+    let added = sqlx::query(
         "INSERT INTO task_stages (scope_id, task_id, stage, reached_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (task_id, stage) DO NOTHING",
     )
@@ -120,7 +120,11 @@ async fn insert_stage(
     .bind(stage.as_str())
     .bind(ts::enc(at))
     .execute(&mut *conn)
-    .await?;
+    .await?
+    .rows_affected();
+    if added > 0 {
+        super::task_flow::refresh_task_flow(conn, in_scope, task).await?;
+    }
     Ok(())
 }
 
@@ -236,7 +240,7 @@ async fn insert_moved_stage(
     stage: DeliveryStage,
 ) -> StoreResult<()> {
     let implied = stage != m.to;
-    sqlx::query(
+    let added = sqlx::query(
         "INSERT INTO task_stages (scope_id, task_id, stage, reached_at, implied, signal_id, detail)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT (task_id, stage) DO NOTHING",
@@ -253,7 +257,11 @@ async fn insert_moved_stage(
         m.detail.as_ref().map(|d| d.to_string())
     })
     .execute(&mut *conn)
-    .await?;
+    .await?
+    .rows_affected();
+    if added > 0 && !implied {
+        super::task_flow::refresh_task_flow(conn, in_scope, m.task).await?;
+    }
     Ok(())
 }
 

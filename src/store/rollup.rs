@@ -18,7 +18,9 @@
 //!   [`RECONCILE_MARGIN`]; `axl stats rebuild` runs it by hand; an archive import rebuilds
 //!   in its own transaction.
 //!
-//! The one domain so far is `usage` (`usage_rollup`, see [`UsageCell`]).
+//! The domains: `usage` (`usage_rollup`, see [`UsageCell`]) and `task_flow`
+//! (`task_flow_rollup` over the `task_flow` fact rows, see
+//! [`TaskFlowFacts`](crate::store::TaskFlowFacts)).
 
 use time::{Duration, OffsetDateTime, Time, UtcOffset};
 
@@ -35,15 +37,19 @@ pub const RECONCILE_MARGIN: Duration = Duration::minutes(15);
 pub enum RollupDomain {
     /// `usage_rollup` over `usage_records` and `usage_allocations`.
     Usage,
+    /// `task_flow` (one fact row per task) and `task_flow_rollup` over `tasks`,
+    /// `task_events` and `task_stages`.
+    TaskFlow,
 }
 
 impl RollupDomain {
-    pub const ALL: [RollupDomain; 1] = [RollupDomain::Usage];
+    pub const ALL: [RollupDomain; 2] = [RollupDomain::Usage, RollupDomain::TaskFlow];
 
     /// The `rollup_state.domain` text.
     pub fn as_str(self) -> &'static str {
         match self {
             RollupDomain::Usage => "usage",
+            RollupDomain::TaskFlow => "task_flow",
         }
     }
 
@@ -52,6 +58,7 @@ impl RollupDomain {
     pub fn version(self) -> i64 {
         match self {
             RollupDomain::Usage => 1,
+            RollupDomain::TaskFlow => 1,
         }
     }
 }
@@ -62,7 +69,7 @@ impl std::str::FromStr for RollupDomain {
         RollupDomain::ALL
             .into_iter()
             .find(|d| d.as_str() == s)
-            .ok_or_else(|| format!("unknown rollup domain {s:?} (known: usage)"))
+            .ok_or_else(|| format!("unknown rollup domain {s:?} (known: usage, task_flow)"))
     }
 }
 

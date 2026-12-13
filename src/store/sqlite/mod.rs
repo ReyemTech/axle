@@ -72,6 +72,7 @@ mod scoped_pool;
 mod scopes;
 mod settings;
 mod signals;
+mod task_flow;
 mod tasks;
 mod untracked;
 mod usage;
@@ -1707,6 +1708,13 @@ impl Store for SqliteStore {
 
     async fn process_metrics(&self, filter: &ProcessMetricsFilter) -> StoreResult<ProcessMetrics> {
         SqliteStore::process_metrics(self, filter).await
+    }
+
+    async fn process_metrics_raw(
+        &self,
+        filter: &ProcessMetricsFilter,
+    ) -> StoreResult<ProcessMetrics> {
+        SqliteStore::process_metrics_raw(self, filter).await
     }
 
     async fn metrics_counts(
