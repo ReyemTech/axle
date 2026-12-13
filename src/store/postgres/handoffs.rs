@@ -288,6 +288,21 @@ impl PostgresStore {
         rows.iter().map(handoff_from).collect()
     }
 
+    pub(super) async fn handoff_tick_due(
+        &self,
+        consumed_since: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM session_handoffs
+                             WHERE state IN ('requested', 'composing', 'saved', 'resetting',
+                                             'awaiting_clear')
+                                OR (state = 'consumed' AND consumed_at >= $1))",
+        )
+        .bind(consumed_since)
+        .fetch_one(&mut *self.db.read().await?)
+        .await?)
+    }
+
     pub(super) async fn record_runtime(&self, r: &RuntimeReport<'_>) -> StoreResult<()> {
         let mut tx = begin(&self.db).await?;
         sqlx::query(

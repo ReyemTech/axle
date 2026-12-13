@@ -1242,6 +1242,11 @@ pub trait Store: Send + Sync {
     /// `tick` clears it); a task lease that lapsed at or before `now` is left out, because
     /// `tick` already places such a task whenever a session is free.
     async fn wake_due_at(&self, now: OffsetDateTime) -> StoreResult<Option<OffsetDateTime>>;
+    /// Whether a wake `tick` at `now` has anything to act on, in one read: a lapsed receiver
+    /// lease (what `expire_receivers` clears), a lapsed reservation (`expire_reservations`),
+    /// a deferred wake (`pending_wakes`), or a queued task (`list_queued`). `false` means
+    /// each of those would find nothing, so the tick may skip them.
+    async fn wake_tick_due(&self, now: OffsetDateTime) -> StoreResult<bool>;
     /// Sessions that are live (heartbeat at or after `live_since`), idle since at or before
     /// `idle_before`, wakeable and not reserved at `now`, with their agents: never-woken
     /// first, then least recently woken, then idle the longest. Leases, eligibility and the
@@ -1785,6 +1790,10 @@ pub trait Store: Send + Sync {
         composing_before: OffsetDateTime,
         resetting_before: OffsetDateTime,
     ) -> StoreResult<Vec<Handoff>>;
+    /// Whether the handoff ticker has anything to look at, in one read: a live handoff (any
+    /// state of `HandoffState::LIVE`, which covers every due one) or one consumed at or
+    /// after `consumed_since`. `false` means its pass would change nothing.
+    async fn handoff_tick_due(&self, consumed_since: OffsetDateTime) -> StoreResult<bool>;
     /// Upserts the session's runtime row; `None` fields keep their value, and a context
     /// reading older than the stored one is ignored.
     async fn record_runtime(&self, r: &RuntimeReport<'_>) -> StoreResult<()>;

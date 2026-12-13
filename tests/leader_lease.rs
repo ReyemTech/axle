@@ -241,7 +241,8 @@ mod postgres {
             );
             let first = state(old_store.clone(), &url, None);
             let second = state(standby_store.clone(), &alternate_url, Some("worker"));
-            let mut paused_tick = old_store.pause_at("expire_receivers");
+            // A Postgres wake tick starts with its idle check.
+            let mut paused_tick = old_store.pause_at("wake_tick_due");
             let first_task = first.spawn_leader_tasks();
             tokio::time::timeout(Duration::from_secs(12), paused_tick.reached())
                 .await
@@ -335,18 +336,18 @@ mod postgres {
             // allow the standby to receive it before checking that work stays gated.
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert!(!second.leader.is_leader());
-            assert_eq!(standby_store.calls("expire_receivers"), 0);
+            assert_eq!(standby_store.calls("wake_tick_due"), 0);
 
             wait_until(|| {
                 assert!(!(first.leader.is_leader() && second.leader.is_leader()));
-                if standby_store.calls("expire_receivers") > 0 {
+                if standby_store.calls("wake_tick_due") > 0 {
                     assert!(!first.leader.is_leader());
                     assert!(
                         has_sample(&first.metrics.encode(), WAKE_TICK),
                         "the old tick was dropped"
                     );
                 }
-                second.leader.is_leader() && standby_store.calls("expire_receivers") > 0
+                second.leader.is_leader() && standby_store.calls("wake_tick_due") > 0
             })
             .await;
             drop(paused_tick);

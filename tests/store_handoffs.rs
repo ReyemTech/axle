@@ -1572,3 +1572,60 @@ store_matrix!(
         );
     }
 );
+
+// `handoff_tick_due`: a handoff in any live state, or one consumed at or after the cut-off.
+store_matrix!(
+    handoff_tick_due_live_or_recent,
+    |store: Arc<dyn Store>| async move {
+        use HandoffState::*;
+        let env = Env::new(store);
+        let since = |env: &Env| env.now() - Duration::minutes(10);
+        assert!(
+            !env.store.handoff_tick_due(since(&env)).await.unwrap(),
+            "none"
+        );
+        let a = env.session("mac").await;
+        let h = env.request(&a, HandoffTrigger::Human).await.unwrap();
+        // Every live state counts.
+        let mut at = Requested;
+        for to in [Composing, Saved, Resetting, AwaitingClear] {
+            assert!(
+                env.store.handoff_tick_due(since(&env)).await.unwrap(),
+                "{at:?}"
+            );
+            if to == Saved {
+                env.save(&h).await;
+            } else {
+                env.go(&h, &[at], to).await.unwrap();
+            }
+            at = to;
+        }
+        assert_eq!(
+            HandoffState::LIVE,
+            [Requested, Composing, Saved, Resetting, AwaitingClear]
+        );
+        assert!(
+            env.store.handoff_tick_due(since(&env)).await.unwrap(),
+            "{at:?}"
+        );
+        // Consumed: due inside the window, not after it.
+        env.store
+            .consume_handoff(h.id, a.session.id, env.now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(env.store.handoff_tick_due(since(&env)).await.unwrap());
+        assert!(
+            env.store.handoff_tick_due(env.now()).await.unwrap(),
+            "at the cut-off"
+        );
+        env.advance(Duration::minutes(10) + Duration::seconds(1));
+        assert!(!env.store.handoff_tick_due(since(&env)).await.unwrap());
+        // Cancelled is not live.
+        let b = env.session("mac").await;
+        let c = env.request(&b, HandoffTrigger::Human).await.unwrap();
+        assert!(env.store.handoff_tick_due(since(&env)).await.unwrap());
+        env.go(&c, &[Requested], Cancelled).await.unwrap();
+        assert!(!env.store.handoff_tick_due(since(&env)).await.unwrap());
+    }
+);

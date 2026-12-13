@@ -1123,6 +1123,11 @@ impl Store for MeteredStore {
         self.timed("wake_due_at", self.inner.wake_due_at(now)).await
     }
 
+    async fn wake_tick_due(&self, now: OffsetDateTime) -> StoreResult<bool> {
+        self.timed("wake_tick_due", self.inner.wake_tick_due(now))
+            .await
+    }
+
     async fn expire_reservations(
         &self,
         now: OffsetDateTime,
@@ -2628,6 +2633,14 @@ impl Store for MeteredStore {
         self.timed(
             "due_handoffs",
             self.inner.due_handoffs(composing_before, resetting_before),
+        )
+        .await
+    }
+
+    async fn handoff_tick_due(&self, consumed_since: OffsetDateTime) -> StoreResult<bool> {
+        self.timed(
+            "handoff_tick_due",
+            self.inner.handoff_tick_due(consumed_since),
         )
         .await
     }

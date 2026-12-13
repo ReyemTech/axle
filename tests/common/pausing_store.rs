@@ -825,6 +825,11 @@ impl Store for PausingStore {
         self.inner.wake_due_at(now).await
     }
 
+    async fn wake_tick_due(&self, now: OffsetDateTime) -> StoreResult<bool> {
+        self.before("wake_tick_due").await;
+        self.inner.wake_tick_due(now).await
+    }
+
     async fn expire_reservations(
         &self,
         now: OffsetDateTime,
@@ -2144,6 +2149,11 @@ impl Store for PausingStore {
         self.inner
             .due_handoffs(composing_before, resetting_before)
             .await
+    }
+
+    async fn handoff_tick_due(&self, consumed_since: OffsetDateTime) -> StoreResult<bool> {
+        self.before("handoff_tick_due").await;
+        self.inner.handoff_tick_due(consumed_since).await
     }
 
     async fn record_runtime(&self, r: &RuntimeReport<'_>) -> StoreResult<()> {

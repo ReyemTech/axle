@@ -459,6 +459,14 @@ rollouts (Postgres mode uses `RollingUpdate` with `maxSurge: 0`). The outbox tab
 already written so that a Postgres `LISTEN/NOTIFY` relay can fan events out to several
 replicas later; see the [roadmap](../ROADMAP.md#6-later).
 
+Steady-state database load on Postgres: while the relay's `LISTEN` is connected, `NOTIFY`
+wakes it for each outbox row and its outbox poll is only a 30-second safety net (SQLite, and
+Postgres while `LISTEN` is down or reconnecting, poll every 1.5 seconds). The wake and
+handoff tickers start each Postgres pass with one `EXISTS` read (`Store::wake_tick_due`,
+`Store::handoff_tick_due`) and skip the rest of the pass when it finds nothing; SQLite runs
+every pass in full. `cargo test --test idle_polls -- --ignored --nocapture` prints the store
+calls per minute of the background loops on an idle store.
+
 ## Further reading
 
 - [Concepts](concepts.md) for the rules the services enforce.
