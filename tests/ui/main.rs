@@ -34,6 +34,7 @@ mod board;
 mod brand;
 mod components;
 mod compression;
+mod contrast;
 mod declutter;
 mod delegations;
 mod delivery_panel;

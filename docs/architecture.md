@@ -66,10 +66,14 @@ flowchart TB
 | Install | `src/install/`, `src/service/` (service units) | Edits each harness's config with backups and a manifest; writes the launchd or systemd unit. `git_guard.rs` (with `src/cli/git_guard.rs`) writes and removes the git pre-commit guard. |
 | Enrollment | `src/http/enroll.rs`, `src/http/install_script.rs`, `src/ui/connect.rs` | Unauthenticated `/v1/enroll` and `/v1/login/*` (per-IP limited), `GET /install.sh`, and the Connect a machine and `/ui/connect` pages. |
 
-### Vendored web UI scripts
+### Vendored web UI scripts and font
 
-Axle embeds the htmx and SSE scripts from `static/`. [`static/vendor.json`](../static/vendor.json)
-records the pinned npm versions and the SHA-256 of each vendored file. When Renovate bumps
+Axle embeds the htmx scripts and its extensions from `static/`, and the Manrope heading font
+(the Latin subset of `@fontsource-variable/manrope`, SIL OFL 1.1, with its licence as
+`static/fonts/OFL.txt`) from `static/fonts/`. [`static/vendor.json`](../static/vendor.json)
+records each pinned npm version, the tarball it came from and the SHA-256 of each vendored
+file. `src/ui/assets.rs` serves the font as `font/woff2` under a hashed URL and rewrites the
+stylesheet's `url("fonts/…")` to it, so the stylesheet's own hash follows the font. When Renovate bumps
 a pin, run [`scripts/vendor-static.sh`](../scripts/vendor-static.sh) on the update branch and
 commit the refreshed assets and manifest. The script needs Bash, curl, tar, jq and shasum
 to download and extract the pinned npm tarballs. CI runs `scripts/vendor-static.sh --check`

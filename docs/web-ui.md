@@ -72,10 +72,17 @@ Every page, Engine and Metrics included, shares one bar. From left to right:
 
 The logo is the Axle symbol beside the wordmark **axle**. The symbol adapts the HivePipe
 mark and follows the theme: a navy route on light, a white one on dark, with an orange
-accent. On the dark top bar it is always white and orange. The login and error pages add
+accent. On the navy top bar it is always white and orange. The login and error pages add
 "A Reyem Tech product" with the official Reyem Tech logo. These marks are HivePipe and Reyem
 Tech property, used with permission, and not covered by Axle's licence (see
 `static/brand/NOTICE.md`; a fork must replace them).
+
+The colours are HivePipe's: a Mist page with Navy text and a Navy top bar in the light theme,
+deep navy surfaces with Mist text in the dark one. Signal Orange appears only in the logo and
+under the current tab; it never marks a state, which keeps its own red, green and amber (each
+beside a word). Links use a darker orange (a lighter one on dark) that stays readable. Page
+titles, the task title and the wordmark are set in Manrope, a font embedded in the binary (SIL
+Open Font License, `static/fonts/OFL.txt`); everything else uses your system font.
 
 Browsers show the symbol as the tab's icon (`/favicon.ico`, plus SVG and PNG icons linked
 from every page). The UI is also an installable web app: its manifest at

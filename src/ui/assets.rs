@@ -9,8 +9,15 @@
 //!
 //! A hashed name whose hash is not the current one (a page from before an upgrade) gets the
 //! current bytes with `no-cache`, never cached as immutable under the old name.
+//!
+//! A stylesheet links the files it uses by their plain names, quoted and relative
+//! (`url("fonts/manrope-latin.woff2")`); they are rewritten to the hashed names before the
+//! stylesheet itself is hashed ([`link_hashed`]), so a font change changes the CSS URL too.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
+
+use bytes::Bytes;
 
 use axum::extract::Path;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -27,7 +34,8 @@ pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 struct Asset {
     name: &'static str,
     content_type: &'static str,
-    body: &'static [u8],
+    /// The embedded bytes, or for a stylesheet the bytes with its links hashed.
+    body: Bytes,
     /// `<stem>.<hash>.<ext>`.
     hashed: String,
     /// A strong validator over the bytes, quoted.
@@ -35,12 +43,13 @@ struct Asset {
 }
 
 const JS: &str = "text/javascript; charset=utf-8";
+const CSS: &str = "text/css; charset=utf-8";
 const SVG: &str = "image/svg+xml";
 const PNG: &str = "image/png";
 
 /// `(name, content type, bytes)`. A name may sit in a folder (`brand/favicon.svg`); the hash
 /// goes into its file name. Text and images alike are bytes.
-const FILES: [(&str, &str, &[u8]); 17] = [
+const FILES: [(&str, &str, &[u8]); 18] = [
     (
         "htmx.min.js",
         JS,
@@ -58,10 +67,13 @@ const FILES: [(&str, &str, &[u8]); 17] = [
     ),
     ("app.js", JS, include_bytes!("../../static/app.js")),
     ("picker.js", JS, include_bytes!("../../static/picker.js")),
+    ("app.css", CSS, include_bytes!("../../static/app.css")),
+    // Manrope, headings only (SIL OFL 1.1, static/fonts/OFL.txt; vendored by
+    // scripts/vendor-static.sh).
     (
-        "app.css",
-        "text/css; charset=utf-8",
-        include_bytes!("../../static/app.css"),
+        "fonts/manrope-latin.woff2",
+        "font/woff2",
+        include_bytes!("../../static/fonts/manrope-latin.woff2"),
     ),
     // The brand (static/brand/NOTICE.md: HivePipe and Reyem Tech marks, used with
     // permission, vendored by scripts/vendor-brand.sh).
@@ -123,21 +135,53 @@ const FILES: [(&str, &str, &[u8]); 17] = [
 ];
 
 static ASSETS: LazyLock<Vec<Asset>> = LazyLock::new(|| {
-    FILES
+    // Everything a stylesheet may link first, then the stylesheets with those links hashed.
+    let mut assets: Vec<Asset> = FILES
         .iter()
-        .map(|&(name, content_type, body)| {
-            let digest = Sha256::digest(body);
-            let etag = format!("\"{}\"", hex(&digest[..12]));
-            Asset {
-                name,
-                content_type,
-                body,
-                hashed: hashed_name(name, &content_hash(body)),
-                etag,
-            }
-        })
-        .collect()
+        .filter(|f| f.1 != CSS)
+        .map(|&(name, content_type, body)| Asset::new(name, content_type, Bytes::from_static(body)))
+        .collect();
+    for &(name, content_type, body) in FILES.iter().filter(|f| f.1 == CSS) {
+        let linked = match link_hashed(body, &assets) {
+            Cow::Borrowed(b) => Bytes::from_static(b),
+            Cow::Owned(v) => Bytes::from(v),
+        };
+        assets.push(Asset::new(name, content_type, linked));
+    }
+    assets
 });
+
+impl Asset {
+    fn new(name: &'static str, content_type: &'static str, body: Bytes) -> Self {
+        let digest = Sha256::digest(&body);
+        Asset {
+            name,
+            content_type,
+            hashed: hashed_name(name, &content_hash(&body)),
+            etag: format!("\"{}\"", hex(&digest[..12])),
+            body,
+        }
+    }
+}
+
+/// `css` with each `url("<name>")` of an asset in `linked` pointing at its hashed name
+/// instead. Both are relative to `/ui/static/`, where the stylesheet is served.
+fn link_hashed(css: &'static [u8], linked: &[Asset]) -> Cow<'static, [u8]> {
+    let Ok(text) = std::str::from_utf8(css) else {
+        return Cow::Borrowed(css);
+    };
+    let mut out = Cow::Borrowed(text);
+    for a in linked {
+        let plain = format!("url(\"{}\")", a.name);
+        if out.contains(&plain) {
+            out = Cow::Owned(out.replace(&plain, &format!("url(\"{}\")", a.hashed)));
+        }
+    }
+    match out {
+        Cow::Borrowed(_) => Cow::Borrowed(css),
+        Cow::Owned(s) => Cow::Owned(s.into_bytes()),
+    }
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -222,7 +266,7 @@ fn serve(asset: &Asset, immutable: bool, headers: &HeaderMap) -> Response {
     (
         cache,
         [(header::CONTENT_TYPE, asset.content_type)],
-        asset.body,
+        asset.body.clone(),
     )
         .into_response()
 }
@@ -280,14 +324,44 @@ mod tests {
 
     #[test]
     fn urls_carry_the_current_hash() {
-        for (name, _, body) in FILES {
-            let hash = content_hash(body);
+        for (name, ty, body) in FILES {
+            // A stylesheet's hash is of its served bytes, links hashed.
+            let served = ASSETS.iter().find(|a| a.name == name).unwrap();
+            if ty != CSS {
+                assert_eq!(&served.body[..], body, "{name}");
+            }
+            let hash = content_hash(&served.body);
             assert_eq!(
                 url(name),
                 format!("/ui/static/{}", hashed_name(name, &hash))
             );
         }
         assert_eq!(url("nope.js"), "/ui/static/nope.js");
+    }
+
+    #[test]
+    fn the_stylesheet_links_the_font_by_its_hashed_name() {
+        let raw = std::str::from_utf8(include_bytes!("../../static/app.css")).unwrap();
+        assert!(raw.contains(r#"url("fonts/manrope-latin.woff2")"#));
+        let css = ASSETS.iter().find(|a| a.name == "app.css").unwrap();
+        let css = std::str::from_utf8(&css.body).unwrap();
+        let font = url("fonts/manrope-latin.woff2");
+        let hashed = font.trim_start_matches("/ui/static/");
+        assert!(
+            unhashed(hashed).as_deref() == Some("fonts/manrope-latin.woff2"),
+            "{font}"
+        );
+        assert!(
+            css.contains(&format!(r#"url("{hashed}") format("woff2")"#)),
+            "{font}"
+        );
+        assert!(!css.contains(r#"url("fonts/manrope-latin.woff2")"#));
+        // Only the link changed.
+        assert_eq!(
+            css.replace(hashed, "fonts/manrope-latin.woff2"),
+            raw,
+            "the rest of the stylesheet is served unchanged"
+        );
     }
 
     #[test]
@@ -325,10 +399,18 @@ mod tests {
                 "image/svg+xml",
                 include_bytes!("../../static/brand/favicon.svg").as_slice(),
             ),
+            (
+                "fonts/manrope-latin.woff2",
+                "font/woff2",
+                include_bytes!("../../static/fonts/manrope-latin.woff2").as_slice(),
+            ),
         ] {
             // Binary: not UTF-8 text (a PNG starts with 0x89).
             if ty == "image/png" {
                 assert!(std::str::from_utf8(body).is_err());
+            }
+            if ty == "font/woff2" {
+                assert_eq!(&body[..4], b"wOF2", "{name}");
             }
             let hashed = url(name).trim_start_matches("/ui/static/").to_string();
             let res = asset(Path(hashed), HeaderMap::new()).await;

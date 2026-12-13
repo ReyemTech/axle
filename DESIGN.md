@@ -2,95 +2,99 @@
 name: axle
 description: Block signalling control room for a fleet of coding agents; state is read from signal aspects, track rules and labelled cards.
 colors:
-  ground: "#edebe4"
-  surface: "#f7f6f2"
-  surface-2: "#e2dfd6"
-  band: "#e2dfd6"
-  card: "#fbfaf7"
-  card-border: "#cfcbc0"
-  ink: "#1e2124"
-  muted: "#5a5e63"
-  rule: "#c9c5ba"
-  rule-strong: "#9e998c"
+  ground: "#f3f5f8"
+  surface: "#ffffff"
+  surface-2: "#e6eaf0"
+  band: "#e6eaf0"
+  card: "#ffffff"
+  card-border: "#d3d9e1"
+  ink: "#10243b"
+  muted: "#4f5d6e"
+  rule: "#cdd4dd"
+  rule-strong: "#7a8797"
+  accent-text: "#b5441b"
+  brand-orange: "#f66a3d"
   focus: "#1f5fd1"
   selection: "#c8d6f2"
   danger: "#b11a2e"
-  danger-soft: "#f6dcdc"
+  danger-soft: "#f8dee0"
   danger-border: "#e3a5ac"
   ok: "#1b6e40"
   warn: "#835400"
-  warn-soft: "#f3e6c8"
+  warn-soft: "#f5e8c8"
   sig-red: "#d7263d"
   sig-green: "#258a52"
   sig-amber: "#b07800"
-  bar: "#1e2124"
-  bar-text: "#edebe4"
-  bar-muted: "#a9aaa6"
-  bar-field: "#2b2f33"
-  bar-rule: "#42474c"
+  bar: "#10243b"
+  bar-text: "#f3f5f8"
+  bar-muted: "#a9b6c6"
+  bar-field: "#1b3350"
+  bar-rule: "#2e4763"
   line-1: "#2d63c8"
   line-2: "#7b4cc2"
   line-3: "#0b7b7b"
-  line-4: "#9a5b22"
+  line-4: "#86602f"
   line-5: "#b23c88"
   line-6: "#4e6478"
-  ground-dark: "#16181a"
-  surface-dark: "#1c1f22"
-  surface-2-dark: "#24282c"
-  band-dark: "#1d2023"
-  card-dark: "#272b2f"
-  card-border-dark: "#383d42"
-  ink-dark: "#e6e4dd"
-  muted-dark: "#9da0a4"
-  rule-dark: "#33373c"
-  rule-strong-dark: "#50565c"
+  ground-dark: "#0a1726"
+  surface-dark: "#10243b"
+  surface-2-dark: "#0e1f33"
+  band-dark: "#0e1f33"
+  card-dark: "#162c45"
+  card-border-dark: "#2a4463"
+  ink-dark: "#f3f5f8"
+  muted-dark: "#9aa8b8"
+  rule-dark: "#233b57"
+  rule-strong-dark: "#6a819c"
+  accent-text-dark: "#ff8a5c"
+  brand-orange-dark: "#f66a3d"
   focus-dark: "#7aa7ff"
   selection-dark: "#2f4a7a"
   danger-dark: "#ff6b78"
-  danger-soft-dark: "#2e1d20"
-  danger-border-dark: "#6a2b33"
+  danger-soft-dark: "#3a1d27"
+  danger-border-dark: "#7a2f3c"
   ok-dark: "#4cc487"
   warn-dark: "#f0a202"
-  warn-soft-dark: "#2c2516"
+  warn-soft-dark: "#2f2a18"
   sig-red-dark: "#e8475a"
   sig-green-dark: "#3bb273"
   sig-amber-dark: "#f0a202"
-  bar-dark: "#0e1011"
+  bar-dark: "#071320"
   line-1-dark: "#6e9bf0"
   line-2-dark: "#a884e8"
   line-3-dark: "#3dbdb8"
-  line-4-dark: "#d08b4e"
+  line-4-dark: "#c4a27e"
   line-5-dark: "#e07ab9"
   line-6-dark: "#8fa3b6"
-  heat-0: "#e2dfd6"
-  heat-1: "#bdb9ae"
-  heat-2: "#8f8e88"
-  heat-3: "#5a5e63"
-  heat-4: "#1e2124"
-  heat-0-dark: "#353a3f"
-  heat-1-dark: "#5a6066"
-  heat-2-dark: "#868a8e"
-  heat-3-dark: "#b6b7b3"
-  heat-4-dark: "#e6e4dd"
+  heat-0: "#e6eaf0"
+  heat-1: "#b4bfcc"
+  heat-2: "#7f8ea2"
+  heat-3: "#45597a"
+  heat-4: "#10243b"
+  heat-0-dark: "#24405f"
+  heat-1-dark: "#3a5a80"
+  heat-2-dark: "#5f7ea3"
+  heat-3-dark: "#9aaec6"
+  heat-4-dark: "#f3f5f8"
 typography:
   page-title:
-    fontFamily: "system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
+    fontFamily: "Manrope, system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
     fontSize: "22px"
     fontWeight: 600
     lineHeight: 1.25
     letterSpacing: "-0.01em"
   page-title-list:
-    fontFamily: "system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
+    fontFamily: "Manrope, system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
     fontSize: "20px"
     fontWeight: 600
     lineHeight: 1.45
   headline:
-    fontFamily: "system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
+    fontFamily: "Manrope, system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
     fontSize: "18px"
     fontWeight: 600
     lineHeight: 1.3
   emphasis:
-    fontFamily: "system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
+    fontFamily: "Manrope, system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
     fontSize: "15px"
     fontWeight: 700
     lineHeight: 1.45
@@ -205,41 +209,48 @@ Axle reads like a railway signal box. Every project is a line with its own colou
 The first build was pure hairlines and read as too minimal and hard to scan. The shipped system keeps the signalling grammar but adds structure: columns are tinted bands, tasks are bordered cards, actions are labelled buttons, and every glyph has a text label beside it. These additions are deliberate rules, not drift. Density is still protected: cards are compact (10px/12px padding, 12.5px meta) and no surface carries chrome that does not report state.
 
 **Key Characteristics:**
-- Neutral warm-paper ground and graphite ink; saturated colour is reserved for state and for project lines.
+- HivePipe Mist ground and Navy ink; saturated colour is reserved for state and for project lines. Signal Orange is the brand's, and appears only in the logo and the active tab.
 - Three signal hues (red, green, amber), each with a text-safe twin for type.
 - Flat: no shadows. Depth is tonal (ground, band, card) plus 1px borders.
 - Tabular numerals everywhere; monospace for agent ids, leases and keys.
-- System font stack only (strict CSP, no external assets).
+- Manrope (self-hosted, embedded) for page titles, headlines and emphasis; the system stack for body text (strict CSP, no external assets).
 - Light and dark themes via `prefers-color-scheme`, same roles in both.
 
 ## Colors
 
-A warm neutral field with graphite ink, three signal hues that mean state, and six project line colours that mean identity.
+The HivePipe palette: a cool Mist field with Navy ink, Signal Orange kept to the brand marks, three signal hues that mean state, and six project line colours that mean identity.
 
 ### Primary
-- **Track Ink** (#1e2124 light, #e6e4dd dark): body text, primary buttons, the active tab underline, column header rules, focus-adjacent selection outline. It is the accent; there is no brand hue.
+- **HivePipe Navy** (#10243b light; the dark theme grounds in deeper navies #0a1726, #0e1f33 and #162c45 with Mist #f3f5f8 as its ink): body text, primary buttons, column header rules, focus-adjacent selection outline, and the top bar (#10243b light, #071320 dark).
+- **Mist** (#f3f5f8): the light ground, and the ink of the dark theme and the top bar.
+- **Signal Orange** (#f66a3d, both themes, `--brand-orange`): the logo's accent and the active tab's underline on the navy top bar. Nothing else. It fails 3:1 on the light ground, so it is never text and never a focus ring.
+- **Accent Text** (#b5441b light, #ff8a5c dark, `--brand-accent-text`, which `--accent` repeats): Signal Orange's text-safe twin, for links and the `PR #123` link, the places the design already gave an accent. It meets 4.5:1 on the ground, card and band in both themes.
 
 ### Secondary (signal aspects, state only)
-- **Occupied Red** (#d7263d light, #e8475a dark): claimed, blocked and urgent glyphs, the occupancy bar of a lease, the brand mark's square.
+- **Occupied Red** (#d7263d light, #e8475a dark): claimed, blocked and urgent glyphs, the occupancy bar of a lease. A crimson, kept apart from Signal Orange.
 - **Clear Green** (#258a52 light, #3bb273 dark): done and live glyphs.
 - **Caution Amber** (#b07800 light, #f0a202 dark): review, high importance, stale presence, low lease.
 - **Text-safe twins**: Danger (#b11a2e / #ff6b78), OK (#1b6e40 / #4cc487) and Warn (#835400 / #f0a202) carry the same meaning in text, because the glyph hues fail contrast as type on the light ground.
 
 ### Tertiary (project lines)
-- Six line hues, `line-1` to `line-6` (blue #2d63c8, violet #7b4cc2, teal #0b7b7b, ochre #9a5b22, magenta #b23c88, slate #4e6478), each lightened in dark mode. A neutral `line-0` (#9e998c) is the fallback. A project keeps one line colour everywhere.
+- Six line hues, `line-1` to `line-6` (blue #2d63c8, violet #7b4cc2, teal #0b7b7b, brown #86602f, magenta #b23c88, slate #4e6478), each lightened in dark mode (brown becomes tan #c4a27e, away from Signal Orange). A neutral `line-0` (#7a8797) is the fallback. A project keeps one line colour everywhere.
 
 ### Neutral
-- **Ground** (#edebe4 / #16181a): page background.
-- **Band** (#e2dfd6 / #1d2023): column background; also hover wash.
-- **Card** (#fbfaf7 / #272b2f) with **Card Border** (#cfcbc0 / #383d42): task cards, panels, counters, reader, lists.
-- **Surface** (#f7f6f2 / #1c1f22): form fields. **Surface 2** (#e2dfd6 / #24282c): hover on secondary controls.
-- **Muted** (#5a5e63 / #9da0a4): meta text. **Rule** (#c9c5ba / #33373c) and **Rule Strong** (#9e998c / #50565c): row dividers and control borders.
-- **Bar** (#1e2124 / #0e1011): the top bar stays dark in both themes, with its own text, field and rule tokens.
-- **Focus** (#1f5fd1 / #7aa7ff): focus rings only.
-- **Heat** (`heat-0` to `heat-4`): a five-step ink ramp from Band to Track Ink (light #e2dfd6 → #1e2124, dark #353a3f → #e6e4dd) for the Usage heatmap's levels. It measures amount, like the ink share bars; it never means state or project.
+- **Ground** (#f3f5f8 Mist / #0a1726): page background.
+- **Band** (#e6eaf0 / #0e1f33): column background; also hover wash.
+- **Card** (#ffffff / #162c45) with **Card Border** (#d3d9e1 / #2a4463): task cards, panels, counters, reader, lists.
+- **Surface** (#ffffff / #10243b): form fields. **Surface 2** (#e6eaf0 / #0e1f33): hover on secondary controls.
+- **Muted** (#4f5d6e / #9aa8b8): meta text. **Rule** (#cdd4dd / #233b57) and **Rule Strong** (#7a8797 / #6a819c, at least 3:1 on the card): row dividers and control borders.
+- **Bar** (#10243b Navy / #071320): the top bar stays navy in both themes, with its own text, field and rule tokens.
+- **Focus** (#1f5fd1 / #7aa7ff): focus rings only. It stays blue: Signal Orange fails 3:1 on Mist.
+- **Heat** (`heat-0` to `heat-4`): a five-step navy ramp from Band to Navy (light #e6eaf0 → #10243b, dark #24405f → #f3f5f8) for the Usage heatmap's levels. It measures amount, like the ink share bars; it never means state or project.
+
+`tests/ui/contrast.rs` reads these tokens from `static/app.css` and holds them to WCAG AA in the light, system dark and owner dark themes: 4.5:1 for text, muted, accent text and the text-safe twins on the ground, card and band; 3:1 for Rule Strong on the card, the focus ring on the ground and the orange tab underline on the bar. It also checks that the two dark blocks carry the same tokens.
 
 ### Named Rules
 **The Signal Is State Rule.** Red, green and amber appear only to report state. Never use them for decoration, branding, or button fills (the one exception is the danger button's soft red, which marks a destructive act).
+
+**The Orange Is Brand Rule.** Signal Orange (`--brand-orange`) belongs to the logo and to the active tab's underline on the navy top bar, nowhere else. It never reports state, never fills a button or chip, and is never text: text in the brand's hue uses `--brand-accent-text`, and only where the design already has an accent (links). `tests/ui/contrast.rs` fails any other use of `var(--brand-orange)`.
 
 **The Line Is Identity Rule.** Project line colours mark which project something belongs to, as a short swatch or a track rule. They never mean state, and are never used as fills for cards.
 
@@ -247,10 +258,11 @@ A warm neutral field with graphite ink, three signal hues that mean state, and s
 
 ## Typography
 
-**Display / Body Font:** system-ui stack (`system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`)
+**Display Font:** Manrope (`--font-display`), the brand's geometric sans, for the page-title, headline and emphasis styles only (page heads, the task title, the reader subject, the wordmark, overview counter values, dialog titles). It is the Latin subset of the variable font (weights 200 to 800), SIL OFL 1.1, vendored by `scripts/vendor-static.sh` into `static/fonts/` and served from the binary under a hashed URL with `font-display: swap`; nothing loads from another origin.
+**Body Font:** system-ui stack (`system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`)
 **Mono Font:** `ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`
 
-**Character:** Plain, native and legible at a glance. One family at one dominant size, differentiated by weight, case and the mono face rather than by scale.
+**Character:** Plain, native and legible at a glance. Body text is one family at one dominant size, differentiated by weight, case and the mono face rather than by scale; Manrope marks only the few headings.
 
 ### Hierarchy
 - **Page title** (600, 22px, 1.25, -0.01em): task page headline. **Page title, list** (600, 20px): list page headings.
@@ -364,7 +376,7 @@ A searchable choice (`picker::select` in `templates/components/picker.html`, enh
 **The Picker Says Selected Rule.** A selected option carries a check and the word "selected" beside its label, not only a tint, and its state is `aria-selected`. The keyboard's active option is a 2px Focus outline inside the row (The Selected Is An Outline Rule); hover is the Band wash.
 
 ### Navigation
-Dark top bar, 44px: the reversed logo (`ui::logo("reversed")`) beside the lowercase wordmark, text tabs (active has a 2px bottom rule and 600 weight), a filter field, a live pulse of counts with glyphs, and Log out. On phones the tabs wrap to their own row. The project scope is one searchable `ProjectPicker` that switches on choice (its **Set scope** button shows only without JavaScript). The Key button opens a popover explaining every glyph in words.
+Navy top bar, 44px: the reversed logo (`ui::logo("reversed")`) beside the lowercase wordmark in Manrope, text tabs (active has a 2px Signal Orange bottom rule, the bar's own text colour and 600 weight, so it never reads by colour alone), a filter field, a live pulse of counts with glyphs, and Log out. On phones the tabs wrap to their own row. The project scope is one searchable `ProjectPicker` that switches on choice (its **Set scope** button shows only without JavaScript). The Key button opens a popover explaining every glyph in words.
 
 ### Usage heatmap
 The Usage page's "Last 12 months" grid: 53 Monday-first week columns by 7 weekday rows of 11px cells (2px radius, 3px gaps) on a card, month labels above and Mon/Wed/Fri beside, in muted 11px. A cell's fill is its level on the Heat ramp (no usage, then the quartiles of the year's non-zero days); days after today are dashed-rule outlines with no fill and no link. Colour never carries the amount alone: every cell's title and accessible name say the day, tokens and cost ("Tue 3 Dec 2026: 1.20M tokens, $4.10"), a text line above sums the year, and a "Less … More" legend sits below. On narrow screens the card scrolls sideways and opens on the newest week.
@@ -418,6 +430,7 @@ Hints (`.hint`) are muted 12px text, never a box. A warning that needs a box is 
 ### Do:
 - **Do** pair every signal glyph or state hue with a text label right beside it.
 - **Do** keep red, green and amber for state, and use the text-safe twins (`danger`, `ok`, `warn`) for type.
+- **Do** keep Signal Orange to the logo and the active tab; use `--brand-accent-text` for links.
 - **Do** colour a project's track rule or swatch with its line colour, consistently across surfaces.
 - **Do** surface tasks as bordered cards on column bands, 6px radius, no shadows.
 - **Do** label every button with a verb; use ink for primary, bordered for secondary, soft red for destructive.
@@ -429,7 +442,7 @@ Hints (`.hint`) are muted 12px text, never a box. A warning that needs a box is 
 - **Don't** convey state by glyph or colour alone; a lone dot is a bug.
 - **Don't** use `box-shadow`, gradient glows or a decorative accent hue.
 - **Don't** use project line colours to mean status, or signal colours to mean project.
-- **Don't** add icon-only buttons or external fonts, scripts, styles or images (strict CSP, one binary).
+- **Don't** add icon-only buttons or external fonts, scripts, styles or images (strict CSP, one binary). Manrope is self-hosted and embedded; no other webfont.
 - **Don't** nest cards inside cards; panels and lists are one level on the ground or band.
 - **Don't** add chrome, extra clicks or padding that reduces how much state fits on screen.
 - **Don't** dress it as a terminal or a generic SaaS dashboard.

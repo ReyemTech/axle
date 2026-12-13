@@ -1,53 +1,70 @@
 /* axle web UI. Colour tokens switch with prefers-color-scheme, or the owner's theme setting.
-   Signal colours (--sig-*) mark state only: red occupied / blocked / urgent,
-   green clear / done / live, amber caution / review / expiring. Text-safe
-   variants of the same hues are --danger, --ok and --warn. Each project is a
-   line with its own colour (--line-1..6), drawn on its tasks' track rules. */
+   The ground is HivePipe Mist and Navy (DESIGN.md). Signal colours (--sig-*) mark state
+   only: red occupied / blocked / urgent, green clear / done / live, amber caution / review /
+   expiring. Text-safe variants of the same hues are --danger, --ok and --warn. Each project
+   is a line with its own colour (--line-1..6), drawn on its tasks' track rules. Signal Orange
+   (--brand-orange) is the logo and the active tab on the top bar, never state. */
+
+/* Manrope (SIL OFL 1.1, static/fonts/OFL.txt), Latin subset, variable weight: headings only.
+   assets.rs rewrites the quoted url to the font's hashed name. */
+@font-face {
+  font-family: "Manrope";
+  font-style: normal;
+  font-weight: 200 800;
+  font-display: swap;
+  src: url("fonts/manrope-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
 :root {
-  --bg: #edebe4;
-  --surface: #f7f6f2;
-  --surface-2: #e2dfd6;
-  --text: #1e2124;
-  --muted: #5a5e63;
-  --rule: #c9c5ba;
-  --rule-strong: #9e998c;
-  --accent: #1e2124;
+  --bg: #f3f5f8;
+  --surface: #ffffff;
+  --surface-2: #e6eaf0;
+  --text: #10243b;
+  --muted: #4f5d6e;
+  --rule: #cdd4dd;
+  --rule-strong: #7a8797;
+  --accent: #b5441b;
   --focus: #1f5fd1;
   --ok: #1b6e40;
   --warn: #835400;
   --danger: #b11a2e;
-  --danger-soft: #f6dcdc;
+  --danger-soft: #f8dee0;
   --danger-border: #e3a5ac;
-  --band: #e2dfd6;
-  --card: #fbfaf7;
-  --card-border: #cfcbc0;
-  --warn-soft: #f3e6c8;
+  --band: #e6eaf0;
+  --card: #ffffff;
+  --card-border: #d3d9e1;
+  --warn-soft: #f5e8c8;
   --sig-red: #d7263d;
   --sig-green: #258a52;
   --sig-amber: #b07800;
-  --line-0: #9e998c;
+  --line-0: #7a8797;
   --line-1: #2d63c8;
   --line-2: #7b4cc2;
   --line-3: #0b7b7b;
-  --line-4: #9a5b22;
+  --line-4: #86602f;
   --line-5: #b23c88;
   --line-6: #4e6478;
-  --bar: #1e2124;
-  --bar-text: #edebe4;
-  --bar-muted: #a9aaa6;
-  --bar-field: #2b2f33;
-  --bar-rule: #42474c;
+  --bar: #10243b;
+  --bar-text: #f3f5f8;
+  --bar-muted: #a9b6c6;
+  --bar-field: #1b3350;
+  --bar-rule: #2e4763;
   --selection: #c8d6f2;
-  /* Brand (static/brand/NOTICE.md): Signal Orange, and the logo route in HivePipe Navy. */
+  /* Brand (static/brand/NOTICE.md): Signal Orange for the logo and the active tab only, its
+     text-safe twin for links (--accent), and the logo route in HivePipe Navy. */
   --brand-orange: #F66A3D;
+  --brand-accent-text: #b5441b;
   --logo-ink: #10243B;
-  /* Usage heatmap: an ink ramp on paper (it measures, it does not signal). 0 = no usage. */
-  --heat-0: #e2dfd6;
-  --heat-1: #bdb9ae;
-  --heat-2: #8f8e88;
-  --heat-3: #5a5e63;
-  --heat-4: #1e2124;
+  /* Usage heatmap: a navy ramp on mist (it measures, it does not signal). 0 = no usage. */
+  --heat-0: #e6eaf0;
+  --heat-1: #b4bfcc;
+  --heat-2: #7f8ea2;
+  --heat-3: #45597a;
+  --heat-4: #10243b;
   --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  /* Page titles, headlines and emphasis only; body text stays on --font. */
+  --font-display: "Manrope", var(--font);
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --radius: 4px;
   color-scheme: light dark;
@@ -57,92 +74,94 @@
    light theme (`ui.theme`, as `data-theme` on <html>), and always with the dark theme. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #16181a;
-    --surface: #1c1f22;
-    --surface-2: #24282c;
-    --text: #e6e4dd;
-    --muted: #9da0a4;
-    --rule: #33373c;
-    --rule-strong: #50565c;
-    --accent: #e6e4dd;
+    --bg: #0a1726;
+    --surface: #10243b;
+    --surface-2: #0e1f33;
+    --text: #f3f5f8;
+    --muted: #9aa8b8;
+    --rule: #233b57;
+    --rule-strong: #6a819c;
+    --accent: #ff8a5c;
     --focus: #7aa7ff;
     --ok: #4cc487;
     --warn: #f0a202;
     --danger: #ff6b78;
-    --danger-soft: #2e1d20;
-    --danger-border: #6a2b33;
-    --band: #1d2023;
-    --card: #272b2f;
-    --card-border: #383d42;
-    --warn-soft: #2c2516;
+    --danger-soft: #3a1d27;
+    --danger-border: #7a2f3c;
+    --band: #0e1f33;
+    --card: #162c45;
+    --card-border: #2a4463;
+    --warn-soft: #2f2a18;
     --sig-red: #e8475a;
     --sig-green: #3bb273;
     --sig-amber: #f0a202;
-    --line-0: #50565c;
+    --line-0: #6a819c;
     --line-1: #6e9bf0;
     --line-2: #a884e8;
     --line-3: #3dbdb8;
-    --line-4: #d08b4e;
+    --line-4: #c4a27e;
     --line-5: #e07ab9;
     --line-6: #8fa3b6;
-    --bar: #0e1011;
-    --bar-text: #e6e4dd;
-    --bar-muted: #9da0a4;
-    --bar-field: #1c1f22;
-    --bar-rule: #33373c;
+    --bar: #071320;
+    --bar-text: #f3f5f8;
+    --bar-muted: #9aa8b8;
+    --bar-field: #10243b;
+    --bar-rule: #233b57;
     --selection: #2f4a7a;
     --brand-orange: #F66A3D;
+    --brand-accent-text: #ff8a5c;
     --logo-ink: #ffffff;
-    --heat-0: #353a3f;
-    --heat-1: #5a6066;
-    --heat-2: #868a8e;
-    --heat-3: #b6b7b3;
-    --heat-4: #e6e4dd;
+    --heat-0: #24405f;
+    --heat-1: #3a5a80;
+    --heat-2: #5f7ea3;
+    --heat-3: #9aaec6;
+    --heat-4: #f3f5f8;
   }
 }
 
 :root[data-theme="dark"] {
-  --bg: #16181a;
-  --surface: #1c1f22;
-  --surface-2: #24282c;
-  --text: #e6e4dd;
-  --muted: #9da0a4;
-  --rule: #33373c;
-  --rule-strong: #50565c;
-  --accent: #e6e4dd;
+  --bg: #0a1726;
+  --surface: #10243b;
+  --surface-2: #0e1f33;
+  --text: #f3f5f8;
+  --muted: #9aa8b8;
+  --rule: #233b57;
+  --rule-strong: #6a819c;
+  --accent: #ff8a5c;
   --focus: #7aa7ff;
   --ok: #4cc487;
   --warn: #f0a202;
   --danger: #ff6b78;
-  --danger-soft: #2e1d20;
-  --danger-border: #6a2b33;
-  --band: #1d2023;
-  --card: #272b2f;
-  --card-border: #383d42;
-  --warn-soft: #2c2516;
+  --danger-soft: #3a1d27;
+  --danger-border: #7a2f3c;
+  --band: #0e1f33;
+  --card: #162c45;
+  --card-border: #2a4463;
+  --warn-soft: #2f2a18;
   --sig-red: #e8475a;
   --sig-green: #3bb273;
   --sig-amber: #f0a202;
-  --line-0: #50565c;
+  --line-0: #6a819c;
   --line-1: #6e9bf0;
   --line-2: #a884e8;
   --line-3: #3dbdb8;
-  --line-4: #d08b4e;
+  --line-4: #c4a27e;
   --line-5: #e07ab9;
   --line-6: #8fa3b6;
-  --bar: #0e1011;
-  --bar-text: #e6e4dd;
-  --bar-muted: #9da0a4;
-  --bar-field: #1c1f22;
-  --bar-rule: #33373c;
+  --bar: #071320;
+  --bar-text: #f3f5f8;
+  --bar-muted: #9aa8b8;
+  --bar-field: #10243b;
+  --bar-rule: #233b57;
   --selection: #2f4a7a;
   --brand-orange: #F66A3D;
+  --brand-accent-text: #ff8a5c;
   --logo-ink: #ffffff;
-  --heat-0: #353a3f;
-  --heat-1: #5a6066;
-  --heat-2: #868a8e;
-  --heat-3: #b6b7b3;
-  --heat-4: #e6e4dd;
+  --heat-0: #24405f;
+  --heat-1: #3a5a80;
+  --heat-2: #5f7ea3;
+  --heat-3: #9aaec6;
+  --heat-4: #f3f5f8;
   color-scheme: dark;
 }
 
@@ -321,6 +340,8 @@ kbd {
 .logo-accent { fill: var(--brand-orange); }
 /* Reversed: the brand's white route, for a dark field (the top bar) in either theme. */
 .logo[data-variant="reversed"] { --logo-ink: #ffffff; }
+/* Manrope for the page-title, headline and emphasis styles (DESIGN.md Typography). */
+.brand, .page-title, .task-title, .reader-subject, .counter .value, .dialog-title { font-family: var(--font-display); }
 .tabs { display: flex; flex-wrap: wrap; align-self: stretch; }
 .tabs a {
   display: flex;
@@ -333,7 +354,9 @@ kbd {
   border-top: 2px solid transparent;
 }
 .tabs a:hover { color: var(--bar-text); }
-.tabs a[aria-current="page"] { color: var(--bar-text); border-bottom-color: var(--bar-text); font-weight: 600; }
+/* The active tab: the one place besides the logo that Signal Orange appears (The Orange Is
+   Brand Rule). The weight and colour say "current" too, so it is never orange alone. */
+.tabs a[aria-current="page"] { color: var(--bar-text); border-bottom-color: var(--brand-orange); font-weight: 600; }
 .tabs a:focus-visible { outline-offset: -2px; }
 /* The Needs you tab's count: what waits on the human, in the amber of the pulse item. */
 .tab-count { margin-left: 5px; font-weight: 700; color: var(--sig-amber); font-variant-numeric: tabular-nums; }
@@ -386,7 +409,7 @@ a.pulse-item:hover { color: var(--bar-text); }
 }
 .tabs .more > summary::-webkit-details-marker { display: none; }
 .tabs .more > summary:hover, .tabs .more[open] > summary { color: var(--bar-text); }
-.tabs .more > summary[data-current] { color: var(--bar-text); border-bottom-color: var(--bar-text); font-weight: 600; }
+.tabs .more > summary[data-current] { color: var(--bar-text); border-bottom-color: var(--brand-orange); font-weight: 600; }
 .tabs .more > summary:focus-visible { outline-offset: -2px; }
 .tabs .more .caret { width: 0; height: 0; border: 4px solid transparent; border-top-color: currentColor; margin-top: 4px; }
 .more-menu {

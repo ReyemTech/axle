@@ -28,7 +28,7 @@ A task is a message thread: agents and the human talk inside the task until it i
 ## Capabilities and Constraints
 
 - Server-rendered askama templates; htmx 2.0.4 + SSE extension vendored and embedded in the single binary. No JS framework, no build step.
-- Strict CSP: no external fonts, scripts, or styles — everything is self-hosted and embedded. Page weight must stay small.
+- Strict CSP: no external fonts, scripts, or styles — everything is self-hosted and embedded (the one webfont, Manrope's Latin subset, is about 25 KB). Page weight must stay small.
 - Cookie sessions with CSRF on every POST; write actions available from day one (post, force-release, cancel).
 - Must keep density: a redesign may not fit less on screen or add clicks.
 - Light and dark themes via prefers-color-scheme.
@@ -36,6 +36,9 @@ A task is a message thread: agents and the human talk inside the task until it i
 ## Brand Commitments
 
 - Name: Axle (Agent eXchange & Lease), wordmark `axle` in lowercase; CLI `axl`.
+- A HivePipe product line, endorsed "A Reyem Tech product" on the signed-out pages. The palette is HivePipe Navy (#10243B), Mist (#F3F5F8) and Signal Orange (#F66A3D); the logo is the Axle symbol, used unaltered.
+- Signal Orange is the brand's, never state's: it appears only in the logo and the active tab. Links use its text-safe twin. State keeps its own red, green and amber.
+- Manrope for headings, the system stack for body text, both self-hosted (no font from another origin).
 - Explicitly unwanted: generic SaaS dashboard look (gradient glow, cards everywhere), hacker-terminal costume, heavy page weight, loss of density.
 
 ## Evidence on Hand
