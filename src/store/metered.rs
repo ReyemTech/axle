@@ -645,8 +645,23 @@ impl Store for MeteredStore {
     }
 
     async fn list_agents(&self, limit: u32) -> StoreResult<Vec<Agent>> {
-        self.timed("list_agents", self.inner.list_agents(limit))
-            .await
+        let ticket = self.cache.as_ref().map(|c| c.identity_ticket());
+        let rows = self
+            .timed("list_agents", self.inner.list_agents(limit))
+            .await?;
+        // Each live agent as `get_agent` would cache it (a listed agent is not merged, so
+        // `get_agent` of its id is the agent itself): a page that lists them, then labels
+        // by id, reads none again.
+        if let (Some(cache), Some(ticket)) = (&self.cache, ticket) {
+            for a in &rows {
+                cache.put_identity(
+                    IdentityKey::Agent(a.id),
+                    IdentityRow::Agent(a.clone()),
+                    ticket,
+                );
+            }
+        }
+        Ok(rows)
     }
 
     async fn agent_options(&self, search: &OptionSearch) -> StoreResult<Vec<AgentMatch>> {
@@ -821,6 +836,18 @@ impl Store for MeteredStore {
 
     async fn task_links(&self, task: TaskId) -> StoreResult<Vec<TaskLink>> {
         self.timed("task_links", self.inner.task_links(task)).await
+    }
+
+    async fn get_tasks(&self, ids: &[TaskId]) -> StoreResult<Vec<Task>> {
+        self.timed("get_tasks", self.inner.get_tasks(ids)).await
+    }
+
+    async fn task_stages_of(
+        &self,
+        ids: &[TaskId],
+    ) -> StoreResult<Vec<crate::domain::TaskStageRow>> {
+        self.timed("task_stages_of", self.inner.task_stages_of(ids))
+            .await
     }
 
     async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>> {

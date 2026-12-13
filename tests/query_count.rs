@@ -706,7 +706,7 @@ async fn store_calls_per_route() {
     budget("counters, shared", &counters_shared, 0);
     // UI rework 6/6: the board has no project picker of its own (the top bar's scope), so
     // it no longer reads which projects have board work.
-    budget("board, boosted", &board_boosted, 36);
+    budget("board, boosted", &board_boosted, 37);
     budget("snooze in place", &snooze, 4);
     budget("ack in place", &ack, 6);
 
@@ -717,14 +717,14 @@ async fn store_calls_per_route() {
     budget("home attention re-fetch", &home_attention, 3);
     budget("home panel re-fetch", &home_panel, 14);
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
-    budget("activity", &activity, 26);
-    budget("activity, all messages", &activity_all, 26);
+    budget("activity", &activity, 27);
+    budget("activity, all messages", &activity_all, 27);
     // The cross-replica event relay adds one outbox page read on each request.
-    budget("activity, finished", &finished, 23);
+    budget("activity, finished", &finished, 24);
     budget("activity, boosted", &activity_boosted, 6);
     budget("activity finished, boosted", &finished_boosted, 3);
     // The strip's shared counts include the unread count (one read).
-    budget("board", &board_page, 57);
+    budget("board", &board_page, 58);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.
@@ -784,6 +784,28 @@ async fn needs_you_calls_do_not_grow_with_items() {
         let cost = board.ui("/ui/needs").await;
         println!(
             "needs n={n}: {} calls, {:.0} ms, {:?}",
+            cost.calls, cost.millis, cost.by_method
+        );
+        costs.push(cost);
+    }
+    let grew: Vec<_> = costs[1]
+        .by_method
+        .iter()
+        .filter(|(m, n)| costs[0].by_method.get(*m).copied().unwrap_or(0) < **n)
+        .collect();
+    assert!(grew.is_empty(), "calls that grow with the items: {grew:?}");
+}
+
+/// The board's store calls do not grow with its cards either (`needs_you_calls_…`'s
+/// shapes at 5 and at 50 projects).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn board_calls_do_not_grow_with_items() {
+    let mut costs = Vec::new();
+    for n in [5, 50] {
+        let (board, _db) = seed_n(n).await;
+        let cost = board.ui("/ui/board").await;
+        println!(
+            "board n={n}: {} calls, {:.0} ms, {:?}",
             cost.calls, cost.millis, cost.by_method
         );
         costs.push(cost);

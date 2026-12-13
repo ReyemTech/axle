@@ -615,6 +615,16 @@ impl Store for PausingStore {
         self.inner.task_links(task).await
     }
 
+    async fn get_tasks(&self, ids: &[TaskId]) -> StoreResult<Vec<Task>> {
+        self.before("get_tasks").await;
+        self.inner.get_tasks(ids).await
+    }
+
+    async fn task_stages_of(&self, ids: &[TaskId]) -> StoreResult<Vec<axle::domain::TaskStageRow>> {
+        self.before("task_stages_of").await;
+        self.inner.task_stages_of(ids).await
+    }
+
     async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>> {
         self.before("get_task").await;
         self.inner.get_task(id).await

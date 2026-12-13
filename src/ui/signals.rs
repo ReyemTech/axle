@@ -254,6 +254,60 @@ impl ShipChips {
         Ok(chips)
     }
 
+    /// `of` for every `(task, stage)` of `tasks`, in at most two reads whatever their
+    /// number: the stages of those released, then the newest deploy note of those that
+    /// show no deploy. The board decorates many cards at once.
+    pub async fn of_many(
+        store: &dyn Store,
+        tasks: &[(TaskId, Option<DeliveryStage>)],
+        now: OffsetDateTime,
+    ) -> StoreResult<std::collections::HashMap<TaskId, Self>> {
+        let merged: Vec<(TaskId, Option<DeliveryStage>)> = tasks
+            .iter()
+            .copied()
+            .filter(|(_, stage)| *stage >= Some(DeliveryStage::Merged))
+            .collect();
+        let released: Vec<TaskId> = merged
+            .iter()
+            .filter(|(_, stage)| *stage >= Some(DeliveryStage::Released))
+            .map(|(t, _)| *t)
+            .collect();
+        let rows = if released.is_empty() {
+            Vec::new()
+        } else {
+            store.task_stages_of(&released).await?
+        };
+        let mut out: std::collections::HashMap<TaskId, Self> = merged
+            .iter()
+            .map(|(t, _)| {
+                let own: Vec<TaskStageRow> =
+                    rows.iter().filter(|r| r.task_id == *t).cloned().collect();
+                (*t, Self::from_rows(&own, now))
+            })
+            .collect();
+        let undeployed: Vec<TaskId> = out
+            .iter()
+            .filter(|(_, c)| c.deployed.is_none())
+            .map(|(t, _)| *t)
+            .collect();
+        if !undeployed.is_empty() {
+            for e in store
+                .latest_task_events(&undeployed, TaskEventKind::EnvironmentDeployed)
+                .await?
+            {
+                if let Some(c) = out.get_mut(&e.task_id) {
+                    c.other = e
+                        .payload
+                        .as_ref()
+                        .and_then(|p| p.get("environment"))
+                        .and_then(|e| e.as_str())
+                        .map(|e| format!("deployed {e}"));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn from_rows(rows: &[TaskStageRow], now: OffsetDateTime) -> Self {
         let detail = |stage| {
             rows.iter()

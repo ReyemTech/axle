@@ -642,6 +642,25 @@ impl PostgresStore {
         Ok(stacks(rows))
     }
 
+    pub(super) async fn task_stages_of(&self, ids: &[TaskId]) -> StoreResult<Vec<TaskStageRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<uuid::Uuid> = ids.iter().map(|i| i.as_uuid()).collect();
+        let mut rows = sqlx::query(
+            "SELECT task_id, stage, reached_at, implied, signal_id, detail::text AS detail
+               FROM task_stages WHERE task_id = ANY($1)",
+        )
+        .bind(ids)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(stage_row_from)
+        .collect::<StoreResult<Vec<_>>>()?;
+        rows.sort_by_key(|r| (r.task_id, r.stage));
+        Ok(rows)
+    }
+
     pub(super) async fn task_stages(&self, task: TaskId) -> StoreResult<Vec<TaskStageRow>> {
         let mut rows = sqlx::query(
             "SELECT task_id, stage, reached_at, implied, signal_id, detail::text AS detail
