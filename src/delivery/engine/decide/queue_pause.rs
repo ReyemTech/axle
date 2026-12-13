@@ -8,7 +8,8 @@ use crate::delivery::engine::model::PrSnapshot;
 
 /// Whether `kind` waits while the PR is queued: a review request (or the note asking the
 /// owner to request one, or the cap comment), a conflict note (which asks for a rebase or
-/// restack) and the retarget command note (which asks for a restack).
+/// restack), the retarget command note (which asks for a restack) and the stack-order
+/// rebase nudge.
 pub fn paused_while_queued(kind: &ActionKind) -> bool {
     matches!(
         kind,
@@ -17,6 +18,7 @@ pub fn paused_while_queued(kind: &ActionKind) -> bool {
             | ActionKind::NoteReviewCap { .. }
             | ActionKind::NoteConflict { .. }
             | ActionKind::NoteRetargetCommand { .. }
+            | ActionKind::WakeStackOrder { .. }
     )
 }
 

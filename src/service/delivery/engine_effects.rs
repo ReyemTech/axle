@@ -126,7 +126,7 @@ pub struct Feedback {
 
 impl DeliveryService {
     /// Whether `task`'s thread has a system note `subject` written at or after `since`.
-    async fn noted_since(
+    pub(super) async fn noted_since(
         &self,
         task: &Task,
         subject: &str,
@@ -146,7 +146,7 @@ impl DeliveryService {
     /// Posts a system note and wakes the owner with `trigger`, unless `since` shows a lost
     /// attempt already posted it.
     #[allow(clippy::too_many_arguments)]
-    async fn engine_note(
+    pub(super) async fn engine_note(
         &self,
         task: &Task,
         subject: String,
@@ -815,7 +815,7 @@ impl DeliveryService {
 
     /// A system note without a wake; with `once`, only when the thread has none under
     /// `subject` yet.
-    async fn stack_note(
+    pub(super) async fn stack_note(
         &self,
         task: &Task,
         subject: String,

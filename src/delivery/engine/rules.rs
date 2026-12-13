@@ -21,6 +21,9 @@ use super::decide::auto_merge::{self, AutoMergeContext, Candidate, Mode};
 use super::decide::marks::{
     CAP_REACHED, PATCH_HASH, REQUESTED_HEAD, REVIEWED_COMMITS, REVIEWED_HEAD,
 };
+use super::decide::stack_order::{
+    self, Coordinator, OrderAsk, SetMember, SiblingSet, StackOrderContext, ThreadPost,
+};
 use super::decide::{
     DeliveryContext, Extensions, MAX_PARENTS, MAX_STACK_PARENTS, REVIEW_REQUEST_TIMEOUT,
     RuleContext, RuleId, StackMember, TaskLink, decide, no_extensions,
@@ -607,6 +610,204 @@ impl RulePass {
         Ok(out)
     }
 
+    /// The task linked to PR `number` (head branch `source`) in `repo`, if any.
+    async fn linked_task(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        source: &str,
+    ) -> StoreResult<Option<crate::domain::Task>> {
+        let rows = self
+            .store
+            .prs_by_branch(&repo.to_string(), source, BranchSide::Head)
+            .await?;
+        let mut found = None;
+        for pr in rows.iter().filter(|p| p.number == Some(number)) {
+            if let Some(t) = self.store.get_task(pr.task_id).await? {
+                let live = !matches!(
+                    t.status,
+                    crate::domain::TaskStatus::Done | crate::domain::TaskStatus::Cancelled
+                );
+                if live {
+                    return Ok(Some(t));
+                }
+                found.get_or_insert(t);
+            }
+        }
+        Ok(found)
+    }
+
+    /// What `stack_order` reads for `snap`: the sibling set on its own target branch (it and
+    /// `siblings` targeting it, below an open parent), and every set an ordering mark on its
+    /// parent or grandparent records with it in it (a lower PR left alone on the parent's
+    /// branch, or an upper PR already moved onto the lower one). Each set carries its
+    /// members' snapshots and tasks, the coordinator, and the ordering task with its thread.
+    /// Empty while `delivery.register_stacks` is off.
+    async fn stack_order(
+        &self,
+        repo: &RepoRef,
+        snap: &PrSnapshot,
+        parents: &[PrSnapshot],
+        siblings: &[PrSnapshot],
+        settings: &crate::settings::Effective,
+    ) -> StoreResult<StackOrderContext> {
+        let mut out = StackOrderContext {
+            sets: Vec::new(),
+            escalate_after: time::Duration::hours(settings.escalate_after_hours()),
+        };
+        if !settings.register_stacks() || snap.change.state != CrState::Open {
+            return Ok(out);
+        }
+        let key = snap.key();
+        let number = snap.change.number;
+        // (parent snapshot, sorted numbers)
+        let mut wanted: Vec<(PrSnapshot, Vec<i64>)> = Vec::new();
+        for parent in parents.iter().take(2) {
+            let pkey = parent.key();
+            for m in self.store.engine_marks(&pkey).await? {
+                if m.head_sha != stack_order::MARK_HEAD {
+                    continue;
+                }
+                let Some((_, p, prs)) = stack_order::parse_mark_rule(&m.rule) else {
+                    continue;
+                };
+                if p == parent.change.number && prs.contains(&number) {
+                    wanted.push((parent.clone(), prs));
+                }
+            }
+        }
+        if let Some(parent) = parents
+            .first()
+            .filter(|p| p.change.state == CrState::Open)
+            .filter(|p| p.change.source_branch == snap.change.target_branch)
+        {
+            let mut prs: Vec<i64> = siblings
+                .iter()
+                .filter(|x| x.change.target_branch == snap.change.target_branch)
+                .map(|x| x.change.number)
+                .collect();
+            if !prs.is_empty() {
+                prs.push(number);
+                prs.sort_unstable();
+                prs.dedup();
+                if !wanted
+                    .iter()
+                    .any(|(p, w)| p.change.number == parent.change.number && *w == prs)
+                {
+                    wanted.push((parent.clone(), prs));
+                }
+            }
+        }
+        for (parent, prs) in wanted {
+            let parent_task = self
+                .linked_task(repo, parent.change.number, &parent.change.source_branch)
+                .await?;
+            let mut members = Vec::new();
+            let mut tasks = Vec::new();
+            for n in &prs {
+                let snapshot = if *n == number {
+                    Some(snap.clone())
+                } else {
+                    self.snapshot_of(&key, *n).await?
+                };
+                let task = match &snapshot {
+                    Some(s) => self.linked_task(repo, *n, &s.change.source_branch).await?,
+                    None => None,
+                };
+                members.push(SetMember {
+                    number: *n,
+                    snapshot,
+                    task: task.as_ref().map(|t| t.id.as_uuid()),
+                    owner: task
+                        .as_ref()
+                        .and_then(|t| t.owner_agent_id)
+                        .map(|a| a.as_uuid()),
+                });
+                tasks.push(task);
+            }
+            // The coordinator: the live agent holding the parent PR's task; else the owner of
+            // the parent task every sibling's task shares; else the human.
+            let held = |t: &crate::domain::Task| {
+                (t.owner_session_id.is_some()
+                    && !matches!(
+                        t.status,
+                        crate::domain::TaskStatus::Done | crate::domain::TaskStatus::Cancelled
+                    ))
+                .then_some(t.owner_agent_id)
+                .flatten()
+            };
+            let mut coordinator = parent_task.as_ref().and_then(held);
+            if coordinator.is_none() {
+                let shared: Option<crate::domain::TaskId> = match tasks.first() {
+                    Some(Some(first)) => first.parent_id.filter(|p| {
+                        tasks
+                            .iter()
+                            .all(|t| t.as_ref().is_some_and(|t| t.parent_id == Some(*p)))
+                    }),
+                    _ => None,
+                };
+                if let Some(p) = shared
+                    && let Some(t) = self.store.get_task(p).await?
+                {
+                    coordinator = held(&t).or(t.owner_agent_id);
+                }
+            }
+            let coordinator =
+                coordinator.map_or(Coordinator::Human, |a| Coordinator::Agent(a.as_uuid()));
+            let rule = stack_order::mark_rule(&key.repo_path, parent.change.number, &prs);
+            let mark = self
+                .store
+                .engine_marks(&parent.key())
+                .await?
+                .into_iter()
+                .find(|m| m.rule == rule && m.head_sha == stack_order::MARK_HEAD);
+            let ask = match mark {
+                None => None,
+                Some(m) => {
+                    let task = m.detail[stack_order::MARK_TASK]
+                        .as_str()
+                        .and_then(|t| Uuid::parse_str(t).ok());
+                    match task {
+                        None => None,
+                        Some(task) => {
+                            let id = crate::domain::TaskId::from(task);
+                            let status = self.store.get_task(id).await?.map(|t| t.status);
+                            let thread = self
+                                .store
+                                .task_thread(id)
+                                .await?
+                                .into_iter()
+                                .map(|m| ThreadPost {
+                                    engine: m.kind == MessageKind::System,
+                                    body: m.body,
+                                    at: m.created_at,
+                                })
+                                .collect();
+                            Some(OrderAsk {
+                                task,
+                                status,
+                                asked_at: m.created_at,
+                                coordinator: m.detail[stack_order::MARK_COORDINATOR]
+                                    .as_str()
+                                    .and_then(|a| Uuid::parse_str(a).ok()),
+                                escalated: !m.detail[stack_order::MARK_ESCALATED_AT].is_null(),
+                                thread,
+                            })
+                        }
+                    }
+                }
+            };
+            out.sets.push(SiblingSet {
+                parent,
+                parent_task: parent_task.map(|t| t.id.as_uuid()),
+                members,
+                coordinator,
+                ask,
+            });
+        }
+        Ok(out)
+    }
+
     /// The system notes in `task`'s thread, as the comparator and the backfill read them.
     async fn system_notes(&self, task: crate::domain::TaskId) -> StoreResult<Vec<NoteSeen>> {
         Ok(self
@@ -885,6 +1086,9 @@ impl RulePass {
             .await?;
         let siblings = self.siblings(&repo, &snap, &parents).await?;
         let stack_members = self.stack_members(&snap).await?;
+        let stack_order = self
+            .stack_order(&repo, &snap, &parents, &siblings, &settings)
+            .await?;
         let delivery = DeliveryContext::of(&f.delivery);
         let credential = self.write_key(&repo).await;
         let mut marks = self.store.engine_marks(&key).await?;
@@ -939,6 +1143,7 @@ impl RulePass {
             delivery: &delivery,
             extensions: &self.extensions,
             auto_merge: auto_merge_ctx.as_ref().unwrap_or(auto_merge::off()),
+            stack_order: &stack_order,
         };
         let decisions = decide(&self.registry, &snap, &marks, &ctx, now);
         let head = snap.change.head_sha.as_str();

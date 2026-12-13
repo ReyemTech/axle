@@ -99,11 +99,14 @@ impl Engine {
             state.store.clone(),
             state.clock.clone(),
         ));
-        let performer = Arc::new(super::perform::ServicePerformer::new(
-            state.delivery.clone(),
-            Some(writer),
-            state.action_handlers.clone(),
-        ));
+        let performer = Arc::new(
+            super::perform::ServicePerformer::new(
+                state.delivery.clone(),
+                Some(writer),
+                state.action_handlers.clone(),
+            )
+            .with_tasks(state.tasks.clone()),
+        );
         let rules = RulePass::new(
             state.store.clone(),
             state.clock.clone(),

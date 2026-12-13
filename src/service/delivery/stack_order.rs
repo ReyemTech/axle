@@ -1,0 +1,411 @@
+//! What the engine does for `stack_order` (see `delivery::engine::decide::stack_order`): the
+//! ordering subtask and its question, the rebase nudge to an upper PR's owner, the retarget
+//! onto the chosen lower PR's branch, the escalation to the human, and closing the subtask.
+//!
+//! Every effect is safe to run again: the ask looks for the ordering mark (and, for a lost
+//! attempt, the subtask by its title) before creating anything, the escalation records
+//! `escalated_at` on the mark, notes are checked against the thread since a lost attempt,
+//! and closing a closed task writes nothing.
+
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::engine_effects::Effect;
+use super::{DeliveryError, DeliveryService};
+use crate::delivery::engine::decide::stack_order::{
+    MARK_COORDINATOR, MARK_ESCALATED_AT, MARK_HEAD, MARK_TASK, mark_rule, options, title,
+};
+use crate::delivery::github::client::GithubClient;
+use crate::delivery::links::RepoRef;
+use crate::domain::{
+    Actor, Address, Importance, Message, MessageId, MessageKind, Task, TaskId, TaskPr, TaskStatus,
+    WakeTrigger,
+};
+use crate::mcp::defuse;
+use crate::service::tasks::{Caller, DoneScope, NewTask, TaskService};
+use crate::store::{EngineMarkWrite, PrKey};
+
+/// What the ordering question asks.
+#[derive(Debug, Clone, Copy)]
+pub struct OrderAsk<'a> {
+    pub parent: i64,
+    pub prs: &'a [i64],
+    pub branch: &'a str,
+    pub parent_task: Uuid,
+    pub coordinator: Option<Uuid>,
+    pub recommended: i64,
+    pub body: &'a str,
+}
+
+/// The rebase an upper PR's owner is asked for.
+#[derive(Debug, Clone, Copy)]
+pub struct OrderRebase<'a> {
+    pub lower: i64,
+    pub lower_branch: &'a str,
+    pub parent_branch: &'a str,
+    pub upper_branch: &'a str,
+    pub order_task: Uuid,
+    pub agent: Option<Uuid>,
+}
+
+fn plain(s: &str) -> String {
+    defuse(&s.replace('`', ""))
+}
+
+/// The question in words.
+fn question(prs: &[i64], branch: &str, recommended: Option<i64>) -> String {
+    let rec = recommended.map_or(String::new(), |n| format!(" Recommended: #{n}."));
+    format!(
+        "Which PR goes at the bottom of the stack on `{}`?{rec} Pick a quick reply, or post \
+         \"#N at the bottom\" in this thread (any of {}).",
+        plain(branch),
+        prs.iter()
+            .map(|n| format!("#{n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+impl DeliveryService {
+    /// The ordering mark of the set, if written.
+    async fn order_mark(
+        &self,
+        key: &PrKey,
+        parent: i64,
+        prs: &[i64],
+    ) -> Result<(PrKey, String, Option<crate::store::EngineMark>), DeliveryError> {
+        let parent_key = PrKey {
+            number: parent,
+            ..key.clone()
+        };
+        let rule = mark_rule(&key.repo_path, parent, prs);
+        let mark = self
+            .store
+            .engine_marks(&parent_key)
+            .await?
+            .into_iter()
+            .find(|m| m.rule == rule && m.head_sha == MARK_HEAD);
+        Ok((parent_key, rule, mark))
+    }
+
+    /// Posts the ordering question in `task`'s thread, to `to` with the quick replies.
+    async fn order_question(
+        &self,
+        task: &Task,
+        to: Address,
+        subject: String,
+        body: String,
+        prs: &[i64],
+    ) -> Result<Message, DeliveryError> {
+        let m = Message {
+            id: MessageId::new(),
+            project_id: Some(task.project_id),
+            from: Actor::Human,
+            to,
+            subject: Some(subject),
+            body,
+            importance: Importance::High,
+            task_id: Some(task.id),
+            reply_to: None,
+            created_at: self.clock.now(),
+            kind: MessageKind::System,
+            options: options(prs),
+        };
+        let m = self.store.insert_message(&m, None).await?;
+        self.notifier().message_created(&m).await;
+        Ok(m)
+    }
+
+    /// Wakes `agent` about stack ordering (fail-open: a failed wake is logged).
+    async fn order_wake(&self, agent: Uuid) {
+        if let Some(wake) = &self.wake
+            && let Err(e) = wake.wake_agent(agent.into(), WakeTrigger::Restack).await
+        {
+            eprintln!("axl: failed to wake agent {agent} for a stack order: {e}");
+        }
+    }
+
+    /// Asks for the order of a sibling set (`stack_order`): creates the ordering subtask
+    /// under `ask.parent_task`, posts the question with one quick reply per sibling to the
+    /// coordinator agent (woken) or the human (a Needs you card), and writes the ordering
+    /// mark on the parent PR. Nothing is done when the mark is there already; a lost attempt
+    /// that created the subtask finds it again by its title.
+    pub async fn engine_stack_order_ask(
+        &self,
+        tasks: &TaskService,
+        key: &PrKey,
+        ask: OrderAsk<'_>,
+    ) -> Result<Effect, DeliveryError> {
+        let (parent_key, rule, mark) = self.order_mark(key, ask.parent, ask.prs).await?;
+        if let Some(m) = mark {
+            return Ok(Effect::Already(format!(
+                "the ordering task {} was asked already",
+                m.detail[MARK_TASK].as_str().unwrap_or("?")
+            )));
+        }
+        let Some(parent) = self.store.get_task(TaskId::from(ask.parent_task)).await? else {
+            return Ok(Effect::Failed {
+                class: "not_found".into(),
+                message: format!("parent task {} is gone", ask.parent_task),
+                retry: false,
+            });
+        };
+        let subject = title(ask.prs, ask.branch);
+        // A lost attempt's subtask: under the parent task, or beside it (a parent put above
+        // a running task takes its later subtasks).
+        let mut under = vec![parent.id];
+        under.extend(parent.parent_id);
+        let existing = self.store.children_of(&under).await?.into_iter().find(|t| {
+            t.title == subject
+                && matches!(t.created_by, Actor::Human)
+                && !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
+        });
+        let order = match existing {
+            Some(t) => t,
+            None => {
+                let created = tasks
+                    .create(
+                        Caller::Human,
+                        NewTask {
+                            project_id: parent.project_id,
+                            parent_id: Some(parent.id),
+                            title: subject.clone(),
+                            body: defuse(ask.body),
+                            requires_plan: Some(false),
+                            ..NewTask::default()
+                        },
+                    )
+                    .await;
+                match created {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return Ok(Effect::Failed {
+                            class: "task".into(),
+                            message: e.to_string(),
+                            retry: true,
+                        });
+                    }
+                }
+            }
+        };
+        let to = ask
+            .coordinator
+            .map_or(Address::Human, |a| Address::Agent(a.into()));
+        self.order_question(
+            &order,
+            to,
+            subject.clone(),
+            question(ask.prs, ask.branch, Some(ask.recommended)),
+            ask.prs,
+        )
+        .await?;
+        if let Some(agent) = ask.coordinator {
+            self.order_wake(agent).await;
+        }
+        let detail = serde_json::json!({
+            MARK_TASK: order.id.to_string(),
+            MARK_COORDINATOR: ask.coordinator.map(|a| a.to_string()),
+            MARK_ESCALATED_AT: null,
+        });
+        self.store
+            .put_engine_mark(&EngineMarkWrite {
+                key: &parent_key,
+                head_sha: MARK_HEAD,
+                rule: &rule,
+                detail: &detail,
+                now: self.clock.now(),
+            })
+            .await?;
+        Ok(Effect::Done(format!(
+            "asked {} in the ordering task {}",
+            match ask.coordinator {
+                Some(a) => format!("coordinator agent {a}"),
+                None => "the human".into(),
+            },
+            order.id
+        )))
+    }
+
+    /// The rebase nudge for upper PR `pr` (`stack_order`): a note in its task with the exact
+    /// commands, and a wake of its owner (and of `r.agent`, the coordinator, when given).
+    pub async fn engine_stack_order_wake(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        r: OrderRebase<'_>,
+        since: Option<OffsetDateTime>,
+    ) -> Result<Effect, DeliveryError> {
+        let number = pr.number.unwrap_or_default();
+        let (lower_b, parent_b, upper_b) = (
+            plain(r.lower_branch),
+            plain(r.parent_branch),
+            plain(r.upper_branch),
+        );
+        let subject = format!("Rebase PR #{number} onto PR #{}", r.lower);
+        let body = format!(
+            "The ordering task {} put PR #{} at the bottom of the stack on `{parent_b}`, so PR \
+             #{number} goes on top of it. From the PR's checkout, run:\n\n\
+             `git fetch origin && git rebase --onto origin/{lower_b} origin/{parent_b} \
+             {upper_b}`\n\n`git push --force-with-lease`\n\nOnce the push shows on GitHub, Axle \
+             retargets PR #{number} onto `{lower_b}` and stacks it.\n\nPR: {}",
+            r.order_task, r.lower, pr.url
+        );
+        let effect = self
+            .engine_note(
+                task,
+                subject,
+                body,
+                true,
+                WakeTrigger::Restack,
+                crate::domain::TaskEventKind::CiChanged,
+                since,
+            )
+            .await?;
+        if matches!(effect, Effect::Done(_))
+            && let Some(agent) = r.agent
+        {
+            self.order_wake(agent).await;
+        }
+        Ok(effect)
+    }
+
+    /// Retargets `pr` onto `base`, the branch of PR `lower` it was rebased onto
+    /// (`client`: the write credential; `None`: only the note with the `gh` command), then
+    /// notes it once.
+    pub async fn engine_stack_order_retarget(
+        &self,
+        client: Option<&GithubClient>,
+        task: &Task,
+        pr: &TaskPr,
+        lower: i64,
+        base: &str,
+    ) -> Result<Effect, DeliveryError> {
+        let number = pr.number.unwrap_or_default();
+        if let Some(client) = client {
+            let repo = RepoRef::parse(&pr.repo).ok_or_else(|| {
+                DeliveryError::BadPrUrl(format!("not a GitHub repository: {}", pr.repo))
+            })?;
+            if pr.base_ref.as_deref() != Some(base)
+                && let Err(e) = client.retarget(&repo, number, base).await
+            {
+                return Ok(Effect::Forge(e));
+            }
+        }
+        let b = plain(base);
+        let (subject, body) = match client {
+            Some(_) => (
+                format!("Stacked PR #{number} retargeted onto PR #{lower}"),
+                format!(
+                    "PR #{number} was rebased onto PR #{lower}, the bottom its ordering task \
+                     chose, so it now targets `{b}`. Axle registers the stack next.\n\nPR: {}",
+                    pr.url
+                ),
+            ),
+            None => (
+                format!("Retarget PR #{number} onto PR #{lower}"),
+                format!(
+                    "PR #{number} was rebased onto PR #{lower}, the bottom its ordering task \
+                     chose. Axle has no write credential for this repository; retarget it \
+                     with `gh pr edit {number} --base {b}`.\n\nPR: {}",
+                    pr.url
+                ),
+            ),
+        };
+        self.stack_note(task, subject, body, true).await?;
+        Ok(Effect::Done(match client {
+            Some(_) => format!("retargeted PR #{number} onto `{base}`"),
+            None => format!("told the owner to retarget PR #{number} onto `{base}`"),
+        }))
+    }
+
+    /// Escalates the unanswered ordering question to the human (a Needs you card with the
+    /// same quick replies), once: `escalated_at` on the mark.
+    pub async fn engine_stack_order_escalate(
+        &self,
+        key: &PrKey,
+        order_task: Uuid,
+        parent: i64,
+        prs: &[i64],
+    ) -> Result<Effect, DeliveryError> {
+        let (parent_key, rule, mark) = self.order_mark(key, parent, prs).await?;
+        let Some(mark) = mark else {
+            return Ok(Effect::Already(
+                "no ordering mark: nothing to escalate".into(),
+            ));
+        };
+        if !mark.detail[MARK_ESCALATED_AT].is_null() {
+            return Ok(Effect::Already("escalated to the human already".into()));
+        }
+        let Some(order) = self.store.get_task(TaskId::from(order_task)).await? else {
+            return Ok(Effect::Already(format!(
+                "the ordering task {order_task} is gone"
+            )));
+        };
+        let branch = order
+            .title
+            .rsplit_once(" on ")
+            .map_or(String::new(), |(_, b)| b.to_string());
+        let body = format!(
+            "The coordinator has not answered within `needs_you.escalate_after_hours`. {}",
+            question(prs, &branch, None)
+        );
+        self.order_question(&order, Address::Human, order.title.clone(), body, prs)
+            .await?;
+        let now = self.clock.now();
+        let mut detail = mark.detail.clone();
+        detail[MARK_ESCALATED_AT] = serde_json::Value::String(
+            now.format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default(),
+        );
+        self.store
+            .update_engine_mark(&EngineMarkWrite {
+                key: &parent_key,
+                head_sha: MARK_HEAD,
+                rule: &rule,
+                detail: &detail,
+                now,
+            })
+            .await?;
+        Ok(Effect::Done(format!(
+            "asked the human in the ordering task {order_task}"
+        )))
+    }
+
+    /// Closes the ordering task: done (the order is in place) or cancelled (the set broke).
+    pub async fn engine_stack_order_close(
+        &self,
+        tasks: &TaskService,
+        order_task: Uuid,
+        done: bool,
+    ) -> Result<Effect, DeliveryError> {
+        let id = TaskId::from(order_task);
+        match self.store.get_task(id).await? {
+            None => return Ok(Effect::Already(format!("task {order_task} is gone"))),
+            Some(t) if matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled) => {
+                return Ok(Effect::Already(format!(
+                    "task {order_task} is {} already",
+                    t.status.as_str()
+                )));
+            }
+            Some(_) => {}
+        }
+        let closed = if done {
+            tasks
+                .mark_done_by_human(
+                    id,
+                    Some("the stack order is in place".into()),
+                    DoneScope::Only,
+                )
+                .await
+        } else {
+            tasks.cancel(Caller::Human, id).await
+        };
+        Ok(match closed {
+            Ok(_) => Effect::Done(format!(
+                "{} the ordering task {order_task}",
+                if done { "completed" } else { "cancelled" }
+            )),
+            Err(e) => Effect::Moved(format!("the ordering task {order_task}: {e}")),
+        })
+    }
+}

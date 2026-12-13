@@ -17,7 +17,9 @@ use super::restack::{merged_chain, restack_guidance};
 use crate::delivery::github::client::{GhError, GithubClient};
 use crate::domain::{Task, TaskPr};
 use crate::service::delivery::engine_effects::{Effect, Feedback, MainFixed, StackOp};
+use crate::service::delivery::stack_order::{OrderAsk, OrderRebase};
 use crate::service::delivery::{DeliveryError, DeliveryService};
+use crate::service::tasks::TaskService;
 use crate::store::PrKey;
 
 /// What an action is performed on.
@@ -109,6 +111,9 @@ pub struct ServicePerformer {
     /// The client holding the write credential; `None`: no write credential anywhere.
     write: Option<Arc<GithubClient>>,
     handlers: Arc<ActionHandlers>,
+    /// Creates and closes `stack_order`'s ordering tasks; `None`: those actions fail (and
+    /// are retried) until one is given (`with_tasks`).
+    tasks: Option<Arc<TaskService>>,
 }
 
 impl ServicePerformer {
@@ -121,7 +126,23 @@ impl ServicePerformer {
             delivery,
             write,
             handlers,
+            tasks: None,
         }
+    }
+
+    /// Uses `tasks` for `stack_order`'s ordering tasks.
+    pub fn with_tasks(mut self, tasks: Arc<TaskService>) -> Self {
+        self.tasks = Some(tasks);
+        self
+    }
+
+    /// The task service, or the failure an ordering-task action records without one.
+    fn tasks(&self) -> Result<&TaskService, Effect> {
+        self.tasks.as_deref().ok_or_else(|| Effect::Failed {
+            class: "no_task_service".into(),
+            message: "the engine has no task service for ordering tasks".into(),
+            retry: true,
+        })
     }
 
     fn no_write() -> Performed {
@@ -366,6 +387,77 @@ impl ServicePerformer {
             }
             ActionKind::NoteStackCommand { command } => {
                 d.engine_stack_command(task, pr, command, since).await?
+            }
+            ActionKind::AskStackOrder {
+                parent,
+                prs,
+                branch,
+                parent_task,
+                coordinator,
+                recommended,
+                body,
+            } => {
+                let tasks = match self.tasks() {
+                    Ok(t) => t,
+                    Err(e) => return Ok(Some(e)),
+                };
+                let ask = OrderAsk {
+                    parent: *parent,
+                    prs,
+                    branch,
+                    parent_task: *parent_task,
+                    coordinator: *coordinator,
+                    recommended: *recommended,
+                    body,
+                };
+                d.engine_stack_order_ask(tasks, t.key, ask).await?
+            }
+            ActionKind::WakeStackOrder {
+                lower,
+                lower_branch,
+                parent_branch,
+                upper_branch,
+                order_task,
+                agent,
+            } => {
+                let r = OrderRebase {
+                    lower: *lower,
+                    lower_branch,
+                    parent_branch,
+                    upper_branch,
+                    order_task: *order_task,
+                    agent: *agent,
+                };
+                d.engine_stack_order_wake(task, pr, r, since).await?
+            }
+            ActionKind::RetargetStackOrder { lower, base } => {
+                let Some(client) = &self.write else {
+                    return Ok(None);
+                };
+                d.engine_stack_order_retarget(Some(client), task, pr, *lower, base)
+                    .await?
+            }
+            ActionKind::NoteStackOrderRetarget { lower, base } => {
+                d.engine_stack_order_retarget(None, task, pr, *lower, base)
+                    .await?
+            }
+            ActionKind::EscalateStackOrder {
+                order_task,
+                parent,
+                prs,
+            } => {
+                d.engine_stack_order_escalate(t.key, *order_task, *parent, prs)
+                    .await?
+            }
+            ActionKind::CloseStackOrder {
+                order_task, done, ..
+            } => {
+                let tasks = match self.tasks() {
+                    Ok(t) => t,
+                    Err(e) => return Ok(Some(e)),
+                };
+                d.engine_stack_order_close(tasks, *order_task, *done)
+                    .await?
             }
             ActionKind::Custom { .. } => unreachable!("custom kinds go to their handler"),
         }))

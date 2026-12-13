@@ -13,6 +13,7 @@ pub mod merge;
 pub mod readiness;
 pub mod review_rounds;
 pub mod signals;
+pub mod stack_order;
 
 use std::sync::Arc;
 
