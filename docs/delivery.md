@@ -717,7 +717,7 @@ repository only. A project without stages never causes a request.
   commit whose CI has not reported yet does not count), a PR still failing on the held head
   gets one note and wake, "Main is fixed: update PR #12", asking to rebase onto main (or
   merge main in) and push so CI runs again. A PR stacked on an open parent PR is instead
-  told to restack onto the parent's branch (`gh stack checkout <PR URL> && gh stack rebase && gh stack push`), never onto main while the
+  told to restack onto the parent's branch (`gh stack checkout <PR URL> && gh stack rebase --upstack && gh stack push`), never onto main while the
   parent is open. Each repository is judged by its own main only, so one project's red main
   never holds another's PRs.
 - **Reviews.** Each reviewer's latest approval or change request counts; one change
@@ -1119,7 +1119,8 @@ PR in the chain is a draft or shares a base with another, run `gh stack init --b
 say this when your paths overlap a task that has a branch.
 
 When a stacked PR conflicts, its task thread gives restack commands
-(`gh stack checkout <PR URL> && gh stack rebase && gh stack push`; the checkout pulls the stack
+(`gh stack checkout <PR URL> && gh stack rebase --upstack && gh stack push`, which leaves the
+open parent alone; the checkout pulls the stack
 Axle registered on GitHub into local tracking,
 or `git rebase --onto` as the fallback) and tells the agent to keep the branch based on its
 open parent. If a

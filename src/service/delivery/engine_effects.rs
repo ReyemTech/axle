@@ -333,7 +333,7 @@ impl DeliveryService {
                 format!(
                     "This PR is stacked on open parent PR #{p} (`{base}`): do not rebase it onto \
                      {branch} while the parent is open. Once the parent carries the fix, restack \
-                     with `gh stack checkout {url} && gh stack rebase && gh stack push`, or \
+                     with `gh stack checkout {url} && gh stack rebase --upstack && gh stack push`, or \
                      `git rebase --onto origin/{base} <old-parent-tip>`, then `git push --force-with-lease`, so CI runs again."
                 )
             }
@@ -437,7 +437,7 @@ impl DeliveryService {
                 format!(
                     "Your PR #{number} ({} of {}) conflicts with its parent `{base}` (#{p}). It \
                      is stacked: restack, do not rebase onto main. Run \
-                     `gh stack checkout {url} && gh stack rebase && gh stack push`, or \
+                     `gh stack checkout {url} && gh stack rebase --upstack && gh stack push`, or \
                      `git rebase --onto origin/{base} <old-parent-tip>`, then \
                      `git push --force-with-lease`. Your parent PR is still open; never rebase this branch \
                      onto `main` until it merges. CI does not run checks on a conflicting PR, \
