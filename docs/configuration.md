@@ -219,6 +219,8 @@ These are not configurable yet:
 | Delegations listed per task in a resume block | 5 (open ones first) |
 | A session is stale after no heartbeat for | 90 seconds |
 | Bridge heartbeat interval | 30 seconds |
+| A session's presence is written at most every | 30 seconds; on Postgres, half the stale window (45 seconds), so a bridge writes every other beat |
+| An unchanged heartbeat report (turn state, wake channel, pane) is written again after | every beat on SQLite; on Postgres, 5 minutes (a change is written at once) |
 | Message or task body | 64 KB |
 | Subject or task title | 200 characters |
 | UI session lifetime | 12 hours |

@@ -502,6 +502,14 @@ pub fn backend_from_env() -> Result<Backend, ConfigError> {
 }
 
 impl ServerConfig {
+    /// Whether the heartbeat path is trimmed (Postgres only, where each store call is its own
+    /// transaction): presence written every half `presence_stale`, an unchanged report not
+    /// rewritten, and no summary reads for a bridge that asks for none. SQLite keeps every
+    /// heartbeat in full.
+    pub fn trims_heartbeats(&self) -> bool {
+        matches!(self.backend, Backend::Postgres(_))
+    }
+
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|k| std::env::var(k).ok())
     }

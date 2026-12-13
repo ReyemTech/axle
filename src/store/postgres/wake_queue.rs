@@ -61,47 +61,42 @@ impl PostgresStore {
         reported_at: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> StoreResult<Option<SessionId>> {
+        // One statement: the locked row read and both writes (the channel always applies;
+        // the turn only when not older than the stored report, which is the guard). Each
+        // round trip counts here, since bridges and hooks report turns all the time.
         let mut tx = begin(&self.db).await?;
-        let row =
-            sqlx::query("SELECT wake_task_id, wake_until FROM sessions WHERE id = $1 FOR UPDATE")
-                .bind(session.as_uuid())
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or(StoreError::NotFound("session"))?;
-        let task: Option<Uuid> = row.try_get("wake_task_id")?;
-        let until: Option<OffsetDateTime> = row.try_get("wake_until")?;
-        if let Some(channel) = channel {
-            sqlx::query("UPDATE sessions SET wake_channel = $1 WHERE id = $2")
-                .bind(channel.as_str())
-                .bind(session.as_uuid())
-                .execute(&mut *tx)
-                .await?;
-        }
-        let mut cleared = false;
-        if let Some(state) = state {
-            let busy = state == TurnState::Busy && until.is_some() && task.is_none();
-            // The guard is the rule: a report older than the stored one changes nothing.
-            let applied = sqlx::query(
-                "UPDATE sessions
-                    SET turn_state_at = CASE WHEN $1 <> turn_state THEN $2 ELSE turn_state_at END,
-                        turn_state = $1,
-                        turn_reported_at = COALESCE($3, turn_reported_at),
-                        wake_until = CASE WHEN $4 THEN NULL ELSE wake_until END
-                  WHERE id = $5
-                    AND ($3::timestamptz IS NULL OR turn_reported_at IS NULL
-                         OR turn_reported_at <= $3)",
-            )
-            .bind(state.as_str())
-            .bind(now)
-            .bind(reported_at)
-            .bind(busy)
-            .bind(session.as_uuid())
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-                == 1;
-            cleared = busy && applied;
-        }
+        let cleared: Option<bool> = sqlx::query_scalar(
+            "WITH old AS (
+                 SELECT id, turn_state, turn_state_at, turn_reported_at, wake_until,
+                        ($1::text IS NOT NULL
+                         AND ($3::timestamptz IS NULL OR turn_reported_at IS NULL
+                              OR turn_reported_at <= $3)) AS applies,
+                        ($1::text = 'busy' AND wake_until IS NOT NULL
+                         AND wake_task_id IS NULL) AS busy
+                   FROM sessions WHERE id = $5 FOR UPDATE
+             )
+             UPDATE sessions s
+                SET wake_channel = COALESCE($4::text, s.wake_channel),
+                    turn_state_at = CASE WHEN old.applies AND $1::text <> old.turn_state
+                                         THEN $2 ELSE old.turn_state_at END,
+                    turn_state = CASE WHEN old.applies THEN $1::text ELSE old.turn_state END,
+                    turn_reported_at = CASE WHEN old.applies
+                                            THEN COALESCE($3::timestamptz, old.turn_reported_at)
+                                            ELSE old.turn_reported_at END,
+                    wake_until = CASE WHEN old.applies AND old.busy
+                                      THEN NULL ELSE old.wake_until END
+               FROM old
+              WHERE s.id = old.id
+          RETURNING old.applies AND old.busy",
+        )
+        .bind(state.map(|s| s.as_str()))
+        .bind(now)
+        .bind(reported_at)
+        .bind(channel.map(|c| c.as_str()))
+        .bind(session.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let cleared = cleared.ok_or(StoreError::NotFound("session"))?;
         tx.commit().await?;
         Ok(cleared.then_some(session))
     }

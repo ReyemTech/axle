@@ -18,6 +18,20 @@
 //! session only ever causes an extra write, never a missed one, so the map is bounded by
 //! pruning entries whose stamps are all due anyway, and cleared outright if it still fills.
 //!
+//! Postgres mode (see `AppState::new`) goes further, since each store call there is its own
+//! transaction of about three round trips:
+//!
+//! - presence is written at most every [`SessionThrottle::with_heartbeat_every`] (half of
+//!   `presence_stale`, 45 s by default, but never more often than [`TOUCH_EVERY`]), so a
+//!   bridge beating every 30 s writes every other beat and `last_heartbeat_at` is never
+//!   older than about 60 s while beats arrive;
+//! - a heartbeat whose report (turn state, wake channel, pane driver) matches the one this
+//!   process last wrote for the session is not written again for [`REPORT_EVERY`]
+//!   ([`SessionThrottle::beat_report`]); the heartbeat handler also checks it against the
+//!   session row it reads anyway, so a change made by any other path still writes at once.
+//!   A newer report time alone is still written (just the time, with no routing), so the
+//!   store's ordering guard keeps rejecting older reports.
+//!
 //! One server process runs one `AppState`, whose store is bound to one scope; the throttle
 //! lives in that state, so its session keys never mix scopes.
 
@@ -34,6 +48,10 @@ pub const TOUCH_EVERY: Duration = Duration::seconds(30);
 /// Longest gap between two lease renewals of a session that holds a live lease, and the
 /// gap between two checks of a session that holds none.
 pub const RENEW_EVERY: Duration = Duration::seconds(60);
+/// Postgres mode: longest time an unchanged heartbeat report (turn state, wake channel, pane
+/// driver) goes without being written again, so the stored report time and the routing a
+/// written idle report triggers still happen now and then.
+pub const REPORT_EVERY: Duration = Duration::minutes(5);
 /// Most sessions tracked at once; past it, stale entries are pruned (then all, if needed).
 pub const MAX_SESSIONS: usize = 65_536;
 /// How often the map is swept for entries that no longer hold anything back.
@@ -51,15 +69,40 @@ struct Stamps {
     /// Bumped whenever the session's leases may have changed (a claim, a resume), so a
     /// renewal check that read the leases before the change does not postpone the next one.
     lease_epoch: u64,
+    /// Postgres mode: the last heartbeat report written from this process.
+    report: Option<Written>,
 }
 
 impl Stamps {
     /// Whether every stamp is due at `now`, so dropping the entry changes nothing.
-    fn idle(&self, now: OffsetDateTime) -> bool {
+    fn idle(&self, now: OffsetDateTime, heartbeat_every: Duration) -> bool {
         self.tool_call.is_none_or(|t| now - t >= TOUCH_EVERY)
-            && self.heartbeat.is_none_or(|t| now - t >= TOUCH_EVERY)
+            && self.heartbeat.is_none_or(|t| now - t >= heartbeat_every)
             && self.renew_due.is_none_or(|t| now >= t)
+            && self.report.is_none_or(|w| now - w.at >= REPORT_EVERY)
     }
+}
+
+/// A heartbeat report written from this process (Postgres mode).
+#[derive(Debug, Clone, Copy)]
+struct Written {
+    /// Its fingerprint: the turn state, wake channel and pane it reported.
+    fingerprint: u64,
+    /// When the whole report was last written.
+    at: OffsetDateTime,
+    /// The newest report time (the harness's clock) written with it.
+    reported_at: Option<OffsetDateTime>,
+}
+
+/// What a heartbeat's report needs written (see [`SessionThrottle::beat_report`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeatReport {
+    /// The whole report, with the routing it triggers.
+    Full,
+    /// Only its report time, newer than the one written: the rest is unchanged.
+    Time,
+    /// Nothing.
+    Skip,
 }
 
 /// The receipt of a due renewal: hand it back to [`SessionThrottle::renewed`].
@@ -77,6 +120,9 @@ struct Inner {
 pub struct SessionThrottle {
     clock: Arc<dyn Clock>,
     max: usize,
+    /// Shortest gap between two heartbeat presence writes ([`TOUCH_EVERY`] unless
+    /// [`Self::with_heartbeat_every`] says otherwise).
+    heartbeat_every: Duration,
     inner: Mutex<Inner>,
 }
 
@@ -90,11 +136,20 @@ impl SessionThrottle {
         Self {
             clock,
             max: max.max(1),
+            heartbeat_every: TOUCH_EVERY,
             inner: Mutex::new(Inner {
                 sessions: HashMap::new(),
                 pruned_at: None,
             }),
         }
+    }
+
+    /// Writes heartbeat presence at most every `every` (never more often than
+    /// [`TOUCH_EVERY`]). Postgres mode sets half of `presence_stale`; keep it well below that
+    /// threshold, so a session beating on time never looks stale.
+    pub fn with_heartbeat_every(mut self, every: Duration) -> Self {
+        self.heartbeat_every = every.max(TOUCH_EVERY);
+        self
     }
 
     /// Whether a tool-call touch of `session` is due now. When it is, the touch (and the
@@ -117,12 +172,73 @@ impl SessionThrottle {
     pub fn heartbeat_due(&self, session: SessionId) -> bool {
         let now = self.clock.now();
         self.with(session, now, |s| {
-            if s.heartbeat.is_some_and(|t| now - t < TOUCH_EVERY) {
+            if s.heartbeat.is_some_and(|t| now - t < self.heartbeat_every) {
                 return false;
             }
             s.heartbeat = Some(now);
             true
         })
+    }
+
+    /// Postgres mode: what a heartbeat report with `fingerprint` and report time
+    /// `reported_at` needs written for `session`, against the last one written from this
+    /// process: [`BeatReport::Full`] when the fingerprint differs or that one is
+    /// [`REPORT_EVERY`] old, [`BeatReport::Time`] when only the report time is newer,
+    /// [`BeatReport::Skip`] otherwise. Records nothing: call [`Self::report_written`] (or
+    /// [`Self::report_time_written`]) once it is written.
+    pub fn beat_report(
+        &self,
+        session: SessionId,
+        fingerprint: u64,
+        reported_at: Option<OffsetDateTime>,
+    ) -> BeatReport {
+        let now = self.clock.now();
+        self.with(session, now, |s| match s.report {
+            Some(w) if w.fingerprint == fingerprint && now - w.at < REPORT_EVERY => {
+                match (reported_at, w.reported_at) {
+                    (Some(new), Some(old)) if new <= old => BeatReport::Skip,
+                    (None, _) => BeatReport::Skip,
+                    _ => BeatReport::Time,
+                }
+            }
+            _ => BeatReport::Full,
+        })
+    }
+
+    /// The whole heartbeat report (`fingerprint`, reported at `reported_at`) was written for
+    /// `session` now.
+    pub fn report_written(
+        &self,
+        session: SessionId,
+        fingerprint: u64,
+        reported_at: Option<OffsetDateTime>,
+    ) {
+        let now = self.clock.now();
+        self.with(session, now, |s| {
+            s.report = Some(Written {
+                fingerprint,
+                at: now,
+                reported_at,
+            });
+        });
+    }
+
+    /// A heartbeat report of `session` failed part way: the next one is written in full.
+    pub fn report_failed(&self, session: SessionId) {
+        let mut inner = self.lock();
+        if let Some(s) = inner.sessions.get_mut(&session) {
+            s.report = None;
+        }
+    }
+
+    /// Only the report time `reported_at` of `session`'s unchanged report was written.
+    pub fn report_time_written(&self, session: SessionId, reported_at: OffsetDateTime) {
+        let now = self.clock.now();
+        self.with(session, now, |s| {
+            if let Some(w) = &mut s.report {
+                w.reported_at = w.reported_at.max(Some(reported_at));
+            }
+        });
     }
 
     /// A touch recorded as due did not reach the store: the next request writes again.
@@ -173,7 +289,8 @@ impl SessionThrottle {
     }
 
     /// Forgets `session`: its next request writes everything again (a resumed session,
-    /// whose next tool call must be recorded, e.g. to clear a loaded handoff).
+    /// whose next tool call must be recorded, e.g. to clear a loaded handoff; and whose
+    /// SessionStart may have recorded another pane, which its next heartbeat then rewrites).
     pub fn forget(&self, session: SessionId) {
         let mut inner = self.lock();
         if let Some(s) = inner.sessions.get_mut(&session) {
@@ -209,7 +326,8 @@ impl SessionThrottle {
         let sweep = inner.pruned_at.is_none_or(|t| now - t >= PRUNE_EVERY);
         let full = !inner.sessions.contains_key(&session) && inner.sessions.len() >= self.max;
         if full || sweep {
-            inner.sessions.retain(|_, s| !s.idle(now));
+            let every = self.heartbeat_every;
+            inner.sessions.retain(|_, s| !s.idle(now, every));
             inner.pruned_at = Some(now);
             if inner.sessions.len() >= self.max {
                 // Every entry still holds a write back; dropping them all only costs writes.
@@ -272,6 +390,78 @@ mod tests {
         clock.advance(TOUCH_EVERY);
         assert!(t.heartbeat_due(s));
         assert!(t.tool_call_due(s), "a heartbeat is not a tool call");
+    }
+
+    #[test]
+    fn postgres_presence_waits_half_the_stale_window_but_never_less_than_the_touch() {
+        let clock = Arc::new(TestClock::new(datetime!(2026-12-01 12:00 UTC)));
+        let t = SessionThrottle::new(clock.clone()).with_heartbeat_every(Duration::seconds(45));
+        let s = SessionId::new();
+        assert!(t.heartbeat_due(s));
+        clock.advance(Duration::seconds(30));
+        assert!(!t.heartbeat_due(s), "a 30 s bridge writes every other beat");
+        clock.advance(Duration::seconds(30));
+        assert!(t.heartbeat_due(s));
+        let t = SessionThrottle::new(clock.clone()).with_heartbeat_every(Duration::seconds(10));
+        assert!(t.heartbeat_due(s));
+        clock.advance(Duration::seconds(10));
+        assert!(!t.heartbeat_due(s), "never more often than TOUCH_EVERY");
+    }
+
+    #[test]
+    fn an_unchanged_report_waits_until_it_changes_or_is_old() {
+        let (clock, t) = setup();
+        let s = SessionId::new();
+        let at = Some(datetime!(2026-12-01 11:59 UTC));
+        assert_eq!(
+            t.beat_report(s, 1, at),
+            BeatReport::Full,
+            "nothing written yet"
+        );
+        assert_eq!(
+            t.beat_report(s, 1, at),
+            BeatReport::Full,
+            "asking records nothing"
+        );
+        t.report_written(s, 1, at);
+        assert_eq!(t.beat_report(s, 1, at), BeatReport::Skip);
+        assert_eq!(t.beat_report(s, 1, None), BeatReport::Skip);
+        assert_eq!(
+            t.beat_report(s, 2, at),
+            BeatReport::Full,
+            "a change at once"
+        );
+        let newer = datetime!(2026-12-01 12:00 UTC);
+        assert_eq!(
+            t.beat_report(s, 1, Some(newer)),
+            BeatReport::Time,
+            "a newer report time is written, so older reports stay refused"
+        );
+        t.report_time_written(s, newer);
+        assert_eq!(t.beat_report(s, 1, Some(newer)), BeatReport::Skip);
+        assert_eq!(t.beat_report(s, 1, at), BeatReport::Skip, "older: nothing");
+        clock.advance(REPORT_EVERY - Duration::SECOND);
+        assert_eq!(t.beat_report(s, 1, at), BeatReport::Skip);
+        clock.advance(Duration::SECOND);
+        assert_eq!(
+            t.beat_report(s, 1, at),
+            BeatReport::Full,
+            "every REPORT_EVERY"
+        );
+        t.report_written(s, 1, at);
+        t.report_failed(s);
+        assert_eq!(
+            t.beat_report(s, 1, at),
+            BeatReport::Full,
+            "a failed one is retried"
+        );
+        t.report_written(s, 1, at);
+        t.forget(s);
+        assert_eq!(
+            t.beat_report(s, 1, at),
+            BeatReport::Full,
+            "a register or resume (which may record a new pane) writes again"
+        );
     }
 
     #[test]

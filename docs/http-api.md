@@ -358,9 +358,12 @@ example `invalid host: only letters, digits and . _ : @ - are allowed`), 409
 
 Marks the session alive and renews its leases (see
 [leases](concepts.md#claims-leases-and-takeover)). The bridge calls it every 30 seconds.
-The server writes the session's presence at most every 30 seconds and renews its leases at
-most every minute (or a quarter of its shortest lease TTL), so a more frequent caller costs
-no extra writes.
+The server writes the session's presence at most every 30 seconds (on a Postgres server,
+every 45 seconds: half the 90-second stale window) and renews its leases at most every minute
+(or a quarter of its shortest lease TTL), so a more frequent caller costs no extra writes. A
+Postgres server also leaves out the turn state, wake channel and pane of a beat that repeats
+what the session already has (and was written by this server in the last 5 minutes), and
+writes only a newer `turn_state_at`; any change is written at once.
 
 ```sh
 curl -s http://127.0.0.1:7420/v1/heartbeat \
@@ -387,6 +390,7 @@ and a missing field leaves the stored value as it is:
 | `wake_channel` | `none`, `claude-socket`, `claude-monitor`, `codex-app-server`, `opencode-api`, `copilot-ui`, `monitor`, `gateway` | How Axle can wake the session when it is idle. While an `axl watch` holds the session's [receiver lease](#post-v1receiver), `none` is recorded as `monitor`: the bridge cannot see the watcher. |
 | `driver` | `{"driver": "herdr" \| "tmux", "pane_id": "w1:p3"}` | The terminal pane the bridge found its harness in, for a [session handoff](concepts.md#session-handoff) reset. Absent outside herdr and tmux. |
 | `driver_usable` | boolean | Whether that pane's driver can run on the machine. |
+| `summary` | boolean | `false`: the caller reads no `unread` or `leases`, so a Postgres server skips those reads and answers `{}`. A SQLite server answers them either way. The bridge sends `false`. |
 
 ```json
 { "session_id": "0199a000-0000-7000-8000-000000000003", "turn_state": "idle", "turn_state_at": "2026-11-28T09:00:01Z", "wake_channel": "claude-socket" }
