@@ -22,8 +22,8 @@ use super::decide::marks::{
     CAP_REACHED, PATCH_HASH, REQUESTED_HEAD, REVIEWED_COMMITS, REVIEWED_HEAD,
 };
 use super::decide::{
-    DeliveryContext, Extensions, MAX_PARENTS, REVIEW_REQUEST_TIMEOUT, RuleContext, RuleId,
-    StackMember, TaskLink, decide, no_extensions,
+    DeliveryContext, Extensions, MAX_PARENTS, MAX_STACK_PARENTS, REVIEW_REQUEST_TIMEOUT,
+    RuleContext, RuleId, StackMember, TaskLink, decide, no_extensions,
 };
 use super::execute::{Executor, LivePr, PrDecisions};
 use super::log::LogSink;
@@ -481,7 +481,7 @@ impl RulePass {
             let snapshot = self.snapshot_of(&k, number).await?;
             let parents = match &snapshot {
                 Some(s) if s.change.state == CrState::Merged => {
-                    self.parents(&repo, s, pr.stacked_on.map(|(_, p)| p))
+                    self.parents(&repo, s, pr.stacked_on.map(|(_, p)| p), MAX_PARENTS)
                         .await?
                 }
                 _ => Vec::new(),
@@ -498,7 +498,7 @@ impl RulePass {
     }
 
     /// Stored snapshots of the PRs whose source branch `snap` targets, then theirs, nearest
-    /// first: linked PRs of any task, at most `MAX_PARENTS`.
+    /// first: linked PRs of any task, at most `limit`.
     /// `recorded`: the parent number the child's row records (`stacked_on`), which ranks
     /// first (`parent_rank`); each parent's own row gives the next level's.
     async fn parents(
@@ -506,12 +506,13 @@ impl RulePass {
         repo: &RepoRef,
         snap: &PrSnapshot,
         recorded: Option<i64>,
+        limit: usize,
     ) -> StoreResult<Vec<PrSnapshot>> {
         let key = snap.key();
         let mut out: Vec<PrSnapshot> = Vec::new();
         let mut branch = snap.change.target_branch.clone();
         let mut want = recorded;
-        while out.len() < MAX_PARENTS {
+        while out.len() < limit {
             let rows = self
                 .store
                 .prs_by_branch(&repo.to_string(), &branch, BranchSide::Head)
@@ -537,6 +538,35 @@ impl RulePass {
             branch = parent.change.target_branch.clone();
             want = next;
             out.push(parent);
+        }
+        Ok(out)
+    }
+
+    /// Stored snapshots of the other open PRs (linked to any task) whose target branch is
+    /// `snap`'s, when that is not the default branch: siblings on one parent branch, for
+    /// `stack_register`.
+    async fn siblings(&self, repo: &RepoRef, snap: &PrSnapshot) -> StoreResult<Vec<PrSnapshot>> {
+        let branch = &snap.change.target_branch;
+        if snap.change.default_branch.as_deref() == Some(branch.as_str()) {
+            return Ok(Vec::new());
+        }
+        let key = snap.key();
+        let mut out: Vec<PrSnapshot> = Vec::new();
+        for pr in self
+            .store
+            .prs_by_branch(&repo.to_string(), branch, BranchSide::Base)
+            .await?
+        {
+            let Some(n) = pr.number else { continue };
+            if n == snap.change.number || out.iter().any(|p| p.change.number == n) {
+                continue;
+            }
+            if let Some(s) = self.snapshot_of(&key, n).await?
+                && s.change.state == CrState::Open
+                && s.change.target_branch == *branch
+            {
+                out.push(s);
+            }
         }
         Ok(out)
     }
@@ -810,8 +840,14 @@ impl RulePass {
             .map(|e| e.at);
         let stack = self.stack(f, &key, now).await?;
         let parents = self
-            .parents(&repo, &snap, f.pr.stacked_on.map(|(_, p)| p))
+            .parents(
+                &repo,
+                &snap,
+                f.pr.stacked_on.map(|(_, p)| p),
+                MAX_STACK_PARENTS,
+            )
             .await?;
+        let siblings = self.siblings(&repo, &snap).await?;
         let delivery = DeliveryContext::of(&f.delivery);
         let credential = self.write_key(&repo).await;
         let mut marks = self.store.engine_marks(&key).await?;
@@ -858,8 +894,10 @@ impl RulePass {
             reviewer,
             auto_complete: settings.auto_complete(),
             retarget_stacked: settings.retarget_stacked(),
+            register_stacks: settings.register_stacks(),
             stack: &stack,
             parents: &parents,
+            siblings: &siblings,
             delivery: &delivery,
             extensions: &self.extensions,
             auto_merge: auto_merge_ctx.as_ref().unwrap_or(auto_merge::off()),

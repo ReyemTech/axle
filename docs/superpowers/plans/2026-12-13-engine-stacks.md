@@ -23,18 +23,20 @@
       observer tests in `tests/engine_observe.rs`.
 - [x] Design doc and this plan; `docs/delivery.md` lists the new read.
 
-## Phase 2: `stack_register` and `delivery.register_stacks`
+## Phase 2: `stack_register` and `delivery.register_stacks` (`axl-b64a6c80`)
 
-- [ ] Setting `delivery.register_stacks` (`off`/`on`) in `src/settings.rs`, docs in
-      `docs/configuration.md`.
-- [ ] `ActionKind::{CreateStack, AddToStack, Unstack}` and the performer arms (write client).
-- [ ] Rule `stack_register` (cases A–G of the spec), owned by the engine, registered in
-      `owners.rs` and `registry.rs`.
-- [ ] Error handling: `stacks_unavailable` per repository, `stack_invalid` not retried,
-      `forbidden` shown on the engine page.
-- [ ] Rule tests per case; executor test against the stub.
-- [ ] Manual check on a scratch repository: create, add, unstack, the App permission needed,
-      and a merged bottom member after `stack_retarget`.
+- [x] Setting `delivery.register_stacks` (bool, default on, per project, enforced) in
+      `src/settings.rs`, docs in `docs/web-ui.md` (settings) and `docs/configuration.md`.
+- [x] `ActionKind::{CreateStack, AddToStack, Unstack, NoteStackCommand}` and the performer
+      arms (`DeliveryService::engine_stack`, which reads the stacks again before each write).
+- [x] Rule `stack_register` (cases 1–5 of the coordinator's brief, the spec's A–G), owned by
+      the engine, registered in `owners.rs` and `registry.rs`; `RuleContext::siblings`.
+- [x] Error handling: `forbidden` posts one note naming Pull requests: write and is retried;
+      `stack_invalid` and `stacks_unavailable` are not retried.
+- [x] Rule tests per case (siblings, unread state, the `stack_retarget` interplay); effect
+      tests against the stub (create, idempotent re-run, unstack, add, no credential, 403).
+- [ ] Manual check on a scratch repository: add, unstack, the App permission needed, and a
+      merged bottom member after `stack_retarget`.
 
 ## Phase 3: sibling ordering
 
