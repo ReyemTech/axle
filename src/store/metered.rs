@@ -26,6 +26,9 @@ use crate::metrics::Metrics;
 use crate::settings::{SettingEvent, SettingScope, StoredSetting};
 
 /// Delegates every call to `inner`, recording how long it took in `metrics`.
+/// The most agents `list_agents` puts in the identity cache (a quarter of its capacity).
+const IDENTITY_FILL_MAX: usize = crate::store::cache::MAX_ENTRIES / 4;
+
 pub struct MeteredStore {
     inner: Arc<dyn Store>,
     metrics: Arc<Metrics>,
@@ -652,7 +655,11 @@ impl Store for MeteredStore {
         // Each live agent as `get_agent` would cache it (a listed agent is not merged, so
         // `get_agent` of its id is the agent itself): a page that lists them, then labels
         // by id, reads none again.
-        if let (Some(cache), Some(ticket)) = (&self.cache, ticket) {
+        // Only a list well under the identity cache's capacity: a scope with thousands of
+        // agents would fill it, and a full cache clears every entry (projects included).
+        if let (Some(cache), Some(ticket)) = (&self.cache, ticket)
+            && rows.len() <= IDENTITY_FILL_MAX
+        {
             for a in &rows {
                 cache.put_identity(
                     IdentityKey::Agent(a.id),
