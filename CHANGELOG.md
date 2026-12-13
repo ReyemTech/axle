@@ -7,6 +7,72 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/ReyemTech/axle/compare/v0.2.1...v0.2.2) - 2026-12-13
+
+### Added
+
+- a coordinator orders sibling PRs so they can stack
+- stack_order rule orders sibling PRs before stacking
+- *(cli)* group axl --help into sections and ship man pages
+- *(ui)* one searchable project picker everywhere, recent projects first, Org › Repo labels
+- the engine registers stacked PRs as GitHub stacks
+- auto-merge rule in shadow mode
+- projects UI for GitHub App projects
+- GitHub stacks API in the forge client and stack membership on PR snapshots
+- auto-merge settings and the risk-tier matcher
+- leave hidden and no-longer-visible projects out of pickers, project_list, engine and autonomy
+
+### Fixed
+
+- finish an ordering round once retargeted without a write credential
+- reach the coordinator with the retarget command, and the human with both
+- finish an ordering round once ordered when a sibling joined mid-round
+- reach the coordinator with rebase commands and cancel unreached broken rounds
+- finish a lost closed flag after the ordering task closed
+- cancel an ordering round when a sibling moves outside the set
+- prove no stack order rebase from a stale lower snapshot
+- shell-quote branch names in stack order commands
+- keep exact branch names in restack commands
+- close ordering rounds once their parent PR merges or closes
+- prove a long upper PR's rebase with a compare read
+- ask for the rebase again when the lower PR's head moves
+- flag an ordering round closed only after its task closes
+- shell-quote branch names in restack commands
+- restack from the notified child and push only its branches
+- a hand-closed ordering round no longer holds a changed sibling set
+- hold a changed sibling set until the open ordering round closes
+- restack only the child and its upstack while the parent is open
+- relate stack ordering tasks instead of parenting them, cancel orphans
+- check out the registered stack before restacking
+- push restacked branches and qualify stack registration advice
+- shorter stack guidance now that Axle registers stacks
+- prove the rebase by the lower head and re-ask a sibling set that forms again
+- route stack ordering tasks to the coordinator and ignore their facts body
+- *(cli)* keep positional version args in man synopses
+- stack_register keys per observed state, chain-wide sibling check, cross-task unstack
+- *(ui)* settings option labels per setting
+- *(ui)* keep drafts when a renewed session would reload the page
+- keep the projects live region when the list is empty
+- *(ui)* reload tabs whose session was renewed so their CSRF token matches
+- auto-merge prefix covers only walked children and fresh snapshots
+- refresh projects when a repository is archived or unarchived
+- keep the project search when switching filters
+- refresh the top-bar scope controls when projects change
+
+### Other
+
+- Merge pull request #372 from ReyemTech/docs/axl-3094c595-stack-notes
+- fill the identity cache only from short agent lists
+- batch the board's per-card reads
+- batch Needs you and board reads that ran once per item
+- Merge pull request #362 from ReyemTech/fix/axl-3beabf30-setting-labels
+- Merge pull request #361 from ReyemTech/perf/axl-5b04c02e-observations-index
+- Merge pull request #360 from ReyemTech/fix/axl-6412f56a-stale-csrf-after-restart
+- Merge pull request #353 from ReyemTech/feat/axl-141c1b5b-projects-ui
+- Merge pull request #352 from ReyemTech/feat/axl-baccbc78-hide-inactive-projects
+- index pass on process metrics reads, CI flakes from episode facts
+- mark the stack create call confirmed live, stub its full answer
+
 ## [0.2.1](https://github.com/ReyemTech/axle/compare/v0.2.0...v0.2.1) - 2026-12-13
 
 ### Added
