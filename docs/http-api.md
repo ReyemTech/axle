@@ -362,8 +362,8 @@ The server writes the session's presence at most every 30 seconds (on a Postgres
 every 45 seconds: half the 90-second stale window) and renews its leases at most every minute
 (or a quarter of its shortest lease TTL), so a more frequent caller costs no extra writes. A
 Postgres server also leaves out the turn state, wake channel and pane of a beat that repeats
-what the session already has (and was written by this server in the last 5 minutes); any
-change is written at once.
+what the session already has (and was written by this server in the last 5 minutes), and
+writes only a newer `turn_state_at`; any change is written at once.
 
 ```sh
 curl -s http://127.0.0.1:7420/v1/heartbeat \

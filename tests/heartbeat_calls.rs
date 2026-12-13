@@ -327,6 +327,35 @@ store_matrix!(
         let c = pg.beats(1, &pane).await;
         assert_eq!(c.get("record_runtime"), None, "unchanged again: {c:?}");
 
+        // The same state with a newer report time: the time alone is written (the ordering
+        // guard needs it), with no routing.
+        let mut later = pane.clone();
+        later["turn_state_at"] = json!("2026-12-13T09:03:00Z");
+        let c = pg.beats(1, &later).await;
+        assert_eq!(c.get("report_turn_at"), Some(&1), "{c:?}");
+        assert_eq!(c.get("live_handoff"), None, "no routing: {c:?}");
+        assert_eq!(c.get("record_runtime"), None, "{c:?}");
+        // An idle report older than that time, delayed, is refused by the guard.
+        pg.state
+            .store
+            .report_turn_at(
+                pg.me.session.id,
+                Some(TurnState::Idle),
+                None,
+                Some(datetime!(2026-12-13 9:02 UTC)),
+                pg.clock.now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pg.session().await.turn_state, TurnState::Busy);
+        let c = pg.beats(1, &later).await;
+        assert_eq!(c.get("report_turn_at"), None, "repeated time: {c:?}");
+
+        // A resume (SessionStart, which may record another pane) makes the next beat full.
+        pg.state.throttle.forget(pg.me.session.id);
+        let c = pg.beats(1, &later).await;
+        assert_eq!(c.get("record_runtime"), Some(&1), "{c:?}");
+
         // A hook reports idle (not through the heartbeat); the bridge's next beat still says
         // busy, which differs from the row, so it is written (and the guard decides).
         pg.state
@@ -340,7 +369,7 @@ store_matrix!(
             )
             .await
             .unwrap();
-        let c = pg.beats(1, &pane).await;
+        let c = pg.beats(1, &later).await;
         assert_eq!(c.get("report_turn_at"), Some(&1), "{c:?}");
         assert_eq!(pg.session().await.turn_state, TurnState::Busy);
     }

@@ -474,8 +474,10 @@ SQLite runs every beat in full. Presence is written at most every half `presence
 beat whose turn state, wake channel and pane match both the session row (read anyway to
 check the token) and what this process last wrote for it (`service::throttle`) writes none of
 them and runs none of the routing an idle report triggers; the wake and handoff tickers cover
-that within 15 seconds, and the report is written again every 5 minutes. A beat that carries
-any change is written at once. A bridge sends `"summary": false`, so a Postgres server skips
+that within 15 seconds, and the report is written again every 5 minutes. A newer report time
+with nothing else changed writes only the time (one `report_turn_at`, no routing), so the
+ordering guard keeps refusing older reports. A beat that carries any change is written at
+once, and a resume (SessionStart, which may record another pane) makes the next beat full. A bridge sends `"summary": false`, so a Postgres server skips
 the unread count, the held tasks and the agent and project reads behind them. The token check
 and the session read are never cached: a revoked token or a hidden session takes effect on
 the next beat. `report_turn_at` is one statement on Postgres. `cargo test --test

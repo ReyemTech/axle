@@ -26,6 +26,7 @@ use crate::events::Event;
 use crate::service::identity::{IdentityError, IdentityInput, IdentityService, Resolved};
 use crate::service::messages::InboxFilter;
 use crate::service::settings;
+use crate::service::throttle::BeatReport;
 use crate::service::usage::UsageError;
 use crate::store::{DoneFilter, Store, TaskFilter};
 use crate::usage::report::{IngestOutcome, MAX_BODY_BYTES, MAX_RECORDS, UsageReport};
@@ -873,46 +874,61 @@ async fn heartbeat(
     // Postgres mode: a beat that repeats what the session row already holds, and what this
     // process last wrote for it, changes nothing; the wake and handoff tickers do the
     // routing such a repeat would trigger (every 15 s). Any change writes at once.
+    let reported_at = report_time(req.turn_state_at.as_deref());
     let fingerprint = trim.then(|| beat_fingerprint(&req, channel));
-    let skip = fingerprint.is_some_and(|f| {
-        beat_repeats_row(&session, req.turn_state, channel)
-            && !state.throttle.beat_report_due(id, f)
-    });
-    if !skip {
-        let mut written = true;
-        // After the touch, so an idle report can place queued work on this (now live)
-        // session. The heartbeat has already committed: a routing error is logged, never a
-        // failed beat.
-        if let Err(e) = state
-            .wake
-            .on_turn_report(
-                id,
-                req.turn_state,
-                channel,
-                report_time(req.turn_state_at.as_deref()),
-            )
-            .await
-        {
-            written = false;
-            eprintln!("axl: wake routing after a heartbeat failed: {e}");
+    let need = match fingerprint {
+        Some(f) if beat_repeats_row(&session, req.turn_state, channel) => {
+            state.throttle.beat_report(id, f, reported_at)
         }
-        if req.driver.is_some() || req.driver_usable.is_some() {
-            let report = crate::store::RuntimeReport {
-                driver: req.driver.as_ref().map(|d| Some(d.driver)),
-                pane_id: req.driver.as_ref().map(|d| Some(d.pane_id.as_str())),
-                driver_usable: req.driver_usable,
-                ..crate::store::RuntimeReport::empty(id, state.clock.now())
-            };
-            if let Err(e) = state.store.record_runtime(&report).await {
-                written = false;
-                eprintln!("axl: recording the pane driver failed: {e}");
+        _ => BeatReport::Full,
+    };
+    match need {
+        BeatReport::Skip => {}
+        BeatReport::Time => {
+            // The same state with a newer report time: write the time alone (the store's
+            // ordering guard needs it to refuse an older, delayed report), no routing.
+            if let (Some(at), Some(_)) = (reported_at, req.turn_state) {
+                match state
+                    .store
+                    .report_turn_at(id, req.turn_state, None, Some(at), state.clock.now())
+                    .await
+                {
+                    Ok(_) => state.throttle.report_time_written(id, at),
+                    Err(e) => eprintln!("axl: recording a heartbeat's turn time failed: {e}"),
+                }
             }
         }
-        if let Err(e) = state.handoff.on_turn(id, req.turn_state).await {
-            eprintln!("axl: handoff after a heartbeat failed: {e}");
-        }
-        if let (Some(f), true) = (fingerprint, written) {
-            state.throttle.report_written(id, f);
+        BeatReport::Full => {
+            let mut written = true;
+            // After the touch, so an idle report can place queued work on this (now live)
+            // session. The heartbeat has already committed: a routing error is logged, never
+            // a failed beat.
+            if let Err(e) = state
+                .wake
+                .on_turn_report(id, req.turn_state, channel, reported_at)
+                .await
+            {
+                written = false;
+                eprintln!("axl: wake routing after a heartbeat failed: {e}");
+            }
+            if req.driver.is_some() || req.driver_usable.is_some() {
+                let report = crate::store::RuntimeReport {
+                    driver: req.driver.as_ref().map(|d| Some(d.driver)),
+                    pane_id: req.driver.as_ref().map(|d| Some(d.pane_id.as_str())),
+                    driver_usable: req.driver_usable,
+                    ..crate::store::RuntimeReport::empty(id, state.clock.now())
+                };
+                if let Err(e) = state.store.record_runtime(&report).await {
+                    written = false;
+                    eprintln!("axl: recording the pane driver failed: {e}");
+                }
+            }
+            if let Err(e) = state.handoff.on_turn(id, req.turn_state).await {
+                eprintln!("axl: handoff after a heartbeat failed: {e}");
+            }
+            if let (Some(f), true) = (fingerprint, written) {
+                state.throttle.report_written(id, f, reported_at);
+            }
         }
     }
     let Some(r) = caller else {
@@ -956,8 +972,8 @@ async fn own_session(
 
 /// What a heartbeat reports about its session (turn state, wake channel as recorded, pane
 /// driver), hashed: two beats with the same fingerprint would write the same values. The
-/// report's time is left out: a repeated report from the same turn file carries the same
-/// one, and a bridge that stamps each beat must not make every beat a change.
+/// report's time is left out: a newer one alone is written without the rest
+/// ([`BeatReport::Time`]), so a bridge that stamps each beat costs one write, not a full report.
 fn beat_fingerprint(req: &HeartbeatRequest, channel: Option<WakeChannel>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
