@@ -818,6 +818,15 @@ async fn settings_page_labels_handoff() {
         page.texts(&format!("{} option", row("handoff.driver"))),
         vec!["herdr", "tmux (unverified)", "Nothing: I type /clear"]
     );
+    // The same word in another setting has that setting's words, not the pane driver's.
+    assert_eq!(
+        page.texts(&format!("{} option", row("review.request_as"))),
+        vec![
+            "GitHub App",
+            "Your own token (PAT)",
+            "Nobody: don't request reviews"
+        ]
+    );
     for key in [
         "handoff.enabled",
         "handoff.context_percent",
