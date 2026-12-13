@@ -467,6 +467,20 @@ handoff tickers start each Postgres pass with one `EXISTS` read (`Store::wake_ti
 every pass in full. `cargo test --test idle_polls -- --ignored --nocapture` prints the store
 calls per minute of the background loops on an idle store.
 
+Bridge heartbeats are the busiest request on a Postgres server (every live session, every
+30 seconds), so on Postgres the heartbeat path is trimmed (`ServerConfig::trims_heartbeats`);
+SQLite runs every beat in full. Presence is written at most every half `presence_stale`
+(45 seconds), so `last_heartbeat_at` stays under about 60 seconds old while beats arrive. A
+beat whose turn state, wake channel and pane match both the session row (read anyway to
+check the token) and what this process last wrote for it (`service::throttle`) writes none of
+them and runs none of the routing an idle report triggers; the wake and handoff tickers cover
+that within 15 seconds, and the report is written again every 5 minutes. A beat that carries
+any change is written at once. A bridge sends `"summary": false`, so a Postgres server skips
+the unread count, the held tasks and the agent and project reads behind them. The token check
+and the session read are never cached: a revoked token or a hidden session takes effect on
+the next beat. `report_turn_at` is one statement on Postgres. `cargo test --test
+heartbeat_calls -- --nocapture` prints the store calls of ten minutes of beats by mode.
+
 ## Further reading
 
 - [Concepts](concepts.md) for the rules the services enforce.

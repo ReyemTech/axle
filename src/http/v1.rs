@@ -825,13 +825,21 @@ pub struct HeartbeatRequest {
     /// Whether that pane's driver can run here.
     #[serde(default)]
     pub driver_usable: Option<bool>,
+    /// `false`: the caller reads no `unread` or `leases`, so a Postgres server skips those
+    /// reads (and the agent and project lookups behind them). Absent means `true`.
+    #[serde(default)]
+    pub summary: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct HeartbeatResponse {
-    pub unread: u32,
-    /// Tasks this session holds (`planning`, `claimed`, `blocked` or `review`).
-    pub leases: Vec<TaskId>,
+    /// Absent when a Postgres server skipped the summary the request declined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<u32>,
+    /// Tasks this session holds (`planning`, `claimed`, `blocked` or `review`); absent like
+    /// `unread`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leases: Option<Vec<TaskId>>,
 }
 
 async fn heartbeat(
@@ -845,47 +853,137 @@ async fn heartbeat(
             "extension wake channels are not writable in this release",
         ));
     }
-    let r = session_for(&state, token, req.session_id).await?;
-    // Presence is written at most every 30 s per session, the bridge's own beat.
+    let trim = state.config.trims_heartbeats();
+    // Postgres mode, a bridge that reads no summary: the session row alone (its token and
+    // its stored report), not its agent and project.
+    let lean = trim && req.summary == Some(false);
+    let (session, caller) = if lean {
+        (own_session(&state, token, req.session_id).await?, None)
+    } else {
+        let r = session_for(&state, token, req.session_id).await?;
+        (r.session.clone(), Some(r))
+    };
+    let id = session.id;
+    // Presence is written at most every 30 s per session (45 s in Postgres mode).
     state
-        .record_heartbeat(r.session.id)
+        .record_heartbeat(id)
         .await
         .map_err(ApiError::internal)?;
-    // After the touch, so an idle report can place queued work on this (now live) session.
-    // The heartbeat has already committed: a routing error is logged, never a failed beat.
-    if let Err(e) = state
-        .wake
-        .on_turn_report(
-            r.session.id,
-            req.turn_state,
-            with_receiver(&state, r.session.id, req.wake_channel).await,
-            report_time(req.turn_state_at.as_deref()),
-        )
-        .await
-    {
-        eprintln!("axl: wake routing after a heartbeat failed: {e}");
-    }
-    if req.driver.is_some() || req.driver_usable.is_some() {
-        let report = crate::store::RuntimeReport {
-            driver: req.driver.as_ref().map(|d| Some(d.driver)),
-            pane_id: req.driver.as_ref().map(|d| Some(d.pane_id.as_str())),
-            driver_usable: req.driver_usable,
-            ..crate::store::RuntimeReport::empty(r.session.id, state.clock.now())
-        };
-        if let Err(e) = state.store.record_runtime(&report).await {
-            eprintln!("axl: recording the pane driver failed: {e}");
+    let channel = with_receiver(&state, id, req.wake_channel).await;
+    // Postgres mode: a beat that repeats what the session row already holds, and what this
+    // process last wrote for it, changes nothing; the wake and handoff tickers do the
+    // routing such a repeat would trigger (every 15 s). Any change writes at once.
+    let fingerprint = trim.then(|| beat_fingerprint(&req, channel));
+    let skip = fingerprint.is_some_and(|f| {
+        beat_repeats_row(&session, req.turn_state, channel)
+            && !state.throttle.beat_report_due(id, f)
+    });
+    if !skip {
+        let mut written = true;
+        // After the touch, so an idle report can place queued work on this (now live)
+        // session. The heartbeat has already committed: a routing error is logged, never a
+        // failed beat.
+        if let Err(e) = state
+            .wake
+            .on_turn_report(
+                id,
+                req.turn_state,
+                channel,
+                report_time(req.turn_state_at.as_deref()),
+            )
+            .await
+        {
+            written = false;
+            eprintln!("axl: wake routing after a heartbeat failed: {e}");
+        }
+        if req.driver.is_some() || req.driver_usable.is_some() {
+            let report = crate::store::RuntimeReport {
+                driver: req.driver.as_ref().map(|d| Some(d.driver)),
+                pane_id: req.driver.as_ref().map(|d| Some(d.pane_id.as_str())),
+                driver_usable: req.driver_usable,
+                ..crate::store::RuntimeReport::empty(id, state.clock.now())
+            };
+            if let Err(e) = state.store.record_runtime(&report).await {
+                written = false;
+                eprintln!("axl: recording the pane driver failed: {e}");
+            }
+        }
+        if let Err(e) = state.handoff.on_turn(id, req.turn_state).await {
+            eprintln!("axl: handoff after a heartbeat failed: {e}");
+        }
+        if let (Some(f), true) = (fingerprint, written) {
+            state.throttle.report_written(id, f);
         }
     }
-    if let Err(e) = state.handoff.on_turn(r.session.id, req.turn_state).await {
-        eprintln!("axl: handoff after a heartbeat failed: {e}");
-    }
+    let Some(r) = caller else {
+        return Ok(Json(HeartbeatResponse {
+            unread: None,
+            leases: None,
+        }));
+    };
     let unread = state
         .messages
         .unread_count(&r)
         .await
         .map_err(ApiError::internal)?;
     let leases = held(&state, &r).await?.into_iter().map(|t| t.id).collect();
-    Ok(Json(HeartbeatResponse { unread, leases }))
+    Ok(Json(HeartbeatResponse {
+        unread: Some(unread),
+        leases: Some(leases),
+    }))
+}
+
+/// The registered session `id`, which must belong to `token`: [`session_for`] without the
+/// agent and project reads.
+async fn own_session(
+    state: &AppState,
+    token: crate::domain::TokenId,
+    id: SessionId,
+) -> Result<crate::domain::Session, ApiError> {
+    let s = state
+        .store
+        .get_session(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown session"))?;
+    if s.token_id != token {
+        return Err(identity_error(IdentityError::SessionTokenMismatch {
+            session: id,
+        }));
+    }
+    Ok(s)
+}
+
+/// What a heartbeat reports about its session (turn state, wake channel as recorded, pane
+/// driver), hashed: two beats with the same fingerprint would write the same values. The
+/// report's time is left out: a repeated report from the same turn file carries the same
+/// one, and a bridge that stamps each beat must not make every beat a change.
+fn beat_fingerprint(req: &HeartbeatRequest, channel: Option<WakeChannel>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    req.turn_state.map(|t| t.as_str()).hash(&mut h);
+    channel.map(|c| c.as_str()).hash(&mut h);
+    req.driver
+        .as_ref()
+        .map(|d| (d.driver.as_str(), d.pane_id.as_str()))
+        .hash(&mut h);
+    req.driver_usable.hash(&mut h);
+    h.finish()
+}
+
+/// Whether writing this beat's turn report would leave session row `s` as it is: the same
+/// turn state and wake channel (or none reported), and no wake reservation a busy report
+/// would clear (and mark delivered).
+fn beat_repeats_row(
+    s: &crate::domain::Session,
+    turn: Option<TurnState>,
+    channel: Option<WakeChannel>,
+) -> bool {
+    let reservation_cleared_by_busy =
+        turn == Some(TurnState::Busy) && s.wake_until.is_some() && s.wake_task_id.is_none();
+    turn.is_none_or(|t| t == s.turn_state)
+        && channel.is_none_or(|c| c == s.wake_channel)
+        && !reservation_cleared_by_busy
 }
 
 // ---------------------------------------------------------------- turn

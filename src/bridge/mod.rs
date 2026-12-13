@@ -1107,7 +1107,8 @@ impl Bridge {
                     .filter(|_| process)
                     .and_then(session_file::read_turn_at),
             };
-            let mut body = json!({ "session_id": session });
+            // The bridge reads no unread count or leases back: a Postgres server skips them.
+            let mut body = json!({ "session_id": session, "summary": false });
             if let Some((turn, at)) = turn {
                 body["turn_state"] = json!(turn);
                 // Sent as written, so the server can drop it if a newer report arrived.
