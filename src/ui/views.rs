@@ -2845,6 +2845,14 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
         // visible to an installation: the top bar's scope controls re-fetch theirs
         // (`/ui/scope/controls`, per viewer: the pulse frame carries only counts), and Home
         // and the projects views re-read.
+        // Autonomy's status snapshot changed: the board's chip and cards (nudge chips) and
+        // Home re-read; the top bar and Needs you follow through the pulse.
+        Event::AutonomyStatusChanged { .. } => {
+            return Ok(vec![
+                ("board".to_string(), PING.to_string()),
+                ("overview".into(), PING.into()),
+            ]);
+        }
         Event::ProjectsChanged { .. } => {
             return Ok(vec![
                 ("scope".to_string(), PING.to_string()),

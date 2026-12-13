@@ -109,6 +109,13 @@ impl StatusSnapshot {
         now - self.computed_at
     }
 
+    /// Whether it says the same as `other`, whenever each was computed.
+    pub fn same_as(&self, other: &StatusSnapshot) -> bool {
+        self.projects == other.projects
+            && self.nudges == other.nudges
+            && self.stopped_planning == other.stopped_planning
+    }
+
     /// Whether it may still be served at `now`.
     pub fn fresh(&self, now: OffsetDateTime) -> bool {
         self.age(now) <= SNAPSHOT_STALE
@@ -245,7 +252,8 @@ impl AutonomyService {
 
     /// Computes the snapshot and publishes it: in memory, then to the store for processes
     /// that do not compute it. A failed store write is logged; the in-memory snapshot
-    /// stands.
+    /// stands. When it says something new (not the first), `AutonomyStatusChanged` goes out on the bus, so
+    /// open pages re-read what they show of it.
     pub async fn publish(&self) -> StoreResult<Arc<StatusSnapshot>> {
         let _flight = self.hub.flight.lock().await;
         self.publish_locked().await
@@ -255,6 +263,13 @@ impl AutonomyService {
     async fn publish_locked(&self) -> StoreResult<Arc<StatusSnapshot>> {
         let generation = self.hub.generation.load(Ordering::SeqCst);
         let snap = Arc::new(self.compute_snapshot().await?);
+        let before = self
+            .hub
+            .latest
+            .lock()
+            .expect("snapshot lock")
+            .as_ref()
+            .map(|h| h.snap.clone());
         self.keep(&snap, generation);
         let row = AutonomySnapshotRow {
             computed_at: snap.computed_at,
@@ -262,6 +277,16 @@ impl AutonomyService {
         };
         if let Err(e) = self.store.put_autonomy_snapshot(&row).await {
             eprintln!("axl: autonomy snapshot not stored: {e}");
+        }
+        // The first publish of this process tells nobody: no page has shown one of its
+        // snapshots yet.
+        if let Some(bus) = &self.events
+            && before.is_some_and(|b| !b.same_as(&snap))
+        {
+            bus.emit(Event::AutonomyStatusChanged {
+                snapshot_at: snap.computed_at,
+            })
+            .await;
         }
         Ok(snap)
     }

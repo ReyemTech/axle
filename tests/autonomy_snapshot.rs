@@ -168,3 +168,26 @@ async fn an_event_republishes_after_the_debounce() {
     state.shutdown.trigger();
     publisher.await.unwrap();
 }
+
+/// A publish that says something new tells open pages (`AutonomyStatusChanged`); one that
+/// says the same, or the process's first, does not.
+#[tokio::test]
+async fn a_changed_snapshot_is_announced() {
+    let (store, _db) = common::sqlite_store().await;
+    let clock = Arc::new(TestClock::new(T0));
+    let state = AppState::new(store.clone(), clock.clone(), config());
+    seed(&state.store).await;
+    let mut rx = state.bus.subscribe();
+    state.autonomy.publish().await.unwrap();
+    clock.advance(Duration::seconds(30));
+    state.autonomy.publish().await.unwrap();
+    assert!(rx.try_recv().is_err(), "nothing new to announce");
+    pause(&state.store, true).await;
+    let snap = state.autonomy.publish().await.unwrap();
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        Event::AutonomyStatusChanged {
+            snapshot_at: snap.computed_at
+        }
+    );
+}

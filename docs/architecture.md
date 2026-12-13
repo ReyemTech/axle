@@ -96,7 +96,9 @@ autonomy per request. `service::autonomy::snapshot` holds one `StatusSnapshot` p
   Session presence publishes no event; the next pass covers it.
 - **Store.** Each publish is kept in memory and written to `autonomy_snapshots` (one row per
   scope, JSON payload and `computed_at`; a publish computed earlier than the stored row never
-  replaces it), so a process that never runs the pass can serve it.
+  replaces it), so a process that never runs the pass can serve it. A publish that says
+  something new emits `AutonomyStatusChanged`: open pages re-read the board, Home, the top
+  bar and Needs you (the publisher itself ignores it).
 - **Read (web side).** `AutonomyService::current_snapshot`: the in-memory snapshot while it
   is fresh (at most 60 s old, two pass intervals); else the stored row on the same terms
   (a process that does not publish re-reads the row every 5 s); else a computation of its
