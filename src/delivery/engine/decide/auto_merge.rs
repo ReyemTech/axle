@@ -356,6 +356,7 @@ fn audit_owed(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
         })
         .unwrap_or_default();
     let stack = d.get("stack").and_then(|v| v.as_bool()).unwrap_or(false);
+    let task = d.get("task").and_then(|v| v.as_str()).map(str::to_string);
     let n = s.change.number;
     Some(Decision::Act(Action {
         rule: RuleId::AUTO_MERGE,
@@ -373,6 +374,7 @@ fn audit_owed(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
             heads,
             evidence,
             stack,
+            task,
         },
     }))
 }
@@ -1529,7 +1531,8 @@ mod tests {
                 up_to: 1,
                 heads: vec![(1, head(1))],
                 evidence: vec!["#1 at 0000000".into()],
-                stack: false
+                stack: false,
+                task: None
             }
         );
         assert!(a.kind.forge_write() && !a.kind.needs_open_pr());

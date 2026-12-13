@@ -116,10 +116,27 @@ impl ServicePerformer {
             heads,
             evidence,
             stack,
+            task,
         } = &action.kind
         {
             let Some(client) = &self.write else {
                 return Some(Self::no_write());
+            };
+            // The task the merge was decided for (a stack's bottom), else this PR's.
+            let origin: Option<crate::domain::TaskId> =
+                task.as_deref().and_then(|t| t.parse().ok());
+            let origin_task = match origin.filter(|o| *o != t.task.id) {
+                Some(o) => match self.delivery.store().get_task(o).await {
+                    Ok(found) => found,
+                    Err(e) => {
+                        return Some(Performed::Failed {
+                            class: "store".into(),
+                            message: e.to_string(),
+                            retry: true,
+                        });
+                    }
+                },
+                None => None,
             };
             let req = AutoMergeRequest {
                 key: t.key,
@@ -128,11 +145,18 @@ impl ServicePerformer {
                 evidence,
                 stack: *stack,
                 since: t.resumed_from,
+                origin: origin.or(Some(t.task.id)),
             };
             return Some(
                 match self
                     .delivery
-                    .engine_auto_merge_audit(client, t.task, t.pr, t.snapshot, &req)
+                    .engine_auto_merge_audit(
+                        client,
+                        origin_task.as_ref().unwrap_or(t.task),
+                        t.pr,
+                        t.snapshot,
+                        &req,
+                    )
                     .await
                 {
                     Ok(what) => Performed::Sent(what),
@@ -176,6 +200,7 @@ impl ServicePerformer {
             evidence,
             stack,
             since: t.resumed_from,
+            origin: Some(t.task.id),
         };
         Some(
             match self

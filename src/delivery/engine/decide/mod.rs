@@ -256,6 +256,8 @@ pub enum ActionKind {
         heads: Vec<(i64, String)>,
         evidence: Vec<String>,
         stack: bool,
+        /// The task the merge was decided for, when the mark names it.
+        task: Option<String>,
     },
     /// An embedder's action, performed by the `ActionHandler` registered for `kind`.
     Custom {
@@ -561,7 +563,9 @@ impl ActionKind {
                 heads,
                 evidence,
                 stack,
+                task,
             } => json!({
+                "task": task,
                 "up_to": up_to,
                 "heads": heads
                     .iter()

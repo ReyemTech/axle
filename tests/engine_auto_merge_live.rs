@@ -968,3 +968,149 @@ store_matrix!(
         assert_eq!(f.comments(9).len(), 1);
     }
 );
+
+store_matrix!(
+    an_existing_request_counts_only_at_the_decided_head,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        f.live(9, &head, "clean");
+        // GitHub's existing request is for another head: not auto-merge's.
+        f.stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/9/merge-async",
+        vec![StubResponse::json(
+            409,
+            json!({ "uuid": UUID, "details": { "merge_method": "squash", "expected_head_sha": sha('b') } }),
+        )],
+    );
+        f.pass().await;
+        let row = f.newest(9).await;
+        assert_eq!(row.outcome, ActionOutcome::Skipped, "{row:?}");
+        assert!(row.reason.contains("not auto-merge's"), "{}", row.reason);
+        assert!(
+            f.notes(f.tasks[0], "PR #9 merged by auto-merge")
+                .await
+                .is_empty()
+        );
+        assert!(f.comments(9).is_empty());
+        assert!(
+            f.events(f.tasks[0], TaskEventKind::AutoMerged)
+                .await
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(
+    an_existing_request_at_the_head_records_githubs_method,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        f.live(9, &head, "clean");
+        f.stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/9/merge-async",
+        vec![StubResponse::json(
+            409,
+            json!({ "uuid": UUID, "details": { "merge_method": "squash", "expected_head_sha": head } }),
+        )],
+    );
+        f.stub.get(
+            &format!("/repos/acme/web/pulls/9/merge-async/{UUID}"),
+            vec![StubResponse::ok(
+                json!({ "status": "merged", "details": {} }),
+            )],
+        );
+        f.pass().await;
+        let notes = f.notes(f.tasks[0], "PR #9 merged by auto-merge").await;
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("PR #9 with squash"), "{}", notes[0]);
+        assert_eq!(
+            f.events(f.tasks[0], TaskEventKind::AutoMerged).await[0]["method"],
+            "squash"
+        );
+    }
+);
+
+store_matrix!(
+    a_recovered_stack_audit_goes_to_the_bottoms_task,
+    |store: Arc<dyn Store>| async move {
+        let (a, b) = (sha('a'), sha('b'));
+        let f = fx(
+            store,
+            &[
+                (9, "feat-a", "main", a.clone()),
+                (10, "feat-b", "feat-a", b.clone()),
+            ],
+        )
+        .await;
+        f.mode("on").await;
+        let membership = |position| StackView {
+            read_at: T0,
+            membership: Some(StackMembership {
+                number: 42,
+                position,
+                size: 2,
+                open: true,
+                members: vec![9, 10],
+            }),
+        };
+        let mut bottom = snap(9, "feat-a", "main", &a);
+        bottom.stack = Some(membership(1));
+        let mut top = snap(10, "feat-b", "feat-a", &b);
+        top.stack = Some(membership(2));
+        f.store_snap(&bottom).await;
+        f.store_snap(&top).await;
+        f.live(9, &a, "clean");
+        f.live(10, &b, "clean");
+        f.stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/10/merge-async",
+        vec![StubResponse::json(
+            202,
+            json!({ "uuid": UUID, "details": { "merge_method": "merge", "expected_head_sha": b } }),
+        )],
+    );
+        f.stub.get(
+            &format!("/repos/acme/web/pulls/10/merge-async/{UUID}"),
+            vec![StubResponse::ok(json!({ "status": "pending" }))],
+        );
+        f.pass().await;
+        assert_eq!(
+            f.newest(9).await.error_class.as_deref(),
+            Some("merge_pending")
+        );
+        // Both landed; the observer saw it before the next pass.
+        for (n, src, dst, h, mut s) in [
+            (9, "feat-a", "main", &a, bottom),
+            (10, "feat-b", "feat-a", &b, top),
+        ] {
+            s.change.state = serde_json::from_value(json!("merged")).unwrap();
+            s.change.merge_commit_sha = Some(sha('e'));
+            f.store_snap(&s).await;
+            row(&f.state, n, src, dst, h, PrState::Merged).await;
+        }
+        f.pass().await;
+        assert_eq!(
+            f.notes(f.tasks[0], "PRs #9, #10 merged by auto-merge")
+                .await
+                .len(),
+            1,
+            "the bottom's task, where the merge was decided"
+        );
+        assert!(
+            f.notes(f.tasks[1], "PRs #9, #10 merged by auto-merge")
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            f.events(f.tasks[0], TaskEventKind::AutoMerged).await.len(),
+            1
+        );
+    }
+);

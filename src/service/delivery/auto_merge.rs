@@ -59,6 +59,9 @@ pub struct AutoMergeRequest<'a> {
     pub stack: bool,
     /// A lost attempt's first claim: its audit note may be there already.
     pub since: Option<OffsetDateTime>,
+    /// The task the merge was decided for (the bottom PR's): a recovered audit goes there,
+    /// even when the request mark sits on another task's PR (a stack's top).
+    pub origin: Option<crate::domain::TaskId>,
 }
 
 fn short(sha: &str) -> &str {
@@ -202,7 +205,7 @@ impl DeliveryService {
         // later observation (GitHub finished it between passes), the rule finds the PR
         // merged or queued at this head with the audit not recorded, and records it.
         self.mark_request(req, false).await;
-        let (head, method, result) = match self
+        let (head, mut method, result) = match self
             .merge_pr(
                 client,
                 &repo,
@@ -222,6 +225,31 @@ impl DeliveryService {
                 return failed(e);
             }
         };
+        // A request GitHub already had (`409`) is auto-merge's only when it is for the decided
+        // head; then its method is the one GitHub took. Another head's request is someone
+        // else's: nothing is attributed, and the request mark is closed.
+        if let AsyncMergeResult::Pending {
+            merge_method,
+            expected_head_sha,
+            ..
+        } = &result
+        {
+            if let Some(accepted) = expected_head_sha
+                && !accepted.eq_ignore_ascii_case(top_head)
+            {
+                self.mark_request(req, true).await;
+                return MergeEffect::Already(format!(
+                    "GitHub already has a merge request for PR #{} at {}, not the decided {}; \
+                     it is not auto-merge's",
+                    req.up_to,
+                    short(accepted),
+                    short(top_head)
+                ));
+            }
+            if let Some(m) = merge_method {
+                method = *m;
+            }
+        }
         // A request GitHub accepted (or already had: `409`) is read once more.
         let result = match result {
             AsyncMergeResult::Pending { uuid, .. } => {
@@ -302,6 +330,7 @@ impl DeliveryService {
             "heads": req.heads.iter().map(|(n, h)| serde_json::json!([n, h])).collect::<Vec<_>>(),
             "evidence": req.evidence,
             "stack": req.stack,
+            "task": req.origin.map(|t| t.to_string()),
             AUDITED: audited,
         });
         let mark = EngineMarkWrite {
