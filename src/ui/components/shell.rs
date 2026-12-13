@@ -8,7 +8,7 @@ use askama::Template;
 use crate::domain::ProjectId;
 use crate::http::AppState;
 use crate::ui::SessionCtx;
-use crate::ui::components::{ConfirmDialog, ProjectScope, ScopeChoice};
+use crate::ui::components::{ConfirmDialog, ProjectScope};
 use crate::ui::views::{Pulse, ScopeProject, pulse_counts};
 
 /// The top bar's sections. `None` marks no item current (sign-in, the gallery).
@@ -239,19 +239,16 @@ impl TopBar<'_> {
             .map(|i| i.label)
     }
 
-    /// The current scope, five recent quick switches and the full project selector.
+    /// The project scope picker: the five most active projects first, then the rest.
     pub(crate) fn project_scope(&self) -> ProjectScope {
         let projects: &[ScopeProject] = self.shell.pulse.as_ref().map_or(&[], |p| &p.projects);
-        let quick = self
+        let recent: Vec<ProjectId> = self
             .shell
             .pulse
             .as_ref()
             .map_or(&[][..], |p| p.quick_projects.as_slice())
             .iter()
-            .map(|p| ScopeChoice {
-                id: p.id,
-                name: p.name.clone(),
-            })
+            .map(|p| p.id)
             .collect();
         // Hidden and no-longer-visible projects stay out, unless one is the current scope.
         let all = projects
@@ -261,7 +258,7 @@ impl TopBar<'_> {
         ProjectScope::new(
             self.shell.csrf.as_deref().unwrap_or_default(),
             self.shell.scope,
-            quick,
+            &recent,
             all,
         )
     }

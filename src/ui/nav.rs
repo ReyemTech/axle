@@ -60,8 +60,8 @@ pub struct ScopeForm {
     project: String,
 }
 
-/// `GET /ui/scope/controls`: the top bar's scope controls alone (quick switches and the
-/// full selector) for this viewer: their CSRF token and remembered scope, which stays
+/// `GET /ui/scope/controls`: the top bar's scope control alone (the project picker) for this
+/// viewer: their CSRF token and remembered scope, which stays
 /// selected. The controls re-fetch it on the live stream's `scope` event
 /// (`ProjectsChanged`), so an imported, hidden or no-longer-visible project shows or goes
 /// without a reload. It reads the shared top-bar snapshot, like the bar itself.

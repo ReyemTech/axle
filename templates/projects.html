@@ -51,7 +51,7 @@
 {% for p in projects %}
   <li class="row project-item" id="project-{{ p.id }}" data-nav tabindex="-1" data-search="{{ p.search }}">
     <div class="row-main">
-      <a class="row-title" href="/ui/projects/{{ p.id }}"><span class="line-swatch" data-line="{{ p.line }}" aria-hidden="true"></span>{{ p.name }}</a>{% if let Some(host) = p.local_host %}<span class="row-local">local to {{ host }}</span>{% endif %}{% if let Some(s) = p.source %}{% call ui::chip_quiet("source", s, "Where the project came from") %}{% endcall %}{% endif %}{% if let Some(s) = p.state %}{% call ui::chip_quiet("project-state", s) %}{% endcall %}{% endif %}
+      <a class="row-title" href="/ui/projects/{{ p.id }}"><span class="line-swatch" data-line="{{ p.line }}" aria-hidden="true"></span>{% if let Some(org) = crate::domain::project_org(p.key) %}<span class="project-org">{{ org }}</span>{{ crate::domain::ORG_SEPARATOR }}{{ crate::domain::label_name(org, p.name) }}{% else %}{{ p.name }}{% endif %}</a>{% if let Some(host) = p.local_host %}<span class="row-local">local to {{ host }}</span>{% endif %}{% if let Some(s) = p.source %}{% call ui::chip_quiet("source", s, "Where the project came from") %}{% endcall %}{% endif %}{% if let Some(s) = p.state %}{% call ui::chip_quiet("project-state", s) %}{% endcall %}{% endif %}
       <code class="row-key">{% if let Some(url) = p.repo_url %}<a href="{{ url }}" rel="noopener noreferrer" target="_blank">{{ p.key }}<span class="visually-hidden"> (open repository in a new tab)</span></a>{% else %}{{ p.key }}{% endif %}</code>
       <span class="muted">since <time datetime="{{ p.created.iso }}" title="{{ p.created.text }}">{{ p.created.text }}</time></span>
     </div>

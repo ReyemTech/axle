@@ -283,7 +283,7 @@ async fn projects_and_repos_fold_accents_like_the_picker() {
     let page = fetch(&app, &cookie, "/ui/options/projects?q=SENAL").await;
     let found = options(&page);
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].1, "Señal");
+    assert_eq!(found[0].1, "reyem › Señal");
     let page = fetch(&app, &cookie, "/ui/options/projects?q=se%C3%B1").await;
     assert_eq!(options(&page).len(), 1, "accents typed match too");
 

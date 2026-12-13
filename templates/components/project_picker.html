@@ -1,5 +1,8 @@
-<label {% if label_hidden %}class="visually-hidden" {% endif %}for="{{ id }}">{{ label }}</label>
-<select id="{{ id }}" name="{{ name }}" class="picker" data-component="project-picker"{% if autosubmit %} data-autosubmit{% endif %}{% if required %} required{% endif %}>
-  {% if let Some(a) = all %}<option value=""{% if self.all_selected() %} selected{% endif %}>{{ a }}</option>
-  {% endif %}{% for o in options %}<option value="{{ o.value }}"{% if let Some(k) = o.key %} title="{{ k }}"{% endif %}{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+{#- The one project picker (src/ui/components/project_picker.rs, DESIGN.md "Picker"): the
+    searchable picker over a native select that works without JavaScript. Options marked
+    data-initial are the Recent group an empty query shows; typing searches every listed
+    project through data-picker-src. -#}
+<label id="{{ id }}-label" {% if label_hidden %}class="visually-hidden" {% endif %}for="{{ id }}">{{ label }}</label>
+<select id="{{ id }}" name="{{ name }}" class="picker" data-picker data-component="project-picker" data-picker-placeholder="Search projects" {% if !self.src().is_empty() %}data-picker-src="{{ self.src() }}"{% endif %}{% if autosubmit %} data-autosubmit{% endif %}{% if required %} required{% endif %}>
+{%- for g in self.groups() %}{% if let Some(group) = g.name %}<optgroup label="{{ group }}">{% endif %}{% for o in g.items %}<option value="{{ o.value }}"{% if o.initial %} data-initial{% endif %}{% if let Some(k) = o.key %} title="{{ k }}"{% endif %}{% if o.selected %} selected{% endif %}>{{ o.label }}</option>{% endfor %}{% if g.name.is_some() %}</optgroup>{% endif %}{% endfor -%}
 </select>

@@ -35,12 +35,17 @@ you open shows it. No action is ever performed without the current session's tok
 
 Every page, Engine and Metrics included, shares one bar. From left to right:
 
-- **Project scope**: **All** and the five projects with the newest task, message or linked-PR
-  snapshot activity are one-click switches; the full selector reaches every project. The
-  current project stays visible even when it is outside the recent five. Hidden projects and
-  repositories no GitHub App installation can see any more are left out of the switches,
-  the selector, the palette and the other project pickers, unless one is the current
-  choice. Choosing a scope
+- **Project scope**: one searchable project picker that switches the scope as soon as you
+  choose. Before you type it shows **Recent**: **All projects**, the five projects with the
+  newest task, message or linked-PR snapshot activity, and the current project when it is
+  outside those five. Typing searches every project by org, repository name or both
+  (`acme axle`). Projects read **org › name** (`acme › axle`; a local project
+  `host › folder`), with the org dimmer, here and on every project picker, the board's cards,
+  the task page and the Projects list, so two `axle` repositories in different orgs read
+  apart. Every page's project filter is the same picker. Without JavaScript it is a plain
+  select with a **Set scope** button. Hidden projects and repositories no GitHub App
+  installation can see any more are left out of the picker, the palette and the other
+  project pickers, unless one is the current choice. Choosing a scope
   remembers it for this browser (a cookie, changed only by a signed POST), and
   [Home](#home), Needs you (that project's cards and those about no project), the Board,
   [Activity](#activity) and Usage show that project from then on. A page whose address names

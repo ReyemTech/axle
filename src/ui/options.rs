@@ -137,6 +137,46 @@ fn ranked_projects<'a>(all: &'a [&'a Project], needle: &str) -> Vec<&'a Project>
     hits.into_iter().map(|(_, p)| p).collect()
 }
 
+/// The words of a project search: folded, split on spaces and on the separators a label or
+/// key carries (`›`, `/`), so `acme axle`, `acme › axle` and `acme/axle` all search for
+/// `acme` and `axle`.
+fn search_words(text: &str) -> Vec<String> {
+    fold(text)
+        .split(|c: char| c.is_whitespace() || c == '›' || c == '/')
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Projects whose org, name or key holds every word of `text` (`search_words`), best first:
+/// a word that starts the org or the name, then by label. A blank `text` lists them all by
+/// label.
+pub fn labelled_projects<'a>(all: &[&'a Project], text: &str) -> Vec<&'a Project> {
+    let words = search_words(text);
+    let mut hits: Vec<(u8, String, &Project)> = all
+        .iter()
+        .filter_map(|p| {
+            let org = fold(crate::domain::project_org(&p.key).unwrap_or_default());
+            let name = fold(&p.display_name);
+            let key = fold(&p.key);
+            let fields = [&org, &name, &key];
+            if !words
+                .iter()
+                .all(|w| fields.iter().any(|f| f.contains(w.as_str())))
+            {
+                return None;
+            }
+            let prefix = words
+                .iter()
+                .any(|w| org.starts_with(w.as_str()) || name.starts_with(w.as_str()));
+            let rank = if words.is_empty() || prefix { 0 } else { 1 };
+            Some((rank, p.label(), *p))
+        })
+        .collect();
+    hits.sort_by(|(ra, la, a), (rb, lb, b)| ra.cmp(rb).then(la.cmp(lb)).then(a.key.cmp(&b.key)));
+    hits.into_iter().map(|(_, _, p)| p).collect()
+}
+
 /// A task picker's first options (a page's own select, with `src` = [`task_src`]): a blank
 /// placeholder (selected when nothing is chosen, so a required picker needs a choice) and
 /// the chosen task (`chosen`: what a refused form sent, kept as sent when it names no task).
@@ -323,11 +363,14 @@ pub async fn options(
             }
         }
         "projects" => {
-            for p in ranked_projects(&all, &needle)
+            // Listed projects only (not hidden, still visible to an installation), labelled
+            // and matched as `org › name`.
+            let listed: Vec<&Project> = all.iter().copied().filter(|p| p.listed()).collect();
+            for p in labelled_projects(&listed, &text)
                 .into_iter()
                 .take(limit as usize)
             {
-                out = out.option(p.id, &p.display_name, false);
+                out = out.option(p.id, p.label(), false);
             }
         }
         _ => return Err(UiError::NotFound("No such option list.")),

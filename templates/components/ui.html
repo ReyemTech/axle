@@ -9,8 +9,10 @@
 
 {#- A project's name with its line colour (`p` has `line`, `key` and `name`); the key is
     the tooltip. The Line Is Identity rule: the swatch never means state. -#}
+{#- A project: its line colour, `org › name` (the org dimmer, `Project::label`) and its key
+    on hover. -#}
 {% macro pill(p) -%}
-<span class="project" data-line="{{ p.line }}" title="{{ p.key }}">{{ p.name }}</span>
+<span class="project" data-line="{{ p.line }}" title="{{ p.key }}">{% if let Some(org) = crate::domain::project_org(p.key) %}<span class="project-org">{{ org }}</span>{{ crate::domain::ORG_SEPARATOR }}{{ crate::domain::label_name(org, p.name) }}{% else %}{{ p.name }}{% endif %}</span>
 {%- endmacro %}
 
 {#- A state mark: the aspect glyph and its word, always together (Never Glyph Alone). -#}

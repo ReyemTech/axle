@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use super::{
     Cell, Column, Composer, ConfirmDialog, DataTable, Nav, PickerOptions, ProjectPicker,
-    ProjectScope, ScopeChoice, Shell,
+    ProjectScope, Shell,
 };
 use crate::http::AppState;
 use crate::ui::SessionCtx;
@@ -90,7 +90,8 @@ pub async fn gallery(
     ];
     let mut picker = ProjectPicker::new("gallery-project", "project", "Project")
         .with_all("All projects")
-        .autosubmit();
+        .autosubmit()
+        .recent([projects[0].name]);
     let mut picker_required =
         ProjectPicker::new("gallery-lead", "project", "Lead project").required();
     for (i, p) in projects.iter().enumerate() {
@@ -104,16 +105,7 @@ pub async fn gallery(
     let scope_navigation = ProjectScope::new(
         &token,
         Some(scope_ids[1]),
-        vec![
-            ScopeChoice {
-                id: scope_ids[0],
-                name: projects[0].name.into(),
-            },
-            ScopeChoice {
-                id: scope_ids[1],
-                name: projects[1].name.into(),
-            },
-        ],
+        &scope_ids[..1],
         projects
             .iter()
             .zip(&scope_ids)

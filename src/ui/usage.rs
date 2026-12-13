@@ -926,14 +926,18 @@ pub async fn usage_page(
         .find(|(r, _, _)| *r == range)
         .map_or("7d", |(_, v, _)| v);
 
+    let shell = Shell::load(&state, &session, Nav::Usage).await?;
+    let recent = super::views::recent_projects(&state, &shell, labels.projects.values()).await?;
     html(&UsagePage {
-        shell: Shell::load(&state, &session, Nav::Usage).await?,
+        shell,
         ranges: opts(Range::ALL.iter().map(|(_, v, l)| (*v, *l)), range_value),
         custom: range == Range::Custom,
         from_day: span.from_day,
         to_day: span.to_day,
         project_picker: picker_over(
-            ProjectPicker::new("usage-project", "project", "Project").with_all("All projects"),
+            ProjectPicker::new("usage-project", "project", "Project")
+                .with_all("All projects")
+                .recent(recent),
             &project_options(&labels, project.as_ref().map(|p| p.id)),
         ),
         agents: agent_picker,

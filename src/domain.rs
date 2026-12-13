@@ -102,6 +102,49 @@ impl Project {
     pub fn listed(&self) -> bool {
         self.hidden_at.is_none() && !self.no_longer_visible()
     }
+
+    /// The project as pickers and labels show it: `org › name`, where the org comes from
+    /// the key ([`project_org`]): `github.com/acme/axle` named `axle` is `acme › axle`, a
+    /// local project `local/mbp/notes` is `mbp › notes`. The name is the (editable) display
+    /// name. A key with no org gives the name alone.
+    pub fn label(&self) -> String {
+        project_label(&self.key, &self.display_name)
+    }
+}
+
+/// The separator between a project's org and its name in labels.
+pub const ORG_SEPARATOR: &str = " › ";
+
+/// The org part of a project key: the owner of a forge key (`github.com/acme/axle` and
+/// `github.com/acme/mono/web` are `acme`), the host of a local key (`local/<host>/<folder>`);
+/// `None` for a key with fewer than three parts.
+pub fn project_org(key: &str) -> Option<&str> {
+    let mut parts = key.split('/');
+    let _forge = parts.next()?;
+    let org = parts.next().filter(|o| !o.is_empty())?;
+    parts.next().filter(|n| !n.is_empty())?;
+    Some(org)
+}
+
+/// `org › name` for a project with `key` and display name `name` (see [`Project::label`]).
+/// A name that already starts with the org (`acme/axle`, the default for a checkout's
+/// project) drops it: `acme › axle`, not `acme › acme/axle`.
+pub fn project_label(key: &str, name: &str) -> String {
+    match project_org(key) {
+        Some(org) => format!("{org}{ORG_SEPARATOR}{}", label_name(org, name)),
+        None => name.to_string(),
+    }
+}
+
+/// `name` without a leading `org/` (any case), as a label shows it after the org.
+pub fn label_name<'a>(org: &str, name: &'a str) -> &'a str {
+    let head = name
+        .get(..org.len())
+        .filter(|h| h.eq_ignore_ascii_case(org));
+    match head.and_then(|_| name.get(org.len()..)?.strip_prefix('/')) {
+        Some(rest) => rest,
+        None => name,
+    }
 }
 
 /// Where a project came from (computed, never stored): a GitHub App installation listed its
@@ -1969,6 +2012,31 @@ pub struct InboxItem {
 mod tests {
     use super::*;
     use time::macros::datetime;
+
+    #[test]
+    fn project_labels_name_the_org() {
+        assert_eq!(project_org("github.com/acme/axle"), Some("acme"));
+        assert_eq!(project_org("github.com/acme/mono/web"), Some("acme"));
+        assert_eq!(project_org("local/mbp/notes"), Some("mbp"));
+        assert_eq!(project_org("github.com/acme"), None);
+        assert_eq!(project_org("solo"), None);
+        assert_eq!(project_label("github.com/acme/axle", "axle"), "acme › axle");
+        assert_eq!(
+            project_label("github.com/other/axle", "axle"),
+            "other › axle"
+        );
+        assert_eq!(project_label("local/mbp/notes", "notes"), "mbp › notes");
+        assert_eq!(project_label("solo", "Solo"), "Solo");
+        assert_eq!(
+            project_label("github.com/acme/platform-infra", "acme/platform-infra"),
+            "acme › platform-infra"
+        );
+        assert_eq!(label_name("acme", "ACME/web"), "web");
+        assert_eq!(label_name("acme", "acmeweb"), "acmeweb");
+        // A multi-byte character where the org would end is never cut.
+        assert_eq!(label_name("a", "éclair"), "éclair");
+        assert_eq!(label_name("ab", "aé/x"), "aé/x");
+    }
 
     #[test]
     fn ack_state_follows_window_and_ack() {

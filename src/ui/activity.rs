@@ -381,6 +381,7 @@ pub async fn activity(
         },
     ];
 
+    let recent = super::views::recent_projects(&state, &shell, labels.projects.values()).await?;
     html(&ActivityPage {
         shell,
         tabs,
@@ -392,7 +393,8 @@ pub async fn activity(
         project_picker: picker_over(
             ProjectPicker::new("activity-project", "project", "Project")
                 .with_all("All projects")
-                .hidden_label(),
+                .hidden_label()
+                .recent(recent),
             &project_options(&labels, project_id),
         ),
         messages,

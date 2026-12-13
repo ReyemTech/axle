@@ -622,7 +622,7 @@ async fn adopt_a_git_remote_from_the_projects_page() {
     let text = page.text();
     let title = Selector::parse(&format!("#project-{id} .row-title")).unwrap();
     let title: String = page.html().select(&title).next().unwrap().text().collect();
-    assert_eq!(title.trim(), "axl-saas");
+    assert_eq!(title.trim(), "mac › axl-saas");
     assert_eq!(
         select_texts(&page, &format!("#project-{id} .row-local")),
         ["local to mac"]
@@ -681,7 +681,7 @@ async fn adopt_a_git_remote_from_the_projects_page() {
     // The board now shows the task under the git project.
     let board = app.get("/ui/board", Some(&cookie)).await.text();
     assert!(board.contains("sketch the pricing page"), "{board}");
-    assert!(board.contains("acme/axle-saas"), "{board}");
+    assert!(board.contains("acme › axle-saas"), "{board}");
     assert!(!board.contains("local to mac · axl-saas"), "{board}");
     let page = app.get("/ui/projects", Some(&cookie)).await.text();
     assert!(!page.contains("Move tasks and history"), "{page}");
@@ -762,7 +762,7 @@ async fn a_local_project_from_a_clone_merges_into_the_existing_git_project() {
     assert!(!page.contains("iac-axl-fdf480ae-v2"), "{page}");
     let board = app.get("/ui/board", Some(&cookie)).await.text();
     assert!(board.contains("rotate the cluster certs"), "{board}");
-    assert!(board.contains("reyemtech/iac"), "{board}");
+    assert!(board.contains("reyemtech › iac"), "{board}");
 }
 
 #[tokio::test]

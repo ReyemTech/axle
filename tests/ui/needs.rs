@@ -1588,7 +1588,7 @@ async fn compact_rows_carry_the_primary_action() {
     );
     assert_eq!(
         select_texts(&board, &row("plan", ".project")),
-        ["acme/web-app"]
+        ["acme › web-app"]
     );
     assert_eq!(select_texts(&board, ".need-row .need-wait").len(), 5);
 

@@ -1647,6 +1647,39 @@ pub(super) fn project_options(
     projects
 }
 
+/// The five most active listed projects among `projects` (the top bar's `project_activity`
+/// ranking), most active first: a project picker's Recent group. It reads the ranking the
+/// page's top bar already loaded (`shell`), else the shared counts while they are current,
+/// and only else (a boosted navigation with no current counts) the one ranking query.
+pub(super) async fn recent_projects<'p>(
+    state: &AppState,
+    shell: &Shell,
+    projects: impl IntoIterator<Item = &'p Project>,
+) -> UiResult<Vec<ProjectId>> {
+    let ids = |pulse: &Pulse| pulse.quick_projects.iter().map(|p| p.id).collect();
+    if let Some(pulse) = &shell.pulse {
+        return Ok(ids(pulse));
+    }
+    if let Some(snap) = state.ui.pulse.fresh(state) {
+        return Ok(ids(&snap.pulse));
+    }
+    let activity = state.store.project_activity().await?;
+    let mut listed: Vec<ScopeProject> = projects
+        .into_iter()
+        .map(|p| ScopeProject {
+            id: p.id,
+            key: p.key.clone(),
+            name: p.display_name.clone(),
+            listed: p.listed(),
+        })
+        .collect();
+    listed.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
+    Ok(quick_scope_projects(&listed, &activity)
+        .iter()
+        .map(|p| p.id)
+        .collect())
+}
+
 /// The shared [`ProjectPicker`] with one option per project in `options`.
 pub(super) fn picker_over(picker: ProjectPicker, options: &[ProjectOption]) -> ProjectPicker {
     options.iter().fold(picker, |p, o| {
@@ -2387,11 +2420,6 @@ pub async fn board(
         let sep = if base.contains('?') { '&' } else { '?' };
         format!("{base}{sep}set={set}")
     };
-    let projects = project_options(&labels, filter_id);
-    let new_task_picker = picker_over(
-        ProjectPicker::new("new-project", "project", "Lead project").required(),
-        &projects,
-    );
     // A boosted navigation shows the page without waiting for Needs you: the strip loads
     // itself next (and the top bar it would count for is kept).
     // A full page takes the top bar and the strip from the shared counts.
@@ -2404,6 +2432,14 @@ pub async fn board(
             Some(snap.strip.clone()),
         )
     };
+    let projects = project_options(&labels, filter_id);
+    let recent = recent_projects(&state, &shell, labels.projects.values()).await?;
+    let new_task_picker = picker_over(
+        ProjectPicker::new("new-project", "project", "Lead project")
+            .required()
+            .recent(recent),
+        &projects,
+    );
     html(&BoardPage {
         shell,
         projects,

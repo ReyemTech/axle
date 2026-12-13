@@ -1,23 +1,5 @@
 {% import "components/ui.html" as ui %}
 <div class="scope-navigation" role="group" aria-label="Project scope" data-component="project-scope" hx-get="/ui/scope/controls" hx-trigger="sse:scope delay:300ms" hx-swap="outerHTML">
-  <div class="scope-switches" role="group" aria-label="Quick project scope">
-    <form method="post" action="/ui/scope" hx-boost="false">
-      {% call ui::csrf(token) %}{% endcall %}
-      <button type="submit" name="project" value="" aria-pressed="{% if all_current %}true{% else %}false{% endif %}"{% if all_current %} data-current{% endif %}>All</button>
-    </form>
-    {% for choice in quick %}
-    <form method="post" action="/ui/scope" hx-boost="false">
-      {% call ui::csrf(token) %}{% endcall %}
-      <button type="submit" name="project" value="{{ choice.id }}" aria-pressed="{% if self.is_current(choice.id) %}true{% else %}false{% endif %}"{% if self.is_current(choice.id) %} data-current{% endif %} title="{{ choice.name }}">{{ choice.name }}</button>
-    </form>
-    {% endfor %}
-    {% if let Some(choice) = outside %}
-    <form method="post" action="/ui/scope" hx-boost="false">
-      {% call ui::csrf(token) %}{% endcall %}
-      <button type="submit" name="project" value="{{ choice.id }}" aria-pressed="true" data-current title="Current project">{{ choice.name }}</button>
-    </form>
-    {% endif %}
-  </div>
   <form class="scope-full" method="post" action="/ui/scope" hx-boost="false">
     {% call ui::csrf(token) %}{% endcall %}
     {{ picker }}
