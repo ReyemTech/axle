@@ -1,0 +1,31 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-watch 1  "axl-watch " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-watch \- Wait for this session\*(Aqs next wake and print it: the receiver an agent (or an asyncRewake hook) runs in harnesses Axle cannot wake from outside
+.SH SYNOPSIS
+\fBaxl watch\fR [\fB\-\-once\fR] [\fB\-\-rewake\fR] [\fB\-\-session\-from\-hook\fR] [\fB\-\-session\fR \fIID\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Wait for this session\*(Aqs next wake and print it: the receiver an agent (or an asyncRewake hook) runs in harnesses Axle cannot wake from outside
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-once\fR
+Print the first wake on stdout and exit 0 (a one\-shot background task)
+.TP
+\fB\-\-rewake\fR
+Run as an asyncRewake hook: take over from an older waiter, print the first wake on stderr and exit 2
+.TP
+\fB\-\-session\-from\-hook\fR
+Find the session as a hook does: read the hook payload on stdin and use the session file of the nearest ancestor process
+.TP
+\fB\-\-session\fR \fI<ID>\fR
+The Axle session to watch (the command the hook prints has it filled in)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

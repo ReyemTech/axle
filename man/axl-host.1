@@ -1,0 +1,26 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-host 1  "axl-host " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-host \- This machine\*(Aqs name: the host part of every agent label
+.SH SYNOPSIS
+\fBaxl host\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+This machine\*(Aqs name: the host part of every agent label
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-host\-show\fR(1)
+Print this machine's name and where it comes from
+.TP
+\fBaxl\-host\-rename\fR(1)
+Rename this machine: its agents move to the new name with their history (the owner approves in the browser, or set AXL_ADMIN_SECRET); restart the harnesses afterwards

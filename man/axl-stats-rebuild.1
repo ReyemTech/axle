@@ -1,0 +1,25 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-stats-rebuild 1  "axl-stats-rebuild " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-stats\-rebuild \- Recompute a rollup from the raw rows: every hour that received rows since \-\-since, or all of it. Safe while the server runs (writers wait for it)
+.SH SYNOPSIS
+\fBaxl stats rebuild\fR [\fB\-\-domain\fR \fIDOMAIN\fR] [\fB\-\-since\fR \fISINCE\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Recompute a rollup from the raw rows: every hour that received rows since \-\-since, or all of it. Safe while the server runs (writers wait for it)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-domain\fR \fI<DOMAIN>\fR
+The rollup to rebuild (default: every one). Known: usage, task_flow, ci_episodes
+.TP
+\fB\-\-since\fR \fI<SINCE>\fR
+Only the hours holding rows received at or after this time: YYYY\-MM\-DD (UTC) or RFC 3339
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

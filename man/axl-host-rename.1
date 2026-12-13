@@ -1,0 +1,28 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-host-rename 1  "axl-host-rename " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-host\-rename \- Rename this machine: its agents move to the new name with their history (the owner approves in the browser, or set AXL_ADMIN_SECRET); restart the harnesses afterwards
+.SH SYNOPSIS
+\fBaxl host rename\fR \fINAME\fR [\fB\-\-no\-browser\fR] [\fB\-\-reclaim\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Rename this machine: its agents move to the new name with their history (the owner approves in the browser, or set AXL_ADMIN_SECRET); restart the harnesses afterwards
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-no\-browser\fR
+Print the owner\-approval URL instead of opening a browser
+.TP
+\fB\-\-reclaim\fR
+Take the name back from a machine that was renamed away from it: its old agents stop answering to the name (their history stays). Refused while another machine still uses the name
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fINAME\fR>
+The new name: letters, digits and . _ : @ \- (at most 64)

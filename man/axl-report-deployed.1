@@ -1,0 +1,34 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-report-deployed 1  "axl-report-deployed " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-report\-deployed \- A version (or merge SHA) was deployed: `axl report deployed production v1.4.2`
+.SH SYNOPSIS
+\fBaxl report deployed\fR \fIENVIRONMENT\fR [\fB\-\-url\fR \fIURL\fR] [\fB\-\-project\fR \fIPROJECT\fR] [\fB\-\-soft\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+A version (or merge SHA) was deployed: `axl report deployed production v1.4.2`
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-url\fR \fI<URL>\fR
+The deploy run or page (https)
+.TP
+\fB\-\-project\fR \fI<PROJECT>\fR
+The project key (default: AXL_PROJECT, .axl, or the git origin)
+.TP
+\fB\-\-soft\fR
+Exit 0 on any Axle error, with one stderr line (for scripts)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIENVIRONMENT\fR>
+The environment (A\-Z a\-z 0\-9 . _ \-, at most 64)
+.TP
+<\fIVERSION\fR>
+A released version, or a merge commit SHA (7 to 40 hex)

@@ -1,0 +1,28 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-github-repos-sync 1  "axl-github-repos-sync " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-github\-repos\-sync \- List every bound installation\*(Aqs repositories and record them as projects: new repositories become projects, an agent\*(Aqs project of the same repository is linked, and repositories no longer listed are marked no longer visible (never deleted)
+.SH SYNOPSIS
+\fBaxl github repos sync\fR [\fB\-\-installation\fR \fIID\fR] [\fB\-\-json\fR] [\fB\-\-no\-browser\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+List every bound installation\*(Aqs repositories and record them as projects: new repositories become projects, an agent\*(Aqs project of the same repository is linked, and repositories no longer listed are marked no longer visible (never deleted)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-installation\fR \fI<ID>\fR
+Only this installation (its id)
+.TP
+\fB\-\-json\fR
+Print the server\*(Aqs JSON answer
+.TP
+\fB\-\-no\-browser\fR
+Print the approval page instead of opening a browser
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

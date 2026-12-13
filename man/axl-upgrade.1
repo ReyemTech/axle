@@ -1,0 +1,25 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-upgrade 1  "axl-upgrade " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-upgrade \- Upgrade axl the way it was installed (Homebrew, the shell installer, cargo); asks before running anything
+.SH SYNOPSIS
+\fBaxl upgrade\fR [\fB\-\-yes\fR] [\fB\-\-no\-install\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Upgrade axl the way it was installed (Homebrew, the shell installer, cargo); asks before running anything
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-yes\fR
+Run the upgrade command without asking
+.TP
+\fB\-\-no\-install\fR
+Do not run `axl install \-\-refresh` with the new axl afterwards (also AXL_NO_INSTALL=1)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

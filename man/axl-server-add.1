@@ -1,0 +1,25 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-server-add 1  "axl-server-add " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-server\-add \- Add a named server (connect it with `axl \-\-server <name> login`)
+.SH SYNOPSIS
+\fBaxl server add\fR \fINAME\fR \fIURL\fR
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Add a named server (connect it with `axl \-\-server <name> login`)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fINAME\fR>
+Letters, digits and . _ \- (its token is ~/.axl/tokens/<name>)
+.TP
+<\fIURL\fR>
+The server URL, http:// or https://

@@ -1,0 +1,22 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-codex 1  "axl-codex " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-codex \- Start Codex so Axle can wake it when the managed app\-server daemon is not available: runs `codex app\-server \-\-listen ws://127.0.0.1:<port>` and `codex \-\-remote <url> [args…]`. Only \-c/\-\-config flags also go to the app\-server. Refused under Conductor and T3 Code
+.SH SYNOPSIS
+\fBaxl codex\fR [\fIARGS\fR...]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Start Codex so Axle can wake it when the managed app\-server daemon is not available: runs `codex app\-server \-\-listen ws://127.0.0.1:<port>` and `codex \-\-remote <url> [args…]`. Only \-c/\-\-config flags also go to the app\-server. Refused under Conductor and T3 Code
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+[\fIARGS\fR]
+Arguments for the Codex TUI

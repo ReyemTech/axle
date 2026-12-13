@@ -133,7 +133,9 @@ file):
   checkout of this release's `scripts/release/` into `.axle-release`) and the
   `sh .axle-release/scripts/release/brew-post-install.sh "Formula/${filename}"` line before
   `brew style`: it adds `post_install` (`axl install --refresh`, rescued so a failure never
-  fails `brew install`) and `caveats` to the formula, which dist 0.34 cannot. The script is
+  fails `brew install`) and `caveats` to the formula, which dist 0.34 cannot, and makes its
+  `install` step run `man1.install Dir["man/*.1"]`, so `man axl` works after `brew install`.
+  The script is
   idempotent and leaves a formula that already defines either alone; `tests/brew_formula.rs`
   runs it on `tests/fixtures/homebrew/axle.rb` (and `ruby -c` when Ruby is installed).
 - the `# vX.Y.Z` comment after each pinned `uses:` SHA (dist writes the bare SHA from
@@ -185,6 +187,19 @@ Ubuntu 22.04 runners (glibc 2.35, see above).
   `[dist.github-custom-runners]`. dist then picks `macos-15` and `macos-15-intel` again;
   check with `dist plan --output-format=json | jq -c '.ci.github.artifacts_matrix.include[] | {targets, runner}'`.
   Also drop the self-hosted note in [security.md](security.md#verifying-a-release).
+
+## Man pages
+
+`axl man --out <dir>` (a hidden command) writes `axl.1`, whose COMMANDS section uses the same
+groups as `axl --help` (`axle::cli::help::SECTIONS`), and one page per visible command and
+nested command (`axl-github-repos-sync.1`). The pages carry no version, and the copies in
+`man/` are committed: `tests/cli_man.rs` fails when they differ from what the binary writes, so
+a change to a command's help text comes with `cargo run -- man --out man` (delete the page of a
+removed command too). `include = ["man/"]` in `dist-workspace.toml` puts the folder in every
+release archive (`dist plan` lists it under `[misc]`), the shell installer leaves it in the
+archive, and the Homebrew formula installs it with `man1.install` (see the
+`brew-post-install.sh` edit above). No release step generates them, so a release never builds
+the binary twice.
 
 ## CI
 

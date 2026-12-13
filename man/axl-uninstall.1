@@ -1,0 +1,75 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-uninstall 1  "axl-uninstall " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-uninstall \- Undo `axl install`: remove what it added to each harness (optionally also the local service and this machine\*(Aqs token)
+.SH SYNOPSIS
+\fBaxl uninstall\fR [\fB\-\-harness\fR \fINAME\fR] [\fB\-\-service\fR] [\fB\-\-purge\fR] [\fB\-\-revoke\fR] [\fB\-\-git\-guard\fR] [\fB\-\-statusline\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Undo `axl install`: remove what it added to each harness (optionally also the local service and this machine\*(Aqs token)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-harness\fR \fI<NAME>\fR
+Only undo this harness (repeatable)
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+claude\-code
+.IP \(bu 2
+codex
+.IP \(bu 2
+copilot
+.IP \(bu 2
+opencode
+.IP \(bu 2
+qwen
+.IP \(bu 2
+goose
+.IP \(bu 2
+deepseek
+.IP \(bu 2
+gemini
+.IP \(bu 2
+cursor
+.IP \(bu 2
+grok
+.IP \(bu 2
+kiro
+.IP \(bu 2
+devin
+.IP \(bu 2
+openclaw
+.IP \(bu 2
+openhands
+.IP \(bu 2
+antigravity
+.IP \(bu 2
+hermes
+.RE
+.TP
+\fB\-\-service\fR
+Also stop and remove the local background service (the database is kept)
+.TP
+\fB\-\-purge\fR
+With \-\-service: also delete the local database
+.TP
+\fB\-\-revoke\fR
+Revoke this machine\*(Aqs token on the server and forget it
+.TP
+\fB\-\-git\-guard\fR
+Only remove the git pre\-commit guards `axl install \-\-git\-guard` installed (a full uninstall removes them too)
+.TP
+\fB\-\-statusline\fR
+Only put back the Claude Code statusline `axl install \-\-statusline` wrapped (a full uninstall puts it back too)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

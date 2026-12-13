@@ -1,0 +1,23 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-stats 1  "axl-stats " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-stats \- The stats rollups behind the usage and metrics pages (needs DATABASE_URL)
+.SH SYNOPSIS
+\fBaxl stats\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+The stats rollups behind the usage and metrics pages (needs DATABASE_URL)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-stats\-rebuild\fR(1)
+Recompute a rollup from the raw rows: every hour that received rows since \-\-since, or all of it. Safe while the server runs (writers wait for it)

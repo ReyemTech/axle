@@ -1,0 +1,96 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-install 1  "axl-install " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-install \- Set up this machine: connect to a server (or run one locally), then configure every detected harness (Claude Code, Codex, OpenCode)
+.SH SYNOPSIS
+\fBaxl install\fR [\fB\-\-server\fR \fIURL\fR] [\fB\-\-code\fR \fICODE\fR] [\fB\-\-harness\fR \fINAME\fR] [\fB\-\-local\fR] [\fB\-\-dry\-run\fR] [\fB\-\-yes\fR] [\fB\-\-force\fR] [\fB\-\-port\fR \fIPORT\fR] [\fB\-\-host\fR \fINAME\fR] [\fB\-\-git\-guard\fR] [\fB\-\-statusline\fR] [\fB\-\-codex\-remote\-control\fR] [\fB\-\-refresh\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Set up this machine: connect to a server (or run one locally), then configure every detected harness (Claude Code, Codex, OpenCode)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-server\fR \fI<URL>\fR
+Connect to this server, logging in first if this machine has no token for it
+.TP
+\fB\-\-code\fR \fI<CODE>\fR
+One\-time code from the web UI (XXXXX\-XXXXX), used with \-\-server
+.TP
+\fB\-\-harness\fR \fI<NAME>\fR
+Only configure this harness (repeatable)
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+claude\-code
+.IP \(bu 2
+codex
+.IP \(bu 2
+copilot
+.IP \(bu 2
+opencode
+.IP \(bu 2
+qwen
+.IP \(bu 2
+goose
+.IP \(bu 2
+deepseek
+.IP \(bu 2
+gemini
+.IP \(bu 2
+cursor
+.IP \(bu 2
+grok
+.IP \(bu 2
+kiro
+.IP \(bu 2
+devin
+.IP \(bu 2
+openclaw
+.IP \(bu 2
+openhands
+.IP \(bu 2
+antigravity
+.IP \(bu 2
+hermes
+.RE
+.TP
+\fB\-\-local\fR
+Run the server on this machine as a background service
+.TP
+\fB\-\-dry\-run\fR
+Print the planned changes as a diff and write nothing
+.TP
+\fB\-\-yes\fR
+Ask nothing: without a configured server or \-\-server, use local mode
+.TP
+\fB\-\-force\fR
+Switch to \-\-server even if this machine is connected to another server
+.TP
+\fB\-\-port\fR \fI<PORT>\fR
+Port for the local service (implies \-\-local)
+.TP
+\fB\-\-host\fR \fI<NAME>\fR
+Name this machine (the host part of its agents\*(Aq labels) instead of asking
+.TP
+\fB\-\-git\-guard\fR
+Only install the git pre\-commit guard in the current repository (it warns when staged files are reserved by other live work; it never blocks a commit)
+.TP
+\fB\-\-statusline\fR
+Only set up the Claude Code statusline reader (opt\-in): Claude Code\*(Aqs statusline runs through `axl statusline`, which prints your own line unchanged and passes the 5\-hour and weekly limits to Axle for autonomy
+.TP
+\fB\-\-codex\-remote\-control\fR
+Turn on remote control for Codex\*(Aqs app\-server daemon without asking (`codex app\-server daemon enable\-remote\-control`), so Axle can wake idle Codex sessions. `axl uninstall` turns it off again
+.TP
+\fB\-\-refresh\fR
+Only re\-apply this axl\*(Aqs config to the harnesses `axl install` already set up (as recorded in ~/.axl/install\-manifest.json). Never logs in, never starts a local server, never asks; does nothing when nothing is installed. `axl upgrade` runs it
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

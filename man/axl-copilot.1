@@ -1,0 +1,22 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-copilot 1  "axl-copilot " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-copilot \- Start the GitHub Copilot CLI so Axle can wake it: runs `copilot \-\-ui\-server \-\-port <free> [args…]` and exports AXL_COPILOT_SERVER (Copilot 1.0.100+; older versions start plain, with hooks only). The server is unauthenticated loopback while it runs
+.SH SYNOPSIS
+\fBaxl copilot\fR [\fIARGS\fR...]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Start the GitHub Copilot CLI so Axle can wake it: runs `copilot \-\-ui\-server \-\-port <free> [args…]` and exports AXL_COPILOT_SERVER (Copilot 1.0.100+; older versions start plain, with hooks only). The server is unauthenticated loopback while it runs
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+[\fIARGS\fR]
+Arguments for the Copilot CLI

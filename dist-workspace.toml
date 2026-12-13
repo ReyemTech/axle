@@ -22,6 +22,9 @@ cargo-dist-version = "0.34.0"
 cargo-dist-url-override = "--retry 5 --retry-all-errors https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0"
 ci = "github"
 installers = ["shell", "homebrew"]
+# The man pages (`axl man --out man`, committed and kept current by tests/cli_man.rs) go in
+# every archive; scripts/release/brew-post-install.sh makes the formula `man1.install` them.
+include = ["man/"]
 # The shell installer's last line. dist has no post-install hook and patching its generated
 # script would break the published checksum, so the installer only says what to do; the next
 # harness session start refreshes the configs anyway (the hook's `installed_by` check). It

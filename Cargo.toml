@@ -40,7 +40,7 @@ path = "src/main.rs"
 [dependencies]
 async-trait = "0.1.92"
 axum = "0.8.9"
-clap = { version = "4.6.10", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive", "string"] }
 futures-util = "0.3.34"
 getrandom = "0.4.3"
 libc = "0.2.191"
@@ -80,6 +80,7 @@ comfy-table = { version = "8.0.1", default-features = false }
 anstream = "1.0.0"
 anstyle = "1.0.14"
 cliclack = "0.5"
+clap_mangen = "0.2"
 
 [features]
 pg-tests = []

@@ -1,0 +1,25 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-project-pin 1  "axl-project-pin " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-project\-pin \- Pin this folder to a project key: writes `.axl` in the git top level (else here)
+.SH SYNOPSIS
+\fBaxl project pin\fR [\fIKEY\fR] [\fB\-\-show\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Pin this folder to a project key: writes `.axl` in the git top level (else here)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-show\fR
+Print the key a session started here would use, and where it comes from
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+[\fIKEY\fR]
+The project key, e.g. github.com/acme/web\-app

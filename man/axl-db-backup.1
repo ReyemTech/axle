@@ -1,0 +1,25 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-db-backup 1  "axl-db-backup " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-db\-backup \- Write a consistent copy of the SQLite database to PATH: from DATABASE_URL when it is set, else downloaded from the current server as the owner (AXL_ADMIN_SECRET, or an approval in the browser). Never overwrites PATH
+.SH SYNOPSIS
+\fBaxl db backup\fR \fIPATH\fR [\fB\-\-no\-browser\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Write a consistent copy of the SQLite database to PATH: from DATABASE_URL when it is set, else downloaded from the current server as the owner (AXL_ADMIN_SECRET, or an approval in the browser). Never overwrites PATH
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-no\-browser\fR
+Print the owner\-approval URL instead of opening a browser
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPATH\fR>
+Where to write the backup (must not exist)

@@ -1,0 +1,40 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-github-app-create 1  "axl-github-app-create " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-github\-app\-create \- Register a GitHub App from Axle\*(Aqs manifest: opens GitHub with the permissions, events and webhook URL filled in, stores the App\*(Aqs secrets on the server (or prints them), then opens the App\*(Aqs Install page
+.SH SYNOPSIS
+\fBaxl github app create\fR [\fB\-\-org\fR \fIORG\fR] [\fB\-\-name\fR \fINAME\fR] [\fB\-\-webhook\-url\fR \fIURL\fR] [\fB\-\-workflows\fR] [\fB\-\-print\fR] [\fB\-\-no\-browser\fR] [\fB\-\-new\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Register a GitHub App from Axle\*(Aqs manifest: opens GitHub with the permissions, events and webhook URL filled in, stores the App\*(Aqs secrets on the server (or prints them), then opens the App\*(Aqs Install page
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-org\fR \fI<ORG>\fR
+Create the App under this organization instead of your user
+.TP
+\fB\-\-name\fR \fI<NAME>\fR
+The App\*(Aqs name (unique on GitHub; default "Axle <org>" or "Axle bot")
+.TP
+\fB\-\-webhook\-url\fR \fI<URL>\fR
+Where GitHub delivers webhooks (default: AXL_PUBLIC_URL, else this server\*(Aqs URL, plus /v1/forge/github/webhook)
+.TP
+\fB\-\-workflows\fR
+Also ask for Workflows: write (PRs that change workflow files)
+.TP
+\fB\-\-print\fR
+Print the App ID, private key and webhook secret as env lines instead of storing them on the server
+.TP
+\fB\-\-no\-browser\fR
+Print the URLs instead of opening a browser
+.TP
+\fB\-\-new\fR
+Create another App even though the server already has one (without it, create checks the existing App with `axl github app sync`)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

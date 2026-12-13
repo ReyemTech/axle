@@ -1,0 +1,29 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-scope 1  "axl-scope " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-scope \- The scopes the server grants this machine\*(Aqs token: list, choose, bind a repository
+.SH SYNOPSIS
+\fBaxl scope\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+The scopes the server grants this machine\*(Aqs token: list, choose, bind a repository
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-scope\-list\fR(1)
+List the scopes the server grants this machine's token; `*` marks the one in use
+.TP
+\fBaxl\-scope\-use\fR(1)
+Name this scope in the server's requests from now on
+.TP
+\fBaxl\-scope\-bind\fR(1)
+Bind the current repository to the server and this scope (in ~/.axl/projects.toml), so its sessions use them whatever the current server is

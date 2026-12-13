@@ -1,0 +1,25 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-serve 1  "axl-serve " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-serve \- Run the coordination server (needs DATABASE_URL; see AXL_UI_AUTH for UI sign\-in)
+.SH SYNOPSIS
+\fBaxl serve\fR [\fB\-\-bind\fR \fIBIND\fR] [\fB\-\-trusted\-header\fR \fINAME\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Run the coordination server (needs DATABASE_URL; see AXL_UI_AUTH for UI sign\-in)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-bind\fR \fI<BIND>\fR
+Address to listen on; overrides AXL_BIND (default 127.0.0.1:7420)
+.TP
+\fB\-\-trusted\-header\fR \fI<NAME>\fR
+Sign UI requests in by this header (set by an auth proxy such as oauth2\-proxy) instead of the admin secret; overrides AXL_TRUSTED_HEADER. Only safe when the proxy strips the header from client requests
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

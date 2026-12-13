@@ -1,0 +1,23 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-github-repos 1  "axl-github-repos " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-github\-repos \- The repositories of the GitHub App\*(Aqs installations, as projects
+.SH SYNOPSIS
+\fBaxl github repos\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+The repositories of the GitHub App\*(Aqs installations, as projects
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-github\-repos\-sync\fR(1)
+List every bound installation's repositories and record them as projects: new repositories become projects, an agent's project of the same repository is linked, and repositories no longer listed are marked no longer visible (never deleted)

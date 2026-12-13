@@ -1,0 +1,123 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl 1  "axl 0.2.1" 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl \- MCP coordination server
+.SH SYNOPSIS
+\fBaxl\fR [\fB\-\-server\fR \fINAME\fR] [\fB\-\-scope\fR \fINAME\fR] <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+MCP coordination server
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-server\fR \fI<NAME>\fR
+Use this configured server for this one command (see `axl server list`); goes before the command, e.g. `axl \-\-server home status`
+.TP
+\fB\-\-scope\fR \fI<NAME>\fR
+Name this scope in this one command\*(Aqs requests (see `axl scope list`)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print version
+.SH COMMANDS
+.SS "Get started"
+.TP
+\fBaxl\-install\fR(1)
+Set up this machine: connect to a server (or run one locally), then configure every detected harness (Claude Code, Codex, OpenCode)
+.TP
+\fBaxl\-login\fR(1)
+Connect this machine to an Axle server: with a one\-time code, or by approving in the browser
+.TP
+\fBaxl\-status\fR(1)
+Show whether this machine is connected: server, token, local service, each harness
+.TP
+\fBaxl\-upgrade\fR(1)
+Upgrade axl the way it was installed (Homebrew, the shell installer, cargo); asks before running anything
+.TP
+\fBaxl\-uninstall\fR(1)
+Undo `axl install`: remove what it added to each harness (optionally also the local service and this machine's token)
+.TP
+\fBaxl\-logout\fR(1)
+Forget this machine's token (optionally revoking it on the server)
+.SS "Projects & work"
+.TP
+\fBaxl\-project\fR(1)
+Manage this folder's project
+.TP
+\fBaxl\-scope\fR(1)
+The scopes the server grants this machine's token: list, choose, bind a repository
+.TP
+\fBaxl\-report\fR(1)
+Tell Axle a version was released or deployed, so the tasks it ships move to Released or Deployed (signed webhook with AXL_DELIVERY_URL and AXL_DELIVERY_SECRET, else this machine's agent token)
+.TP
+\fBaxl\-usage\fR(1)
+Token usage maintenance (needs DATABASE_URL)
+.TP
+\fBaxl\-move\fR(1)
+Move all Axle data to another server: this machine's local server to a server URL, a server URL to this machine's local service, or server to server. The source is kept
+.SS "GitHub & delivery"
+.TP
+\fBaxl\-github\fR(1)
+Connect the server to GitHub as the owner: create a GitHub App, store a token, see which credential serves each repository
+.TP
+\fBaxl\-token\fR(1)
+Manage agent bearer tokens (needs DATABASE_URL)
+.TP
+\fBaxl\-stats\fR(1)
+The stats rollups behind the usage and metrics pages (needs DATABASE_URL)
+.SS "Run a server"
+.TP
+\fBaxl\-serve\fR(1)
+Run the coordination server (needs DATABASE_URL; see AXL_UI_AUTH for UI sign\-in)
+.TP
+\fBaxl\-service\fR(1)
+Run the server in the background: a launchd agent (macOS) or systemd user unit (Linux)
+.TP
+\fBaxl\-server\fR(1)
+The servers this machine can talk to: list, add, switch
+.TP
+\fBaxl\-host\fR(1)
+This machine's name: the host part of every agent label
+.TP
+\fBaxl\-migrate\fR(1)
+Run database migrations (needs DATABASE_URL)
+.TP
+\fBaxl\-db\fR(1)
+The database: back it up
+.SS "Agent plumbing (used by harnesses)"
+.TP
+\fBaxl\-bridge\fR(1)
+Stdio MCP bridge a harness spawns per session (reads AXL_TOKEN or ~/.axl/token, AXL_SERVER_URL, AXL_PROJECT)
+.TP
+\fBaxl\-hook\fR(1)
+Claude Code, Codex, Copilot CLI, Gemini CLI, Cursor, Grok Build, Kiro CLI, Devin CLI, Antigravity or OpenHands hook: reads hook JSON on stdin and prints hook JSON on stdout. Always exits 0 (fail\-open); problems are one line on stderr. Codex, Copilot, Gemini, Cursor, Grok, Kiro, Devin, Antigravity and OpenHands commands add their matching `\-\-harness` value. `rewake` exits 2 when it wakes an idle Claude Agent SDK session
+.TP
+\fBaxl\-watch\fR(1)
+Wait for this session's next wake and print it: the receiver an agent (or an asyncRewake hook) runs in harnesses Axle cannot wake from outside
+.TP
+\fBaxl\-guard\fR(1)
+The git pre\-commit guard `axl install \-\-git\-guard` installs: warns when staged files are reserved by other live work in the project. Always exits 0 (never blocks a commit)
+.TP
+\fBaxl statusline\fR
+What Claude Code's statusline runs after `axl install \-\-statusline`: prints your own statusline unchanged and passes the rate\-limit windows and the context in use to Axle. `axl statusline \-\- <command>` runs <command> as your line instead of the one the install manifest recorded
+.TP
+\fBaxl\-codex\fR(1)
+Start Codex so Axle can wake it when the managed app\-server daemon is not available: runs `codex app\-server \-\-listen ws://127.0.0.1:<port>` and `codex \-\-remote <url> [args…]`. Only \-c/\-\-config flags also go to the app\-server. Refused under Conductor and T3 Code
+.TP
+\fBaxl\-copilot\fR(1)
+Start the GitHub Copilot CLI so Axle can wake it: runs `copilot \-\-ui\-server \-\-port <free> [args…]` and exports AXL_COPILOT_SERVER (Copilot 1.0.100+; older versions start plain, with hooks only). The server is unauthenticated loopback while it runs
+.TP
+\fBaxl\-opencode\fR(1)
+Start OpenCode in an Axle\-managed session so Axle can wake the chat (requires OpenCode 2.0.0+)
+.TP
+\fBaxl\-gemini\fR(1)
+Start Gemini CLI with an initial Axle session setup prompt
+.SH "SEE ALSO"
+Each command has its own page, e.g. \fBaxl\-install\fR(1); \fBaxl help\fR \fIcommand\fR shows the same text.

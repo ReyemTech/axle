@@ -1,0 +1,40 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-move 1  "axl-move " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-move \- Move all Axle data to another server: this machine\*(Aqs local server to a server URL, a server URL to this machine\*(Aqs local service, or server to server. The source is kept
+.SH SYNOPSIS
+\fBaxl move\fR [\fB\-\-from\fR \fIlocal|URL\fR] [\fB\-\-to\fR \fIURL|local\fR] [\fB\-\-yes\fR] [\fB\-\-stop\-source\fR] [\fB\-\-no\-browser\fR] [\fB\-\-merge\fR] [\fB\-\-dry\-run\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Move all Axle data to another server: this machine\*(Aqs local server to a server URL, a server URL to this machine\*(Aqs local service, or server to server. The source is kept
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-from\fR \fI<local|URL>\fR
+Where the data is now: `local` (this machine\*(Aqs local server) or a server URL
+.TP
+\fB\-\-to\fR \fI<URL|local>\fR
+Where it goes: a server URL, or `local` (this machine\*(Aqs local service)
+.TP
+\fB\-\-yes\fR
+Ask nothing: move, then point this machine at the target
+.TP
+\fB\-\-stop\-source\fR
+With \-\-from local: stop the local service after the move (its database is kept)
+.TP
+\fB\-\-no\-browser\fR
+Print the owner\-approval URL instead of opening a browser
+.TP
+\fB\-\-merge\fR
+Merge into a target that already holds data: rows that are the same on both sides (a project\*(Aqs key, a token, an agent) are matched, the rest is added
+.TP
+\fB\-\-dry\-run\fR
+With \-\-merge: show what the merge would do, and write nothing
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

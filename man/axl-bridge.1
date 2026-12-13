@@ -1,0 +1,22 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-bridge 1  "axl-bridge " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-bridge \- Stdio MCP bridge a harness spawns per session (reads AXL_TOKEN or ~/.axl/token, AXL_SERVER_URL, AXL_PROJECT)
+.SH SYNOPSIS
+\fBaxl bridge\fR \fB\-\-harness\fR \fIHARNESS\fR
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Stdio MCP bridge a harness spawns per session (reads AXL_TOKEN or ~/.axl/token, AXL_SERVER_URL, AXL_PROJECT)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-harness\fR \fI<HARNESS>\fR
+The harness this session runs in, e.g. claude\-code, codex, copilot, opencode, gemini, cursor, grok, kiro, devin, antigravity, qwen, goose, deepseek, openclaw
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

@@ -1,0 +1,28 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-github-app-sync 1  "axl-github-app-sync " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-github\-app\-sync \- Bring the server\*(Aqs GitHub App in line with Axle\*(Aqs manifest: pushes webhook URL and secret drift, then opens the App\*(Aqs Permissions & events page and each installation\*(Aqs page to accept, for what GitHub\*(Aqs API cannot change. Exits 3 while out of sync
+.SH SYNOPSIS
+\fBaxl github app sync\fR [\fB\-\-check\fR] [\fB\-\-webhook\-url\fR \fIURL\fR] [\fB\-\-no\-browser\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Bring the server\*(Aqs GitHub App in line with Axle\*(Aqs manifest: pushes webhook URL and secret drift, then opens the App\*(Aqs Permissions & events page and each installation\*(Aqs page to accept, for what GitHub\*(Aqs API cannot change. Exits 3 while out of sync
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-check\fR
+Change nothing and open nothing; exit 0 in sync, 3 on drift
+.TP
+\fB\-\-webhook\-url\fR \fI<URL>\fR
+The webhook URL to keep (default AXL_PUBLIC_URL plus /v1/forge/github/webhook)
+.TP
+\fB\-\-no\-browser\fR
+Print the URLs instead of opening a browser
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

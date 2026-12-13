@@ -10,6 +10,8 @@
 #   brew's sandbox refusing writes under ~/.claude or ~/.codex) never fails `brew install`:
 #   the next harness session start refreshes them anyway (the hook's `installed_by` check).
 # - caveats say what to run on a new machine and to restart harness sessions.
+# - the install step also installs the man pages the archive carries in man/ (`man axl`);
+#   dist would otherwise leave them in pkgshare.
 #
 # Idempotent: a formula that already has the marker is left alone. A formula that already
 # defines post_install or caveats (a future dist) is left alone with a warning, never broken.
@@ -54,7 +56,10 @@ awk -v last="$last" -v marker="$marker" '
     print "  end"
   }
   { print }
+  /^  def install[[:space:]]*$/ {
+    print "    man1.install Dir[\"man/*.1\"]"
+  }
 ' "$formula" >"$tmp"
 mv "$tmp" "$formula"
 trap - EXIT
-echo "brew-post-install: added post_install and caveats to $formula"
+echo "brew-post-install: added post_install, caveats and the man pages to $formula"

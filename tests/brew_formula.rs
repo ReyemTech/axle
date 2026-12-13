@@ -77,9 +77,17 @@ fn adds_post_install_and_caveats_once() {
     assert!(text.contains("run `axl install` to set up a new"), "{text}");
     assert!(text.contains("restart harness sessions."), "{text}");
     // Inside the class: the original body is intact and the file still ends with `end`.
+    // The install step installs the man pages, first thing, once.
+    let man = "  def install\n    man1.install Dir[\"man/*.1\"]\n";
+    assert_eq!(text.matches("man1.install").count(), 1, "{text}");
+    assert!(text.contains(man), "{text}");
     let original = std::fs::read_to_string(FIXTURE).unwrap();
     let body = original.trim_end().strip_suffix("end").unwrap();
-    assert!(text.starts_with(body), "the formula body is unchanged");
+    let unmanned = text.replacen(man, "  def install\n", 1);
+    assert!(
+        unmanned.starts_with(body),
+        "the formula body is otherwise unchanged"
+    );
     assert!(text.trim_end().ends_with("  end\nend"), "{text}");
     if let Some(valid) = ruby_syntax_ok(&f) {
         assert!(valid, "ruby -c failed:\n{text}");

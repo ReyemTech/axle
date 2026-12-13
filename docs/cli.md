@@ -4,6 +4,15 @@
 set up a machine. This page covers the setup commands and the server and token commands. For
 `bridge` and `hook` see the [harness guides](harnesses/claude-code.md).
 
+`axl --help` lists the commands in sections: **Get started** (install, login, status,
+upgrade, uninstall, logout), **Projects & work** (project, scope, report, usage, move),
+**GitHub & delivery** (github, token, stats), **Run a server** (serve, service, server, host,
+migrate, db) and, on one line, the **agent plumbing** harnesses run (bridge, hook, watch,
+guard, statusline, codex, copilot, opencode, gemini). `axl help <command>` and
+`axl <command> --help` show a command's own options. The release archives and the Homebrew
+formula carry man pages: `man axl` for the overview in the same sections, `man axl-install`
+(or `man axl-github-repos-sync`) for one command.
+
 | Command | What it does |
 |---|---|
 | [`axl install`](#axl-install) | Connect this machine and configure every detected harness |

@@ -1,0 +1,42 @@
+MCP coordination server
+
+Usage: axl [OPTIONS] <COMMAND>
+
+Get started:
+  install    Set up this machine: connect to a server (or run one locally), then configure every detected harness (Claude Code, Codex, OpenCode)
+  login      Connect this machine to an Axle server: with a one-time code, or by approving in the browser
+  status     Show whether this machine is connected: server, token, local service, each harness
+  upgrade    Upgrade axl the way it was installed (Homebrew, the shell installer, cargo); asks before running anything
+  uninstall  Undo `axl install`: remove what it added to each harness (optionally also the local service and this machine's token)
+  logout     Forget this machine's token (optionally revoking it on the server)
+
+Projects & work:
+  project    Manage this folder's project
+  scope      The scopes the server grants this machine's token: list, choose, bind a repository
+  report     Tell Axle a version was released or deployed, so the tasks it ships move to Released or Deployed (signed webhook with AXL_DELIVERY_URL and AXL_DELIVERY_SECRET, else this machine's agent token)
+  usage      Token usage maintenance (needs DATABASE_URL)
+  move       Move all Axle data to another server: this machine's local server to a server URL, a server URL to this machine's local service, or server to server. The source is kept
+
+GitHub & delivery:
+  github     Connect the server to GitHub as the owner: create a GitHub App, store a token, see which credential serves each repository
+  token      Manage agent bearer tokens (needs DATABASE_URL)
+  stats      The stats rollups behind the usage and metrics pages (needs DATABASE_URL)
+
+Run a server:
+  serve      Run the coordination server (needs DATABASE_URL; see AXL_UI_AUTH for UI sign-in)
+  service    Run the server in the background: a launchd agent (macOS) or systemd user unit (Linux)
+  server     The servers this machine can talk to: list, add, switch
+  host       This machine's name: the host part of every agent label
+  migrate    Run database migrations (needs DATABASE_URL)
+  db         The database: back it up
+
+Agent plumbing (used by harnesses):
+  bridge, hook, watch, guard, statusline, codex, copilot, opencode, gemini
+
+Options:
+      --server <NAME>  Use this configured server for this one command (see `axl server list`); goes before the command, e.g. `axl --server home status`
+      --scope <NAME>   Name this scope in this one command's requests (see `axl scope list`)
+  -h, --help           Print help
+  -V, --version        Print version
+
+Run `axl help <command>` or `axl <command> --help` for a command's options; `man axl` for the manual.
