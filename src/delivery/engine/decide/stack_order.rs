@@ -689,6 +689,26 @@ fn decide_set(
                 ),
             );
         }
+        // Moved by hand onto a branch outside the set (neither the parent's nor another
+        // sibling's): the order no longer describes it.
+        let target = ms.change.target_branch.as_str();
+        let inside = target == branch
+            || set.members.iter().any(|o| {
+                o.number != m.number
+                    && o.snapshot
+                        .as_ref()
+                        .is_some_and(|os| os.change.source_branch == target)
+            });
+        if !inside {
+            return close(
+                false,
+                format!(
+                    "sibling PR #{} now targets `{target}`, outside the set: cancel the ordering \
+                     task {}",
+                    m.number, ask.task
+                ),
+            );
+        }
     }
     let Some((chosen, chosen_at)) = answer_post(&ask.thread, &prs) else {
         if ask.coordinator.is_some()
