@@ -780,6 +780,17 @@ impl Store for PostgresStore {
         PostgresStore::list_review_receipts(self, repo, number, head_sha).await
     }
 
+    async fn prs_by_heads(&self, heads: &[(String, String)]) -> StoreResult<Vec<TaskPr>> {
+        PostgresStore::prs_by_heads(self, heads).await
+    }
+
+    async fn engine_marks_of(
+        &self,
+        keys: &[crate::store::PrKey],
+    ) -> StoreResult<Vec<crate::store::EngineMark>> {
+        PostgresStore::engine_marks_of(self, keys).await
+    }
+
     async fn prs_by_branch(
         &self,
         repo: &str,
@@ -1064,6 +1075,14 @@ impl Store for PostgresStore {
 
     async fn count_wake_attempts(&self, q: &AttemptQuery) -> StoreResult<u32> {
         PostgresStore::count_wake_attempts(self, q).await
+    }
+
+    async fn last_wake_attempts(
+        &self,
+        q: &AttemptQuery,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, OffsetDateTime)>> {
+        PostgresStore::last_wake_attempts(self, q, sessions).await
     }
 
     async fn prune_wake_attempts(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {

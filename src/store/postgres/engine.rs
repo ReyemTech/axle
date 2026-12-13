@@ -664,6 +664,40 @@ impl PostgresStore {
         Ok(n == 1)
     }
 
+    pub(super) async fn engine_marks_of(&self, keys: &[PrKey]) -> StoreResult<Vec<EngineMark>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let forges: Vec<&str> = keys.iter().map(|k| k.forge.as_str()).collect();
+        let hosts: Vec<&str> = keys.iter().map(|k| k.host.as_str()).collect();
+        let repos: Vec<&str> = keys.iter().map(|k| k.repo_path.as_str()).collect();
+        let numbers: Vec<i64> = keys.iter().map(|k| k.number).collect();
+        let rows = sqlx::query(
+            "SELECT forge, host, repo_path, number, head_sha, rule, detail, created_at
+               FROM engine_marks
+              WHERE (forge, host, repo_path, number) IN (
+                    SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::bigint[]))
+              ORDER BY created_at, id",
+        )
+        .bind(forges)
+        .bind(hosts)
+        .bind(repos)
+        .bind(numbers)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(EngineMark {
+                    key: key_from(r)?,
+                    head_sha: r.try_get("head_sha")?,
+                    rule: r.try_get("rule")?,
+                    detail: r.try_get("detail")?,
+                    created_at: r.try_get("created_at")?,
+                })
+            })
+            .collect()
+    }
+
     pub(super) async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>> {
         let rows = sqlx::query(
             "SELECT forge, host, repo_path, number, head_sha, rule, detail, created_at

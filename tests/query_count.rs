@@ -88,6 +88,11 @@ struct Board {
 const T0: time::OffsetDateTime = datetime!(2026-12-10 9:00 UTC);
 
 async fn seed() -> (Board, common::TempDb) {
+    seed_n(10).await
+}
+
+/// `seed` with `projects` projects (two agents and one of each task shape per project).
+async fn seed_n(projects: usize) -> (Board, common::TempDb) {
     let (store, db) = common::sqlite_store().await;
     let clock = Arc::new(axle::clock::TestClock::new(T0));
     let config = ServerConfig::from_lookup(|k| match k {
@@ -105,7 +110,7 @@ async fn seed() -> (Board, common::TempDb) {
         token_ids.push(id);
     }
     let mut agents = Vec::new();
-    for p in 0..10 {
+    for p in 0..projects {
         for (h, host) in ["mac", "linux"].iter().enumerate() {
             let r = IdentityService::resolve(
                 &*state.store,
@@ -131,7 +136,7 @@ async fn seed() -> (Board, common::TempDb) {
             .unwrap();
     }
     let mut first = None;
-    for p in 0..10 {
+    for p in 0..projects {
         let a = agents[p * 2].clone();
         let b = agents[p * 2 + 1].clone();
         let new = |title: String, requires_plan: Option<bool>| NewTask {
@@ -689,8 +694,12 @@ async fn store_calls_per_route() {
     };
     // The computed counts include the human inbox's unread count (one read), so the counters
     // sink answers Activity's "N unread" from the shared snapshot.
-    budget("top bar", &pulse, 21);
-    budget("top bar, computed", &pulse_cold, 21);
+    // Needs you reads every live agent in one call (`Labels::prefetch_agents`) instead of
+    // one `get_agent` per card: one more call on this small board, a constant one, where a
+    // large one saved a call per card (`needs_you_calls_do_not_grow_with_items`). Each page
+    // whose top bar computes the shared counts here pays that one call.
+    budget("top bar", &pulse, 22);
+    budget("top bar, computed", &pulse_cold, 22);
     budget("top bar, shared", &pulse_shared, 0);
     budget("strip summary, shared", &strip_shared, 0);
     budget("scope controls, shared", &scope_shared, 0);
@@ -703,42 +712,42 @@ async fn store_calls_per_route() {
 
     // Home: the shared counts (computed here, no tab open), the panel's task lists by state,
     // its agents' sessions and Recent (the shared counts include the unread count).
-    budget("home", &overview, 35);
+    budget("home", &overview, 36);
     budget("home, boosted", &home_boosted, 15);
     budget("home attention re-fetch", &home_attention, 3);
     budget("home panel re-fetch", &home_panel, 14);
     // Activity: the top bar's counts plus one read per list; thread titles in one read.
-    budget("activity", &activity, 25);
-    budget("activity, all messages", &activity_all, 25);
+    budget("activity", &activity, 26);
+    budget("activity, all messages", &activity_all, 26);
     // The cross-replica event relay adds one outbox page read on each request.
     budget("activity, finished", &finished, 23);
     budget("activity, boosted", &activity_boosted, 6);
     budget("activity finished, boosted", &finished_boosted, 3);
     // The strip's shared counts include the unread count (one read).
-    budget("board", &board_page, 56);
+    budget("board", &board_page, 57);
     // Projects: one read each for the projects, deliveries, settings, webhook health and
     // every project's App repository links (the filters), the task lists by state Home reads
     // too, and the top bar; nothing per project.
-    budget("projects", &projects, 32);
+    budget("projects", &projects, 33);
     budget("projects, boosted", &projects_boosted, 12);
     // A project's page: its delivery, webhook, signals, autonomy status, recent wakes and
     // App repository links ("last seen via").
-    budget("project page", &project_page, 38);
+    budget("project page", &project_page, 39);
     budget("project page, boosted", &project_boosted, 16);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page).
-    budget("settings", &settings, 21);
-    budget("settings, a project", &settings_project, 21);
+    budget("settings", &settings, 22);
+    budget("settings, a project", &settings_project, 22);
     budget("settings, boosted", &settings_boosted, 3);
     // A save in place: the scope's rows before, the write, its outbox row; the row it
     // answers with reads the (just cleared, then cached) settings once.
     budget("setting saved in place", &setting_saved, 4);
     budget("needs", &needs, 21);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
-    budget("task page", &task, 46);
+    budget("task page", &task, 47);
     // Engine: the top bar and one read per panel (queue, repos, failures, budget).
-    budget("engine", &engine, 27);
+    budget("engine", &engine, 28);
     budget("heartbeat", &heartbeat, 4);
     budget("inbox summary", &inbox, 3);
     budget("mcp whoami", &whoami, 7);
@@ -762,4 +771,27 @@ async fn store_calls_per_route() {
             assert_eq!(cost.by_method.get(cached), None, "{cached}");
         }
     }
+}
+
+/// Needs you's store calls do not grow with the number of items: the same shapes at 5 and
+/// at 50 projects (a claimed task with a PR, a blocked one, a delivering one, a plan to
+/// approve and urgent mail each) cost the same number of calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn needs_you_calls_do_not_grow_with_items() {
+    let mut costs = Vec::new();
+    for n in [5, 50] {
+        let (board, _db) = seed_n(n).await;
+        let cost = board.ui("/ui/needs").await;
+        println!(
+            "needs n={n}: {} calls, {:.0} ms, {:?}",
+            cost.calls, cost.millis, cost.by_method
+        );
+        costs.push(cost);
+    }
+    let grew: Vec<_> = costs[1]
+        .by_method
+        .iter()
+        .filter(|(m, n)| costs[0].by_method.get(*m).copied().unwrap_or(0) < **n)
+        .collect();
+    assert!(grew.is_empty(), "calls that grow with the items: {grew:?}");
 }

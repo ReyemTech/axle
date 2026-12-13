@@ -726,6 +726,11 @@ async fn cards_from(
     let now = state.clock.now();
     let since = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
     let mut cards = Vec::new();
+    // A full load labels an agent on most cards: every live agent in one read. (One card,
+    // re-read by key, asks for one or two sources and reads its agent alone.)
+    if from.len() > 2 {
+        labels.prefetch_agents().await?;
+    }
 
     if want(Source::Requests) {
         let mut requests: Vec<Task> = labels.tasks_in(TaskStatus::Requested).await?;
@@ -1161,6 +1166,24 @@ async fn delivery_needs(
         .cloned()
         .collect();
     let known = crate::service::delivery::landing::lineage(&*state.store, &merged).await?;
+    // The engine marks of every failing PR a card may check for a main-red hold, in one
+    // read (not one per PR).
+    let mark_keys: Vec<crate::store::PrKey> = delivering
+        .iter()
+        .flat_map(|t| {
+            let key = labels.project(t.project_id).key.clone();
+            stacks
+                .get(&t.id)
+                .into_iter()
+                .flatten()
+                .filter_map(move |p| super::delivery::main_red_key(&key, p))
+        })
+        .collect();
+    let marks = if mark_keys.is_empty() {
+        Vec::new()
+    } else {
+        state.store.engine_marks_of(&mark_keys).await?
+    };
     let mut cards = Vec::new();
     for t in delivering {
         let Some(stack) = stacks.get(&t.id) else {
@@ -1182,13 +1205,13 @@ async fn delivery_needs(
         let ended = |p: &crate::domain::TaskPr| p.closed_at.or(p.merged_at).unwrap_or(fallback);
         let held_main_red =
             if stalled.is_none() && pr.state == PrState::Open && pr.ci_state == CiState::Failing {
-                super::delivery::main_red_hold_active(
-                    &*state.store,
-                    &labels.project(t.project_id).key,
-                    pr,
-                    now,
-                )
-                .await?
+                super::delivery::main_red_key(&labels.project(t.project_id).key, pr)
+                    .zip(pr.head_sha.as_deref())
+                    .is_some_and(|(key, head)| {
+                        let own: Vec<crate::store::EngineMark> =
+                            marks.iter().filter(|m| m.key == key).cloned().collect();
+                        super::delivery::main_red_hold_in(&own, head, now)
+                    })
             } else {
                 false
             };
@@ -1980,12 +2003,7 @@ async fn handoff_needs(
     let mut cards = Vec::with_capacity(ready.len());
     for h in ready {
         let agent = labels.agent_label(h.agent_id).await?;
-        let (harness, host) = state
-            .store
-            .get_agent(h.agent_id)
-            .await?
-            .map(|a| (a.harness, a.host))
-            .unwrap_or_default();
+        let (harness, host) = labels.agent_parts(h.agent_id).await?;
         let pane = runtime
             .iter()
             .find(|r| r.session_id == h.session_id)
@@ -2035,17 +2053,14 @@ async fn handoff_needs(
             ..Default::default()
         })
         .await?;
-    for h in loaded.into_iter().rev() {
-        if !state.handoff.loaded_waiting(&h).await? {
+    // One batch for every loaded handoff, not a few reads each.
+    let waiting = state.handoff.loaded_waiting_many(&loaded).await?;
+    for (h, waiting) in loaded.into_iter().zip(waiting).rev() {
+        if !waiting {
             continue;
         }
         let agent = labels.agent_label(h.agent_id).await?;
-        let (harness, host) = state
-            .store
-            .get_agent(h.agent_id)
-            .await?
-            .map(|a| (a.harness, a.host))
-            .unwrap_or_default();
+        let (harness, host) = labels.agent_parts(h.agent_id).await?;
         let since_at = h.consumed_at.unwrap_or(h.updated_at);
         cards.push(NeedCard {
             need: Need::HandoffLoaded,

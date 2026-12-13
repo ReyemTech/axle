@@ -9,6 +9,7 @@
 pub mod rules;
 pub mod text;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use time::{Duration, OffsetDateTime};
@@ -1143,6 +1144,104 @@ impl HandoffService {
             return Ok(false);
         }
         Ok(!self.continue_settled(to, at).await?)
+    }
+
+    /// `loaded_waiting` for each of `hs`, in a constant number of reads (Needs you lists up
+    /// to 100 handoffs): their sessions in one read, the held tasks once per held status
+    /// (only when a task-done handoff needs them), and the continue prompts sent or skipped
+    /// to all of them in one read per outcome.
+    pub async fn loaded_waiting_many(&self, hs: &[Handoff]) -> StoreResult<Vec<bool>> {
+        let now = self.clock.now();
+        let candidate = |h: &Handoff| match (h.to_session_id, h.consumed_at) {
+            (Some(to), Some(at))
+                if h.state == HandoffState::Consumed && now - at <= rules::LOADED_SHOWN =>
+            {
+                Some((to, at))
+            }
+            _ => None,
+        };
+        let wanted: Vec<SessionId> = hs.iter().filter_map(candidate).map(|(to, _)| to).collect();
+        if wanted.is_empty() {
+            return Ok(vec![false; hs.len()]);
+        }
+        let sessions: HashMap<SessionId, Session> = self
+            .store
+            .get_sessions(&wanted)
+            .await?
+            .into_iter()
+            .map(|s| (s.id, s))
+            .collect();
+        let mut held: Option<HashSet<SessionId>> = None;
+        let mut out = vec![false; hs.len()];
+        let mut settle: Vec<(usize, SessionId, OffsetDateTime)> = Vec::new();
+        for (i, h) in hs.iter().enumerate() {
+            let Some((to, at)) = candidate(h) else {
+                continue;
+            };
+            let Some(s) = sessions.get(&to) else {
+                continue;
+            };
+            let started = s.last_tool_call_at > at
+                || (s.turn_state == TurnState::Busy && s.turn_state_at.is_some_and(|t| t >= at));
+            if started {
+                continue;
+            }
+            if h.trigger == HandoffTrigger::TaskDone {
+                if held.is_none() {
+                    let mut set = HashSet::new();
+                    for status in HELD {
+                        for t in self
+                            .store
+                            .list_tasks(&TaskFilter {
+                                status: Some(status),
+                                ..TaskFilter::default()
+                            })
+                            .await?
+                        {
+                            set.extend(t.owner_session_id);
+                        }
+                    }
+                    held = Some(set);
+                }
+                if !held.as_ref().is_some_and(|set| set.contains(&s.id)) {
+                    continue;
+                }
+            }
+            if s.wake_channel != WakeChannel::None && now - at <= rules::CONTINUE_WINDOW {
+                continue;
+            }
+            settle.push((i, to, at));
+        }
+        if settle.is_empty() {
+            return Ok(out);
+        }
+        let ids: Vec<SessionId> = settle.iter().map(|(_, to, _)| *to).collect();
+        let since = settle
+            .iter()
+            .map(|(_, _, at)| *at)
+            .min()
+            .expect("not empty");
+        let mut last: HashMap<SessionId, OffsetDateTime> = HashMap::new();
+        for outcome in [WakeOutcome::Sent, WakeOutcome::Skipped] {
+            let q = AttemptQuery {
+                kind: WakeKind::Wake,
+                outcome,
+                session: None,
+                task: None,
+                from_agent: None,
+                triggers: Some(vec![WakeTrigger::HandoffContinue]),
+                since,
+                per_prompt: false,
+            };
+            for (s, at) in self.store.last_wake_attempts(&q, &ids).await? {
+                let e = last.entry(s).or_insert(at);
+                *e = (*e).max(at);
+            }
+        }
+        for (i, to, at) in settle {
+            out[i] = last.get(&to).is_none_or(|l| *l < at);
+        }
+        Ok(out)
     }
 
     /// Whether the continue prompt for `session` since `at` was sent, or skipped because

@@ -829,6 +829,30 @@ impl SqliteStore {
         Ok(Some(before != w.queue))
     }
 
+    pub(super) async fn prs_by_heads(
+        &self,
+        heads: &[(String, String)],
+    ) -> StoreResult<Vec<TaskPr>> {
+        if heads.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query(concat!(
+            "SELECT ",
+            pr_cols!(),
+            " FROM task_prs WHERE scope_id = ?1 AND (repo, head_ref) IN (
+                SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+                  FROM json_each(?2))
+              ORDER BY linked_at, url"
+        ))
+        .bind(self.db.scope())
+        .bind(serde_json::to_string(heads).expect("strings serialize"))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(pr_from)
+        .collect()
+    }
+
     pub(super) async fn prs_by_branch(
         &self,
         repo: &str,

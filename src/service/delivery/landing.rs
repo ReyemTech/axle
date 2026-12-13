@@ -131,47 +131,57 @@ pub fn landing(pr: &TaskPr, known: &[TaskPr]) -> Landing {
 
 /// `prs` and the rows of their stack parents, up the chain: what `landing` needs for each
 /// merged PR of `prs`. Each chain is followed for at most `MAX_DEPTH` parents, however many
-/// chains there are; a branch already looked up (by another chain) is not read again.
+/// chains there are; a branch already looked up (by another chain) is not read again. The
+/// chains go up together, one level at a time, so the reads are at most `MAX_DEPTH`,
+/// whatever the number of chains (one `prs_by_heads` per level).
 pub async fn lineage(store: &dyn Store, prs: &[TaskPr]) -> StoreResult<Vec<TaskPr>> {
     let mut known: Vec<TaskPr> = prs.to_vec();
     let mut asked: HashSet<(String, String)> = HashSet::new();
-    let starts: Vec<TaskPr> = prs
+    // Each chain: its current PR and the PRs it went through.
+    let mut chains: Vec<(TaskPr, HashSet<String>)> = prs
         .iter()
         .filter(|p| p.state == PrState::Merged)
-        .cloned()
+        .map(|p| (p.clone(), HashSet::from([p.url.clone()])))
         .collect();
-    for start in starts {
-        let mut cur = start;
-        let mut seen: HashSet<String> = HashSet::from([cur.url.clone()]);
-        for _ in 0..MAX_DEPTH {
-            let Some(base) = cur.base_ref.clone() else {
-                break;
-            };
-            if default_of(&cur, &known) == Some(base.as_str()) {
-                break;
-            }
+    for _ in 0..MAX_DEPTH {
+        // The chains that go on, and the branches this level reads.
+        chains.retain(|(cur, _)| {
+            cur.base_ref
+                .as_deref()
+                .is_some_and(|base| default_of(cur, &known) != Some(base))
+        });
+        if chains.is_empty() {
+            break;
+        }
+        let mut heads: Vec<(String, String)> = Vec::new();
+        for (cur, _) in &chains {
+            let base = cur.base_ref.clone().expect("kept above");
             if asked.insert((cur.repo.clone(), base.clone())) {
-                for row in store
-                    .prs_by_branch(&cur.repo, &base, crate::store::BranchSide::Head)
-                    .await?
-                {
-                    if !known.iter().any(|k| k.url == row.url) {
-                        known.push(row);
-                    }
+                heads.push((cur.repo.clone(), base));
+            }
+        }
+        if !heads.is_empty() {
+            for row in store.prs_by_heads(&heads).await? {
+                if !known.iter().any(|k| k.url == row.url) {
+                    known.push(row);
                 }
             }
-            // Up through a merged parent only, as `landing` reads the chain.
+        }
+        // Up through a merged parent only, as `landing` reads the chain.
+        let mut next = Vec::with_capacity(chains.len());
+        for (cur, mut seen) in chains {
             let Some(parent) = parent_of(&cur, &known)
                 .filter(|p| p.state == PrState::Merged)
                 .cloned()
             else {
-                break;
+                continue;
             };
             if !seen.insert(parent.url.clone()) {
-                break;
+                continue;
             }
-            cur = parent;
+            next.push((parent, seen));
         }
+        chains = next;
     }
     Ok(known)
 }
