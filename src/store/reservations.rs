@@ -578,8 +578,8 @@ pub fn stack_advice(candidates: &[StackCandidate<'_>]) -> Option<String> {
     };
     let mut s = format!(
         "Stack on it rather than wait: start your branch from `{branch}` ({}) and open your \
-         PR with base `{branch}`; Axle registers the GitHub stack. After theirs merges, run \
-         `gh stack rebase` (or `git rebase --onto origin/main origin/{branch}` before a fetch \
+         PR with base `{branch}`; Axle registers the GitHub stack (or posts the `gh stack` \
+         commands when it cannot). After theirs merges, run `gh stack rebase` (or `git rebase --onto origin/main origin/{branch}` before a fetch \
          prunes `origin/{branch}`).",
         what(&base)
     );
