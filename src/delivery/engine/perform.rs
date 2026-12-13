@@ -117,6 +117,7 @@ impl ServicePerformer {
             evidence,
             stack,
             task,
+            requested_at,
         } = &action.kind
         {
             let Some(client) = &self.write else {
@@ -144,7 +145,9 @@ impl ServicePerformer {
                 heads,
                 evidence,
                 stack: *stack,
-                since: t.resumed_from,
+                // What this request's audit wrote is at or after the request (a mark that
+                // says when): an earlier request's at the same heads is not this one's.
+                since: requested_at.or(t.resumed_from),
                 origin: origin.or(Some(t.task.id)),
             };
             return Some(
@@ -159,7 +162,14 @@ impl ServicePerformer {
                     )
                     .await
                 {
-                    Ok(what) => Performed::Sent(what),
+                    Ok(Ok(what)) => Performed::Sent(what),
+                    // A paused PR still queued (its dequeue failed): tried again while the
+                    // rule still owes the audit (the PR is queued at the requested head).
+                    Ok(Err(why)) => Performed::Failed {
+                        class: "dequeue_failed".into(),
+                        message: why,
+                        retry: true,
+                    },
                     Err(e) => Performed::Failed {
                         class: "store".into(),
                         message: e.to_string(),
@@ -210,6 +220,7 @@ impl ServicePerformer {
             {
                 MergeEffect::Done(what) => Performed::Sent(what),
                 MergeEffect::Already(why) => Performed::Skipped(why),
+                MergeEffect::Deferred(why) => Performed::Deferred(why),
                 MergeEffect::Failed {
                     class,
                     message,

@@ -27,6 +27,7 @@ use tower::ServiceExt;
 
 mod activity;
 mod auth;
+mod auto_merge;
 mod autonomy;
 mod blocked;
 mod board;

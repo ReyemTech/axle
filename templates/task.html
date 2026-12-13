@@ -343,6 +343,31 @@
     {% endfor %}
     </ol>
     {% endif %}
+    {% if let Some(am) = auto_merge %}
+    <section id="auto-merge" class="auto-merge" aria-labelledby="auto-merge-title" data-mode="{{ am.mode }}">
+      <h3 id="auto-merge-title">Why this did not auto-merge <span class="muted">(auto-merge {% if am.mode == "shadow" %}in shadow: it records, it merges nothing{% else %}on{% endif %})</span></h3>
+      {% if am.rows.is_empty() %}{% call ui::empty("No GitHub pull request is linked yet.") %}{% endcall %}{% endif %}
+      <ul class="rows auto-merge-rows">
+      {% for r in am.rows %}
+        <li class="row auto-merge-row" id="auto-merge-{{ r.number }}" data-state="{{ r.state }}"{% if r.paused %} data-paused{% endif %}>
+          <a class="pr-chip" href="{{ r.url }}" rel="noopener noreferrer" target="_blank">PR #{{ r.number }}</a>
+          {% call ui::chip("auto-merge-" ~ r.state, r.label) %}{% endcall %}
+          {% if r.paused %}{% call ui::chip("auto-merge-paused", "Auto-merge paused") %}{% endcall %}{% endif %}
+          <span class="auto-merge-reason">{{ r.text }}</span>
+          {% if !r.globs.is_empty() %}<ul class="auto-merge-globs" aria-label="High-risk paths and the globs they matched">{% for g in r.globs %}<li class="mono">{{ g }}</li>{% endfor %}</ul>{% endif %}
+          {% if let Some(token) = shell.csrf %}
+          <form class="inline" method="post" action="/ui/tasks/{{ task.id }}/auto-merge">
+            {% call ui::csrf(token) %}{% endcall %}
+            <input type="hidden" name="pr" value="{{ r.number }}">
+            <input type="hidden" name="repo" value="{{ r.repo }}">
+            {% if r.paused %}<input type="hidden" name="paused" value="false"><button type="submit" class="secondary">Auto-merge paused · Resume</button>{% else %}<input type="hidden" name="paused" value="true"><button type="submit" class="secondary">Pause auto-merge</button>{% endif %}
+          </form>
+          {% endif %}
+        </li>
+      {% endfor %}
+      </ul>
+    </section>
+    {% endif %}
     {% if !engine.is_empty() %}
     {% call layout::table("What Axle did and why (delivery engine)", "engine-table engine-decisions", true) %}
         <thead><tr><th scope="col">PR</th><th scope="col">Rule</th><th scope="col">Decision</th><th scope="col">Reason</th><th scope="col">Outcome</th><th scope="col">Last seen</th></tr></thead>

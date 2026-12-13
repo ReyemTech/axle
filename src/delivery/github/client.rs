@@ -727,19 +727,42 @@ impl GithubClient {
         })
     }
 
-    /// The current state of PR `number`'s merge-queue entry, when it has one.
+    /// The current state of PR `number`'s merge-queue entry, when it has one (a read up to
+    /// 30 seconds old may be reused).
     pub async fn pr_merge_queue_state(
         &self,
         repo: &RepoRef,
         number: i64,
     ) -> Result<Option<String>, GhError> {
+        self.merge_queue_state(repo, number, false).await
+    }
+
+    /// [`Self::pr_merge_queue_state`] read from GitHub now, never from the cache (which it
+    /// refreshes): for an intervention that must see an enqueue made seconds ago.
+    pub async fn pr_merge_queue_state_live(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+    ) -> Result<Option<String>, GhError> {
+        self.merge_queue_state(repo, number, true).await
+    }
+
+    async fn merge_queue_state(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        live: bool,
+    ) -> Result<Option<String>, GhError> {
         let key = (format!("{}/{}", repo.owner, repo.name), number);
         let now = self.clock.now();
-        let cached = self
-            .merge_queue_cache
-            .lock()
-            .ok()
-            .and_then(|cache| cached_merge_queue_state(&cache, &key, now));
+        let cached = if live {
+            None
+        } else {
+            self.merge_queue_cache
+                .lock()
+                .ok()
+                .and_then(|cache| cached_merge_queue_state(&cache, &key, now))
+        };
         if let Some(state) = cached {
             return Ok(state);
         }
@@ -835,6 +858,38 @@ impl GithubClient {
             .and_then(|data| data.enqueue_pull_request)
             .and_then(|payload| payload.merge_queue_entry)
             .ok_or(MergeRefused::QueueRefused)
+    }
+
+    /// Takes PR `node_id` out of its merge queue with the merge credential (auto-merge's
+    /// Pause). A PR that is not queued (any more) is refused by GitHub, which reads as
+    /// `QueueRefused`.
+    pub async fn dequeue(&self, repo: &RepoRef, node_id: &str) -> Result<(), MergeRefused> {
+        if node_id.is_empty() {
+            return Err(MergeRefused::QueueRefused);
+        }
+        if !self.can_merge(repo).await {
+            return Err(MergeRefused::NoMergeToken);
+        }
+        let body: serde_json::Value = self
+            .graphql(
+                repo,
+                TokenPurpose::Merge,
+                super::api::DEQUEUE_PULL_REQUEST,
+                serde_json::json!({ "id": node_id }),
+            )
+            .await
+            .map_err(|error| match error {
+                GhError::NotFound => MergeRefused::NoAccess,
+                other => MergeRefused::Gh(other),
+            })?;
+        let refused = body
+            .get("errors")
+            .and_then(|e| e.as_array())
+            .is_some_and(|e| !e.is_empty());
+        if refused {
+            return Err(MergeRefused::QueueRefused);
+        }
+        Ok(())
     }
 
     /// `PUT /repos/{o}/{r}/pulls/{number}/merge-async`. On GHES, whose REST API is served

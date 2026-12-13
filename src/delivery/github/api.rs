@@ -152,6 +152,11 @@ pub const MERGE_QUEUE_QUERY: &str = "query($owner: String!, $name: String!, $bra
 }";
 
 /// Add a PR to the queue only while its head still matches the SHA Axle checked.
+/// Takes a pull request out of its merge queue (auto-merge's Pause).
+pub const DEQUEUE_PULL_REQUEST: &str = "mutation($id: ID!) {
+  dequeuePullRequest(input: { id: $id }) { mergeQueueEntry { id } }
+}";
+
 pub const ENQUEUE_PULL_REQUEST: &str = "mutation($id: ID!, $head: GitObjectID!) {
   enqueuePullRequest(input: { pullRequestId: $id, expectedHeadOid: $head }) {
     mergeQueueEntry { id position state }
