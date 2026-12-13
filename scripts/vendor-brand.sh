@@ -70,7 +70,17 @@ check_set() {
   local dest=$1 manifest=$1/vendor.json status=0 name expected actual
   shift
   for name in "$@"; do
-    expected=$(jq -er --arg name "$name" '.files[$name].sha256 | strings' "$manifest")
+    # `check_set … || status=1` suspends errexit in here, so test each step explicitly.
+    if ! expected=$(jq -er --arg name "$name" '.files[$name].sha256 | strings' "$manifest"); then
+      printf '%s: no pinned SHA-256 for %s. Run scripts/vendor-brand.sh.\n' "$manifest" "$name" >&2
+      status=1
+      continue
+    fi
+    if [[ ! -f $dest/$name ]]; then
+      printf '%s/%s: missing. Run scripts/vendor-brand.sh.\n' "$dest" "$name" >&2
+      status=1
+      continue
+    fi
     actual=$(sha256 "$dest/$name")
     if [[ $actual != "$expected" ]]; then
       printf '%s/%s: SHA-256 mismatch. Run scripts/vendor-brand.sh.\n' "$dest" "$name" >&2
