@@ -831,32 +831,31 @@ impl DeliveryService {
         }
     }
 
-    /// Records Axle's own dequeue of PR `key` at `head` on its (paused) pause mark: Resume
-    /// re-arms this head (the gate does not hold the removal against the PR, and the merge
-    /// gets a fresh key), and the dequeue note is not sent for it.
+    /// Records Axle's own dequeue of PR `key` at `head` on its pause mark: Resume re-arms
+    /// this head (the gate does not hold the removal against the PR, and the merge gets a
+    /// fresh key), and the dequeue note is not sent for it. Only the dequeue's fields
+    /// change: whether the PR is paused (a resume that arrived meanwhile, or a stack's top
+    /// that was never paused itself) stays as the latest mark says.
     async fn record_own_dequeue(&self, key: &PrKey, head: &str) -> Result<(), DeliveryError> {
         use crate::delivery::engine::decide::auto_merge::{
-            DEQUEUED_AT, DEQUEUED_HEAD, PAUSE_MARK_HEAD, PAUSE_MARK_RULE, PAUSED, PAUSED_AT,
+            DEQUEUED_AT, DEQUEUED_HEAD, PAUSE_MARK_HEAD, PAUSE_MARK_RULE, PAUSED,
         };
         let now = self.clock.now();
         let at = now
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default();
-        // The pause's own time stays (it is when the owner paused).
-        let paused_at = self
+        let mut detail = self
             .store
             .engine_marks(key)
             .await?
             .into_iter()
             .rfind(|m| m.rule == PAUSE_MARK_RULE)
-            .and_then(|m| m.detail.get(PAUSED_AT).cloned())
-            .unwrap_or_else(|| serde_json::json!(at));
-        let detail = serde_json::json!({
-            PAUSED: true,
-            PAUSED_AT: paused_at,
-            DEQUEUED_HEAD: head,
-            DEQUEUED_AT: at,
-        });
+            .map(|m| m.detail)
+            .filter(|d| d.is_object())
+            // A PR never paused itself (a stack's top): no pause or resume time.
+            .unwrap_or_else(|| serde_json::json!({ PAUSED: false }));
+        detail[DEQUEUED_HEAD] = serde_json::json!(head);
+        detail[DEQUEUED_AT] = serde_json::json!(at);
         let mark = EngineMarkWrite {
             key,
             head_sha: PAUSE_MARK_HEAD,

@@ -111,7 +111,17 @@ pub fn removal_is_own_dequeue(
     let sent = d.get(DEQUEUED_AT).and_then(|v| v.as_str()).and_then(|t| {
         time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
     });
-    at_head && sent.is_some_and(|sent| (removed.at - sent).abs() <= DEQUEUE_MATCH_SLACK)
+    // Resumed since: Axle's dequeue came before the resume, while a removal of the PR
+    // re-enqueued after it (however soon) comes after.
+    let resumed_at = (d.get(PAUSED).and_then(|v| v.as_bool()) == Some(false))
+        .then(|| d.get(PAUSED_AT).and_then(|v| v.as_str()))
+        .flatten()
+        .and_then(|t| {
+            time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+        });
+    at_head
+        && sent.is_some_and(|sent| (removed.at - sent).abs() <= DEQUEUE_MATCH_SLACK)
+        && resumed_at.is_none_or(|r| removed.at <= r)
 }
 
 /// The most high-risk paths a gate reason names.
@@ -1775,6 +1785,28 @@ mod tests {
                 "auto_merge:github.com/acme/web#1@{}:resumed:2026-12-13T10:00:00Z",
                 head(1)
             )
+        );
+        // Resumed promptly, re-enqueued, and removed by GitHub within the dequeue's slack
+        // but after the resume: not Axle's.
+        let prompt = mark(
+            &s,
+            PAUSE_MARK_RULE,
+            json!({
+                PAUSED: false,
+                PAUSED_AT: "2026-12-09T10:59:55Z",
+                DEQUEUED_HEAD: head(1),
+                DEQUEUED_AT: "2026-12-09T10:59:50Z",
+            }),
+            AT,
+        );
+        fails(
+            gate_of(
+                &s,
+                std::slice::from_ref(&prompt),
+                Some(link(TaskStatus::Delivering)),
+                &am(Mode::On, &s),
+            ),
+            "removed from the merge queue",
         );
         // Re-enqueued after the resume, then removed by GitHub at the same head (a
         // merge-group CI failure): that removal is not Axle's, so it holds the PR.
