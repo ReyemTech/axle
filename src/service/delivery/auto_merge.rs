@@ -295,6 +295,17 @@ impl DeliveryService {
                 };
             }
         };
+        // The result belongs to an earlier, larger request still unfinished on this head (its
+        // run differs): the engine's recovery records it with that run and its task.
+        if let Some(d) = self.unfinished_request(req).await
+            && d.get("up_to").and_then(|v| v.as_i64()) == Some(req.up_to)
+            && d.get("heads").and_then(|v| v.as_array()).map(|a| a.len()) != Some(req.heads.len())
+        {
+            return MergeEffect::Done(format!(
+                "{}; its audit goes with the original stack request",
+                outcome.words(req)
+            ));
+        }
         match self
             .record_auto_merge(client, &repo, task, pr, req, Some(method), &outcome)
             .await
@@ -341,8 +352,45 @@ impl DeliveryService {
             now: self.clock.now(),
         };
         if let Ok(false) = self.store.put_engine_mark(&mark).await {
-            let _ = self.store.update_engine_mark(&mark).await;
+            // An unfinished request already covers this PR at this head (a stack whose
+            // bottom merged first, the top now deciding alone): its run and task stay, and
+            // closing it only flips its flag.
+            let existing = self.unfinished_request(req).await;
+            match (existing, audited) {
+                (Some(_), false) => {}
+                (Some(mut d), true) => {
+                    d[AUDITED] = serde_json::json!(true);
+                    let _ = self
+                        .store
+                        .update_engine_mark(&EngineMarkWrite { detail: &d, ..mark })
+                        .await;
+                }
+                (None, _) => {
+                    let _ = self.store.update_engine_mark(&mark).await;
+                }
+            }
         }
+    }
+
+    /// The detail of an unfinished request mark on `req`'s top PR at its head, if any.
+    async fn unfinished_request(&self, req: &AutoMergeRequest<'_>) -> Option<serde_json::Value> {
+        use crate::delivery::engine::decide::auto_merge::{AUDITED, REQUEST_MARK_RULE};
+        let (_, head) = req.heads.iter().find(|(n, _)| *n == req.up_to)?;
+        let top = PrKey {
+            number: req.up_to,
+            ..req.key.clone()
+        };
+        self.store
+            .engine_marks(&top)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|m| {
+                m.rule == REQUEST_MARK_RULE
+                    && m.head_sha.eq_ignore_ascii_case(head)
+                    && m.detail.get(AUDITED).and_then(|v| v.as_bool()) != Some(true)
+            })
+            .map(|m| m.detail)
     }
 
     /// The audit of a request whose result arrived through a later observation: the PR

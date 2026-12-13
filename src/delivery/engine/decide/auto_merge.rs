@@ -1173,6 +1173,7 @@ mod tests {
         for (i, p) in prs.iter_mut().enumerate() {
             p.stack = Some(StackView {
                 read_at: AT,
+                since: None,
                 membership: Some(StackMembership {
                     number: 42,
                     position: i + 1,

@@ -623,6 +623,7 @@ store_matrix!(
         f.mode("on").await;
         let membership = |position| StackView {
             read_at: T0,
+            since: None,
             membership: Some(StackMembership {
                 number: 42,
                 position,
@@ -822,6 +823,7 @@ store_matrix!(
         f.mode("on").await;
         let membership = |position| StackView {
             read_at: T0,
+            since: None,
             membership: Some(StackMembership {
                 number: 42,
                 position,
@@ -1052,6 +1054,7 @@ store_matrix!(
         f.mode("on").await;
         let membership = |position| StackView {
             read_at: T0,
+            since: None,
             membership: Some(StackMembership {
                 number: 42,
                 position,
@@ -1112,5 +1115,86 @@ store_matrix!(
             f.events(f.tasks[0], TaskEventKind::AutoMerged).await.len(),
             1
         );
+    }
+);
+
+store_matrix!(
+    an_unfinished_stack_request_keeps_its_run_when_the_top_decides_alone,
+    |store: Arc<dyn Store>| async move {
+        let (a, b) = (sha('a'), sha('b'));
+        let f = fx(
+            store,
+            &[
+                (9, "feat-a", "main", a.clone()),
+                (10, "feat-b", "main", b.clone()),
+            ],
+        )
+        .await;
+        f.mode("on").await;
+        // The stack request #9..#10, decided on #9's task, is unfinished on #10's head.
+        let top = axle::store::PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 10,
+        };
+        let detail = json!({"up_to": 10, "heads": [[9, a], [10, b]], "evidence": [], "stack": true,
+                        "task": f.tasks[0].to_string(), "audited": false});
+        f.state
+            .store
+            .put_engine_mark(&axle::store::EngineMarkWrite {
+                key: &top,
+                head_sha: &b,
+                rule: "auto_merge_request",
+                detail: &detail,
+                now: T0,
+            })
+            .await
+            .unwrap();
+        // #9 merged; #10, retargeted onto main with the same head, decides alone.
+        let mut bottom = snap(9, "feat-a", "main", &a);
+        bottom.change.state = serde_json::from_value(json!("merged")).unwrap();
+        f.store_snap(&bottom).await;
+        row(&f.state, 9, "feat-a", "main", &a, PrState::Merged).await;
+        f.store_snap(&snap(10, "feat-b", "main", &b)).await;
+        f.live(10, &b, "clean");
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/10/merge-async",
+            vec![StubResponse::ok(
+                json!({ "status": "merged", "details": {} }),
+            )],
+        );
+        f.pass().await;
+        assert_eq!(f.puts().len(), 1);
+        assert!(
+            f.notes(f.tasks[1], "PR #10 merged by auto-merge")
+                .await
+                .is_empty(),
+            "not a lone run"
+        );
+        // The observer sees #10 merged: the original run's audit, on its task.
+        let mut merged = snap(10, "feat-b", "main", &b);
+        merged.change.state = serde_json::from_value(json!("merged")).unwrap();
+        f.store_snap(&merged).await;
+        row(&f.state, 10, "feat-b", "main", &b, PrState::Merged).await;
+        f.pass().await;
+        assert_eq!(
+            f.notes(f.tasks[0], "PRs #9, #10 merged by auto-merge")
+                .await
+                .len(),
+            1
+        );
+        let marks = f.state.store.engine_marks(&top).await.unwrap();
+        let m = marks
+            .iter()
+            .find(|m| m.rule == "auto_merge_request")
+            .unwrap();
+        assert_eq!(
+            m.detail["heads"].as_array().unwrap().len(),
+            2,
+            "the original run"
+        );
+        assert_eq!(m.detail["audited"], json!(true));
     }
 );
