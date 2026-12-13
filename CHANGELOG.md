@@ -7,6 +7,112 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/ReyemTech/axle/compare/v0.2.0...v0.2.1) - 2026-12-13
+
+### Added
+
+- *(ui)* add Activity Events tab
+- *(delivery)* persist main-red hold expiry
+- *(ui)* add recent project scope navigation
+- axl github repos sync and its admin route
+- import the repositories GitHub App installations can see as projects
+- link projects to the repositories GitHub App installations list
+- allow disabling review requests
+- *(ui)* GitHub tokens move to the Tokens page, with links to create them on GitHub
+- hold CI-failure wakes while main is red, nudge once it is fixed
+- *(ui)* Ready to merge badge on Shipping cards
+- *(ui)* remove the Engine Shadow tab and label live pending actions as retrying
+- merge_group webhooks re-read the PRs of the merge queue
+- read persisted extension wake channels
+- engine reads merge-queue state, notes dequeues, pauses nudges while queued
+- relay outbox events across replicas
+- elect one background worker per Postgres schema
+
+### Fixed
+
+- skip auto-complete for a parent with live subtasks
+- *(ui)* keep task actions directly accessible
+- *(ui)* put task thread first on detail page
+- *(store)* scope all activity event query sources
+- *(delivery)* keep holds during pending CI reruns
+- *(store)* type SQLite activity project id
+- *(ui)* address Activity events review
+- *(ui)* honor main-red hold expiry
+- *(ui)* ignore cleared main-red hold marks
+- show bounded main-red holds in UI
+- *(delivery)* surface new failures after main recovery
+- *(delivery)* satisfy clippy in stopped hold check
+- *(delivery)* borrow RFC3339 format description
+- *(delivery)* resume CI notes after stopped holds
+- *(ui)* switch explicit settings scope
+- include version headers on worker probes
+- *(delivery)* stop stale main-red holds
+- log no account login when an installation's repository sync fails
+- *(delivery)* include ruleset checks in main red holds
+- a rate-limited token request does not hide an installation's repositories
+- keep a repository's project when it transfers between installed accounts
+- record a renamed repository's key as an alias of its linked project
+- surface Codex startup context on resume
+- *(ui)* count an unscoped page's live counters in All projects
+- *(ui)* send the board strip's zero count while its push waits on a draft
+- *(ui)* count an action's and the sink's counters in the page's own scope
+- *(ui)* keep a Needs you group with a draft visible when its count reaches 0
+- *(ui)* send zero counts for Needs you groups emptied elsewhere
+- *(ui)* read the counters' page behind a prefix and keep an unknown scope
+- *(ui)* keep every counter live after item actions and while drafting
+- *(ui)* judge merge readiness only for delivering tasks
+- *(ui)* Ready to merge waits for a review on the current head and names drafts
+- filter the SQLite engine mark update by scope first, as the scope lint requires
+- grow a red-main hold with newly shared failures, and read main's head in the merge-queue queries
+- keep every held check name in the red-main hold mark
+- require every required main check to report before main is fixed, and restack stacked PRs onto their open parent
+- keep a red-main hold while main has not reported the PR's other failing checks
+- hold until main is green on positive evidence and let a PR's own failures through a hold
+- a cut-short main check list is green only when its rollup passes
+- carry at most five failing names on a main-red hold
+- give each outbox listener its own connection so relays never wait on each other
+- decide with a concurrent pass's stored review mark
+- carry an old poller's reviewed patch only from the newest round
+- bind a carried review to the patch context it was carried in
+- tie a recorded patch hash to its target branch and the reviewed context
+- carry a review across a pure rebase or restack instead of spending a round
+- name the session in the X-Axl-Session header on every session read
+- document pending review carry
+- carry pending review across pure rebase
+- note when GitHub retargeted stacked PRs
+- tie a recorded patch hash to its target branch and the reviewed context
+- satisfy clippy for wake channel serialization
+- *(wake)* persist shared steer reservations
+- keep the stored merge-queue entry when a read skipped the queue
+- carry a review across a pure rebase or restack instead of spending a round
+- *(events)* distinguish relay and replay outbox APIs
+- share steer reservations across replicas
+- *(events)* wait for relay readiness before SSE subscription
+- address leader lease review findings
+- satisfy SQLite scope query lint
+- persist delivery engine nudges across replicas
+- consume relayed engine and settled wake events
+- take the event relay startup cursor atomically
+- fence leader lease takeover
+
+### Other
+
+- Merge pull request #350 from ReyemTech/feat/axl-534b9b47-task-flow-rollup
+- task-flow rollup behind the Metrics stage durations
+- *(ui)* reuse task subtask query
+- Merge pull request #332 from ReyemTech/feat/axl-a6fb8864-review-request-none
+- *(ui)* carry an archive's unread count in its counters change
+- Merge pull request #330 from ReyemTech/ui/axl-00a9bf19-tokens-page
+- Merge pull request #337 from ReyemTech/perf/axl-dd98ba47-usage-rollup
+- Merge pull request #335 from ReyemTech/ui/axl-51a94353-ready-to-merge
+- hourly usage rollup behind the usage page and API budget
+- Merge remote-tracking branch 'origin/fix/axl-c7f9c354-rebase-round' into fix/axl-577c4b24-pending-review
+- read only live sessions, index the stats reads, run usage sums at once
+- Merge pull request #322 from ReyemTech/feat/axl-aa7b7646-stack-retarget
+- Merge pull request #321 from ReyemTech/feat/axl-9bdbbef7-queue-state
+- Merge pull request #323 from ReyemTech/fix/axl-86a14939-session-header
+- collapse retarget restack guard
+
 ## [0.2.0](https://github.com/ReyemTech/axle/compare/v0.1.16...v0.2.0) - 2026-12-12
 
 ### Added
