@@ -6,7 +6,8 @@
 //! note that says why auto-merge waits.
 //!
 //! Safe to run again after a lost attempt: every head is read live first (a merged PR, a
-//! moved head or a draft sends nothing), GitHub answers a second request for the same head
+//! moved head or a draft sends nothing), and so is the top PR's GitHub stack (a request that
+//! would merge a PR outside the decided run waits), GitHub answers a second request for the same head
 //! with the one already made (`409`), which is read to its end, and the audit note is not
 //! written twice. A request still being processed, or a PR GitHub does not read as ready
 //! (yet), is tried again with the executor's backoff.
@@ -115,6 +116,92 @@ fn failed(e: MergeError) -> MergeEffect {
     }
 }
 
+/// Why the request on `req.up_to` must wait, read from its GitHub stack just before it is
+/// sent: a PR below the top that the request would merge too but is neither in the decided
+/// run nor merged, the run not being the stack's members up to the top, or (a stack request)
+/// the top in no stack. `None`: the request merges exactly the decided run. A stack that
+/// cannot be read defers a stack request; for a lone PR, stacks not being available
+/// (`404`) means it is in none. Each is tried again with the executor's backoff: the next
+/// observation catches up with the stack, and the rule decides on it.
+async fn stack_unchecked(
+    client: &GithubClient,
+    repo: &RepoRef,
+    req: &AutoMergeRequest<'_>,
+) -> Option<MergeEffect> {
+    use crate::delivery::github::client::StackError;
+    let wait = |class: &str, message: String| {
+        Some(MergeEffect::Failed {
+            class: class.into(),
+            message,
+            retry: true,
+        })
+    };
+    let stack = match client.stack_for_pr(repo, req.up_to).await {
+        Ok(found) => found,
+        Err(StackError::Unavailable) if !req.stack => None,
+        Err(StackError::Gh(g)) => {
+            return wait(
+                &gh_class(&g),
+                format!("PR #{}'s GitHub stack could not be read: {g}", req.up_to),
+            );
+        }
+        Err(e) => {
+            return wait(
+                "stack_unread",
+                format!("PR #{}'s GitHub stack could not be read: {e}", req.up_to),
+            );
+        }
+    };
+    let Some(stack) = stack.filter(|s| s.open) else {
+        return if req.stack {
+            wait(
+                "stack_changed",
+                format!(
+                    "PR #{} is in no open GitHub stack now; the next pass decides again",
+                    req.up_to
+                ),
+            )
+        } else {
+            None
+        };
+    };
+    let at = stack
+        .pull_requests
+        .iter()
+        .position(|p| p.number == req.up_to)?;
+    let run: Vec<i64> = req.heads.iter().map(|(n, _)| *n).collect();
+    let below = &stack.pull_requests[..=at];
+    let unchecked: Vec<i64> = below
+        .iter()
+        .filter(|p| p.merged_at.is_none() && !run.contains(&p.number))
+        .map(|p| p.number)
+        .collect();
+    // The run is the stack's members up to the top, after the merged ones.
+    let unmerged: Vec<i64> = below
+        .iter()
+        .filter(|p| p.merged_at.is_none())
+        .map(|p| p.number)
+        .collect();
+    if unchecked.is_empty() && unmerged == run {
+        return None;
+    }
+    wait(
+        "stack_changed",
+        format!(
+            "GitHub stack #{} now merges {} with PR #{}, not the decided {}; the next pass \
+             decides again",
+            stack.number,
+            unmerged
+                .iter()
+                .map(|n| format!("#{n}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            req.up_to,
+            numbers(req.heads)
+        ),
+    )
+}
+
 impl DeliveryService {
     /// Merges (or enqueues) the run of `req` with `client`, then records the audit.
     pub async fn engine_auto_merge(
@@ -143,7 +230,9 @@ impl DeliveryService {
         }
         // A retry of a request GitHub took (its answer was lost, or it was still being
         // processed): the top merged at the decided head is this action's merge, recorded now.
-        if req.since.is_some() {
+        // Only while a request at this head is unfinished: a retry after an attempt that sent
+        // nothing (it failed before the request) did not merge it, whoever did.
+        if req.since.is_some() && self.unfinished_request(req).await.is_some() {
             let live: PullRequest = match client
                 .get_fresh(&repo, &format!("/pulls/{}", req.up_to))
                 .await
@@ -201,6 +290,12 @@ impl DeliveryService {
                     retry: true,
                 };
             }
+        }
+        // Exactly what the request merges: GitHub merges every PR below the top of its stack,
+        // so its stack is read live, and any PR below the top that is neither in the decided
+        // run nor merged (the stack changed since the snapshot) defers the request.
+        if let Some(e) = stack_unchecked(client, &repo, req).await {
+            return e;
         }
         // An earlier request at this head still unfinished (its answer was pending, or lost):
         // this attempt's failure does not show that one was refused, so it stays open.

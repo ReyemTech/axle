@@ -281,6 +281,27 @@ impl Fx {
         );
     }
 
+    /// GitHub's live stack `number` holding PR `pr`: `members` bottom to top, each with
+    /// whether it is merged.
+    fn live_stack(&self, pr: i64, number: i64, members: &[(i64, bool)]) {
+        let prs: Vec<Value> = members
+            .iter()
+            .map(|(n, merged)| {
+                json!({
+                    "number": n,
+                    "state": if *merged { "closed" } else { "open" },
+                    "merged_at": if *merged { Some("2026-12-13T09:00:00Z") } else { None },
+                })
+            })
+            .collect();
+        self.stub.get(
+            &format!("/repos/acme/web/stacks?pull_request={pr}"),
+            vec![StubResponse::ok(
+                json!([{ "id": number, "number": number, "open": true, "pull_requests": prs }]),
+            )],
+        );
+    }
+
     fn puts(&self) -> Vec<RecordedRequest> {
         self.stub
             .requests()
@@ -691,6 +712,7 @@ store_matrix!(
         f.store_snap(&top).await;
         f.live(9, &a, "clean");
         f.live(10, &b, "clean");
+        f.live_stack(10, 42, &[(9, false), (10, false)]);
         f.stub.on(
             "PUT",
             "/repos/acme/web/pulls/10/merge-async",
@@ -733,6 +755,131 @@ store_matrix!(
             child.reason.contains("covered by PR #9"),
             "{}",
             child.reason
+        );
+    }
+);
+
+store_matrix!(
+    a_stack_that_changed_since_the_snapshot_is_not_merged,
+    |store: Arc<dyn Store>| async move {
+        let (a, b) = (sha('a'), sha('b'));
+        let f = fx(
+            store,
+            &[
+                (9, "feat-a", "main", a.clone()),
+                (10, "feat-b", "feat-a", b.clone()),
+            ],
+        )
+        .await;
+        f.mode("on").await;
+        let membership = |position| StackView {
+            read_at: T0,
+            since: None,
+            membership: Some(StackMembership {
+                number: 42,
+                position,
+                size: 2,
+                open: true,
+                members: vec![9, 10],
+            }),
+        };
+        let mut bottom = snap(9, "feat-a", "main", &a);
+        bottom.stack = Some(membership(1));
+        let mut top = snap(10, "feat-b", "feat-a", &b);
+        top.stack = Some(membership(2));
+        f.store_snap(&bottom).await;
+        f.store_snap(&top).await;
+        f.live(9, &a, "clean");
+        f.live(10, &b, "clean");
+        // GitHub's stack now holds #8, open and unchecked, below #9: a request on #10 would
+        // merge it too.
+        f.live_stack(10, 42, &[(8, false), (9, false), (10, false)]);
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/10/merge-async",
+            vec![StubResponse::ok(
+                json!({ "status": "merged", "details": {} }),
+            )],
+        );
+        f.pass().await;
+        assert!(f.puts().is_empty(), "nothing is sent");
+        let row = f.newest(9).await;
+        assert_eq!(row.outcome, ActionOutcome::Failed, "{row:?}");
+        assert_eq!(row.error_class.as_deref(), Some("stack_changed"));
+        assert!(
+            row.reason.contains("now merges #8, #9, #10 with PR #10"),
+            "{}",
+            row.reason
+        );
+        // #8 merged: the same run merges on the retry.
+        f.live_stack(10, 42, &[(8, true), (9, false), (10, false)]);
+        f.clock.advance(time::Duration::minutes(5));
+        f.store_snap(&bottom).await;
+        f.store_snap(&top).await;
+        f.pass().await;
+        assert_eq!(f.puts().len(), 1, "{:?}", f.newest(9).await);
+    }
+);
+
+store_matrix!(
+    a_lone_pr_with_an_unmerged_pr_below_it_on_github_is_not_merged,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        f.live(9, &head, "clean");
+        f.live_stack(9, 42, &[(8, false), (9, false)]);
+        f.pass().await;
+        assert!(f.puts().is_empty());
+        assert_eq!(
+            f.newest(9).await.error_class.as_deref(),
+            Some("stack_changed")
+        );
+    }
+);
+
+store_matrix!(
+    a_manual_merge_after_an_unsent_attempt_is_not_auto_merges,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        let mut s = snap(9, "feat-a", "main", &head);
+        s.change.merge_state = serde_json::from_value(json!("blocked")).unwrap();
+        f.store_snap(&s).await;
+        f.live(9, &head, "blocked");
+        f.stub.on(
+            "POST",
+            "/graphql",
+            vec![StubResponse::ok(
+                json!({ "data": {"repository": {"mergeQueue": null}} }),
+            )],
+        );
+        // Attempt 1 is refused before a request is sent.
+        f.pass().await;
+        assert_eq!(f.newest(9).await.error_class.as_deref(), Some("not_ready"));
+        // Someone merges it by hand at the same head; the retry reads it merged.
+        let mut merged = live(9, &head, "clean");
+        merged["state"] = json!("closed");
+        merged["merged_at"] = json!("2026-12-13T09:30:00Z");
+        merged["merge_commit_sha"] = json!("c".repeat(40));
+        f.stub
+            .get("/repos/acme/web/pulls/9", vec![StubResponse::ok(merged)]);
+        f.clock.advance(time::Duration::minutes(5));
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        f.pass().await;
+        assert!(f.puts().is_empty());
+        assert!(f.comments(9).is_empty(), "no auto-merge comment");
+        assert!(
+            f.notes(f.tasks[0], "PR #9 merged by auto-merge")
+                .await
+                .is_empty()
+        );
+        assert!(
+            f.events(f.tasks[0], TaskEventKind::AutoMerged)
+                .await
+                .is_empty()
         );
     }
 );
@@ -1182,6 +1329,7 @@ store_matrix!(
         f.store_snap(&top).await;
         f.live(9, &a, "clean");
         f.live(10, &b, "clean");
+        f.live_stack(10, 42, &[(9, false), (10, false)]);
         f.stub.on(
         "PUT",
         "/repos/acme/web/pulls/10/merge-async",

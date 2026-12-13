@@ -457,6 +457,19 @@ fn bottom(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
         }
         Gate::Ready { note } => note,
     };
+    // GitHub's stack still holds an unmerged PR below this one: merging it would merge that
+    // PR too, whose gates nothing here checked.
+    if let Some((stack, open)) = unmerged_below(s, ctx) {
+        return Decision::skip(
+            RuleId::AUTO_MERGE,
+            format!(
+                "PR #{n} waits on {} below it in GitHub stack #{stack}: not merged, and a \
+                 merge of #{n} would merge {} too",
+                numbers(&open),
+                if open.len() == 1 { "it" } else { "them" }
+            ),
+        );
+    }
     let mut prefix = vec![n];
     let mut stop = None;
     for c in &ctx.auto_merge.above {
@@ -570,13 +583,34 @@ fn bottom(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
     })
 }
 
+/// The members below `s` in its open GitHub-registered stack, as `s`'s snapshot read it,
+/// that are not known merged (`ctx.stack_members` shows each merged one; a merge cannot be
+/// undone, so an older snapshot that shows it is still right), with the stack's number.
+/// GitHub merges every PR below the one a merge request names, so while this is not empty a
+/// request on `s` (or above it) would merge those members unchecked.
+fn unmerged_below(s: &PrSnapshot, ctx: &RuleContext) -> Option<(i64, Vec<i64>)> {
+    let m = s
+        .stack
+        .as_ref()
+        .and_then(|v| v.membership.as_ref())
+        .filter(|m| m.open)?;
+    let at = m.members.iter().position(|x| *x == s.change.number)?;
+    let open: Vec<i64> = m.members[..at]
+        .iter()
+        .copied()
+        .filter(|below| {
+            !ctx.stack_members
+                .iter()
+                .any(|p| p.change.number == *below && p.change.state == CrState::Merged)
+        })
+        .collect();
+    (!open.is_empty()).then_some((m.number, open))
+}
+
 /// Whether the cleared run `prefix` (bottom first, `s` the bottom) is consecutive in one
 /// open GitHub-registered stack, as `s`'s snapshot read it, and starts at that stack's
-/// bottom: one request on its top PR then merges exactly the run. GitHub merges every PR
-/// below the top, so a run higher up the stack counts only when each member below it is
-/// known merged (`ctx.stack_members` shows it merged; a merge cannot be undone, so an older
-/// snapshot that shows it is still right). Any other member below, open or unread, would be
-/// merged unchecked.
+/// bottom (every member below it known merged, `unmerged_below`): one request on its top PR
+/// then merges exactly the run.
 fn registered_run(s: &PrSnapshot, prefix: &[i64], ctx: &RuleContext) -> bool {
     let Some(m) = s
         .stack
@@ -589,12 +623,7 @@ fn registered_run(s: &PrSnapshot, prefix: &[i64], ctx: &RuleContext) -> bool {
     let Some(at) = m.members.iter().position(|x| *x == s.change.number) else {
         return false;
     };
-    m.members.get(at..at + prefix.len()) == Some(prefix)
-        && m.members[..at].iter().all(|below| {
-            ctx.stack_members
-                .iter()
-                .any(|p| p.change.number == *below && p.change.state == CrState::Merged)
-        })
+    m.members.get(at..at + prefix.len()) == Some(prefix) && unmerged_below(s, ctx).is_none()
 }
 
 /// What the gates read on PR `s`, for the audit: its head, CI, the reviewer's clean round on
@@ -1295,9 +1324,9 @@ mod tests {
         }
     }
 
-    /// A run that starts above the bottom of its registered stack: a request on its top would
-    /// also merge the members below it, so it is a stack merge only once each of them is
-    /// known merged.
+    /// A run that starts above the bottom of its registered stack: a request on its top (or
+    /// on its bottom alone) would also merge the members below it, so nothing is sent until
+    /// each of them is known merged.
     #[test]
     fn a_registered_run_above_an_unmerged_bottom_is_not_merged_as_a_stack() {
         let mut prs = stack(3);
@@ -1315,21 +1344,21 @@ mod tests {
                 stack_members: members,
                 ..ctx(TaskStatus::Delivering)
             };
-            act(rule(&prs[1], &[], &c))
+            rule(&prs[1], &[], &c)
         };
-        // #1 unread, or read open: #2 merges alone.
+        // #1 unread, or read open: nothing is sent, not even #2 alone (a merge of #2 would
+        // merge #1 with it).
         for members in [vec![], vec![prs[0].clone(), prs[2].clone()]] {
-            let d = decide(&members);
-            let ActionKind::MergePr { head: h, .. } = &d.kind else {
-                panic!("{:?}", d.kind)
-            };
-            assert_eq!(h, &head(2));
-            assert_eq!(d.reason, "merge PR #2; #3 follows as each one below lands");
+            let why = skip_reason(decide(&members));
+            assert!(
+                why.starts_with("PR #2 waits on #1 below it in GitHub stack #42"),
+                "{why}"
+            );
         }
         // #1 merged: the run #2, #3 is the stack's open bottom.
         let mut merged = prs[0].clone();
         merged.change.state = CrState::Merged;
-        let d = decide(&[merged, prs[2].clone()]);
+        let d = act(decide(&[merged, prs[2].clone()]));
         let ActionKind::MergeStack { up_to, heads, .. } = &d.kind else {
             panic!("{:?}", d.kind)
         };

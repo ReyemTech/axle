@@ -931,11 +931,13 @@ run is the bottom and each stacked PR above it, in order, while each clears its 
 When the run is one GitHub-registered stack, one request on its top PR merges it up to there.
 Otherwise Axle merges the bottom PR alone; the next one is merged on a later pass, once it has
 been retargeted and is the bottom (its head and review are unchanged, so no new review round
-is needed).
+is needed). GitHub merges every PR of a stack below the one a request names, so a PR whose
+GitHub stack still holds a PR below it that is not merged waits until that one is.
 
 **How it merges.** Like Merge PR: with the merge credential (`delivery.write_credential`),
 after reading every head from GitHub again (a moved head sends nothing; the next pass decides
-on the new head), with the head pinned in the request, through GitHub's async merge route
+on the new head) and the top PR's GitHub stack (a request that would also merge a PR outside
+the decided run, the stack having changed, waits), with the head pinned in the request, through GitHub's async merge route
 (which adds the PR to the merge queue when the base has one). Never as an admin. Each run of
 heads is requested once; a refusal that can clear without a push (GitHub not reading the PR
 as ready yet, a draft, a request still being processed), or a GitHub that could not be
