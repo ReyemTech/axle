@@ -36,6 +36,10 @@ pub(super) struct World {
     pub now: OffsetDateTime,
     pub all: AllEffective,
     pub wake_paused: bool,
+    /// The one project this evaluation is for, when it is for one: the task and spend reads
+    /// are then that project's only, so evaluating projects one at a time (the autonomy
+    /// pass, which must see each project's wakes before the next) costs what it did.
+    pub only: Option<ProjectId>,
     /// Every project (`list_projects`), by id.
     pub projects: HashMap<ProjectId, Project>,
     /// Live sessions (heard from within `presence_stale`) with their agents, oldest first.
@@ -65,8 +69,13 @@ pub(super) fn busy_of<'a>(
 }
 
 impl AutonomyService {
-    /// The shared reads of one evaluation.
-    pub(super) async fn world(&self, all: AllEffective, wake_paused: bool) -> StoreResult<World> {
+    /// The shared reads of one evaluation (of `only`, when set; see `World::only`).
+    pub(super) async fn world(
+        &self,
+        all: AllEffective,
+        wake_paused: bool,
+        only: Option<ProjectId>,
+    ) -> StoreResult<World> {
         let now = self.clock.now();
         let projects = self
             .store
@@ -87,11 +96,12 @@ impl AutonomyService {
             .into_iter()
             .map(|d| d.session_id)
             .collect();
-        let held = self.held_tasks().await?;
+        let held = self.held_tasks(only).await?;
         Ok(World {
             now,
             all,
             wake_paused,
+            only,
             projects,
             live,
             busy,
@@ -101,14 +111,19 @@ impl AutonomyService {
     }
 
     /// Every project's own claimed, then planning tasks (each in `list_tasks` order), in two
-    /// reads. A task shared with other projects is its home project's only: only that
-    /// project's autonomy setting, limits and thresholds apply to it.
-    pub(super) async fn held_tasks(&self) -> StoreResult<HashMap<ProjectId, Vec<Task>>> {
+    /// reads; `only`: that project's (and those shared into it, filed under their home). A
+    /// task shared with other projects is its home project's only: only that project's
+    /// autonomy setting, limits and thresholds apply to it.
+    pub(super) async fn held_tasks(
+        &self,
+        only: Option<ProjectId>,
+    ) -> StoreResult<HashMap<ProjectId, Vec<Task>>> {
         let mut out: HashMap<ProjectId, Vec<Task>> = HashMap::new();
         for status in [TaskStatus::Claimed, TaskStatus::Planning] {
             for task in self
                 .store
                 .list_tasks(&TaskFilter {
+                    project: only,
                     status: Some(status),
                     ..TaskFilter::default()
                 })
@@ -134,7 +149,7 @@ impl AutonomyService {
         let since = self.today_starts();
 
         // API spend: every project's in one read, the owner-wide budget in one more.
-        let spend = self.api_spend(since).await?;
+        let spend = self.api_spend(world.only, since).await?;
         let api_budget_all = match world.all.get(None).autonomy_budget_all_usd() {
             Some(usd) => Some(self.api_budget(None, usd, since).await?),
             None => None,
@@ -195,13 +210,15 @@ impl AutonomyService {
         Ok(out)
     }
 
-    /// API-billed usage since `since`, by project, in one read.
+    /// API-billed usage since `since`, by project (of `only`, when set), in one read.
     async fn api_spend(
         &self,
+        only: Option<ProjectId>,
         since: OffsetDateTime,
     ) -> StoreResult<HashMap<ProjectId, crate::store::UsageRow>> {
         let filter = UsageFilter {
             from: Some(since),
+            project: only,
             billing: Some(Billing::Api),
             ..UsageFilter::default()
         };

@@ -818,7 +818,7 @@ impl AutonomyService {
             .into_iter()
             .map(|p| p.id)
             .collect();
-        let world = self.world(all, paused).await?;
+        let world = self.world(all, paused, None).await?;
         self.statuses(&world, &ids).await
     }
 
@@ -841,7 +841,7 @@ impl AutonomyService {
             return Ok(Vec::new());
         }
         let paused = self.store.server_settings().await?.wake_paused;
-        let world = self.world(all, paused).await?;
+        let world = self.world(all, paused, None).await?;
         self.statuses(&world, &on).await
     }
 
@@ -873,7 +873,7 @@ impl AutonomyService {
         if resuming.is_empty() {
             return Ok(HashMap::new());
         }
-        let held = self.held_tasks().await?;
+        let held = self.held_tasks(None).await?;
         Ok(self
             .nudging_in(&held, &resuming)
             .await?
@@ -893,7 +893,7 @@ impl AutonomyService {
         if resuming.is_empty() {
             return Ok(Vec::new());
         }
-        let held = self.held_tasks().await?;
+        let held = self.held_tasks(None).await?;
         let mut nudging = self.nudging_in(&held, &resuming).await?;
         let mut planning: Vec<(Nudging, u32, u32)> = Vec::new();
         for (p, idle_minutes, max_nudges) in &resuming {
@@ -1040,7 +1040,7 @@ impl AutonomyService {
         all: AllEffective,
         wake_paused: bool,
     ) -> StoreResult<ProjectStatus> {
-        let world = self.world(all, wake_paused).await?;
+        let world = self.world(all, wake_paused, Some(project)).await?;
         Ok(self
             .statuses(&world, &[project])
             .await?
