@@ -96,7 +96,15 @@ fn one_man_page_per_visible_command_each_with_name_and_synopsis() {
     ] {
         assert!(!pages.contains_key(hidden), "{hidden}");
     }
+    let version = env!("CARGO_PKG_VERSION");
     for (name, text) in &pages {
+        // No page carries the version, so a release's bump never makes `man/` stale.
+        let th = text.lines().find(|l| l.starts_with(".TH ")).unwrap();
+        assert!(th.trim_end().ends_with(" axl"), "{name}: {th}");
+        assert!(
+            !text.contains(version),
+            "{name} carries the version {version}"
+        );
         assert!(text.contains(".SH NAME"), "{name}");
         assert!(text.contains(".SH SYNOPSIS"), "{name}");
     }
