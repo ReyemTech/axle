@@ -328,10 +328,11 @@ impl DeliveryService {
         let head_short = &head[..head.len().min(7)];
         let update = match fixed.parent {
             Some(p) => {
-                let base = defuse(&fixed.base.replace('`', ""));
                 let onto = defuse(&crate::delivery::engine::restack::shell_word(&format!(
-                    "origin/{base}"
+                    "origin/{}",
+                    fixed.base
                 )));
+                let base = defuse(&fixed.base.replace('`', ""));
                 let command = defuse(&crate::delivery::engine::restack::restack_command(
                     &pr.url,
                     &pr.head_ref.as_deref().into_iter().collect::<Vec<_>>(),
@@ -434,10 +435,10 @@ impl DeliveryService {
         since: Option<OffsetDateTime>,
     ) -> Result<Effect, DeliveryError> {
         let number = pr.number.unwrap_or_default();
-        let base = defuse(&base.replace('`', ""));
         let onto = defuse(&crate::delivery::engine::restack::shell_word(&format!(
             "origin/{base}"
         )));
+        let base = defuse(&base.replace('`', ""));
         let short = &head[..head.len().min(7)];
         let command = defuse(&crate::delivery::engine::restack::restack_command(
             &pr.url,

@@ -211,6 +211,11 @@ impl DeliveryService {
         branches: &[String],
         markers: &[RestackMarker],
     ) -> Result<(), DeliveryError> {
+        let onto = defuse(&format!(
+            "{} {}",
+            crate::delivery::engine::restack::shell_word(&format!("origin/{parent_ref}")),
+            crate::delivery::engine::restack::shell_word(&cap_chars(old_parent_tip, 64))
+        ));
         let parent_ref = defuse(&parent_ref.replace('`', ""));
         let branches: Vec<&str> = branches.iter().map(String::as_str).collect();
         let child = branches.first().copied().unwrap_or("<child-branch>");
@@ -218,11 +223,6 @@ impl DeliveryService {
             child, &branches,
         ));
         let child = defuse(&child.replace('`', ""));
-        let onto = defuse(&format!(
-            "{} {}",
-            crate::delivery::engine::restack::shell_word(&format!("origin/{parent_ref}")),
-            crate::delivery::engine::restack::shell_word(&cap_chars(old_parent_tip, 64))
-        ));
         let old_tip = cap_chars(old_parent_tip, 64);
         let new_tip = cap_chars(new_parent_tip, 64);
         let chain_label = chain

@@ -160,22 +160,34 @@ pub(crate) fn markers(
         .collect()
 }
 
+/// The literal placeholders a restack command may carry instead of a branch name, left
+/// unquoted; anything else in angle brackets is a real (if odd) branch name and is quoted.
+const PLACEHOLDERS: [&str; 2] = ["<your-branch>", "<child-branch>"];
+
 /// `word` as one shell word for a copy-pasted command: left as is when it holds only
-/// characters a shell never interprets (or is a `<placeholder>`), otherwise single-quoted.
-/// Branch names come from other tasks' PRs, and Git allows `;`, `$` and `(` in them.
-/// Backticks are dropped first, since the result sits inside a Markdown code span.
+/// characters a shell never interprets (or is one of [`PLACEHOLDERS`]), otherwise quoted.
+/// Branch names come from other tasks' PRs, and Git allows `;`, `$`, `(` and backticks in
+/// them. A word with a backtick uses ANSI-C quoting (`$'…\x60…'`), so the name is kept
+/// exactly while the Markdown code span around the command never sees a backtick.
 pub fn shell_word(word: &str) -> String {
-    let word = word.replace('`', "");
-    let placeholder = word.len() > 2
-        && word.starts_with('<')
-        && word.ends_with('>')
-        && !word[1..word.len() - 1].contains(['<', '>']);
     let safe = !word.is_empty()
         && word
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._/-+@:%,=".contains(c));
-    if safe || placeholder {
-        word
+    if safe || PLACEHOLDERS.contains(&word) {
+        word.to_string()
+    } else if word.contains('`') {
+        let mut out = String::from("$'");
+        for c in word.chars() {
+            match c {
+                '`' => out.push_str("\\x60"),
+                '\'' => out.push_str("\\'"),
+                '\\' => out.push_str("\\\\"),
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        out
     } else {
         format!("'{}'", word.replace('\'', r"'\''"))
     }
@@ -330,6 +342,11 @@ mod tests {
         );
         assert_eq!(shell_word("<your-branch>"), "<your-branch>");
         assert_eq!(shell_word("feat/$(touch x);y"), "'feat/$(touch x);y'");
+        assert_eq!(
+            shell_word("<$(touch${IFS}/tmp/pwn)>"),
+            "'<$(touch${IFS}/tmp/pwn)>'"
+        );
+        assert_eq!(shell_word("feat/a`x'y"), r"$'feat/a\x60x\'y'");
         assert_eq!(shell_word("it's"), r"'it'\''s'");
         let c = restack_command("feat/a;rm", &["feat/a;rm", "feat/b"]);
         assert!(

@@ -182,7 +182,8 @@ impl DeliveryService {
         let short = &s.head_sha[..s.head_sha.len().min(7)];
         let (subject, body) = if let Some(parent) = stack_parent {
             let parent_number = parent.number.unwrap_or_default();
-            let parent_ref = defuse(&parent.head_ref.unwrap_or_else(|| s.base_ref.clone()));
+            let raw_parent_ref = parent.head_ref.unwrap_or_else(|| s.base_ref.clone());
+            let parent_ref = defuse(&raw_parent_ref.replace('`', ""));
             let command = defuse(&crate::delivery::engine::restack::restack_command(
                 &s.head_ref,
                 &[s.head_ref.as_str()],
@@ -195,7 +196,7 @@ impl DeliveryService {
                 .unwrap_or_else(|| parent.head_sha.unwrap_or_else(|| "<old-parent-tip>".into()));
             let onto = defuse(&format!(
                 "{} {}",
-                crate::delivery::engine::restack::shell_word(&format!("origin/{parent_ref}")),
+                crate::delivery::engine::restack::shell_word(&format!("origin/{raw_parent_ref}")),
                 crate::delivery::engine::restack::shell_word(&parent_tip)
             ));
             (
