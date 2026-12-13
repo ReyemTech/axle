@@ -1198,3 +1198,76 @@ store_matrix!(
         assert_eq!(m.detail["audited"], json!(true));
     }
 );
+
+store_matrix!(
+    a_recovered_enqueue_after_a_push_gets_its_own_audit,
+    |store: Arc<dyn Store>| async move {
+        const SUBJECT: &str = "PR #9 added to the merge queue by auto-merge";
+        let a = sha('a');
+        let b = sha('b');
+        let f = fx(store, &lone(&a)).await;
+        f.mode("on").await;
+        let blocked = |head: &str| {
+            let mut s = snap(9, "feat-a", "main", head);
+            s.change.merge_state = serde_json::from_value(json!("blocked")).unwrap();
+            s
+        };
+        f.store_snap(&blocked(&a)).await;
+        f.live(9, &a, "blocked");
+        f.stub.on(
+            "POST",
+            "/graphql",
+            vec![StubResponse::ok(json!({
+                "data": {"repository": {"mergeQueue": {"id": "MQ_main"}}}
+            }))],
+        );
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/9/merge-async",
+            vec![StubResponse::ok(
+                json!({ "status": "enqueued", "details": { "state": "QUEUED", "position": 2 } }),
+            )],
+        );
+        f.pass().await;
+        assert_eq!(f.notes(f.tasks[0], SUBJECT).await.len(), 1, "audited at A");
+
+        // Removed from the queue, a push to B, and a second enqueue still pending.
+        f.store_snap(&blocked(&b)).await;
+        row(&f.state, 9, "feat-a", "main", &b, PrState::Open).await;
+        f.live(9, &b, "blocked");
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/9/merge-async",
+            vec![StubResponse::json(
+                202,
+                json!({ "uuid": UUID, "details": { "merge_method": "merge", "expected_head_sha": b } }),
+            )],
+        );
+        f.stub.get(
+            &format!("/repos/acme/web/pulls/9/merge-async/{UUID}"),
+            vec![StubResponse::ok(json!({ "status": "pending" }))],
+        );
+        f.pass().await;
+        assert_eq!(f.puts().len(), 2, "{:?}", f.rows(9).await);
+        assert_eq!(f.notes(f.tasks[0], SUBJECT).await.len(), 1);
+
+        // The observer reads B in the queue before the next pass: the recovery audits B.
+        let mut queued = blocked(&b);
+        queued.merge_queue = Some(
+            serde_json::from_value(json!({
+                "entry": { "state": "queued", "position": 1, "enqueued_at": null }
+            }))
+            .unwrap(),
+        );
+        f.store_snap(&queued).await;
+        f.pass().await;
+        assert_eq!(f.puts().len(), 2, "no third request");
+        let notes = f.notes(f.tasks[0], SUBJECT).await;
+        assert_eq!(notes.len(), 2, "{:?}", f.rows(9).await);
+        assert!(notes[0].contains("Heads: #9 `aaaaaaa`."), "{}", notes[0]);
+        assert!(notes[1].contains("Heads: #9 `bbbbbbb`."), "{}", notes[1]);
+        let events = f.events(f.tasks[0], TaskEventKind::AutoQueued).await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["heads"], json!([b]));
+    }
+);
