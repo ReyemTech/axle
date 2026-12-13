@@ -897,6 +897,70 @@ store_matrix!(a_sibling_joining_mid_round_waits, |store: Arc<
     assert_eq!(f.done("ask_stack_order").await.len(), 1);
 });
 
+// #8 joins feat/5 while the round for #6 and #7 is open; the round goes on, picks #6 and
+// moves #7 onto feat/6. #6 and #8 still share feat/5, so no stack can be registered for
+// #5 → #6 → #7: the retarget alone completes the first round, and the round for #6 and #8
+// is asked next and goes on to its own rebase.
+store_matrix!(a_round_finishes_after_a_sibling_joins, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let tp = f.task_pr(5, Some(&f.owner)).await;
+    let t6 = f.task_pr(6, Some(&f.owner)).await;
+    let t7 = f.task_pr(7, Some(&f.owner)).await;
+    f.set(tp, t6, t7).await;
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/7",
+        vec![StubResponse::ok(json!({}))],
+    );
+    f.run(true).await;
+    let first = f.order(tp).await;
+    let t8 = f.task_pr(8, Some(&f.owner)).await;
+    f.observed(&snap(8, "feat/5", json!({}))).await;
+    f.run(true).await;
+    assert_eq!(f.all_orders().await.len(), 1, "the joiner waits");
+
+    f.reply(first.id, Actor::Human, "#6 at the bottom").await;
+    f.run(true).await;
+    let pushed = json!({"change": {"head_sha": "head7b", "commits": [
+        {"sha": "head6", "authors": ["octo"]}, {"sha": "head7b", "authors": ["octo"]}
+    ]}});
+    f.observed(&snap(7, "feat/5", pushed.clone())).await;
+    f.run(true).await;
+    let patches = f.patches();
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    assert!(
+        patches[0].1.contains("\"base\":\"feat/6\""),
+        "{}",
+        patches[0].1
+    );
+    // GitHub shows #7 on feat/6, in no stack (stack_register waits for #6 and #8).
+    let mut on6 = pushed;
+    merge(&mut on6, json!({"change": {"target_branch": "feat/6"}}));
+    f.observed(&snap(7, "feat/6", on6)).await;
+    f.run(true).await;
+    assert_eq!(f.status(first.id).await, TaskStatus::Done);
+
+    // The changed set on feat/5 is asked next, and its round goes on.
+    f.run(true).await;
+    let all = f.all_orders().await;
+    assert_eq!(all.len(), 2, "{all:?}");
+    let second = all
+        .iter()
+        .find(|t| t.id != first.id)
+        .expect("a second round");
+    assert_eq!(second.title, "Order stack: #6 and #8 on feat/5");
+    assert_eq!(second.status, TaskStatus::Open);
+    f.reply(second.id, Actor::Human, "#6 at the bottom").await;
+    f.run(true).await;
+    f.run(true).await;
+    let wake = f.notes(t8, "Rebase PR #8 onto PR #6").await;
+    assert_eq!(wake.len(), 1, "{wake:?}");
+    assert_eq!(f.status(first.id).await, TaskStatus::Done);
+    assert_eq!(f.done("close_stack_order").await.len(), 1);
+});
+
 // The round was closed by hand: a changed set is not held behind it.
 store_matrix!(
     a_hand_closed_round_does_not_hold_a_changed_set,
