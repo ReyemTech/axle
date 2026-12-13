@@ -482,6 +482,195 @@ impl Seeder {
         .await;
     }
 
+    /// What the attention pages (`/ui/`, `/ui/board`, `/ui/needs`) read besides tasks, over
+    /// 30 days: `events` more task events (a tenth `pr_conflict` with a payload, a tenth
+    /// `review`, the rest renewals), a PR for every task that has one (claimed and review
+    /// tasks an open PR, done tasks a merged one; every 40th done task is turned into a
+    /// `delivering` one with an open PR failing CI), `messages` messages (every fifth to the
+    /// human, the newest 40 of those still open, the others to an agent) and `marks` engine
+    /// marks. Seed `base` and `tasks` first.
+    pub async fn ui(&self, events: i64, messages: i64, marks: i64) {
+        let scope = &self.scope;
+        let t = self.sizes.tasks;
+        // Every 40th done task delivers now.
+        let n = self.numbers(t);
+        let task = self.uid(20, "i");
+        let ids = format!("{n} SELECT {task} FROM n WHERE i % 40 = 1");
+        self.run(
+            "delivering",
+            format!(
+                "UPDATE tasks SET status = 'delivering', done_at = NULL, delivery_stage = 'in_pr'
+                  WHERE id IN ({ids})"
+            ),
+        )
+        .await;
+        let n = self.numbers(events);
+        let (id, task) = (self.uid(50, "i"), self.uid(20, &format!("(i % {t})")));
+        let at = self.ago(&format!("i * {} / {events}", 30 * DAY));
+        let payload = if self.raw.is_sqlite() {
+            "'{\"number\":' || (1 + i % {t}) || ',\"conflicting\":' || CASE WHEN i % 20 = 0 THEN 'true' ELSE 'false' END || ',\"base\":\"main\"}'".replace("{t}", &t.to_string())
+        } else {
+            format!(
+                "jsonb_build_object('number', 1 + (i % {t}), 'conflicting', i % 20 = 0, 'base', 'main')"
+            )
+        };
+        self.run(
+            "ui task_events",
+            format!(
+                "{n} INSERT INTO task_events (scope_id, id, task_id, kind, payload, created_at)
+             SELECT {scope}, {id}, {task},
+                    CASE WHEN i % 10 = 0 THEN 'pr_conflict' WHEN i % 10 = 1 THEN 'review'
+                         ELSE 'renewed' END,
+                    CASE WHEN i % 10 = 0 THEN {payload} END, {at}
+               FROM n"
+            ),
+        )
+        .await;
+        let n = self.numbers(t);
+        let (task, project) = (self.uid(20, "i"), self.uid(1, "(i % 30) % 5"));
+        let at = self.ago(&format!("7200 + i * {} / {t} - 1800", 400 * DAY));
+        let failing = self.json(r#"["test"]"#);
+        let none = self.json("[]");
+        self.run(
+            "ui task_prs",
+            format!(
+                "{n} INSERT INTO task_prs (scope_id, task_id, project_id, repo, number, url,
+                     linked_by, head_ref, base_ref, head_sha, state, merged_at, ci_state,
+                     ci_failing, linked_at, default_branch, mergeable)
+             SELECT {scope}, {task}, {project}, 'bench/r' || (i % {REPOS}), 1 + i,
+                    'https://github.com/bench/r' || (i % {REPOS}) || '/pull/' || (1 + i),
+                    'agent', 'b' || i, 'main', 'h' || i,
+                    CASE WHEN i % 20 < 14 AND i % 40 <> 1 THEN 'merged' ELSE 'open' END,
+                    CASE WHEN i % 20 < 14 AND i % 40 <> 1 THEN {at} END,
+                    CASE WHEN i % 40 = 1 THEN 'failing' ELSE 'passing' END,
+                    CASE WHEN i % 40 = 1 THEN {failing} ELSE {none} END,
+                    {at}, 'main', CASE WHEN i % 7 = 0 THEN 'dirty' ELSE 'clean' END
+               FROM n WHERE i % 20 < 14 OR i % 20 IN (16, 17)"
+            ),
+        )
+        .await;
+        let n = self.numbers(messages);
+        let (id, agent, session, project, task) = (
+            self.uid(51, "i"),
+            self.uid(2, "i % 30"),
+            self.uid(3, "i % 30"),
+            self.uid(1, "(i % 30) % 5"),
+            self.uid(20, &format!("(i % {t})")),
+        );
+        let to = self.uid(2, "(i + 1) % 30");
+        let at = self.ago(&format!("({messages} - i) * {} / {messages}", 30 * DAY));
+        // Postgres numbers `seq` itself (an identity column), in insert order.
+        let (seq_col, seq) = if self.raw.is_sqlite() {
+            ("seq, ", "1000000 + i, ")
+        } else {
+            ("", "")
+        };
+        self.run(
+            "ui messages",
+            format!(
+                "{n} INSERT INTO messages (scope_id, id, {seq_col}project_id, from_agent_id,
+                     from_session_id, to_kind, to_id, task_id, subject, body, importance,
+                     created_at, kind)
+             SELECT {scope}, {id}, {seq}{project}, {agent}, {session},
+                    CASE WHEN i % 5 = 0 THEN 'human' ELSE 'agent' END,
+                    CASE WHEN i % 5 = 0 THEN NULL ELSE {to} END,
+                    CASE WHEN i % 3 = 0 THEN {task} END,
+                    'bench message ' || i, 'body of bench message ' || i,
+                    CASE i % 4 WHEN 0 THEN 'urgent' WHEN 1 THEN 'high' ELSE 'normal' END,
+                    {at}, 'message'
+               FROM n ORDER BY i"
+            ),
+        )
+        .await;
+        let acked = self.ago("0");
+        self.run(
+            "ui message_recipients",
+            format!(
+                "{n} INSERT INTO message_recipients (scope_id, message_id, recipient_agent_id,
+                     delivered_at, acked_at)
+             SELECT {scope}, {id}, CASE WHEN i % 5 = 0 THEN NULL ELSE {to} END, {at},
+                    CASE WHEN i % 5 = 0 AND i >= {messages} - 200 THEN NULL ELSE {acked} END
+               FROM n"
+            ),
+        )
+        .await;
+        let n = self.numbers(marks);
+        let id = self.uid(52, "i");
+        let at = self.ago(&format!("i * {} / {marks}", 30 * DAY));
+        let detail = self.json("{}");
+        self.run(
+            "ui engine_marks",
+            format!(
+                "{n} INSERT INTO engine_marks (scope_id, id, forge, host, repo_path, number,
+                     head_sha, rule, detail, created_at)
+             SELECT {scope}, {id}, 'github', 'github.com', 'bench/r' || (i % {REPOS}), 1 + i,
+                    'h' || i, CASE WHEN i % 2 = 0 THEN 'main_red' ELSE 'review_request' END,
+                    {detail}, {at}
+               FROM n"
+            ),
+        )
+        .await;
+    }
+
+    /// The open PRs' changed files and the live tasks' history, as a busy repository has
+    /// them: each open PR (`ui`'s) reserves `files` of 120 files (so most open PRs overlap
+    /// most others), each claimed task declares two globs, and every task with an open PR
+    /// has `renewals` lease renewals over the last three days. Seed `ui` first.
+    pub async fn ui_overlap(&self, files: i64, renewals: i64) {
+        let scope = &self.scope;
+        let t = self.sizes.tasks;
+        let open = "(i % 20 IN (16, 17) OR i % 40 = 1)";
+        let n = self.numbers(t * files);
+        let task = self.uid(20, &format!("(i / {files})"));
+        let row = format!("(i / {files})");
+        let at = self.ago("86400");
+        self.run(
+            "ui pr reservations",
+            format!(
+                "{n} INSERT INTO file_reservations (scope_id, task_id, source, glob, agent_id,
+                     declared_at, pr_repo, pr_number)
+             SELECT {scope}, {task}, 'pr',
+                    'src/area' || ((i % {files}) * 7 % 12) || '/file' || (({row} * 3 + i % {files}) % 120) || '.rs',
+                    NULL, {at}, 'bench/r' || ({row} % {REPOS}), 1 + {row}
+               FROM n WHERE {}
+             ON CONFLICT DO NOTHING",
+                open.replace('i', &row)
+            ),
+        )
+        .await;
+        let n = self.numbers(t * 2);
+        let (task, agent) = (self.uid(20, "(i / 2)"), self.uid(2, "((i / 2) % 30)"));
+        self.run(
+            "ui declared reservations",
+            format!(
+                "{n} INSERT INTO file_reservations (scope_id, task_id, source, glob, agent_id,
+                     declared_at, pr_repo, pr_number)
+             SELECT {scope}, {task}, 'declared',
+                    CASE WHEN i % 2 = 0 THEN 'src/area' || ((i / 2) % 12) || '/**'
+                         ELSE 'tests/*_' || ((i / 2) % 9) || '.rs' END,
+                    {agent}, {at}, '', 0
+               FROM n WHERE (i / 2) % 20 = 16"
+            ),
+        )
+        .await;
+        let n = self.numbers(t * renewals);
+        let (id, task) = (
+            self.uid(53, "i"),
+            self.uid(20, &format!("(i / {renewals})")),
+        );
+        let at = self.ago(&format!("(i % {renewals}) * {} / {renewals}", 3 * DAY));
+        let row = format!("(i / {renewals})");
+        self.run(
+            "ui renewals",
+            format!(
+                "{n} INSERT INTO task_events (scope_id, id, task_id, kind, created_at)
+             SELECT {scope}, {id}, {task}, 'renewed', {at} FROM n WHERE {}",
+                open.replace('i', &row)
+            ),
+        )
+        .await;
+    }
+
     /// Fresh planner statistics on Postgres (autovacuum would have them on a live server);
     /// SQLite is left as the server leaves it (no `ANALYZE`).
     pub async fn analyze(&self) {

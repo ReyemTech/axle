@@ -214,8 +214,38 @@ enum Seg {
     Any,
     Lit(String),
     /// A segment with `*`, `?` or a `[...]` class.
-    Wild(String),
+    Wild(Wild),
 }
+
+/// A wildcard segment and its matcher, built once when the glob is compiled (building a
+/// `globset` matcher compiles a regex, far dearer than a match). Equal by text.
+#[derive(Debug, Clone)]
+struct Wild {
+    text: String,
+    /// `None`: the segment does not compile, and is taken to match anything.
+    matcher: Option<std::sync::Arc<globset::GlobMatcher>>,
+}
+
+impl Wild {
+    fn new(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            matcher: GlobBuilder::new(text)
+                .literal_separator(true)
+                .build()
+                .ok()
+                .map(|g| std::sync::Arc::new(g.compile_matcher())),
+        }
+    }
+}
+
+impl PartialEq for Wild {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for Wild {}
 
 fn has_meta(s: &str) -> bool {
     s.contains(['*', '?', '['])
@@ -233,7 +263,7 @@ fn segments(pattern: &str) -> Vec<Seg> {
             "**" => Seg::Any,
             s if has_meta(s) => match unescape(s) {
                 Some(lit) => Seg::Lit(lit),
-                None => Seg::Wild(s.to_string()),
+                None => Seg::Wild(Wild::new(s)),
             },
             s => Seg::Lit(s.to_string()),
         })
@@ -308,12 +338,8 @@ fn meets(a: &Compiled, b: &Compiled) -> bool {
 
 /// Whether the one-segment glob `pattern` matches `text`; a glob that does not compile is
 /// taken to match (the rule errs towards warning).
-fn seg_match(pattern: &str, text: &str) -> bool {
-    GlobBuilder::new(pattern)
-        .literal_separator(true)
-        .build()
-        .map(|g| g.compile_matcher().is_match(text))
-        .unwrap_or(true)
+fn seg_match(pattern: &Wild, text: &str) -> bool {
+    pattern.matcher.as_ref().is_none_or(|m| m.is_match(text))
 }
 
 /// Literal characters before the first wildcard.
@@ -331,10 +357,11 @@ fn seg_meet(a: &Seg, b: &Seg) -> bool {
     match (a, b) {
         (Seg::Lit(x), Seg::Lit(y)) => x == y,
         (Seg::Lit(l), Seg::Wild(w)) | (Seg::Wild(w), Seg::Lit(l)) => seg_match(w, l),
-        (Seg::Wild(x), Seg::Wild(y)) => {
-            if seg_match(x, y) || seg_match(y, x) {
+        (Seg::Wild(wx), Seg::Wild(wy)) => {
+            if seg_match(wx, &wy.text) || seg_match(wy, &wx.text) {
                 return true;
             }
+            let (x, y) = (wx.text.as_str(), wy.text.as_str());
             let (px, py) = (literal_prefix(x), literal_prefix(y));
             let (sx, sy) = (literal_suffix(x), literal_suffix(y));
             (px.starts_with(py) || py.starts_with(px)) && (sx.ends_with(sy) || sy.ends_with(sx))
@@ -482,47 +509,125 @@ pub fn overlaps_except(
     live: &[LiveReservation],
     skip: impl Fn(&Task) -> bool,
 ) -> Vec<Overlap> {
-    let compiled: Vec<(&String, Compiled)> = mine.iter().map(|m| (m, compile(m))).collect();
-    let mut order = Vec::new();
-    let mut by_task: BTreeMap<TaskId, Hit> = BTreeMap::new();
-    for r in live {
-        if r.task.project_id != project || skip(&r.task) {
-            continue;
+    let mine: Vec<(&String, Compiled)> = mine.iter().map(|m| (m, compile(m))).collect();
+    let mine: Vec<(&String, &Compiled)> = mine.iter().map(|(m, c)| (*m, c)).collect();
+    PreparedReservations::new(live).overlaps_in(project, &mine, 0..live.len(), skip)
+}
+
+/// Live reservations with every glob compiled once, for a render that compares many of them
+/// with each other (the board's overlap counts, Needs you's PR overlap pairs): the same
+/// answers as `overlaps_with`, without compiling each glob again for every comparison.
+pub struct PreparedReservations<'a> {
+    live: &'a [LiveReservation],
+    compiled: Vec<Vec<(&'a String, Compiled)>>,
+}
+
+impl<'a> PreparedReservations<'a> {
+    pub fn new(live: &'a [LiveReservation]) -> Self {
+        let compiled = live
+            .iter()
+            .map(|r| r.paths.iter().map(|p| (p, compile(p))).collect())
+            .collect();
+        Self { live, compiled }
+    }
+
+    /// `overlaps_with(task, project, paths_of(task), live)` for each live task: how many
+    /// other live tasks its reservations overlap.
+    pub fn overlap_counts(&self) -> std::collections::HashMap<TaskId, usize> {
+        let mut counts = std::collections::HashMap::new();
+        for r in self.live {
+            if counts.contains_key(&r.task.id) {
+                continue;
+            }
+            // `paths_of`: every glob of the task, each once.
+            let mut seen = BTreeSet::new();
+            let mine: Vec<(&String, &Compiled)> = self
+                .live
+                .iter()
+                .zip(&self.compiled)
+                .filter(|(o, _)| o.task.id == r.task.id)
+                .flat_map(|(_, c)| c.iter())
+                .filter(|(p, _)| seen.insert(*p))
+                .map(|(p, c)| (*p, c))
+                .collect();
+            let mut hit: BTreeSet<TaskId> = BTreeSet::new();
+            for (o, theirs) in self.live.iter().zip(&self.compiled) {
+                if o.task.project_id != r.task.project_id
+                    || o.task.id == r.task.id
+                    || hit.contains(&o.task.id)
+                {
+                    continue;
+                }
+                if theirs
+                    .iter()
+                    .any(|(_, t)| mine.iter().any(|(_, m)| meets(t, m)))
+                {
+                    hit.insert(o.task.id);
+                }
+            }
+            counts.insert(r.task.id, hit.len());
         }
-        for theirs in &r.paths {
-            let t = compile(theirs);
-            for (m, c) in &compiled {
-                if meets(&t, c) {
-                    let e = by_task.entry(r.task.id).or_insert_with(|| {
-                        order.push(r.task.clone());
-                        Hit::default()
-                    });
-                    e.theirs.insert(theirs.clone());
-                    e.mine.insert((*m).clone());
-                    match r.source {
-                        ReservationSource::Declared => e.declared = true,
-                        // `pr` rows exist only for a PR with a number.
-                        ReservationSource::Pr => e.pr = e.pr.or(r.pr),
+        counts
+    }
+
+    /// `overlaps_with(live[i].task.id, live[i].task.project_id, &live[i].paths,
+    /// &live[j..=j])`: whether entry `i`'s globs overlap entry `j`'s, as that would answer.
+    pub fn overlap_between(&self, i: usize, j: usize) -> Option<Overlap> {
+        let r = &self.live[i];
+        let mine: Vec<(&String, &Compiled)> =
+            self.compiled[i].iter().map(|(p, c)| (*p, c)).collect();
+        self.overlaps_in(r.task.project_id, &mine, j..j + 1, |t| t.id == r.task.id)
+            .pop()
+    }
+
+    fn overlaps_in(
+        &self,
+        project: ProjectId,
+        compiled: &[(&String, &Compiled)],
+        entries: std::ops::Range<usize>,
+        skip: impl Fn(&Task) -> bool,
+    ) -> Vec<Overlap> {
+        let mut order = Vec::new();
+        let mut by_task: BTreeMap<TaskId, Hit> = BTreeMap::new();
+        for k in entries {
+            let r = &self.live[k];
+            if r.task.project_id != project || skip(&r.task) {
+                continue;
+            }
+            for (theirs, t) in &self.compiled[k] {
+                for (m, c) in compiled {
+                    if meets(t, c) {
+                        let e = by_task.entry(r.task.id).or_insert_with(|| {
+                            order.push(r.task.clone());
+                            Hit::default()
+                        });
+                        e.theirs.insert((*theirs).clone());
+                        e.mine.insert((*m).clone());
+                        match r.source {
+                            ReservationSource::Declared => e.declared = true,
+                            // `pr` rows exist only for a PR with a number.
+                            ReservationSource::Pr => e.pr = e.pr.or(r.pr),
+                        }
                     }
                 }
             }
         }
+        order
+            .into_iter()
+            .map(|t| {
+                let hit = by_task.remove(&t.id).unwrap_or_default();
+                Overlap {
+                    task: t,
+                    theirs: hit.theirs.into_iter().collect(),
+                    mine: hit.mine.into_iter().collect(),
+                    declared: hit.declared,
+                    pr: hit.pr,
+                    branch: None,
+                    open_pr: None,
+                }
+            })
+            .collect()
     }
-    order
-        .into_iter()
-        .map(|t| {
-            let hit = by_task.remove(&t.id).unwrap_or_default();
-            Overlap {
-                task: t,
-                theirs: hit.theirs.into_iter().collect(),
-                mine: hit.mine.into_iter().collect(),
-                declared: hit.declared,
-                pr: hit.pr,
-                branch: None,
-                open_pr: None,
-            }
-        })
-        .collect()
 }
 
 /// Branch names never offered as a base to stack on: a default branch is where stacked work

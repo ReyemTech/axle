@@ -1055,15 +1055,8 @@ impl OverlapCounts {
         now: OffsetDateTime,
     ) -> StoreResult<Self> {
         let live = store.live_reservations(project, now).await?;
-        let mut counts = HashMap::new();
-        for r in &live {
-            if counts.contains_key(&r.task.id) {
-                continue;
-            }
-            let mine = crate::store::paths_of(r.task.id, &live);
-            let n = crate::store::overlaps_with(r.task.id, r.task.project_id, &mine, &live).len();
-            counts.insert(r.task.id, n);
-        }
+        // Every glob compiled once, not once per comparison.
+        let counts = crate::store::PreparedReservations::new(&live).overlap_counts();
         Ok(Self(counts, HashMap::new()))
     }
 

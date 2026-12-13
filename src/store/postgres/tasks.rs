@@ -908,7 +908,7 @@ impl PostgresStore {
             "SELECT DISTINCT ON (task_id) id, task_id, kind, actor_agent_id, actor_session_id,
                     note, payload::text AS payload, created_at
                FROM task_events
-              WHERE task_id = ANY($1) AND kind = $2
+              WHERE scope_id = axl_current_scope() AND task_id = ANY($1) AND kind = $2
               ORDER BY task_id, created_at DESC, id DESC",
         )
         .bind(&ids)
@@ -930,7 +930,7 @@ impl PostgresStore {
             "SELECT id, task_id, kind, actor_agent_id, actor_session_id, note,
                     payload::text AS payload, created_at
                FROM task_events
-              WHERE task_id = ANY($1) AND kind = $2
+              WHERE scope_id = axl_current_scope() AND task_id = ANY($1) AND kind = $2
               ORDER BY created_at, id",
         )
         .bind(&ids)
