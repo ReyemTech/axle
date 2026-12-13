@@ -13,7 +13,8 @@ use uuid::Uuid;
 use super::engine_effects::Effect;
 use super::{DeliveryError, DeliveryService};
 use crate::delivery::engine::decide::stack_order::{
-    MARK_COORDINATOR, MARK_ESCALATED_AT, MARK_HEAD, MARK_TASK, mark_rule, options, title,
+    MARK_ASKED_AT, MARK_CLOSED, MARK_COORDINATOR, MARK_ESCALATED_AT, MARK_HEAD, MARK_TASK,
+    mark_rule, options, title,
 };
 use crate::delivery::github::client::GithubClient;
 use crate::delivery::links::RepoRef;
@@ -64,6 +65,15 @@ fn question(prs: &[i64], branch: &str, recommended: Option<i64>) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     )
+}
+
+/// What closing an ordering task needs: the task, its set (to flag the mark) and whether
+/// the order is in place (done) or the set broke (cancelled).
+pub struct OrderClose<'a> {
+    pub order_task: Uuid,
+    pub parent: i64,
+    pub prs: &'a [i64],
+    pub done: bool,
 }
 
 impl DeliveryService {
@@ -137,12 +147,17 @@ impl DeliveryService {
         ask: OrderAsk<'_>,
     ) -> Result<Effect, DeliveryError> {
         let (parent_key, rule, mark) = self.order_mark(key, ask.parent, ask.prs).await?;
-        if let Some(m) = mark {
-            return Ok(Effect::Already(format!(
-                "the ordering task {} was asked already",
-                m.detail[MARK_TASK].as_str().unwrap_or("?")
-            )));
-        }
+        // A mark whose task the engine closed is an earlier round: this set formed again.
+        let replaces = match mark {
+            Some(m) if m.detail[MARK_CLOSED].as_bool() == Some(true) => true,
+            Some(m) => {
+                return Ok(Effect::Already(format!(
+                    "the ordering task {} was asked already",
+                    m.detail[MARK_TASK].as_str().unwrap_or("?")
+                )));
+            }
+            None => false,
+        };
         let Some(parent) = self.store.get_task(TaskId::from(ask.parent_task)).await? else {
             return Ok(Effect::Failed {
                 class: "not_found".into(),
@@ -237,16 +252,24 @@ impl DeliveryService {
             MARK_TASK: order.id.to_string(),
             MARK_COORDINATOR: ask.coordinator.map(|a| a.to_string()),
             MARK_ESCALATED_AT: null,
+            MARK_ASKED_AT: self
+                .clock
+                .now()
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok(),
         });
-        self.store
-            .put_engine_mark(&EngineMarkWrite {
-                key: &parent_key,
-                head_sha: MARK_HEAD,
-                rule: &rule,
-                detail: &detail,
-                now: self.clock.now(),
-            })
-            .await?;
+        let write = EngineMarkWrite {
+            key: &parent_key,
+            head_sha: MARK_HEAD,
+            rule: &rule,
+            detail: &detail,
+            now: self.clock.now(),
+        };
+        if replaces {
+            self.store.update_engine_mark(&write).await?;
+        } else {
+            self.store.put_engine_mark(&write).await?;
+        }
         Ok(Effect::Done(format!(
             "asked {} in the ordering task {}",
             match ask.coordinator {
@@ -406,9 +429,15 @@ impl DeliveryService {
     pub async fn engine_stack_order_close(
         &self,
         tasks: &TaskService,
-        order_task: Uuid,
-        done: bool,
+        key: &PrKey,
+        close: OrderClose<'_>,
     ) -> Result<Effect, DeliveryError> {
+        let OrderClose {
+            order_task,
+            parent,
+            prs,
+            done,
+        } = close;
         let id = TaskId::from(order_task);
         match self.store.get_task(id).await? {
             None => return Ok(Effect::Already(format!("task {order_task} is gone"))),
@@ -419,6 +448,24 @@ impl DeliveryService {
                 )));
             }
             Some(_) => {}
+        }
+        // Closed by the engine: a set that forms again later is asked anew. Written first, so
+        // a close that fails after it still leaves the round re-askable once the task closes.
+        let (parent_key, rule, mark) = self.order_mark(key, parent, prs).await?;
+        if let Some(m) = mark
+            && m.detail[MARK_TASK].as_str() == Some(order_task.to_string().as_str())
+        {
+            let mut detail = m.detail.clone();
+            detail[MARK_CLOSED] = serde_json::Value::Bool(true);
+            self.store
+                .update_engine_mark(&EngineMarkWrite {
+                    key: &parent_key,
+                    head_sha: MARK_HEAD,
+                    rule: &rule,
+                    detail: &detail,
+                    now: self.clock.now(),
+                })
+                .await?;
         }
         let closed = if done {
             tasks

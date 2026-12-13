@@ -761,6 +761,17 @@ impl RulePass {
                 .await?
                 .into_iter()
                 .find(|m| m.rule == rule && m.head_sha == stack_order::MARK_HEAD);
+            // A mark whose task the engine closed: the set formed again, a new round.
+            let mut previous = None;
+            let mark = match mark {
+                Some(m) if m.detail[stack_order::MARK_CLOSED].as_bool() == Some(true) => {
+                    previous = m.detail[stack_order::MARK_TASK]
+                        .as_str()
+                        .and_then(|t| Uuid::parse_str(t).ok());
+                    None
+                }
+                other => other,
+            };
             let ask = match mark {
                 None => None,
                 Some(m) => {
@@ -792,7 +803,16 @@ impl RulePass {
                             Some(OrderAsk {
                                 task,
                                 status,
-                                asked_at: m.created_at,
+                                asked_at: m.detail[stack_order::MARK_ASKED_AT]
+                                    .as_str()
+                                    .and_then(|a| {
+                                        time::OffsetDateTime::parse(
+                                            a,
+                                            &time::format_description::well_known::Rfc3339,
+                                        )
+                                        .ok()
+                                    })
+                                    .unwrap_or(m.created_at),
                                 coordinator: m.detail[stack_order::MARK_COORDINATOR]
                                     .as_str()
                                     .and_then(|a| Uuid::parse_str(a).ok()),
@@ -809,6 +829,7 @@ impl RulePass {
                 members,
                 coordinator,
                 ask,
+                previous,
             });
         }
         Ok(out)

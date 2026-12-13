@@ -71,6 +71,13 @@ pub const MARK_TASK: &str = "task";
 pub const MARK_COORDINATOR: &str = "coordinator";
 /// When the unanswered question was escalated to the human (RFC 3339), once.
 pub const MARK_ESCALATED_AT: &str = "escalated_at";
+/// When the question was asked (RFC 3339): the mark's `created_at` is kept when a later
+/// round replaces the mark, so the stall is timed from this.
+pub const MARK_ASKED_AT: &str = "asked_at";
+/// Set (true) once the engine closed the ordering task (order in place, or the set broke): a
+/// sibling set that forms again later is a new arrangement and is asked again. A task the
+/// coordinator or the human closed by hand leaves no `closed`, so it is not asked again.
+pub const MARK_CLOSED: &str = "closed";
 /// The quick replies a question carries at most (the UI's limit); any sibling can still be
 /// named in a post.
 pub const MAX_OPTIONS: usize = 4;
@@ -161,6 +168,9 @@ pub struct SiblingSet {
     pub coordinator: Coordinator,
     /// The ordering task, once asked.
     pub ask: Option<OrderAsk>,
+    /// The earlier ordering task of this same set, which the engine closed: the set formed
+    /// again and is asked anew.
+    pub previous: Option<Uuid>,
 }
 
 impl SiblingSet {
@@ -356,7 +366,8 @@ pub fn facts(set: &SiblingSet, recommended: i64) -> String {
 }
 
 /// Whether `upper`'s stored commits prove it was rebased onto `lower`: they hold `lower`'s
-/// head, or one of `lower`'s own commits (a later push to `lower` does not undo the proof).
+/// head. A shared older commit proves nothing (two siblings branched from one unmerged commit
+/// both list it), so a push to `lower` after the rebase waits until `upper` is rebased again.
 pub fn pushed(upper: &PrSnapshot, lower: &PrSnapshot) -> bool {
     let has = |sha: &str| {
         !sha.is_empty()
@@ -366,7 +377,7 @@ pub fn pushed(upper: &PrSnapshot, lower: &PrSnapshot) -> bool {
                 .iter()
                 .any(|c| c.sha.eq_ignore_ascii_case(sha))
     };
-    has(&lower.change.head_sha) || lower.change.commits.iter().any(|c| has(&c.sha))
+    has(&lower.change.head_sha)
 }
 
 /// Whether the order is in place: every upper PR targets `lower`'s branch and, with one
@@ -483,8 +494,12 @@ fn decide_set(
             Coordinator::Agent(a) => format!("coordinator agent {a}"),
             Coordinator::Human => "the human".to_string(),
         };
+        let ask_key = match set.previous {
+            Some(prev) => format!("{set_key}:ask:after:{prev}"),
+            None => format!("{set_key}:ask"),
+        };
         return act(
-            format!("{set_key}:ask"),
+            ask_key,
             format!(
                 "siblings {} on `{branch}`: ask {to} which goes at the bottom",
                 hashes(&prs)
@@ -722,6 +737,7 @@ mod tests {
                 .collect(),
             coordinator,
             ask,
+            previous: None,
         }
     }
 
@@ -1089,5 +1105,36 @@ mod tests {
             decide_with(&lone, &c, true),
             Decision::Skip { .. }
         ));
+    }
+
+    fn commit(sha: &str) -> Commit {
+        Commit {
+            sha: sha.into(),
+            authors: vec![],
+        }
+    }
+
+    #[test]
+    fn a_shared_older_commit_is_no_proof_of_the_rebase() {
+        let mut lower = pr(6, "feat/6", "feat/b", None);
+        lower.change.head_sha = "l2".into();
+        lower.change.commits = vec![commit("c0"), commit("l2")];
+        let mut upper = pr(7, "feat/7", "feat/b", None);
+        upper.change.commits = vec![commit("c0"), commit("u1")];
+        assert!(!pushed(&upper, &lower));
+        upper.change.commits = vec![commit("c0"), commit("l2"), commit("u2")];
+        assert!(pushed(&upper, &lower));
+    }
+
+    #[test]
+    fn a_set_formed_again_asks_under_a_new_key() {
+        let first = with(set(&[6, 7], Coordinator::Human, None));
+        let mut again = set(&[6, 7], Coordinator::Human, None);
+        again.previous = Some(ORDER);
+        let again = with(again);
+        let a = acted(decide_with(&member(&first, 6), &first, true));
+        let b = acted(decide_with(&member(&again, 6), &again, true));
+        assert_ne!(a.idempotency_key, b.idempotency_key);
+        assert!(b.idempotency_key.ends_with(&format!(":ask:after:{ORDER}")));
     }
 }

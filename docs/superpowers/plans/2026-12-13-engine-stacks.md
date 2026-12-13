@@ -40,10 +40,14 @@
 
 ## Phase 3: sibling ordering
 
-- [ ] Detect siblings (two open PRs on one head) in the chain walk.
-- [ ] Coordinator note with `options`, stored answer as an engine mark.
-- [ ] Setting `delivery.stack_siblings` (`ask`/`skip`).
-- [ ] Tests for the note, the stored order and the follow-up registration.
+- [x] Detect siblings (two open PRs on one head) in the chain walk.
+- [x] Coordinator note with `options`, stored answer as an engine mark. (Owner's v2 plan: an
+      ordering subtask routed to the coordinator, answered by quick reply in its thread; the
+      engine mark links the set to it. Rule `stack_order`.)
+- [x] ~~Setting `delivery.stack_siblings` (`ask`/`skip`).~~ Dropped in v2: `delivery.register_stacks`
+      switches it off.
+- [x] Tests for the note, the stored order and the follow-up registration
+      (`tests/engine_stack_order.rs`).
 
 ## Phase 4: shorter agent notes
 

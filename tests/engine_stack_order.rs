@@ -787,3 +787,33 @@ store_matrix!(
         assert!(acted.is_empty(), "{acted:?}");
     }
 );
+
+// A set the engine closed (here: a sibling closed, so the question was moot) that forms again
+// later is a new arrangement: it is asked in a new ordering task, once.
+store_matrix!(a_set_that_forms_again_is_asked_again, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let tp = f.task_pr(5, Some(&f.owner)).await;
+    let t6 = f.task_pr(6, Some(&f.owner)).await;
+    let t7 = f.task_pr(7, Some(&f.owner)).await;
+    f.set(tp, t6, t7).await;
+    f.run(true).await;
+    let first = f.order(tp).await;
+    // #7 closes: the set broke and the engine cancels the question.
+    f.observed(&snap(7, "feat/5", json!({"change": {"state": "closed"}})))
+        .await;
+    f.run(true).await;
+    assert_eq!(f.status(first.id).await, TaskStatus::Cancelled);
+    // #7 reopens: the same set again, asked anew.
+    f.observed(&snap(7, "feat/5", json!({}))).await;
+    f.run(true).await;
+    f.run(true).await;
+    let orders = f.orders(tp).await;
+    assert_eq!(orders.len(), 2, "{orders:?}");
+    let second = orders.iter().find(|t| t.id != first.id).unwrap();
+    assert_eq!(f.status(second.id).await, TaskStatus::Open);
+    assert_eq!(f.done("ask_stack_order").await.len(), 2);
+    // Not stalled at once: the new round is timed from its own question.
+    assert!(f.done("escalate_stack_order").await.is_empty());
+});

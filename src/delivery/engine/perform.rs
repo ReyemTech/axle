@@ -17,7 +17,7 @@ use super::restack::{merged_chain, restack_guidance};
 use crate::delivery::github::client::{GhError, GithubClient};
 use crate::domain::{Task, TaskPr};
 use crate::service::delivery::engine_effects::{Effect, Feedback, MainFixed, StackOp};
-use crate::service::delivery::stack_order::{OrderAsk, OrderRebase};
+use crate::service::delivery::stack_order::{OrderAsk, OrderClose, OrderRebase};
 use crate::service::delivery::{DeliveryError, DeliveryService};
 use crate::service::tasks::TaskService;
 use crate::store::PrKey;
@@ -450,14 +450,22 @@ impl ServicePerformer {
                     .await?
             }
             ActionKind::CloseStackOrder {
-                order_task, done, ..
+                order_task,
+                parent,
+                prs,
+                done,
             } => {
                 let tasks = match self.tasks() {
                     Ok(t) => t,
                     Err(e) => return Ok(Some(e)),
                 };
-                d.engine_stack_order_close(tasks, *order_task, *done)
-                    .await?
+                let close = OrderClose {
+                    order_task: *order_task,
+                    parent: *parent,
+                    prs,
+                    done: *done,
+                };
+                d.engine_stack_order_close(tasks, t.key, close).await?
             }
             ActionKind::Custom { .. } => unreachable!("custom kinds go to their handler"),
         }))
