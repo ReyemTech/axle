@@ -691,9 +691,29 @@ impl RulePass {
                 prs.push(number);
                 prs.sort_unstable();
                 prs.dedup();
-                if !wanted
-                    .iter()
-                    .any(|(p, w)| p.change.number == parent.change.number && *w == prs)
+                // A round still open on this parent for a different set that shares a PR
+                // (a sibling joined or left mid-round): finish it first, so two ordering
+                // tasks never pick competing bottoms. The set is asked again once it closes.
+                let mut busy = false;
+                for m in self.store.engine_marks(&parent.key()).await? {
+                    if m.head_sha != stack_order::MARK_HEAD
+                        || m.detail[stack_order::MARK_CLOSED].as_bool() == Some(true)
+                    {
+                        continue;
+                    }
+                    if let Some((_, p, w)) = stack_order::parse_mark_rule(&m.rule)
+                        && p == parent.change.number
+                        && w != prs
+                        && w.iter().any(|n| prs.contains(n))
+                    {
+                        busy = true;
+                        break;
+                    }
+                }
+                if !busy
+                    && !wanted
+                        .iter()
+                        .any(|(p, w)| p.change.number == parent.change.number && *w == prs)
                 {
                     wanted.push((parent.clone(), prs));
                 }
