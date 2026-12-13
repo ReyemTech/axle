@@ -135,11 +135,11 @@ impl DeliveryService {
         }
     }
 
-    /// Asks for the order of a sibling set (`stack_order`): creates the ordering subtask
-    /// under `ask.parent_task`, posts the question with one quick reply per sibling to the
+    /// Asks for the order of a sibling set (`stack_order`): creates the ordering task
+    /// `related` to `ask.parent_task`, posts the question with one quick reply per sibling to the
     /// coordinator agent (woken) or the human (a Needs you card), and writes the ordering
     /// mark on the parent PR. Nothing is done when the mark is there already; a lost attempt
-    /// that created the subtask finds it again by its title.
+    /// that created the task finds it again by its title among the parent's links.
     pub async fn engine_stack_order_ask(
         &self,
         tasks: &TaskService,
@@ -166,17 +166,21 @@ impl DeliveryService {
             });
         };
         let subject = title(ask.prs, ask.branch);
-        // A lost attempt's subtask, under the parent task.
-        let existing = self
-            .store
-            .children_of(&[parent.id])
-            .await?
-            .into_iter()
-            .find(|t| {
-                t.title == subject
-                    && matches!(t.created_by, Actor::Human)
-                    && !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
-            });
+        // A lost attempt's ordering task, linked to the parent task.
+        let mut existing = None;
+        for l in self.store.task_links(parent.id).await? {
+            if l.kind != crate::domain::LinkKind::Relates {
+                continue;
+            }
+            if let Some(t) = self.store.get_task(l.other(parent.id)).await?
+                && t.title == subject
+                && matches!(t.created_by, Actor::Human)
+                && !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
+            {
+                existing = Some(t);
+                break;
+            }
+        }
         let order = match existing {
             Some(t) => t,
             None => {
@@ -193,9 +197,9 @@ impl DeliveryService {
                     },
                     None => crate::domain::Eligibility::default(),
                 };
-                // Created top-level and then moved under the parent task: a child created
-                // under a running task that has work of its own (the parent PR's task always
-                // has its PR) would put a new parent above that task instead.
+                // A top-level task `related` to the parent task, never its child: finishing
+                // or cancelling a last live child steps the parent (to review, its lease
+                // cleared) while the parent's own PR is still in flight.
                 let created = tasks
                     .create(
                         Caller::Human,
@@ -219,15 +223,15 @@ impl DeliveryService {
                         });
                     }
                 };
-                match tasks.move_under(Caller::Human, created.id, parent.id).await {
+                let link = [(parent.id, crate::domain::LinkKind::Relates)];
+                match tasks.relate(Caller::Human, created.id, &link, &[]).await {
                     Ok(t) => t,
                     Err(e) => {
-                        // Not left behind as a stray top-level task; the next attempt
-                        // creates it again.
+                        // Not left behind unlinked; the next attempt creates it again.
                         let _ = tasks.cancel(Caller::Human, created.id).await;
                         return Ok(Effect::Failed {
                             class: "task".into(),
-                            message: format!("moving the ordering task under its parent: {e}"),
+                            message: format!("linking the ordering task to its parent: {e}"),
                             retry: true,
                         });
                     }

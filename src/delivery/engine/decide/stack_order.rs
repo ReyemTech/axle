@@ -3,8 +3,9 @@
 //! rule gets them ordered (spec `docs/superpowers/specs/2026-12-13-engine-stacks-design.md`,
 //! phase 3, as amended by the owner's plan):
 //!
-//! 1. **Ask.** One small subtask, "Order stack: #A and #B on <branch>", a child of the parent
-//!    PR's task, whose body holds the facts (each PR's changed files and their overlap, CI and
+//! 1. **Ask.** One small task, "Order stack: #A and #B on <branch>", related to the parent
+//!    PR's task (never its child: a last child closing would step that task to review),
+//!    whose body holds the facts (each PR's changed files and their overlap, CI and
 //!    open review findings, and a recommendation: the lowest-numbered clean PR at the bottom,
 //!    else the lowest number). The question is posted in its thread with one quick reply per
 //!    sibling, exactly "#A at the bottom", "#B at the bottom", …, addressed to the
@@ -143,8 +144,19 @@ fn hashes(prs: &[i64]) -> String {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StackOrderContext {
     pub sets: Vec<SiblingSet>,
+    /// Filled on the parent PR's own pass: open ordering tasks of sets on its branch whose
+    /// siblings all merged or closed. No sibling's pass reaches them any more (closed PRs
+    /// are not decided), so the parent cancels them.
+    pub orphans: Vec<Orphan>,
     /// `needs_you.escalate_after_hours`.
     pub escalate_after: time::Duration,
+}
+
+/// An open ordering task whose sibling set is gone: every sibling merged or closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Orphan {
+    pub task: Uuid,
+    pub prs: Vec<i64>,
 }
 
 /// No sibling sets.
@@ -412,10 +424,35 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext, now: OffsetDateTime) -> Decision 
     if !ctx.register_stacks {
         return skip("delivery.register_stacks is off".into());
     }
+    let number = s.change.number;
+    // The parent PR's pass: an ordering task whose siblings all merged or closed is moot
+    // (a draft parent too).
+    if let Some(o) = ctx.stack_order.orphans.first() {
+        let set_key = format!(
+            "stack_order:{}/{}#{number}:{}",
+            s.repo.host,
+            s.repo.path,
+            list(&o.prs)
+        );
+        return Decision::Act(Action {
+            rule: RuleId::STACK_ORDER,
+            idempotency_key: format!("{set_key}:{}:cancel", o.task),
+            reason: format!(
+                "siblings {} all merged or closed: cancel the ordering task {}",
+                hashes(&o.prs),
+                o.task
+            ),
+            kind: ActionKind::CloseStackOrder {
+                order_task: o.task,
+                parent: number,
+                prs: o.prs.clone(),
+                done: false,
+            },
+        });
+    }
     if s.change.draft {
         return skip("PR is a draft".into());
     }
-    let number = s.change.number;
     let mut first: Option<Decision> = None;
     for set in ctx
         .stack_order
@@ -777,6 +814,7 @@ mod tests {
     fn with(set: SiblingSet) -> StackOrderContext {
         StackOrderContext {
             sets: vec![set],
+            orphans: Vec::new(),
             escalate_after: time::Duration::hours(6),
         }
     }

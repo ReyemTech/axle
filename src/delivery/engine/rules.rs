@@ -653,6 +653,7 @@ impl RulePass {
     ) -> StoreResult<StackOrderContext> {
         let mut out = StackOrderContext {
             sets: Vec::new(),
+            orphans: Vec::new(),
             escalate_after: time::Duration::hours(settings.escalate_after_hours()),
         };
         if !settings.register_stacks() || snap.change.state != CrState::Open {
@@ -831,6 +832,52 @@ impl RulePass {
                 ask,
                 previous,
             });
+        }
+        // This PR as a parent: its open ordering tasks whose siblings all merged or closed.
+        for m in self.store.engine_marks(&key).await? {
+            if m.head_sha != stack_order::MARK_HEAD
+                || m.detail[stack_order::MARK_CLOSED].as_bool() == Some(true)
+            {
+                continue;
+            }
+            let Some((_, p, prs)) = stack_order::parse_mark_rule(&m.rule) else {
+                continue;
+            };
+            if p != number {
+                continue;
+            }
+            let Some(task) = m.detail[stack_order::MARK_TASK]
+                .as_str()
+                .and_then(|t| Uuid::parse_str(t).ok())
+            else {
+                continue;
+            };
+            let mut gone = true;
+            for n in &prs {
+                match self.snapshot_of(&key, *n).await? {
+                    Some(x) if x.change.state != CrState::Open => {}
+                    _ => {
+                        gone = false;
+                        break;
+                    }
+                }
+            }
+            if !gone {
+                continue;
+            }
+            let open = self
+                .store
+                .get_task(crate::domain::TaskId::from(task))
+                .await?
+                .is_some_and(|t| {
+                    !matches!(
+                        t.status,
+                        crate::domain::TaskStatus::Done | crate::domain::TaskStatus::Cancelled
+                    )
+                });
+            if open {
+                out.orphans.push(stack_order::Orphan { task, prs });
+            }
         }
         Ok(out)
     }

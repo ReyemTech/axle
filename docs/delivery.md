@@ -1056,7 +1056,7 @@ for a task that just left the in-flight set (done, or at its last stage):
 | `deploy_stage` | a successful GitHub deployment to the required environment contains the merge commit (another environment: its exact commit) | records Deployed (another environment: an `environment_deployed` note) |
 | `auto_merge` | `delivery.auto_merge` is `shadow` or `on`: a `delivering` task's PR (no open subtasks) is open at the head Axle shows, reviewed clean by the configured reviewer, green, not held by a red main, low risk under `delivery.auto_merge_tiers`, not a release PR (unless `delivery.auto_merge_release_prs`), and clean on GitHub (or blocked, only by a merge queue); `delivery.auto_merge_paused` or a pause on the PR stops it | **records only, in this release:** on the bottom PR of a stack, "would merge #A, #B" for the bottom and each stacked PR above it that clears its own gates; a PR above the bottom is covered by that decision or waits on the PR below it that does not clear. Nothing is merged or sent; merging arrives in a later release |
 | `stack_register` | `delivery.register_stacks`: the open, non-draft PR targets an open linked PR's branch, in a chain of open PRs down to the default branch, and GitHub does not show it right above that parent in a stack ([stacked pull requests](#stacked-pull-requests)) | registers the chain as a GitHub stack, adds to the parent's stack, or unstacks a stack that no longer matches (with a write credential), or tells the owner the `gh stack` commands |
-| `stack_order` | `delivery.register_stacks`: two or more open PRs target the same open parent PR's branch, which a linear stack cannot hold | creates an "Order stack" subtask under the parent PR's task and asks the coordinator (the agent holding the parent PR's task, else the owner of the siblings' shared parent task, else you, in Needs you) which PR goes at the bottom with one quick reply per PR ("#N at the bottom"; posting that text in the subtask's thread works too); then tells each other PR's owner the `git rebase --onto` and `git push --force-with-lease` commands, retargets the PR onto the bottom PR's branch once the push shows (or tells the owner `gh pr edit <n> --base <branch>` without a write credential), asks you after `needs_you.escalate_after_hours` without an answer, and completes the subtask once the order is stacked |
+| `stack_order` | `delivery.register_stacks`: two or more open PRs target the same open parent PR's branch, which a linear stack cannot hold | creates an "Order stack" task related to the parent PR's task and asks the coordinator (the agent holding the parent PR's task, else the owner of the siblings' shared parent task, else you, in Needs you) which PR goes at the bottom with one quick reply per PR ("#N at the bottom"; posting that text in the task's thread works too); then tells each other PR's owner the `git rebase --onto` and `git push --force-with-lease` commands, retargets the PR onto the bottom PR's branch once the push shows (or tells the owner `gh pr edit <n> --base <branch>` without a write credential), asks you after `needs_you.escalate_after_hours` without an answer, and completes the task once the order is stacked (cancels it once the set breaks) |
 
 For `release_stage` and `deploy_stage` the engine reads, per repository and pass, one release
 (or tag) list, one deployment list (and up to 5 deployment statuses) and at most 10 compares,
@@ -1155,8 +1155,9 @@ goes at the bottom, once per set:
 
 1. **Who decides (the coordinator):** the agent holding the parent PR's task; else the owner
    of the parent task the siblings share; else you.
-2. **The question:** a subtask "Order stack: #6 and #7 on feat/5" under the parent PR's task,
-   open only to the coordinator's host and harness. Its body lists each PR's changed files
+2. **The question:** a task "Order stack: #6 and #7 on feat/5", related to the parent PR's
+   task (not its subtask, so finishing it never moves that task to review), open only to the
+   coordinator's host and harness. Its body lists each PR's changed files
    and their overlap, CI and review state, and a recommendation (the clean one at the bottom,
    else the lowest number). Its thread carries one quick reply per sibling ("#6 at the
    bottom"; the first four as buttons). Without an agent coordinator it shows in Needs you.
@@ -1170,10 +1171,11 @@ goes at the bottom, once per set:
    base to the lower PR's branch (the write credential; without one, the owner gets the
    `gh pr edit <n> --base <branch>` command). A shared older commit is no proof. The chain is
    then linear and the next pass registers the stack.
-6. **Done:** the subtask completes itself once every other PR targets the lower branch (with
+6. **Done:** the ordering task completes itself once every other PR targets the lower branch (with
    one, once GitHub shows it in a stack right above the lower PR). It is cancelled if the
-   parent or a sibling merges or closes first. A set that forms again after the engine closed
-   its subtask is asked anew; a subtask you closed yourself is not asked again.
+   parent or a sibling merges or closes first (when every sibling is gone, by the parent PR's
+   own pass). A set that forms again after the engine closed
+   its ordering task is asked anew; one you closed yourself is not asked again.
 7. **No answer** within [`needs_you.escalate_after_hours`](configuration.md) of an agent being
    asked: the question goes to you too, once.
 

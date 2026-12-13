@@ -253,15 +253,19 @@ impl Fx {
         (parent, six, seven)
     }
 
-    /// The ordering tasks under `parent`.
+    /// The ordering tasks `related` to `parent`.
     async fn orders(&self, parent: TaskId) -> Vec<Task> {
-        self.store
-            .children_of(&[parent])
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|t| t.title.starts_with("Order stack:"))
-            .collect()
+        let mut out = Vec::new();
+        for l in self.store.task_links(parent).await.unwrap() {
+            if l.kind != axle::domain::LinkKind::Relates {
+                continue;
+            }
+            let t = self.store.get_task(l.other(parent)).await.unwrap().unwrap();
+            if t.title.starts_with("Order stack:") {
+                out.push(t);
+            }
+        }
+        out
     }
 
     async fn order(&self, parent: TaskId) -> Task {
@@ -357,8 +361,8 @@ fn options(prs: &[i64]) -> Vec<String> {
     prs.iter().map(|n| format!("#{n} at the bottom")).collect()
 }
 
-// 1. The parent PR's task is held by a live agent: it coordinates. One ordering subtask, a
-// direct child of the parent PR's task (no new parent put above it), routed to that agent,
+// 1. The parent PR's task is held by a live agent: it coordinates. One ordering task, a
+// top-level task related to the parent PR's task (never its child), routed to that agent,
 // with the facts in its body and the question in its thread.
 store_matrix!(owner_present_is_asked_in_one_subtask, |store: Arc<
     dyn Store,
@@ -373,11 +377,7 @@ store_matrix!(owner_present_is_asked_in_one_subtask, |store: Arc<
 
     let order = f.order(tp).await;
     assert_eq!(order.title, "Order stack: #6 and #7 on feat/5");
-    assert_eq!(
-        order.parent_id,
-        Some(tp),
-        "a direct child of the parent PR's task"
-    );
+    assert_eq!(order.parent_id, None, "related, not a child");
     let parent = f.store.get_task(tp).await.unwrap().unwrap();
     assert_eq!(
         parent.parent_id, None,
@@ -463,6 +463,7 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool) {
     );
     f.run(true).await;
     let order = f.order(tp).await;
+    let parent_before = f.status(tp).await;
     // No decision yet: no rebase nudge.
     f.run(true).await;
     let early = f.notes(t7, "Rebase PR #7").await;
@@ -551,6 +552,18 @@ async fn full_flow(store: Arc<dyn Store>, by_agent: bool) {
     f.observed(&snap(7, "feat/6", stacked)).await;
     f.run(true).await;
     assert_eq!(f.status(order.id).await, TaskStatus::Done);
+    // The ordering task is no child of the parent PR's task: finishing it leaves that task
+    // (and its lease) as it was.
+    assert_eq!(f.status(tp).await, parent_before);
+    assert!(
+        f.store
+            .get_task(tp)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_session_id
+            .is_some()
+    );
     assert_eq!(f.done("close_stack_order").await.len(), 1);
     f.run(true).await;
     assert_eq!(f.done("close_stack_order").await.len(), 1);
@@ -822,4 +835,28 @@ store_matrix!(a_set_that_forms_again_is_asked_again, |store: Arc<
     f.run(true).await;
     assert_eq!(f.status(second.id).await, TaskStatus::Cancelled);
     assert_eq!(f.done("close_stack_order").await.len(), 2);
+});
+
+// Every sibling merged or closed between passes: no sibling's pass reaches the set any more,
+// so the parent PR's pass cancels the ordering task. The parent PR's task keeps its status.
+store_matrix!(all_siblings_closed_cancels_from_the_parent, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let tp = f.task_pr(5, Some(&f.owner)).await;
+    let t6 = f.task_pr(6, Some(&f.owner)).await;
+    let t7 = f.task_pr(7, Some(&f.owner)).await;
+    f.set(tp, t6, t7).await;
+    f.run(true).await;
+    let order = f.order(tp).await;
+    let parent_before = f.status(tp).await;
+    f.observed(&snap(6, "feat/5", json!({"change": {"state": "closed"}})))
+        .await;
+    f.observed(&snap(7, "feat/5", json!({"change": {"state": "closed"}})))
+        .await;
+    f.run(true).await;
+    assert_eq!(f.status(order.id).await, TaskStatus::Cancelled);
+    assert_eq!(f.status(tp).await, parent_before);
+    f.run(true).await;
+    assert_eq!(f.done("close_stack_order").await.len(), 1);
 });
