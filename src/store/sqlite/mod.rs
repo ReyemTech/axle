@@ -386,6 +386,13 @@ impl Store for SqliteStore {
         SqliteStore::set_project_hidden(self, id, hidden, now).await
     }
 
+    async fn list_project_forge_links(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<Vec<super::ProjectForgeLink>> {
+        SqliteStore::list_project_forge_links(self, project).await
+    }
+
     async fn get_project_delivery(
         &self,
         project: ProjectId,

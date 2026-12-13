@@ -716,13 +716,15 @@ async fn store_calls_per_route() {
     budget("activity finished, boosted", &finished_boosted, 3);
     // The strip's shared counts include the unread count (one read).
     budget("board", &board_page, 56);
-    // Projects: one read each for the projects, deliveries, settings and webhook health,
-    // the task lists by state Home reads too, and the top bar; nothing per project.
-    budget("projects", &projects, 31);
-    budget("projects, boosted", &projects_boosted, 11);
-    // A project's page: its delivery, webhook, signals, autonomy status and recent wakes.
-    budget("project page", &project_page, 37);
-    budget("project page, boosted", &project_boosted, 15);
+    // Projects: one read each for the projects, deliveries, settings, webhook health and
+    // every project's App repository links (the filters), the task lists by state Home reads
+    // too, and the top bar; nothing per project.
+    budget("projects", &projects, 32);
+    budget("projects, boosted", &projects_boosted, 12);
+    // A project's page: its delivery, webhook, signals, autonomy status, recent wakes and
+    // App repository links ("last seen via").
+    budget("project page", &project_page, 38);
+    budget("project page, boosted", &project_boosted, 16);
     // Settings: every scope's rows in one read and the projects (both cached for 30 s) and
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page).

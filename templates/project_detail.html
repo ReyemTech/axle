@@ -9,7 +9,8 @@
   <p class="muted project-ident"><span class="line-swatch" data-line="{{ p.line }}" aria-hidden="true"></span><code class="row-key">{% if let Some(url) = p.repo_url %}<a href="{{ url }}" rel="noopener noreferrer" target="_blank">{{ p.key }}<span class="visually-hidden"> (open repository in a new tab)</span></a>{% else %}{{ p.key }}{% endif %}</code>{% if let Some(host) = p.local_host %} · local to {{ host }}{% endif %} · since <time datetime="{{ p.created.iso }}" title="{{ p.created.text }}">{{ p.created.text }}</time></p>
 {% endcall %}
 <div class="button-row project-actions">
-  {% if shell.csrf.is_some() %}{{ rename }}{% if let Some(d) = move_into %}{{ d }}{% endif %}{% endif %}
+  {% if let Some(token) = shell.csrf %}{{ rename }}{% if let Some(d) = move_into %}{{ d }}{% endif %}
+  <form class="project-hide" method="post" action="/ui/projects/{{ p.id }}/hidden">{% call ui::csrf(token) %}{% endcall %}<input type="hidden" name="hidden" value="{% if p.hidden.is_some() %}off{% else %}on{% endif %}"><button type="submit" class="secondary">{% if p.hidden.is_some() %}Unhide{% else %}Hide{% endif %}<span class="visually-hidden"> {{ p.name }}</span></button></form>{% endif %}
   <a class="button-like" href="/ui/board?project={{ p.id }}">Open board</a>
   <a class="button-like" href="/ui/settings?scope={{ p.id }}">Settings for {{ p.name }}</a>
 </div>
@@ -31,6 +32,9 @@
 <div class="project-sections">
 <section class="project-section" aria-labelledby="summary">
   {% call layout::section_head("summary", "Summary") %}{% endcall %}
+  {% if let Some(h) = p.hidden %}<p class="project-hidden">{% call ui::chip_quiet("project-state", "hidden") %}{% endcall %} Hidden <time datetime="{{ h.iso }}" title="{{ h.text }}">{{ h.ago }}</time>: left out of the Projects list's Active filter and the project pickers. Its tasks and board are unchanged; Unhide brings it back.</p>{% endif %}
+  {% if let Some(s) = p.state %}<p class="project-app-state">{% call ui::chip_quiet("project-state", s) %}{% endcall %}</p>{% endif %}
+  {% for l in p.links %}<p class="project-app-link" data-visible="{{ l.visible }}">{% if l.visible %}Last seen{% else %}No longer listed; last seen{% endif %} via the GitHub App installation {% if let Some(href) = l.href %}<a href="{{ href }}" rel="noopener noreferrer" target="_blank">{{ l.account }}<span class="visually-hidden"> (installation settings, opens in a new tab)</span></a>{% else %}{{ l.account }}{% endif %} <time datetime="{{ l.last_seen.iso }}" title="{{ l.last_seen.text }}">{{ l.last_seen.ago }}</time> as <code>{{ l.full_name }}</code>{% if l.archived %} (archived on GitHub){% endif %}{% if let Some(g) = l.gone %}; gone since <time datetime="{{ g.iso }}" title="{{ g.text }}">{{ g.ago }}</time>{% endif %}.</p>{% endfor %}
   {% if let Some(w) = p.no_writes %}<p class="source-health" data-source="github-writes">{% call ui::chip("stalled", "Review rounds not requested") %}{% endcall %} {{ w }}</p>{% endif %}
   {% if let Some(h) = p.health %}<p class="source-health" data-source="github">{{ h }}{% if let Some((e, warn)) = token_expiry %}; {% if warn %}{% call ui::chip("stalled", e) %}{% endcall %}{% else %}{{ e }}{% endif %}{% endif %}</p>
   {% else %}<p class="muted">No GitHub source: delivery moves on generic signals (<code>axl report</code> or the signed webhook below).</p>{% endif %}

@@ -333,6 +333,14 @@ pub trait Store: Send + Sync {
         hidden: bool,
         now: OffsetDateTime,
     ) -> StoreResult<()>;
+    /// The repository links of `project` (a merged project's id names its survivor), or of
+    /// every project when `None`, each with its installation's account when that row is
+    /// still there; ordered by project, then visible first, most recently seen first. One
+    /// statement, so a page reads every project's links at once.
+    async fn list_project_forge_links(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<Vec<ProjectForgeLink>>;
 
     // ---- delivery settings ----
 

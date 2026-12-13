@@ -95,3 +95,29 @@ pub struct ForgeRepoSyncOutcome {
 pub fn is_local_key(key: &str) -> bool {
     key.starts_with("local/")
 }
+
+/// One repository link of a project (a row of `project_forge_repos`), with the
+/// installation's account when its `forge_accounts` row is still there. For the Projects
+/// pages: the archived filter and the project page's "last seen via" line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectForgeLink {
+    pub project_id: crate::domain::ProjectId,
+    pub forge: String,
+    pub host: String,
+    /// The installation id (`forge_accounts.external_id`).
+    pub account_external_id: String,
+    /// The installation's account login; `None` when the installation row is gone.
+    pub account_login: Option<String>,
+    /// `Organization` or `User`; `None` when the installation row is gone.
+    pub account_kind: Option<String>,
+    pub repo_id: i64,
+    /// `owner/name` when last seen.
+    pub full_name: String,
+    /// The installation lists the repository now.
+    pub visible: bool,
+    /// The repository is archived on the forge.
+    pub archived_upstream: bool,
+    pub first_seen_at: OffsetDateTime,
+    pub last_seen_at: OffsetDateTime,
+    pub gone_at: Option<OffsetDateTime>,
+}

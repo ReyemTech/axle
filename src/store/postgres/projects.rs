@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::domain::{Adoption, Project, ProjectDelivery, ProjectId, ProjectSource, TokenId};
 use crate::store::{
     FORGE_SYNC_CHUNK, ForgeRepoSeen, ForgeRepoSync, ForgeRepoSyncOutcome, ProjectActivity,
-    StoreError, StoreResult, is_local_key,
+    ProjectForgeLink, StoreError, StoreResult, is_local_key,
 };
 
 use super::PostgresStore;
@@ -881,6 +881,47 @@ impl PostgresStore {
             return Err(StoreError::NotFound("project"));
         }
         Ok(())
+    }
+
+    pub(super) async fn list_project_forge_links(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<Vec<ProjectForgeLink>> {
+        // A merged project's id names its survivor, as `get_project`.
+        let rows = sqlx::query(
+            "SELECT f.project_id, f.forge, f.host, f.account_external_id, a.account_login,
+                    a.account_kind, f.repo_id, f.full_name, f.visible, f.archived_upstream,
+                    f.first_seen_at, f.last_seen_at, f.gone_at
+               FROM project_forge_repos f
+               LEFT JOIN forge_accounts a
+                 ON a.scope_id = f.scope_id AND a.forge = f.forge AND a.host = f.host
+                AND a.external_id = f.account_external_id
+              WHERE $1::uuid IS NULL OR f.project_id = COALESCE((SELECT merged_into
+                      FROM projects WHERE id = $1), $1)
+              ORDER BY f.project_id, f.visible DESC, f.last_seen_at DESC, f.repo_id",
+        )
+        .bind(project.map(|p| p.as_uuid()))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(ProjectForgeLink {
+                    project_id: row.try_get::<Uuid, _>("project_id")?.into(),
+                    forge: row.try_get("forge")?,
+                    host: row.try_get("host")?,
+                    account_external_id: row.try_get("account_external_id")?,
+                    account_login: row.try_get("account_login")?,
+                    account_kind: row.try_get("account_kind")?,
+                    repo_id: row.try_get("repo_id")?,
+                    full_name: row.try_get("full_name")?,
+                    visible: row.try_get("visible")?,
+                    archived_upstream: row.try_get("archived_upstream")?,
+                    first_seen_at: row.try_get("first_seen_at")?,
+                    last_seen_at: row.try_get("last_seen_at")?,
+                    gone_at: row.try_get("gone_at")?,
+                })
+            })
+            .collect()
     }
 
     pub(super) async fn rename_project(
