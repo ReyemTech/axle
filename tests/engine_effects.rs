@@ -299,6 +299,22 @@ store_matrix!(
             .await
             .unwrap();
         assert_eq!(f.notes("PR #9 conflicts with parent PR #8").await, 1);
+        let note = f
+            .store
+            .task_thread(f.task)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.subject.as_deref() == Some("PR #9 conflicts with parent PR #8"))
+            .unwrap()
+            .body;
+        // Restacks from this PR's own branch and pushes only it, never the parent.
+        assert!(note.contains("gh stack rebase --upstack"), "{note}");
+        assert!(
+            note.contains("git push --force-with-lease origin "),
+            "{note}"
+        );
+        assert!(!note.contains("gh stack push"), "{note}");
     }
 );
 
@@ -379,6 +395,12 @@ store_matrix!(
             "{note}"
         );
         assert!(!note.contains("Rebase the branch onto main"), "{note}");
+        assert!(note.contains("gh stack rebase --upstack"), "{note}");
+        assert!(
+            note.contains("git push --force-with-lease origin "),
+            "{note}"
+        );
+        assert!(!note.contains("gh stack push"), "{note}");
         // Without an open parent: rebase onto main, as before.
         f.delivery
             .engine_main_fixed_note(

@@ -182,20 +182,30 @@ impl DeliveryService {
         let short = &s.head_sha[..s.head_sha.len().min(7)];
         let (subject, body) = if let Some(parent) = stack_parent {
             let parent_number = parent.number.unwrap_or_default();
-            let parent_ref = defuse(&parent.head_ref.unwrap_or_else(|| s.base_ref.clone()));
+            let raw_parent_ref = parent.head_ref.unwrap_or_else(|| s.base_ref.clone());
+            let parent_ref = defuse(&raw_parent_ref.replace('`', ""));
+            let command = defuse(&crate::delivery::engine::restack::restack_command(
+                &s.head_ref,
+                &[s.head_ref.as_str()],
+            ));
             let parent_tip = restack_event
                 .as_ref()
                 .and_then(|event| event.payload.as_ref())
                 .and_then(|payload| payload["old_parent_tip"].as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| parent.head_sha.unwrap_or_else(|| "<old-parent-tip>".into()));
+            let onto = defuse(&format!(
+                "{} {}",
+                crate::delivery::engine::restack::shell_word(&format!("origin/{raw_parent_ref}")),
+                crate::delivery::engine::restack::shell_word(&parent_tip)
+            ));
             (
                 format!("PR #{number} conflicts with parent PR #{parent_number}"),
                 format!(
                     "Your PR #{number} ({} of {}) conflicts with its parent `{parent_ref}` \
                      (#{parent_number}). It is stacked: restack, do not rebase onto main. \
-                     Run `gh stack rebase`, or `git rebase --onto origin/{parent_ref} \
-                     {parent_tip}`, then `git push --force-with-lease`. Your parent PR is still \
+                     Run {command}, or `git rebase --onto {onto}`, \
+                     then `git push --force-with-lease`. Your parent PR is still \
                      open; never rebase this branch onto `main` until it merges. CI does not run \
                      checks on a conflicting PR, and Axle does not auto-complete it.",
                     current_pr_position(self, task.id, number).await?,

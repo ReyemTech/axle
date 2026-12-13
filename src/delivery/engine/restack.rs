@@ -89,6 +89,24 @@ pub fn stack_chain(
     chain
 }
 
+/// The head branches of `chain` above the rewritten parent (`chain[0]`), from its
+/// immediate child up to the leaf: the branches the leaf's owner restacks and pushes.
+pub fn chain_branches(rows: &[InFlight], parent: &InFlight, chain: &[i64]) -> Vec<String> {
+    chain
+        .iter()
+        .skip(1)
+        .filter_map(|number| {
+            rows.iter()
+                .find(|row| {
+                    row.pr.repo == parent.pr.repo
+                        && row.pr.state == PrState::Open
+                        && row.pr.number == Some(*number)
+                })
+                .and_then(|row| row.pr.head_ref.clone())
+        })
+        .collect()
+}
+
 /// The leaves among `children` (no other child is stacked on them).
 pub fn leaves<'a>(children: &[&'a InFlight]) -> Vec<&'a InFlight> {
     children
@@ -142,6 +160,62 @@ pub(crate) fn markers(
         .collect()
 }
 
+/// The literal placeholders a restack command may carry instead of a branch name, left
+/// unquoted; anything else in angle brackets is a real (if odd) branch name and is quoted.
+const PLACEHOLDERS: [&str; 2] = ["<your-branch>", "<child-branch>"];
+
+/// `word` as one shell word for a copy-pasted command: left as is when it holds only
+/// characters a shell never interprets (or is one of [`PLACEHOLDERS`]), otherwise quoted.
+/// Branch names come from other tasks' PRs, and Git allows `;`, `$`, `(` and backticks in
+/// them. A word with a backtick uses ANSI-C quoting (`$'…\x60…'`), so the name is kept
+/// exactly while the Markdown code span around the command never sees a backtick.
+pub fn shell_word(word: &str) -> String {
+    let safe = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/-+@:%,=".contains(c));
+    if safe || PLACEHOLDERS.contains(&word) {
+        word.to_string()
+    } else if word.contains('`') {
+        let mut out = String::from("$'");
+        for c in word.chars() {
+            match c {
+                '`' => out.push_str("\\x60"),
+                '\'' => out.push_str("\\'"),
+                '\\' => out.push_str("\\\\"),
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        out
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// The `gh stack` restack command for a notified agent: check out `checkout` (its own PR
+/// URL or branch), rebase from that branch to the top (`--upstack` starts at the checked-out
+/// branch, so the parent below it is never rewritten), and push only `branches` with
+/// `--force-with-lease` (never `gh stack push`, which pushes every branch in the stack,
+/// the parent's included). `--upstack` may also rebase branches above the last of
+/// `branches` in that clone; the command says to leave those unpushed, since their owners
+/// get their own restack note once the pushed branch moves. Every argument is one shell
+/// word ([`shell_word`]); callers defuse the result.
+pub fn restack_command(checkout: &str, branches: &[&str]) -> String {
+    let branches = if branches.is_empty() {
+        vec!["<your-branch>".to_string()]
+    } else {
+        branches.iter().map(|b| shell_word(b)).collect()
+    };
+    format!(
+        "`gh stack checkout {} && gh stack rebase --upstack && git push --force-with-lease origin {}` \
+         (push only the branches named here: a branch above them that the rebase also moved \
+         in this clone belongs to its own task, whose owner restacks it)",
+        shell_word(checkout),
+        branches.join(" ")
+    )
+}
+
 /// The merged chain from `parent` (merged) down to the branch it all landed on: each next
 /// one is the merged PR whose source branch the previous one targeted.
 pub fn merged_chain<'a>(all: &'a [PrSnapshot], parent: &'a PrSnapshot) -> Vec<&'a PrSnapshot> {
@@ -163,10 +237,16 @@ pub fn merged_chain<'a>(all: &'a [PrSnapshot], parent: &'a PrSnapshot) -> Vec<&'
 /// rebase when every parent was merged with a merge commit; otherwise restack onto `base`
 /// from the immediate parent's head (named as squash- or rebase-merged when the forge said
 /// so for one of them).
-pub fn restack_guidance(chain: &[&PrSnapshot], base: &str) -> String {
+pub fn restack_guidance(
+    chain: &[&PrSnapshot],
+    base: &str,
+    child_url: &str,
+    child_ref: Option<&str>,
+) -> String {
     let base = base.replace('`', "");
+    let gh = restack_command(child_url, &child_ref.into_iter().collect::<Vec<_>>());
     let Some(immediate) = chain.first() else {
-        return format!("Restack onto `origin/{base}` with `gh stack rebase`.");
+        return format!("Restack onto `origin/{base}` with {gh}.");
     };
     let methods: Vec<Option<MergeMethod>> = chain
         .iter()
@@ -187,8 +267,9 @@ pub fn restack_guidance(chain: &[&PrSnapshot], base: &str) -> String {
         "Restack "
     };
     format!(
-        "{lead}onto `origin/{base}` with `gh stack rebase`, or `git rebase --onto origin/{base} {}`.",
-        immediate.change.head_sha
+        "{lead}onto `origin/{base}` with {gh}, or `git rebase --onto {} {}`.",
+        shell_word(&format!("origin/{base}")),
+        shell_word(&immediate.change.head_sha)
     )
 }
 
@@ -215,16 +296,66 @@ mod tests {
         let all = vec![a.clone(), b.clone()];
         let chain = merged_chain(&all, &all[0]);
         assert_eq!(chain.len(), 2);
-        assert!(restack_guidance(&chain, "main").contains("no rebase is needed"));
+        assert!(
+            restack_guidance(
+                &chain,
+                "main",
+                "https://github.com/o/r/pull/9",
+                Some("feat/c")
+            )
+            .contains("no rebase is needed")
+        );
         let c = merged(2, "b", "main", Some(MergeMethod::Linear));
         let all = vec![a.clone(), c];
         let chain = merged_chain(&all, &all[0]);
-        let g = restack_guidance(&chain, "main");
+        let g = restack_guidance(
+            &chain,
+            "main",
+            "https://github.com/o/r/pull/9",
+            Some("feat/c"),
+        );
         assert!(g.starts_with("At least one parent"), "{g}");
         assert!(g.contains("git rebase --onto origin/main head1`"), "{g}");
+        assert!(g.contains(
+                "`gh stack checkout https://github.com/o/r/pull/9 && gh stack rebase --upstack && git push --force-with-lease origin feat/c`"
+            ), "{g}");
         let d = merged(2, "b", "main", None);
         let all = vec![a, d];
         let chain = merged_chain(&all, &all[0]);
-        assert!(restack_guidance(&chain, "main").starts_with("Restack onto `origin/main`"));
+        assert!(
+            restack_guidance(
+                &chain,
+                "main",
+                "https://github.com/o/r/pull/9",
+                Some("feat/c")
+            )
+            .starts_with("Restack onto `origin/main`")
+        );
+    }
+
+    #[test]
+    fn restack_commands_quote_branch_names_and_push_only_named_branches() {
+        assert_eq!(shell_word("feat/axl-1-x"), "feat/axl-1-x");
+        assert_eq!(
+            shell_word("https://github.com/o/r/pull/9"),
+            "https://github.com/o/r/pull/9"
+        );
+        assert_eq!(shell_word("<your-branch>"), "<your-branch>");
+        assert_eq!(shell_word("feat/$(touch x);y"), "'feat/$(touch x);y'");
+        assert_eq!(
+            shell_word("<$(touch${IFS}/tmp/pwn)>"),
+            "'<$(touch${IFS}/tmp/pwn)>'"
+        );
+        assert_eq!(shell_word("feat/a`x'y"), r"$'feat/a\x60x\'y'");
+        assert_eq!(shell_word("it's"), r"'it'\''s'");
+        let c = restack_command("feat/a;rm", &["feat/a;rm", "feat/b"]);
+        assert!(
+            c.starts_with(
+                "`gh stack checkout 'feat/a;rm' && gh stack rebase --upstack && \
+                 git push --force-with-lease origin 'feat/a;rm' feat/b`"
+            ),
+            "{c}"
+        );
+        assert!(!c.contains("gh stack push"), "{c}");
     }
 }

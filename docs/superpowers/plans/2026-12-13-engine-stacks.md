@@ -51,5 +51,5 @@
 
 ## Phase 4: shorter agent notes
 
-- [ ] Restack, retarget and conflict notes shortened for PRs in an open GitHub stack.
-- [ ] Note tests pinned to the new text; `docs/delivery.md` updated.
+- [x] Restack, retarget and conflict notes shortened for PRs in an open GitHub stack.
+- [x] Note tests pinned to the new text; `docs/delivery.md` updated.

@@ -750,6 +750,18 @@ store_matrix!(
             "{}",
             notes[0]
         );
+        // The restack starts at the immediate child and pushes only it: the rewritten
+        // parent's branch is never rebased or pushed from the child owner's clone.
+        assert!(
+            notes[0].contains(
+                "`gh stack checkout feat/child && gh stack rebase --upstack && \
+                 git push --force-with-lease origin feat/child`"
+            ),
+            "{}",
+            notes[0]
+        );
+        assert!(!notes[0].contains("gh stack push"), "{}", notes[0]);
+        assert!(!notes[0].contains("checkout feat/parent"), "{}", notes[0]);
         assert_eq!(f.events_of(child, TaskEventKind::Restack).await, 1);
         let row = &f.store.task_prs(&[child]).await.unwrap()[0];
         assert_eq!(row.restack_sha.as_deref(), Some("pppp2222"));

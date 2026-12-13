@@ -208,9 +208,21 @@ impl DeliveryService {
         old_parent_tip: &str,
         new_parent_tip: &str,
         chain: &[i64],
+        branches: &[String],
         markers: &[RestackMarker],
     ) -> Result<(), DeliveryError> {
+        let onto = defuse(&format!(
+            "{} {}",
+            crate::delivery::engine::restack::shell_word(&format!("origin/{parent_ref}")),
+            crate::delivery::engine::restack::shell_word(&cap_chars(old_parent_tip, 64))
+        ));
         let parent_ref = defuse(&parent_ref.replace('`', ""));
+        let branches: Vec<&str> = branches.iter().map(String::as_str).collect();
+        let child = branches.first().copied().unwrap_or("<child-branch>");
+        let command = defuse(&crate::delivery::engine::restack::restack_command(
+            child, &branches,
+        ));
+        let child = defuse(&child.replace('`', ""));
         let old_tip = cap_chars(old_parent_tip, 64);
         let new_tip = cap_chars(new_parent_tip, 64);
         let chain_label = chain
@@ -275,9 +287,11 @@ impl DeliveryService {
                     "The stack {chain_label} has a rewritten parent. PR #{parent_number} \
                      (`{parent_ref}`) moved \
                      from `{old_tip}` to `{new_tip}`. \
-                     Restack the open child PRs onto the new parent tip with `gh stack rebase`, or \
-                     `git rebase --onto origin/{parent_ref} {old_tip}`, then push with \
-                     `git push --force-with-lease`. Keep the stack based on its parent branch."
+                     Restack the open child PRs onto the new parent tip, starting at the \
+                     immediate child `{child}` so `{parent_ref}` itself is never rebased or \
+                     pushed: run {command}, or run `git rebase --onto {onto}` on `{child}`, push it with `git push --force-with-lease`, \
+                     and restack each higher child onto its own parent the same way, bottom \
+                     up. Keep the stack based on its parent branch."
                 ),
                 true,
             );

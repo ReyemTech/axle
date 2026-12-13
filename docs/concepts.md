@@ -329,7 +329,7 @@ project has declared overlapping paths, the response lists it under `overlaps` a
 card shows **overlaps N**. They never block a claim or an edit. When the other task's branch
 is known (its open PR's head, or its recorded workspace branch), the response advises
 stacking on it: branch from theirs, open the PR against their branch, and rebase onto `main`
-once theirs merges (`gh stack rebase`). Without a branch, agents coordinate in the other
+once theirs merges (`gh stack rebase --upstack` on your branch, then push only yours). Without a branch, agents coordinate in the other
 task's thread or wait. See [file reservations](mcp-tools.md#file-reservations) for what
 is accepted and how overlap is decided.
 

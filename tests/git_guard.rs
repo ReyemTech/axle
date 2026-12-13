@@ -529,10 +529,7 @@ async fn warns_with_stacking_advice_when_the_other_task_has_a_branch() {
         )),
         "{err}"
     );
-    assert!(
-        advice.contains("git switch -c <your-branch> origin/feat/store-refactor"),
-        "{err}"
-    );
+    assert!(advice.contains("base `feat/store-refactor`"), "{err}");
     assert!(advice.contains("gh stack rebase"), "{err}");
     assert!(!advice.contains("before pushing"), "{err}");
 

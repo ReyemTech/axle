@@ -405,10 +405,7 @@ mod tests {
             last.contains("start your branch from `feat/axl-0000bbbb-new` (axl-0000bbbb, PR #15)"),
             "{last}"
         );
-        assert!(
-            last.contains("git switch -c <your-branch> origin/feat/axl-0000bbbb-new"),
-            "{last}"
-        );
+        assert!(last.contains("base `feat/axl-0000bbbb-new`"), "{last}");
         assert!(last.contains("gh stack rebase"), "{last}");
         assert!(
             last.contains("Also overlapping: `feat/axl-0000aaaa-old` (axl-0000aaaa, PR #12)"),
