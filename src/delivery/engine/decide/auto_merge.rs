@@ -1,9 +1,14 @@
 //! `auto_merge`: a delivering task's pull request that clears every gate is merged by Axle,
 //! together with the stacked PRs above it that clear theirs (the "cleared prefix").
 //!
-//! **Shadow only in this release.** Whatever `delivery.auto_merge` says (`shadow` or `on`),
-//! the rule records what it would merge ("would merge #7, #8") as a skip and sends nothing;
-//! merging arrives in a later release, which turns the bottom PR's decision into an action.
+//! **Modes.** `shadow` records what it would merge ("would merge #7, #8") as a skip and
+//! sends nothing. `on` acts on the bottom PR: [`ActionKind::MergeStack`] when the cleared
+//! run is one GitHub-registered stack (one request on its top PR merges it up to there),
+//! else [`ActionKind::MergePr`] for the bottom alone; the next cleared PR is then merged on
+//! a later pass, once it is the bottom (its head, and so its review, are unchanged). The
+//! action is keyed by the top PR and every head, so each set of heads gets one attempt. With
+//! `on`, a delivering PR that does not clear a later gate gets a quiet note in its task's
+//! thread, once per distinct reason ([`ActionKind::NoteAutoMergeBlocked`]).
 //!
 //! **Per-PR gates**, in order; the first that fails is the PR's reason:
 //! 1. `delivery.auto_merge` is not off, `delivery.auto_merge_paused` is off, and the PR
@@ -17,7 +22,7 @@
 //! 6. Low risk (`risk_tiers::classify` on its changed files).
 //! 7. Not a release PR (`release-plz-*`), unless `delivery.auto_merge_release_prs`.
 //! 8. GitHub's merge state is clean, or blocked (only a merge queue may hold it then; the
-//!    merging release checks that before it merges).
+//!    merge checks the base has one before it sends anything).
 //!
 //! **The stack.** The bottom PR (its target is the default branch) decides for the stack:
 //! the prefix is the bottom and each stacked child above it, in order, while each clears its
@@ -26,7 +31,9 @@
 
 use super::auto_complete::unclean;
 use super::main_red::held_on;
-use super::{Decision, RuleContext, RuleId, TaskLink, short};
+use super::{
+    Action, ActionKind, Decision, RuleContext, RuleId, TaskLink, fingerprint, pr_label, short,
+};
 use crate::delivery::engine::model::{CrState, MergeState, PrSnapshot};
 use crate::delivery::engine::risk_tiers::{RiskTiers, Tier, classify};
 use crate::domain::TaskStatus;
@@ -329,6 +336,25 @@ pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision
     {
         return skip(why);
     }
+    // On, and the PR's own gates fail past the early ones (its task is delivering and nothing
+    // pauses it): say why in the task's thread, once per reason.
+    if am.mode == Mode::On
+        && let Gate::Fail(why) = &own
+        && !early_fail(&me, ctx)
+    {
+        return Decision::Act(Action {
+            rule: RuleId::AUTO_MERGE,
+            idempotency_key: format!(
+                "auto_merge:blocked:{}:{}",
+                pr_label(s),
+                fingerprint([why.as_str()])
+            ),
+            reason: format!("auto-merge waits: {why}"),
+            kind: ActionKind::NoteAutoMergeBlocked {
+                reason: why.clone(),
+            },
+        });
+    }
     let n = s.change.number;
     let Some(default) = default_branch(s) else {
         return skip(format!(
@@ -399,16 +425,156 @@ fn bottom(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
         }
     }
     let top = *prefix.last().unwrap_or(&n);
-    let mut reason = format!(
-        "{}: would merge {} (up to #{top}); merging arrives in a later release, so nothing is sent",
-        ctx.auto_merge.mode.as_str(),
-        numbers(&prefix)
-    );
-    for extra in [note, stop].into_iter().flatten() {
-        reason.push_str("; ");
-        reason.push_str(&extra);
+    let extras = |mut reason: String| {
+        for extra in [note.clone(), stop.clone()].into_iter().flatten() {
+            reason.push_str("; ");
+            reason.push_str(&extra);
+        }
+        reason
+    };
+    if ctx.auto_merge.mode != Mode::On {
+        return Decision::skip(
+            RuleId::AUTO_MERGE,
+            extras(format!(
+                "{}: would merge {} (up to #{top}); nothing is sent in shadow",
+                ctx.auto_merge.mode.as_str(),
+                numbers(&prefix)
+            )),
+        );
     }
-    Decision::skip(RuleId::AUTO_MERGE, reason)
+    if !ctx.can_write {
+        return Decision::skip(
+            RuleId::AUTO_MERGE,
+            extras(format!(
+                "would merge {}, but no write credential covers this repository",
+                numbers(&prefix)
+            )),
+        );
+    }
+    // The run's PRs with the heads the gates read, bottom first.
+    let run: Vec<(&PrSnapshot, i64)> = std::iter::once((s, n))
+        .chain(
+            ctx.auto_merge
+                .above
+                .iter()
+                .take(prefix.len() - 1)
+                .map(|c| (&c.snapshot, c.snapshot.change.number)),
+        )
+        .collect();
+    let heads: Vec<(i64, String)> = run
+        .iter()
+        .map(|(p, n)| (*n, p.change.head_sha.clone()))
+        .collect();
+    let evidence: Vec<String> = run.iter().map(|(p, _)| evidence(p, ctx)).collect();
+    if prefix.len() > 1 && registered_run(s, &prefix) {
+        let key = format!(
+            "auto_merge:{}:up_to:{top}:{}",
+            pr_label(s),
+            fingerprint(heads.iter().map(|(_, h)| h.as_str()))
+        );
+        return Decision::Act(Action {
+            rule: RuleId::AUTO_MERGE,
+            idempotency_key: key,
+            reason: extras(format!(
+                "merge {} (up to #{top}) as one GitHub stack",
+                numbers(&prefix)
+            )),
+            kind: ActionKind::MergeStack {
+                up_to: top,
+                heads,
+                evidence,
+            },
+        });
+    }
+    let follows = if prefix.len() > 1 {
+        format!(
+            "; {} follow{} as each one below lands",
+            numbers(&prefix[1..]),
+            if prefix.len() == 2 { "s" } else { "" }
+        )
+    } else {
+        String::new()
+    };
+    let head = s.change.head_sha.clone();
+    Decision::Act(Action {
+        rule: RuleId::AUTO_MERGE,
+        idempotency_key: format!("auto_merge:{}@{head}", pr_label(s)),
+        reason: extras(format!("merge PR #{n}{follows}")),
+        kind: ActionKind::MergePr {
+            head,
+            evidence: evidence.into_iter().take(1).collect(),
+        },
+    })
+}
+
+/// Whether the cleared run `prefix` (bottom first, `s` the bottom) is consecutive in one
+/// open GitHub-registered stack, as `s`'s snapshot read it: one request on its top PR then
+/// merges exactly the run.
+fn registered_run(s: &PrSnapshot, prefix: &[i64]) -> bool {
+    let Some(m) = s
+        .stack
+        .as_ref()
+        .and_then(|v| v.membership.as_ref())
+        .filter(|m| m.open)
+    else {
+        return false;
+    };
+    m.members
+        .iter()
+        .position(|x| *x == s.change.number)
+        .is_some_and(|at| m.members.get(at..at + prefix.len()) == Some(prefix))
+}
+
+/// What the gates read on PR `s`, for the audit: its head, CI, the reviewer's clean round on
+/// it, and the risk verdict with the globs that matched (at most five paths named).
+pub fn evidence(s: &PrSnapshot, ctx: &RuleContext) -> String {
+    let head = s.change.head_sha.as_str();
+    let head_lc = head.to_ascii_lowercase();
+    let review = ctx
+        .reviewer
+        .rounds(s)
+        .iter()
+        .find(|r| r.clean && !r.sha.is_empty() && head_lc.starts_with(&r.sha.to_ascii_lowercase()))
+        .map(|r| format!("clean {} round on {}", ctx.reviewer.name(), short(&r.sha)))
+        .unwrap_or_else(|| format!("no clean {} round on the head", ctx.reviewer.name()));
+    let verdict = classify(
+        &ctx.auto_merge.tiers,
+        &s.change.files,
+        s.change.files_complete,
+    );
+    let mut matched: Vec<String> = verdict
+        .matched
+        .iter()
+        .take(5)
+        .map(|m| match &m.glob {
+            Some(g) => format!("`{}` ~ `{g}`", m.path),
+            None => format!("`{}` (default {})", m.path, m.tier.as_str()),
+        })
+        .collect();
+    if verdict.matched.len() > 5 {
+        matched.push(format!("{} more", verdict.matched.len() - 5));
+    }
+    format!(
+        "#{} at {}: CI {}; {review}; {} risk ({})",
+        s.change.number,
+        short(head),
+        s.checks.rollup.as_str(),
+        verdict.tier.as_str(),
+        matched.join(", ")
+    )
+}
+
+/// Whether the PR fails one of the early gates (off, paused, its task not delivering or
+/// holding subtasks, the PR not open or a draft): nothing to tell its owner about then.
+fn early_fail(p: &GateInput, ctx: &RuleContext) -> bool {
+    let am = ctx.auto_merge;
+    am.mode == Mode::Off
+        || am.paused
+        || pause_marked(p.marks)
+        || p.task
+            .is_none_or(|t| t.status != TaskStatus::Delivering || t.live_children > 0)
+        || p.s.change.state != CrState::Open
+        || p.s.change.draft
 }
 
 /// A PR above the bottom: covered by the bottom's decision, or waiting on a PR below it.
@@ -457,9 +623,23 @@ fn child(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
             format!("ready, but not in PR #{b}'s merge run: {why}"),
         );
     }
+    let run: Vec<i64> = below
+        .iter()
+        .map(|c| c.snapshot.change.number)
+        .chain([n])
+        .collect();
+    if registered_run(&below[0].snapshot, &run) || ctx.auto_merge.mode != Mode::On {
+        return Decision::satisfied(
+            RuleId::AUTO_MERGE,
+            format!("ready: covered by PR #{b}'s decision, which merges the stack up to here"),
+        );
+    }
     Decision::satisfied(
         RuleId::AUTO_MERGE,
-        format!("ready: covered by PR #{b}'s decision, which would merge the stack up to here"),
+        format!(
+            "ready: merges once PR #{} lands and it is the bottom (its head and review stay)",
+            below[below.len() - 1].snapshot.change.number
+        ),
     )
 }
 
@@ -907,13 +1087,189 @@ mod tests {
         let three = skip_reason(bottom_decision(
             &prs,
             vec![cand(prs[1].clone()), cand(prs[2].clone())],
-            Mode::On,
+            Mode::Shadow,
         ));
-        // `on` records the same, sending nothing until merging arrives.
         assert!(
-            three.starts_with("on: would merge #1, #2, #3 (up to #3)"),
+            three.starts_with("shadow: would merge #1, #2, #3 (up to #3)"),
             "{three}"
         );
+    }
+
+    fn act(d: Decision) -> Action {
+        match d {
+            Decision::Act(a) => a,
+            d => panic!("expected an action, got {d:?}"),
+        }
+    }
+
+    /// `prs[0]`'s snapshot with `prs` registered as one open GitHub stack.
+    fn registered(prs: &mut [PrSnapshot]) {
+        use crate::delivery::engine::model::{StackMembership, StackView};
+        let members: Vec<i64> = prs.iter().map(|p| p.change.number).collect();
+        let size = members.len();
+        for (i, p) in prs.iter_mut().enumerate() {
+            p.stack = Some(StackView {
+                read_at: AT,
+                membership: Some(StackMembership {
+                    number: 42,
+                    position: i + 1,
+                    size,
+                    open: true,
+                    members: members.clone(),
+                }),
+            });
+        }
+    }
+
+    #[test]
+    fn on_merges_a_lone_bottom_pr() {
+        let prs = stack(1);
+        let a = act(bottom_decision(&prs, vec![], Mode::On));
+        assert_eq!(a.rule, RuleId::AUTO_MERGE);
+        assert_eq!(
+            a.idempotency_key,
+            format!("auto_merge:github.com/acme/web#1@{}", head(1))
+        );
+        assert_eq!(a.reason, "merge PR #1");
+        assert!(a.kind.forge_write() && a.kind.needs_open_pr());
+        let ActionKind::MergePr { head: h, evidence } = a.kind else {
+            panic!("{:?}", a.kind)
+        };
+        assert_eq!(h, head(1));
+        assert_eq!(evidence.len(), 1);
+        assert!(
+            evidence[0]
+                .starts_with("#1 at 0000000: CI passing; clean Codex round on 0000000; low risk"),
+            "{evidence:?}"
+        );
+        assert!(
+            evidence[0].contains("`docs/a.md` ~ `docs/**`"),
+            "{evidence:?}"
+        );
+    }
+
+    #[test]
+    fn on_merges_a_registered_stack_up_to_its_top_cleared_pr() {
+        let mut prs = stack(3);
+        registered(&mut prs);
+        // #3 does not clear: the stack merges up to #2.
+        prs[2].change.draft = true;
+        let a = act(bottom_decision(
+            &prs,
+            vec![cand(prs[1].clone()), cand(prs[2].clone())],
+            Mode::On,
+        ));
+        let ActionKind::MergeStack {
+            up_to,
+            heads,
+            evidence,
+        } = &a.kind
+        else {
+            panic!("{:?}", a.kind)
+        };
+        assert_eq!(*up_to, 2);
+        assert_eq!(heads, &vec![(1, head(1)), (2, head(2))]);
+        assert_eq!(evidence.len(), 2);
+        assert!(
+            a.reason
+                .starts_with("merge #1, #2 (up to #2) as one GitHub stack"),
+            "{}",
+            a.reason
+        );
+        assert!(
+            a.reason.contains("stops below PR #3: PR #3 is a draft"),
+            "{}",
+            a.reason
+        );
+        assert!(
+            a.idempotency_key
+                .starts_with("auto_merge:github.com/acme/web#1:up_to:2:")
+        );
+        // Other heads: another key, so another attempt.
+        let mut moved = prs.clone();
+        moved[1].change.head_sha = "fffffff22".into();
+        let b = act(bottom_decision(
+            &moved,
+            vec![cand(moved[1].clone()), cand(moved[2].clone())],
+            Mode::On,
+        ));
+        assert_ne!(a.idempotency_key, b.idempotency_key);
+    }
+
+    #[test]
+    fn on_merges_only_the_bottom_of_an_unregistered_chain() {
+        let prs = stack(3);
+        let a = act(bottom_decision(
+            &prs,
+            vec![cand(prs[1].clone()), cand(prs[2].clone())],
+            Mode::On,
+        ));
+        assert!(matches!(a.kind, ActionKind::MergePr { .. }), "{:?}", a.kind);
+        assert_eq!(
+            a.reason,
+            "merge PR #1; #2, #3 follow as each one below lands"
+        );
+        // A cleared child is not covered by a stack merge: it merges once it is the bottom.
+        let c = AutoMergeContext {
+            below: vec![cand(prs[0].clone()), cand(prs[1].clone())],
+            ..am(Mode::On, &prs[2])
+        };
+        match decide_with(&prs[2], &[], &c) {
+            Decision::Satisfied { reason, .. } => {
+                assert!(reason.contains("merges once PR #2 lands"), "{reason}")
+            }
+            d => panic!("{d:?}"),
+        }
+    }
+
+    #[test]
+    fn on_without_a_write_credential_merges_nothing() {
+        let prs = stack(1);
+        let a = am(Mode::On, &prs[0]);
+        let c = RuleContext {
+            auto_merge: &a,
+            can_write: false,
+            ..ctx(TaskStatus::Delivering)
+        };
+        let r = skip_reason(rule(&prs[0], &[], &c));
+        assert!(r.contains("no write credential"), "{r}");
+    }
+
+    #[test]
+    fn on_notes_a_later_gate_once_per_reason_and_not_an_early_one() {
+        let mut red = pr(1, "feat/1", "main");
+        red.checks.rollup = CheckRollup::Failing;
+        let a = act(decide_with(&red, &[], &am(Mode::On, &red)));
+        let ActionKind::NoteAutoMergeBlocked { reason } = &a.kind else {
+            panic!("{:?}", a.kind)
+        };
+        assert!(reason.contains("CI is failing on PR #1"), "{reason}");
+        assert!(
+            a.idempotency_key
+                .starts_with("auto_merge:blocked:github.com/acme/web#1:")
+        );
+        assert!(!a.kind.forge_write() && a.kind.needs_open_pr());
+        let mut release = pr(1, "release-plz-1", "main");
+        release.change.number = 1;
+        let b = act(decide_with(&release, &[], &am(Mode::On, &release)));
+        assert_ne!(
+            a.idempotency_key, b.idempotency_key,
+            "another reason, another note"
+        );
+        // A task not delivering yet, or a draft, is not worth a note.
+        let s = pr(1, "feat/1", "main");
+        let a2 = am(Mode::On, &s);
+        let c = RuleContext {
+            task: Some(link(TaskStatus::Claimed)),
+            auto_merge: &a2,
+            ..ctx(TaskStatus::Claimed)
+        };
+        assert!(matches!(rule(&s, &[], &c), Decision::Skip { .. }));
+        // Shadow never notes.
+        assert!(matches!(
+            decide_with(&red, &[], &am(Mode::Shadow, &red)),
+            Decision::Skip { .. }
+        ));
     }
 
     #[test]

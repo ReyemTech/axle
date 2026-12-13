@@ -223,6 +223,10 @@ fn done_with(a: &Action, b: &BackfillPr<'_>, ev: &OldEvidence<'_>) -> Option<Str
             })
             .find_map(|e| note_at_or_after(&[format!("PR #{number} conflicts with")], e.at, false)),
         ActionKind::Custom { .. } => None,
+        // The old poller never merged anything on its own.
+        ActionKind::MergePr { .. }
+        | ActionKind::MergeStack { .. }
+        | ActionKind::NoteAutoMergeBlocked { .. } => None,
         // Marks, task events and stages only the poller's action writes: the comparator's
         // evidence.
         kind => old_side(a.rule, ev)

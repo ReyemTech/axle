@@ -905,6 +905,49 @@ effect while requests are off; its saved value is retained for when requests are
 - The server creates no subtasks for findings below the cutoff: filing them as follow-up
   subtasks is the agents' rule.
 
+### Auto-merge
+
+With `delivery.auto_merge` (per project) Axle merges a pull request by itself once every gate
+passes. It is off by default.
+
+**Turning it on.** Set it to `shadow` first. The `auto_merge` rule then records, on the
+Engine page, what it would merge ("shadow: would merge #9, #10 (up to #10)") or why not, and
+sends nothing. Once those decisions look right, set it to `on`. `delivery.auto_merge_paused`
+(your defaults) stops it in every project at once.
+
+**The gates**, checked on every pass for each PR, the first failing one being the reason:
+`delivery.auto_merge` is not off and nothing pauses it; the task is `delivering` with no open
+subtasks; the PR is open, not a draft and at the head Axle's row shows; the configured
+reviewer (`review.reviewer_login`) has a clean round on that head and the PR is otherwise
+clean (no unresolved threads, no change request, no unanswered request); CI is green; no
+"main is red" hold and main is not red; every changed path is low risk under
+`delivery.auto_merge_tiers` (a renamed file counts with both paths, an incomplete file list is
+high risk); it is not a release PR (`release-plz-*`) unless
+`delivery.auto_merge_release_prs`; and GitHub's merge state is clean, or blocked only because
+the base has a merge queue.
+
+**Stacks.** The bottom PR (the one targeting the default branch) decides for its stack: the
+run is the bottom and each stacked PR above it, in order, while each clears its own gates.
+When the run is one GitHub-registered stack, one request on its top PR merges it up to there.
+Otherwise Axle merges the bottom PR alone; the next one is merged on a later pass, once it has
+been retargeted and is the bottom (its head and review are unchanged, so no new review round
+is needed).
+
+**How it merges.** Like Merge PR: with the merge credential (`delivery.write_credential`),
+after reading every head from GitHub again (a moved head sends nothing; the next pass decides
+on the new head), with the head pinned in the request, through GitHub's async merge route
+(which adds the PR to the merge queue when the base has one). Never as an admin. Each run of
+heads is requested once; a refusal that can clear without a push (GitHub not reading the PR
+as ready yet, a draft, a request still being processed) is tried again with the engine's
+backoff, and a retry that finds the merge done records it.
+
+**What it records.** A comment on each merged PR (tagged `<!-- axl:auto-merge -->`), a note
+in the task's thread listing the heads, CI, the review rounds relied on, the risk verdict
+with the globs that matched and the stack range, and an `auto_merged` or `auto_queued`
+history event. A refused merge is recorded on the Engine page with its class (`forbidden`
+names the credential). While auto-merge is on, a delivering PR that does not clear a later
+gate gets a quiet note in its task's thread, once per distinct reason.
+
 ### Merging from the task page
 
 With the [`delivery.allow_ui_merge`](web-ui.md#settings) setting on for a project and both
@@ -1055,7 +1098,7 @@ for a task that just left the in-flight set (done, or at its last stage):
 | `stage_merged` | the PR merged into the default branch (or through merged stacked parents) and no PR of the stack is open | records Merged |
 | `release_stage` | a GitHub release (or tag, per the release source) that is not a draft or prerelease and matches the tag pattern contains the merge commit | records Released with that version (a released task that waits for Deployed is recorded in later versions that contain it too) |
 | `deploy_stage` | a successful GitHub deployment to the required environment contains the merge commit (another environment: its exact commit) | records Deployed (another environment: an `environment_deployed` note) |
-| `auto_merge` | `delivery.auto_merge` is `shadow` or `on`: a `delivering` task's PR (no open subtasks) is open at the head Axle shows, reviewed clean by the configured reviewer, green, not held by a red main, low risk under `delivery.auto_merge_tiers`, not a release PR (unless `delivery.auto_merge_release_prs`), and clean on GitHub (or blocked, only by a merge queue); `delivery.auto_merge_paused` or a pause on the PR stops it | **records only, in this release:** on the bottom PR of a stack, "would merge #A, #B" for the bottom and each stacked PR above it that clears its own gates; a PR above the bottom is covered by that decision or waits on the PR below it that does not clear. Nothing is merged or sent; merging arrives in a later release |
+| `auto_merge` | `delivery.auto_merge` is `shadow` or `on`: a `delivering` task's PR (no open subtasks) is open at the head Axle shows, reviewed clean by the configured reviewer, green, not held by a red main, low risk under `delivery.auto_merge_tiers`, not a release PR (unless `delivery.auto_merge_release_prs`), and clean on GitHub (or blocked only by a merge queue); `delivery.auto_merge_paused` or a pause on the PR stops it | `shadow`: records "would merge #A, #B" and sends nothing. `on`: merges the bottom PR's cleared run (see [Auto-merge](#auto-merge)), and notes once per reason why a delivering PR waits |
 | `stack_register` | `delivery.register_stacks`: the open, non-draft PR targets an open linked PR's branch, in a chain of open PRs down to the default branch, and GitHub does not show it right above that parent in a stack ([stacked pull requests](#stacked-pull-requests)) | registers the chain as a GitHub stack, adds to the parent's stack, or unstacks a stack that no longer matches (with a write credential), or tells the owner the `gh stack` commands |
 | `stack_order` | `delivery.register_stacks`: two or more open PRs target the same open parent PR's branch, which a linear stack cannot hold | creates an "Order stack" task related to the parent PR's task and asks the coordinator (the agent holding the parent PR's task, else the owner of the siblings' shared parent task, else you, in Needs you) which PR goes at the bottom with one quick reply per PR ("#N at the bottom"; posting that text in the task's thread works too); then tells each other PR's owner the `git rebase --onto` and `git push --force-with-lease` commands, retargets the PR onto the bottom PR's branch once the push shows (or tells the owner `gh pr edit <n> --base <branch>` without a write credential), asks you after `needs_you.escalate_after_hours` without an answer, and completes the task once the order is stacked (without a write credential, once every other PR targets the bottom PR's branch: registering the stack is then `stack_register`'s own note) (cancels it once the set breaks, including when the parent PR merges or closes; refuses a changed bottom once part of the order is carried out) |
 

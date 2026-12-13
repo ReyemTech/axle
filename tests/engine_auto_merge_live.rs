@@ -1,0 +1,907 @@
+//! Auto-merge acting (`delivery.auto_merge = on`) through a live rule pass against the
+//! scripted GitHub stub: what it sends (a direct merge, an enqueue, a stack merge up to the
+//! top cleared PR, nothing at all), what it refuses, and what it records.
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::TestClock;
+use axle::config::ServerConfig;
+use axle::delivery::engine::log::LogSink;
+use axle::delivery::engine::model::{
+    Access, ChangedFile, Person, PrSnapshot, Review, StackMembership, StackView, Verdict,
+};
+use axle::delivery::engine::perform::ServicePerformer;
+use axle::delivery::engine::registry::ActionHandlers;
+use axle::delivery::engine::review::Codex;
+use axle::delivery::engine::rules::RulePass;
+use axle::delivery::github::credentials::ByPurpose;
+use axle::domain::{
+    DeliveryStage, MessageKind, PrState, ProjectId, SessionId, TaskEventKind, TaskId,
+};
+use axle::http::AppState;
+use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::tasks::{Caller, Completion, NewTask};
+use axle::settings::SettingScope;
+use axle::store::{
+    ActionMode, ActionOutcome, EngineAction, EngineActionFilter, SnapshotWrite, Store,
+};
+use common::github_stub::{GithubStub, RecordedRequest, StubResponse};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::macros::datetime;
+
+const T0: OffsetDateTime = datetime!(2026-12-13 9:00 UTC);
+const UUID: &str = "00000000-0000-4000-8000-000000000358";
+
+fn sha(c: char) -> String {
+    c.to_string().repeat(40)
+}
+
+struct Fx {
+    clock: Arc<TestClock>,
+    stub: GithubStub,
+    state: AppState,
+    project: ProjectId,
+    tasks: Vec<TaskId>,
+}
+
+/// One PR of a fixture: number, head branch, base branch, head.
+type Pr<'a> = (i64, &'a str, &'a str, String);
+
+/// Project `acme/web` with a delivering task per PR of `prs`, each PR's row at its head and
+/// GitHub's `mergeable_state` `clean`.
+async fn fx(store: Arc<dyn Store>, prs: &[Pr<'_>]) -> Fx {
+    let stub = GithubStub::start().await;
+    let clock = Arc::new(TestClock::new(T0));
+    let url = stub.url.clone();
+    let config = ServerConfig::from_lookup(|k| match k {
+        "DATABASE_URL" => Some("sqlite::memory:".into()),
+        "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),
+        "AXL_GITHUB_TOKEN" => Some("r0k".into()),
+        "AXL_GITHUB_MERGE_TOKEN" => Some("w0k".into()),
+        "AXL_GITHUB_API_URL" => Some(url.clone()),
+        _ => None,
+    })
+    .unwrap();
+    let state = AppState::new(store, clock.clone(), config);
+    let store = state.store.clone();
+    let (tok, _) = state.auth.create("test").await.unwrap();
+    let owner = IdentityService::resolve(
+        &*store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: tok,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let project = owner.project.clone().unwrap();
+    state
+        .delivery
+        .set_stages(&project, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for (n, head_ref, base_ref, head) in prs {
+        let t = state
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: project.id,
+                    title: format!("t{n}"),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        state.tasks.claim(&owner, t.id).await.unwrap();
+        state
+            .delivery
+            .link_pr(
+                Caller::Human,
+                t.id,
+                &format!("https://github.com/acme/web/pull/{n}"),
+            )
+            .await
+            .unwrap();
+        state
+            .tasks
+            .complete(&owner, t.id, Completion::default())
+            .await
+            .unwrap();
+        row(&state, *n, head_ref, base_ref, head, PrState::Open).await;
+        tasks.push(t.id);
+    }
+    Fx {
+        clock,
+        stub,
+        state,
+        project: project.id,
+        tasks,
+    }
+}
+
+/// Axle's row of PR `n`.
+async fn row(state: &AppState, n: i64, head_ref: &str, base_ref: &str, head: &str, st: PrState) {
+    state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web".into(),
+                number: n,
+                state: st,
+                title: format!("PR {n}"),
+                head_ref: head_ref.into(),
+                head_sha: head.into(),
+                base_ref: base_ref.into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: Some("clean".into()),
+            },
+            state.clock.now(),
+        )
+        .await
+        .unwrap();
+}
+
+/// The engine's snapshot of PR `n`: open, CI passing, one low-risk file, a clean Codex review
+/// on its head.
+fn snap(n: i64, source: &str, target: &str, head: &str) -> PrSnapshot {
+    let mut s: PrSnapshot = serde_json::from_value(json!({
+        "repo": {"forge": "github", "host": "github.com", "path": "acme/web"},
+        "change": {
+            "number": n, "state": "open", "draft": false, "title": "t",
+            "author": {"login": "octo", "bot": false},
+            "source_branch": source, "target_branch": target, "default_branch": "main",
+            "head_sha": head, "base_sha": "base", "mergeable": true,
+            "merge_state": "clean", "commits": [], "commits_complete": true, "files": [],
+            "files_complete": true, "patch_hash": null, "merge_commit_sha": null,
+            "merged_at": null, "merge_method": null
+        },
+        "checks": {"rollup": "passing", "complete": true, "items": []},
+        "reviews": {"items": [], "complete": true},
+        "threads": {"items": [], "complete": true},
+        "conversation": {"comments": [], "complete": true},
+        "taken_at": "2026-12-13T09:00:00Z",
+        "observed_with": "env:AXL_GITHUB_TOKEN"
+    }))
+    .unwrap();
+    s.change.files = vec![ChangedFile {
+        path: "docs/guide.md".into(),
+        additions: 1,
+        deletions: 0,
+        change: "modified".into(),
+        previous_path: None,
+    }];
+    s.reviews.items.push(Review {
+        reviewer: Person {
+            login: "chatgpt-codex-connector[bot]".into(),
+            bot: true,
+        },
+        access: Access::None,
+        verdict: Verdict::Commented,
+        head_sha: Some(head.into()),
+        submitted_at: Some(T0),
+        comments: Some(0),
+    });
+    s
+}
+
+impl Fx {
+    async fn store_snap(&self, s: &PrSnapshot) {
+        let k = s.key();
+        let json = s.to_json();
+        self.state
+            .store
+            .upsert_pr_snapshot(&SnapshotWrite {
+                key: &k,
+                head_sha: &s.change.head_sha,
+                base_sha: &s.change.base_sha,
+                state: s.change.state.as_str(),
+                draft: s.change.draft,
+                ci: s.checks.rollup.as_str(),
+                merge_state: s.change.merge_state.as_str(),
+                patch_hash: None,
+                snapshot: &json,
+                credential: &s.observed_with,
+                taken_at: self.state.clock.now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn set(&self, scope: SettingScope, key: &str, v: Value) {
+        axle::service::settings::set(&*self.state.store, self.state.clock.now(), scope, key, &v)
+            .await
+            .unwrap();
+    }
+
+    /// `delivery.auto_merge = mode` for the project, with docs low risk.
+    async fn mode(&self, mode: &str) {
+        let scope = SettingScope::Project(self.project);
+        self.set(scope, "delivery.auto_merge", json!(mode)).await;
+        self.set(
+            scope,
+            "delivery.auto_merge_tiers",
+            json!({"high": ["src/store/**"], "low": ["docs/**"], "default": "high"}),
+        )
+        .await;
+    }
+
+    /// One live rule pass a minute after the last: every built-in rule acts, writes with the
+    /// merge credential.
+    async fn pass(&self) {
+        self.clock.advance(time::Duration::minutes(1));
+        let providers = self.state.github.clone().expect("a GitHub credential");
+        let performer = Arc::new(ServicePerformer::new(
+            self.state.delivery.clone(),
+            self.state.merger.clone(),
+            Arc::new(ActionHandlers::new()),
+        ));
+        let log: LogSink = Arc::new(|_| {});
+        RulePass::new(
+            self.state.store.clone(),
+            self.state.clock.clone(),
+            "github.com".into(),
+            Some(Arc::new(ByPurpose(providers))),
+            Arc::new(Codex),
+            log,
+        )
+        .with_live(performer)
+        .run()
+        .await;
+    }
+
+    /// GitHub's live PR `n` at `head`, its repository's merge methods.
+    fn live(&self, n: i64, head: &str, mergeable_state: &str) {
+        self.stub.get(
+            &format!("/repos/acme/web/pulls/{n}"),
+            vec![StubResponse::ok(live(n, head, mergeable_state))],
+        );
+        self.stub.get(
+            "/repos/acme/web",
+            vec![StubResponse::ok(json!({
+                "allow_merge_commit": true, "allow_squash_merge": true, "allow_rebase_merge": false
+            }))],
+        );
+        self.stub.on(
+            "POST",
+            &format!("/repos/acme/web/issues/{n}/comments"),
+            vec![StubResponse::json(201, json!({ "id": n }))],
+        );
+    }
+
+    fn puts(&self) -> Vec<RecordedRequest> {
+        self.stub
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT")
+            .collect()
+    }
+
+    fn comments(&self, n: i64) -> Vec<String> {
+        let path = format!("/repos/acme/web/issues/{n}/comments");
+        self.stub
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path_and_query == path)
+            .map(|r| {
+                let v: Value = serde_json::from_str(&r.body).unwrap();
+                v["body"].as_str().unwrap_or_default().to_string()
+            })
+            .collect()
+    }
+
+    async fn rows(&self, number: i64) -> Vec<EngineAction> {
+        self.state
+            .store
+            .list_engine_actions(&EngineActionFilter {
+                rule: Some("auto_merge".into()),
+                number: Some(number),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn newest(&self, number: i64) -> EngineAction {
+        self.rows(number)
+            .await
+            .into_iter()
+            .max_by_key(|r| (r.last_seen_at, r.first_seen_at))
+            .expect("an auto_merge row")
+    }
+
+    async fn notes(&self, task: TaskId, subject: &str) -> Vec<String> {
+        self.state
+            .store
+            .task_thread(task)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == MessageKind::System && m.subject.as_deref() == Some(subject))
+            .map(|m| m.body)
+            .collect()
+    }
+
+    async fn events(&self, task: TaskId, kind: TaskEventKind) -> Vec<Value> {
+        self.state
+            .store
+            .task_events(task)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .filter_map(|e| e.payload)
+            .collect()
+    }
+}
+
+fn live(n: i64, head: &str, mergeable_state: &str) -> Value {
+    json!({
+        "number": n, "state": "open", "title": "Change",
+        "html_url": format!("https://github.com/acme/web/pull/{n}"),
+        "merged_at": null, "merge_commit_sha": null,
+        "head": { "ref": "feat", "sha": head },
+        "base": { "ref": "main", "repo": { "default_branch": "main" } },
+        "mergeable": mergeable_state == "clean", "mergeable_state": mergeable_state,
+        "draft": false,
+        "node_id": format!("PR_kwDOacme{n}"),
+    })
+}
+
+fn lone(head: &str) -> Vec<Pr<'static>> {
+    vec![(9, "feat-a", "main", head.to_string())]
+}
+
+store_matrix!(off_by_default_and_shadow_send_nothing, |store: Arc<
+    dyn Store,
+>| async move {
+    let head = sha('a');
+    let f = fx(store, &lone(&head)).await;
+    f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+    f.pass().await;
+    assert!(f.stub.requests().is_empty(), "off: not even a read");
+    assert_eq!(f.newest(9).await.reason, "delivery.auto_merge is off");
+    f.mode("shadow").await;
+    f.pass().await;
+    assert!(f.stub.requests().is_empty(), "shadow: nothing sent");
+    let r = f.newest(9).await;
+    assert!(
+        r.reason.starts_with("shadow: would merge #9 (up to #9)"),
+        "{}",
+        r.reason
+    );
+    assert_eq!(r.action_kind, None);
+});
+
+store_matrix!(
+    on_merges_directly_once_per_head_and_records_the_audit,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        f.live(9, &head, "clean");
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/9/merge-async",
+            vec![StubResponse::ok(
+                json!({ "status": "merged", "details": { "sha": "c".repeat(40) } }),
+            )],
+        );
+        f.pass().await;
+        let puts = f.puts();
+        assert_eq!(puts.len(), 1, "one merge request");
+        let body: Value = serde_json::from_str(&puts[0].body).unwrap();
+        assert_eq!(body["sha"], head.as_str(), "the head is pinned");
+        assert_eq!(body["merge_method"], "merge");
+        assert_eq!(body["merge_action"], "default");
+        assert_eq!(puts[0].authorization.as_deref(), Some("Bearer w0k"));
+        let row = f.newest(9).await;
+        assert_eq!(row.action_kind.as_deref(), Some("merge_pr"));
+        assert_eq!(
+            (row.mode, row.outcome),
+            (ActionMode::Live, ActionOutcome::Done),
+            "{row:?}"
+        );
+
+        // The audit: a tagged comment on the PR, a note with the evidence, an event.
+        let comments = f.comments(9);
+        assert_eq!(comments.len(), 1);
+        assert!(
+            comments[0].starts_with("Merged by Axle's auto-merge at `aaaaaaa` (PR #9)"),
+            "{}",
+            comments[0]
+        );
+        assert!(
+            comments[0].ends_with("<!-- axl:auto-merge -->"),
+            "{}",
+            comments[0]
+        );
+        let notes = f.notes(f.tasks[0], "PR #9 merged by auto-merge").await;
+        assert_eq!(notes.len(), 1);
+        let note = &notes[0];
+        assert!(
+            note.starts_with(
+                "Auto-merge merged PR #9 with a merge commit, merge commit `cccccccccccc`."
+            ),
+            "{note}"
+        );
+        assert!(note.contains("- #9 at aaaaaaa: CI passing; clean Codex round on aaaaaaa; low risk (`docs/guide.md` ~ `docs/**`)"), "{note}");
+        assert!(note.contains("Heads: #9 `aaaaaaa`."), "{note}");
+        let events = f.events(f.tasks[0], TaskEventKind::AutoMerged).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["heads"], json!([head]));
+        assert_eq!(events[0]["method"], "merge");
+
+        // The same heads again (the snapshot has not seen the merge yet): no second request.
+        f.pass().await;
+        assert_eq!(f.puts().len(), 1, "one attempt per head");
+        assert_eq!(
+            f.notes(f.tasks[0], "PR #9 merged by auto-merge")
+                .await
+                .len(),
+            1
+        );
+    }
+);
+
+store_matrix!(
+    on_enqueues_a_pr_blocked_only_by_a_merge_queue,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        let mut s = snap(9, "feat-a", "main", &head);
+        s.change.merge_state = serde_json::from_value(json!("blocked")).unwrap();
+        f.store_snap(&s).await;
+        f.live(9, &head, "blocked");
+        f.stub.on(
+            "POST",
+            "/graphql",
+            vec![StubResponse::ok(json!({
+                "data": {"repository": {"mergeQueue": {"id": "MQ_main"}}}
+            }))],
+        );
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/9/merge-async",
+            vec![StubResponse::ok(
+                json!({ "status": "enqueued", "details": { "state": "QUEUED", "position": 2 } }),
+            )],
+        );
+        f.pass().await;
+        assert_eq!(f.puts().len(), 1);
+        let notes = f
+            .notes(f.tasks[0], "PR #9 added to the merge queue by auto-merge")
+            .await;
+        assert_eq!(notes.len(), 1, "{:?}", f.newest(9).await);
+        assert!(notes[0].contains(", at position 2"), "{}", notes[0]);
+        assert_eq!(
+            f.events(f.tasks[0], TaskEventKind::AutoQueued).await.len(),
+            1
+        );
+        assert!(f.comments(9)[0].starts_with("Added to the merge queue by Axle's auto-merge"));
+    }
+);
+
+store_matrix!(a_block_without_a_merge_queue_is_refused, |store: Arc<
+    dyn Store,
+>| async move {
+    let head = sha('a');
+    let f = fx(store, &lone(&head)).await;
+    f.mode("on").await;
+    let mut s = snap(9, "feat-a", "main", &head);
+    s.change.merge_state = serde_json::from_value(json!("blocked")).unwrap();
+    f.store_snap(&s).await;
+    f.live(9, &head, "blocked");
+    f.stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(
+            json!({ "data": {"repository": {"mergeQueue": null}} }),
+        )],
+    );
+    f.pass().await;
+    assert!(f.puts().is_empty(), "branch rules block it: nothing sent");
+    let row = f.newest(9).await;
+    assert_eq!(row.outcome, ActionOutcome::Failed, "{row:?}");
+    assert_eq!(row.error_class.as_deref(), Some("not_ready"));
+    assert!(
+        row.reason.contains("branch rules block the merge"),
+        "{}",
+        row.reason
+    );
+});
+
+store_matrix!(
+    a_moved_head_is_not_merged,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        // GitHub's head moved past the decision's.
+        f.live(9, &sha('d'), "clean");
+        f.pass().await;
+        assert!(f.puts().is_empty());
+        let row = f.newest(9).await;
+        assert_eq!(row.outcome, ActionOutcome::Skipped, "{row:?}");
+        assert!(f.comments(9).is_empty());
+    }
+);
+
+store_matrix!(a_release_pr_is_refused_and_noted_once, |store: Arc<
+    dyn Store,
+>| async move {
+    let head = sha('a');
+    let f = fx(store, &[(9, "release-plz-x", "main", head.clone())]).await;
+    f.mode("on").await;
+    f.store_snap(&snap(9, "release-plz-x", "main", &head)).await;
+    f.pass().await;
+    f.pass().await;
+    assert!(f.puts().is_empty(), "a release PR is not merged");
+    let notes = f.notes(f.tasks[0], "Auto-merge waits on PR #9").await;
+    assert_eq!(notes.len(), 1, "one note per reason");
+    assert!(notes[0].contains("is a release PR"), "{}", notes[0]);
+    // Allowed: it merges.
+    f.set(
+        SettingScope::Project(f.project),
+        "delivery.auto_merge_release_prs",
+        json!(true),
+    )
+    .await;
+    f.live(9, &head, "clean");
+    f.stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/9/merge-async",
+        vec![StubResponse::ok(
+            json!({ "status": "merged", "details": {} }),
+        )],
+    );
+    f.pass().await;
+    assert_eq!(f.puts().len(), 1);
+});
+
+store_matrix!(
+    an_existing_request_409_is_read_and_recorded,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        f.live(9, &head, "clean");
+        f.stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/9/merge-async",
+        vec![StubResponse::json(
+            409,
+            json!({ "uuid": UUID, "details": { "merge_method": "merge", "expected_head_sha": head } }),
+        )],
+    );
+        f.stub.get(
+            &format!("/repos/acme/web/pulls/9/merge-async/{UUID}"),
+            vec![StubResponse::ok(
+                json!({ "status": "merged", "details": { "sha": "e".repeat(40) } }),
+            )],
+        );
+        f.pass().await;
+        assert_eq!(f.puts().len(), 1);
+        assert_eq!(
+            f.notes(f.tasks[0], "PR #9 merged by auto-merge")
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(f.newest(9).await.outcome, ActionOutcome::Done);
+    }
+);
+
+store_matrix!(
+    a_registered_stack_merges_up_to_its_top_in_one_request,
+    |store: Arc<dyn Store>| async move {
+        let (a, b) = (sha('a'), sha('b'));
+        let f = fx(
+            store,
+            &[
+                (9, "feat-a", "main", a.clone()),
+                (10, "feat-b", "feat-a", b.clone()),
+            ],
+        )
+        .await;
+        f.mode("on").await;
+        let membership = |position| StackView {
+            read_at: T0,
+            membership: Some(StackMembership {
+                number: 42,
+                position,
+                size: 2,
+                open: true,
+                members: vec![9, 10],
+            }),
+        };
+        let mut bottom = snap(9, "feat-a", "main", &a);
+        bottom.stack = Some(membership(1));
+        let mut top = snap(10, "feat-b", "feat-a", &b);
+        top.stack = Some(membership(2));
+        f.store_snap(&bottom).await;
+        f.store_snap(&top).await;
+        f.live(9, &a, "clean");
+        f.live(10, &b, "clean");
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/10/merge-async",
+            vec![StubResponse::ok(
+                json!({ "status": "merged", "details": {} }),
+            )],
+        );
+        f.pass().await;
+        let puts = f.puts();
+        assert_eq!(puts.len(), 1, "one request for the whole run");
+        assert_eq!(
+            puts[0].path_and_query,
+            "/repos/acme/web/pulls/10/merge-async"
+        );
+        let body: Value = serde_json::from_str(&puts[0].body).unwrap();
+        assert_eq!(body["sha"], b.as_str());
+        let row = f.newest(9).await;
+        assert_eq!(row.action_kind.as_deref(), Some("merge_stack"), "{row:?}");
+        assert_eq!(row.outcome, ActionOutcome::Done, "{row:?}");
+        // Both PRs carry the comment; the bottom's task has the note with the range.
+        assert_eq!(f.comments(9).len(), 1);
+        assert_eq!(f.comments(10).len(), 1);
+        let notes = f
+            .notes(f.tasks[0], "PRs #9, #10 merged by auto-merge")
+            .await;
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].contains("#9, #10 (up to #10, one GitHub stack request)"),
+            "{}",
+            notes[0]
+        );
+        assert!(
+            notes[0].contains("Heads: #9 `aaaaaaa`, #10 `bbbbbbb`."),
+            "{}",
+            notes[0]
+        );
+        // #10 is covered by #9's decision.
+        let child = f.newest(10).await;
+        assert!(
+            child.reason.contains("covered by PR #9"),
+            "{}",
+            child.reason
+        );
+    }
+);
+
+store_matrix!(
+    an_unregistered_chain_merges_the_next_pr_once_the_lower_lands,
+    |store: Arc<dyn Store>| async move {
+        let (a, b) = (sha('a'), sha('b'));
+        let f = fx(
+            store,
+            &[
+                (9, "feat-a", "main", a.clone()),
+                (10, "feat-b", "feat-a", b.clone()),
+            ],
+        )
+        .await;
+        f.mode("on").await;
+        f.store_snap(&snap(9, "feat-a", "main", &a)).await;
+        f.store_snap(&snap(10, "feat-b", "feat-a", &b)).await;
+        f.live(9, &a, "clean");
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/9/merge-async",
+            vec![StubResponse::ok(
+                json!({ "status": "merged", "details": {} }),
+            )],
+        );
+        f.pass().await;
+        let puts = f.puts();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(
+            puts[0].path_and_query,
+            "/repos/acme/web/pulls/9/merge-async"
+        );
+        let child = f.newest(10).await;
+        assert!(
+            child.reason.contains("merges once PR #9 lands"),
+            "{}",
+            child.reason
+        );
+
+        // #9 lands; #10 is retargeted onto main with the same head (and so the same review).
+        let mut merged = snap(9, "feat-a", "main", &a);
+        merged.change.state = serde_json::from_value(json!("merged")).unwrap();
+        merged.change.merge_commit_sha = Some(sha('f'));
+        f.store_snap(&merged).await;
+        row(&f.state, 9, "feat-a", "main", &a, PrState::Merged).await;
+        f.store_snap(&snap(10, "feat-b", "main", &b)).await;
+        row(&f.state, 10, "feat-b", "main", &b, PrState::Open).await;
+        f.live(10, &b, "clean");
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/10/merge-async",
+            vec![StubResponse::ok(
+                json!({ "status": "merged", "details": {} }),
+            )],
+        );
+        f.pass().await;
+        let puts = f.puts();
+        assert_eq!(puts.len(), 2, "{puts:?}");
+        assert_eq!(
+            puts[1].path_and_query,
+            "/repos/acme/web/pulls/10/merge-async"
+        );
+        let body: Value = serde_json::from_str(&puts[1].body).unwrap();
+        assert_eq!(body["sha"], b.as_str());
+        assert_eq!(
+            f.notes(f.tasks[1], "PR #10 merged by auto-merge")
+                .await
+                .len(),
+            1
+        );
+    }
+);
+
+store_matrix!(
+    a_request_still_pending_is_read_again_until_it_ends,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        f.live(9, &head, "clean");
+        let accepted = json!({ "uuid": UUID, "details": { "merge_method": "merge", "expected_head_sha": head } });
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/9/merge-async",
+            vec![
+                StubResponse::json(202, accepted.clone()),
+                StubResponse::json(409, accepted),
+            ],
+        );
+        f.stub.get(
+            &format!("/repos/acme/web/pulls/9/merge-async/{UUID}"),
+            vec![
+                StubResponse::ok(json!({ "status": "pending" })),
+                StubResponse::ok(json!({ "status": "merged", "details": {} })),
+            ],
+        );
+        f.pass().await;
+        let row = f.newest(9).await;
+        assert_eq!(row.outcome, ActionOutcome::Failed, "{row:?}");
+        assert_eq!(row.error_class.as_deref(), Some("merge_pending"));
+        assert!(
+            f.notes(f.tasks[0], "PR #9 merged by auto-merge")
+                .await
+                .is_empty()
+        );
+        // After the backoff, the same head's request is GitHub's existing one, now finished.
+        f.clock.advance(time::Duration::minutes(2));
+        f.pass().await;
+        assert_eq!(
+            f.puts().len(),
+            2,
+            "the retry meets the request already made (409)"
+        );
+        assert_eq!(
+            f.notes(f.tasks[0], "PR #9 merged by auto-merge")
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(f.newest(9).await.outcome, ActionOutcome::Done);
+    }
+);
+
+store_matrix!(
+    a_stack_member_turned_draft_stops_the_stack_merge,
+    |store: Arc<dyn Store>| async move {
+        let (a, b) = (sha('a'), sha('b'));
+        let f = fx(
+            store,
+            &[
+                (9, "feat-a", "main", a.clone()),
+                (10, "feat-b", "feat-a", b.clone()),
+            ],
+        )
+        .await;
+        f.mode("on").await;
+        let membership = |position| StackView {
+            read_at: T0,
+            membership: Some(StackMembership {
+                number: 42,
+                position,
+                size: 2,
+                open: true,
+                members: vec![9, 10],
+            }),
+        };
+        let mut bottom = snap(9, "feat-a", "main", &a);
+        bottom.stack = Some(membership(1));
+        let mut top = snap(10, "feat-b", "feat-a", &b);
+        top.stack = Some(membership(2));
+        f.store_snap(&bottom).await;
+        f.store_snap(&top).await;
+        // GitHub reads #9 as a draft now, which the snapshot has not seen.
+        let mut draft = live(9, &a, "draft");
+        draft["draft"] = json!(true);
+        f.stub
+            .get("/repos/acme/web/pulls/9", vec![StubResponse::ok(draft)]);
+        f.live(10, &b, "clean");
+        f.pass().await;
+        assert!(f.puts().is_empty(), "nothing merges past a draft");
+        let row = f.newest(9).await;
+        // A draft can be undone without a push: tried again later, not skipped for good.
+        assert_eq!(row.outcome, ActionOutcome::Failed, "{row:?}");
+        assert_eq!(row.error_class.as_deref(), Some("not_ready"));
+        assert!(
+            row.reason.contains("PR #9 is a draft now"),
+            "{}",
+            row.reason
+        );
+    }
+);
+
+store_matrix!(
+    a_retry_that_finds_the_merge_done_records_its_audit,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        f.live(9, &head, "clean");
+        f.stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/9/merge-async",
+        vec![StubResponse::json(
+            202,
+            json!({ "uuid": UUID, "details": { "merge_method": "merge", "expected_head_sha": head } }),
+        )],
+    );
+        f.stub.get(
+            &format!("/repos/acme/web/pulls/9/merge-async/{UUID}"),
+            vec![StubResponse::ok(json!({ "status": "pending" }))],
+        );
+        f.pass().await;
+        assert_eq!(
+            f.newest(9).await.error_class.as_deref(),
+            Some("merge_pending")
+        );
+        // GitHub finished the request before the retry.
+        let mut merged = live(9, &head, "clean");
+        merged["state"] = json!("closed");
+        merged["merged_at"] = json!("2026-12-13T09:02:00Z");
+        merged["merge_commit_sha"] = json!("e".repeat(40));
+        f.stub
+            .get("/repos/acme/web/pulls/9", vec![StubResponse::ok(merged)]);
+        f.clock.advance(time::Duration::minutes(2));
+        f.pass().await;
+        assert_eq!(f.puts().len(), 1, "no second request");
+        let notes = f.notes(f.tasks[0], "PR #9 merged by auto-merge").await;
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].contains("with the method GitHub took, merge commit `eeeeeeeeeeee`"),
+            "{}",
+            notes[0]
+        );
+        assert_eq!(
+            f.events(f.tasks[0], TaskEventKind::AutoMerged).await.len(),
+            1
+        );
+        assert_eq!(f.comments(9).len(), 1);
+    }
+);

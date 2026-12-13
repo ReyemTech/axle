@@ -123,7 +123,7 @@ figures and the event bus live in the process.
 
 ## The rules
 
-Eleven built-in rules. Each runs on every pass for every in-flight PR and records an action or
+Twelve built-in rules. Each runs on every pass for every in-flight PR and records an action or
 a skip. The details of when each acts are in
 [The delivery engine](delivery.md#the-delivery-engine).
 
@@ -139,7 +139,7 @@ a skip. The details of when each acts are in
 | `stage_merged` | the PR's work landed on the default branch ([how](#guarantees)) and no PR of the stack is open | stage move to Merged |
 | `release_stage` | a GitHub release or tag contains the merge commit | stage move to Released, with the version |
 | `deploy_stage` | a successful deployment to the required environment contains the merge commit | stage move to Deployed (another environment: a note on the task) |
-| `auto_merge` | with `delivery.auto_merge` set to `shadow` or `on`: a delivering task's PR, and the stacked PRs above it, clear every auto-merge gate | none yet: records "would merge #A, #B" as a skip; merging arrives in a later release |
+| `auto_merge` | with `delivery.auto_merge` set to `shadow` or `on`: a delivering task's PR, and the stacked PRs above it, clear every auto-merge gate | `shadow`: records "would merge #A, #B" as a skip. `on`: `merge_stack` (a GitHub stack, up to its top cleared PR) or `merge_pr` (the bottom PR), one attempt per set of heads, plus `note_auto_merge_blocked` once per reason a delivering PR waits |
 | `stack_register` | with `delivery.register_stacks`: the open PR's base is an open PR's branch, in a chain down to the default branch, and GitHub's stacks do not show it right above its parent | create a GitHub stack, add to the parent's, or unstack one that no longer matches (with a write credential), else a note with the `gh stack` commands |
 | `stack_order` | with `delivery.register_stacks`: two or more open PRs target one open parent PR's branch (siblings) | an "Order stack: #A and #B on <branch>" task related to the parent PR's task with the facts, and the question with one quick reply per sibling ("#N at the bottom") to the coordinator (the agent holding the parent PR's task, else the siblings' shared parent task's owner, else the human in Needs you); after the answer, a rebase note and wake to each upper PR's owner (the commands addressed to the coordinator, in Needs you for the human, when the upper PR's task has no owner and the coordinator did not create it), a retarget onto the bottom PR's branch once the push shows (its commits, or a cached compare read for a PR with more than 30) or the `gh pr edit` command (addressed to the coordinator the same way), a refusal note for a changed bottom once part of the order is carried out, escalation to the human after `needs_you.escalate_after_hours` without an answer, and the task closed once the order is in place, or cancelled once the set breaks (the parent's merge or close included, and a broken set under an open parent that no open sibling's pass reaches) |
 

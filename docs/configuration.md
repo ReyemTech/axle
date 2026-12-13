@@ -146,16 +146,16 @@ outbound review requests and agent prompts that would ask someone to post them. 
 does not change local review, review severity, observation of reviews already made, or the
 clean-review and resolved-thread checks before auto-complete.
 
-**Auto-merge** (used by auto-merge, coming in a later release; off by default). These keys
-are stored and shown on the Settings page now, marked as taking effect later; nothing merges
-on its own yet. With `shadow` or `on`, the `auto_merge` engine rule already records what it
-would merge (see [the delivery engine](delivery.md#the-delivery-engine)). Auto-merge will merge a pull request only when every gate passes: its task is
-delivering with no open subtasks, the configured reviewer approved, CI is green on the head,
-main is not red, the change is low risk and it is not a release pull request.
+**Auto-merge** (off by default). Axle merges a pull request by itself only when every gate
+passes: its task is delivering with no open subtasks, the configured reviewer's clean round
+is on its head, CI is green on the head, main is not red, the change is low risk and it is
+not a release pull request. Turn on `shadow` first: the `auto_merge` engine rule then records
+what it would merge on the Engine page, and nothing is sent. Switch to `on` once those
+decisions look right. See [Auto-merge](delivery.md#auto-merge).
 
 | Key | Scope | Values | Default | What it does |
 |---|---|---|---|---|
-| `delivery.auto_merge` | per project | `off`, `shadow`, `on` | `off` | `shadow` records what auto-merge would merge without merging; `on` merges. |
+| `delivery.auto_merge` | per project | `off`, `shadow`, `on` | `off` | `shadow` records what auto-merge would merge without merging; `on` merges (or enqueues, where the base branch has a merge queue) with the merge credential, never as an admin. |
 | `delivery.auto_merge_tiers` | per project | JSON `{"high": [globs], "low": [globs], "default": "high" \| "low"}` | see below | Which changed paths make a pull request high or low risk; only low-risk ones are merged. |
 | `delivery.auto_merge_release_prs` | per project | on / off | off | Let auto-merge merge release pull requests too. |
 | `delivery.auto_merge_paused` | your defaults only | on / off | off | Stops auto-merge in every project at once, whatever each project sets. |

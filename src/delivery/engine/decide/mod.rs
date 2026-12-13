@@ -233,6 +233,21 @@ pub enum ActionKind {
         prs: Vec<i64>,
         done: bool,
     },
+    /// Auto-merge: merge the PR at `head` (a lone PR, or the bottom of a stack the forge has
+    /// not registered, whose next PR follows once this one lands). `evidence` is one line per
+    /// PR of what the gates read (CI, review, risk), for the audit.
+    MergePr { head: String, evidence: Vec<String> },
+    /// Auto-merge: merge a forge-registered stack up to and including PR `up_to`, in one
+    /// request on `up_to`; `heads` is every PR of the run, bottom first, with the head the
+    /// decision read (each is checked live before the request). `evidence` as `MergePr`.
+    MergeStack {
+        up_to: i64,
+        heads: Vec<(i64, String)>,
+        evidence: Vec<String>,
+    },
+    /// Auto-merge is on but this PR does not clear its gates: a quiet note in the task's
+    /// thread (no wake), once per distinct `reason`.
+    NoteAutoMergeBlocked { reason: String },
     /// An embedder's action, performed by the `ActionHandler` registered for `kind`.
     Custom {
         kind: String,
@@ -271,6 +286,9 @@ pub const BUILTIN_KINDS: &[&str] = &[
     "note_stack_order_locked",
     "escalate_stack_order",
     "close_stack_order",
+    "merge_pr",
+    "merge_stack",
+    "note_auto_merge_blocked",
 ];
 
 /// Whether `kind` is a built-in action-kind word.
@@ -312,6 +330,9 @@ impl ActionKind {
             Self::NoteStackOrderLocked { .. } => "note_stack_order_locked",
             Self::EscalateStackOrder { .. } => "escalate_stack_order",
             Self::CloseStackOrder { .. } => "close_stack_order",
+            Self::MergePr { .. } => "merge_pr",
+            Self::MergeStack { .. } => "merge_stack",
+            Self::NoteAutoMergeBlocked { .. } => "note_auto_merge_blocked",
         }
     }
 
@@ -326,6 +347,8 @@ impl ActionKind {
                 | Self::AddToStack { .. }
                 | Self::Unstack { .. }
                 | Self::RetargetStackOrder { .. }
+                | Self::MergePr { .. }
+                | Self::MergeStack { .. }
         )
     }
 
@@ -359,6 +382,9 @@ impl ActionKind {
                 | Self::NoteStackOrderRetarget { .. }
                 | Self::NoteStackOrderLocked { .. }
                 | Self::EscalateStackOrder { .. }
+                | Self::MergePr { .. }
+                | Self::MergeStack { .. }
+                | Self::NoteAutoMergeBlocked { .. }
         )
     }
 
@@ -504,6 +530,20 @@ impl ActionKind {
                 "prs": prs,
                 "done": done,
             }),
+            Self::MergePr { head, evidence } => json!({ "head": head, "evidence": evidence }),
+            Self::MergeStack {
+                up_to,
+                heads,
+                evidence,
+            } => json!({
+                "up_to": up_to,
+                "heads": heads
+                    .iter()
+                    .map(|(n, h)| json!({ "number": n, "head": h }))
+                    .collect::<Vec<_>>(),
+                "evidence": evidence,
+            }),
+            Self::NoteAutoMergeBlocked { reason } => json!({ "reason": reason }),
             Self::Custom { payload, .. } => payload.clone(),
         }
     }

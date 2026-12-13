@@ -105,6 +105,66 @@ pub fn posted_since(action: &Action, t: &PerformTarget<'_>) -> Option<String> {
         })
 }
 
+impl ServicePerformer {
+    /// An auto-merge (`MergePr`, `MergeStack`) with the write credential; `None` for any
+    /// other kind. It waits while Axle's PR row is behind the decision's head.
+    async fn auto_merge(&self, action: &Action, t: &PerformTarget<'_>) -> Option<Performed> {
+        use crate::service::delivery::auto_merge::{AutoMergeRequest, MergeEffect};
+        let single;
+        let (up_to, heads, evidence, stack) = match &action.kind {
+            ActionKind::MergePr { head, evidence } => {
+                let number = t.pr.number.unwrap_or(t.key.number);
+                single = [(number, head.clone())];
+                (number, &single[..], evidence, false)
+            }
+            ActionKind::MergeStack {
+                up_to,
+                heads,
+                evidence,
+            } => (*up_to, &heads[..], evidence, true),
+            _ => return None,
+        };
+        let row_at_head =
+            t.pr.head_sha
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(t.head_sha));
+        if !row_at_head {
+            return Some(Performed::Deferred(
+                "Axle's PR row is not at this head yet".into(),
+            ));
+        }
+        let Some(client) = &self.write else {
+            return Some(Self::no_write());
+        };
+        let req = AutoMergeRequest {
+            up_to,
+            heads,
+            evidence,
+            stack,
+            since: t.resumed_from,
+        };
+        Some(
+            match self
+                .delivery
+                .engine_auto_merge(client, t.task, t.pr, &req)
+                .await
+            {
+                MergeEffect::Done(what) => Performed::Sent(what),
+                MergeEffect::Already(why) => Performed::Skipped(why),
+                MergeEffect::Failed {
+                    class,
+                    message,
+                    retry,
+                } => Performed::Failed {
+                    class,
+                    message,
+                    retry,
+                },
+            },
+        )
+    }
+}
+
 /// The real performer.
 pub struct ServicePerformer {
     delivery: Arc<DeliveryService>,
@@ -205,6 +265,7 @@ impl ServicePerformer {
                 | ActionKind::NoteDequeued { .. }
                 | ActionKind::StopCiMainRed { .. }
                 | ActionKind::NoteMainFixed { .. }
+                | ActionKind::NoteAutoMergeBlocked { .. }
         );
         if row_behind && head_bound {
             return Ok(Some(Effect::Moved(
@@ -498,6 +559,12 @@ impl ServicePerformer {
                 };
                 d.engine_stack_order_close(tasks, t.key, close).await?
             }
+            ActionKind::NoteAutoMergeBlocked { reason } => {
+                d.engine_auto_merge_blocked(task, pr, reason, since).await?
+            }
+            ActionKind::MergePr { .. } | ActionKind::MergeStack { .. } => {
+                unreachable!("merges go through `auto_merge`")
+            }
             ActionKind::Custom { .. } => unreachable!("custom kinds go to their handler"),
         }))
     }
@@ -527,6 +594,9 @@ impl Performer for ServicePerformer {
                     retry: true,
                 },
             };
+        }
+        if let Some(done) = self.auto_merge(action, t).await {
+            return done;
         }
         match self.effect(action, t).await {
             Ok(None) => Self::no_write(),
