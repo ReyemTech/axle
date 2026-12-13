@@ -1172,12 +1172,14 @@ goes at the bottom, once per set:
 4. **The rebase:** each other PR's task owner (the coordinator when that task has none) is
    told to run `git fetch origin && git rebase --onto origin/<lower> origin/<parent> <upper>`
    and `git push --force-with-lease`, once per decision and lower-PR head: a push to the
-   lower PR before the upper one shows the rebase asks again. When the coordinator is an
-   agent that neither owns nor created that task, it gets the commands addressed to it in
-   the ordering task's thread, naming the upper PR's task.
+   lower PR before the upper one shows the rebase asks again. When that task has no owner
+   and the coordinator is the human, or an agent that did not create it, the coordinator
+   gets the commands addressed to it in the ordering task's thread (the human in Needs
+   you), naming the upper PR's task.
 5. **The retarget:** once that PR's head contains the lower PR's head, the engine moves its
    base to the lower PR's branch (the write credential; without one, the owner gets the
-   `gh pr edit <n> --base <branch>` command). The proof is the PR's commit list; GitHub lists
+   `gh pr edit <n> --base <branch>` command, and with no owner the coordinator gets it the
+   same way as the rebase commands, once). The proof is the PR's commit list; GitHub lists
    only its last 30, so for a longer PR the engine asks GitHub's compare API once per pair of
    heads. A shared older commit is no proof. The chain is then linear and the next pass
    registers the stack.

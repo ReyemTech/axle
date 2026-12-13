@@ -182,20 +182,29 @@ pub enum ActionKind {
     },
     /// A note in the upper PR's task and a wake: rebase `upper_branch` from `parent_branch`
     /// onto `lower_branch` (PR `lower`, the bottom the ordering task `order_task` chose) and
-    /// force-push. `agent`: the coordinator agent to wake as well, when the task has no owner.
+    /// force-push. `fallback`: the coordinator (agent, woken; or the human) who carries it
+    /// out when the task has no owner; it also gets the commands addressed to it in the
+    /// ordering task's thread when a post in the upper task's thread does not reach it.
     WakeStackOrder {
         lower: i64,
         lower_branch: String,
         parent_branch: String,
         upper_branch: String,
         order_task: Uuid,
-        agent: Option<Uuid>,
+        fallback: Option<stack_order::Coordinator>,
     },
     /// Retarget the PR onto `base`, the branch of PR `lower` it was rebased onto (the order
     /// a coordinator chose; its parent did not merge).
     RetargetStackOrder { lower: i64, base: String },
     /// No retarget is sent (no write credential): the owner is told the `gh pr edit` command.
-    NoteStackOrderRetarget { lower: i64, base: String },
+    /// `order_task` and `fallback` as for `WakeStackOrder`: with no owner, the coordinator
+    /// gets the command addressed to it in the ordering task's thread.
+    NoteStackOrderRetarget {
+        lower: i64,
+        base: String,
+        order_task: Uuid,
+        fallback: Option<stack_order::Coordinator>,
+    },
     /// A newer answer in the ordering task `order_task` names `chosen` at the bottom while the
     /// earlier order, with `lower` at the bottom, is partly carried out (`moved` already
     /// target `lower_branch`): it is refused, and the coordinator (`coordinator`; `None`: the
@@ -441,19 +450,27 @@ impl ActionKind {
                 parent_branch,
                 upper_branch,
                 order_task,
-                agent,
+                fallback,
             } => json!({
                 "lower": lower,
                 "lower_branch": lower_branch,
                 "parent_branch": parent_branch,
                 "upper_branch": upper_branch,
                 "order_task": order_task,
-                "agent": agent,
+                "fallback": fallback.map(stack_order::Coordinator::detail),
             }),
-            Self::RetargetStackOrder { lower, base }
-            | Self::NoteStackOrderRetarget { lower, base } => {
-                json!({ "lower": lower, "base": base })
-            }
+            Self::RetargetStackOrder { lower, base } => json!({ "lower": lower, "base": base }),
+            Self::NoteStackOrderRetarget {
+                lower,
+                base,
+                order_task,
+                fallback,
+            } => json!({
+                "lower": lower,
+                "base": base,
+                "order_task": order_task,
+                "fallback": fallback.map(stack_order::Coordinator::detail),
+            }),
             Self::NoteStackOrderLocked {
                 order_task,
                 chosen,

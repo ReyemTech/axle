@@ -1,5 +1,6 @@
 //! What the engine does for `stack_order` (see `delivery::engine::decide::stack_order`): the
-//! ordering subtask and its question, the rebase nudge to an upper PR's owner, the retarget
+//! ordering subtask and its question, the rebase nudge to an upper PR's owner (or, with no
+//! owner, the coordinator), the retarget
 //! onto the chosen lower PR's branch, the escalation to the human, and closing the subtask.
 //!
 //! Every effect is safe to run again: the ask looks for the ordering mark (and, for a lost
@@ -13,8 +14,8 @@ use uuid::Uuid;
 use super::engine_effects::Effect;
 use super::{DeliveryError, DeliveryService};
 use crate::delivery::engine::decide::stack_order::{
-    LOCKED_NOTE, MARK_ASKED_AT, MARK_CLOSED, MARK_CLOSING, MARK_COORDINATOR, MARK_ESCALATED_AT,
-    MARK_HEAD, MARK_TASK, MEMBER_HEAD, mark_rule, options, title,
+    Coordinator, LOCKED_NOTE, MARK_ASKED_AT, MARK_CLOSED, MARK_CLOSING, MARK_COORDINATOR,
+    MARK_ESCALATED_AT, MARK_HEAD, MARK_TASK, MEMBER_HEAD, mark_rule, options, title,
 };
 use crate::delivery::github::client::GithubClient;
 use crate::delivery::links::RepoRef;
@@ -46,7 +47,8 @@ pub struct OrderRebase<'a> {
     pub parent_branch: &'a str,
     pub upper_branch: &'a str,
     pub order_task: Uuid,
-    pub agent: Option<Uuid>,
+    /// Who carries it out when the upper PR's task has no owner (`None`: it has one).
+    pub fallback: Option<Coordinator>,
 }
 
 /// A changed bottom refused while the earlier order is partly carried out.
@@ -61,10 +63,17 @@ pub struct OrderLocked<'a> {
     pub coordinator: Option<Uuid>,
 }
 
-/// Whether a post in `task`'s thread reaches `agent`: it owns or created the task.
-fn reaches(task: &Task, agent: Uuid) -> bool {
-    let agent = crate::domain::AgentId::from(agent);
-    task.owner_agent_id == Some(agent) || task.created_by.ids().0 == Some(agent)
+/// Whether an engine note in `task`'s thread reaches `to`: an agent that owns or created
+/// the task. Never the human: the human's inbox gets a row only for an agent's post in the
+/// thread of a task it created.
+fn reaches(task: &Task, to: Coordinator) -> bool {
+    match to {
+        Coordinator::Agent(agent) => {
+            let agent = crate::domain::AgentId::from(agent);
+            task.owner_agent_id == Some(agent) || task.created_by.ids().0 == Some(agent)
+        }
+        Coordinator::Human => false,
+    }
 }
 
 fn plain(s: &str) -> String {
@@ -165,6 +174,61 @@ impl DeliveryService {
         {
             eprintln!("axl: failed to wake agent {agent} for a stack order: {e}");
         }
+    }
+
+    /// Sends `to`, the coordinator carrying out the order for upper PR `number` (its task
+    /// `task` has no owner), the note `subject` / `body` that went to `task`'s thread,
+    /// addressed to it in the ordering task `order_task`'s thread: a post in `task`'s
+    /// thread reaches only its owner and creator, and never the human. Nothing is sent when
+    /// the note there reaches `to` already, when the ordering task is gone, or when a post
+    /// with `subject` is in the ordering task's thread at or after `since` (an earlier or
+    /// lost attempt's; `None`: not looked for). Returns whether it was sent; an agent `to`
+    /// is woken by the caller.
+    #[allow(clippy::too_many_arguments)]
+    async fn order_fallback(
+        &self,
+        task: &Task,
+        number: i64,
+        order_task: Uuid,
+        to: Coordinator,
+        subject: &str,
+        body: &str,
+        since: Option<OffsetDateTime>,
+    ) -> Result<bool, DeliveryError> {
+        if reaches(task, to) {
+            return Ok(false);
+        }
+        let Some(order) = self.store.get_task(TaskId::from(order_task)).await? else {
+            return Ok(false);
+        };
+        if self.noted_since(&order, subject, since).await? {
+            return Ok(false);
+        }
+        let m = Message {
+            id: MessageId::new(),
+            project_id: Some(order.project_id),
+            from: Actor::Human,
+            to: match to {
+                Coordinator::Agent(a) => Address::Agent(a.into()),
+                Coordinator::Human => Address::Human,
+            },
+            subject: Some(subject.to_string()),
+            body: format!(
+                "PR #{number}'s task {} (\"{}\") has no owner, so you, the coordinator, are \
+                 asked to carry this out.\n\n{body}",
+                task.id,
+                plain(&task.title)
+            ),
+            importance: Importance::High,
+            task_id: Some(order.id),
+            reply_to: None,
+            created_at: self.clock.now(),
+            kind: MessageKind::System,
+            options: Vec::new(),
+        };
+        let m = self.store.insert_message(&m, None).await?;
+        self.notifier().message_created(&m).await;
+        Ok(true)
     }
 
     /// Asks for the order of a sibling set (`stack_order`): creates the ordering task
@@ -336,10 +400,10 @@ impl DeliveryService {
     }
 
     /// The rebase nudge for upper PR `pr` (`stack_order`): a note in its task with the exact
-    /// commands, and a wake of its owner (and of `r.agent`, the coordinator, when given). A
-    /// coordinator that neither owns nor created the task also gets the commands addressed
-    /// to it, in the ordering task's thread, since a post in the upper task's thread does
-    /// not reach it.
+    /// commands, and a wake of its owner (and of `r.fallback`, the coordinator, when it is an
+    /// agent). A coordinator the note does not reach (an agent that neither owns nor created
+    /// the task, or the human) also gets the commands addressed to it, in the ordering
+    /// task's thread ([`Self::order_fallback`]).
     pub async fn engine_stack_order_wake(
         &self,
         task: &Task,
@@ -379,41 +443,19 @@ impl DeliveryService {
             )
             .await?;
         // A post in the task's thread reaches only its owner and creator: a coordinator that
-        // is neither (an unowned task the human or another agent created) gets the commands
-        // addressed to it, in the ordering task's thread (the upper task's shows them once
-        // already). Also after a lost attempt posted the note but not this: the subject is
-        // the idempotency key, read back from that thread.
-        let mut sent = false;
-        if let Some(agent) = r.agent
-            && !reaches(task, agent)
-            && let Some(order) = self.store.get_task(TaskId::from(r.order_task)).await?
-            && !self.noted_since(&order, &subject, since).await?
-        {
-            let m = Message {
-                id: MessageId::new(),
-                project_id: Some(order.project_id),
-                from: Actor::Human,
-                to: Address::Agent(agent.into()),
-                subject: Some(subject),
-                body: format!(
-                    "PR #{number}'s task {} (\"{}\") has no owner, so you, the \
-                     coordinator, are asked to carry this out.\n\n{body}",
-                    task.id,
-                    plain(&task.title)
-                ),
-                importance: Importance::High,
-                task_id: Some(order.id),
-                reply_to: None,
-                created_at: self.clock.now(),
-                kind: MessageKind::System,
-                options: Vec::new(),
-            };
-            let m = self.store.insert_message(&m, None).await?;
-            self.notifier().message_created(&m).await;
-            sent = true;
-        }
+        // is neither (an unowned task the human or another agent created), or the human, gets
+        // the commands addressed to it, in the ordering task's thread (the upper task's shows
+        // them once already). Also after a lost attempt posted the note but not this: the
+        // subject is the idempotency key, read back from that thread.
+        let sent = match r.fallback {
+            Some(to) => {
+                self.order_fallback(task, number, r.order_task, to, &subject, &body, since)
+                    .await?
+            }
+            None => false,
+        };
         if (sent || matches!(effect, Effect::Done(_)))
-            && let Some(agent) = r.agent
+            && let Some(Coordinator::Agent(agent)) = r.fallback
         {
             self.order_wake(agent).await;
         }
@@ -422,7 +464,10 @@ impl DeliveryService {
 
     /// Retargets `pr` onto `base`, the branch of PR `lower` it was rebased onto
     /// (`client`: the write credential; `None`: only the note with the `gh` command), then
-    /// notes it once.
+    /// notes it once. `fallback`: the ordering task and the coordinator carrying the order
+    /// out when `task` has no owner; without a credential, it gets the command addressed to
+    /// it in the ordering task's thread, once per ordering task, when the note does not
+    /// reach it.
     pub async fn engine_stack_order_retarget(
         &self,
         client: Option<&GithubClient>,
@@ -430,6 +475,7 @@ impl DeliveryService {
         pr: &TaskPr,
         lower: i64,
         base: &str,
+        fallback: Option<(Uuid, Coordinator)>,
     ) -> Result<Effect, DeliveryError> {
         let number = pr.number.unwrap_or_default();
         if let Some(client) = client {
@@ -463,9 +509,36 @@ impl DeliveryService {
                 ),
             ),
         };
-        self.stack_note(task, subject, body, true).await?;
+        self.stack_note(task, subject.clone(), body.clone(), true)
+            .await?;
+        // The command needs someone to run it: as for the rebase, a coordinator the note in
+        // the upper task's thread does not reach gets it addressed to it, once per ordering
+        // task (the subject, read back from that whole thread, as `stack_note` reads the
+        // upper task's).
+        let mut sent = false;
+        if client.is_none()
+            && let Some((order_task, to)) = fallback
+        {
+            sent = self
+                .order_fallback(
+                    task,
+                    number,
+                    order_task,
+                    to,
+                    &subject,
+                    &body,
+                    Some(OffsetDateTime::UNIX_EPOCH),
+                )
+                .await?;
+            if sent && let Coordinator::Agent(agent) = to {
+                self.order_wake(agent).await;
+            }
+        }
         Ok(Effect::Done(match client {
             Some(_) => format!("retargeted PR #{number} onto `{base}`"),
+            None if sent => {
+                format!("told the coordinator to retarget PR #{number} onto `{base}`")
+            }
             None => format!("told the owner to retarget PR #{number} onto `{base}`"),
         }))
     }

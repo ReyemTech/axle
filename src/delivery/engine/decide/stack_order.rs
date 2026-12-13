@@ -32,14 +32,15 @@
 //!
 //! 3. **Execute.** For each upper PR U (every sibling but the chosen lower L), U's own pass
 //!    wakes U's task owner (the coordinator when it holds U's task, which is the same agent;
-//!    the coordinator agent when U's task has no owner) with the exact commands
+//!    the coordinator, agent or human, when U's task has no owner: addressed to it in the
+//!    ordering task's thread unless it created U's task) with the exact commands
 //!    `git rebase --onto origin/<lower> origin/<parent> <upper>` and
 //!    `git push --force-with-lease`, once per (ordering task, U, L, L's head: a push to L asks
 //!    again). Once U's head is shown to contain L's head (its stored commits hold it, or, when
 //!    GitHub cut that list, a cached ancestry check, [`SiblingSet::rebased`]), the engine
 //!    retargets U onto L's branch (`RetargetStackOrder`, the same `GithubClient::retarget`
-//!    call `stack_retarget` uses), or, without a write credential, tells the owner the
-//!    `gh pr edit` command. `stack_register` then stacks U above L on its next pass.
+//!    call `stack_retarget` uses), or, without a write credential, tells the owner (with no
+//!    owner, the coordinator, the same way) the `gh pr edit` command. `stack_register` then stacks U above L on its next pass.
 //!
 //! 4. **Complete.** The ordering task is marked done once every upper PR targets L's branch
 //!    and, with one upper, GitHub shows it in an open stack right above L. (With three or
@@ -266,6 +267,14 @@ impl Coordinator {
         match self {
             Self::Agent(a) => Some(a),
             Self::Human => None,
+        }
+    }
+
+    /// As an action's detail shows it: the agent's id, or `"human"`.
+    pub fn detail(self) -> String {
+        match self {
+            Self::Agent(a) => a.to_string(),
+            Self::Human => "human".into(),
         }
     }
 }
@@ -859,6 +868,16 @@ fn decide_set(
              retargeting PR #{number} onto `{lower_branch}`"
         ));
     }
+    // The upper's task owner carries the order out (the coordinator, when it holds that
+    // task); with no owner, the coordinator the question went to (an agent, or the human).
+    let fallback = match me.owner {
+        Some(_) => None,
+        None => Some(
+            ask.coordinator
+                .or(set.coordinator.agent())
+                .map_or(Coordinator::Human, Coordinator::Agent),
+        ),
+    };
     if pushed(s, low) || set.rebased {
         let why = format!(
             "PR #{number} is rebased onto PR #{lower} (the order the ordering task {} \
@@ -886,16 +905,12 @@ fn decide_set(
                 ActionKind::NoteStackOrderRetarget {
                     lower,
                     base: lower_branch.to_string(),
+                    order_task: ask.task,
+                    fallback,
                 },
             )
         };
     }
-    // The upper's task owner rebases it (the coordinator, when it holds that task); with no
-    // owner, the coordinator agent the question went to.
-    let agent = match me.owner {
-        Some(_) => None,
-        None => ask.coordinator.or(set.coordinator.agent()),
-    };
     // Keyed on the lower PR's head too: a push to it after the rebase asks again.
     act(
         format!(
@@ -915,7 +930,7 @@ fn decide_set(
             parent_branch: branch.to_string(),
             upper_branch: s.change.source_branch.clone(),
             order_task: ask.task,
-            agent,
+            fallback,
         },
     )
 }
@@ -1192,7 +1207,7 @@ mod tests {
                 parent_branch: "feat/b".into(),
                 upper_branch: "feat/9".into(),
                 order_task: ORDER,
-                agent: None,
+                fallback: None,
             }
         );
         assert!(a.kind.needs_open_pr() && !a.kind.forge_write());
@@ -1201,7 +1216,9 @@ mod tests {
         s.members[1].owner = None;
         let c2 = with(s);
         match acted(decide_with(&member(&c2, 9), &c2, true)).kind {
-            ActionKind::WakeStackOrder { agent, .. } => assert_eq!(agent, Some(COORD)),
+            ActionKind::WakeStackOrder { fallback, .. } => {
+                assert_eq!(fallback, Some(Coordinator::Agent(COORD)));
+            }
             k => panic!("{k:?}"),
         }
         // Pushed: the upper's commits hold the lower's head. Retarget (with a credential).
@@ -1229,11 +1246,39 @@ mod tests {
             n.kind,
             ActionKind::NoteStackOrderRetarget {
                 lower: 8,
-                base: "feat/8".into()
+                base: "feat/8".into(),
+                order_task: ORDER,
+                fallback: None,
             }
         );
         assert_eq!(n.idempotency_key, format!("{}:note", a.idempotency_key));
         assert!(!n.kind.forge_write());
+        // No owner on the upper's task: the command goes to the coordinator, the agent or
+        // the human the question went to.
+        for (coordinator, asked_to) in [
+            (Coordinator::Agent(COORD), Some(COORD)),
+            (Coordinator::Human, None),
+        ] {
+            let mut s = set(
+                &[8, 9],
+                coordinator,
+                Some(asked(asked_to, &[(false, "#8 at the bottom")])),
+            );
+            s.members[1].owner = None;
+            let c3 = with(s);
+            match acted(decide_with(&upper, &c3, false)).kind {
+                ActionKind::NoteStackOrderRetarget { fallback, .. } => {
+                    assert_eq!(fallback, Some(coordinator));
+                }
+                k => panic!("{k:?}"),
+            }
+            match acted(decide_with(&member(&c3, 9), &c3, false)).kind {
+                ActionKind::WakeStackOrder { fallback, .. } => {
+                    assert_eq!(fallback, Some(coordinator));
+                }
+                k => panic!("{k:?}"),
+            }
+        }
     }
 
     #[test]

@@ -418,7 +418,7 @@ impl ServicePerformer {
                 parent_branch,
                 upper_branch,
                 order_task,
-                agent,
+                fallback,
             } => {
                 let r = OrderRebase {
                     lower: *lower,
@@ -426,7 +426,7 @@ impl ServicePerformer {
                     parent_branch,
                     upper_branch,
                     order_task: *order_task,
-                    agent: *agent,
+                    fallback: *fallback,
                 };
                 d.engine_stack_order_wake(task, pr, r, since).await?
             }
@@ -434,11 +434,17 @@ impl ServicePerformer {
                 let Some(client) = &self.write else {
                     return Ok(None);
                 };
-                d.engine_stack_order_retarget(Some(client), task, pr, *lower, base)
+                d.engine_stack_order_retarget(Some(client), task, pr, *lower, base, None)
                     .await?
             }
-            ActionKind::NoteStackOrderRetarget { lower, base } => {
-                d.engine_stack_order_retarget(None, task, pr, *lower, base)
+            ActionKind::NoteStackOrderRetarget {
+                lower,
+                base,
+                order_task,
+                fallback,
+            } => {
+                let to = fallback.map(|c| (*order_task, c));
+                d.engine_stack_order_retarget(None, task, pr, *lower, base, to)
                     .await?
             }
             ActionKind::NoteStackOrderLocked {

@@ -1356,3 +1356,135 @@ store_matrix!(
         assert_eq!(f.all_orders().await.len(), 1, "not asked again");
     }
 );
+
+impl Fx {
+    /// The messages in `to`'s inbox whose body holds `text`.
+    async fn inbox_with(&self, to: axle::store::Recipient, text: &str) -> Vec<Message> {
+        self.store
+            .inbox(to, &axle::store::InboxFilter::default(), self.clock.now())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| i.message)
+            .filter(|m| m.body.contains(text))
+            .collect()
+    }
+
+    /// The human's Needs you messages whose body holds `text`.
+    async fn needs_you_with(&self, text: &str) -> Vec<Message> {
+        let (shown, _) = self
+            .store
+            .human_attention_split(
+                50,
+                &AttentionThresholds::all(Importance::Normal),
+                self.clock.now(),
+            )
+            .await
+            .unwrap();
+        shown
+            .into_iter()
+            .filter(|m| m.body.contains(text))
+            .collect()
+    }
+
+    fn coordinator(&self) -> axle::store::Recipient {
+        axle::store::Recipient::Agent {
+            agent: self.owner.agent.id,
+            session: self.owner.session.id,
+        }
+    }
+}
+
+// No write credential, and the upper PR's task has no owner and the human created it: the
+// `gh pr edit` note in its thread reaches nobody, so the coordinator (holding the parent PR's
+// task) gets the command addressed to it, in its own inbox, once over several passes.
+store_matrix!(
+    an_unowned_upper_sends_the_retarget_command_to_the_coordinator,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let tp = f.task_pr(5, Some(&f.owner)).await;
+        let t6 = f.task_pr(6, None).await;
+        let t7 = f.task_pr(7, None).await;
+        f.set(tp, t6, t7).await;
+        f.run(false).await;
+        let order = f.order(tp).await;
+        f.reply(order.id, Actor::Human, "#6 at the bottom").await;
+        f.run(false).await;
+        f.observed(&snap(
+            7,
+            "feat/5",
+            json!({"change": {"commits": [{"sha": "head6", "authors": []}]}}),
+        ))
+        .await;
+        for _ in 0..3 {
+            f.run(false).await;
+        }
+        let got = f
+            .inbox_with(f.coordinator(), "gh pr edit 7 --base feat/6")
+            .await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        let m = &got[0];
+        assert_eq!(m.to, Address::Agent(f.owner.agent.id));
+        assert_eq!(m.task_id, Some(order.id));
+        assert_eq!(m.subject.as_deref(), Some("Retarget PR #7 onto PR #6"));
+        assert!(m.body.contains(&t7.to_string()), "{}", m.body);
+        assert_eq!(f.notes(t7, "Retarget PR #7 onto PR #6").await.len(), 1);
+        assert_eq!(f.done("note_stack_order_retarget").await.len(), 1);
+        assert!(f.patches().is_empty());
+    }
+);
+
+// Nobody holds any of the tasks, so the human coordinates, and the human created the upper
+// PR's task: neither the rebase nor the `gh pr edit` note in its thread reaches the human,
+// so both go to the human (Needs you), addressed, in the ordering task's thread, once each.
+store_matrix!(
+    an_unowned_upper_sends_the_commands_to_the_human_coordinator,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let tp = f.task_pr(5, None).await;
+        let t6 = f.task_pr(6, None).await;
+        let t7 = f.task_pr(7, None).await;
+        f.set(tp, t6, t7).await;
+        f.run(false).await;
+        let order = f.order(tp).await;
+        assert_eq!(f.questions(order.id).await[0].to, Address::Human);
+        f.reply(order.id, Actor::Human, "#6 at the bottom").await;
+        for _ in 0..3 {
+            f.run(false).await;
+        }
+        let rebase = f
+            .needs_you_with(
+                "git fetch origin && git rebase --onto origin/feat/6 origin/feat/5 feat/7",
+            )
+            .await;
+        assert_eq!(rebase.len(), 1, "{rebase:?}");
+        assert_eq!(rebase[0].to, Address::Human);
+        assert_eq!(rebase[0].task_id, Some(order.id));
+        assert!(
+            rebase[0].body.contains(&t7.to_string()),
+            "{}",
+            rebase[0].body
+        );
+        f.observed(&snap(
+            7,
+            "feat/5",
+            json!({"change": {"commits": [{"sha": "head6", "authors": []}]}}),
+        ))
+        .await;
+        for _ in 0..3 {
+            f.run(false).await;
+        }
+        let retarget = f.needs_you_with("gh pr edit 7 --base feat/6").await;
+        assert_eq!(retarget.len(), 1, "{retarget:?}");
+        assert_eq!(retarget[0].to, Address::Human);
+        assert_eq!(retarget[0].task_id, Some(order.id));
+        assert_eq!(
+            f.needs_you_with("git rebase --onto origin/feat/6")
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(f.done("wake_stack_order").await.len(), 1);
+        assert_eq!(f.done("note_stack_order_retarget").await.len(), 1);
+    }
+);
