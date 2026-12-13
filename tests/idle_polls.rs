@@ -151,7 +151,20 @@ bench_matrix!(idle_loops, |store: Arc<dyn Store>, raw: RawDb| async move {
     println!("IDLE {backend:<8} {:<28} {:>7.1}", "total", per_min(total));
 });
 
-/// The store calls of `pass` on `state`, leaving out the outbox relay's (it runs beside it).
+/// Every store call an idle wake or handoff tick can make, either way. Calls of anything
+/// else (the outbox relay, start-up work of the state) run beside a pass and are left out.
+const TICK_CALLS: [&str; 8] = [
+    "expire_receivers",
+    "expire_reservations",
+    "pending_wakes",
+    "list_queued",
+    "wake_tick_due",
+    "due_handoffs",
+    "list_handoffs",
+    "handoff_tick_due",
+];
+
+/// The store calls of `pass` on `state` that are in [`TICK_CALLS`].
 async fn calls_of<F: std::future::Future<Output = ()>>(
     state: &AppState,
     pass: F,
@@ -159,7 +172,7 @@ async fn calls_of<F: std::future::Future<Output = ()>>(
     let before = calls(state);
     pass.await;
     let mut d = delta(&calls(state), &before);
-    d.retain(|k, _| !k.starts_with("relay_outbox") && !k.starts_with("outbox_"));
+    d.retain(|k, _| TICK_CALLS.contains(&k.as_str()));
     d
 }
 

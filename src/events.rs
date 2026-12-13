@@ -521,12 +521,16 @@ async fn relay_outbox(
                 announce_lag = connected_once;
                 break;
             }
-            if let Err(error) =
-                poll_outbox(&*store, &tx, &origin, &published, &mut cursor, &mut seen).await
-            {
-                eprintln!("axl: event outbox poll failed: {error}");
-                // Retry at the fast pace rather than wait out the LISTEN safety net.
-                poll.reset_after(RELAY_POLL);
+            match poll_outbox(&*store, &tx, &origin, &published, &mut cursor, &mut seen).await {
+                // A full batch may leave a backlog that no NOTIFY will announce again
+                // (after a reconnect): read on now rather than wait out the safety net.
+                Ok(true) if listener.is_some() => poll.reset_immediately(),
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("axl: event outbox poll failed: {error}");
+                    // Retry at the fast pace rather than wait out the LISTEN safety net.
+                    poll.reset_after(RELAY_POLL);
+                }
             }
             if tx.upgrade().is_none() {
                 return;
@@ -552,6 +556,8 @@ fn relay_poll_every(listening: bool) -> Duration {
     }
 }
 
+/// Relays the outbox rows after the cursor; `true` when the read filled a whole batch, so more
+/// may be waiting.
 async fn poll_outbox(
     store: &dyn Store,
     tx: &broadcast::WeakSender<Event>,
@@ -559,10 +565,12 @@ async fn poll_outbox(
     published: &std::sync::atomic::AtomicU64,
     cursor: &mut Option<i64>,
     seen: &mut HashSet<i64>,
-) -> StoreResult<()> {
+) -> StoreResult<bool> {
     let high = cursor.unwrap_or(0);
     let after = high.saturating_sub(RELAY_LOOKBACK);
-    for row in store.relay_outbox_since(after, RELAY_BATCH).await? {
+    let rows = store.relay_outbox_since(after, RELAY_BATCH).await?;
+    let full = rows.len() >= RELAY_BATCH as usize;
+    for row in rows {
         *cursor = Some(cursor.unwrap_or(0).max(row.seq));
         if !seen.insert(row.seq) {
             continue;
@@ -580,7 +588,7 @@ async fn poll_outbox(
                     published.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let _ = sender.send(event);
                 } else {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             Err(error) => eprintln!("axl: skipped malformed outbox event {}: {error}", row.seq),
@@ -588,7 +596,7 @@ async fn poll_outbox(
     }
     let min_seen = cursor.unwrap_or(0).saturating_sub(RELAY_LOOKBACK);
     seen.retain(|seq| *seq >= min_seen);
-    Ok(())
+    Ok(full)
 }
 
 #[cfg(test)]
