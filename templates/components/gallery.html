@@ -8,6 +8,13 @@
 {% block content %}
 {% call layout::page_head("Components") %}<p class="muted">Every UI component in every state. Switch the theme in Settings (ui.theme) or the system to review dark. Forms here post nowhere useful.</p>{% endcall %}
 
+<section class="gallery-group" id="gallery-logo" data-gallery="logo">
+  {% call layout::section_head("g-logo", "Logo", "ui::logo(variant, label): the Axle symbol, inline, coloured by --logo-ink and --brand-orange; ui::endorsement on signed-out pages") %}{% endcall %}
+  <p class="gallery-row"><span class="brand brand-lg">{% call ui::logo("color") %}{% endcall %}axle</span> <span class="brand">{% call ui::logo("color", "axle") %}{% endcall %}</span></p>
+  <p class="gallery-row gallery-logo-bar"><span class="brand">{% call ui::logo("reversed") %}{% endcall %}axle</span></p>
+  {% call ui::endorsement() %}{% endcall %}
+</section>
+
 <section class="gallery-group" id="gallery-pill" data-gallery="pill">
   {% call layout::section_head("g-pill", "Project pill", "ui::pill") %}{% endcall %}
   <p>{% for p in projects %}{% call ui::pill(p) %}{% endcall %} {% endfor %}</p>

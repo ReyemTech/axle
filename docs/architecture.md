@@ -76,6 +76,18 @@ to download and extract the pinned npm tarballs. CI runs `scripts/vendor-static.
 offline to check that the pins match the versions used to generate the checksums and that
 the checksums match the vendored files.
 
+### Brand assets
+
+`static/brand/` holds the Axle icon, favicon, app icons and the official Reyem Tech logo,
+copied byte for byte from the HivePipe branding repo by
+[`scripts/vendor-brand.sh`](../scripts/vendor-brand.sh) `<branding checkout>` (or
+`BRAND_REPO`). [`static/brand/vendor.json`](../static/brand/vendor.json) records the source
+commit and each file's SHA-256, and CI runs `scripts/vendor-brand.sh --check`. These marks are
+used with permission and are not under Axle's licence: see
+[`static/brand/NOTICE.md`](../static/brand/NOTICE.md). `src/ui/assets.rs` embeds them as bytes
+and serves them under hashed `/ui/static/brand/…` URLs; the top bar's logo is inline SVG
+(`ui::logo`) so it follows the theme.
+
 ### Token usage
 
 The hook (`Stop` and `SessionEnd`) reads the harness's own session logs on the agent machine, turns new lines into usage records and sends them to `POST /v1/usage`. The server stores each record once, with its allocations to the tasks the session held at the time. Costs are derived from the price table when a record is stored and are rewritten only by `axl usage reprice`.

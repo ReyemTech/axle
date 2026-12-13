@@ -31,6 +31,7 @@ mod auto_merge;
 mod autonomy;
 mod blocked;
 mod board;
+mod brand;
 mod components;
 mod compression;
 mod declutter;

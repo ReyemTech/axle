@@ -187,6 +187,23 @@ async fn static_assets_are_embedded() {
         ("/ui/static/htmx-ext-sse.js", "text/javascript"),
         ("/ui/static/app.js", "text/javascript"),
         ("/ui/static/app.css", "text/css"),
+        ("/ui/static/brand/axle-icon-color.svg", "image/svg+xml"),
+        ("/ui/static/brand/axle-icon-reversed.svg", "image/svg+xml"),
+        ("/ui/static/brand/favicon.svg", "image/svg+xml"),
+        ("/ui/static/brand/favicon.ico", "image/x-icon"),
+        ("/ui/static/brand/favicon-32.png", "image/png"),
+        ("/ui/static/brand/apple-touch-icon.png", "image/png"),
+        ("/ui/static/brand/pwa-192.png", "image/png"),
+        ("/ui/static/brand/pwa-512.png", "image/png"),
+        ("/ui/static/brand/pwa-maskable-512.png", "image/png"),
+        (
+            "/ui/static/brand/reyem-tech-official-light.svg",
+            "image/svg+xml",
+        ),
+        (
+            "/ui/static/brand/reyem-tech-official-dark.svg",
+            "image/svg+xml",
+        ),
     ] {
         let res = app
             .router
@@ -219,6 +236,40 @@ async fn static_assets_are_embedded() {
     }
     let missing = app.get("/ui/static/nope.js", None).await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    let missing = app.get("/ui/static/brand/nope.svg", None).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn brand_assets_have_hashed_immutable_urls() {
+    let app = app().await;
+    for name in [
+        "brand/favicon.svg",
+        "brand/favicon.ico",
+        "brand/pwa-maskable-512.png",
+        "brand/reyem-tech-official-light.svg",
+    ] {
+        let url = axle::ui::assets::url(name);
+        let (stem, ext) = name.rsplit_once('.').unwrap();
+        let hash = url
+            .strip_prefix(&format!("/ui/static/{stem}."))
+            .and_then(|r| r.strip_suffix(&format!(".{ext}")))
+            .unwrap_or_else(|| panic!("{url}"));
+        assert_eq!(hash.len(), 10, "{url}");
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()), "{url}");
+        let res = app
+            .router
+            .clone()
+            .oneshot(Request::get(&url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{url}");
+        assert_eq!(
+            res.headers()[header::CACHE_CONTROL],
+            axle::ui::assets::IMMUTABLE,
+            "{url}"
+        );
+    }
 }
 
 /// Everything the stream sends until it ends (fails if it does not end within `wait`).

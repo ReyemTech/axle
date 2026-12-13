@@ -81,3 +81,22 @@
 {% macro toasts() -%}
 <div id="toasts" class="toasts" aria-live="polite" data-component="toasts"></div>
 {%- endmacro %}
+
+
+{#- The Axle logo symbol (static/brand/axle-icon-color.svg, HivePipe's symbol: a brand mark
+    used with permission, static/brand/NOTICE.md), inline so its colours follow the theme:
+    the route is `--logo-ink` (navy on light, white on dark) and the accent `--brand-orange`.
+    `variant` is "color" (follows the theme) or "reversed" (white route, for a dark field such
+    as the top bar, whatever the theme). The paths, transform and viewBox are copied from the
+    brand file exactly: never redraw, stretch or recolour them. With `label` empty the symbol
+    is decorative (`aria-hidden`), for when the wordmark beside it names it; otherwise
+    `label` is its accessible name. -#}
+{% macro logo(variant, label = "") -%}
+<svg class="logo" data-variant="{{ variant }}" viewBox="0 0 512 512" focusable="false"{% if label.is_empty() %} aria-hidden="true"{% else %} role="img" aria-label="{{ label }}"{% endif %}><g transform="translate(64 64) scale(1.873)"><path class="logo-accent" d="M36 108 C32 80 49 55 83 40 C85 45 89 49 94 51 C73 65 63 78 59 91 C50 95 42 101 36 108 Z"/><path class="logo-route" d="M43 180 C50 177 51 173 50 168 C68 169 75 168 80 168 C87 174 93 178 100 181 C85 187 65 191 40 185 Z"/><path class="logo-accent" d="M161 127 C164 121 166 115 168 109 C178 120 184 130 187 140 C179 138 173 141 169 146 Z"/><path class="logo-route" d="M119 43 C143 54 160 75 162 93 C165 119 151 143 130 161 L108 152 C130 135 141 116 141 98 C141 81 132 66 118 50 Z"/><path class="logo-accent" d="M53 134 C57 129 63 124 70 121 C85 145 111 161 136 165 C143 166 150 166 166 165 C165 172 165 177 166 181 C136 193 107 183 85 168 C72 159 60 147 53 134 Z"/><path class="logo-route" d="M23 145 C31 103 79 78 135 91 L133 111 C91 102 54 115 42 146 Z"/><path class="logo-route" fill-rule="evenodd" d="M80 32 a25 25 0 1 0 50 0 a25 25 0 1 0 -50 0 M92 32 a13 13 0 1 1 26 0 a13 13 0 1 1 -26 0 Z"/><path class="logo-route" fill-rule="evenodd" d="M4 164 a25 25 0 1 0 50 0 a25 25 0 1 0 -50 0 M16 164 a13 13 0 1 1 26 0 a13 13 0 1 1 -26 0 Z"/><path class="logo-route" fill-rule="evenodd" d="M158 164 a25 25 0 1 0 50 0 a25 25 0 1 0 -50 0 M170 164 a13 13 0 1 1 26 0 a13 13 0 1 1 -26 0 Z"/></g></svg>
+{%- endmacro %}
+
+{#- "A [Reyem Tech logo] product", on the signed-out pages only: the official logo, unaltered,
+    at 144px (the brand's minimum is 120px), light or dark to suit the theme. -#}
+{% macro endorsement() -%}
+<p class="endorsement">A <span class="endorsement-logo"><img class="endorsement-light" src="{{ crate::ui::assets::url("brand/reyem-tech-official-light.svg") }}" alt="Reyem Tech" width="144" height="29"><img class="endorsement-dark" src="{{ crate::ui::assets::url("brand/reyem-tech-official-dark.svg") }}" alt="Reyem Tech" width="144" height="29"></span> product</p>
+{%- endmacro %}

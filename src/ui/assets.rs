@@ -27,43 +27,98 @@ pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 struct Asset {
     name: &'static str,
     content_type: &'static str,
-    body: &'static str,
+    body: &'static [u8],
     /// `<stem>.<hash>.<ext>`.
     hashed: String,
     /// A strong validator over the bytes, quoted.
     etag: String,
 }
 
-const FILES: [(&str, &str, &str); 6] = [
+const JS: &str = "text/javascript; charset=utf-8";
+const SVG: &str = "image/svg+xml";
+const PNG: &str = "image/png";
+
+/// `(name, content type, bytes)`. A name may sit in a folder (`brand/favicon.svg`); the hash
+/// goes into its file name. Text and images alike are bytes.
+const FILES: [(&str, &str, &[u8]); 17] = [
     (
         "htmx.min.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../static/htmx.min.js"),
+        JS,
+        include_bytes!("../../static/htmx.min.js"),
     ),
     (
         "htmx-ext-sse.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../static/htmx-ext-sse.js"),
+        JS,
+        include_bytes!("../../static/htmx-ext-sse.js"),
     ),
     (
         "htmx-ext-preload.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../static/htmx-ext-preload.js"),
+        JS,
+        include_bytes!("../../static/htmx-ext-preload.js"),
     ),
-    (
-        "app.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../static/app.js"),
-    ),
-    (
-        "picker.js",
-        "text/javascript; charset=utf-8",
-        include_str!("../../static/picker.js"),
-    ),
+    ("app.js", JS, include_bytes!("../../static/app.js")),
+    ("picker.js", JS, include_bytes!("../../static/picker.js")),
     (
         "app.css",
         "text/css; charset=utf-8",
-        include_str!("../../static/app.css"),
+        include_bytes!("../../static/app.css"),
+    ),
+    // The brand (static/brand/NOTICE.md: HivePipe and Reyem Tech marks, used with
+    // permission, vendored by scripts/vendor-brand.sh).
+    (
+        "brand/axle-icon-color.svg",
+        SVG,
+        include_bytes!("../../static/brand/axle-icon-color.svg"),
+    ),
+    (
+        "brand/axle-icon-reversed.svg",
+        SVG,
+        include_bytes!("../../static/brand/axle-icon-reversed.svg"),
+    ),
+    (
+        "brand/favicon.svg",
+        SVG,
+        include_bytes!("../../static/brand/favicon.svg"),
+    ),
+    (
+        "brand/favicon.ico",
+        "image/x-icon",
+        include_bytes!("../../static/brand/favicon.ico"),
+    ),
+    (
+        "brand/favicon-32.png",
+        PNG,
+        include_bytes!("../../static/brand/favicon-32.png"),
+    ),
+    (
+        "brand/apple-touch-icon.png",
+        PNG,
+        include_bytes!("../../static/brand/apple-touch-icon.png"),
+    ),
+    (
+        "brand/pwa-192.png",
+        PNG,
+        include_bytes!("../../static/brand/pwa-192.png"),
+    ),
+    (
+        "brand/pwa-512.png",
+        PNG,
+        include_bytes!("../../static/brand/pwa-512.png"),
+    ),
+    (
+        "brand/pwa-maskable-512.png",
+        PNG,
+        include_bytes!("../../static/brand/pwa-maskable-512.png"),
+    ),
+    (
+        "brand/reyem-tech-official-light.svg",
+        SVG,
+        include_bytes!("../../static/brand/reyem-tech-official-light.svg"),
+    ),
+    (
+        "brand/reyem-tech-official-dark.svg",
+        SVG,
+        include_bytes!("../../static/brand/reyem-tech-official-dark.svg"),
     ),
 ];
 
@@ -71,13 +126,13 @@ static ASSETS: LazyLock<Vec<Asset>> = LazyLock::new(|| {
     FILES
         .iter()
         .map(|&(name, content_type, body)| {
-            let digest = Sha256::digest(body.as_bytes());
+            let digest = Sha256::digest(body);
             let etag = format!("\"{}\"", hex(&digest[..12]));
             Asset {
                 name,
                 content_type,
                 body,
-                hashed: hashed_name(name, &content_hash(body.as_bytes())),
+                hashed: hashed_name(name, &content_hash(body)),
                 etag,
             }
         })
@@ -95,9 +150,11 @@ pub fn content_hash(bytes: &[u8]) -> String {
     h
 }
 
-/// `app.css` with hash `h` is `app.h.css`: the hash goes before the last extension.
+/// `app.css` with hash `h` is `app.h.css`: the hash goes before the last extension of the
+/// file name (`brand/favicon.svg` → `brand/favicon.h.svg`; a dot in a folder is not one).
 fn hashed_name(name: &str, hash: &str) -> String {
-    match name.rsplit_once('.') {
+    let file = name.rsplit_once('/').map_or(name, |(_, f)| f);
+    match file.contains('.').then(|| name.rsplit_once('.')).flatten() {
         Some((stem, ext)) => format!("{stem}.{hash}.{ext}"),
         None => format!("{name}.{hash}"),
     }
@@ -120,7 +177,7 @@ fn unhashed(file: &str) -> Option<String> {
         .then(|| format!("{stem}.{ext}"))
 }
 
-/// `GET /ui/static/{file}`.
+/// `GET /ui/static/{*file}`.
 pub(super) async fn asset(Path(file): Path<String>, headers: HeaderMap) -> Response {
     let (asset, immutable) = match ASSETS.iter().find(|a| a.hashed == file) {
         Some(a) => (a, true),
@@ -133,6 +190,21 @@ pub(super) async fn asset(Path(file): Path<String>, headers: HeaderMap) -> Respo
             }
         }
     };
+    serve(asset, immutable, &headers)
+}
+
+/// `GET /favicon.ico`, which browsers ask for at the root whatever the page links: the
+/// brand's `.ico`, revalidated like a plain asset name.
+pub(super) async fn favicon(headers: HeaderMap) -> Response {
+    match ASSETS.iter().find(|a| a.name == "brand/favicon.ico") {
+        Some(a) => serve(a, false, &headers),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// `asset`'s bytes with its type and validator: `immutable` for its hashed URL, otherwise
+/// `no-cache`, and a 304 when `If-None-Match` names its current ETag.
+fn serve(asset: &Asset, immutable: bool, headers: &HeaderMap) -> Response {
     let cache = [
         (
             header::CACHE_CONTROL,
@@ -153,6 +225,29 @@ pub(super) async fn asset(Path(file): Path<String>, headers: HeaderMap) -> Respo
         asset.body,
     )
         .into_response()
+}
+
+/// The installable web app's manifest: the name, the start page, the brand colours and the
+/// icons at their hashed URLs.
+#[derive(askama::Template)]
+#[template(path = "manifest.webmanifest", escape = "none")]
+struct Manifest;
+
+/// `GET /ui/manifest.webmanifest`. Signed out too: a browser fetches the manifest without
+/// credentials.
+pub(super) async fn manifest() -> Response {
+    use askama::Template;
+    match Manifest.render() {
+        Ok(body) => (
+            [
+                (header::CONTENT_TYPE, "application/manifest+json"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            body,
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -186,12 +281,78 @@ mod tests {
     #[test]
     fn urls_carry_the_current_hash() {
         for (name, _, body) in FILES {
-            let hash = content_hash(body.as_bytes());
+            let hash = content_hash(body);
             assert_eq!(
                 url(name),
                 format!("/ui/static/{}", hashed_name(name, &hash))
             );
         }
         assert_eq!(url("nope.js"), "/ui/static/nope.js");
+    }
+
+    #[test]
+    fn folders_keep_their_dots_out_of_the_hash() {
+        assert_eq!(
+            hashed_name("brand/favicon.svg", "0123456789"),
+            "brand/favicon.0123456789.svg"
+        );
+        assert_eq!(
+            hashed_name("v1.2/LICENSE", "0123456789"),
+            "v1.2/LICENSE.0123456789"
+        );
+        assert_eq!(
+            unhashed("brand/favicon.0123456789.svg").as_deref(),
+            Some("brand/favicon.svg")
+        );
+    }
+
+    #[tokio::test]
+    async fn byte_bodies_are_served_unchanged_with_their_type() {
+        use http_body_util::BodyExt;
+        for (name, ty, body) in [
+            (
+                "brand/favicon.ico",
+                "image/x-icon",
+                include_bytes!("../../static/brand/favicon.ico").as_slice(),
+            ),
+            (
+                "brand/pwa-512.png",
+                "image/png",
+                include_bytes!("../../static/brand/pwa-512.png").as_slice(),
+            ),
+            (
+                "brand/favicon.svg",
+                "image/svg+xml",
+                include_bytes!("../../static/brand/favicon.svg").as_slice(),
+            ),
+        ] {
+            // Binary: not UTF-8 text (a PNG starts with 0x89).
+            if ty == "image/png" {
+                assert!(std::str::from_utf8(body).is_err());
+            }
+            let hashed = url(name).trim_start_matches("/ui/static/").to_string();
+            let res = asset(Path(hashed), HeaderMap::new()).await;
+            assert_eq!(res.status(), StatusCode::OK, "{name}");
+            assert_eq!(res.headers()[header::CONTENT_TYPE], ty, "{name}");
+            assert_eq!(res.headers()[header::CACHE_CONTROL], IMMUTABLE, "{name}");
+            let got = res.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&got[..], body, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_manifest_renders_valid_json_with_hashed_icons() {
+        use askama::Template;
+        let json: serde_json::Value = serde_json::from_str(&Manifest.render().unwrap()).unwrap();
+        assert_eq!(json["start_url"], "/ui/");
+        let icons = json["icons"].as_array().unwrap();
+        assert!(icons.iter().any(|i| i["purpose"] == "maskable"));
+        for icon in icons {
+            let src = icon["src"].as_str().unwrap();
+            assert!(
+                unhashed(src.trim_start_matches("/ui/static/")).is_some(),
+                "{src}"
+            );
+        }
     }
 }
