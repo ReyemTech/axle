@@ -192,10 +192,9 @@ struct ProjectsPage {
     in_filter: usize,
     filters: Vec<FilterLink>,
     show: Show,
-    /// The current filter's link without the search ("Show all").
+    /// The current filter's link without the search ("Show all"); the live refresh re-fetches
+    /// it, and the search box narrows the rows in the browser.
     clear_href: String,
-    /// This view's own link (filter and search), which the live refresh re-fetches.
-    self_href: String,
     q: String,
     webhooks: Option<super::admin::WebhookBlock>,
 }
@@ -352,7 +351,6 @@ pub async fn projects(
         filters,
         show,
         clear_href: show.href(""),
-        self_href: show.href(&q),
         q,
         webhooks,
     })

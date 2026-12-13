@@ -457,6 +457,15 @@ async fn hiding_tells_open_lists_to_refresh() {
         page.attrs("#project-rows", "hx-select-oob"),
         ["#project-filters"]
     );
+    // Every row of the filter re-reads, not only those matching the query the page opened
+    // with: the search box narrows them in the browser.
+    let searched = app
+        .get("/ui/projects?show=hidden&q=web", Some(&cookie))
+        .await;
+    assert_eq!(
+        searched.attrs("#project-rows", "hx-get"),
+        ["/ui/projects?show=hidden"]
+    );
 
     let csrf = csrf_for(&app, &cookie).await;
     let mut stream = open_live(&app, &cookie).await;
@@ -473,5 +482,27 @@ async fn hiding_tells_open_lists_to_refresh() {
             .await
             .is_some(),
         "no projects frame after Hide"
+    );
+}
+
+// Opened before the first import, the empty Projects page still listens for the `projects`
+// frame, and re-reads the whole page content (filters, search and rows) when it comes.
+#[tokio::test]
+async fn the_empty_projects_page_still_refreshes_on_an_import() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/projects", Some(&cookie)).await;
+    assert!(page.text().contains("No projects yet"), "{}", page.body);
+    assert_eq!(
+        page.attrs("#project-rows", "hx-trigger"),
+        ["sse:projects delay:500ms"]
+    );
+    assert_eq!(page.attrs("#project-rows", "hx-get"), ["/ui/projects"]);
+    assert_eq!(page.attrs("#project-rows", "hx-target"), ["#main"]);
+    assert_eq!(page.attrs("#project-rows", "hx-select"), ["#main"]);
+    assert_eq!(
+        select_texts(&page, "#project-rows .empty").len(),
+        1,
+        "the empty message sits inside the region"
     );
 }
