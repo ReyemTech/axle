@@ -113,38 +113,15 @@ impl crate::delivery::engine::registry::Rule for DequeueNote {
     }
 }
 
-/// The head of a removal that was Axle's own: the PR's latest pause mark records it as the
-/// head its pause took out of the merge queue (paused still, or resumed since), and the
-/// removal is that dequeue by its time. A head alone does not tell them apart: after a
-/// resume re-enqueues the PR, GitHub can remove it again at the same head (a merge-group CI
-/// failure), and that removal is news.
+/// The head of a removal that was Axle's own pause dequeue (paused still, or resumed
+/// since), matched by head and time (`auto_merge::removal_is_own_dequeue`).
 fn own_pause_dequeue(s: &PrSnapshot, marks: &[EngineMark]) -> Option<String> {
-    use super::auto_merge::{DEQUEUE_MATCH_SLACK, DEQUEUED_AT, DEQUEUED_HEAD, PAUSE_MARK_RULE};
     let removed = s.dequeued()?;
     let head = removed
         .head_sha
         .as_deref()
         .unwrap_or(s.change.head_sha.as_str());
-    let latest = marks
-        .iter()
-        .filter(|m| m.rule == PAUSE_MARK_RULE)
-        .max_by_key(|m| m.created_at)?;
-    let sent = latest
-        .detail
-        .get(DEQUEUED_AT)
-        .and_then(|v| v.as_str())
-        .and_then(|t| {
-            time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
-        })?;
-    if (removed.at - sent).abs() > DEQUEUE_MATCH_SLACK {
-        return None;
-    }
-    latest
-        .detail
-        .get(DEQUEUED_HEAD)
-        .and_then(|v| v.as_str())
-        .filter(|h| h.eq_ignore_ascii_case(head))
-        .map(str::to_string)
+    super::auto_merge::removal_is_own_dequeue(removed, marks, head).then(|| head.to_string())
 }
 
 #[cfg(test)]

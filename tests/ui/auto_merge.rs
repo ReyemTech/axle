@@ -197,7 +197,8 @@ async fn pausing_a_queued_pr_takes_it_out_of_the_queue() {
             "number": 12, "state": "open", "title": "Change",
             "html_url": format!("https://github.com/{REPO}/pull/12"),
             "merged_at": null, "merge_commit_sha": null,
-            "head": { "ref": "feat/12", "sha": "aa1" },
+            // Pushed since Axle's row read `aa1`: the dequeue is recorded at GitHub's head.
+            "head": { "ref": "feat/12", "sha": "bb2" },
             "base": { "ref": "main", "repo": { "default_branch": "main" } },
             "mergeable": true, "mergeable_state": "clean", "draft": false,
             "node_id": "PR_kwDO12",
@@ -236,6 +237,9 @@ async fn pausing_a_queued_pr_takes_it_out_of_the_queue() {
             .contains("dequeuePullRequest")
     );
     assert_eq!(body["variables"], json!({ "id": "PR_kwDO12" }));
+    let marks = app.state.store.engine_marks(&key(&app, 12)).await.unwrap();
+    assert_eq!(marks[0].detail["dequeued_head"], json!("bb2"));
+    assert!(marks[0].detail["dequeued_at"].is_string());
     let page = app
         .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
         .await;

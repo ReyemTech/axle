@@ -87,6 +87,33 @@ pub fn resumed_after_own_dequeue(marks: &[EngineMark], head: &str) -> Option<Str
     })
 }
 
+/// Whether `removed` (a merge-queue removal at `head`) is Axle's own pause dequeue: the PR's
+/// latest pause mark records that head and a dequeue sent near the removal's time. The head
+/// alone does not tell them apart: after a resume re-enqueues the PR, GitHub can remove it
+/// again at the same head (a merge-group CI failure), and that removal is news.
+pub fn removal_is_own_dequeue(
+    removed: &crate::delivery::engine::merge_queue::QueueRemoval,
+    marks: &[EngineMark],
+    head: &str,
+) -> bool {
+    let Some(latest) = marks
+        .iter()
+        .filter(|m| m.rule == PAUSE_MARK_RULE)
+        .max_by_key(|m| m.created_at)
+    else {
+        return false;
+    };
+    let d = &latest.detail;
+    let at_head = d
+        .get(DEQUEUED_HEAD)
+        .and_then(|v| v.as_str())
+        .is_some_and(|h| h.eq_ignore_ascii_case(head));
+    let sent = d.get(DEQUEUED_AT).and_then(|v| v.as_str()).and_then(|t| {
+        time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+    });
+    at_head && sent.is_some_and(|sent| (removed.at - sent).abs() <= DEQUEUE_MATCH_SLACK)
+}
+
 /// The most high-risk paths a gate reason names.
 pub const HIGH_SHOWN: usize = 5;
 /// A release PR's head branch starts with this (release-plz).
@@ -282,7 +309,8 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
         && r.head_sha
             .as_deref()
             .is_some_and(|h| h.eq_ignore_ascii_case(head))
-        && resumed_after_own_dequeue(p.marks, head).is_none()
+        && !(resumed_after_own_dequeue(p.marks, head).is_some()
+            && removal_is_own_dequeue(r, p.marks, head))
     {
         return fail(format!(
             "PR #{n} was removed from the merge queue at this head"
@@ -1728,7 +1756,12 @@ mod tests {
         let resumed = mark(
             &s,
             PAUSE_MARK_RULE,
-            json!({PAUSED: false, PAUSED_AT: "2026-12-13T10:00:00Z", DEQUEUED_HEAD: head(1)}),
+            json!({
+                PAUSED: false,
+                PAUSED_AT: "2026-12-13T10:00:00Z",
+                DEQUEUED_HEAD: head(1),
+                DEQUEUED_AT: "2026-12-09T10:59:50Z",
+            }),
             AT,
         );
         let a = act(decide_with(
@@ -1742,6 +1775,26 @@ mod tests {
                 "auto_merge:github.com/acme/web#1@{}:resumed:2026-12-13T10:00:00Z",
                 head(1)
             )
+        );
+        // Re-enqueued after the resume, then removed by GitHub at the same head (a
+        // merge-group CI failure): that removal is not Axle's, so it holds the PR.
+        let mut later = s.clone();
+        later
+            .merge_queue
+            .as_mut()
+            .unwrap()
+            .removed
+            .as_mut()
+            .unwrap()
+            .at = AT + time::Duration::minutes(45);
+        fails(
+            gate_of(
+                &later,
+                std::slice::from_ref(&resumed),
+                Some(link(TaskStatus::Delivering)),
+                &am(Mode::On, &later),
+            ),
+            "removed from the merge queue",
         );
     }
 }
