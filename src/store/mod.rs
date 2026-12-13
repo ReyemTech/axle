@@ -1746,6 +1746,35 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
         limit: u32,
     ) -> StoreResult<Vec<Task>>;
+    /// `autonomy_marks` of every listed `(task, owner agent)` pair, in one read: one row per
+    /// pair.
+    async fn autonomy_marks_many(
+        &self,
+        pairs: &[(TaskId, AgentId)],
+    ) -> StoreResult<Vec<(TaskId, AutonomyMarks)>>;
+    /// For every listed `(task, since)`: the `sent` wakes (kind `wake`) for the task created
+    /// at or after `since` with one of `triggers` (any trigger for `None`), counted as
+    /// `count_wake_attempts` counts them, with the newest one's time; in one read. A task
+    /// with none is left out.
+    async fn autonomy_wake_counts(
+        &self,
+        tasks: &[(TaskId, OffsetDateTime)],
+        triggers: Option<&[crate::domain::WakeTrigger]>,
+    ) -> StoreResult<Vec<TaskWakes>>;
+    /// The newest `released`, `force_released`, `request_approved` or `reopened` event of
+    /// every listed task that has one, in one read: when it last became open again.
+    async fn autonomy_reopened_at(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, OffsetDateTime)>>;
+    /// `autonomy_open_tasks` of every listed project, in one read: `(listed project, task)`,
+    /// each project's tasks in `autonomy_open_tasks` order and at most `limit` of them.
+    async fn autonomy_open_tasks_many(
+        &self,
+        projects: &[ProjectId],
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<(ProjectId, Task)>>;
     /// Applies `req` (autonomy's `claimed → blocked`) only while `guard` holds, read in the
     /// same transaction as the write: progress or a re-arm committed after the caller's read
     /// makes it miss (`None`), even when it did not move the task's version, and so does an

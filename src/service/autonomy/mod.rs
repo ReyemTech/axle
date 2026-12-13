@@ -18,12 +18,13 @@ pub mod limits;
 pub mod rules;
 pub mod summary;
 pub mod text;
+mod world;
 
 use crate::http::Shutdown;
 use crate::service::tasks::TaskService;
 use crate::service::wake::{NudgeOutcome, RouteOpts, RouteOutcome, WakeService};
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use time::{Duration, OffsetDateTime};
@@ -35,7 +36,7 @@ use crate::domain::{
     WakeOutcome, WakeTrigger,
 };
 use crate::service::settings::{self, AllEffective};
-use crate::settings::{AutonomySettings, Effective};
+use crate::settings::Effective;
 use crate::store::{
     AccountKey, AccountLimit, AttemptQuery, Store, StoreResult, TaskFilter, UsageFilter, UsageGroup,
 };
@@ -311,7 +312,7 @@ impl AutonomyService {
                 count_held(held, &Hold::WakePaused, n);
                 continue;
             }
-            let status = self.status_with(p.id, &all, paused).await?;
+            let status = self.status_with(p.id, all.clone(), paused).await?;
             if let Some(hold) = status.holds.first() {
                 let n = self.resume_tasks(p.id).await?.len();
                 count_held(held, hold, n);
@@ -372,103 +373,23 @@ impl AutonomyService {
 
     /// The open tasks pick up may offer in `project`, highest priority first, then oldest,
     /// and those it stopped offering with why. An urgent task sits only
-    /// [`rules::URGENT_SIT`] instead of the idle minutes. Spec "Pick up", with the ruling on new-task wakes (#98): a task is
-    /// offered only once it has been **sitting**, open (or a lapsed claim) for at least the
-    /// idle minutes, with no wake of any kind sent for it within them, so a task still inside
-    /// its new-task fan-out (or just routed) is never woken for again. A task picked up K
-    /// times today without being taken on stops being offered until tomorrow.
+    /// [`rules::URGENT_SIT`] instead of the idle minutes. Spec "Pick up", with the ruling on
+    /// new-task wakes (#98): a task is offered only once it has been **sitting**, open (or a
+    /// lapsed claim) for at least the idle minutes, with no wake of any kind sent for it
+    /// within them, so a task still inside its new-task fan-out (or just routed) is never
+    /// woken for again. A task picked up K times today without being taken on stops being
+    /// offered until tomorrow. (`pickup_many` for one project.)
     async fn pickup_candidates(
         &self,
         project: ProjectId,
         eff: &Effective,
         now: OffsetDateTime,
     ) -> StoreResult<(Vec<Task>, Vec<(Task, String)>)> {
-        let a = eff.autonomy();
-        let idle = Duration::minutes(i64::from(a.idle_minutes));
-        let today = self.today_starts();
-        let (mut offer, mut not_offered) = (Vec::new(), Vec::new());
-        // The cap applies to what is offered, after the filters: tasks no longer offered (or
-        // not sitting yet) never hide newer ones.
-        for task in self
-            .store
-            .autonomy_open_tasks(project, now, OPEN_TASKS_READ)
+        Ok(self
+            .pickup_many(&[(project, eff)], now)
             .await?
-        {
-            if offer.len() >= OFFER_MAX {
-                break;
-            }
-            // An urgent task sits only `URGENT_SIT`, not the idle minutes.
-            let sit = if task.priority == Priority::Urgent {
-                rules::URGENT_SIT
-            } else {
-                idle
-            };
-            if now - self.open_since(&task).await? < sit {
-                continue;
-            }
-            let sent = |since, triggers| AttemptQuery {
-                kind: WakeKind::Wake,
-                outcome: WakeOutcome::Sent,
-                session: None,
-                task: Some(task.id),
-                from_agent: None,
-                triggers,
-                since,
-                per_prompt: false,
-            };
-            if self
-                .store
-                .count_wake_attempts(&sent(now - sit, None))
-                .await?
-                > 0
-            {
-                continue;
-            }
-            let picked = self
-                .store
-                .count_wake_attempts(&sent(
-                    today,
-                    Some(vec![
-                        WakeTrigger::AutonomyPickup,
-                        WakeTrigger::AutonomyChain,
-                    ]),
-                ))
-                .await?;
-            if picked >= a.max_nudges {
-                not_offered.push((
-                    task,
-                    format!(
-                        "Routed {picked} time{} today and given back each time; offered again \
-                         tomorrow",
-                        if picked == 1 { "" } else { "s" }
-                    ),
-                ));
-                continue;
-            }
-            offer.push(task);
-        }
-        Ok((offer, not_offered))
-    }
-
-    /// Since when `task` has been waiting for a taker: its creation, its newest release or
-    /// approval, or (a lapsed claim) the end of its lease.
-    async fn open_since(&self, task: &Task) -> StoreResult<OffsetDateTime> {
-        use crate::domain::TaskEventKind as K;
-        let mut since = task.created_at;
-        for e in self.store.task_events(task.id).await? {
-            if matches!(
-                e.kind,
-                K::Released | K::ForceReleased | K::RequestApproved | K::Reopened
-            ) {
-                since = since.max(e.at);
-            }
-        }
-        if matches!(task.status, TaskStatus::Claimed | TaskStatus::Planning)
-            && let Some(lapsed) = task.lease_expires_at
-        {
-            since = since.max(lapsed);
-        }
-        Ok(since)
+            .remove(&project)
+            .unwrap_or_default())
     }
 
     /// The pick up pass of `project` (spec "Pick up" and "Chain"): first, in chain mode, each
@@ -883,33 +804,64 @@ impl AutonomyService {
     pub async fn status(&self, project: ProjectId) -> StoreResult<ProjectStatus> {
         let all = settings::all_effective(&*self.store).await?;
         let paused = self.store.server_settings().await?.wake_paused;
-        self.status_with(project, &all, paused).await
+        self.status_with(project, all, paused).await
     }
 
     /// Every project's autonomy status, in the order `list_projects` gives them.
     pub async fn status_all(&self) -> StoreResult<Vec<ProjectStatus>> {
         let all = settings::all_effective(&*self.store).await?;
         let paused = self.store.server_settings().await?.wake_paused;
-        let mut out = Vec::new();
-        for p in self.store.list_projects().await? {
-            out.push(self.status_with(p.id, &all, paused).await?);
-        }
-        Ok(out)
+        let ids: Vec<ProjectId> = self
+            .store
+            .list_projects()
+            .await?
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let world = self.world(all, paused).await?;
+        self.statuses(&world, &ids).await
     }
 
-    /// The status of every project whose autonomy is on (an off project is simply off).
+    /// The status of every project whose autonomy is on (an off project is simply off), in
+    /// the order `list_projects` gives them. Every project is evaluated in one batch
+    /// (`world`), so the reads do not grow with the number of projects.
     pub async fn status_on(&self) -> StoreResult<Vec<ProjectStatus>> {
         let all = settings::all_effective(&*self.store).await?;
-        let paused = self.store.server_settings().await?.wake_paused;
-        let mut out = Vec::new();
-        for p in self.store.list_projects().await? {
-            // Autonomy skips hidden and no-longer-visible projects, so they show no status.
-            if !p.listed() || Mode::parse(all.get(Some(p.id)).autonomy().mode) == Mode::Off {
-                continue;
-            }
-            out.push(self.status_with(p.id, &all, paused).await?);
+        // `list_projects` orders by key. Autonomy skips hidden and no-longer-visible
+        // projects, so they show no status; with no project on, nothing more is read.
+        let on: Vec<ProjectId> = self
+            .store
+            .list_projects()
+            .await?
+            .into_iter()
+            .filter(|p| p.listed() && Mode::parse(all.get(Some(p.id)).autonomy().mode) != Mode::Off)
+            .map(|p| p.id)
+            .collect();
+        if on.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let paused = self.store.server_settings().await?.wake_paused;
+        let world = self.world(all, paused).await?;
+        self.statuses(&world, &on).await
+    }
+
+    /// The listed projects whose autonomy resumes, with their idle minutes and nudge
+    /// threshold.
+    async fn resuming(&self, all: &AllEffective) -> StoreResult<Vec<(ProjectId, u32, u32)>> {
+        Ok(self
+            .store
+            .list_projects()
+            .await?
+            .into_iter()
+            .filter_map(|p| {
+                let a = all.get(Some(p.id)).autonomy();
+                (p.listed() && Mode::parse(a.mode).resumes()).then_some((
+                    p.id,
+                    a.idle_minutes,
+                    a.max_nudges,
+                ))
+            })
+            .collect())
     }
 
     /// The nudge reached by each task autonomy is resuming: task → (nudge, of), each under
@@ -917,17 +869,18 @@ impl AutonomyService {
     /// on another project's board (a shared task) still carries its home project's numbers.
     pub async fn nudge_counts(&self) -> StoreResult<HashMap<crate::domain::TaskId, (u32, u32)>> {
         let all = settings::all_effective(&*self.store).await?;
-        let mut out = HashMap::new();
-        for p in self.store.list_projects().await? {
-            let a = all.get(Some(p.id)).autonomy();
-            if !p.listed() || !Mode::parse(a.mode).resumes() {
-                continue;
-            }
-            for n in self.nudging(p.id, a.idle_minutes, a.max_nudges).await? {
-                out.insert(n.task.id, (n.nudge, n.of));
-            }
+        let resuming = self.resuming(&all).await?;
+        if resuming.is_empty() {
+            return Ok(HashMap::new());
         }
-        Ok(out)
+        let held = self.held_tasks().await?;
+        Ok(self
+            .nudging_in(&held, &resuming)
+            .await?
+            .into_values()
+            .flatten()
+            .map(|n| (n.task.id, (n.nudge, n.of)))
+            .collect())
     }
 
     /// Planning tasks autonomy stopped nudging: `of` nudges went out without progress and
@@ -936,42 +889,58 @@ impl AutonomyService {
     pub async fn stopped_planning(&self) -> StoreResult<Vec<Nudging>> {
         let now = self.clock.now();
         let all = settings::all_effective(&*self.store).await?;
+        let resuming = self.resuming(&all).await?;
+        if resuming.is_empty() {
+            return Ok(Vec::new());
+        }
+        let held = self.held_tasks().await?;
+        let mut nudging = self.nudging_in(&held, &resuming).await?;
+        let mut planning: Vec<(Nudging, u32, u32)> = Vec::new();
+        for (p, idle_minutes, max_nudges) in &resuming {
+            for n in nudging.remove(p).unwrap_or_default() {
+                if n.task.status == TaskStatus::Planning && n.task.project_id == *p {
+                    planning.push((n, *idle_minutes, *max_nudges));
+                }
+            }
+        }
+        let owners: Vec<SessionId> = planning
+            .iter()
+            .filter_map(|(n, _, _)| n.task.owner_session_id)
+            .collect();
+        let sessions: HashMap<SessionId, Session> = if owners.is_empty() {
+            HashMap::new()
+        } else {
+            self.store
+                .get_sessions(&owners)
+                .await?
+                .into_iter()
+                .map(|s| (s.id, s))
+                .collect()
+        };
         let mut out = Vec::new();
-        for p in self.store.list_projects().await? {
-            let a = all.get(Some(p.id)).autonomy();
-            if !p.listed() || !Mode::parse(a.mode).resumes() {
+        for (n, idle_minutes, max_nudges) in planning {
+            // A real intervention point only: the owner is between turns (not busy, not
+            // reserved for a wake about to start one) and the resume rule, with the full
+            // idle interval, says stop.
+            let Some(s) = n.task.owner_session_id.and_then(|o| sessions.get(&o)) else {
+                continue;
+            };
+            if s.turn_state != TurnState::Idle || s.wake_until.is_some_and(|u| u > now) {
                 continue;
             }
-            for n in self.nudging(p.id, a.idle_minutes, a.max_nudges).await? {
-                if n.task.status != TaskStatus::Planning || n.task.project_id != p.id {
-                    continue;
-                }
-                // A real intervention point only: the owner is between turns (not busy, not
-                // reserved for a wake about to start one) and the resume rule, with the full
-                // idle interval, says stop.
-                let Some(owner) = n.task.owner_session_id else {
-                    continue;
-                };
-                let Some(s) = self.store.get_session(owner).await? else {
-                    continue;
-                };
-                if s.turn_state != TurnState::Idle || s.wake_until.is_some_and(|u| u > now) {
-                    continue;
-                }
-                let Some(idle_since) = s.turn_state_at else {
-                    continue;
-                };
-                let decision = rules::resume_decision(&rules::ResumeInput {
-                    now,
-                    idle_since,
-                    idle_minutes: a.idle_minutes,
-                    max_nudges: a.max_nudges,
-                    sent: n.nudge,
-                    last: n.last,
-                });
-                if decision == rules::ResumeAction::Stop {
-                    out.push(n);
-                }
+            let Some(idle_since) = s.turn_state_at else {
+                continue;
+            };
+            let decision = rules::resume_decision(&rules::ResumeInput {
+                now,
+                idle_since,
+                idle_minutes,
+                max_nudges,
+                sent: n.nudge,
+                last: n.last,
+            });
+            if decision == rules::ResumeAction::Stop {
+                out.push(n);
             }
         }
         Ok(out)
@@ -1064,242 +1033,19 @@ impl AutonomyService {
         Ok(cleared)
     }
 
+    /// `project`'s status, evaluated alone.
     async fn status_with(
         &self,
         project: ProjectId,
-        all: &AllEffective,
+        all: AllEffective,
         wake_paused: bool,
     ) -> StoreResult<ProjectStatus> {
-        let eff = all.get(Some(project));
-        let autonomy = eff.autonomy();
-        let mode = Mode::parse(autonomy.mode);
-        let holds = project_gates(eff, wake_paused, self.clock.local_now());
-
-        let since = self.today_starts();
-        let api_budget = self
-            .api_budget(Some(project), autonomy.daily_budget_usd, since)
-            .await?;
-        let api_budget_all = match all.get(None).autonomy_budget_all_usd() {
-            Some(usd) => Some(self.api_budget(None, usd, since).await?),
-            None => None,
-        };
-        let api_holds = api_holds(&api_budget, api_budget_all.as_ref());
-
-        let nudging = if mode.resumes() {
-            self.nudging(project, autonomy.idle_minutes, autonomy.max_nudges)
-                .await?
-        } else {
-            Vec::new()
-        };
-        let host = HostLoad {
-            busy: self.busy_by_host(self.clock.now()).await?,
-            limit: eff.max_parallel_builds(),
-            subagents: self
-                .store
-                .open_delegations(self.clock.now())
-                .await?
-                .into_iter()
-                .map(|d| d.session_id)
-                .collect(),
-        };
-        let (accounts, sessions) = self.gates(project, &autonomy, &api_holds, &host).await?;
-        let not_offered = if mode.picks_up() {
-            self.pickup_candidates(project, eff, self.clock.now())
-                .await?
-                .1
-        } else {
-            Vec::new()
-        };
-        Ok(ProjectStatus {
-            project,
-            mode,
-            holds,
-            api_holds,
-            api_budget,
-            api_budget_all,
-            nudging,
-            not_offered,
-            accounts,
-            sessions,
-            limit_percent: autonomy.limit_percent,
-        })
-    }
-
-    /// The spend gate of each live session of `project`, and the accounts they use.
-    async fn gates(
-        &self,
-        project: ProjectId,
-        eff: &AutonomySettings,
-        api_holds: &[Hold],
-        host: &HostLoad,
-    ) -> StoreResult<(Vec<AccountStatus>, Vec<SessionGate>)> {
-        let now = self.clock.now();
-        let offset = self.clock.local_offset(now);
-        let key = match self.store.get_project(project).await? {
-            Some(p) => p.key,
-            None => return Ok((Vec::new(), Vec::new())),
-        };
-        let mut live: Vec<(Agent, Session)> = self
-            .store
-            .list_sessions(Some(project))
+        let world = self.world(all, wake_paused).await?;
+        Ok(self
+            .statuses(&world, &[project])
             .await?
-            .into_iter()
-            .filter(|(_, s)| s.last_heartbeat_at >= now - self.presence_stale)
-            .collect();
-        // The owners of the project's own held tasks are its targets too, wherever their
-        // agent lives (a task shared with another project is still this one's to resume).
-        for status in [TaskStatus::Claimed, TaskStatus::Planning] {
-            for task in self
-                .store
-                .list_tasks(&TaskFilter {
-                    project: Some(project),
-                    status: Some(status),
-                    ..TaskFilter::default()
-                })
-                .await?
-            {
-                let Some(owner) = task.owner_session_id.filter(|_| task.project_id == project)
-                else {
-                    continue;
-                };
-                if live.iter().any(|(_, s)| s.id == owner) {
-                    continue;
-                }
-                let Some(session) = self.store.get_session(owner).await? else {
-                    continue;
-                };
-                if session.last_heartbeat_at < now - self.presence_stale {
-                    continue;
-                }
-                if let Some(agent) = self.store.get_agent(session.agent_id).await? {
-                    live.push((agent, session));
-                }
-            }
-        }
-        let ids: Vec<SessionId> = live.iter().map(|(_, s)| s.id).collect();
-        let billing: BTreeMap<SessionId, Billing> = self
-            .store
-            .session_billing(&ids)
-            .await?
-            .into_iter()
-            .collect();
-        let reported: BTreeMap<SessionId, AccountKey> = self
-            .store
-            .session_accounts(&ids)
-            .await?
-            .into_iter()
-            .collect();
-        let mut by_host: BTreeMap<String, Vec<AccountLimit>> = BTreeMap::new();
-        let mut accounts: BTreeMap<AccountKey, AccountStatus> = BTreeMap::new();
-        let mut gates = Vec::with_capacity(live.len());
-        for (agent, session) in &live {
-            if !by_host.contains_key(&agent.host) {
-                let rows = self.store.account_limits(Some(&agent.host)).await?;
-                by_host.insert(agent.host.clone(), rows);
-            }
-            let rows = &by_host[&agent.host];
-            let billing = billing
-                .get(&session.id)
-                .copied()
-                .unwrap_or(Billing::Unknown);
-            let who = format!("{key}/{}/{}", agent.host, agent.harness);
-            let fallback = format!("{} ({})", limits::harness_name(&agent.harness), agent.host);
-            let resolved = match reported.get(&session.id) {
-                Some(k) => Resolved::Account(k.clone()),
-                None => only_account(rows, agent, now),
-            };
-            let (account, verdict) = match resolved {
-                // An API-key session is held by the API budget only.
-                _ if billing == Billing::Api => (
-                    None,
-                    limits::spend_gate(
-                        billing,
-                        &who,
-                        &fallback,
-                        None,
-                        api_holds,
-                        eff.limit_percent,
-                        now,
-                        offset,
-                    ),
-                ),
-                Resolved::Ambiguous(count) => (
-                    None,
-                    GateVerdict::Hold(Hold::AmbiguousAccount {
-                        harness: limits::harness_name(&agent.harness),
-                        host: agent.host.clone(),
-                        count,
-                    }),
-                ),
-                Resolved::None => (
-                    None,
-                    limits::spend_gate(
-                        billing,
-                        &who,
-                        &fallback,
-                        None,
-                        api_holds,
-                        eff.limit_percent,
-                        now,
-                        offset,
-                    ),
-                ),
-                Resolved::Account(k) => {
-                    let mine: Vec<AccountLimit> =
-                        rows.iter().filter(|l| l.key == k).cloned().collect();
-                    let verdict = limits::spend_gate(
-                        billing,
-                        &who,
-                        &fallback,
-                        Some(&mine),
-                        api_holds,
-                        eff.limit_percent,
-                        now,
-                        offset,
-                    );
-                    let entry = accounts.entry(k.clone()).or_insert_with(|| {
-                        let gate = limits::subscription_gate(&mine, eff.limit_percent, now, offset);
-                        let line = match &gate {
-                            GateVerdict::Hold(h @ Hold::NoReading { .. }) => h.text(),
-                            v => limits::account_line(&mine, eff.limit_percent, v.holds(), offset),
-                        };
-                        AccountStatus {
-                            key: k.clone(),
-                            label: limits::account_label(&mine).unwrap_or(fallback.clone()),
-                            line,
-                            verdict: gate,
-                            sessions: Vec::new(),
-                            limits: mine.clone(),
-                        }
-                    });
-                    entry.sessions.push(session.id);
-                    (Some(k), verdict)
-                }
-            };
-            let busy = host.busy.get(&agent.host).copied().unwrap_or(0);
-            // A working subagent comes first: the stop reads it, and no other hold may hide it.
-            let target = if host.subagents.contains(&session.id) {
-                GateVerdict::Hold(Hold::SubagentWorking)
-            } else if busy >= host.limit {
-                GateVerdict::Hold(Hold::HostBusy {
-                    host: agent.host.clone(),
-                    busy,
-                    limit: host.limit,
-                })
-            } else {
-                verdict.clone()
-            };
-            gates.push(SessionGate {
-                session: session.id,
-                host: agent.host.clone(),
-                who,
-                billing,
-                account,
-                verdict,
-                target,
-            });
-        }
-        Ok((accounts.into_values().collect(), gates))
+            .pop()
+            .expect("one status per project"))
     }
 
     /// Live sessions mid-turn or reserved for a wake (about to start one), counted by their
@@ -1343,7 +1089,25 @@ impl AutonomyService {
             .into_iter()
             .next()
             .unwrap_or_default();
+        self.budget_of(project, total, limit_usd, since).await
+    }
+
+    /// The budget of `project` (all projects for `None`) from its API-billed usage since
+    /// `since`, `total`: the model of its unpriced usage is read only when it has some.
+    async fn budget_of(
+        &self,
+        project: Option<ProjectId>,
+        total: crate::store::UsageRow,
+        limit_usd: u32,
+        since: OffsetDateTime,
+    ) -> StoreResult<ApiBudget> {
         let unpriced_model = if total.unpriced > 0 {
+            let filter = UsageFilter {
+                from: Some(since),
+                project,
+                billing: Some(Billing::Api),
+                ..UsageFilter::default()
+            };
             let mut models = self
                 .store
                 .usage_summary(&filter, UsageGroup::Model)
@@ -1363,71 +1127,6 @@ impl AutonomyService {
             unpriced: total.unpriced,
             unpriced_model,
         })
-    }
-
-    /// The project's claimed and planning tasks with resume nudges since their re-arm point.
-    async fn nudging(
-        &self,
-        project: ProjectId,
-        idle_minutes: u32,
-        max_nudges: u32,
-    ) -> StoreResult<Vec<Nudging>> {
-        let mut out = Vec::new();
-        for status in [TaskStatus::Claimed, TaskStatus::Planning] {
-            let tasks = self
-                .store
-                .list_tasks(&TaskFilter {
-                    project: Some(project),
-                    status: Some(status),
-                    ..TaskFilter::default()
-                })
-                .await?;
-            for task in tasks {
-                // Only the project's own tasks: a task shared into it is nudged (and counted)
-                // under its home project's settings, as `resume_pass` does.
-                if task.project_id != project {
-                    continue;
-                }
-                let Some(owner) = task.owner_agent_id else {
-                    continue;
-                };
-                let marks = self.store.autonomy_marks(task.id, owner).await?;
-                let since = marks
-                    .progress_at
-                    .max(marks.rearm_at)
-                    .unwrap_or(task.created_at);
-                let q = AttemptQuery {
-                    kind: WakeKind::Wake,
-                    outcome: WakeOutcome::Sent,
-                    session: None,
-                    task: Some(task.id),
-                    from_agent: None,
-                    triggers: Some(vec![WakeTrigger::AutonomyResume]),
-                    since,
-                    per_prompt: false,
-                };
-                let sent = self.store.count_wake_attempts(&q).await?;
-                if sent == 0 {
-                    continue;
-                }
-                let last = self
-                    .store
-                    .wake_attempts(&q, 1)
-                    .await?
-                    .into_iter()
-                    .next()
-                    .map(|a| a.at);
-                let step = sent.min(max_nudges.max(1));
-                out.push(Nudging {
-                    task,
-                    nudge: sent,
-                    of: max_nudges,
-                    next_at: last.map(|l| l + rules::gap(idle_minutes, step)),
-                    last,
-                });
-            }
-        }
-        Ok(out)
     }
 }
 

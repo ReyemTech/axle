@@ -1726,6 +1726,37 @@ impl Store for SqliteStore {
         SqliteStore::autonomy_open_tasks(self, project, now, limit).await
     }
 
+    async fn autonomy_marks_many(
+        &self,
+        pairs: &[(TaskId, AgentId)],
+    ) -> StoreResult<Vec<(TaskId, crate::store::AutonomyMarks)>> {
+        SqliteStore::autonomy_marks_many(self, pairs).await
+    }
+
+    async fn autonomy_wake_counts(
+        &self,
+        tasks: &[(TaskId, OffsetDateTime)],
+        triggers: Option<&[crate::domain::WakeTrigger]>,
+    ) -> StoreResult<Vec<crate::store::TaskWakes>> {
+        SqliteStore::autonomy_wake_counts(self, tasks, triggers).await
+    }
+
+    async fn autonomy_reopened_at(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, OffsetDateTime)>> {
+        SqliteStore::autonomy_reopened_at(self, tasks).await
+    }
+
+    async fn autonomy_open_tasks_many(
+        &self,
+        projects: &[ProjectId],
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<(ProjectId, Task)>> {
+        SqliteStore::autonomy_open_tasks_many(self, projects, now, limit).await
+    }
+
     async fn block_for_autonomy(
         &self,
         guard: &crate::store::AutonomyBlock,

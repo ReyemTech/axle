@@ -3,8 +3,12 @@
 use sqlx::Row;
 use time::OffsetDateTime;
 
-use crate::domain::{AgentId, ProjectId, Task, TaskId};
-use crate::store::{AutonomyBlock, AutonomyMarks, StoreResult, TransitionRequest, Transitioned};
+use uuid::Uuid;
+
+use crate::domain::{AgentId, ProjectId, Task, TaskId, WakeTrigger};
+use crate::store::{
+    AutonomyBlock, AutonomyMarks, StoreResult, TaskWakes, TransitionRequest, Transitioned,
+};
 
 use super::PostgresStore;
 use super::common::{begin, is_subtask, task_from, task_lock, task_locked, transition_in};
@@ -106,6 +110,157 @@ impl PostgresStore {
         .iter()
         .map(task_from)
         .collect()
+    }
+
+    pub(super) async fn autonomy_marks_many(
+        &self,
+        pairs: &[(TaskId, AgentId)],
+    ) -> StoreResult<Vec<(TaskId, AutonomyMarks)>> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tasks: Vec<Uuid> = pairs.iter().map(|(t, _)| t.as_uuid()).collect();
+        let owners: Vec<Uuid> = pairs.iter().map(|(_, a)| a.as_uuid()).collect();
+        // `marks_in`'s two marks for every pair at once (`GREATEST` skips a NULL).
+        let rows = sqlx::query(
+            "SELECT asked.task_id,
+               (SELECT MAX(e.created_at) FROM task_events e
+                  LEFT JOIN agents ea ON ea.id = e.actor_agent_id
+                 WHERE e.task_id = asked.task_id
+                   AND ((COALESCE(ea.merged_into, e.actor_agent_id)
+                           = COALESCE((SELECT merged_into FROM agents WHERE id = asked.owner),
+                                      asked.owner)
+                         AND e.kind NOT IN ('renewed', 'workspace'))
+                        OR e.kind IN ('pr_linked', 'pr_relinked', 'pr_paths', 'stage_reached')))
+                 AS progress_at,
+               GREATEST(
+                 (SELECT MAX(e.created_at) FROM task_events e
+                   WHERE e.task_id = asked.task_id
+                     AND e.kind IN ('claimed', 'lease_expired_takeover', 'unblocked',
+                                    'reopened', 'plan_approved', 'plan_changes_requested')),
+                 (SELECT MAX(m.created_at) FROM messages m
+                   WHERE m.task_id = asked.task_id AND m.from_agent_id IS NULL
+                     AND m.kind = 'message'))
+                 AS rearm_at
+             FROM unnest($1::uuid[], $2::uuid[]) AS asked(task_id, owner)",
+        )
+        .bind(&tasks)
+        .bind(&owners)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<Uuid, _>("task_id")?.into(),
+                    AutonomyMarks {
+                        progress_at: row.try_get("progress_at")?,
+                        rearm_at: row.try_get("rearm_at")?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub(super) async fn autonomy_wake_counts(
+        &self,
+        tasks: &[(TaskId, OffsetDateTime)],
+        triggers: Option<&[WakeTrigger]>,
+    ) -> StoreResult<Vec<TaskWakes>> {
+        if tasks.is_empty() || triggers.is_some_and(<[WakeTrigger]>::is_empty) {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = tasks.iter().map(|(t, _)| t.as_uuid()).collect();
+        let since: Vec<OffsetDateTime> = tasks.iter().map(|(_, s)| *s).collect();
+        let triggers: Option<Vec<String>> =
+            triggers.map(|t| t.iter().map(|t| t.as_str().to_string()).collect());
+        let rows: Vec<(Uuid, i64, OffsetDateTime)> = sqlx::query_as(
+            "SELECT asked.task_id, COUNT(*), MAX(w.created_at)
+               FROM unnest($1::uuid[], $2::timestamptz[]) AS asked(task_id, since)
+               JOIN wake_attempts w
+                 ON w.task_id = asked.task_id AND w.kind = 'wake' AND w.outcome = 'sent'
+                AND w.created_at >= asked.since
+              WHERE $3::text[] IS NULL OR w.trigger = ANY($3)
+              GROUP BY asked.task_id",
+        )
+        .bind(&ids)
+        .bind(&since)
+        .bind(&triggers)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(task, sent, last)| TaskWakes {
+                task: task.into(),
+                sent: u32::try_from(sent).unwrap_or(u32::MAX),
+                last,
+            })
+            .collect())
+    }
+
+    pub(super) async fn autonomy_reopened_at(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, OffsetDateTime)>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = tasks.iter().map(|t| t.as_uuid()).collect();
+        let rows: Vec<(Uuid, OffsetDateTime)> = sqlx::query_as(
+            "SELECT task_id, MAX(created_at) FROM task_events
+              WHERE task_id = ANY($1)
+                AND kind IN ('released', 'force_released', 'request_approved', 'reopened')
+              GROUP BY task_id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        Ok(rows.into_iter().map(|(t, at)| (t.into(), at)).collect())
+    }
+
+    pub(super) async fn autonomy_open_tasks_many(
+        &self,
+        projects: &[ProjectId],
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<(ProjectId, Task)>> {
+        if projects.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = projects.iter().map(|p| p.as_uuid()).collect();
+        // `autonomy_open_tasks`'s rows and order for each asked project, at most `limit` each.
+        let rows = sqlx::query(concat!(
+            "WITH asked AS (SELECT DISTINCT unnest($1::uuid[]) AS asked_id),
+                  homes AS (SELECT asked_id, COALESCE((SELECT merged_into FROM projects
+                              WHERE id = asked_id), asked_id) AS home_id FROM asked)
+             SELECT * FROM (SELECT homes.asked_id, ",
+            task_cols!(),
+            ", ROW_NUMBER() OVER (PARTITION BY homes.asked_id ORDER BY ",
+            priority_rank!(),
+            " DESC, created_at, id) AS pos
+               FROM homes JOIN tasks ON tasks.project_id = homes.home_id
+               WHERE NOT sanctioned
+                 AND request_depth = 0
+                 AND (status = 'open'
+                      OR (status IN ('claimed', 'planning') AND lease_expires_at <= $2))
+                 AND NOT EXISTS (SELECT 1 FROM tasks c
+                                  WHERE c.parent_id = tasks.id
+                                    AND c.status NOT IN ('done', 'cancelled'))
+                 AND NOT EXISTS (SELECT 1 FROM sessions s
+                                  WHERE s.wake_task_id = tasks.id AND s.wake_until > $2)
+                 AND ",
+            blockers_clear!(),
+            ") ranked
+             WHERE pos <= $3
+             ORDER BY asked_id, pos"
+        ))
+        .bind(&ids)
+        .bind(now)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| Ok((row.try_get::<Uuid, _>("asked_id")?.into(), task_from(row)?)))
+            .collect()
     }
 }
 

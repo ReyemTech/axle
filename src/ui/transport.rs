@@ -188,6 +188,16 @@ pub struct PulseHub {
     latest: Mutex<Option<Arc<Snapshot>>>,
     /// Bumped by `invalidate`: a change that publishes no event (a hide).
     generation: AtomicU64,
+    /// The on-demand computation in flight (`snapshot`), keyed by the event count and
+    /// generation it began at: concurrent misses at the same key await it instead of each
+    /// computing their own.
+    flight: Mutex<Option<Flight>>,
+}
+
+/// One on-demand computation, shared by the requests that missed while it ran.
+struct Flight {
+    key: (u64, u64),
+    cell: Arc<tokio::sync::OnceCell<Arc<Snapshot>>>,
 }
 
 impl Default for PulseHub {
@@ -200,6 +210,7 @@ impl Default for PulseHub {
             started: AtomicBool::new(false),
             latest: Mutex::new(None),
             generation: AtomicU64::new(0),
+            flight: Mutex::new(None),
         }
     }
 }
@@ -260,13 +271,41 @@ impl PulseHub {
 
 /// The shared counts: the latest snapshot while it is current (`PulseHub::fresh`), else a
 /// new one (kept for the next request).
+///
+/// Single flight: requests that miss while a computation for the same events and generation
+/// is running await that one (an event or `invalidate` meanwhile starts a new one). A
+/// finished computation is not reused from here: the next miss computes again, so a request
+/// gets either the computation that was already running when it arrived or a new one.
 pub async fn snapshot(state: &AppState) -> UiResult<Arc<Snapshot>> {
     let hub = &state.ui.pulse;
     if let Some(snap) = hub.fresh(state) {
         return Ok(snap);
     }
-    let snap = Arc::new(compute(state).await?);
+    let key = (state.bus.published(), hub.generation.load(Ordering::SeqCst));
+    let cell = {
+        let mut flight = hub.flight.lock().expect("flight lock");
+        match flight.as_ref() {
+            Some(f) if f.key == key => f.cell.clone(),
+            _ => {
+                let cell = Arc::new(tokio::sync::OnceCell::new());
+                *flight = Some(Flight {
+                    key,
+                    cell: cell.clone(),
+                });
+                cell
+            }
+        }
+    };
+    // A failed (or cancelled) computation leaves the cell empty: the next waiter computes.
+    let snap = cell
+        .get_or_try_init(|| async { compute(state).await.map(Arc::new) })
+        .await?
+        .clone();
     hub.keep(&snap);
+    let mut flight = hub.flight.lock().expect("flight lock");
+    if flight.as_ref().is_some_and(|f| Arc::ptr_eq(&f.cell, &cell)) {
+        *flight = None;
+    }
     Ok(snap)
 }
 

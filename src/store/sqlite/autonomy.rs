@@ -3,11 +3,18 @@
 use sqlx::Row;
 use time::OffsetDateTime;
 
-use crate::domain::{AgentId, ProjectId, Task, TaskId};
-use crate::store::{AutonomyBlock, AutonomyMarks, StoreResult, TransitionRequest, Transitioned};
+use crate::domain::{AgentId, ProjectId, Task, TaskId, WakeTrigger};
+use crate::store::{
+    AutonomyBlock, AutonomyMarks, StoreResult, TaskWakes, TransitionRequest, Transitioned,
+};
 
 use super::SqliteStore;
-use super::common::{task_from, transition_in, ts};
+use super::common::{task_from, transition_in, ts, uuid_of};
+
+/// A JSON array of `items`' text, for `json_each`.
+fn json_list<T: ToString>(items: impl Iterator<Item = T>) -> String {
+    serde_json::Value::from(items.map(|i| i.to_string()).collect::<Vec<_>>()).to_string()
+}
 
 impl SqliteStore {
     pub(super) async fn autonomy_marks(
@@ -107,6 +114,186 @@ impl SqliteStore {
         .iter()
         .map(task_from)
         .collect()
+    }
+
+    pub(super) async fn autonomy_marks_many(
+        &self,
+        pairs: &[(TaskId, AgentId)],
+    ) -> StoreResult<Vec<(TaskId, AutonomyMarks)>> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let list = serde_json::Value::from(
+            pairs
+                .iter()
+                .map(|(t, a)| serde_json::json!([t.to_string(), a.to_string()]))
+                .collect::<Vec<_>>(),
+        )
+        .to_string();
+        // `marks_in`'s two marks for every pair at once; the re-arm mark is the newer of its
+        // event and its human post (SQLite's two-argument MAX is NULL when either is).
+        let rows = sqlx::query(
+            "WITH asked(task_id, owner) AS (
+                 SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+                   FROM json_each(?2)),
+             marks AS (SELECT asked.task_id,
+               (SELECT MAX(e.created_at) FROM task_events e
+                  LEFT JOIN agents ea ON ea.scope_id = ?1 AND ea.id = e.actor_agent_id
+                 WHERE e.scope_id = ?1 AND e.task_id = asked.task_id
+                   AND ((COALESCE(ea.merged_into, e.actor_agent_id)
+                           = COALESCE((SELECT merged_into FROM agents WHERE scope_id = ?1
+                             AND id = asked.owner), asked.owner)
+                         AND e.kind NOT IN ('renewed', 'workspace'))
+                        OR e.kind IN ('pr_linked', 'pr_relinked', 'pr_paths', 'stage_reached')))
+                 AS progress_at,
+               (SELECT MAX(e.created_at) FROM task_events e
+                 WHERE e.scope_id = ?1 AND e.task_id = asked.task_id
+                   AND e.kind IN ('claimed', 'lease_expired_takeover', 'unblocked',
+                                  'reopened', 'plan_approved', 'plan_changes_requested'))
+                 AS event_at,
+               (SELECT MAX(m.created_at) FROM messages m
+                 WHERE m.scope_id = ?1 AND m.task_id = asked.task_id
+                   AND m.from_agent_id IS NULL AND m.kind = 'message')
+                 AS post_at
+               FROM asked)
+             SELECT task_id, progress_at,
+                    CASE WHEN event_at IS NULL THEN post_at
+                         WHEN post_at IS NULL OR event_at >= post_at THEN event_at
+                         ELSE post_at END AS rearm_at
+               FROM marks",
+        )
+        .bind(self.db.scope())
+        .bind(list)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let at = |name: &str| -> StoreResult<Option<OffsetDateTime>> {
+                    row.try_get::<Option<String>, _>(name)?
+                        .map(|s| ts::dec(&s))
+                        .transpose()
+                };
+                Ok((
+                    uuid_of(row.try_get("task_id")?)?,
+                    AutonomyMarks {
+                        progress_at: at("progress_at")?,
+                        rearm_at: at("rearm_at")?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub(super) async fn autonomy_wake_counts(
+        &self,
+        tasks: &[(TaskId, OffsetDateTime)],
+        triggers: Option<&[WakeTrigger]>,
+    ) -> StoreResult<Vec<TaskWakes>> {
+        if tasks.is_empty() || triggers.is_some_and(<[WakeTrigger]>::is_empty) {
+            return Ok(Vec::new());
+        }
+        let list = serde_json::Value::from(
+            tasks
+                .iter()
+                .map(|(t, since)| serde_json::json!([t.to_string(), ts::enc(*since)]))
+                .collect::<Vec<_>>(),
+        )
+        .to_string();
+        let rows: Vec<(String, i64, String)> = sqlx::query_as(
+            "WITH asked(task_id, since) AS (
+                 SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+                   FROM json_each(?2))
+             SELECT asked.task_id, COUNT(*), MAX(w.created_at)
+               FROM asked JOIN wake_attempts w
+                 ON w.scope_id = ?1 AND w.task_id = asked.task_id
+                AND w.kind = 'wake' AND w.outcome = 'sent' AND w.created_at >= asked.since
+              WHERE ?3 IS NULL OR w.trigger IN (SELECT value FROM json_each(?3))
+              GROUP BY asked.task_id",
+        )
+        .bind(self.db.scope())
+        .bind(list)
+        .bind(triggers.map(|t| json_list(t.iter().map(|t| t.as_str()))))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|(task, sent, last)| {
+                Ok(TaskWakes {
+                    task: uuid_of(task)?,
+                    sent: u32::try_from(*sent).unwrap_or(u32::MAX),
+                    last: ts::dec(last)?,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn autonomy_reopened_at(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, OffsetDateTime)>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT task_id, MAX(created_at) FROM task_events
+              WHERE scope_id = ?1 AND task_id IN (SELECT value FROM json_each(?2))
+                AND kind IN ('released', 'force_released', 'request_approved', 'reopened')
+              GROUP BY task_id",
+        )
+        .bind(self.db.scope())
+        .bind(json_list(tasks.iter()))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|(t, at)| Ok((uuid_of(t)?, ts::dec(at)?)))
+            .collect()
+    }
+
+    pub(super) async fn autonomy_open_tasks_many(
+        &self,
+        projects: &[ProjectId],
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<(ProjectId, Task)>> {
+        if projects.is_empty() {
+            return Ok(Vec::new());
+        }
+        // `autonomy_open_tasks`'s rows and order for each asked project, at most `limit` each.
+        let rows = sqlx::query(concat!(
+            "WITH asked(asked_id) AS (SELECT DISTINCT value FROM json_each(?2)),
+                  homes(asked_id, home_id) AS (
+                    SELECT asked_id, COALESCE((SELECT merged_into FROM projects
+                      WHERE scope_id = ?1 AND id = asked_id), asked_id) FROM asked)
+             SELECT * FROM (SELECT homes.asked_id, ",
+            task_cols!(),
+            ", ROW_NUMBER() OVER (PARTITION BY homes.asked_id ORDER BY ",
+            priority_rank!(),
+            " DESC, created_at, id) AS pos
+               FROM homes JOIN tasks ON tasks.scope_id = ?1 AND tasks.project_id = homes.home_id
+               WHERE sanctioned = 0
+                 AND request_depth = 0
+                 AND (status = 'open'
+                      OR (status IN ('claimed', 'planning') AND lease_expires_at <= ?3))
+                 AND NOT EXISTS (SELECT 1 FROM tasks c
+                                  WHERE c.scope_id = ?1 AND c.parent_id = tasks.id
+                                    AND c.status NOT IN ('done', 'cancelled'))
+                 AND NOT EXISTS (SELECT 1 FROM sessions s
+                                  WHERE s.scope_id = ?1 AND s.wake_task_id = tasks.id
+                                    AND s.wake_until > ?3)
+                 AND ",
+            blockers_clear!(),
+            ")
+             WHERE pos <= ?4
+             ORDER BY asked_id, pos"
+        ))
+        .bind(self.db.scope())
+        .bind(json_list(projects.iter()))
+        .bind(ts::enc(now))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| Ok((uuid_of(row.try_get("asked_id")?)?, task_from(row)?)))
+            .collect()
     }
 }
 

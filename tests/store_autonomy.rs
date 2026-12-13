@@ -10,12 +10,12 @@ use axle::clock::TestClock;
 use axle::domain::{
     Actor, Address, Adoption, Billing, Eligibility, Importance, Message, MessageId, MessageKind,
     PlanState, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskStatus, TurnState,
-    WakeChannel,
+    WakeAttempt, WakeChannel, WakeKind, WakeOutcome, WakeTrigger,
 };
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::store::{
-    AutonomyMarks, NewUsage, Priced, Pricer, Reservation, Store, TaskInsert, UsageBatch,
-    UsageCounts,
+    AttemptQuery, AutonomyMarks, NewUsage, Priced, Pricer, Reservation, Store, TaskInsert,
+    TaskWakes, UsageBatch, UsageCounts,
 };
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -521,6 +521,19 @@ store_matrix!(autonomy_open_tasks_folded_project, |store: Arc<
         via_new,
         vec!["from the local project", "from the git project"]
     );
+    // The batched read resolves a folded id the same way, keyed by the id asked for.
+    let many = store
+        .autonomy_open_tasks_many(&[local_id, git_id], T0, 50)
+        .await
+        .unwrap();
+    for asked in [local_id, git_id] {
+        let titles: Vec<String> = many
+            .iter()
+            .filter(|(p, _)| *p == asked)
+            .map(|(_, t)| t.title.clone())
+            .collect();
+        assert_eq!(titles, via_new, "{asked}");
+    }
 });
 
 // ---------------------------------------------------------------- billing
@@ -667,3 +680,324 @@ store_matrix!(
         assert!(got.windows(2).all(|w| w[0].at >= w[1].at), "newest first");
     }
 );
+
+// ---------------------------------------------------------------- batched reads
+
+store_matrix!(autonomy_marks_many_matches_marks, |store: Arc<
+    dyn Store,
+>| async move {
+    let owner = agent_in(&store, PROJECT, "a").await;
+    let other = agent_in(&store, PROJECT, "b").await;
+    let project = owner.project.as_ref().unwrap().id;
+    let at = |m: i64| T0 + Duration::minutes(m);
+    let quiet = task_in(project, "quiet", at(0));
+    insert(&store, &quiet).await;
+    let busy = task_in(project, "busy", at(0));
+    insert(&store, &busy).await;
+    let posted = task_in(project, "posted", at(0));
+    insert(&store, &posted).await;
+    // Progress by the owner, talk and a claim by the other agent, a human post after
+    // the re-arm event on one task and before it on another.
+    event(
+        &store,
+        busy.id,
+        by(&owner),
+        TaskEventKind::PathsDeclared,
+        at(3),
+    )
+    .await;
+    event(&store, busy.id, by(&other), TaskEventKind::Claimed, at(5)).await;
+    event(
+        &store,
+        posted.id,
+        Actor::Human,
+        TaskEventKind::Unblocked,
+        at(2),
+    )
+    .await;
+    store
+        .insert_message(
+            &message(&posted, Actor::Human, MessageKind::Message, at(4)),
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .insert_message(
+            &message(&busy, Actor::Human, MessageKind::Message, at(1)),
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert!(store.autonomy_marks_many(&[]).await.unwrap().is_empty());
+    let pairs = [
+        (quiet.id, owner.agent.id),
+        (busy.id, owner.agent.id),
+        (busy.id, other.agent.id),
+        (posted.id, owner.agent.id),
+        (TaskId::new(), owner.agent.id),
+    ];
+    let many = store.autonomy_marks_many(&pairs).await.unwrap();
+    assert_eq!(many.len(), pairs.len());
+    for (i, (task, agent)) in pairs.iter().enumerate() {
+        let one = store.autonomy_marks(*task, *agent).await.unwrap();
+        // The pairs repeat a task, so match by position among that task's rows.
+        let nth = pairs[..i].iter().filter(|(t, _)| t == task).count();
+        let row = many
+            .iter()
+            .filter(|(t, _)| t == task)
+            .nth(nth)
+            .unwrap_or_else(|| panic!("a row for pair {i}"));
+        if *task == busy.id {
+            // Both pairs of `busy` share the re-arm mark; progress differs by owner.
+            assert_eq!(row.1.rearm_at, one.rearm_at, "pair {i}");
+            let progress: Vec<_> = many
+                .iter()
+                .filter(|(t, _)| t == task)
+                .map(|(_, m)| m.progress_at)
+                .collect();
+            assert!(progress.contains(&one.progress_at), "pair {i}");
+        } else {
+            assert_eq!(row.1, one, "pair {i}");
+        }
+    }
+    // The values themselves, not only agreement.
+    let marks = store
+        .autonomy_marks(posted.id, owner.agent.id)
+        .await
+        .unwrap();
+    assert_eq!(marks.rearm_at, Some(at(4)));
+    let marks = store.autonomy_marks(busy.id, owner.agent.id).await.unwrap();
+    assert_eq!(marks.rearm_at, Some(at(5)));
+    assert_eq!(marks.progress_at, Some(at(3)));
+});
+
+async fn wake(
+    store: &Arc<dyn Store>,
+    task: TaskId,
+    trigger: WakeTrigger,
+    kind: WakeKind,
+    outcome: WakeOutcome,
+    at: OffsetDateTime,
+) {
+    store
+        .insert_wake_attempt(&WakeAttempt {
+            id: uuid::Uuid::now_v7(),
+            kind,
+            trigger,
+            task_id: Some(task),
+            session_id: None,
+            from_agent_id: None,
+            runner_id: None,
+            run_id: None,
+            outcome,
+            detail: None,
+            pr_url: None,
+            at,
+        })
+        .await
+        .unwrap();
+}
+
+store_matrix!(
+    autonomy_wake_counts_by_task,
+    |store: Arc<dyn Store>| async move {
+        let a = agent_in(&store, PROJECT, "a").await;
+        let project = a.project.as_ref().unwrap().id;
+        let at = |m: i64| T0 + Duration::minutes(m);
+        let one = task_in(project, "one", at(0));
+        insert(&store, &one).await;
+        let two = task_in(project, "two", at(0));
+        insert(&store, &two).await;
+        let none = task_in(project, "none", at(0));
+        insert(&store, &none).await;
+        use WakeKind::Wake;
+        use WakeOutcome::Sent;
+        use WakeTrigger::{AutonomyChain, AutonomyPickup, AutonomyResume};
+        wake(&store, one.id, AutonomyResume, Wake, Sent, at(1)).await;
+        wake(&store, one.id, AutonomyResume, Wake, Sent, at(3)).await;
+        wake(&store, one.id, AutonomyPickup, Wake, Sent, at(4)).await;
+        // Not counted: not sent, or not a wake.
+        wake(
+            &store,
+            one.id,
+            AutonomyResume,
+            Wake,
+            WakeOutcome::Failed,
+            at(5),
+        )
+        .await;
+        wake(
+            &store,
+            one.id,
+            AutonomyResume,
+            WakeKind::Headless,
+            Sent,
+            at(6),
+        )
+        .await;
+        wake(&store, two.id, AutonomyChain, Wake, Sent, at(2)).await;
+
+        let q = |task: TaskId, since: i64| (task, at(since));
+        let mut all = store
+            .autonomy_wake_counts(&[q(one.id, 0), q(two.id, 0), q(none.id, 0)], None)
+            .await
+            .unwrap();
+        all.sort_by_key(|w| w.sent);
+        assert_eq!(
+            all,
+            vec![
+                TaskWakes {
+                    task: two.id,
+                    sent: 1,
+                    last: at(2)
+                },
+                TaskWakes {
+                    task: one.id,
+                    sent: 3,
+                    last: at(4)
+                },
+            ]
+        );
+        // Each task's own `since` (inclusive), and the trigger filter.
+        let resume = store
+            .autonomy_wake_counts(&[q(one.id, 3), q(two.id, 0)], Some(&[AutonomyResume]))
+            .await
+            .unwrap();
+        assert_eq!(
+            resume,
+            vec![TaskWakes {
+                task: one.id,
+                sent: 1,
+                last: at(3)
+            }]
+        );
+        let picked = store
+            .autonomy_wake_counts(
+                &[q(one.id, 0), q(two.id, 0)],
+                Some(&[AutonomyPickup, AutonomyChain]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(picked.len(), 2);
+        // The same as `count_wake_attempts` for each.
+        for w in &picked {
+            let n = store
+                .count_wake_attempts(&AttemptQuery {
+                    kind: Wake,
+                    outcome: Sent,
+                    session: None,
+                    task: Some(w.task),
+                    from_agent: None,
+                    triggers: Some(vec![AutonomyPickup, AutonomyChain]),
+                    since: at(0),
+                    per_prompt: false,
+                })
+                .await
+                .unwrap();
+            assert_eq!(w.sent, n);
+        }
+        assert!(
+            store
+                .autonomy_wake_counts(&[q(one.id, 0)], Some(&[]))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .autonomy_wake_counts(&[], None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(
+    autonomy_reopened_at_newest,
+    |store: Arc<dyn Store>| async move {
+        let a = agent_in(&store, PROJECT, "a").await;
+        let project = a.project.as_ref().unwrap().id;
+        let at = |m: i64| T0 + Duration::minutes(m);
+        let back = task_in(project, "back", at(0));
+        insert(&store, &back).await;
+        let fresh = task_in(project, "fresh", at(0));
+        insert(&store, &fresh).await;
+        event(&store, back.id, by(&a), TaskEventKind::Released, at(1)).await;
+        event(
+            &store,
+            back.id,
+            Actor::Human,
+            TaskEventKind::Reopened,
+            at(3),
+        )
+        .await;
+        // Not a reopening: a claim and an edit.
+        event(&store, back.id, by(&a), TaskEventKind::Claimed, at(4)).await;
+        event(&store, fresh.id, by(&a), TaskEventKind::Edited, at(2)).await;
+        let rows = store
+            .autonomy_reopened_at(&[back.id, fresh.id])
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![(back.id, at(3))]);
+        assert!(store.autonomy_reopened_at(&[]).await.unwrap().is_empty());
+    }
+);
+
+store_matrix!(autonomy_open_tasks_many_matches_single, |store: Arc<
+    dyn Store,
+>| async move {
+    let a = agent_in(&store, PROJECT, "a").await;
+    let b = agent_in(&store, "github.com/reyemtech/other", "a").await;
+    let empty = agent_in(&store, "github.com/reyemtech/empty", "a").await;
+    let (pa, pb, pe) = (
+        a.project.as_ref().unwrap().id,
+        b.project.as_ref().unwrap().id,
+        empty.project.as_ref().unwrap().id,
+    );
+    let now = T0 + Duration::hours(1);
+    let at = |m: i64| T0 + Duration::minutes(m);
+    for (p, n) in [(pa, 4), (pb, 3)] {
+        for i in 0..n {
+            let mut t = task_in(p, &format!("{i}"), at(10 - i));
+            if i == 1 {
+                t.priority = axle::domain::Priority::Urgent;
+            }
+            insert(&store, &t).await;
+        }
+    }
+    let mut sanctioned = task_in(pa, "sanctioned", at(0));
+    sanctioned.sanctioned = true;
+    insert(&store, &sanctioned).await;
+
+    assert!(
+        store
+            .autonomy_open_tasks_many(&[], now, 50)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for limit in [50, 2] {
+        let many = store
+            .autonomy_open_tasks_many(&[pa, pb, pe], now, limit)
+            .await
+            .unwrap();
+        for p in [pa, pb, pe] {
+            let single: Vec<TaskId> = store
+                .autonomy_open_tasks(p, now, limit)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            let batched: Vec<TaskId> = many
+                .iter()
+                .filter(|(asked, _)| *asked == p)
+                .map(|(_, t)| t.id)
+                .collect();
+            assert_eq!(batched, single, "project {p}, limit {limit}");
+        }
+    }
+});
