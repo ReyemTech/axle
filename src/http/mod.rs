@@ -499,9 +499,10 @@ impl AppState {
                                     )
                                 });
                                 let term = term.clone();
+                                let bus = state.bus.clone();
                                 async move {
                                     if let Some(service) = refresh {
-                                        service.run_refresh(term).await;
+                                        service.run_refresh(term, bus).await;
                                     }
                                 }
                             },

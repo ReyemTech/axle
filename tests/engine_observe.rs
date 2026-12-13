@@ -302,6 +302,62 @@ async fn queued(store: &Arc<dyn Store>, path: &str) -> axle::store::EngineWork {
         .expect("work row")
 }
 
+/// One complete listing of installation `7`: `repos` (`owner/name`, repository id).
+async fn app_lists(store: &Arc<dyn Store>, repos: &[(&str, i64)], at: time::OffsetDateTime) {
+    let seen: Vec<axle::store::ForgeRepoSeen> = repos
+        .iter()
+        .map(|(full, id)| axle::store::ForgeRepoSeen {
+            key: format!("github.com/{full}"),
+            display_name: (*full).to_string(),
+            repo_id: *id,
+            full_name: (*full).to_string(),
+            archived: false,
+        })
+        .collect();
+    store
+        .sync_forge_repos(axle::store::ForgeRepoSync {
+            forge: "github",
+            host: "github.com",
+            account_external_id: "7",
+            repos: &seen,
+            complete: true,
+            run_started: at,
+            now: at,
+        })
+        .await
+        .unwrap();
+}
+
+// A repository no installation can see any more costs the engine nothing; one still listed,
+// and one no installation ever listed (an agent's checkout), are read as before.
+store_matrix!(reconcile_skips_repos_no_installation_sees, |store: Arc<
+    dyn Store,
+>| async move {
+    project(&store, "acme/web", true, true).await;
+    project(&store, "acme/api", true, true).await;
+    project(&store, "acme/cli", true, true).await;
+    app_lists(&store, &[("acme/web", 1), ("acme/api", 2)], T0).await;
+    app_lists(&store, &[("acme/web", 1)], T0 + Duration::minutes(1)).await;
+    let paths: Vec<String> = axle::delivery::engine::queue::qualifying_repos(&*store, "github.com")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(paths, vec!["acme/cli".to_string(), "acme/web".to_string()]);
+    // Listed again: read again.
+    app_lists(
+        &store,
+        &[("acme/web", 1), ("acme/api", 2)],
+        T0 + Duration::minutes(2),
+    )
+    .await;
+    assert_eq!(
+        enqueue_reconcile(&*store, "github.com", T0).await.unwrap(),
+        3
+    );
+});
+
 store_matrix!(reconcile_enqueues_qualifying_repos, |store: Arc<
     dyn Store,
 >| async move {

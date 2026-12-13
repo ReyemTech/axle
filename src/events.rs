@@ -167,6 +167,11 @@ pub enum Event {
         session: SessionId,
         ended_at: time::OffsetDateTime,
     },
+    /// Projects were imported from a GitHub App listing, hidden or shown, or stopped (or
+    /// started again) being visible to an installation. UI only: the pickers and project
+    /// lists re-read; never sent to agent sessions. `changed` counts the projects touched
+    /// (at least 1); the field name is unique so the untagged payload maps back here.
+    ProjectsChanged { changed: u64 },
     /// Synthetic reconnect signal; this event is never persisted to the outbox.
     Lagged { dropped: u64 },
 }
@@ -253,6 +258,7 @@ impl Event {
             Event::EngineNudge { .. } => "EngineNudge",
             Event::EngineCandidates { .. } => "EngineCandidates",
             Event::WakeSettled { .. } => "WakeSettled",
+            Event::ProjectsChanged { .. } => "ProjectsChanged",
             Event::Lagged { .. } => "Lagged",
         }
     }
@@ -290,6 +296,7 @@ impl Event {
             | Event::EngineNudge { .. }
             | Event::EngineCandidates { .. }
             | Event::WakeSettled { .. }
+            | Event::ProjectsChanged { .. }
             | Event::Lagged { .. } => None,
         }
     }
@@ -743,6 +750,7 @@ mod tests {
                 session,
                 ended_at: time::macros::datetime!(2026-12-10 12:00 UTC),
             },
+            Event::ProjectsChanged { changed: 3 },
         ];
 
         for event in events {

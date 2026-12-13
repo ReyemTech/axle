@@ -240,7 +240,7 @@ impl TopBar<'_> {
     }
 
     /// The current scope, five recent quick switches and the full project selector.
-    fn project_scope(&self) -> ProjectScope {
+    pub(crate) fn project_scope(&self) -> ProjectScope {
         let projects: &[ScopeProject] = self.shell.pulse.as_ref().map_or(&[], |p| &p.projects);
         let quick = self
             .shell
@@ -253,8 +253,10 @@ impl TopBar<'_> {
                 name: p.name.clone(),
             })
             .collect();
+        // Hidden and no-longer-visible projects stay out, unless one is the current scope.
         let all = projects
             .iter()
+            .filter(|p| p.listed || self.shell.scope == Some(p.id))
             .map(|p| (p.id, Some(p.key.clone()), p.name.clone()));
         ProjectScope::new(
             self.shell.csrf.as_deref().unwrap_or_default(),

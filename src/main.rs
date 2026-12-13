@@ -1166,7 +1166,8 @@ async fn start_github_credentials(state: &AppState) {
         state.store.clone(),
         state.clock.clone(),
         service.resolver().clone(),
-    );
+    )
+    .with_events(state.bus.clone());
     tokio::spawn(async move {
         if let Err(e) = projects.reconcile_all().await {
             eprintln!(

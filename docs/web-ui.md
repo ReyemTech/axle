@@ -27,7 +27,10 @@ Every page, Engine and Metrics included, shares one bar. From left to right:
 
 - **Project scope**: **All** and the five projects with the newest task, message or linked-PR
   snapshot activity are one-click switches; the full selector reaches every project. The
-  current project stays visible even when it is outside the recent five. Choosing a scope
+  current project stays visible even when it is outside the recent five. Hidden projects and
+  repositories no GitHub App installation can see any more are left out of the switches,
+  the selector, the palette and the other project pickers, unless one is the current
+  choice. Choosing a scope
   remembers it for this browser (a cookie, changed only by a signed POST), and
   [Home](#home), Needs you (that project's cards and those about no project), the Board,
   [Activity](#activity) and Usage show that project from then on. A page whose address names

@@ -401,7 +401,8 @@ fn reconcile_repos(t: &AppState, installation: Option<String>) {
         t.store.clone(),
         t.clock.clone(),
         resolver,
-    );
+    )
+    .with_events(t.bus.clone());
     tokio::spawn(async move {
         match tokio::time::timeout(
             REPO_SYNC_TIMEOUT,

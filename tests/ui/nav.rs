@@ -756,3 +756,181 @@ async fn the_keyboard_help_lists_the_go_to_shortcuts() {
     let boosted = app.send(req).await;
     assert!(select_texts(&boosted, "#keys-help").is_empty());
 }
+
+/// One complete listing of installation `7` on github.com: `repos` (`acme/<name>`, id).
+async fn app_lists(app: &App, repos: &[(&str, i64)]) {
+    let seen: Vec<axle::store::ForgeRepoSeen> = repos
+        .iter()
+        .map(|(name, id)| axle::store::ForgeRepoSeen {
+            key: format!("github.com/acme/{name}"),
+            display_name: (*name).to_string(),
+            repo_id: *id,
+            full_name: format!("acme/{name}"),
+            archived: false,
+        })
+        .collect();
+    let now = axle::clock::Clock::now(&*app.clock);
+    app.state
+        .store
+        .sync_forge_repos(axle::store::ForgeRepoSync {
+            forge: "github",
+            host: "github.com",
+            account_external_id: "7",
+            repos: &seen,
+            complete: true,
+            run_started: now,
+            now,
+        })
+        .await
+        .unwrap();
+    app.clock.advance(Duration::minutes(1));
+}
+
+#[tokio::test]
+async fn pickers_leave_out_hidden_and_no_longer_visible_projects() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let b = app.agent(WEB_APP, "mac", "claude-code").await;
+    app.task(&a, "Infra task", None).await;
+    app.task(&b, "Web task", None).await;
+    let web = b.agent.project_id.unwrap();
+    // `acme/listed` stays visible; `acme/gone` stops being listed.
+    app_lists(&app, &[("listed", 1), ("gone", 2)]).await;
+    app_lists(&app, &[("listed", 1)]).await;
+    app.state
+        .store
+        .set_project_hidden(web, true, axle::clock::Clock::now(&*app.clock))
+        .await
+        .unwrap();
+    let cookie = app.login().await;
+
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let scope = select_texts(&page, "#scope-picker option");
+    assert!(
+        scope.iter().any(|o| o.contains("platform-infra")),
+        "{scope:?}"
+    );
+    assert!(scope.iter().any(|o| o == "listed"), "{scope:?}");
+    assert!(!scope.iter().any(|o| o.contains("web-app")), "{scope:?}");
+    assert!(!scope.iter().any(|o| o == "gone"), "{scope:?}");
+    let quick = select_texts(&page, ".scope-switches button");
+    assert!(!quick.iter().any(|o| o.contains("web-app")), "{quick:?}");
+    // The board's new-task picker too.
+    let lead = select_texts(&page, "#new-project option");
+    assert!(
+        !lead.iter().any(|o| o.contains("web-app") || o == "gone"),
+        "{lead:?}"
+    );
+
+    let palette = app.get("/ui/search/results?q=", Some(&cookie)).await;
+    let projects = select_texts(&palette, "#palette-projects ~ ul button").join(" | ");
+    assert!(projects.contains("platform-infra"), "{projects}");
+    assert!(
+        !projects.contains("web-app") && !projects.contains("acme/gone"),
+        "{projects}"
+    );
+
+    // A hidden project that is the current scope still shows, selected.
+    let csrf = csrf_for(&app, &cookie).await;
+    let (_, cookies) = post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &web.to_string())]),
+        "http://localhost/ui/board",
+    )
+    .await;
+    let scoped = format!("{cookie}; {}", scope_pair(&cookies));
+    let page = app.get("/ui/board", Some(&scoped)).await;
+    let doc = page.html();
+    let selected: Vec<_> = doc
+        .select(&Selector::parse("#scope-picker option[selected]").unwrap())
+        .map(|o| o.value().attr("value").unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(selected, [web.to_string()]);
+}
+
+#[tokio::test]
+async fn projects_changed_refreshes_the_scope_controls_keeping_the_scope() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let b = app.agent(WEB_APP, "mac", "claude-code").await;
+    app.task(&a, "Infra task", None).await;
+    app.task(&b, "Web task", None).await;
+    let infra = a.agent.project_id.unwrap();
+    let web = b.agent.project_id.unwrap();
+    app_lists(&app, &[("listed", 1)]).await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let (_, cookies) = post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &infra.to_string())]),
+        "http://localhost/ui/board",
+    )
+    .await;
+    let scoped = format!("{cookie}; {}", scope_pair(&cookies));
+
+    // The bar's controls re-fetch themselves on the live stream's `scope` event.
+    let page = app.get("/ui/board", Some(&scoped)).await;
+    assert_eq!(
+        page.attrs("[data-component=project-scope]", "hx-get"),
+        ["/ui/scope/controls"]
+    );
+    assert_eq!(
+        page.attrs("[data-component=project-scope]", "hx-trigger"),
+        ["sse:scope delay:300ms"]
+    );
+
+    // Hiding one project and losing another publish `ProjectsChanged`: `scope` arrives.
+    let mut stream = open_live(&app, &scoped).await;
+    axle::service::forge_projects::set_project_hidden(
+        &*app.state.store,
+        &app.state.bus,
+        web,
+        true,
+        axle::clock::Clock::now(&*app.clock),
+    )
+    .await
+    .unwrap();
+    assert!(
+        wait_for_event(&mut stream, "scope", std::time::Duration::from_secs(2))
+            .await
+            .is_some(),
+        "the scope controls are told to re-fetch"
+    );
+    app_lists(&app, &[]).await;
+
+    // What they fetch: the viewer's controls without the hidden or gone project, the
+    // remembered scope still selected, and a CSRF token on every form.
+    let controls = app.get("/ui/scope/controls", Some(&scoped)).await;
+    assert_eq!(controls.status, StatusCode::OK, "{}", controls.body);
+    let options = select_texts(&controls, "#scope-picker option");
+    assert!(
+        options.iter().any(|o| o.contains("platform-infra")),
+        "{options:?}"
+    );
+    assert!(
+        !options.iter().any(|o| o.contains("web-app")),
+        "{options:?}"
+    );
+    assert!(!options.iter().any(|o| o == "listed"), "{options:?}");
+    let quick = select_texts(&controls, ".scope-switches button");
+    assert!(!quick.iter().any(|o| o.contains("web-app")), "{quick:?}");
+    assert_eq!(
+        controls.attrs("#scope-picker option[selected]", "value"),
+        [infra.to_string()]
+    );
+    assert!(
+        !controls.body.contains("topbar"),
+        "the controls alone, not the bar"
+    );
+    assert_eq!(
+        select_texts(&controls, "form[action='/ui/scope']").len(),
+        controls
+            .attrs("form[action='/ui/scope'] input[name=csrf]", "value")
+            .len()
+    );
+}

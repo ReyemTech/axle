@@ -309,6 +309,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/projects/{id}/hook/delete", post(signals::delete_hook))
         .route("/ui/settings/wake-pause", post(actions::set_wake_paused))
         .route("/ui/scope", post(nav::set_scope))
+        .route("/ui/scope/controls", get(nav::scope_controls))
         .route("/ui/search", get(nav::search_page))
         .route("/ui/search/results", get(nav::search_results))
         .route("/ui/options/{kind}", get(options::options))

@@ -274,17 +274,25 @@ are listed under [Settings](web-ui.md#settings). An unknown project is refused.
 
 ### `project_list`
 
-Projects with display names, live agent counts and open task counts, ordered by key.
+Projects with display names, source, live agent counts and open task counts, ordered by
+key. Projects the human hid, and repositories no GitHub App installation can see any more
+(every installation that listed them stopped), are left out unless `include_hidden` is true.
 
 | Parameter | Type | Notes |
 |---|---|---|
 | `limit` | integer | Page size. |
 | `after` | string | A project key: the previous page's `next`. |
+| `include_hidden` | boolean | Also list hidden and no-longer-visible projects. Default `false`. |
+
+Each project carries `source`: `github_app` (an App installation listed its repository;
+`source_account` names the installation's account), `local` (a folder without a git remote)
+or `agent_checkout` (made when an agent first connected from a checkout). With
+`include_hidden`, each also carries `hidden` and `no_longer_visible`.
 
 ```json
 {
   "projects": [
-    { "key": "github.com/acme/web-app", "display_name": "acme/web-app", "live_agents": 2, "open_tasks": 1 }
+    { "key": "github.com/acme/web-app", "display_name": "acme/web-app", "source": "github_app", "source_account": "acme", "live_agents": 2, "open_tasks": 1 }
   ],
   "next": null
 }
@@ -547,6 +555,10 @@ request you repeat within 10 minutes returns the existing one; if that one is no
 pending (declined, so `cancelled`, or done) `request_state` is left out and `status` tells
 where it stands; the repeat does not change its priority. Until approved a request cannot be
 claimed.
+
+A request to a hidden project, or to a repository no GitHub App installation can see any
+more, is still filed; the reply then carries a `project_note` saying so, since
+[`project_list`](#project_list) leaves such projects out.
 
 Errors:
 
