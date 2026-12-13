@@ -361,7 +361,9 @@ pub fn routes(state: AppState) -> Router<AppState> {
         ));
     Router::new()
         .route("/ui/login", get(login_page).post(login))
-        .route("/ui/static/{file}", get(assets::asset))
+        .route("/ui/static/{*file}", get(assets::asset))
+        .route("/ui/manifest.webmanifest", get(assets::manifest))
+        .route("/favicon.ico", get(assets::favicon))
         .merge(signed_in)
         .route_layer(middleware::from_fn_with_state(state, allowed_host))
         .route_layer(middleware::from_fn(security_headers))
@@ -388,15 +390,25 @@ async fn allowed_host(State(state): State<AppState>, req: Request, next: Next) -
 }
 
 /// No framing, no inline script or style, and nothing loaded from other origins.
+const PAGE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
+                        img-src 'self' data:; connect-src 'self'; base-uri 'none'; \
+                        form-action 'self'; frame-ancestors 'none'";
+
+/// An SVG image's own policy: it loads and runs nothing, but may style itself with the
+/// `<style>` element it carries (the official Reyem Tech logo does, and a browser that
+/// applies an image's CSP would otherwise draw it unstyled).
+const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'";
+
 async fn security_headers(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
+    let svg = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"image/svg+xml"));
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
-             connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-        ),
+        HeaderValue::from_static(if svg { SVG_CSP } else { PAGE_CSP }),
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(

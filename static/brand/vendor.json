@@ -1,0 +1,50 @@
+{
+  "source": "https://github.com/HivePipe/branding",
+  "commit": "7a8c39e",
+  "files": {
+    "axle-icon-color.svg": {
+      "from": "derivatives/axle/axle-icon-color.svg",
+      "sha256": "bd6ef6dffe4251b029a722b4ffb482491826a97b97b2e0afb47a0813a763ed53"
+    },
+    "axle-icon-reversed.svg": {
+      "from": "derivatives/axle/axle-icon-reversed.svg",
+      "sha256": "b4c048a498b64ca4e7863b6897aa8f71f4bf05022aad942943d7c14e58ab9113"
+    },
+    "favicon.svg": {
+      "from": "assets/app-icons/favicons/favicon.svg",
+      "sha256": "0c00bb61185685b134545393da8b1c0b6eefbe52906e8177004f55ebada98a18"
+    },
+    "favicon.ico": {
+      "from": "assets/app-icons/favicons/favicon.ico",
+      "sha256": "f0064cd8ab06e52fdb5f3c6b5c0f1e475806a06229e8519018beb416d8dff27f"
+    },
+    "favicon-32.png": {
+      "from": "assets/app-icons/favicons/favicon-32.png",
+      "sha256": "a53afd9bef706698ee1d24007f022a910fd305d5a36f6be2eb6f465edc88dc07"
+    },
+    "apple-touch-icon.png": {
+      "from": "assets/app-icons/apple/apple-touch-icon.png",
+      "sha256": "b4f2c6257b9c92364c60c93a4785af43ac5aae46d5b4c2e35380e353275b55af"
+    },
+    "pwa-192.png": {
+      "from": "assets/app-icons/pwa/hivepipe-pwa-192.png",
+      "sha256": "74524f5af0dcd0a22be3b906c1b9cc4150de88f7ed20410e0aff0280dfa2ecb1"
+    },
+    "pwa-512.png": {
+      "from": "assets/app-icons/pwa/hivepipe-pwa-512.png",
+      "sha256": "3b2f2a2b3ee365741089d49918b32de9ddec336a763fc253d55fc6f8249711fe"
+    },
+    "pwa-maskable-512.png": {
+      "from": "assets/app-icons/pwa/hivepipe-pwa-maskable-512.png",
+      "sha256": "b94144c50c4b34d8b810700810ef91579b8d686ad89b021686b88684a63a007e"
+    },
+    "reyem-tech-official-light.svg": {
+      "from": "assets/source/reference/reyem-tech-official-light.svg",
+      "sha256": "79e51007f1a61e3141707e34fe8da0f65d2acf4c81511734309459f0e622b0c1"
+    },
+    "reyem-tech-official-dark.svg": {
+      "from": "assets/source/reference/reyem-tech-official-dark.svg",
+      "sha256": "75ac807fbe537df9ba404498502c83cc822222d0a2605e53a04191006bd32a1c"
+    }
+  }
+}

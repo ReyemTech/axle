@@ -15,6 +15,11 @@
 {% if let Some(token) = shell.csrf %}<meta name="csrf-token" content="{{ token }}">{% endif %}
 {% endif %}<title>{% block title %}axle{% endblock %} · axle</title>
 {% if !shell.partial %}<link rel="stylesheet" href="{{ crate::ui::assets::url("app.css") }}">
+<link rel="icon" href="{{ crate::ui::assets::url("brand/favicon.svg") }}" type="image/svg+xml">
+<link rel="icon" href="{{ crate::ui::assets::url("brand/favicon-32.png") }}" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="{{ crate::ui::assets::url("brand/apple-touch-icon.png") }}" sizes="180x180">
+<link rel="manifest" href="/ui/manifest.webmanifest">
+<meta name="theme-color" content="#10243B">
 <script src="{{ crate::ui::assets::url("htmx.min.js") }}" defer></script>
 <script src="{{ crate::ui::assets::url("htmx-ext-sse.js") }}" defer></script>
 <script src="{{ crate::ui::assets::url("htmx-ext-preload.js") }}" defer></script>

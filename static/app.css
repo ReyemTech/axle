@@ -38,6 +38,9 @@
   --bar-field: #2b2f33;
   --bar-rule: #42474c;
   --selection: #c8d6f2;
+  /* Brand (static/brand/NOTICE.md): Signal Orange, and the logo route in HivePipe Navy. */
+  --brand-orange: #F66A3D;
+  --logo-ink: #10243B;
   /* Usage heatmap: an ink ramp on paper (it measures, it does not signal). 0 = no usage. */
   --heat-0: #e2dfd6;
   --heat-1: #bdb9ae;
@@ -88,6 +91,8 @@
     --bar-field: #1c1f22;
     --bar-rule: #33373c;
     --selection: #2f4a7a;
+    --brand-orange: #F66A3D;
+    --logo-ink: #ffffff;
     --heat-0: #353a3f;
     --heat-1: #5a6066;
     --heat-2: #868a8e;
@@ -131,6 +136,8 @@
   --bar-field: #1c1f22;
   --bar-rule: #33373c;
   --selection: #2f4a7a;
+  --brand-orange: #F66A3D;
+  --logo-ink: #ffffff;
   --heat-0: #353a3f;
   --heat-1: #5a6066;
   --heat-2: #868a8e;
@@ -307,21 +314,13 @@ kbd {
   text-decoration: none;
   letter-spacing: .01em;
 }
-.brand-mark {
-  position: relative;
-  width: 22px;
-  height: 2px;
-  background: currentColor;
-}
-.brand-mark::after {
-  content: "";
-  position: absolute;
-  left: 7px;
-  top: -3px;
-  width: 8px;
-  height: 8px;
-  background: var(--sig-red);
-}
+/* The logo symbol (ui::logo): inline SVG whose route and accent take the brand tokens. The
+   512 viewBox keeps the brand file's own clear space around the symbol. */
+.logo { display: block; flex: none; width: 28px; height: 28px; margin: 0 -2px; }
+.logo-route { fill: var(--logo-ink); }
+.logo-accent { fill: var(--brand-orange); }
+/* Reversed: the brand's white route, for a dark field (the top bar) in either theme. */
+.logo[data-variant="reversed"] { --logo-ink: #ffffff; }
 .tabs { display: flex; flex-wrap: wrap; align-self: stretch; }
 .tabs a {
   display: flex;
@@ -594,8 +593,20 @@ body.bare { display: grid; min-height: 100vh; align-content: center; }
 .login { display: grid; gap: 20px; padding: 24px 0; }
 .login .stack button { justify-self: stretch; justify-content: center; height: 34px; }
 .brand-lg { font-size: 22px; gap: 10px; }
-.brand-lg .brand-mark { width: 30px; }
-.brand-lg .brand-mark::after { left: 11px; }
+.brand-lg .logo { width: 44px; height: 44px; margin: 0 -3px; }
+/* "A [Reyem Tech logo] product": clear space around the logo equal to its R mark's height. */
+.endorsement { display: flex; flex-wrap: wrap; align-items: center; gap: 0 24px; margin: 12px 0 0; color: var(--muted); font-size: 12.5px; }
+.endorsement-logo { display: block; padding: 12px 0; }
+.endorsement-logo img { width: 144px; height: auto; }
+/* One of the two files shows: light by default, dark under the dark tokens. */
+.endorsement-light { display: block; }
+.endorsement-dark { display: none; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .endorsement-light { display: none; }
+  :root:not([data-theme="light"]) .endorsement-dark { display: block; }
+}
+:root[data-theme="dark"] .endorsement-light { display: none; }
+:root[data-theme="dark"] .endorsement-dark { display: block; }
 
 /* ---------------------------------------------------------------- home */
 /* Needs you and Stuck side by side on a wide screen, stacked below 1100px. */
@@ -1724,6 +1735,7 @@ a.chip:hover { text-decoration: underline; }
 .gallery-group { margin-bottom: 24px; }
 .gallery-row { display: flex; flex-wrap: wrap; gap: 6px 16px; }
 .gallery-narrow { max-width: 480px; margin-bottom: 12px; }
+.gallery-logo-bar { padding: 8px 16px; background: var(--bar); color: var(--bar-text); border-radius: var(--radius); }
 .settings-section > .section-title .count { color: var(--muted); }
 /* The ⌘K palette: a Dialog with a search field and grouped results. */
 .palette { width: min(560px, calc(100vw - 32px)); max-width: none; margin-top: 10vh; padding: 12px; }

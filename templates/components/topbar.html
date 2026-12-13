@@ -6,7 +6,7 @@
 {% import "components/pulse.html" as pulse %}
 {% import "components/ui.html" as ui %}
 <header class="topbar" data-component="topbar">
-  <a class="brand" href="/ui/"><span class="brand-mark" aria-hidden="true"></span>axle</a>
+  <a class="brand" href="/ui/">{% call ui::logo("reversed") %}{% endcall %}axle</a>
   {% if let Some(token) = shell.csrf %}{% if let Some(p) = shell.pulse %}
   {{ self.project_scope() }}
   {% endif %}{% endif %}

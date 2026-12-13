@@ -35,6 +35,7 @@ you open shows it. No action is ever performed without the current session's tok
 
 Every page, Engine and Metrics included, shares one bar. From left to right:
 
+- The **axle** logo, which goes back to [Home](#home).
 - **Project scope**: one searchable project picker that switches the scope as soon as you
   choose. Before you type it shows **Recent**: **All projects**, the five projects with the
   newest task, message or linked-PR snapshot activity, and the current project when it is
@@ -66,6 +67,22 @@ Every page, Engine and Metrics included, shares one bar. From left to right:
   agent is woken and work that would have been routed waits in the queue (each attempt is
   logged as skipped, "wake-ups paused"); resuming places the queued work. Each change leaves a
   system note in your inbox.
+
+### Brand, favicon and installing the UI
+
+The logo is the Axle symbol beside the wordmark **axle**. The symbol adapts the HivePipe
+mark and follows the theme: a navy route on light, a white one on dark, with an orange
+accent. On the dark top bar it is always white and orange. The login and error pages add
+"A Reyem Tech product" with the official Reyem Tech logo. These marks are HivePipe and Reyem
+Tech property, used with permission, and not covered by Axle's licence (see
+`static/brand/NOTICE.md`; a fork must replace them).
+
+Browsers show the symbol as the tab's icon (`/favicon.ico`, plus SVG and PNG icons linked
+from every page). The UI is also an installable web app: its manifest at
+`/ui/manifest.webmanifest` names it **axle**, opens `/ui/` and gives the app icons, so a
+Chromium browser's **Install** (or Safari's **Add to Dock** / **Add to Home Screen**) opens
+it in its own window. The manifest and icons load without signing in, as browsers fetch them
+without cookies.
 
 ### Search or jump
 
@@ -376,7 +393,7 @@ moving a task under a parent needs JavaScript.
 ## Component gallery
 
 With `AXL_UI_GALLERY=1` ([configuration](configuration.md)) the server also serves
-`/ui/components`: every UI component (project pill, state marks, chips, project picker,
+`/ui/components`: every UI component (logo and endorsement, project pill, state marks, chips, project picker,
 table, list, card, confirm dialog, form rows, settings section, empty, loading and error
 lines, flashes and toasts, composer, adopt notice) in each of its states, for reviewing a UI
 change in both themes. It is off by default.

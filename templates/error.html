@@ -3,8 +3,9 @@
 {% block title %}Error{% endblock %}
 {% block bare %}
   <section class="login">
-    <p class="brand brand-lg"><span class="brand-mark" aria-hidden="true"></span>axle</p>
+    <p class="brand brand-lg">{% call ui::logo("color") %}{% endcall %}axle</p>
     {% call ui::error_line(message) %}{% endcall %}
     <p><a href="/ui/">Back to the overview</a></p>
+    {% call ui::endorsement() %}{% endcall %}
   </section>
 {% endblock %}

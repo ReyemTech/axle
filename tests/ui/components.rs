@@ -111,8 +111,8 @@ async fn the_gallery_renders_every_component_and_keeps_the_rules() {
     let page = gallery(&app).await;
     let doc = page.html();
     for group in [
-        "pill", "state", "chip", "adopt", "picker", "scope", "table", "list", "card", "dialog",
-        "form", "settings", "states", "flash", "composer",
+        "logo", "pill", "state", "chip", "adopt", "picker", "scope", "table", "list", "card",
+        "dialog", "form", "settings", "states", "flash", "composer",
     ] {
         assert!(
             doc.select(&sel(&format!("[data-gallery={group}]")))

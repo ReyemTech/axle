@@ -110,6 +110,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check vendored web UI scripts
         run: scripts/vendor-static.sh --check
+      - name: Check vendored brand assets
+        run: scripts/vendor-brand.sh --check
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
