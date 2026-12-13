@@ -59,11 +59,15 @@ pub(super) async fn metrics_page(
         .flake_rate
         .map(|rate| format!("{:.1}%", rate * 100.0));
 
+    let shell = Shell::load(&state, &session, Nav::Metrics).await?;
+    let recent = super::views::recent_projects(&state, &shell, projects.iter()).await?;
     let project_picker = projects
         .iter()
         .filter(|p| p.listed() || report.project_id == Some(p.id))
         .fold(
-            ProjectPicker::new("metrics-project", "project", "Project").with_all("All projects"),
+            ProjectPicker::new("metrics-project", "project", "Project")
+                .with_all("All projects")
+                .recent(recent),
             |picker, p| {
                 picker.option(
                     p.id,
@@ -74,7 +78,7 @@ pub(super) async fn metrics_page(
             },
         );
     html(&MetricsPage {
-        shell: Shell::load(&state, &session, Nav::Metrics).await?,
+        shell,
         report,
         projects,
         project_picker,

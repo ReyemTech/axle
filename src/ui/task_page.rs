@@ -1401,11 +1401,14 @@ pub(super) async fn render_task_page_with(
     // refused link, the task that was chosen).
     let link_targets = super::options::task_choices(state, &labels, &link_form.task).await?;
     let parent_targets = super::options::task_choices(state, &labels, "").await?;
+    let shell = Shell::load(state, &session, Nav::Board).await?;
+    // The project pickers' Recent group: the top bar's ranking.
+    let recent = super::views::recent_projects(state, &shell, labels.projects.values()).await?;
     html(&TaskPage {
         engine,
         delivery: delivery_panel(state, &task, now, error, notice_of(&q)).await?,
         refresh,
-        shell: Shell::load(state, &session, Nav::Board).await?,
+        shell,
         composer: Composer::new(
             "task-post-body",
             format!("/ui/tasks/{}/post", task.id),
@@ -1448,11 +1451,15 @@ pub(super) async fn render_task_page_with(
         delegations,
         evidence,
         child_picker: picker_over(
-            ProjectPicker::new("child-project", "project", "Project"),
+            ProjectPicker::new("child-project", "project", "Project")
+                .restricted()
+                .recent(recent.clone()),
             &child_projects,
         ),
         add_project_picker: picker_over(
-            ProjectPicker::new("add-project", "project", "Add a project"),
+            ProjectPicker::new("add-project", "project", "Add a project")
+                .restricted()
+                .recent(recent),
             &addable,
         ),
         link_targets,

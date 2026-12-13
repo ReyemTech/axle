@@ -225,17 +225,25 @@ async fn scope_navigation_shows_five_recent_projects_all_and_an_out_of_rank_curr
     .await;
     let scoped_cookie = format!("{cookie}; {}", scope_pair(&cookies));
     let page = app.get("/ui/board", Some(&scoped_cookie)).await;
+    // Before typing the picker shows Recent: All, the five most active projects, and the
+    // current project outside them.
     assert_eq!(
-        select_texts(&page, ".scope-switches button"),
+        select_texts(&page, "#scope-picker option[data-initial]"),
         [
-            "All",
-            "acme/f-newest",
-            "acme/e-newer",
-            "acme/d-new",
-            "acme/b-tie",
-            "acme/c-tie",
-            "acme/a-old",
+            "All projects",
+            "acme › f-newest",
+            "acme › e-newer",
+            "acme › d-new",
+            "acme › b-tie",
+            "acme › c-tie",
+            "acme › a-old",
         ]
+    );
+    assert!(
+        page.html()
+            .select(&Selector::parse(".scope-switches").unwrap())
+            .next()
+            .is_none()
     );
     let doc = page.html();
     let selected = doc
@@ -248,16 +256,9 @@ async fn scope_navigation_shows_five_recent_projects_all_and_an_out_of_rank_curr
         .to_string();
     assert_eq!(selected, old_id.to_string());
     assert_eq!(
-        select_texts(&page, "#scope-picker option"),
-        [
-            "All projects",
-            "acme/a-old",
-            "acme/b-tie",
-            "acme/c-tie",
-            "acme/d-new",
-            "acme/e-newer",
-            "acme/f-newest",
-        ]
+        select_texts(&page, "#scope-picker option").len(),
+        7,
+        "every project once"
     );
 }
 
@@ -308,16 +309,8 @@ async fn changing_the_scope_needs_the_csrf_token_and_a_real_project() {
         )
         .await;
     assert_eq!(page.status, StatusCode::NOT_FOUND);
-    // Both the one-click All switch and the full picker carry their own token.
+    // The one scope picker's form carries its token.
     let board = app.get("/ui/board", Some(&cookie)).await;
-    assert_eq!(
-        select_texts(
-            &board,
-            ".scope-switches form[action='/ui/scope'] input[name=csrf]"
-        )
-        .len(),
-        1
-    );
     assert_eq!(
         select_texts(&board, ".scope-full[action='/ui/scope'] input[name=csrf]").len(),
         1
@@ -811,15 +804,17 @@ async fn pickers_leave_out_hidden_and_no_longer_visible_projects() {
         scope.iter().any(|o| o.contains("platform-infra")),
         "{scope:?}"
     );
-    assert!(scope.iter().any(|o| o == "listed"), "{scope:?}");
+    assert!(scope.iter().any(|o| o == "acme › listed"), "{scope:?}");
     assert!(!scope.iter().any(|o| o.contains("web-app")), "{scope:?}");
-    assert!(!scope.iter().any(|o| o == "gone"), "{scope:?}");
-    let quick = select_texts(&page, ".scope-switches button");
+    assert!(!scope.iter().any(|o| o.ends_with("gone")), "{scope:?}");
+    let quick = select_texts(&page, "#scope-picker option[data-initial]");
     assert!(!quick.iter().any(|o| o.contains("web-app")), "{quick:?}");
     // The board's new-task picker too.
     let lead = select_texts(&page, "#new-project option");
     assert!(
-        !lead.iter().any(|o| o.contains("web-app") || o == "gone"),
+        !lead
+            .iter()
+            .any(|o| o.contains("web-app") || o.ends_with("gone")),
         "{lead:?}"
     );
 

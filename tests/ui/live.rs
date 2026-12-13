@@ -62,7 +62,7 @@ async fn home_projects_and_agent_rows() {
         .find(|c| c.contains("claude-code") && c.contains("mac"))
         .unwrap();
     assert!(mac_card.contains("Busy with this"), "{mac_card}");
-    assert!(mac_card.contains("acme/platform-infra"), "{mac_card}");
+    assert!(mac_card.contains("acme › platform-infra"), "{mac_card}");
 
     // The panel fragment is what live updates fetch.
     let panel = app.get("/ui/home/panel", Some(&cookie)).await;

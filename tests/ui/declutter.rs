@@ -274,7 +274,7 @@ async fn compact_cards_drop_the_detail_and_keep_the_signals() {
     );
     assert_eq!(
         select_texts(&page, &format!("{card} .project")),
-        ["acme/platform-infra"]
+        ["acme › platform-infra"]
     );
     assert_eq!(
         select_texts(&page, &format!("{card} .owner")),

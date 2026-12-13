@@ -123,17 +123,16 @@ async fn the_gallery_renders_every_component_and_keeps_the_rules() {
     }
     assert_glyphs_have_words(&doc, "gallery");
     assert_controls_labelled(&doc, "gallery");
+    // The scope is one searchable picker: its Recent group (All, the recent project, the
+    // current one) is what an empty field shows; no side-by-side project buttons.
     assert_eq!(
-        select_texts(&page, "#gallery-scope .scope-switches button"),
-        ["All", "web-app", "billing-api"]
-    );
-    assert_eq!(
-        page.attrs(
-            "#gallery-scope .scope-switches button[aria-pressed=true]",
-            "data-current"
+        select_texts(
+            &page,
+            "#gallery-scope select[data-picker] option[data-initial]"
         ),
-        [""]
+        ["All projects", "acme › web-app", "acme › billing-api"]
     );
+    assert!(select_texts(&page, "#gallery-scope button[name=project]").is_empty());
     assert_post_forms_have_csrf(&doc, "gallery");
     // The page is a shell page like any other: one top bar, its counts, one h1.
     assert_eq!(doc.select(&sel("header.topbar")).count(), 1);
@@ -151,7 +150,14 @@ async fn pill_state_chip_and_flash_macros_render_their_words() {
         .unwrap();
     assert_eq!(pill.value().attr("data-line"), Some("1"));
     assert_eq!(pill.value().attr("title"), Some("github.com/acme/web-app"));
-    assert_eq!(pill.text().collect::<String>(), "web-app");
+    assert_eq!(pill.text().collect::<String>(), "acme › web-app");
+    // The org is its own, dimmer span.
+    assert_eq!(
+        pill.select(&sel(".project-org"))
+            .map(|o| o.text().collect::<String>())
+            .collect::<Vec<_>>(),
+        ["acme"]
+    );
     // A state mark is the glyph and then its word, never the glyph alone.
     assert!(
         page.body
@@ -220,7 +226,15 @@ fn project_picker_offers_all_as_empty_and_round_trips_the_choice() {
     let all = doc.select(&sel("option")).next().unwrap();
     assert_eq!(all.value().attr("value"), Some(""));
     assert!(all.value().attr("selected").is_none());
-    assert_eq!(texts(&doc, "option[selected]"), ["b"]);
+    assert_eq!(texts(&doc, "option[selected]"), ["acme › b"]);
+    assert!(
+        select.value().attr("data-picker").is_some(),
+        "the searchable picker"
+    );
+    assert_eq!(
+        select.value().attr("data-picker-src"),
+        Some("/ui/options/projects?q=")
+    );
     for o in doc.select(&sel("option:not([value=''])")) {
         assert!(
             o.value().attr("title").is_some(),
@@ -239,7 +253,12 @@ fn project_picker_offers_all_as_empty_and_round_trips_the_choice() {
         .required()
         .option("id-1", None, "a <b>", false);
     let html = hidden.render().unwrap();
-    assert!(html.contains(r#"<label class="visually-hidden" for="q">Lead project</label>"#));
+    assert!(
+        html.contains(
+            r#"<label id="q-label" class="visually-hidden" for="q">Lead project</label>"#
+        ),
+        "{html}"
+    );
     assert!(html.contains(" required"));
     assert!(
         html.contains("a &#60;b&#62;") || html.contains("a &lt;b&gt;"),

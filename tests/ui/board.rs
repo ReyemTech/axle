@@ -534,7 +534,7 @@ async fn display_name_not_key() {
         let page = app.get(&path, Some(&cookie)).await;
         assert_eq!(page.status, StatusCode::OK, "{path}");
         assert!(
-            page.text().contains("acme/platform-infra"),
+            page.text().contains("› platform-infra"),
             "{path}: {}",
             page.body
         );

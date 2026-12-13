@@ -364,23 +364,19 @@ a.pulse-item:hover { color: var(--bar-text); }
 .topbar .aspect[data-aspect="plan-submitted"] { border-color: var(--sig-amber); }
 .pulse-item[href="/ui/needs"].is-alert { color: var(--sig-amber); font-weight: 600; }
 .logout { margin: 0; }
-/* The scope is navigation: one-click recent projects, then the full native selector. */
+/* The scope is navigation: one searchable project picker that switches on choice. */
 .scope-navigation { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .scope-navigation form { margin: 0; }
-.scope-switches { display: flex; flex: 0 1 auto; min-width: 0; max-width: 390px; overflow-x: auto; scrollbar-width: thin; }
-.scope-switches button {
-  height: 28px; padding: 0 8px; border: 1px solid transparent; border-radius: var(--radius);
-  background: transparent; color: var(--bar-muted); font-size: 12px; white-space: nowrap;
-}
-.scope-switches button:hover { background: var(--bar-field); color: var(--bar-text); }
-.scope-switches button[data-current] { border-color: var(--bar-rule); background: var(--bar-field); color: var(--bar-text); font-weight: 600; }
-.scope-switches button:focus-visible { outline-color: var(--focus); }
-.topbar .scope-full { display: flex; align-items: center; gap: 6px; min-width: 90px; margin: 0; }
+.topbar .scope-full { display: flex; align-items: center; gap: 6px; min-width: 120px; width: 220px; margin: 0; }
 .topbar .scope-full .picker {
-  width: 100%; min-width: 90px; max-width: 180px; height: 28px; padding: 0 6px;
+  width: 100%; min-width: 90px; max-width: 220px; height: 28px; padding: 0 6px;
   border: 1px solid var(--bar-rule); border-radius: var(--radius);
   background: var(--bar-field); color: var(--bar-text); font: inherit; font-size: 13px;
 }
+.topbar .scope-full .pick-field { min-height: 28px; border-color: var(--bar-rule); background: var(--bar-field); }
+.topbar .scope-full .pick-field::after { border-color: var(--bar-muted); top: 10px; }
+.topbar .scope-full .pick input.pick-input { height: 22px; color: var(--bar-text); font-size: 13px; }
+.topbar .scope-full .pick-pop { min-width: 260px; color: var(--text); }
 .js .topbar .scope-full .scope-set { display: none; }
 /* More: a native disclosure holding Insights, Admin and Log out. */
 .tabs .more { position: relative; display: flex; align-items: stretch; }
@@ -580,6 +576,8 @@ select[data-picker][data-picker-ready] {
 .pick-opt[aria-disabled="true"] { color: var(--muted); cursor: default; }
 .pick-check { flex: none; width: 12px; font-weight: 700; visibility: hidden; }
 .pick-label { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+/* A project label's org, dimmer than its name (the text stays whole: `org › name`). */
+.pick-org, .project-org { color: var(--muted); font-weight: 400; }
 .pick-mark { flex: none; color: var(--muted); font-size: 12px; visibility: hidden; }
 .pick-opt[aria-selected="true"] { font-weight: 600; }
 .pick-opt[aria-selected="true"] :is(.pick-check, .pick-mark) { visibility: visible; }
@@ -1540,8 +1538,7 @@ a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
   .tabs .more { position: static; }
   .more-menu { top: auto; left: 12px; right: 12px; }
   .topbar .scope-navigation { order: 3; flex: 1 1 100%; min-width: 0; }
-  .topbar .scope-switches { flex: 1 1 0; max-width: none; overflow: visible; flex-wrap: wrap; }
-  .topbar .scope-full { flex: 0 1 135px; }
+  .topbar .scope-full { flex: 1 1 100%; width: auto; }
   .topbar .scope-full .picker { max-width: none; width: 100%; min-width: 0; }
   .pulse { order: 5; margin-left: 0; flex-wrap: wrap; gap: 10px; }
   .topbar .wake { order: 6; margin-bottom: 6px; }

@@ -7,6 +7,14 @@
 // form submits and `hx-trigger="change"` keep working. Without this script the select is a
 // plain, working select.
 //
+// `data-initial` on options: what an empty query shows (a project picker's Recent group);
+// typing matches every option, and the server's results join them. Without any such option
+// an empty query shows them all.
+//
+// A label `org › name` shows its org in a dimmer `pick-org` span; the text is unchanged.
+// Typed text matches word by word (split on spaces, `›` and `/`), each word anywhere in the
+// label or its group, so `acme axle` finds `acme › axle`.
+//
 // `data-picker-src`: a same-origin URL; the typed text is appended (URI-encoded) and the
 // answer is a fragment of `<option>` elements (optionally in `<optgroup>`s, kept), merged
 // with the selected options so a selection is never lost.
@@ -17,6 +25,7 @@
   "use strict";
 
   var READY = "data-picker-ready";
+  var ORG_SEP = " › ";
   var PAGE = 10;
   var DEBOUNCE_MS = 200;
   var uid = 0;
@@ -137,14 +146,28 @@
       var check = el("span", "pick-check", { "aria-hidden": "true" });
       check.textContent = "✓";
       var text = el("span", "pick-label");
-      text.textContent = opt.textContent.trim();
+      var whole = opt.textContent.trim();
+      var cut = whole.indexOf(ORG_SEP);
+      if (cut > 0) {
+        var org = el("span", "pick-org");
+        org.textContent = whole.slice(0, cut);
+        text.appendChild(org);
+        text.appendChild(document.createTextNode(whole.slice(cut)));
+      } else {
+        text.textContent = whole;
+      }
       var word = el("span", "pick-mark", { "aria-hidden": "true" });
       word.textContent = "selected";
       row.appendChild(check);
       row.appendChild(text);
       row.appendChild(word);
       var group = opt.parentNode && opt.parentNode.tagName === "OPTGROUP" ? opt.parentNode.label : "";
-      rows.push({ row: row, opt: opt, text: fold(text.textContent + " " + group) });
+      rows.push({
+        row: row,
+        opt: opt,
+        text: fold(text.textContent + " " + group),
+        initial: opt.hasAttribute("data-initial")
+      });
       return row;
     }
 
@@ -178,9 +201,16 @@
 
     function filter() {
       var q = typed ? fold(query.trim()) : "";
+      var words = q.split(/[\s›\/]+/).filter(function (w) { return w !== ""; });
+      var initialOnly = q === "" && rows.some(function (r) { return r.initial; });
       visible = [];
       rows.forEach(function (r) {
-        var show = q === "" || r.text.indexOf(q) !== -1 || (hits !== null && hits[r.opt.value]);
+        var show;
+        if (q === "") show = !initialOnly || r.initial || r.opt.selected;
+        else {
+          show = words.every(function (w) { return r.text.indexOf(w) !== -1; }) ||
+            (hits !== null && hits[r.opt.value]);
+        }
         r.row.hidden = !show;
         if (show && !r.opt.disabled) visible.push(r);
       });

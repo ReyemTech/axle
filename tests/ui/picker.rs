@@ -367,3 +367,247 @@ async fn the_new_message_recipient_is_a_required_picker_of_projects_then_agents(
             .is_empty()
     );
 }
+
+/// Every project choice on every page is the searchable picker (`data-picker`) over a native
+/// select with a real label, searching `/ui/options/projects`.
+#[tokio::test]
+async fn every_project_picker_is_the_searchable_picker() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mbp", "claude-code").await;
+    app.agent(WEB_APP, "mbp", "claude-code").await;
+    let task = app.task(&a, "A task", None).await;
+    let cookie = app.login().await;
+    for (path, ids) in [
+        (
+            "/ui/board".to_string(),
+            &["scope-picker", "new-project"][..],
+        ),
+        (
+            "/ui/activity".to_string(),
+            &["scope-picker", "activity-project"][..],
+        ),
+        (
+            "/ui/usage".to_string(),
+            &["scope-picker", "usage-project"][..],
+        ),
+        (
+            "/ui/metrics".to_string(),
+            &["scope-picker", "metrics-project"][..],
+        ),
+        (
+            format!("/ui/tasks/{}", task.id),
+            &["scope-picker", "child-project"][..],
+        ),
+    ] {
+        let page = app.get(&path, Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}: {}", page.body);
+        let doc = page.html();
+        let pickers: Vec<_> = doc
+            .select(&sel("select[data-component=project-picker]"))
+            .collect();
+        for id in ids {
+            assert!(
+                pickers.iter().any(|p| p.value().attr("id") == Some(id)),
+                "{path}: {id}"
+            );
+        }
+        for p in pickers {
+            let v = p.value();
+            let id = v.attr("id").unwrap();
+            assert!(v.attr("data-picker").is_some(), "{path}: {id}");
+            // The task page's pickers offer a restricted set: no server search, which would
+            // offer any project.
+            let src = if matches!(id, "child-project" | "add-project") {
+                None
+            } else {
+                Some("/ui/options/projects?q=")
+            };
+            assert_eq!(v.attr("data-picker-src"), src, "{path}: {id}");
+            assert_eq!(
+                page.attrs(&format!("label#{id}-label"), "for"),
+                [id],
+                "{path}"
+            );
+        }
+        // No side-by-side project buttons anywhere.
+        assert_eq!(
+            doc.select(&sel("button[name=project]")).count(),
+            0,
+            "{path}"
+        );
+    }
+}
+
+/// The owner's rule, kept by the templates: a project is chosen only through the component.
+#[test]
+fn no_template_has_a_native_project_select() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "html") {
+                out.push(p);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    assert!(files.len() > 20, "templates found");
+    let allowed = ["components/project_picker.html", "components/picker.html"];
+    let mut bad = Vec::new();
+    for f in files {
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if allowed.contains(&rel.as_str()) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&f).unwrap();
+        for tag in text.split("<select").skip(1) {
+            let head = &tag[..tag.find('>').unwrap_or(tag.len())];
+            if head.contains("name=\"project\"")
+                || head.contains("project\"") && head.contains("id=")
+            {
+                bad.push(format!("{rel}: <select{head}>"));
+            }
+        }
+        for tag in text.split("<button").skip(1) {
+            let head = &tag[..tag.find('>').unwrap_or(tag.len())];
+            if head.contains("name=\"project\"") {
+                bad.push(format!("{rel}: <button{head}>"));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "native project choices outside the picker: {bad:#?}"
+    );
+}
+
+/// Two `axle` repositories in different orgs read apart: in the scope picker, on the board's
+/// cards, on the task page and in the Projects list.
+#[tokio::test]
+async fn projects_read_org_and_name_everywhere() {
+    let app = app().await;
+    let acme = app
+        .agent("github.com/acme/axle", "mbp", "claude-code")
+        .await;
+    let other = app
+        .agent("github.com/other/axle", "mbp", "claude-code")
+        .await;
+    let t1 = app.task(&acme, "Acme work", None).await;
+    app.task(&other, "Other work", None).await;
+    let cookie = app.login().await;
+
+    let board = app.get("/ui/board?project=", Some(&cookie)).await;
+    let scope = select_texts(&board, "#scope-picker option");
+    assert!(scope.contains(&"acme › axle".to_string()), "{scope:?}");
+    assert!(scope.contains(&"other › axle".to_string()), "{scope:?}");
+    let cards = select_texts(&board, ".card .project");
+    assert!(cards.contains(&"acme › axle".to_string()), "{cards:?}");
+    assert!(cards.contains(&"other › axle".to_string()), "{cards:?}");
+    assert!(select_texts(&board, ".card .project .project-org").contains(&"other".to_string()));
+
+    let page = app
+        .get(&format!("/ui/tasks/{}", t1.id), Some(&cookie))
+        .await;
+    assert_eq!(select_texts(&page, ".task-head .project"), ["acme › axle"]);
+
+    let projects = app.get("/ui/projects", Some(&cookie)).await;
+    let rows = select_texts(&projects, ".project-list .row-title");
+    assert!(rows.iter().any(|r| r.trim() == "acme › axle"), "{rows:?}");
+    assert!(rows.iter().any(|r| r.trim() == "other › axle"), "{rows:?}");
+}
+
+/// The project search matches the org, the name or both, lists only listed projects and
+/// labels them `org › name`.
+#[tokio::test]
+async fn the_project_search_matches_org_and_name_and_leaves_out_hidden() {
+    let app = app().await;
+    let acme = app
+        .agent("github.com/acme/axle", "mbp", "claude-code")
+        .await;
+    app.agent("github.com/other/axle", "mbp", "claude-code")
+        .await;
+    app.agent("github.com/acme/web", "mbp", "claude-code").await;
+    let hidden = app
+        .agent("github.com/acme/secret", "mbp", "claude-code")
+        .await;
+    app.state
+        .store
+        .set_project_hidden(
+            hidden.agent.project_id.unwrap(),
+            true,
+            axle::clock::Clock::now(&*app.clock),
+        )
+        .await
+        .unwrap();
+    let cookie = app.login().await;
+    let labels = |page: &Page| -> Vec<String> {
+        Html::parse_fragment(&page.body)
+            .select(&sel("option"))
+            .map(|o| o.text().collect())
+            .collect()
+    };
+    let get = |q: &'static str| {
+        let app = &app;
+        let cookie = cookie.clone();
+        async move {
+            let page = app
+                .get(&format!("/ui/options/projects?q={q}"), Some(&cookie))
+                .await;
+            assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+            page
+        }
+    };
+    assert_eq!(labels(&get("OTHER").await), ["other › axle"]);
+    assert_eq!(labels(&get("axle").await), ["acme › axle", "other › axle"]);
+    assert_eq!(labels(&get("acme%20axle").await), ["acme › axle"]);
+    assert_eq!(labels(&get("acme%2Faxle").await), ["acme › axle"]);
+    assert_eq!(labels(&get("acme").await), ["acme › axle", "acme › web"]);
+    assert!(
+        labels(&get("secret").await).is_empty(),
+        "hidden projects stay out"
+    );
+    let page = get("axle").await;
+    let values: Vec<String> = Html::parse_fragment(&page.body)
+        .select(&sel("option"))
+        .map(|o| o.value().attr("value").unwrap().to_string())
+        .collect();
+    assert_eq!(values[0], acme.agent.project_id.unwrap().to_string());
+    // Signed out, nothing.
+    let out = app.get("/ui/options/projects?q=axle", None).await;
+    assert_eq!(out.status, StatusCode::SEE_OTHER);
+}
+
+/// Without JavaScript the scope is a plain select in a form that posts to `/ui/scope`, with
+/// its Set scope button; the select is the one the script enhances (and autosubmits).
+#[tokio::test]
+async fn the_scope_picker_posts_without_javascript() {
+    let app = app().await;
+    app.agent(INFRA, "mbp", "claude-code").await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    let doc = page.html();
+    let form = doc
+        .select(&sel("form.scope-full"))
+        .next()
+        .expect("the scope form");
+    assert_eq!(form.value().attr("method"), Some("post"));
+    assert_eq!(form.value().attr("action"), Some("/ui/scope"));
+    let select = form.select(&sel("select#scope-picker")).next().unwrap();
+    assert!(select.value().attr("data-autosubmit").is_some());
+    assert!(select.value().attr("data-picker").is_some());
+    assert_eq!(select.value().attr("name"), Some("project"));
+    assert_eq!(
+        form.select(&sel("button.scope-set[type=submit]"))
+            .map(|b| b.text().collect::<String>())
+            .collect::<Vec<_>>(),
+        ["Set scope"]
+    );
+    assert!(form.select(&sel("input[name=csrf]")).next().is_some());
+}
