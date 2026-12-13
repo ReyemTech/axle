@@ -279,6 +279,9 @@ pub struct OrderAsk {
     pub coordinator: Option<Uuid>,
     /// Whether it was escalated to the human already.
     pub escalated: bool,
+    /// The engine began closing it (`closing` on the mark) and the `closed` flag is not
+    /// written yet: once the task is finished, the close runs again to write it.
+    pub closing: bool,
     /// The task's thread, oldest first.
     pub thread: Vec<ThreadPost>,
 }
@@ -632,21 +635,6 @@ fn decide_set(
             },
         );
     };
-    match ask.status {
-        Some(st @ (TaskStatus::Done | TaskStatus::Cancelled)) => {
-            return Decision::satisfied(
-                RuleId::STACK_ORDER,
-                format!(
-                    "the ordering task {} for siblings {} is {}",
-                    ask.task,
-                    hashes(&prs),
-                    st.as_str()
-                ),
-            );
-        }
-        None => return skip(format!("the ordering task {} is gone", ask.task)),
-        Some(_) => {}
-    }
     let close = |done: bool, reason: String| {
         act(
             format!(
@@ -663,6 +651,34 @@ fn decide_set(
             },
         )
     };
+    match ask.status {
+        // Closed by the engine, its `closed` flag lost: the close runs again (same key, so
+        // a failed attempt is retried) and writes it, so the set is asked anew if it forms
+        // again.
+        Some(st @ (TaskStatus::Done | TaskStatus::Cancelled)) if ask.closing => {
+            return close(
+                st == TaskStatus::Done,
+                format!(
+                    "the ordering task {} is {}: finish the engine's close",
+                    ask.task,
+                    st.as_str()
+                ),
+            );
+        }
+        Some(st @ (TaskStatus::Done | TaskStatus::Cancelled)) => {
+            return Decision::satisfied(
+                RuleId::STACK_ORDER,
+                format!(
+                    "the ordering task {} for siblings {} is {}",
+                    ask.task,
+                    hashes(&prs),
+                    st.as_str()
+                ),
+            );
+        }
+        None => return skip(format!("the ordering task {} is gone", ask.task)),
+        Some(_) => {}
+    }
     // The set broke (the parent or a sibling merged or closed): the question is moot.
     if set.parent.change.state != CrState::Open {
         return close(
@@ -955,6 +971,7 @@ mod tests {
             asked_at: NOW - time::Duration::hours(1),
             coordinator,
             escalated: false,
+            closing: false,
             thread: posts
                 .iter()
                 .enumerate()
@@ -1492,5 +1509,48 @@ mod tests {
         let d = decide_with(&upper, &c, true);
         assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
         assert!(d.reason().contains("out of date"), "{d:?}");
+    }
+
+    #[test]
+    fn a_sibling_moved_outside_the_set_cancels_the_round() {
+        let ask = asked(Some(COORD), &[(false, "#8 at the bottom")]);
+        let mut s = set(&[8, 9], Coordinator::Agent(COORD), Some(ask));
+        s.members[1].snapshot = Some(pr(9, "feat/9", "feat/other", None));
+        let c = with(s);
+        let a = acted(decide_with(&member(&c, 8), &c, true));
+        assert!(
+            matches!(a.kind, ActionKind::CloseStackOrder { done: false, .. }),
+            "{a:?}"
+        );
+        assert!(a.reason.contains("outside the set"), "{}", a.reason);
+    }
+
+    #[test]
+    fn a_lost_closed_flag_runs_the_close_again() {
+        let mut ask = asked(Some(COORD), &[]);
+        ask.status = Some(TaskStatus::Cancelled);
+        ask.closing = true;
+        let c = with(set(&[8, 9], Coordinator::Agent(COORD), Some(ask.clone())));
+        let a = acted(decide_with(&member(&c, 8), &c, true));
+        assert_eq!(
+            a.kind,
+            ActionKind::CloseStackOrder {
+                order_task: ORDER,
+                parent: 5,
+                prs: vec![8, 9],
+                done: false
+            }
+        );
+        assert_eq!(
+            a.idempotency_key,
+            format!("stack_order:github.com/acme/web#5:8,9:{ORDER}:cancel")
+        );
+        // Flagged: satisfied.
+        ask.closing = false;
+        let c = with(set(&[8, 9], Coordinator::Agent(COORD), Some(ask)));
+        assert!(matches!(
+            decide_with(&member(&c, 8), &c, true),
+            Decision::Satisfied { .. }
+        ));
     }
 }

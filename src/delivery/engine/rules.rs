@@ -893,6 +893,8 @@ impl RulePass {
                                     .as_str()
                                     .and_then(|a| Uuid::parse_str(a).ok()),
                                 escalated: !m.detail[stack_order::MARK_ESCALATED_AT].is_null(),
+                                closing: m.detail[stack_order::MARK_CLOSING].as_bool()
+                                    == Some(true),
                                 thread,
                             })
                         }
@@ -971,13 +973,22 @@ impl RulePass {
         };
         let id = crate::domain::TaskId::from(task);
         let row = self.store.get_task(id).await?;
-        if !row.as_ref().is_some_and(|t| {
-            !matches!(
-                t.status,
-                crate::domain::TaskStatus::Done | crate::domain::TaskStatus::Cancelled
-            )
-        }) {
-            return Ok(None);
+        match row.as_ref().map(|t| t.status) {
+            None => return Ok(None),
+            // Closed by the engine, its `closed` flag lost: the close runs again to write it.
+            Some(st @ (crate::domain::TaskStatus::Done | crate::domain::TaskStatus::Cancelled)) => {
+                if m.detail[stack_order::MARK_CLOSING].as_bool() != Some(true) {
+                    return Ok(None);
+                }
+                return Ok(Some(stack_order::Orphan {
+                    task,
+                    parent,
+                    prs,
+                    done: st == crate::domain::TaskStatus::Done,
+                    why: format!("the ordering task {task} is {}", st.as_str()),
+                }));
+            }
+            Some(_) => {}
         }
         let mut members = Vec::new();
         for n in &prs {
