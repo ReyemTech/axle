@@ -47,7 +47,9 @@
 //!    more siblings the uppers then share L's branch: a new sibling set, and a new round.)
 //!    While another open PR outside the round also targets the parent's branch (it joined
 //!    mid-round), that stack cannot be registered, so the retarget alone completes the
-//!    round, and the new set on the parent's branch is asked next.
+//!    round, and the new set on the parent's branch is asked next. Without a write
+//!    credential the retarget alone completes it too: registering the stack is then
+//!    `stack_register`'s own command note, outside this round.
 //!    A set that breaks before that (the parent or a sibling merged or closed) cancels it.
 //!    When the parent PR merges or closes, GitHub retargets the siblings, so their chain no
 //!    longer reaches its mark: the ask also leaves a pointer mark ([`MEMBER_HEAD`]) on each
@@ -486,10 +488,12 @@ pub fn pushed(upper: &PrSnapshot, lower: &PrSnapshot) -> bool {
 }
 
 /// Whether the order is in place: every upper PR targets `lower`'s branch and, with one
-/// upper, GitHub shows it in an open stack right above `lower`. While another open PR
-/// outside the round also targets the parent's branch (a sibling joined mid-round), that
-/// stack cannot be registered (`stack_register` waits for the new set's order, and that
-/// round waits for this one): the retarget alone completes the round.
+/// upper, GitHub shows it in an open stack right above `lower`. The retarget alone
+/// completes the round while another open PR outside the round also targets the parent's
+/// branch (a sibling joined mid-round: that stack cannot be registered, `stack_register`
+/// waits for the new set's order, and that round waits for this one), and without a write
+/// credential (the engine cannot register the stack itself; asking for that is
+/// `stack_register`'s own job, outside this round).
 fn placed(set: &SiblingSet, lower: &PrSnapshot, ctx: &RuleContext) -> bool {
     let l = lower.change.number;
     let uppers: Vec<&SetMember> = set.members.iter().filter(|m| m.number != l).collect();
@@ -506,7 +510,7 @@ fn placed(set: &SiblingSet, lower: &PrSnapshot, ctx: &RuleContext) -> bool {
             && x.change.target_branch == set.branch()
             && set.member(x.change.number).is_none()
     });
-    if joined {
+    if joined || !ctx.can_write {
         return true;
     }
     match uppers.as_slice() {

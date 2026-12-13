@@ -1434,6 +1434,37 @@ store_matrix!(
     }
 );
 
+// No write credential, an unowned upper PR task the human created, and an agent coordinator:
+// after the rebase and the coordinator's manual retarget, GitHub shows #7 on feat/6 but in no
+// stack. The round does not wait on stack registration (`stack_register`'s own note, which
+// the coordinator never sees): it is done once every upper targets the lower branch.
+store_matrix!(
+    without_a_credential_the_round_completes_once_retargeted,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let tp = f.task_pr(5, Some(&f.owner)).await;
+        let t6 = f.task_pr(6, None).await;
+        let t7 = f.task_pr(7, None).await;
+        f.set(tp, t6, t7).await;
+        f.run(false).await;
+        let order = f.order(tp).await;
+        f.reply(order.id, Actor::Human, "#6 at the bottom").await;
+        f.run(false).await;
+        let rebased = json!({"change": {"commits": [{"sha": "head6", "authors": []}]}});
+        f.observed(&snap(7, "feat/5", rebased.clone())).await;
+        f.run(false).await;
+        f.run(false).await;
+        assert_eq!(f.status(order.id).await, TaskStatus::Open);
+        // The coordinator runs `gh pr edit 7 --base feat/6`; no stack is registered.
+        f.observed(&snap(7, "feat/6", rebased)).await;
+        f.run(false).await;
+        assert_eq!(f.status(order.id).await, TaskStatus::Done);
+        f.run(false).await;
+        assert_eq!(f.done("close_stack_order").await.len(), 1);
+        assert!(f.patches().is_empty());
+    }
+);
+
 // Nobody holds any of the tasks, so the human coordinates, and the human created the upper
 // PR's task: neither the rebase nor the `gh pr edit` note in its thread reaches the human,
 // so both go to the human (Needs you), addressed, in the ordering task's thread, once each.
