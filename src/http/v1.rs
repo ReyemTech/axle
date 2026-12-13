@@ -924,8 +924,12 @@ async fn heartbeat(
                 written = false;
                 eprintln!("axl: handoff after a heartbeat failed: {e}");
             }
-            if let (Some(f), true) = (fingerprint, written) {
-                state.throttle.report_written(id, f, reported_at);
+            match (fingerprint, written) {
+                (Some(f), true) => state.throttle.report_written(id, f, reported_at),
+                // Forget the last written report too: the row may match it now, and the
+                // failed step must run again on the next beat.
+                (Some(_), false) => state.throttle.report_failed(id),
+                (None, _) => {}
             }
         }
     }

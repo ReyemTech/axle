@@ -223,6 +223,14 @@ impl SessionThrottle {
         });
     }
 
+    /// A heartbeat report of `session` failed part way: the next one is written in full.
+    pub fn report_failed(&self, session: SessionId) {
+        let mut inner = self.lock();
+        if let Some(s) = inner.sessions.get_mut(&session) {
+            s.report = None;
+        }
+    }
+
     /// Only the report time `reported_at` of `session`'s unchanged report was written.
     pub fn report_time_written(&self, session: SessionId, reported_at: OffsetDateTime) {
         let now = self.clock.now();
@@ -439,6 +447,13 @@ mod tests {
             t.beat_report(s, 1, at),
             BeatReport::Full,
             "every REPORT_EVERY"
+        );
+        t.report_written(s, 1, at);
+        t.report_failed(s);
+        assert_eq!(
+            t.beat_report(s, 1, at),
+            BeatReport::Full,
+            "a failed one is retried"
         );
         t.report_written(s, 1, at);
         t.forget(s);
