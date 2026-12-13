@@ -287,6 +287,31 @@ impl PostgresStore {
         .await?)
     }
 
+    pub(super) async fn wake_tick_due(&self, now: OffsetDateTime) -> StoreResult<bool> {
+        // Each branch is the `WHERE` of the read or write it stands for.
+        Ok(sqlx::query_scalar(concat!(
+            "SELECT EXISTS (SELECT 1 FROM sessions
+                             WHERE receiver_id IS NOT NULL
+                               AND (receiver_until IS NULL OR receiver_until <= $1))
+                 OR EXISTS (SELECT 1 FROM sessions WHERE wake_until <= $1)
+                 OR EXISTS (SELECT 1 FROM pending_wakes)
+                 OR EXISTS (SELECT 1 FROM tasks
+                             WHERE sanctioned
+                               AND (status = 'open'
+                                    OR (status IN ('claimed', 'planning')
+                                        AND lease_expires_at <= $1))
+                               AND NOT EXISTS (SELECT 1 FROM sessions s
+                                                WHERE s.wake_task_id = tasks.id
+                                                  AND s.wake_until > $1)
+                               AND ",
+            blockers_clear!(),
+            ")"
+        ))
+        .bind(now)
+        .fetch_one(&mut *self.db.read().await?)
+        .await?)
+    }
+
     pub(super) async fn list_queued(&self, now: OffsetDateTime) -> StoreResult<Vec<Task>> {
         sqlx::query(concat!(
             "SELECT ",

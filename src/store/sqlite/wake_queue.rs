@@ -344,6 +344,36 @@ impl SqliteStore {
             .collect()
     }
 
+    pub(super) async fn wake_tick_due(&self, now: OffsetDateTime) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let now = ts::enc(now);
+        // Each branch is the `WHERE` of the read or write it stands for.
+        let due: i64 = sqlx::query_scalar(concat!(
+            "SELECT EXISTS (SELECT 1 FROM sessions
+                             WHERE scope_id = ?1 AND receiver_id IS NOT NULL
+                               AND (receiver_until IS NULL OR receiver_until <= ?2))
+                 OR EXISTS (SELECT 1 FROM sessions WHERE scope_id = ?1 AND wake_until <= ?2)
+                 OR EXISTS (SELECT 1 FROM pending_wakes WHERE scope_id = ?1)
+                 OR EXISTS (SELECT 1 FROM tasks
+                             WHERE scope_id = ?1 AND sanctioned = 1
+                               AND (status = 'open'
+                                    OR (status IN ('claimed', 'planning')
+                                        AND lease_expires_at <= ?2))
+                               AND NOT EXISTS (SELECT 1 FROM sessions s
+                                                WHERE s.scope_id = ?1
+                                                  AND s.wake_task_id = tasks.id
+                                                  AND s.wake_until > ?2)
+                               AND ",
+            blockers_clear!(),
+            ")"
+        ))
+        .bind(in_scope)
+        .bind(&now)
+        .fetch_one(&mut *self.db.read().await?)
+        .await?;
+        Ok(due != 0)
+    }
+
     pub(super) async fn list_queued(&self, now: OffsetDateTime) -> StoreResult<Vec<Task>> {
         let in_scope = self.db.scope();
         let now = ts::enc(now);

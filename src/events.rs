@@ -27,6 +27,10 @@ use crate::store::{Store, StoreResult};
 /// Events buffered per subscriber before it starts lagging.
 const CAPACITY: usize = 1024;
 const RELAY_POLL: Duration = Duration::from_millis(1500);
+/// The relay's poll while a PostgreSQL LISTEN is connected: NOTIFY wakes it for every outbox
+/// row, so the poll is only a safety net. SQLite, and Postgres while LISTEN is down, keep
+/// [`RELAY_POLL`].
+const RELAY_LISTEN_POLL: Duration = Duration::from_secs(30);
 const RELAY_LOOKBACK: i64 = 256;
 const RELAY_BATCH: u32 = 512;
 const OUTBOX_ORIGIN: &str = "_axl_origin";
@@ -498,7 +502,7 @@ async fn relay_outbox(
             announce_lag = false;
         }
 
-        let mut poll = tokio::time::interval(RELAY_POLL);
+        let mut poll = tokio::time::interval(relay_poll_every(listener.is_some()));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The first interval tick is immediate; the outbox is also checked after LISTEN is
         // established, closing the race between the high-watermark read and subscription.
@@ -517,10 +521,16 @@ async fn relay_outbox(
                 announce_lag = connected_once;
                 break;
             }
-            if let Err(error) =
-                poll_outbox(&*store, &tx, &origin, &published, &mut cursor, &mut seen).await
-            {
-                eprintln!("axl: event outbox poll failed: {error}");
+            match poll_outbox(&*store, &tx, &origin, &published, &mut cursor, &mut seen).await {
+                // A full batch may leave a backlog that no NOTIFY will announce again
+                // (after a reconnect): read on now rather than wait out the safety net.
+                Ok(true) if listener.is_some() => poll.reset_immediately(),
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("axl: event outbox poll failed: {error}");
+                    // Retry at the fast pace rather than wait out the LISTEN safety net.
+                    poll.reset_after(RELAY_POLL);
+                }
             }
             if tx.upgrade().is_none() {
                 return;
@@ -536,6 +546,18 @@ async fn relay_outbox(
     }
 }
 
+/// How often the relay polls the outbox: [`RELAY_LISTEN_POLL`] while a LISTEN listener is
+/// connected (only PostgreSQL has one), [`RELAY_POLL`] otherwise.
+fn relay_poll_every(listening: bool) -> Duration {
+    if listening {
+        RELAY_LISTEN_POLL
+    } else {
+        RELAY_POLL
+    }
+}
+
+/// Relays the outbox rows after the cursor; `true` when the read filled a whole batch, so more
+/// may be waiting.
 async fn poll_outbox(
     store: &dyn Store,
     tx: &broadcast::WeakSender<Event>,
@@ -543,10 +565,12 @@ async fn poll_outbox(
     published: &std::sync::atomic::AtomicU64,
     cursor: &mut Option<i64>,
     seen: &mut HashSet<i64>,
-) -> StoreResult<()> {
+) -> StoreResult<bool> {
     let high = cursor.unwrap_or(0);
     let after = high.saturating_sub(RELAY_LOOKBACK);
-    for row in store.relay_outbox_since(after, RELAY_BATCH).await? {
+    let rows = store.relay_outbox_since(after, RELAY_BATCH).await?;
+    let full = rows.len() >= RELAY_BATCH as usize;
+    for row in rows {
         *cursor = Some(cursor.unwrap_or(0).max(row.seq));
         if !seen.insert(row.seq) {
             continue;
@@ -564,7 +588,7 @@ async fn poll_outbox(
                     published.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let _ = sender.send(event);
                 } else {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             Err(error) => eprintln!("axl: skipped malformed outbox event {}: {error}", row.seq),
@@ -572,12 +596,19 @@ async fn poll_outbox(
     }
     let min_seen = cursor.unwrap_or(0).saturating_sub(RELAY_LOOKBACK);
     seen.retain(|seq| *seq >= min_seen);
-    Ok(())
+    Ok(full)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_polls_fast_without_listen_and_slowly_with_it() {
+        // SQLite never has a listener: its relay keeps the 1.5 s poll.
+        assert_eq!(relay_poll_every(false), Duration::from_millis(1500));
+        assert_eq!(relay_poll_every(true), Duration::from_secs(30));
+    }
 
     #[test]
     fn engine_activity_round_trips_and_has_no_project() {

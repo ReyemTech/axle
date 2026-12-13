@@ -222,6 +222,10 @@ pub struct WakeService {
     settled: tokio::sync::Notify,
     /// Reported turn endings whose deferred wakes still need a settled flush.
     settled_turns: StdMutex<SettledTurns>,
+    /// Postgres only: a tick first asks `Store::wake_tick_due` and skips its reads and
+    /// writes when nothing is due (one query instead of five on an idle server). SQLite runs
+    /// every tick in full, as it always has.
+    idle_check: bool,
 }
 
 #[derive(Default)]
@@ -323,7 +327,15 @@ impl WakeService {
             routing: RoutingLocks::default(),
             settled: tokio::sync::Notify::new(),
             settled_turns: StdMutex::default(),
+            idle_check: matches!(cfg.backend, crate::config::Backend::Postgres(_)),
         }
+    }
+
+    /// Overrides whether a tick checks `Store::wake_tick_due` first (on by default only
+    /// with a Postgres backend).
+    pub fn with_idle_check(mut self, on: bool) -> Self {
+        self.idle_check = on;
+        self
     }
 
     /// Publishes `WakeRequested` and `WakeResult` on `bus`.
@@ -2099,6 +2111,10 @@ impl WakeService {
         let _timer = self.metrics.tick_timer(crate::metrics::TickLoop::Wake);
         let now = self.clock.now();
         self.settled_flushed(now);
+        if self.idle_check && !self.store.wake_tick_due(now).await? {
+            // Nothing lapsed, deferred or queued: every step below would find nothing.
+            return Ok(());
+        }
         // Watchers that died without releasing: their `monitor` channel stops counting.
         self.store.expire_receivers(now).await?;
         for (session, task) in self.store.expire_reservations(now).await? {

@@ -2080,3 +2080,109 @@ store_matrix_raw!(
         }
     }
 );
+
+// `wake_tick_due` is true exactly when one of the tick's steps has something to act on:
+// a lapsed receiver lease, a lapsed reservation, a deferred wake or a queued task.
+store_matrix!(
+    wake_tick_due_follows_each_step,
+    |store: Arc<dyn Store>| async move {
+        let clock = TestClock::new(T0);
+        let a = agent(&store, &clock).await;
+        let project = a.project.as_ref().unwrap().id;
+        let session = a.session.id;
+        let later = T0 + Duration::hours(2);
+        assert!(!store.wake_tick_due(T0).await.unwrap(), "idle");
+
+        // An unsanctioned task is never queued, lapsed or not.
+        let mut unsanctioned = task_in(project, "unsanctioned", T0);
+        unsanctioned.status = TaskStatus::Claimed;
+        unsanctioned.owner_session_id = Some(session);
+        unsanctioned.owner_agent_id = Some(a.agent.id);
+        unsanctioned.lease_expires_at = Some(T0 + Duration::minutes(1));
+        insert(&store, &unsanctioned).await;
+        assert!(!store.wake_tick_due(later).await.unwrap());
+
+        // A receiver lease: due once it lapsed, until it is cleared.
+        store
+            .claim_receiver(axle::store::ClaimReceiver {
+                session,
+                receiver: "w1".into(),
+                until: T0 + Duration::minutes(30),
+                replace: false,
+                now: T0,
+            })
+            .await
+            .unwrap();
+        assert!(!store.wake_tick_due(T0).await.unwrap());
+        let at = T0 + Duration::minutes(30);
+        assert!(store.wake_tick_due(at).await.unwrap());
+        assert_eq!(store.expire_receivers(at).await.unwrap(), vec![session]);
+        assert!(!store.wake_tick_due(later).await.unwrap());
+
+        // A reservation: due once it lapsed, until it expires.
+        store
+            .report_turn(
+                session,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                T0 - Duration::minutes(1),
+            )
+            .await
+            .unwrap();
+        store.touch_heartbeat(session, T0).await.unwrap();
+        assert!(
+            store
+                .reserve_session(&axle::store::Reservation {
+                    session,
+                    task: None,
+                    now: T0,
+                    until: T0 + Duration::minutes(2),
+                    live_since: T0 - Duration::seconds(90),
+                    idle_before: T0 - Duration::seconds(5),
+                    new_job: false,
+                    allow_unsanctioned: false,
+                })
+                .await
+                .unwrap()
+        );
+        assert!(!store.wake_tick_due(T0).await.unwrap());
+        let at = T0 + Duration::minutes(2);
+        assert!(store.wake_tick_due(at).await.unwrap());
+        assert_eq!(store.expire_reservations(at).await.unwrap().len(), 1);
+        assert!(!store.wake_tick_due(later).await.unwrap());
+
+        // A deferred wake: due while it waits.
+        let pending = axle::store::PendingWake {
+            session,
+            task: None,
+            trigger: WakeTrigger::PeerPost,
+            from: None,
+            at: T0,
+        };
+        assert!(store.defer_wake(&pending).await.unwrap());
+        assert!(store.wake_tick_due(T0).await.unwrap());
+        assert!(store.drop_pending_wake(session, None).await.unwrap());
+        assert!(!store.wake_tick_due(T0).await.unwrap());
+
+        // A sanctioned claimed task: queued (and due) once its lease lapsed.
+        let mut claimed = task_in(project, "claimed", T0);
+        claimed.sanctioned = true;
+        claimed.status = TaskStatus::Claimed;
+        claimed.owner_session_id = Some(session);
+        claimed.owner_agent_id = Some(a.agent.id);
+        claimed.lease_expires_at = Some(T0 + Duration::minutes(10));
+        insert(&store, &claimed).await;
+        assert!(!store.wake_tick_due(T0).await.unwrap());
+        assert!(store.list_queued(T0).await.unwrap().is_empty());
+        let at = T0 + Duration::minutes(10);
+        assert!(store.wake_tick_due(at).await.unwrap());
+        assert_eq!(store.list_queued(at).await.unwrap().len(), 1);
+
+        // An open sanctioned task is queued at once.
+        let mut open = task_in(project, "open", T0);
+        open.sanctioned = true;
+        insert(&store, &open).await;
+        assert!(store.wake_tick_due(T0).await.unwrap());
+        assert_eq!(store.list_queued(T0).await.unwrap().len(), 1);
+    }
+);

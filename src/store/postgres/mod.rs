@@ -1215,6 +1215,10 @@ impl Store for PostgresStore {
         PostgresStore::wake_due_at(self, now).await
     }
 
+    async fn wake_tick_due(&self, now: OffsetDateTime) -> StoreResult<bool> {
+        PostgresStore::wake_tick_due(self, now).await
+    }
+
     async fn expire_reservations(
         &self,
         now: OffsetDateTime,
@@ -1875,6 +1879,10 @@ impl Store for PostgresStore {
         resetting_before: OffsetDateTime,
     ) -> StoreResult<Vec<super::Handoff>> {
         PostgresStore::due_handoffs(self, composing_before, resetting_before).await
+    }
+
+    async fn handoff_tick_due(&self, consumed_since: OffsetDateTime) -> StoreResult<bool> {
+        PostgresStore::handoff_tick_due(self, consumed_since).await
     }
 
     async fn record_runtime(&self, r: &super::RuntimeReport<'_>) -> StoreResult<()> {

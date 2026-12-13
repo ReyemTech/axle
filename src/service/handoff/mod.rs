@@ -141,6 +141,10 @@ pub struct HandoffService {
     presence_stale: Duration,
     /// Counts each move (`axl_handoff_transitions_total`).
     metrics: Arc<crate::metrics::Metrics>,
+    /// Postgres only: a tick first asks `Store::handoff_tick_due` and skips its reads when
+    /// there is nothing to look at (one query instead of three on an idle server). SQLite
+    /// runs every tick in full, as it always has.
+    idle_check: bool,
 }
 
 impl HandoffService {
@@ -157,7 +161,15 @@ impl HandoffService {
             events: None,
             presence_stale: cfg.presence_stale,
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            idle_check: matches!(cfg.backend, crate::config::Backend::Postgres(_)),
         }
+    }
+
+    /// Overrides whether a tick checks `Store::handoff_tick_due` first (on by default only
+    /// with a Postgres backend).
+    pub fn with_idle_check(mut self, on: bool) -> Self {
+        self.idle_check = on;
+        self
     }
 
     /// Counts transitions in `metrics` (a private registry otherwise).
@@ -770,6 +782,15 @@ impl HandoffService {
     pub async fn tick(&self) -> StoreResult<()> {
         let _timer = self.metrics.tick_timer(crate::metrics::TickLoop::Handoff);
         let now = self.clock.now();
+        if self.idle_check
+            && !self
+                .store
+                .handoff_tick_due(now - rules::CONTINUE_WINDOW)
+                .await?
+        {
+            // No live handoff and none consumed in the continue window: nothing to do.
+            return Ok(());
+        }
         for h in self
             .store
             .due_handoffs(now - rules::COMPOSE_TIMEOUT, now - rules::RESET_CONFIRM)

@@ -322,6 +322,25 @@ impl SqliteStore {
         rows.iter().map(handoff_from).collect()
     }
 
+    pub(super) async fn handoff_tick_due(
+        &self,
+        consumed_since: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let due: i64 = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM session_handoffs
+                             WHERE scope_id = ?1
+                               AND (state IN ('requested', 'composing', 'saved', 'resetting',
+                                              'awaiting_clear')
+                                    OR (state = 'consumed' AND consumed_at >= ?2)))",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(consumed_since))
+        .fetch_one(&mut *self.db.read().await?)
+        .await?;
+        Ok(due != 0)
+    }
+
     pub(super) async fn record_runtime(&self, r: &RuntimeReport<'_>) -> StoreResult<()> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;

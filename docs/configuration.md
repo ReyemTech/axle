@@ -231,7 +231,9 @@ These are not configurable yet:
 | Peer and task wakes of one session about the same task | 1 per 5 minutes (human mail skips this gap and the session caps; a held wake is deferred, not dropped) |
 | A woken session's reservation (time to claim) | 2 minutes |
 | A session counts as idle after reporting idle for | 5 seconds |
-| Wake ticker (expire reservations, place queued work) | every 15 seconds |
+| Wake ticker (expire reservations, place queued work) | every 15 seconds; on Postgres an idle pass is one read (`wake_tick_due`) |
+| Handoff ticker | every 15 seconds; on Postgres an idle pass is one read (`handoff_tick_due`) |
+| Event relay's outbox poll | every 1.5 seconds on SQLite, and on Postgres while `LISTEN` is down; every 30 seconds on Postgres while `LISTEN` is connected (each `NOTIFY` triggers an immediate read) |
 | One wake delivered to a harness by the bridge (reported once, never retried) | 30 seconds |
 | Bridge re-checks its wake channel (Claude Code inbox socket) | every heartbeat while not wakeable, and on each reconnect |
 
