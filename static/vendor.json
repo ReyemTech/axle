@@ -2,16 +2,34 @@
   "htmx.org": {
     "version": "2.0.4",
     "vendoredVersion": "2.0.4",
-    "sha256": "e209dda5c8235479f3166defc7750e1dbcd5a5c1808b7792fc2e6733768fb447"
+    "files": {
+      "htmx.min.js": "e209dda5c8235479f3166defc7750e1dbcd5a5c1808b7792fc2e6733768fb447"
+    },
+    "source": "https://registry.npmjs.org/htmx.org/-/htmx.org-2.0.4.tgz"
   },
   "htmx-ext-sse": {
     "version": "2.2.3",
     "vendoredVersion": "2.2.3",
-    "sha256": "83eca6fa0611fe2b0bf1700b424b88b5eced38ef448ef9760a2ea08fbc875611"
+    "files": {
+      "htmx-ext-sse.js": "83eca6fa0611fe2b0bf1700b424b88b5eced38ef448ef9760a2ea08fbc875611"
+    },
+    "source": "https://registry.npmjs.org/htmx-ext-sse/-/htmx-ext-sse-2.2.3.tgz"
   },
   "htmx-ext-preload": {
     "version": "2.1.2",
     "vendoredVersion": "2.1.2",
-    "sha256": "7504ccd4c10e44b0aed3d62f30156e8a0abc7b9f18f3980f0fad58b465563466"
+    "files": {
+      "htmx-ext-preload.js": "7504ccd4c10e44b0aed3d62f30156e8a0abc7b9f18f3980f0fad58b465563466"
+    },
+    "source": "https://registry.npmjs.org/htmx-ext-preload/-/htmx-ext-preload-2.1.2.tgz"
+  },
+  "@fontsource-variable/manrope": {
+    "version": "5.3.0",
+    "vendoredVersion": "5.3.0",
+    "files": {
+      "fonts/manrope-latin.woff2": "a30ddcd349703aff7464c34bef3fffdff405ee50c113440d7c8693c02d210972",
+      "fonts/OFL.txt": "d826ab6583b12c26807d8716a545bdbbb672df04f48608a364ba9efdbe501c30"
+    },
+    "source": "https://registry.npmjs.org/@fontsource-variable/manrope/-/manrope-5.3.0.tgz"
   }
 }
