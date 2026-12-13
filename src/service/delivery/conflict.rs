@@ -183,6 +183,7 @@ impl DeliveryService {
         let (subject, body) = if let Some(parent) = stack_parent {
             let parent_number = parent.number.unwrap_or_default();
             let parent_ref = defuse(&parent.head_ref.unwrap_or_else(|| s.base_ref.clone()));
+            let head_ref = defuse(&s.head_ref.replace('`', ""));
             let parent_tip = restack_event
                 .as_ref()
                 .and_then(|event| event.payload.as_ref())
@@ -194,7 +195,7 @@ impl DeliveryService {
                 format!(
                     "Your PR #{number} ({} of {}) conflicts with its parent `{parent_ref}` \
                      (#{parent_number}). It is stacked: restack, do not rebase onto main. \
-                     On your branch run `gh stack rebase && gh stack push`, or \
+                     Run `gh stack checkout {head_ref} && gh stack rebase && gh stack push`, or \
                      `git rebase --onto origin/{parent_ref} {parent_tip}`, then `git push --force-with-lease`. Your parent PR is still \
                      open; never rebase this branch onto `main` until it merges. CI does not run \
                      checks on a conflicting PR, and Axle does not auto-complete it.",

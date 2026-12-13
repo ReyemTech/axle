@@ -149,8 +149,8 @@ impl ServicePerformer {
             .filter_map(|s| PrSnapshot::from_stored(s).ok())
             .collect();
         Ok(match all.iter().find(|s| s.change.number == parent) {
-            Some(p) => restack_guidance(&merged_chain(&all, p), base),
-            None => restack_guidance(&[], base),
+            Some(p) => restack_guidance(&merged_chain(&all, p), base, &t.pr.url),
+            None => restack_guidance(&[], base, &t.pr.url),
         })
     }
 

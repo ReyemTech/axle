@@ -275,10 +275,12 @@ impl DeliveryService {
                     "The stack {chain_label} has a rewritten parent. PR #{parent_number} \
                      (`{parent_ref}`) moved \
                      from `{old_tip}` to `{new_tip}`. \
-                     Restack the open child PRs onto the new parent tip: on a child branch run \
-                     `gh stack rebase && gh stack push` (it rebases and pushes every branch \
-                     above), or on each child run `git rebase --onto origin/{parent_ref} \
-                     {old_tip}` and `git push --force-with-lease`. Keep the stack based on its parent branch."
+                     Restack the open child PRs onto the new parent tip: run \
+                     `gh stack checkout {parent_ref} && gh stack rebase --upstack && gh stack \
+                     push` (it rebases every branch above the parent and pushes them), or run `git rebase --onto origin/{parent_ref} \
+                     {old_tip}` on that child, push it with `git push --force-with-lease`, \
+                     and restack each higher child onto its own parent the same way, bottom \
+                     up. Keep the stack based on its parent branch."
                 ),
                 true,
             );

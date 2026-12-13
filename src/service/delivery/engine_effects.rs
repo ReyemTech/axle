@@ -329,10 +329,11 @@ impl DeliveryService {
         let update = match fixed.parent {
             Some(p) => {
                 let base = defuse(&fixed.base.replace('`', ""));
+                let url = defuse(&pr.url.replace('`', ""));
                 format!(
                     "This PR is stacked on open parent PR #{p} (`{base}`): do not rebase it onto \
                      {branch} while the parent is open. Once the parent carries the fix, restack \
-                     with `gh stack rebase && gh stack push` on your branch, or \
+                     with `gh stack checkout {url} && gh stack rebase && gh stack push`, or \
                      `git rebase --onto origin/{base} <old-parent-tip>`, then `git push --force-with-lease`, so CI runs again."
                 )
             }
@@ -429,13 +430,14 @@ impl DeliveryService {
         let number = pr.number.unwrap_or_default();
         let base = defuse(&base.replace('`', ""));
         let short = &head[..head.len().min(7)];
+        let url = defuse(&pr.url.replace('`', ""));
         let (subject, body) = match parent {
             Some(p) => (
                 format!("PR #{number} conflicts with parent PR #{p}"),
                 format!(
                     "Your PR #{number} ({} of {}) conflicts with its parent `{base}` (#{p}). It \
                      is stacked: restack, do not rebase onto main. Run \
-                     `gh stack rebase && gh stack push` on your branch, or \
+                     `gh stack checkout {url} && gh stack rebase && gh stack push`, or \
                      `git rebase --onto origin/{base} <old-parent-tip>`, then \
                      `git push --force-with-lease`. Your parent PR is still open; never rebase this branch \
                      onto `main` until it merges. CI does not run checks on a conflicting PR, \

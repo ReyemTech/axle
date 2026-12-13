@@ -717,7 +717,7 @@ repository only. A project without stages never causes a request.
   commit whose CI has not reported yet does not count), a PR still failing on the held head
   gets one note and wake, "Main is fixed: update PR #12", asking to rebase onto main (or
   merge main in) and push so CI runs again. A PR stacked on an open parent PR is instead
-  told to restack onto the parent's branch (`gh stack rebase && gh stack push` on its branch), never onto main while the
+  told to restack onto the parent's branch (`gh stack checkout <PR URL> && gh stack rebase && gh stack push`), never onto main while the
   parent is open. Each repository is judged by its own main only, so one project's red main
   never holds another's PRs.
 - **Reviews.** Each reviewer's latest approval or change request counts; one change
@@ -1113,12 +1113,14 @@ it, and follows the parent to Merged (see [What it does](#what-it-does)). PRs wi
 **What agents do.** To stack on another task's work, start your branch from its branch and
 open your PR with that branch as the base. Axle registers the GitHub stack itself (see
 [GitHub stacks](#github-stacks)), so agents do not run `gh stack init` or `gh stack submit`;
-when it cannot (the setting is off, no write credential, a draft or sibling PR in the chain),
-the task thread or the owner gets the commands instead. The `overlap_note` on `task_claim` and `task_update`, and the `axl guard` warning,
+without a write credential the task thread gets the commands; when the setting is off or a
+PR in the chain is a draft or shares a base with another, run `gh stack init --base <trunk>
+<branches…> && gh stack submit` yourself. The `overlap_note` on `task_claim` and `task_update`, and the `axl guard` warning,
 say this when your paths overlap a task that has a branch.
 
 When a stacked PR conflicts, its task thread gives restack commands
-(`gh stack rebase && gh stack push` on the PR's branch, which works because the stack exists on GitHub,
+(`gh stack checkout <PR URL> && gh stack rebase && gh stack push`; the checkout pulls the stack
+Axle registered on GitHub into local tracking,
 or `git rebase --onto` as the fallback) and tells the agent to keep the branch based on its
 open parent. If a
 parent is force-pushed, Axle compares the old and new heads; a rewrite sends one restack note
@@ -1129,7 +1131,7 @@ Axle retargets the child to the parent's base using `AXL_GITHUB_MERGE_TOKEN` whe
 [`delivery.retarget_stacked`](web-ui.md#settings) is on. Otherwise the child thread gives the
 exact `gh pr edit <number> --base <branch>` command. A merge commit preserves the parent's
 commits, so no rebase is needed; after a squash or rebase merge, restack onto the parent's base
-with `gh stack rebase && gh stack push` or `git rebase --onto`.
+with `gh stack checkout <PR URL> && gh stack rebase && gh stack push` or `git rebase --onto`.
 
 ### GitHub stacks
 
