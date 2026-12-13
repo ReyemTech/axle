@@ -288,8 +288,9 @@ async fn the_page_lists_every_key_with_its_source() {
         )),
         vec!["6 hours"]
     );
-    // `work.max_parallel_builds` is still later; the autonomy and handoff keys act now.
-    assert_eq!(page.texts(".setting-later").len(), 1);
+    // `work.max_parallel_builds` and the four auto-merge keys are still later; the autonomy
+    // and handoff keys act now.
+    assert_eq!(page.texts(".setting-later").len(), 5);
 
     let tab = app.get(&format!("/ui/settings?scope={project}")).await;
     assert_eq!(tab.status, StatusCode::OK);
