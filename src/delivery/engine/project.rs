@@ -362,11 +362,12 @@ impl Projector {
                 continue;
             }
             let chain = restack::stack_chain(rows, parent, parent_ref, leaf);
+            let branches = restack::chain_branches(rows, parent, &chain);
             let tip = |n: i64| (n == number).then(|| new_head.to_string());
             let markers = restack::markers(rows, &children, &chain, (number, new_head), &tip);
             self.delivery
                 .notify_restack(
-                    &leaf.task, number, parent_ref, old_head, new_head, &chain, &markers,
+                    &leaf.task, number, parent_ref, old_head, new_head, &chain, &branches, &markers,
                 )
                 .await?;
             if !self
@@ -441,7 +442,8 @@ impl Projector {
         if landing != target {
             return Ok(());
         }
-        let guidance = restack::restack_guidance(&chain, target, &child.pr.url);
+        let guidance =
+            restack::restack_guidance(&chain, target, &child.pr.url, child.pr.head_ref.as_deref());
         self.delivery
             .notify_retarget(
                 &child.task,

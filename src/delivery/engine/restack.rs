@@ -89,6 +89,24 @@ pub fn stack_chain(
     chain
 }
 
+/// The head branches of `chain` above the rewritten parent (`chain[0]`), from its
+/// immediate child up to the leaf: the branches the leaf's owner restacks and pushes.
+pub fn chain_branches(rows: &[InFlight], parent: &InFlight, chain: &[i64]) -> Vec<String> {
+    chain
+        .iter()
+        .skip(1)
+        .filter_map(|number| {
+            rows.iter()
+                .find(|row| {
+                    row.pr.repo == parent.pr.repo
+                        && row.pr.state == PrState::Open
+                        && row.pr.number == Some(*number)
+                })
+                .and_then(|row| row.pr.head_ref.clone())
+        })
+        .collect()
+}
+
 /// The leaves among `children` (no other child is stacked on them).
 pub fn leaves<'a>(children: &[&'a InFlight]) -> Vec<&'a InFlight> {
     children
@@ -142,6 +160,25 @@ pub(crate) fn markers(
         .collect()
 }
 
+/// The `gh stack` restack command for a notified agent: check out `checkout` (its own PR
+/// URL or branch), rebase from that branch to the top (`--upstack` starts at the checked-out
+/// branch, so the parent below it is never rewritten), and push only `branches` with
+/// `--force-with-lease` (never `gh stack push`, which pushes every branch in the stack,
+/// the parent's included). Backticks are stripped; callers defuse the result.
+pub fn restack_command(checkout: &str, branches: &[&str]) -> String {
+    let clean = |s: &str| s.replace('`', "");
+    let branches = if branches.is_empty() {
+        vec!["<your-branch>".to_string()]
+    } else {
+        branches.iter().map(|b| clean(b)).collect()
+    };
+    format!(
+        "`gh stack checkout {} && gh stack rebase --upstack && git push --force-with-lease origin {}`",
+        clean(checkout),
+        branches.join(" ")
+    )
+}
+
 /// The merged chain from `parent` (merged) down to the branch it all landed on: each next
 /// one is the merged PR whose source branch the previous one targeted.
 pub fn merged_chain<'a>(all: &'a [PrSnapshot], parent: &'a PrSnapshot) -> Vec<&'a PrSnapshot> {
@@ -163,12 +200,14 @@ pub fn merged_chain<'a>(all: &'a [PrSnapshot], parent: &'a PrSnapshot) -> Vec<&'
 /// rebase when every parent was merged with a merge commit; otherwise restack onto `base`
 /// from the immediate parent's head (named as squash- or rebase-merged when the forge said
 /// so for one of them).
-pub fn restack_guidance(chain: &[&PrSnapshot], base: &str, child_url: &str) -> String {
+pub fn restack_guidance(
+    chain: &[&PrSnapshot],
+    base: &str,
+    child_url: &str,
+    child_ref: Option<&str>,
+) -> String {
     let base = base.replace('`', "");
-    let gh = format!(
-        "`gh stack checkout {} && gh stack rebase && gh stack push`",
-        child_url.replace('`', "")
-    );
+    let gh = restack_command(child_url, &child_ref.into_iter().collect::<Vec<_>>());
     let Some(immediate) = chain.first() else {
         return format!("Restack onto `origin/{base}` with {gh}.");
     };
@@ -220,24 +259,39 @@ mod tests {
         let chain = merged_chain(&all, &all[0]);
         assert_eq!(chain.len(), 2);
         assert!(
-            restack_guidance(&chain, "main", "https://github.com/o/r/pull/9")
-                .contains("no rebase is needed")
+            restack_guidance(
+                &chain,
+                "main",
+                "https://github.com/o/r/pull/9",
+                Some("feat/c")
+            )
+            .contains("no rebase is needed")
         );
         let c = merged(2, "b", "main", Some(MergeMethod::Linear));
         let all = vec![a.clone(), c];
         let chain = merged_chain(&all, &all[0]);
-        let g = restack_guidance(&chain, "main", "https://github.com/o/r/pull/9");
+        let g = restack_guidance(
+            &chain,
+            "main",
+            "https://github.com/o/r/pull/9",
+            Some("feat/c"),
+        );
         assert!(g.starts_with("At least one parent"), "{g}");
         assert!(g.contains("git rebase --onto origin/main head1`"), "{g}");
         assert!(g.contains(
-                "`gh stack checkout https://github.com/o/r/pull/9 && gh stack rebase && gh stack push`"
+                "`gh stack checkout https://github.com/o/r/pull/9 && gh stack rebase --upstack && git push --force-with-lease origin feat/c`"
             ), "{g}");
         let d = merged(2, "b", "main", None);
         let all = vec![a, d];
         let chain = merged_chain(&all, &all[0]);
         assert!(
-            restack_guidance(&chain, "main", "https://github.com/o/r/pull/9")
-                .starts_with("Restack onto `origin/main`")
+            restack_guidance(
+                &chain,
+                "main",
+                "https://github.com/o/r/pull/9",
+                Some("feat/c")
+            )
+            .starts_with("Restack onto `origin/main`")
         );
     }
 }

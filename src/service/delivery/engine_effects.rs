@@ -329,12 +329,15 @@ impl DeliveryService {
         let update = match fixed.parent {
             Some(p) => {
                 let base = defuse(&fixed.base.replace('`', ""));
-                let url = defuse(&pr.url.replace('`', ""));
+                let command = defuse(&crate::delivery::engine::restack::restack_command(
+                    &pr.url,
+                    &pr.head_ref.as_deref().into_iter().collect::<Vec<_>>(),
+                ));
                 format!(
                     "This PR is stacked on open parent PR #{p} (`{base}`): do not rebase it onto \
                      {branch} while the parent is open. Once the parent carries the fix, restack \
-                     with `gh stack checkout {url} && gh stack rebase --upstack && gh stack push`, or \
-                     `git rebase --onto origin/{base} <old-parent-tip>`, then `git push --force-with-lease`, so CI runs again."
+                     with {command}, or `git rebase --onto origin/{base} <old-parent-tip>`, then \
+                     `git push --force-with-lease`, so CI runs again."
                 )
             }
             None => format!(
@@ -430,14 +433,17 @@ impl DeliveryService {
         let number = pr.number.unwrap_or_default();
         let base = defuse(&base.replace('`', ""));
         let short = &head[..head.len().min(7)];
-        let url = defuse(&pr.url.replace('`', ""));
+        let command = defuse(&crate::delivery::engine::restack::restack_command(
+            &pr.url,
+            &pr.head_ref.as_deref().into_iter().collect::<Vec<_>>(),
+        ));
         let (subject, body) = match parent {
             Some(p) => (
                 format!("PR #{number} conflicts with parent PR #{p}"),
                 format!(
                     "Your PR #{number} ({} of {}) conflicts with its parent `{base}` (#{p}). It \
                      is stacked: restack, do not rebase onto main. Run \
-                     `gh stack checkout {url} && gh stack rebase --upstack && gh stack push`, or \
+                     {command}, or \
                      `git rebase --onto origin/{base} <old-parent-tip>`, then \
                      `git push --force-with-lease`. Your parent PR is still open; never rebase this branch \
                      onto `main` until it merges. CI does not run checks on a conflicting PR, \

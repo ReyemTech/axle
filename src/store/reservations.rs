@@ -581,8 +581,10 @@ pub fn stack_advice(candidates: &[StackCandidate<'_>]) -> Option<String> {
          PR with base `{branch}`. Axle registers the GitHub stack when \
          `delivery.register_stacks` is on and no PR in the chain is a draft or shares a base \
          with another; otherwise run `gh stack init --base main <branches…> && gh stack \
-         submit` yourself. After theirs merges, run `gh stack rebase` (or `git rebase --onto origin/main origin/{branch}` before a fetch \
-         prunes `origin/{branch}`).",
+         submit` yourself. After theirs merges, run `gh stack rebase --upstack` on your \
+         branch and push only your branch with `git push --force-with-lease` (or \
+         `git rebase --onto origin/main origin/{branch}` before a fetch prunes \
+         `origin/{branch}`).",
         what(&base)
     );
     if base.open_pr.is_none() {
