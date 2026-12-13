@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use axle::clock::TestClock;
 use axle::delivery::engine::forge::{
-    Capabilities, KnownHead, KnownHeads, ReleaseList, RepoObservation,
+    Capabilities, ForgeStack, KnownHead, KnownHeads, ReleaseList, RepoObservation, StackList,
 };
 use axle::delivery::engine::log::LogSink;
 use axle::delivery::engine::model::*;
@@ -91,6 +91,7 @@ fn snap(path: &str, n: i64, sha: &str, state: CrState) -> PrSnapshot {
         extra_errors: Default::default(),
         merge_queue: None,
         main: None,
+        stack: None,
     }
 }
 
@@ -127,6 +128,9 @@ struct FakeForge {
     /// What `merged_from` lists by branch (absent: none); the branches asked.
     merged_from: Mutex<HashMap<String, Vec<LandedVia>>>,
     merged_from_asked: Mutex<Vec<String>>,
+    /// What `stacks` answers (`None`: no stacks); how often it was asked.
+    stacks: Mutex<Option<Result<StackList, ObserveError>>>,
+    stacks_asked: Mutex<usize>,
 }
 
 #[async_trait]
@@ -248,6 +252,10 @@ impl Forge for FakeForge {
                 .cloned()
                 .unwrap_or_default(),
         ))
+    }
+    async fn stacks(&self, _repo: &ForgeRepo) -> Result<Option<StackList>, ObserveError> {
+        *self.stacks_asked.lock().unwrap() += 1;
+        self.stacks.lock().unwrap().clone().transpose()
     }
 }
 
@@ -1693,3 +1701,122 @@ store_matrix!(
         assert_eq!(asked(20..25), third_first);
     }
 );
+
+/// The stored stack view of PR `n` in `acme/web`.
+async fn stored_stack(store: &Arc<dyn Store>, n: i64) -> Option<StackView> {
+    let row = store
+        .pr_snapshot(&repo("acme/web").key(n))
+        .await
+        .unwrap()
+        .unwrap();
+    PrSnapshot::from_stored(&row).unwrap().stack
+}
+
+store_matrix!(repo_pass_reads_stack_membership_once, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store.clone());
+    f.forge.repos.lock().unwrap().insert(
+        "acme/web".into(),
+        Ok(vec![
+            snap("acme/web", 1, "a1", CrState::Open),
+            snap("acme/web", 2, "b2", CrState::Open),
+            snap("acme/web", 3, "c3", CrState::Open),
+        ]),
+    );
+    *f.forge.stacks.lock().unwrap() = Some(Ok(StackList {
+        stacks: vec![
+            ForgeStack {
+                number: 9,
+                open: true,
+                members: vec![1, 2],
+            },
+            // An older closed stack also naming #2: the open one wins.
+            ForgeStack {
+                number: 4,
+                open: false,
+                members: vec![7, 2],
+            },
+        ],
+        complete: true,
+    }));
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+    assert_eq!(*f.forge.stacks_asked.lock().unwrap(), 1);
+    let two = stored_stack(&store, 2).await.expect("read");
+    assert_eq!(two.read_at, T0);
+    assert_eq!(
+        two.membership,
+        Some(StackMembership {
+            number: 9,
+            position: 2,
+            size: 2,
+            open: true,
+            members: vec![1, 2],
+        })
+    );
+    assert_eq!(
+        stored_stack(&store, 1)
+            .await
+            .unwrap()
+            .membership
+            .unwrap()
+            .position,
+        1
+    );
+    // A complete list without #3: read, and in no stack.
+    assert_eq!(stored_stack(&store, 3).await.unwrap().membership, None);
+});
+
+store_matrix!(stack_read_failure_carries_the_stored_view, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store.clone());
+    f.forge.repos.lock().unwrap().insert(
+        "acme/web".into(),
+        Ok(vec![
+            snap("acme/web", 1, "a1", CrState::Open),
+            snap("acme/web", 2, "b2", CrState::Open),
+        ]),
+    );
+    *f.forge.stacks.lock().unwrap() = Some(Ok(StackList {
+        stacks: vec![ForgeStack {
+            number: 9,
+            open: true,
+            members: vec![1],
+        }],
+        complete: true,
+    }));
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    f.obs.drain(1, Duration::minutes(10)).await;
+    // The next pass fails its stack read: the snapshots still store, with the views read
+    // at T0, and the failure is logged.
+    f.clock.advance(Duration::minutes(5));
+    *f.forge.stacks.lock().unwrap() = Some(Err(ObserveError::Transient("reset".into())));
+    enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+        .await
+        .unwrap();
+    assert_eq!(f.obs.drain(1, Duration::minutes(10)).await, (1, 0));
+    let one = stored_stack(&store, 1).await.unwrap();
+    assert_eq!(one.read_at, T0);
+    assert_eq!(one.membership.unwrap().number, 9);
+    assert_eq!(stored_stack(&store, 2).await.unwrap().membership, None);
+    assert!(
+        f.logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("engine: stacks github.com/acme/web: transient"))
+    );
+    // An incomplete list that does not name #1 leaves its stored view too.
+    f.clock.advance(Duration::minutes(5));
+    *f.forge.stacks.lock().unwrap() = Some(Ok(StackList {
+        stacks: vec![],
+        complete: false,
+    }));
+    enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+        .await
+        .unwrap();
+    f.obs.drain(1, Duration::minutes(10)).await;
+    assert_eq!(stored_stack(&store, 1).await.unwrap().read_at, T0);
+});

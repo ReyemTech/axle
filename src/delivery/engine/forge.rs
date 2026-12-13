@@ -235,6 +235,30 @@ pub trait Forge: Send + Sync {
     ) -> Result<Option<Vec<LandedVia>>, ObserveError> {
         Ok(None)
     }
+
+    /// The repository's registered stacks, open or not, newest first, at most the adapter's
+    /// page cap (`StackList::complete`). `Ok(None)`: this forge has no stacks, or the
+    /// repository has them turned off.
+    async fn stacks(&self, _repo: &ForgeRepo) -> Result<Option<StackList>, ObserveError> {
+        Ok(None)
+    }
+}
+
+/// The forge's registered stacks of one repository (`Forge::stacks`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackList {
+    pub stacks: Vec<ForgeStack>,
+    /// Every stack was read; `false` when the list was cut at the adapter's page cap, so a
+    /// change request in none of `stacks` may still be in one.
+    pub complete: bool,
+}
+
+/// One registered stack: its number, whether it is open, and its members bottom to top.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeStack {
+    pub number: i64,
+    pub open: bool,
+    pub members: Vec<i64>,
 }
 
 /// Change requests `Forge::merged_from` reads per page.

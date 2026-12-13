@@ -650,7 +650,11 @@ now** and after a merge from the task page:
 3. Each linked PR that is not open (merged or closed) once, on its own, until its merge or
    close is stored; and the 50 most recently updated PRs over REST (state, branch and title),
    for the [fallback match](#fallback-match-by-short-id).
-4. Only while merged tasks wait for them, the releases (or tags) and deployments, with up to
+4. The repository's GitHub stacks (stacked pull requests registered on GitHub), one list read
+   per pass (pages of 100, at most 2), so each PR's snapshot records which stack it is in and
+   where. A repository without stacks answers 404 and is left alone; a failed read keeps
+   what the last one found. Nothing acts on it yet.
+5. Only while merged tasks wait for them, the releases (or tags) and deployments, with up to
    10 compares a pass ([Released and Deployed from GitHub](#released-and-deployed-from-github)).
 
 What it read is stored as a snapshot per PR (`pr_snapshots`) and written to the task's PR

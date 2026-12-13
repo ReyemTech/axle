@@ -377,6 +377,7 @@ pub(crate) fn to_snapshot(
         extra_errors: Default::default(),
         merge_queue: queue_view(pr),
         main: None,
+        stack: None,
     }
 }
 
