@@ -516,3 +516,105 @@ store_matrix_raw!(
         );
     }
 );
+
+store_matrix_raw!(
+    list_project_forge_links_reads_every_link_at_once,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        raw.execute(
+            "INSERT INTO forge_accounts (id, forge, host, external_id, account_login, \
+             account_kind, app_id, repo_selection, repositories, permissions, events, status, \
+             binding, bound_at, refreshed_at, created_at, updated_at) VALUES \
+             ('01900000-0000-7000-8000-00000000ab01', 'github', 'github.com', '7', 'acme', \
+             'organization', '123', 'all', '[]', '{}', '[]', 'active', 'auto', \
+             '2026-12-12T09:00:00.000000Z', '2026-12-12T09:00:00.000000Z', \
+             '2026-12-12T09:00:00.000000Z', '2026-12-12T09:00:00.000000Z')",
+        )
+        .await;
+        let mut attic = repo("attic", 2);
+        attic.archived = true;
+        sync(
+            &*store,
+            &[repo("web", 1), attic.clone(), repo("gone", 3)],
+            true,
+            T0,
+        )
+        .await;
+        sync(&*store, &[repo("web", 1), attic], true, T1).await;
+        // Installation 9 has no `forge_accounts` row: no login or kind.
+        sync_as(&*store, "9", &[repo("web", 1)], true, T2).await;
+        let web = by_key(&*store, "github.com/acme/web").await;
+        let gone = by_key(&*store, "github.com/acme/gone").await;
+
+        let all = store.list_project_forge_links(None).await.unwrap();
+        assert_eq!(all.len(), 4);
+        let attic_link = all.iter().find(|l| l.full_name == "acme/attic").unwrap();
+        assert!(attic_link.visible && attic_link.archived_upstream);
+        let gone_link = all.iter().find(|l| l.project_id == gone.id).unwrap();
+        assert!(!gone_link.visible);
+        assert_eq!(gone_link.last_seen_at, T0);
+        assert_eq!(gone_link.gone_at, Some(T1));
+
+        // One project's links: most recently seen first, with the account when it is known.
+        let links = store.list_project_forge_links(Some(web.id)).await.unwrap();
+        let got: Vec<(&str, Option<&str>, Option<&str>, OffsetDateTime)> = links
+            .iter()
+            .map(|l| {
+                (
+                    l.account_external_id.as_str(),
+                    l.account_login.as_deref(),
+                    l.account_kind.as_deref(),
+                    l.last_seen_at,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("9", None, None, T2),
+                ("7", Some("acme"), Some("organization"), T1)
+            ]
+        );
+        assert_eq!(links[1].first_seen_at, T0);
+        assert!(
+            store
+                .list_project_forge_links(Some(ProjectId::new()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+// Archiving or unarchiving a repository on the forge is a refresh that flips
+// `archived_upstream`: counted in `refreshed` and in `archived_changed`; a plain refresh
+// counts no flip.
+store_matrix!(
+    an_archive_flip_is_counted,
+    |store: Arc<dyn Store>| async move {
+        let web = repo("web", 1);
+        sync(&*store, std::slice::from_ref(&web), true, T0).await;
+        let same = sync(&*store, std::slice::from_ref(&web), true, T1).await;
+        assert_eq!(
+            same,
+            ForgeRepoSyncOutcome {
+                refreshed: 1,
+                ..Default::default()
+            }
+        );
+        let archived = ForgeRepoSeen {
+            archived: true,
+            ..web.clone()
+        };
+        let flipped = sync(&*store, std::slice::from_ref(&archived), true, T2).await;
+        assert_eq!(
+            flipped,
+            ForgeRepoSyncOutcome {
+                refreshed: 1,
+                archived_changed: 1,
+                ..Default::default()
+            }
+        );
+        let back = sync(&*store, &[web], true, T2 + time::Duration::hours(1)).await;
+        assert_eq!(back.archived_changed, 1, "unarchiving flips it back");
+    }
+);

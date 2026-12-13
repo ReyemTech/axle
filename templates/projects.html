@@ -23,20 +23,35 @@
 </section>
 {% endif %}
 {% if total == 0 %}
+{#- No project yet: the region still listens for the `projects` frame, and the first import
+    re-reads the whole page content (the filters and the search arrive with the rows). -#}
+<div id="project-rows" hx-get="{{ clear_href }}" hx-select="#main" hx-target="#main" hx-swap="outerHTML" hx-trigger="sse:projects delay:500ms">
 {% call ui::empty("No projects yet. One appears when an agent first connects from a folder.", "/ui/connect", "Connect a machine") %}{% endcall %}
+</div>
 {% else %}
+<nav class="segmented project-filters" id="project-filters" aria-label="Show projects" data-search-links="projects-q">{% for f in filters %}<a href="{{ f.href }}" data-filter="{{ f.value }}"{% if f.current %} aria-current="page"{% endif %}>{{ f.label }} <span class="num">{{ f.count }}</span></a>{% endfor %}</nav>
 <form class="list-search" method="get" action="/ui/projects" role="search" hx-boost="false">
+  {% if show != Show::Active %}<input type="hidden" name="show" value="{{ show.value() }}">{% endif %}
   <label for="projects-q">Search projects</label>
   <input id="projects-q" type="search" name="q" value="{{ q }}" placeholder="Name, key or machine" autocomplete="off" data-filter-list="project-list">
   <button type="submit" class="secondary" data-nojs-only>Search</button>
-  {% if !q.is_empty() %}<a href="/ui/projects">Show all {{ total }}</a>{% endif %}
+  {% if !q.is_empty() %}<a href="{{ clear_href }}">Show all {{ in_filter }}</a>{% endif %}
 </form>
+{#- Projects imported, hidden or shown elsewhere (the `projects` frame): the rows and the
+    filters' counts re-read in place. Every row of the filter comes back, not only those
+    matching the query the page was opened with, and the search box (which stays as it is)
+    narrows them again in the browser, so clearing it brings every row back. -#}
+<div id="project-rows" hx-get="{{ clear_href }}" hx-select="#project-rows" hx-select-oob="#project-filters" hx-swap="outerHTML" hx-trigger="sse:projects delay:500ms">
+{% if in_filter == 0 %}
+{% match show %}{% when Show::Active %}{% call ui::empty("No active projects: every project is hidden, no longer visible to the GitHub App, or archived on GitHub. The filters above list them.") %}{% endcall %}{% when Show::Hidden %}{% call ui::empty("No hidden projects. Hide one from its page to keep it out of this list and the pickers.") %}{% endcall %}{% when Show::Gone %}{% call ui::empty("No project has dropped out of the GitHub App's view: every repository an installation listed is still listed.") %}{% endcall %}{% when Show::Archived %}{% call ui::empty("No project's repository is archived on GitHub.") %}{% endcall %}{% endmatch %}
+{% else %}
 <p class="filter-empty" data-filter-empty="project-list"{% if !projects.is_empty() %} hidden{% endif %}>No project matches "<span data-filter-query>{{ q }}</span>". Search by display name, key (github.com/…) or machine.</p>
+{% endif %}
 <ul class="rows project-list" id="project-list" aria-label="Projects">
 {% for p in projects %}
   <li class="row project-item" id="project-{{ p.id }}" data-nav tabindex="-1" data-search="{{ p.search }}">
     <div class="row-main">
-      <a class="row-title" href="/ui/projects/{{ p.id }}"><span class="line-swatch" data-line="{{ p.line }}" aria-hidden="true"></span>{{ p.name }}</a>{% if let Some(host) = p.local_host %}<span class="row-local">local to {{ host }}</span>{% endif %}
+      <a class="row-title" href="/ui/projects/{{ p.id }}"><span class="line-swatch" data-line="{{ p.line }}" aria-hidden="true"></span>{{ p.name }}</a>{% if let Some(host) = p.local_host %}<span class="row-local">local to {{ host }}</span>{% endif %}{% if let Some(s) = p.source %}{% call ui::chip_quiet("source", s, "Where the project came from") %}{% endcall %}{% endif %}{% if let Some(s) = p.state %}{% call ui::chip_quiet("project-state", s) %}{% endcall %}{% endif %}
       <code class="row-key">{% if let Some(url) = p.repo_url %}<a href="{{ url }}" rel="noopener noreferrer" target="_blank">{{ p.key }}<span class="visually-hidden"> (open repository in a new tab)</span></a>{% else %}{{ p.key }}{% endif %}</code>
       <span class="muted">since <time datetime="{{ p.created.iso }}" title="{{ p.created.text }}">{{ p.created.text }}</time></span>
     </div>
@@ -56,5 +71,6 @@
   </li>
 {% endfor %}
 </ul>
+</div>
 {% endif %}
 {% endblock %}

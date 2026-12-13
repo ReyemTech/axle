@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use crate::domain::{Adoption, Project, ProjectDelivery, ProjectId, ProjectSource, TokenId};
 use crate::store::{
     FORGE_SYNC_CHUNK, ForgeRepoSeen, ForgeRepoSync, ForgeRepoSyncOutcome, ProjectActivity,
-    StoreError, StoreResult, is_local_key,
+    ProjectForgeLink, StoreError, StoreResult, is_local_key,
 };
 
 use super::SqliteStore;
@@ -119,8 +119,8 @@ async fn sync_forge_repo(
             .await?
         }
     };
-    let was: Option<i64> = sqlx::query_scalar(
-        "SELECT visible FROM project_forge_repos
+    let was: Option<(i64, bool)> = sqlx::query_as(
+        "SELECT visible, archived_upstream FROM project_forge_repos
           WHERE scope_id = ?1 AND forge = ?2 AND host = ?3 AND account_external_id = ?4
             AND repo_id = ?5",
     )
@@ -174,8 +174,13 @@ async fn sync_forge_repo(
     match (created, was) {
         (true, _) => out.created += 1,
         (false, None) => out.linked += 1,
-        (false, Some(0)) => out.back += 1,
-        (false, Some(_)) => out.refreshed += 1,
+        (false, Some((0, _))) => out.back += 1,
+        (false, Some((_, archived))) => {
+            out.refreshed += 1;
+            if archived != repo.archived {
+                out.archived_changed += 1;
+            }
+        }
     }
     Ok(())
 }
@@ -977,6 +982,50 @@ impl SqliteStore {
             return Err(StoreError::NotFound("project"));
         }
         Ok(())
+    }
+
+    pub(super) async fn list_project_forge_links(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<Vec<ProjectForgeLink>> {
+        let in_scope = self.db.scope();
+        // A merged project's id names its survivor, as `get_project`.
+        let rows = sqlx::query(
+            "SELECT f.project_id, f.forge, f.host, f.account_external_id, a.account_login,
+                    a.account_kind, f.repo_id, f.full_name, f.visible, f.archived_upstream,
+                    f.first_seen_at, f.last_seen_at, f.gone_at
+               FROM project_forge_repos f
+               LEFT JOIN forge_accounts a
+                 ON a.scope_id = ?1 AND a.forge = f.forge AND a.host = f.host
+                AND a.external_id = f.account_external_id
+              WHERE f.scope_id = ?1
+                AND (?2 IS NULL OR f.project_id = COALESCE((SELECT merged_into FROM projects
+                      WHERE scope_id = ?1 AND id = ?2), ?2))
+              ORDER BY f.project_id, f.visible DESC, f.last_seen_at DESC, f.repo_id",
+        )
+        .bind(in_scope)
+        .bind(project.map(|p| p.to_string()))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(ProjectForgeLink {
+                    project_id: uuid_of(row.try_get("project_id")?)?,
+                    forge: row.try_get("forge")?,
+                    host: row.try_get("host")?,
+                    account_external_id: row.try_get("account_external_id")?,
+                    account_login: row.try_get("account_login")?,
+                    account_kind: row.try_get("account_kind")?,
+                    repo_id: row.try_get("repo_id")?,
+                    full_name: row.try_get("full_name")?,
+                    visible: row.try_get::<i64, _>("visible")? != 0,
+                    archived_upstream: row.try_get::<i64, _>("archived_upstream")? != 0,
+                    first_seen_at: ts::dec(row.try_get("first_seen_at")?)?,
+                    last_seen_at: ts::dec(row.try_get("last_seen_at")?)?,
+                    gone_at: opt_ts(row, "gone_at")?,
+                })
+            })
+            .collect()
     }
 
     pub(super) async fn rename_project(

@@ -373,6 +373,14 @@ impl Store for PausingStore {
         self.inner.set_project_hidden(id, hidden, now).await
     }
 
+    async fn list_project_forge_links(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<Vec<axle::store::ProjectForgeLink>> {
+        self.before("list_project_forge_links").await;
+        self.inner.list_project_forge_links(project).await
+    }
+
     async fn local_project(
         &self,
         host: &str,

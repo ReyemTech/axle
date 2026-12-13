@@ -604,3 +604,27 @@ async fn move_into_another_project_lists_git_projects_and_moves() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
 }
+
+// Switching filters keeps the search. Without script the server writes the submitted `q`
+// into every filter link; with script, typing filters in place, so app.js copies the box's
+// live text into the links (`data-search-links`), also after the filters re-read in place.
+#[tokio::test]
+async fn project_filters_keep_the_search() {
+    let app = app().await;
+    app.agent(INFRA, "mbp", "claude-code").await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/projects?q=infra", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(
+        page.attrs("#project-filters", "data-search-links"),
+        ["projects-q"]
+    );
+    let hrefs = page.attrs("#project-filters a", "href");
+    assert!(!hrefs.is_empty());
+    assert!(hrefs.iter().all(|h| h.contains("q=infra")), "{hrefs:?}");
+    let js = include_str!("../../static/app.js");
+    assert!(js.contains("[data-search-links]"));
+    assert!(js.contains("syncSearchLinks();"));
+    assert!(js.contains("url.searchParams.set(\"q\", q)"));
+    assert!(js.contains("htmx:oobAfterSwap\", syncSearchLinks"));
+}

@@ -1014,15 +1014,29 @@ answers are written by the agent, so they are shown as plain text, never as mark
 
 Projects appear here on first contact. **Projects** lists every project, whatever the
 [project scope](#the-top-bar), one row each: the display name (it opens the project's page),
-"local to mac" for a [local project](concepts.md#local-projects), the key (a plain
-`host/path` key links to its repository) and when it first appeared. A second line gives its
+"local to mac" for a [local project](concepts.md#local-projects), a source chip ("GitHub
+App · acme" for a repository an App installation listed, "agent checkout" for one an
+agent's checkout named first), the key (a plain `host/path` key links to its repository)
+and when it first appeared. A second line gives its
 state in words: tasks by state (**open**, **claimed**, **blocked**, **review**,
 **shipping**, each a link to that column on the Board), its delivery stages ("Stages: In PR
 · Merged · Released", or "Stages: off"), its autonomy ("Autonomy: pick up", or the amber
 "Autonomy held · …"), its delivery source ("Delivery: ok", a failure, or "no GitHub
 source"), and whether peers' requests auto-start. **Open <name> →** ends the row.
 
-**Search projects** narrows the list by name, key or machine as you type (without
+Above the list, four filters sort every project into exactly one of them, each a word with
+its count: **Active** (the default), **Hidden** (you hid it from its page), **No longer
+visible** (every App installation that listed its repository has stopped listing it) and
+**Archived on GitHub** (its repository is archived). A hidden project counts as Hidden even
+when its repository is also gone or archived, and a gone one as No longer visible. Each
+filter is a plain link (`?show=hidden`, `?show=gone`, `?show=archived`) that keeps the
+search; rows outside Active carry their state as a chip in words ("hidden", "no longer
+visible to the GitHub App", "archived on GitHub"), and an empty filter says what it would
+hold. When projects are imported from an App listing, hidden or shown, or drop out of (or
+come back into) an installation's view, the rows and the counts refresh in place; the
+search box keeps what you typed.
+
+**Search projects** narrows the current filter by name, key or machine as you type (without
 JavaScript, press **Search**; `?q=` is the same search as a link). With nothing left it says
 so. An old link to a row (`/ui/projects#project-<id>`) opens that project's page.
 
@@ -1062,7 +1076,10 @@ into; a git project has none.
 ### A project's page
 
 `/ui/projects/<id>` has the project's name, key and machine, then **Rename…** (and, for a
-local project, **Move into another project…**), **Open board** and **Settings for <name>** (its overrides on the [Settings page](#settings)). An
+local project, **Move into another project…**), **Hide** (or **Unhide**), **Open board** and **Settings for <name>** (its overrides on the [Settings page](#settings)).
+**Hide** takes the project out of the list's Active filter and the project pickers; its
+tasks, board and history stay as they are, and **Unhide** brings it back. Open Projects
+lists and pickers in other tabs follow at once. An
 **On this page** index (a row of links on a phone) jumps to its sections; each section has
 an address of its own (`#delivery`, `#webhook`, `#autonomy`, `#wake-ups`, `#overrides`), so
 the board's autonomy chip, Home's "Autonomy held" row and the Settings page link straight
@@ -1073,7 +1090,11 @@ for the new display name; the key stays the same), **Rotate secret…**, **Delet
 and **Turn autonomy off…**. Without JavaScript each is a disclosure with the same sentence
 and button, so every act still takes a second, deliberate click.
 
-- **Summary**: the GitHub source's health ("GitHub: ok, checked 40s ago" or the failure in
+- **Summary**: for a hidden project, "Hidden 2d ago" and what that means; for a repository
+  the GitHub App no longer lists or that is archived, a chip saying so; one line per App
+  installation that listed the repository: "Last seen via the GitHub App installation acme
+  1h ago as acme/web" (the account links to the installation's settings on GitHub), or "No
+  longer listed; last seen … gone since …". Then the GitHub source's health ("GitHub: ok, checked 40s ago" or the failure in
   words, and the token's expiry when GitHub reports one), or that the project has no GitHub
   source. Without `AXL_GITHUB_MERGE_TOKEN`, a project using the GitHub source shows "Review
   rounds not requested": Axle cannot post `@codex review`, so each PR's agent is asked

@@ -497,6 +497,17 @@ impl Store for MeteredStore {
         out
     }
 
+    async fn list_project_forge_links(
+        &self,
+        project: Option<ProjectId>,
+    ) -> StoreResult<Vec<ProjectForgeLink>> {
+        self.timed(
+            "list_project_forge_links",
+            self.inner.list_project_forge_links(project),
+        )
+        .await
+    }
+
     async fn local_project(
         &self,
         host: &str,

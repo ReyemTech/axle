@@ -1771,6 +1771,11 @@ html:not(.js) [data-js-only] { display: none; }
 .project-facts { flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; font-size: 12.5px; }
 .project-facts .chip { white-space: normal; }
 .row-open { font-size: 13px; font-weight: 600; white-space: nowrap; }
+/* The list's filters (Active, Hidden, No longer visible, Archived on GitHub), each a word and its count. */
+.project-filters { width: fit-content; max-width: 100%; flex-wrap: wrap; margin: 0 0 10px; }
+.project-filters .num { margin-left: 6px; font-variant-numeric: tabular-nums; }
+.project-hide { margin: 0; }
+.project-app-link time, .project-hidden time { font-variant-numeric: tabular-nums; }
 /* A project's page. */
 .breadcrumb { margin: 0 0 4px; font-size: 13px; }
 .project-ident { display: inline-flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }

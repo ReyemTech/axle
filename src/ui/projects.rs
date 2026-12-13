@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use askama::Template;
 use axum::Extension;
 use axum::extract::{Path, Query, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use super::SessionCtx;
@@ -25,7 +25,9 @@ use super::components::{ConfirmDialog, Nav, PickerOptions, Shell};
 use super::signals::{FreshSecret, SignalPanel};
 use super::task_page::Stamp;
 use super::views::{Labels, UiError, UiResult, html};
-use crate::domain::{DISPLAY_NAME_MAX, DeliveryStage, Project, ProjectId, TaskStatus};
+use crate::domain::{
+    DISPLAY_NAME_MAX, DeliveryStage, Project, ProjectId, ProjectSource, TaskStatus,
+};
 use crate::http::AppState;
 
 // ---------------------------------------------------------------- list
@@ -36,6 +38,111 @@ pub struct ProjectsQuery {
     /// with script the box filters as you type).
     #[serde(default)]
     pub q: Option<String>,
+    /// Which projects to list: `active` (the default), `hidden`, `gone` or `archived`.
+    #[serde(default)]
+    pub show: Option<String>,
+}
+
+/// The Projects list's filters. Every project is in exactly one, checked in this order:
+/// hidden by the human, then no longer visible to any App installation, then archived on
+/// GitHub; everything else is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Show {
+    Active,
+    Hidden,
+    Gone,
+    Archived,
+}
+
+impl Show {
+    pub const ALL: [Show; 4] = [Show::Active, Show::Hidden, Show::Gone, Show::Archived];
+
+    /// The `?show=` value; anything unknown is `Active`.
+    pub fn parse(s: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|f| f.value() == s)
+            .unwrap_or(Show::Active)
+    }
+
+    pub fn value(self) -> &'static str {
+        match self {
+            Show::Active => "active",
+            Show::Hidden => "hidden",
+            Show::Gone => "gone",
+            Show::Archived => "archived",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Show::Active => "Active",
+            Show::Hidden => "Hidden",
+            Show::Gone => "No longer visible",
+            Show::Archived => "Archived on GitHub",
+        }
+    }
+
+    /// The filter project `p` is in; `archived` when one of its visible repository links is
+    /// archived on the forge.
+    pub fn of(p: &Project, archived: bool) -> Self {
+        if p.hidden_at.is_some() {
+            Show::Hidden
+        } else if p.no_longer_visible() {
+            Show::Gone
+        } else if archived {
+            Show::Archived
+        } else {
+            Show::Active
+        }
+    }
+
+    /// The list's link for this filter, keeping the search `q`.
+    fn href(self, q: &str) -> String {
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        if self != Show::Active {
+            pairs.push(("show", self.value()));
+        }
+        if !q.is_empty() {
+            pairs.push(("q", q));
+        }
+        if pairs.is_empty() {
+            return "/ui/projects".into();
+        }
+        format!(
+            "/ui/projects?{}",
+            serde_urlencoded::to_string(&pairs).unwrap_or_default()
+        )
+    }
+}
+
+/// One filter link above the list: its words and how many projects it has.
+pub struct FilterLink {
+    pub value: &'static str,
+    pub label: &'static str,
+    pub count: usize,
+    pub href: String,
+    pub current: bool,
+}
+
+/// The source chip's words: "GitHub App · acme" or "agent checkout"; `None` for a local
+/// project (its "local to <host>" already says so).
+fn source_text(p: &Project) -> Option<String> {
+    match (p.source.account(), &p.source) {
+        (Some(account), _) => Some(format!("GitHub App · {account}")),
+        (None, ProjectSource::AgentCheckout) => Some("agent checkout".into()),
+        (None, _) => None,
+    }
+}
+
+/// The state chip's words for a project that is not active.
+fn state_text(show: Show) -> Option<&'static str> {
+    match show {
+        Show::Active => None,
+        Show::Hidden => Some("hidden"),
+        Show::Gone => Some("no longer visible to the GitHub App"),
+        Show::Archived => Some("archived on GitHub"),
+    }
 }
 
 /// One project's row on the list.
@@ -46,6 +153,11 @@ pub struct ListRow {
     pub repo_url: Option<String>,
     pub line: u8,
     pub local_host: Option<String>,
+    /// "GitHub App · acme" or "agent checkout" (none for a local project).
+    pub source: Option<String>,
+    /// "hidden", "no longer visible to the GitHub App", "archived on GitHub"; `None` when
+    /// active.
+    pub state: Option<&'static str>,
     pub created: Stamp,
     /// `(aspect, word, count, board link)` per state.
     pub counts: Vec<(&'static str, &'static str, usize, String)>,
@@ -74,8 +186,15 @@ pub struct ListRow {
 struct ProjectsPage {
     shell: Shell,
     projects: Vec<ListRow>,
-    /// How many projects there are before the search.
+    /// How many projects there are, in every filter.
     total: usize,
+    /// How many projects the current filter has before the search.
+    in_filter: usize,
+    filters: Vec<FilterLink>,
+    show: Show,
+    /// The current filter's link without the search ("Show all"); the live refresh re-fetches
+    /// it, and the search box narrows the rows in the browser.
+    clear_href: String,
     q: String,
     webhooks: Option<super::admin::WebhookBlock>,
 }
@@ -130,11 +249,36 @@ pub async fn projects(
             counts.entry(t.project_id).or_default()[col] += 1;
         }
     }
+    // Every project's repository links in one read: which are archived on GitHub.
+    let archived: std::collections::HashSet<ProjectId> = state
+        .store
+        .list_project_forge_links(None)
+        .await?
+        .into_iter()
+        .filter(|l| l.visible && l.archived_upstream)
+        .map(|l| l.project_id)
+        .collect();
+    let show = Show::parse(query.show.as_deref().unwrap_or_default());
     let q = query.q.unwrap_or_default().trim().to_string();
     let needle = q.to_lowercase();
     let total = all.len();
+    let of = |p: &Project| Show::of(p, archived.contains(&p.id));
+    let filters: Vec<FilterLink> = Show::ALL
+        .into_iter()
+        .map(|f| FilterLink {
+            value: f.value(),
+            label: f.label(),
+            count: all.iter().filter(|p| of(p) == f).count(),
+            href: f.href(&q),
+            current: f == show,
+        })
+        .collect();
+    let in_filter = filters.iter().find(|f| f.current).map_or(0, |f| f.count);
     let mut projects: Vec<ListRow> = Vec::with_capacity(all.len());
     for p in &all {
+        if of(p) != show {
+            continue;
+        }
         let search = format!(
             "{} {} {}",
             p.display_name,
@@ -166,6 +310,8 @@ pub async fn projects(
             repo_url: repo_url(&p.key),
             line: labels.project(p.id).line,
             local_host: p.local_host.clone(),
+            source: source_text(p),
+            state: state_text(show),
             created: Stamp::new(now, p.created_at),
             counts: vec![
                 ("open", "open", c[0], board(Some("open"))),
@@ -201,6 +347,10 @@ pub async fn projects(
         },
         projects,
         total,
+        in_filter,
+        filters,
+        show,
+        clear_href: show.href(""),
         q,
         webhooks,
     })
@@ -278,6 +428,55 @@ pub struct Detail {
     pub health: Option<String>,
     pub no_writes: Option<&'static str>,
     pub auto_start: bool,
+    /// When the human hid the project; `None` when it shows in the default lists.
+    pub hidden: Option<Stamp>,
+    /// "no longer visible to the GitHub App" or "archived on GitHub" (the state chip).
+    pub state: Option<&'static str>,
+    /// One line per App installation that listed the repository.
+    pub links: Vec<LinkLine>,
+}
+
+/// "Last seen via the GitHub App installation acme": one repository link on the project
+/// page.
+pub struct LinkLine {
+    /// The installation's account login, or "installation <id>" when its row is gone.
+    pub account: String,
+    /// The installation's settings page on the forge, when the installation is known.
+    pub href: Option<String>,
+    /// `owner/name` when last seen.
+    pub full_name: String,
+    pub visible: bool,
+    pub archived: bool,
+    pub last_seen: Stamp,
+    pub gone: Option<Stamp>,
+}
+
+impl LinkLine {
+    fn of(l: &crate::store::ProjectForgeLink, now: time::OffsetDateTime) -> Self {
+        let href = match (&l.account_login, &l.account_kind) {
+            (Some(login), Some(kind)) => l.account_external_id.parse::<i64>().ok().map(|id| {
+                crate::delivery::github::app_sync::installation_url(
+                    &format!("https://{}", l.host),
+                    kind,
+                    login,
+                    id,
+                )
+            }),
+            _ => None,
+        };
+        Self {
+            account: l
+                .account_login
+                .clone()
+                .unwrap_or_else(|| format!("installation {}", l.account_external_id)),
+            href,
+            full_name: l.full_name.clone(),
+            visible: l.visible,
+            archived: l.archived_upstream,
+            last_seen: Stamp::new(now, l.last_seen_at),
+            gone: l.gone_at.map(|t| Stamp::new(now, t)),
+        }
+    }
 }
 
 #[derive(Template)]
@@ -417,6 +616,9 @@ pub async fn render_detail(
         ),
     };
     let keys_hold = |k: &str| all.iter().any(|q| q.key == k);
+    let links = state.store.list_project_forge_links(Some(p.id)).await?;
+    let archived = links.iter().any(|l| l.visible && l.archived_upstream);
+    let shown = Show::of(p, archived);
     html(&ProjectDetailPage {
         shell: Shell::load(state, session, Nav::Projects).await?,
         p: Detail {
@@ -445,6 +647,15 @@ pub async fn render_detail(
                 health.no_writes(p.id)
             },
             auto_start: effective.auto_start_peer_requests(),
+            hidden: p.hidden_at.map(|t| Stamp::new(now, t)),
+            // Hidden shows as its own line with Unhide; the chip names the App's state.
+            state: state_text(match shown {
+                Show::Hidden if p.no_longer_visible() => Show::Gone,
+                Show::Hidden if archived => Show::Archived,
+                Show::Hidden => Show::Active,
+                s => s,
+            }),
+            links: links.iter().map(|l| LinkLine::of(l, now)).collect(),
         },
         autonomy,
         overrides,
@@ -455,6 +666,40 @@ pub async fn render_detail(
         delete,
         token_expiry,
     })
+}
+
+#[derive(Deserialize)]
+pub struct HiddenForm {
+    /// `on` hides the project; anything else shows it again.
+    #[serde(default)]
+    hidden: String,
+}
+
+/// `POST /ui/projects/{id}/hidden` (`csrf`, `hidden=on|off`): Hide or Unhide. A hidden
+/// project leaves the Projects list's Active filter (it is under Hidden) and the pickers;
+/// its tasks, board and history stay as they are. Back to the project's page.
+pub async fn set_hidden(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    axum::Form(form): axum::Form<HiddenForm>,
+) -> UiResult<Response> {
+    let id: ProjectId = id
+        .parse()
+        .map_err(|_| UiError::NotFound("No such project."))?;
+    // Through the service, which also publishes `ProjectsChanged` (open lists re-read).
+    match crate::service::forge_projects::set_project_hidden(
+        &*state.store,
+        &state.bus,
+        id,
+        form.hidden == "on",
+        state.clock.now(),
+    )
+    .await
+    {
+        Ok(()) => Ok(axum::response::Redirect::to(&format!("/ui/projects/{id}")).into_response()),
+        Err(crate::store::StoreError::NotFound(_)) => Err(UiError::NotFound("No such project.")),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Where a project action returns: `back` when it is one of the Projects pages, else

@@ -74,6 +74,15 @@ async fn fx() -> Fx {
     }
 }
 
+/// The listing of `names`, each archived on the forge or not.
+fn repos_archived(names: &[(i64, &str, bool)]) -> Value {
+    let list: Vec<_> = names
+        .iter()
+        .map(|(id, n, archived)| json!({ "id": id, "full_name": n, "archived": archived }))
+        .collect();
+    json!({ "repositories": list })
+}
+
 fn repos(names: &[(i64, &str)]) -> Value {
     let list: Vec<_> = names
         .iter()
@@ -373,5 +382,44 @@ async fn a_listing_that_changes_projects_publishes_projects_changed() {
             .unwrap()
             .hidden_at
             .is_some()
+    );
+}
+
+// Archiving or unarchiving a visible repository on GitHub changes the Projects page's
+// Archived filter, so the listing that sees it publishes `ProjectsChanged`; a refresh that
+// changes nothing does not.
+#[tokio::test]
+async fn an_archive_flip_publishes_projects_changed() {
+    let f = fx().await;
+    f.bind(RepoSelection::All, AccountStatus::Active).await;
+    let mut rx = f.bus.subscribe();
+    f.page(
+        1,
+        vec![
+            StubResponse::ok(repos_archived(&[(1, "acme/web", false)])),
+            StubResponse::ok(repos_archived(&[(1, "acme/web", false)])),
+            StubResponse::ok(repos_archived(&[(1, "acme/web", true)])),
+            StubResponse::ok(repos_archived(&[(1, "acme/web", false)])),
+        ],
+    );
+    f.reconcile().await;
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        Event::ProjectsChanged { changed: 1 }
+    );
+    let same = f.reconcile().await;
+    assert_eq!((same.refreshed, same.archived_changed), (1, 0));
+    assert!(rx.try_recv().is_err(), "a no-op refresh publishes nothing");
+    let archived = f.reconcile().await;
+    assert_eq!((archived.refreshed, archived.archived_changed), (1, 1));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        Event::ProjectsChanged { changed: 1 }
+    );
+    f.reconcile().await;
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        Event::ProjectsChanged { changed: 1 },
+        "unarchiving publishes too"
     );
 }

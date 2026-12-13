@@ -217,9 +217,33 @@
       }
     });
   }
+  // Links that keep a page's search (the Projects filters: nav[data-search-links="<input
+  // id>"]) carry the box's live text as their `q`, since typing filters in place and never
+  // reloads the page. Without script the server writes the submitted `q` into them.
+  function syncSearchLinks() {
+    document.querySelectorAll("[data-search-links]").forEach(function (nav) {
+      var input = document.getElementById(nav.getAttribute("data-search-links"));
+      if (!input) return;
+      var q = input.value.trim();
+      nav.querySelectorAll("a[href]").forEach(function (a) {
+        var url = new URL(a.getAttribute("href"), window.location.href);
+        if (q === "") url.searchParams.delete("q");
+        else url.searchParams.set("q", q);
+        a.setAttribute("href", url.pathname + url.search + url.hash);
+      });
+    });
+  }
   document.addEventListener("input", function (e) {
-    if (e.target instanceof Element && e.target.hasAttribute("data-filter-list")) applySearch();
+    if (e.target instanceof Element && e.target.hasAttribute("data-filter-list")) {
+      applySearch();
+      syncSearchLinks();
+    }
   });
+  // The filters' counts re-read in place (out of band): their links come back with the
+  // page's original `q`.
+  document.addEventListener("htmx:afterSettle", syncSearchLinks);
+  document.addEventListener("htmx:oobAfterSwap", syncSearchLinks);
+  syncSearchLinks();
   document.addEventListener("submit", function (e) {
     var form = e.target;
     if (form instanceof HTMLFormElement && form.querySelector("input[data-filter-list]")) {
