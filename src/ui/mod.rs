@@ -458,11 +458,12 @@ fn trusted(state: &AppState, headers: &HeaderMap) -> bool {
 }
 
 /// Signed-in routes: loads the session (or starts one for a trusted-header request, or for
-/// anyone when the UI has no sign-in), sends
-/// anyone else to the login page, and rejects a non-GET request without the session's CSRF
-/// token with 403. A non-GET request that just started a session (its own was unknown) is not
-/// performed but sent back to retry ([`session_refreshed`]); a token that does not match a
-/// live session is still a 403.
+/// anyone when the UI has no sign-in) and sends anyone else to the login page. A non-GET
+/// request is performed only with its session's CSRF token: one that just started a session
+/// (its own was unknown) is sent back to retry ([`session_refreshed`]), and one whose token
+/// is missing or does not match its live session is a 403 ([`csrf_refused`]; htmx also gets
+/// `HX-Refresh`), so a stale tab reloads instead of failing every click.
+/// A live stream that started a session tells its page to reload ([`SessionRenewed`]).
 async fn require_session(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let now = state.clock.now();
     let mut session = session_cookie(&state, req.headers()).and_then(|id| state.ui.get(id, now));
@@ -491,7 +492,11 @@ async fn require_session(State(state): State<AppState>, req: Request, next: Next
         }
         let (ok, rebuilt) = csrf_ok(req, &session.csrf).await;
         if !ok {
-            return views::error_page(StatusCode::FORBIDDEN, "Missing or invalid CSRF token.");
+            // A live session, but not this page's token (a tab left open across a session
+            // renewal, or a forged request): a 403, and nothing is done. An htmx page also
+            // reloads (`HX-Refresh`) with a one-shot notice, so a stale tab heals on its first
+            // refused click.
+            return csrf_refused(&state, rebuilt.headers());
         }
         req = rebuilt;
     } else if !req.headers().contains_key("hx-request")
@@ -501,6 +506,11 @@ async fn require_session(State(state): State<AppState>, req: Request, next: Next
         // The page after a refresh shows the notice once.
         session.notice = Some(SESSION_REFRESHED);
         clear_notice = Some(ui_cookie(&state, &state.ui.notice_cookie, "", 0));
+    }
+    // A background GET (the live stream) that started a fresh session: the page that opened
+    // it holds the old session's CSRF token, so `live` tells it to reload first.
+    if new_cookie.is_some() && background_get(req.headers(), req.uri().path()) {
+        req.extensions_mut().insert(SessionRenewed);
     }
     req.extensions_mut().insert(session);
     // An htmx request that started a fresh session (an expired one, a restart): the page's
@@ -516,6 +526,48 @@ async fn require_session(State(state): State<AppState>, req: Request, next: Next
             .insert("hx-refresh", HeaderValue::from_static("true"));
     }
     res
+}
+
+/// Marks a background GET (`background_get`) that started a fresh session: the page behind it
+/// must reload to pick up the new session's CSRF token (`live` sends `reload` first).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SessionRenewed;
+
+/// Whether a GET is made by a page in the background rather than by a navigation or htmx:
+/// the live stream (`/ui/live`, or anything asking for `text/event-stream`). Such a request
+/// cannot carry `HX-Refresh`, so a renewed session is announced in the stream instead.
+fn background_get(headers: &HeaderMap, path: &str) -> bool {
+    path == "/ui/live"
+        || headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("text/event-stream"))
+}
+
+/// A non-GET request whose CSRF token does not match its live session (or is missing): a
+/// 403, and nothing is performed. The one-shot notice is set, so the next page says the
+/// session was refreshed; an htmx page also gets `HX-Refresh`, so it reloads with the
+/// session's current token instead of failing every later click.
+fn csrf_refused(state: &AppState, headers: &HeaderMap) -> Response {
+    let mut res = views::error_page(StatusCode::FORBIDDEN, "Missing or invalid CSRF token.");
+    if headers.contains_key("hx-request") {
+        res.headers_mut()
+            .insert("hx-refresh", HeaderValue::from_static("true"));
+    }
+    let notice = ui_cookie(state, &state.ui.notice_cookie, "1", 60);
+    res.headers_mut().append(header::SET_COOKIE, notice);
+    res
+}
+
+/// Where a refused form goes back to: a same-origin `Referer` under `/ui`, else the overview.
+fn back_to(headers: &HeaderMap, uri: &axum::http::Uri) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| uri.authority().map(|a| a.to_string()));
+    host.and_then(|host| same_origin_back(headers, &host))
+        .unwrap_or_else(|| "/ui/".to_string())
 }
 
 /// A non-GET request whose session was unknown (a fresh one was just started): a 303 back to
@@ -534,15 +586,7 @@ fn session_refreshed(
             .insert("hx-refresh", HeaderValue::from_static("true"));
         res
     } else {
-        let host = headers
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-            .or_else(|| uri.authority().map(|a| a.to_string()));
-        let back = host
-            .and_then(|host| same_origin_back(headers, &host))
-            .unwrap_or_else(|| "/ui/".to_string());
-        Redirect::to(&back).into_response()
+        Redirect::to(&back_to(headers, uri)).into_response()
     };
     let notice = ui_cookie(state, &state.ui.notice_cookie, "1", 60);
     res.headers_mut().append(header::SET_COOKIE, session_cookie);
@@ -728,6 +772,7 @@ async fn logout(
 async fn live(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
+    renewed: Option<Extension<SessionRenewed>>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     // Subscribe before responding, so nothing published after this request is missed.
     let rx = state.bus.subscribe();
@@ -739,7 +784,14 @@ async fn live(
     // Counted while the stream lives: dropped when it ends or the page goes away.
     let counted = state.metrics.sse_subscriber(crate::metrics::SseStream::Ui);
     let init = (rx, pulse_rx, recheck, state, session.id, counted);
-    let first: Vec<views::Frames> = latest.map(|p| (*p).clone()).into_iter().collect();
+    // A stream that started a fresh session (a restart, an expiry) first tells its page to
+    // reload, so the page's CSRF token is the new session's (static/app.js).
+    let reload: Option<views::Frames> =
+        renewed.map(|_| vec![("reload".to_string(), "session renewed".to_string())]);
+    let first: Vec<views::Frames> = reload
+        .into_iter()
+        .chain(latest.map(|p| (*p).clone()))
+        .collect();
     let stream = futures_util::stream::iter(first)
         .chain(futures_util::stream::unfold(
             init,

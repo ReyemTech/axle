@@ -632,6 +632,24 @@
     if (e.target === document.body) markCurrentTab();
   });
 
+  // The live stream's first event is `reload` when it had to start a fresh session (the
+  // server restarted, or the session expired): this page's CSRF token is the old session's,
+  // so reload to pick up the new one. Once per 30 seconds at most, so a browser that drops
+  // the cookie cannot loop.
+  function reloadOnRenewedSession() {
+    var now = Date.now();
+    var last = 0;
+    try {
+      last = Number(sessionStorage.getItem("axl-session-reload") || 0);
+      sessionStorage.setItem("axl-session-reload", String(now));
+    } catch (_) {}
+    if (now - last > 30000) location.reload();
+  }
+  document.addEventListener("htmx:sseOpen", function (e) {
+    var source = e.detail && e.detail.source;
+    if (source) source.addEventListener("reload", reloadOnRenewedSession);
+  });
+
   // A pushed region (the Needs you strip) waits while something is being written in it,
   // like a re-fetch does; it catches up once the draft is gone.
   document.addEventListener("htmx:sseBeforeMessage", function (e) {

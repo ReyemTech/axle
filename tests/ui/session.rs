@@ -142,11 +142,29 @@ async fn unknown_session_post_is_sent_back_with_a_notice_and_not_performed() {
     }
     assert!(!cancelled().await);
 
-    // A live session with a wrong token is still a 403, and nothing happens.
-    let page = app.send(post(&fresh, "wrong", "")).await;
-    assert_eq!(page.status, StatusCode::FORBIDDEN);
-    assert!(page.text().contains("Missing or invalid CSRF token"));
-    assert!(!cancelled().await);
+    // A live session with a stale token (a tab left open across a renewal) or none: still a
+    // 403, nothing happens, and the next page shows the notice.
+    for token in ["wrong", ""] {
+        let res = app
+            .router
+            .clone()
+            .oneshot(post(
+                &fresh,
+                token,
+                &format!("http://127.0.0.1:7420{page_path}"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{token:?}");
+        assert!(res.headers().get("hx-refresh").is_none(), "not htmx");
+        let cookies = set_cookies(&res);
+        assert_eq!(cookies.len(), 1, "the session stays: {cookies:?}");
+        assert!(
+            cookies[0].starts_with(&format!("{name}_notice=1")),
+            "{cookies:?}"
+        );
+        assert!(!cancelled().await);
+    }
 
     // The retry with the fresh session's token goes through.
     let page = app.send(post(&fresh, &csrf, "")).await;
@@ -182,7 +200,8 @@ async fn unknown_session_htmx_post_asks_for_a_refresh() {
     let after = app.state.store.get_task(task.id).await.unwrap().unwrap();
     assert_ne!(after.status, TaskStatus::Cancelled);
 
-    // On a live session a wrong htmx token is a 403, with no refresh.
+    // On a live session a stale htmx token (the page outlived a renewal) is still a 403 and
+    // does nothing, but the page reloads to pick up the session's token, with the notice.
     let fresh = cookie_pair(&cookies[0]);
     let res = app
         .router
@@ -191,7 +210,13 @@ async fn unknown_session_htmx_post_asks_for_a_refresh() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    assert!(res.headers().get("hx-refresh").is_none());
+    assert_eq!(res.headers()["hx-refresh"], "true");
+    let cookies = set_cookies(&res);
+    assert_eq!(cookies.len(), 1, "the session stays: {cookies:?}");
+    assert!(
+        cookies[0].starts_with(&format!("{name}_notice=1")),
+        "{cookies:?}"
+    );
     let after = app.state.store.get_task(task.id).await.unwrap().unwrap();
     assert_ne!(after.status, TaskStatus::Cancelled);
 }
@@ -419,4 +444,90 @@ async fn explicit_plan_paths_are_primary_buttons() {
     assert_eq!(done.status, StatusCode::SEE_OTHER);
     let detail = app.state.tasks.get(other.id).await.unwrap();
     assert_eq!(detail.task.status, TaskStatus::Claimed);
+}
+
+/// After a restart (or an expiry) an open tab's live stream reconnects with a cookie the
+/// server no longer knows: it starts a fresh session, and its first event tells the page to
+/// reload, so the page's CSRF token is the new session's.
+#[tokio::test]
+async fn live_stream_on_an_unknown_session_tells_the_page_to_reload() {
+    let app = open_app(&[]).await;
+    let name = app.state.ui.cookie().to_string();
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/ui/live")
+                .header(header::HOST, "127.0.0.1:7420")
+                .header(header::COOKIE, format!("{name}=0000"))
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let cookies = set_cookies(&res);
+    assert!(cookies[0].starts_with(&format!("{name}=")), "{cookies:?}");
+    assert!(
+        !cookies[0].starts_with(&format!("{name}=0000")),
+        "{cookies:?}"
+    );
+    let mut stream = res
+        .into_body()
+        .into_data_stream()
+        .map(|c| String::from_utf8(c.unwrap().to_vec()).unwrap());
+    let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("a first event")
+        .expect("a chunk");
+    let first_event = first
+        .lines()
+        .find_map(|l| l.strip_prefix("event:"))
+        .map(str::trim);
+    assert_eq!(first_event, Some("reload"), "{first}");
+
+    // The reloaded page carries the new cookie: its stream starts no session and sends no
+    // reload, so the page does not loop.
+    let fresh = cookie_pair(&cookies[0]);
+    let res = app
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/ui/live")
+                .header(header::HOST, "127.0.0.1:7420")
+                .header(header::COOKIE, &fresh)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(set_cookies(&res).is_empty(), "the session is known");
+    let mut stream = res
+        .into_body()
+        .into_data_stream()
+        .map(|c| String::from_utf8(c.unwrap().to_vec()).unwrap());
+    assert!(
+        wait_for_event(&mut stream, "reload", Duration::from_millis(500))
+            .await
+            .is_none()
+    );
+}
+
+#[test]
+fn app_js_reloads_when_the_live_stream_says_the_session_was_renewed() {
+    let js = include_str!("../../static/app.js");
+    assert!(
+        js.contains("htmx:sseOpen"),
+        "listens for the stream opening"
+    );
+    assert!(
+        js.contains("source.addEventListener(\"reload\", reloadOnRenewedSession)"),
+        "reloads on the stream's reload event"
+    );
+    assert!(js.contains("location.reload()"));
+    assert!(
+        js.contains("axl-session-reload"),
+        "guards against a reload loop"
+    );
 }

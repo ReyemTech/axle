@@ -18,8 +18,15 @@ using one would sign you out of the other. The name stays the same across restar
 Sessions live in the server's memory, so a restart forgets them. If you then press a button
 or send a form with a session the server does not know, nothing is done: the page reloads
 with a fresh session and shows **Your session was refreshed, please try again.** Send it
-again. (With a sign-in, you go to the login page instead.) A form whose token does not match
-your current session is still refused with "Missing or invalid CSRF token."
+again. (With a sign-in, you go to the login page instead.)
+
+A tab left open across a restart or an expired session heals by itself. Its live connection
+reconnects, gets a fresh session and asks the page to reload, so the page picks up the new
+session's token before you click anything (at most once per 30 seconds). If a click still
+carries an old token (no script, or the reload has not happened yet), it is refused and does
+nothing and answers "Missing or invalid CSRF token.". A button then reloads the page, which
+shows **Your session was refreshed, please try again.**; after a refused form, the next page
+you open shows it. No action is ever performed without the current session's token.
 
 ## The top bar
 
