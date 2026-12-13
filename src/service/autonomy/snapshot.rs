@@ -388,6 +388,22 @@ impl AutonomyService {
         }
     }
 
+    /// `AutonomyStatusChanged` for a snapshot computed at `at` arrived (from this process or,
+    /// relayed, from the worker's): a held snapshot computed before it is read from the
+    /// store again on the next read instead of served.
+    pub fn seen_published(&self, at: OffsetDateTime) {
+        let mut latest = self.hub.latest.lock().expect("snapshot lock");
+        if let Some(h) = latest.as_mut()
+            && h.snap.computed_at < at
+        {
+            h.loaded_at = OffsetDateTime::UNIX_EPOCH;
+            // A process that publishes serves its own until stale: drop it there too.
+            if self.hub.publishing.load(Ordering::SeqCst) {
+                *latest = None;
+            }
+        }
+    }
+
     /// Marks this process as the one that publishes (the pass runs here), or not.
     pub(super) fn set_publishing(&self, on: bool) {
         self.hub.publishing.store(on, Ordering::SeqCst);

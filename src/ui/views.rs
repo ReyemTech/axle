@@ -2847,7 +2847,9 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
         // and the projects views re-read.
         // Autonomy's status snapshot changed: the board's chip and cards (nudge chips) and
         // Home re-read; the top bar and Needs you follow through the pulse.
-        Event::AutonomyStatusChanged { .. } => {
+        Event::AutonomyStatusChanged { snapshot_at } => {
+            // Published by another process: read its row, not the snapshot held here.
+            state.autonomy.seen_published(snapshot_at);
             return Ok(vec![
                 ("board".to_string(), PING.to_string()),
                 ("overview".into(), PING.into()),

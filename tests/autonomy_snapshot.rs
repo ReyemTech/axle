@@ -191,3 +191,31 @@ async fn a_changed_snapshot_is_announced() {
         }
     );
 }
+
+/// When the worker's announcement reaches a web process (relayed over the outbox), the web
+/// process reads the worker's new row on its next read instead of the snapshot it holds.
+#[tokio::test]
+async fn an_announcement_makes_the_web_process_reread_the_row() {
+    let (store, _db) = common::sqlite_store().await;
+    let clock = Arc::new(TestClock::new(T0));
+    let worker = AppState::new(store.clone(), clock.clone(), config());
+    let web = AppState::new(store.clone(), clock.clone(), config());
+    seed(&worker.store).await;
+    worker.autonomy.publish().await.unwrap();
+    let held = web.autonomy.current_snapshot().await.unwrap();
+    assert_eq!(chips(&held), vec!["Autonomy: resume"]);
+    clock.advance(Duration::seconds(1));
+    pause(&worker.store, true).await;
+    let new = worker.autonomy.publish().await.unwrap();
+    // Within the row recheck the web process still serves what it holds...
+    assert_eq!(
+        chips(&web.autonomy.current_snapshot().await.unwrap()),
+        vec!["Autonomy: resume"]
+    );
+    // ...until the announcement arrives.
+    web.autonomy.seen_published(new.computed_at);
+    assert_eq!(
+        chips(&web.autonomy.current_snapshot().await.unwrap()),
+        vec!["Autonomy held · wake-ups paused"]
+    );
+}
