@@ -448,6 +448,11 @@ async fn store_calls_per_route() {
     let (strip_shared, _) = board
         .in_session("GET", "/ui/needs-you", &cookie, &item, None)
         .await;
+    // The top bar's scope controls re-fetch on `ProjectsChanged`: from the shared snapshot.
+    let (scope_shared, scope_html) = board
+        .in_session("GET", "/ui/scope/controls", &cookie, &item, None)
+        .await;
+    assert!(scope_html.contains(r#"id="scope-picker""#), "{scope_html}");
     // The counters sink re-fetches on every pushed pulse: from the shared snapshot only.
     let counters_item = [
         ("HX-Request", "true"),
@@ -656,6 +661,7 @@ async fn store_calls_per_route() {
         ("GET /ui/pulse (cold)", &pulse_cold),
         ("GET /ui/pulse (shared)", &pulse_shared),
         ("GET /ui/needs-you (shared)", &strip_shared),
+        ("GET /ui/scope/controls (sh.)", &scope_shared),
         ("GET /ui/counters (shared)", &counters_shared),
         ("POST /ui/needs/hide (htmx)", &snooze),
         ("POST /ui/tasks/{id}/ack", &ack),
@@ -687,6 +693,7 @@ async fn store_calls_per_route() {
     budget("top bar, computed", &pulse_cold, 21);
     budget("top bar, shared", &pulse_shared, 0);
     budget("strip summary, shared", &strip_shared, 0);
+    budget("scope controls, shared", &scope_shared, 0);
     budget("counters, shared", &counters_shared, 0);
     // UI rework 6/6: the board has no project picker of its own (the top bar's scope), so
     // it no longer reads which projects have board work.

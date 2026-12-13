@@ -850,3 +850,87 @@ async fn pickers_leave_out_hidden_and_no_longer_visible_projects() {
         .collect();
     assert_eq!(selected, [web.to_string()]);
 }
+
+#[tokio::test]
+async fn projects_changed_refreshes_the_scope_controls_keeping_the_scope() {
+    let app = app().await;
+    let a = app.agent(INFRA, "mac", "claude-code").await;
+    let b = app.agent(WEB_APP, "mac", "claude-code").await;
+    app.task(&a, "Infra task", None).await;
+    app.task(&b, "Web task", None).await;
+    let infra = a.agent.project_id.unwrap();
+    let web = b.agent.project_id.unwrap();
+    app_lists(&app, &[("listed", 1)]).await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let (_, cookies) = post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &infra.to_string())]),
+        "http://localhost/ui/board",
+    )
+    .await;
+    let scoped = format!("{cookie}; {}", scope_pair(&cookies));
+
+    // The bar's controls re-fetch themselves on the live stream's `scope` event.
+    let page = app.get("/ui/board", Some(&scoped)).await;
+    assert_eq!(
+        page.attrs("[data-component=project-scope]", "hx-get"),
+        ["/ui/scope/controls"]
+    );
+    assert_eq!(
+        page.attrs("[data-component=project-scope]", "hx-trigger"),
+        ["sse:scope delay:300ms"]
+    );
+
+    // Hiding one project and losing another publish `ProjectsChanged`: `scope` arrives.
+    let mut stream = open_live(&app, &scoped).await;
+    axle::service::forge_projects::set_project_hidden(
+        &*app.state.store,
+        &app.state.bus,
+        web,
+        true,
+        axle::clock::Clock::now(&*app.clock),
+    )
+    .await
+    .unwrap();
+    assert!(
+        wait_for_event(&mut stream, "scope", std::time::Duration::from_secs(2))
+            .await
+            .is_some(),
+        "the scope controls are told to re-fetch"
+    );
+    app_lists(&app, &[]).await;
+
+    // What they fetch: the viewer's controls without the hidden or gone project, the
+    // remembered scope still selected, and a CSRF token on every form.
+    let controls = app.get("/ui/scope/controls", Some(&scoped)).await;
+    assert_eq!(controls.status, StatusCode::OK, "{}", controls.body);
+    let options = select_texts(&controls, "#scope-picker option");
+    assert!(
+        options.iter().any(|o| o.contains("platform-infra")),
+        "{options:?}"
+    );
+    assert!(
+        !options.iter().any(|o| o.contains("web-app")),
+        "{options:?}"
+    );
+    assert!(!options.iter().any(|o| o == "listed"), "{options:?}");
+    let quick = select_texts(&controls, ".scope-switches button");
+    assert!(!quick.iter().any(|o| o.contains("web-app")), "{quick:?}");
+    assert_eq!(
+        controls.attrs("#scope-picker option[selected]", "value"),
+        [infra.to_string()]
+    );
+    assert!(
+        !controls.body.contains("topbar"),
+        "the controls alone, not the bar"
+    );
+    assert_eq!(
+        select_texts(&controls, "form[action='/ui/scope']").len(),
+        controls
+            .attrs("form[action='/ui/scope'] input[name=csrf]", "value")
+            .len()
+    );
+}

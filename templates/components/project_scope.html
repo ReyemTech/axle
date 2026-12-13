@@ -1,5 +1,5 @@
 {% import "components/ui.html" as ui %}
-<div class="scope-navigation" role="group" aria-label="Project scope" data-component="project-scope">
+<div class="scope-navigation" role="group" aria-label="Project scope" data-component="project-scope" hx-get="/ui/scope/controls" hx-trigger="sse:scope delay:300ms" hx-swap="outerHTML">
   <div class="scope-switches" role="group" aria-label="Quick project scope">
     <form method="post" action="/ui/scope" hx-boost="false">
       {% call ui::csrf(token) %}{% endcall %}

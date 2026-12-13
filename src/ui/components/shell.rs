@@ -240,7 +240,7 @@ impl TopBar<'_> {
     }
 
     /// The current scope, five recent quick switches and the full project selector.
-    fn project_scope(&self) -> ProjectScope {
+    pub(crate) fn project_scope(&self) -> ProjectScope {
         let projects: &[ScopeProject] = self.shell.pulse.as_ref().map_or(&[], |p| &p.projects);
         let quick = self
             .shell

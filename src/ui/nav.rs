@@ -60,6 +60,20 @@ pub struct ScopeForm {
     project: String,
 }
 
+/// `GET /ui/scope/controls`: the top bar's scope controls alone (quick switches and the
+/// full selector) for this viewer: their CSRF token and remembered scope, which stays
+/// selected. The controls re-fetch it on the live stream's `scope` event
+/// (`ProjectsChanged`), so an imported, hidden or no-longer-visible project shows or goes
+/// without a reload. It reads the shared top-bar snapshot, like the bar itself.
+pub async fn scope_controls(
+    State(state): State<AppState>,
+    Extension(session): Extension<SessionCtx>,
+) -> UiResult<Response> {
+    let pulse = crate::ui::views::pulse_counts(&state).await?;
+    let shell = Shell::with_pulse(&session, Nav::None, pulse);
+    html(&shell.topbar().project_scope())
+}
+
 /// `POST /ui/scope`: remembers the chosen project (or All projects) and returns to the page
 /// it was chosen on. When that page's URL names a project, it now names the chosen one.
 pub async fn set_scope(

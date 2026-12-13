@@ -2747,11 +2747,13 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
         // Tasks, messages and agents changed project: every view re-reads.
         Event::ProjectMerged { .. } => return Ok(refresh_frames()),
         // Projects were imported, hidden or shown, or stopped (or started again) being
-        // visible to an installation: Home and the projects views re-read (the top bar's
-        // pulse recomputes on any event).
+        // visible to an installation: the top bar's scope controls re-fetch theirs
+        // (`/ui/scope/controls`, per viewer: the pulse frame carries only counts), and Home
+        // and the projects views re-read.
         Event::ProjectsChanged { .. } => {
             return Ok(vec![
-                ("overview".to_string(), PING.to_string()),
+                ("scope".to_string(), PING.to_string()),
+                ("overview".into(), PING.into()),
                 ("projects".into(), PING.into()),
             ]);
         }
