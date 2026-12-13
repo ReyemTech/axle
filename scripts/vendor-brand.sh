@@ -80,15 +80,14 @@ check_set() {
   return "$status"
 }
 
-names() {
-  local entry
-  for entry in "$@"; do printf '%s\n' "${entry%% *}"; done
-}
+# The vendored names of each set (Bash 3.2 has no mapfile).
+brand_names=()
+for entry in "${brand_files[@]}"; do brand_names+=("${entry%% *}"); done
+docs_names=()
+for entry in "${docs_files[@]}" "${docs_generated[@]}"; do docs_names+=("${entry%% *}"); done
 
 if [[ $check == true ]]; then
   status=0
-  mapfile -t brand_names < <(names "${brand_files[@]}")
-  mapfile -t docs_names < <(names "${docs_files[@]}" "${docs_generated[@]}")
   check_set static/brand "${brand_names[@]}" || status=1
   check_set docs/assets "${docs_names[@]}" || status=1
   exit "$status"
@@ -100,16 +99,16 @@ if [[ -n $(git -C "$repo" status --porcelain) ]]; then
   exit 1
 fi
 
-stages=()
-trap 'rm -rf -- "${stages[@]}"' EXIT
+# Stage every copy before replacing files in the working tree.
+mkdir -p static/brand docs/assets
+brand_stage=$(mktemp -d static/brand/.vendor.XXXXXX)
+docs_stage=$(mktemp -d docs/assets/.vendor.XXXXXX)
+trap 'rm -rf -- "$brand_stage" "$docs_stage"' EXIT
 
-# stage_set DEST ENTRY... — copy every file of a set into a staging directory next to DEST and
-# write its manifest there; prints the staging directory.
+# stage_set STAGE ENTRY... — copy every file of a set into STAGE and write its manifest there.
 stage_set() {
-  local dest=$1 stage json entry name from
+  local stage=$1 json entry name from
   shift
-  mkdir -p "$dest"
-  stage=$(mktemp -d "$dest/.vendor.XXXXXX")
   json=$(jq -n --arg commit "$commit" \
     '{source: "https://github.com/HivePipe/branding", commit: $commit, files: {}}')
   for entry in "$@"; do
@@ -124,13 +123,10 @@ stage_set() {
       '.files[$name] = {from: $from, sha256: $sha256}' <<< "$json")
   done
   printf '%s\n' "$json" > "$stage/vendor.json"
-  printf '%s\n' "$stage"
 }
 
-brand_stage=$(stage_set static/brand "${brand_files[@]}")
-stages+=("$brand_stage")
-docs_stage=$(stage_set docs/assets "${docs_files[@]}")
-stages+=("$docs_stage")
+stage_set "$brand_stage" "${brand_files[@]}"
+stage_set "$docs_stage" "${docs_files[@]}"
 
 for entry in "${docs_generated[@]}"; do
   name=${entry%% *}
@@ -161,8 +157,6 @@ move_set() {
   done
   mv -- "$stage/vendor.json" "$dest/vendor.json"
 }
-mapfile -t brand_names < <(names "${brand_files[@]}")
-mapfile -t docs_names < <(names "${docs_files[@]}" "${docs_generated[@]}")
 move_set "$brand_stage" static/brand "${brand_names[@]}"
 move_set "$docs_stage" docs/assets "${docs_names[@]}"
 
