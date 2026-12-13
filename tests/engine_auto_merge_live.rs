@@ -905,3 +905,66 @@ store_matrix!(
         assert_eq!(f.comments(9).len(), 1);
     }
 );
+
+store_matrix!(
+    a_merge_the_observer_sees_first_still_gets_its_audit,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        f.live(9, &head, "clean");
+        f.stub.on(
+        "PUT",
+        "/repos/acme/web/pulls/9/merge-async",
+        vec![StubResponse::json(
+            202,
+            json!({ "uuid": UUID, "details": { "merge_method": "merge", "expected_head_sha": head } }),
+        )],
+    );
+        f.stub.get(
+            &format!("/repos/acme/web/pulls/9/merge-async/{UUID}"),
+            vec![StubResponse::ok(json!({ "status": "pending" }))],
+        );
+        f.pass().await;
+        assert_eq!(
+            f.newest(9).await.error_class.as_deref(),
+            Some("merge_pending")
+        );
+        assert!(
+            f.notes(f.tasks[0], "PR #9 merged by auto-merge")
+                .await
+                .is_empty()
+        );
+        // GitHub finished it, and the observer read the merge before the next pass.
+        let mut merged = snap(9, "feat-a", "main", &head);
+        merged.change.state = serde_json::from_value(json!("merged")).unwrap();
+        merged.change.merge_commit_sha = Some(sha('e'));
+        f.store_snap(&merged).await;
+        row(&f.state, 9, "feat-a", "main", &head, PrState::Merged).await;
+        f.pass().await;
+        assert_eq!(f.puts().len(), 1, "no second request");
+        let notes = f.notes(f.tasks[0], "PR #9 merged by auto-merge").await;
+        assert_eq!(notes.len(), 1, "{:?}", f.rows(9).await);
+        assert!(
+            notes[0].contains("merge commit `eeeeeeeeeeee`")
+                && notes[0].contains("- #9 at aaaaaaa"),
+            "{}",
+            notes[0]
+        );
+        assert_eq!(
+            f.events(f.tasks[0], TaskEventKind::AutoMerged).await.len(),
+            1
+        );
+        assert_eq!(f.comments(9).len(), 1);
+        // Recorded once.
+        f.pass().await;
+        assert_eq!(
+            f.notes(f.tasks[0], "PR #9 merged by auto-merge")
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(f.comments(9).len(), 1);
+    }
+);

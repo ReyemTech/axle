@@ -226,7 +226,8 @@ fn done_with(a: &Action, b: &BackfillPr<'_>, ev: &OldEvidence<'_>) -> Option<Str
         // The old poller never merged anything on its own.
         ActionKind::MergePr { .. }
         | ActionKind::MergeStack { .. }
-        | ActionKind::NoteAutoMergeBlocked { .. } => None,
+        | ActionKind::NoteAutoMergeBlocked { .. }
+        | ActionKind::RecordAutoMerge { .. } => None,
         // Marks, task events and stages only the poller's action writes: the comparator's
         // evidence.
         kind => old_side(a.rule, ev)

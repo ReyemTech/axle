@@ -111,6 +111,39 @@ impl ServicePerformer {
     async fn auto_merge(&self, action: &Action, t: &PerformTarget<'_>) -> Option<Performed> {
         use crate::service::delivery::auto_merge::{AutoMergeRequest, MergeEffect};
         let single;
+        if let ActionKind::RecordAutoMerge {
+            up_to,
+            heads,
+            evidence,
+            stack,
+        } = &action.kind
+        {
+            let Some(client) = &self.write else {
+                return Some(Self::no_write());
+            };
+            let req = AutoMergeRequest {
+                key: t.key,
+                up_to: *up_to,
+                heads,
+                evidence,
+                stack: *stack,
+                since: t.resumed_from,
+            };
+            return Some(
+                match self
+                    .delivery
+                    .engine_auto_merge_audit(client, t.task, t.pr, t.snapshot, &req)
+                    .await
+                {
+                    Ok(what) => Performed::Sent(what),
+                    Err(e) => Performed::Failed {
+                        class: "store".into(),
+                        message: e.to_string(),
+                        retry: true,
+                    },
+                },
+            );
+        }
         let (up_to, heads, evidence, stack) = match &action.kind {
             ActionKind::MergePr { head, evidence } => {
                 let number = t.pr.number.unwrap_or(t.key.number);
@@ -137,6 +170,7 @@ impl ServicePerformer {
             return Some(Self::no_write());
         };
         let req = AutoMergeRequest {
+            key: t.key,
             up_to,
             heads,
             evidence,
@@ -562,7 +596,9 @@ impl ServicePerformer {
             ActionKind::NoteAutoMergeBlocked { reason } => {
                 d.engine_auto_merge_blocked(task, pr, reason, since).await?
             }
-            ActionKind::MergePr { .. } | ActionKind::MergeStack { .. } => {
+            ActionKind::MergePr { .. }
+            | ActionKind::MergeStack { .. }
+            | ActionKind::RecordAutoMerge { .. } => {
                 unreachable!("merges go through `auto_merge`")
             }
             ActionKind::Custom { .. } => unreachable!("custom kinds go to their handler"),

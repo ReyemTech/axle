@@ -48,6 +48,11 @@ pub const PAUSE_MARK_RULE: &str = "auto_merge";
 /// The pause mark's detail field: `{"paused": true}` stops auto-merge on the PR (any head),
 /// a later mark with `{"paused": false}` lifts it. The latest mark wins.
 pub const PAUSED: &str = "paused";
+/// The rule a merge request's mark is recorded under, on the deciding PR's head: its run
+/// (`up_to`, `heads` as `[number, head]` pairs, `evidence`, `stack`) and whether its audit
+/// is recorded ([`AUDITED`]).
+pub const REQUEST_MARK_RULE: &str = "auto_merge_request";
+pub const AUDITED: &str = "audited";
 /// A release PR's head branch starts with this (release-plz).
 pub const RELEASE_BRANCH_PREFIX: &str = "release-plz-";
 
@@ -319,7 +324,63 @@ fn default_branch(s: &PrSnapshot) -> Option<&str> {
         .or(s.main.as_ref().map(|m| m.branch.as_str()))
 }
 
+/// The audit a merge request still owes: the PR is merged, or queued, at the head a request
+/// mark of this rule names, and that mark's audit is not recorded (GitHub finished the
+/// request between two passes, so the observer saw the result before a retry could).
+fn audit_owed(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
+    let landed = s.change.state == CrState::Merged || s.queued().is_some();
+    if !landed {
+        return None;
+    }
+    let head = s.change.head_sha.as_str();
+    let m = marks.iter().rev().find(|m| {
+        m.rule == REQUEST_MARK_RULE
+            && m.head_sha.eq_ignore_ascii_case(head)
+            && m.detail.get(AUDITED).and_then(|v| v.as_bool()) != Some(true)
+    })?;
+    let d = &m.detail;
+    let up_to = d.get("up_to").and_then(|v| v.as_i64())?;
+    let heads: Vec<(i64, String)> = d
+        .get("heads")
+        .and_then(|v| v.as_array())?
+        .iter()
+        .filter_map(|p| Some((p.get(0)?.as_i64()?, p.get(1)?.as_str()?.to_string())))
+        .collect();
+    let evidence: Vec<String> = d
+        .get("evidence")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| e.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let stack = d.get("stack").and_then(|v| v.as_bool()).unwrap_or(false);
+    let n = s.change.number;
+    Some(Decision::Act(Action {
+        rule: RuleId::AUTO_MERGE,
+        idempotency_key: format!("auto_merge:audit:{}@{head}", pr_label(s)),
+        reason: format!(
+            "PR #{n} is {} at the head auto-merge asked for: record the audit",
+            if s.change.state == CrState::Merged {
+                "merged"
+            } else {
+                "queued"
+            }
+        ),
+        kind: ActionKind::RecordAutoMerge {
+            up_to,
+            heads,
+            evidence,
+            stack,
+        },
+    }))
+}
+
 pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision {
+    if let Some(owed) = audit_owed(s, marks) {
+        return owed;
+    }
     let am = ctx.auto_merge;
     let skip = |reason: String| Decision::skip(RuleId::AUTO_MERGE, reason);
     let me = GateInput {
@@ -1437,5 +1498,54 @@ mod tests {
             "ready, but not in PR #1's merge run: the stack walk from #1 ends at #1: sibling \
              PRs #2, #5 both target `feat/1`"
         );
+    }
+
+    #[test]
+    fn a_result_seen_by_the_observer_first_still_gets_its_audit() {
+        let s0 = pr(1, "feat/1", "main");
+        let request = |audited: bool| {
+            mark(
+                &s0,
+                REQUEST_MARK_RULE,
+                json!({"up_to": 1, "heads": [[1, head(1)]], "evidence": ["#1 at 0000000"],
+                       "stack": false, AUDITED: audited}),
+                AT,
+            )
+        };
+        let mut merged = s0.clone();
+        merged.change.state = CrState::Merged;
+        let a = act(decide_with(
+            &merged,
+            &[request(false)],
+            &am(Mode::On, &merged),
+        ));
+        assert_eq!(
+            a.idempotency_key,
+            format!("auto_merge:audit:github.com/acme/web#1@{}", head(1))
+        );
+        assert_eq!(
+            a.kind,
+            ActionKind::RecordAutoMerge {
+                up_to: 1,
+                heads: vec![(1, head(1))],
+                evidence: vec!["#1 at 0000000".into()],
+                stack: false
+            }
+        );
+        assert!(a.kind.forge_write() && !a.kind.needs_open_pr());
+        // Recorded already, or no request at all: nothing owed.
+        assert!(!matches!(
+            decide_with(&merged, &[request(true)], &am(Mode::On, &merged)),
+            Decision::Act(_)
+        ));
+        assert!(!matches!(
+            decide_with(&merged, &[], &am(Mode::On, &merged)),
+            Decision::Act(_)
+        ));
+        // Still open: the merge itself decides, not the audit.
+        assert!(matches!(
+            act(decide_with(&s0, &[request(false)], &am(Mode::On, &s0))).kind,
+            ActionKind::MergePr { .. }
+        ));
     }
 }

@@ -25,6 +25,7 @@ use crate::delivery::links::RepoRef;
 use crate::domain::{Actor, Task, TaskEvent, TaskEventKind, TaskPr};
 use crate::mcp::defuse;
 use crate::service::delivery::engine_effects::Effect;
+use crate::store::{EngineMarkWrite, PrKey};
 
 /// The hidden marker on Axle's auto-merge comments.
 pub const AUTO_MERGE_MARKER: &str = "<!-- axl:auto-merge -->";
@@ -49,6 +50,8 @@ pub enum MergeEffect {
 /// One auto-merge request: PR `up_to` is merged, and with it (a GitHub stack) every PR of
 /// `heads` below it. `heads` is the run bottom first with the head the decision read.
 pub struct AutoMergeRequest<'a> {
+    /// The deciding (bottom) PR's engine key: the request mark goes on it.
+    pub key: &'a PrKey,
     pub up_to: i64,
     pub heads: &'a [(i64, String)],
     pub evidence: &'a [String],
@@ -153,7 +156,10 @@ impl DeliveryService {
                     .record_auto_merge(client, &repo, task, pr, req, None, &outcome)
                     .await
                 {
-                    Ok(()) => MergeEffect::Done(outcome.words(req)),
+                    Ok(()) => {
+                        self.mark_request(req, true).await;
+                        MergeEffect::Done(outcome.words(req))
+                    }
                     Err(e) => MergeEffect::Done(format!(
                         "{} (its audit could not be recorded: {e})",
                         outcome.words(req)
@@ -192,6 +198,10 @@ impl DeliveryService {
                 };
             }
         }
+        // The request, recorded before it is sent: should its result arrive only through a
+        // later observation (GitHub finished it between passes), the rule finds the PR
+        // merged or queued at this head with the audit not recorded, and records it.
+        self.mark_request(req, false).await;
         let (head, method, result) = match self
             .merge_pr(
                 client,
@@ -202,7 +212,15 @@ impl DeliveryService {
             .await
         {
             Ok(done) => done,
-            Err(e) => return failed(e),
+            Err(e) => {
+                // Refused before GitHub could have taken it: nothing is owed, so a later
+                // merge by someone else at this head is not read as auto-merge's. Only a
+                // forge error while sending leaves it open (the request may have landed).
+                if !matches!(e, MergeError::Refused(MergeRefused::Gh(_))) {
+                    self.mark_request(req, true).await;
+                }
+                return failed(e);
+            }
         };
         // A request GitHub accepted (or already had: `409`) is read once more.
         let result = match result {
@@ -237,6 +255,7 @@ impl DeliveryService {
                 };
             }
             AsyncMergeResult::Failed { message } => {
+                self.mark_request(req, true).await;
                 return MergeEffect::Failed {
                     class: "merge_failed".into(),
                     message: format!(
@@ -252,7 +271,7 @@ impl DeliveryService {
             .record_auto_merge(client, &repo, task, pr, req, Some(method), &outcome)
             .await
         {
-            Ok(()) => {}
+            Ok(()) => self.mark_request(req, true).await,
             // The merge happened; a failed record is not a failed merge.
             Err(e) => {
                 return MergeEffect::Done(format!(
@@ -262,6 +281,72 @@ impl DeliveryService {
             }
         }
         MergeEffect::Done(outcome.words(req))
+    }
+
+    /// Records (or updates) the request mark on the deciding PR's head: the run, its
+    /// evidence, and whether its audit is recorded. A failed write is not a failed merge;
+    /// at worst a result that arrives between passes goes without its audit.
+    async fn mark_request(&self, req: &AutoMergeRequest<'_>, audited: bool) {
+        use crate::delivery::engine::decide::auto_merge::{AUDITED, REQUEST_MARK_RULE};
+        // On the top PR: the request merges the run only once the top lands (a stack's
+        // bottom can merge before it), so the top's own merge or enqueue owes the audit.
+        let Some((_, head)) = req.heads.iter().find(|(n, _)| *n == req.up_to) else {
+            return;
+        };
+        let top = PrKey {
+            number: req.up_to,
+            ..req.key.clone()
+        };
+        let detail = serde_json::json!({
+            "up_to": req.up_to,
+            "heads": req.heads.iter().map(|(n, h)| serde_json::json!([n, h])).collect::<Vec<_>>(),
+            "evidence": req.evidence,
+            "stack": req.stack,
+            AUDITED: audited,
+        });
+        let mark = EngineMarkWrite {
+            key: &top,
+            head_sha: head,
+            rule: REQUEST_MARK_RULE,
+            detail: &detail,
+            now: self.clock.now(),
+        };
+        if let Ok(false) = self.store.put_engine_mark(&mark).await {
+            let _ = self.store.update_engine_mark(&mark).await;
+        }
+    }
+
+    /// The audit of a request whose result arrived through a later observation: the PR
+    /// (`snapshot`) is merged, or queued, at the requested head. Recorded once, then the
+    /// request mark says so.
+    pub async fn engine_auto_merge_audit(
+        &self,
+        client: &GithubClient,
+        task: &Task,
+        pr: &TaskPr,
+        snapshot: &crate::delivery::engine::model::PrSnapshot,
+        req: &AutoMergeRequest<'_>,
+    ) -> Result<String, DeliveryError> {
+        use crate::delivery::engine::model::CrState;
+        let repo = RepoRef::parse(&pr.repo).ok_or_else(|| {
+            DeliveryError::BadPrUrl(format!("not a GitHub repository: {}", pr.repo))
+        })?;
+        let outcome = if snapshot.change.state == CrState::Merged {
+            Outcome::Merged(snapshot.change.merge_commit_sha.clone())
+        } else {
+            let entry = snapshot.queued();
+            Outcome::Queued {
+                position: entry.map(|e| e.position).filter(|p| *p > 0),
+                state: entry.map(|e| e.state.as_str().to_ascii_uppercase()),
+            }
+        };
+        // A note an earlier attempt (or the request itself) wrote is not written again.
+        let since = req.since.or(Some(OffsetDateTime::UNIX_EPOCH));
+        let req = AutoMergeRequest { since, ..*req };
+        self.record_auto_merge(client, &repo, task, pr, &req, None, &outcome)
+            .await?;
+        self.mark_request(&req, true).await;
+        Ok(outcome.words(&req))
     }
 
     /// The audit of a merge, enqueue or accepted request: comments, the note, the event.
@@ -277,14 +362,29 @@ impl DeliveryService {
         outcome: &Outcome,
     ) -> Result<(), DeliveryError> {
         let subject = format!("{} by auto-merge", outcome.subject(req));
-        if let Some(since) = req.since
-            && self
-                .store
-                .task_thread(task.id)
-                .await?
-                .iter()
-                .any(|m| m.subject.as_deref() == Some(subject.as_str()) && m.created_at >= since)
-        {
+        let kind = match outcome {
+            Outcome::Merged(_) => TaskEventKind::AutoMerged,
+            Outcome::Queued { .. } => TaskEventKind::AutoQueued,
+        };
+        let heads_json: Vec<String> = req.heads.iter().map(|(_, h)| h.clone()).collect();
+        // A retry writes only what an earlier attempt left out: the note and the event are
+        // checked one by one (the comments go with the note).
+        let (noted, evented) = match req.since {
+            Some(since) => (
+                self.store.task_thread(task.id).await?.iter().any(|m| {
+                    m.subject.as_deref() == Some(subject.as_str()) && m.created_at >= since
+                }),
+                self.store.task_events(task.id).await?.iter().any(|e| {
+                    e.kind == kind
+                        && e.payload.as_ref().is_some_and(|p| {
+                            p["up_to"] == serde_json::json!(req.up_to)
+                                && p["heads"] == serde_json::json!(heads_json)
+                        })
+                }),
+            ),
+            None => (false, false),
+        };
+        if noted && evented {
             return Ok(());
         }
         let how = match method {
@@ -303,7 +403,7 @@ impl DeliveryService {
             format!("PR #{}", req.up_to)
         };
         // One comment per PR of the run, tagged so Axle recognises its own.
-        for (n, head) in req.heads {
+        for (n, head) in req.heads.iter().filter(|_| !noted) {
             let body = format!(
                 "{} by Axle's auto-merge at `{}` ({range}). Every auto-merge gate passed: \
                  the task is delivering, the configured reviewer's clean round is on this \
@@ -334,13 +434,14 @@ impl DeliveryService {
             heads.join(", "),
             outcome.next(),
         );
-        let note = self.system_note(task, subject, body, false);
-        let note = self.store.insert_message(&note, None).await?;
-        self.notifier().message_created(&note).await;
-        let kind = match outcome {
-            Outcome::Merged(_) => TaskEventKind::AutoMerged,
-            Outcome::Queued { .. } => TaskEventKind::AutoQueued,
-        };
+        if !noted {
+            let note = self.system_note(task, subject, body, false);
+            let note = self.store.insert_message(&note, None).await?;
+            self.notifier().message_created(&note).await;
+        }
+        if evented {
+            return Ok(());
+        }
         let event = TaskEvent {
             id: Uuid::now_v7(),
             task_id: task.id,

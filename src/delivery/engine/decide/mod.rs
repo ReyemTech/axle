@@ -248,6 +248,15 @@ pub enum ActionKind {
     /// Auto-merge is on but this PR does not clear its gates: a quiet note in the task's
     /// thread (no wake), once per distinct `reason`.
     NoteAutoMergeBlocked { reason: String },
+    /// Auto-merge's audit (comments, note, event) for a merge or enqueue it requested whose
+    /// result arrived only through a later observation (the PR is merged or queued at the
+    /// requested head). The fields are the request's, from its mark.
+    RecordAutoMerge {
+        up_to: i64,
+        heads: Vec<(i64, String)>,
+        evidence: Vec<String>,
+        stack: bool,
+    },
     /// An embedder's action, performed by the `ActionHandler` registered for `kind`.
     Custom {
         kind: String,
@@ -289,6 +298,7 @@ pub const BUILTIN_KINDS: &[&str] = &[
     "merge_pr",
     "merge_stack",
     "note_auto_merge_blocked",
+    "record_auto_merge",
 ];
 
 /// Whether `kind` is a built-in action-kind word.
@@ -333,6 +343,7 @@ impl ActionKind {
             Self::MergePr { .. } => "merge_pr",
             Self::MergeStack { .. } => "merge_stack",
             Self::NoteAutoMergeBlocked { .. } => "note_auto_merge_blocked",
+            Self::RecordAutoMerge { .. } => "record_auto_merge",
         }
     }
 
@@ -349,6 +360,7 @@ impl ActionKind {
                 | Self::RetargetStackOrder { .. }
                 | Self::MergePr { .. }
                 | Self::MergeStack { .. }
+                | Self::RecordAutoMerge { .. }
         )
     }
 
@@ -544,6 +556,20 @@ impl ActionKind {
                 "evidence": evidence,
             }),
             Self::NoteAutoMergeBlocked { reason } => json!({ "reason": reason }),
+            Self::RecordAutoMerge {
+                up_to,
+                heads,
+                evidence,
+                stack,
+            } => json!({
+                "up_to": up_to,
+                "heads": heads
+                    .iter()
+                    .map(|(n, h)| json!({ "number": n, "head": h }))
+                    .collect::<Vec<_>>(),
+                "evidence": evidence,
+                "stack": stack,
+            }),
             Self::Custom { payload, .. } => payload.clone(),
         }
     }
