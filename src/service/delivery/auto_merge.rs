@@ -721,7 +721,7 @@ impl DeliveryService {
             PAUSE_MARK_HEAD, PAUSE_MARK_RULE, PAUSED,
         };
         let number = key.number;
-        use crate::delivery::engine::decide::auto_merge::{DEQUEUED_HEAD, PAUSED_AT};
+        use crate::delivery::engine::decide::auto_merge::{DEQUEUED_AT, DEQUEUED_HEAD, PAUSED_AT};
         let at = self
             .clock
             .now()
@@ -734,11 +734,22 @@ impl DeliveryService {
             .await?
             .into_iter()
             .rfind(|m| m.rule == PAUSE_MARK_RULE)
-            .and_then(|m| m.detail.get(DEQUEUED_HEAD).cloned());
+            .map(|m| {
+                (
+                    m.detail.get(DEQUEUED_HEAD).cloned(),
+                    m.detail.get(DEQUEUED_AT).cloned(),
+                )
+            });
+        let (earlier, earlier_at) = earlier.unwrap_or_default();
         let detail = if paused {
             serde_json::json!({ PAUSED: true, PAUSED_AT: at })
         } else {
-            serde_json::json!({ PAUSED: false, PAUSED_AT: at, DEQUEUED_HEAD: earlier })
+            serde_json::json!({
+                PAUSED: false,
+                PAUSED_AT: at,
+                DEQUEUED_HEAD: earlier,
+                DEQUEUED_AT: earlier_at,
+            })
         };
         let mark = EngineMarkWrite {
             key,
@@ -755,11 +766,11 @@ impl DeliveryService {
         } else {
             format!("Auto-merge resumed on PR #{number}")
         };
-        // GitHub's queue now, not the last observation's: a PR enqueued since is taken out
-        // too.
+        // GitHub's queue now, not the last observation's nor a cached read: a PR enqueued
+        // since (even seconds ago, by auto-merge after a resume) is taken out too.
         let queued = match (paused, client, RepoRef::parse(&pr.repo)) {
             (true, Some(client), Some(repo)) => {
-                match client.pr_merge_queue_state(&repo, number).await {
+                match client.pr_merge_queue_state_live(&repo, number).await {
                     Ok(state) => state.is_some(),
                     Err(_) => true,
                 }
@@ -794,6 +805,11 @@ impl DeliveryService {
                         PAUSED: true,
                         PAUSED_AT: at,
                         DEQUEUED_HEAD: pr.head_sha.clone(),
+                        DEQUEUED_AT: self
+                            .clock
+                            .now()
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .unwrap_or_default(),
                     });
                     self.store
                         .update_engine_mark(&EngineMarkWrite {

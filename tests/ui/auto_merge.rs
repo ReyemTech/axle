@@ -248,6 +248,65 @@ async fn pausing_a_queued_pr_takes_it_out_of_the_queue() {
 }
 
 #[tokio::test]
+async fn a_second_pause_reads_the_queue_live_not_cached() {
+    let stub = GithubStub::start().await;
+    let (app, cookie, task) = fx(&stub, Some("on"), &[]).await;
+    stub.get(
+        &format!("/repos/{REPO}/pulls/12"),
+        vec![StubResponse::ok(json!({
+            "number": 12, "state": "open", "title": "Change",
+            "html_url": format!("https://github.com/{REPO}/pull/12"),
+            "merged_at": null, "merge_commit_sha": null,
+            "head": { "ref": "feat/12", "sha": "aa1" },
+            "base": { "ref": "main", "repo": { "default_branch": "main" } },
+            "mergeable": true, "mergeable_state": "clean", "draft": false,
+            "node_id": "PR_kwDO12",
+        }))],
+    );
+    // First read: not queued. Every read after it (auto-merge enqueued it after the resume,
+    // seconds ago): queued.
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "mergeQueueEntry { state",
+        vec![
+            StubResponse::ok(json!({
+                "data": {"repository": {"pullRequest": {"mergeQueueEntry": null}}}
+            })),
+            StubResponse::ok(json!({
+                "data": {"repository": {"pullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}}
+            })),
+        ],
+    );
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "dequeuePullRequest",
+        vec![StubResponse::ok(json!({
+            "data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}
+        }))],
+    );
+    let dequeues = || {
+        stub.requests()
+            .iter()
+            .filter(|r| r.body.contains("dequeuePullRequest"))
+            .count()
+    };
+    press(&app, &cookie, &task, true).await;
+    assert_eq!(dequeues(), 0, "not queued: nothing to dequeue");
+    press(&app, &cookie, &task, false).await;
+    // Paused again within the queue-state cache's 30 seconds: the read is GitHub's now.
+    let done = press(&app, &cookie, &task, true).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(paused(&app).await);
+    assert_eq!(
+        dequeues(),
+        1,
+        "the PR enqueued since the first pause is taken out"
+    );
+}
+
+#[tokio::test]
 async fn pause_needs_csrf_and_auto_merge_on() {
     let stub = GithubStub::start().await;
     let (app, cookie, task) = fx(&stub, Some("shadow"), &[]).await;

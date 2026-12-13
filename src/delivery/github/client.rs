@@ -727,19 +727,42 @@ impl GithubClient {
         })
     }
 
-    /// The current state of PR `number`'s merge-queue entry, when it has one.
+    /// The current state of PR `number`'s merge-queue entry, when it has one (a read up to
+    /// 30 seconds old may be reused).
     pub async fn pr_merge_queue_state(
         &self,
         repo: &RepoRef,
         number: i64,
     ) -> Result<Option<String>, GhError> {
+        self.merge_queue_state(repo, number, false).await
+    }
+
+    /// [`Self::pr_merge_queue_state`] read from GitHub now, never from the cache (which it
+    /// refreshes): for an intervention that must see an enqueue made seconds ago.
+    pub async fn pr_merge_queue_state_live(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+    ) -> Result<Option<String>, GhError> {
+        self.merge_queue_state(repo, number, true).await
+    }
+
+    async fn merge_queue_state(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        live: bool,
+    ) -> Result<Option<String>, GhError> {
         let key = (format!("{}/{}", repo.owner, repo.name), number);
         let now = self.clock.now();
-        let cached = self
-            .merge_queue_cache
-            .lock()
-            .ok()
-            .and_then(|cache| cached_merge_queue_state(&cache, &key, now));
+        let cached = if live {
+            None
+        } else {
+            self.merge_queue_cache
+                .lock()
+                .ok()
+                .and_then(|cache| cached_merge_queue_state(&cache, &key, now))
+        };
         if let Some(state) = cached {
             return Ok(state);
         }

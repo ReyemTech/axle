@@ -60,6 +60,12 @@ pub const PAUSE_MARK_HEAD: &str = "any";
 pub const PAUSED_AT: &str = "at";
 /// The head a pause took out of the merge queue (Axle's own dequeue).
 pub const DEQUEUED_HEAD: &str = "dequeued_head";
+/// When that dequeue was sent (RFC 3339, Axle's clock): a removal GitHub records near it is
+/// that dequeue, a later one at the same head (after a resume re-enqueued it) is not.
+pub const DEQUEUED_AT: &str = "dequeued_at";
+/// How far apart Axle's dequeue time and GitHub's removal time may be (clock skew, latency)
+/// for the removal to be that dequeue.
+pub const DEQUEUE_MATCH_SLACK: time::Duration = time::Duration::minutes(2);
 
 /// When the PR was resumed after a pause that took it out of the merge queue at `head`: that
 /// removal was Axle's own, so it does not hold the PR back, and the merge gets a fresh key.

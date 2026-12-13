@@ -114,9 +114,12 @@ impl crate::delivery::engine::registry::Rule for DequeueNote {
 }
 
 /// The head of a removal that was Axle's own: the PR's latest pause mark records it as the
-/// head its pause took out of the merge queue (paused still, or resumed since).
+/// head its pause took out of the merge queue (paused still, or resumed since), and the
+/// removal is that dequeue by its time. A head alone does not tell them apart: after a
+/// resume re-enqueues the PR, GitHub can remove it again at the same head (a merge-group CI
+/// failure), and that removal is news.
 fn own_pause_dequeue(s: &PrSnapshot, marks: &[EngineMark]) -> Option<String> {
-    use super::auto_merge::{DEQUEUED_HEAD, PAUSE_MARK_RULE};
+    use super::auto_merge::{DEQUEUE_MATCH_SLACK, DEQUEUED_AT, DEQUEUED_HEAD, PAUSE_MARK_RULE};
     let removed = s.dequeued()?;
     let head = removed
         .head_sha
@@ -126,6 +129,16 @@ fn own_pause_dequeue(s: &PrSnapshot, marks: &[EngineMark]) -> Option<String> {
         .iter()
         .filter(|m| m.rule == PAUSE_MARK_RULE)
         .max_by_key(|m| m.created_at)?;
+    let sent = latest
+        .detail
+        .get(DEQUEUED_AT)
+        .and_then(|v| v.as_str())
+        .and_then(|t| {
+            time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+        })?;
+    if (removed.at - sent).abs() > DEQUEUE_MATCH_SLACK {
+        return None;
+    }
     latest
         .detail
         .get(DEQUEUED_HEAD)
@@ -173,7 +186,9 @@ mod tests {
 
     #[test]
     fn axles_own_pause_dequeue_is_not_noted() {
-        use crate::delivery::engine::decide::auto_merge::{DEQUEUED_HEAD, PAUSE_MARK_RULE, PAUSED};
+        use crate::delivery::engine::decide::auto_merge::{
+            DEQUEUED_AT, DEQUEUED_HEAD, PAUSE_MARK_RULE, PAUSED,
+        };
         use crate::delivery::engine::registry::Rule as _;
         let s = dequeued("RFMQ_1");
         let c = ctx(TaskStatus::Delivering);
@@ -186,7 +201,11 @@ mod tests {
             },
             head_sha: "any".into(),
             rule: PAUSE_MARK_RULE.into(),
-            detail: serde_json::json!({ PAUSED: paused, DEQUEUED_HEAD: head }),
+            detail: serde_json::json!({
+                PAUSED: paused,
+                DEQUEUED_HEAD: head,
+                DEQUEUED_AT: "2026-12-09T11:29:40Z",
+            }),
             created_at: NOW,
         };
         for paused in [true, false] {
@@ -198,6 +217,43 @@ mod tests {
         // A pause that dequeued another head does not hide a removal at this one.
         act(DequeueNote.decide(&s, &[pause("bbbbbbbb2", true)], &c, NOW));
         act(DequeueNote.decide(&s, &[], &c, NOW));
+    }
+
+    #[test]
+    fn a_later_removal_at_the_paused_head_is_noted() {
+        use crate::delivery::engine::registry::Rule as _;
+        // Pause dequeued #7 at aaaaaaa (11:29:40), Resume re-enqueued it, and GitHub then
+        // removed it at the same head for a merge-group CI failure (11:55).
+        let mut s = dequeued("RFMQ_2");
+        {
+            let r = s.merge_queue.as_mut().unwrap().removed.as_mut().unwrap();
+            r.at = datetime!(2026-12-09 11:55 UTC);
+            r.reason = Some("CI_FAILURE".into());
+        }
+        let c = ctx(TaskStatus::Delivering);
+        let mark = EngineMark {
+            key: crate::store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: s.change.number,
+            },
+            head_sha: "any".into(),
+            rule: super::super::auto_merge::PAUSE_MARK_RULE.into(),
+            detail: serde_json::json!({
+                "paused": false,
+                "at": "2026-12-09T11:35:00Z",
+                "dequeued_head": "aaaaaaaa1",
+                "dequeued_at": "2026-12-09T11:29:40Z",
+            }),
+            created_at: NOW,
+        };
+        let a = act(DequeueNote.decide(&s, std::slice::from_ref(&mark), &c, NOW));
+        assert!(a.reason.contains("ci failure"), "{}", a.reason);
+        // A mark without the dequeue's time does not hide a removal either.
+        let mut bare = mark;
+        bare.detail.as_object_mut().unwrap().remove("dequeued_at");
+        act(DequeueNote.decide(&s, &[bare], &c, NOW));
     }
 
     #[test]
