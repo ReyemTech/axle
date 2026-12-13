@@ -241,3 +241,32 @@ async fn a_first_publish_that_differs_from_the_stored_one_is_announced() {
         }
     );
 }
+
+/// A publish whose computation the store rejects (another process stored a later one while
+/// it ran) serves the stored one instead and announces nothing.
+#[tokio::test]
+async fn a_rejected_publish_serves_the_newer_stored_snapshot() {
+    use axle::store::AutonomySnapshotRow;
+    let (store, _db) = common::sqlite_store().await;
+    let clock = Arc::new(TestClock::new(T0));
+    let state = AppState::new(store.clone(), clock.clone(), config());
+    seed(&state.store).await;
+    let mine = state.autonomy.publish().await.unwrap();
+    // Another process stored a snapshot computed later than this process's next one.
+    let mut theirs = (*mine).clone();
+    theirs.computed_at = T0 + Duration::seconds(10);
+    theirs.projects[0].chip = "Autonomy held · quiet hours".into();
+    store
+        .put_autonomy_snapshot(&AutonomySnapshotRow {
+            computed_at: theirs.computed_at,
+            payload: serde_json::to_string(&theirs).unwrap(),
+        })
+        .await
+        .unwrap();
+    clock.advance(Duration::seconds(5));
+    let mut rx = state.bus.subscribe();
+    let served = state.autonomy.publish().await.unwrap();
+    assert_eq!(*served, theirs);
+    assert_eq!(*state.autonomy.current_snapshot().await.unwrap(), theirs);
+    assert!(rx.try_recv().is_err());
+}

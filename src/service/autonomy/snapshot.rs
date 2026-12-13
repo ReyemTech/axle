@@ -289,8 +289,11 @@ impl AutonomyService {
             computed_at: snap.computed_at,
             payload: serde_json::to_string(&*snap).expect("a snapshot serialises"),
         };
-        if let Err(e) = self.store.put_autonomy_snapshot(&row).await {
-            eprintln!("axl: autonomy snapshot not stored: {e}");
+        match self.store.put_autonomy_snapshot(&row).await {
+            Ok(true) => {}
+            // Another process stored one computed later: serve that one, announce nothing.
+            Ok(false) => return Ok(self.stored().await?.unwrap_or(snap)),
+            Err(e) => eprintln!("axl: autonomy snapshot not stored: {e}"),
         }
         // With nothing shown before (no snapshot held or stored), nobody is told.
         if let Some(bus) = &self.events
