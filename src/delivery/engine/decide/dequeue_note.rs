@@ -93,12 +93,45 @@ impl crate::delivery::engine::registry::Rule for DequeueNote {
     fn decide(
         &self,
         s: &PrSnapshot,
-        _marks: &[EngineMark],
+        marks: &[EngineMark],
         ctx: &RuleContext,
         now: time::OffsetDateTime,
     ) -> Decision {
-        rule(s, ctx, now)
+        let d = rule(s, ctx, now);
+        if let Decision::Act(_) = &d
+            && let Some(head) = own_pause_dequeue(s, marks)
+        {
+            return Decision::skip(
+                RuleId::DEQUEUE_NOTE,
+                format!(
+                    "Axle's auto-merge pause took the PR out of the merge queue at head {}",
+                    short(&head)
+                ),
+            );
+        }
+        d
     }
+}
+
+/// The head of a removal that was Axle's own: the PR's latest pause mark records it as the
+/// head its pause took out of the merge queue (paused still, or resumed since).
+fn own_pause_dequeue(s: &PrSnapshot, marks: &[EngineMark]) -> Option<String> {
+    use super::auto_merge::{DEQUEUED_HEAD, PAUSE_MARK_RULE};
+    let removed = s.dequeued()?;
+    let head = removed
+        .head_sha
+        .as_deref()
+        .unwrap_or(s.change.head_sha.as_str());
+    let latest = marks
+        .iter()
+        .filter(|m| m.rule == PAUSE_MARK_RULE)
+        .max_by_key(|m| m.created_at)?;
+    latest
+        .detail
+        .get(DEQUEUED_HEAD)
+        .and_then(|v| v.as_str())
+        .filter(|h| h.eq_ignore_ascii_case(head))
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -136,6 +169,35 @@ mod tests {
             Decision::Act(a) => a,
             d => panic!("{d:?}"),
         }
+    }
+
+    #[test]
+    fn axles_own_pause_dequeue_is_not_noted() {
+        use crate::delivery::engine::decide::auto_merge::{DEQUEUED_HEAD, PAUSE_MARK_RULE, PAUSED};
+        use crate::delivery::engine::registry::Rule as _;
+        let s = dequeued("RFMQ_1");
+        let c = ctx(TaskStatus::Delivering);
+        let pause = |head: &str, paused: bool| EngineMark {
+            key: crate::store::PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: s.change.number,
+            },
+            head_sha: "any".into(),
+            rule: PAUSE_MARK_RULE.into(),
+            detail: serde_json::json!({ PAUSED: paused, DEQUEUED_HEAD: head }),
+            created_at: NOW,
+        };
+        for paused in [true, false] {
+            match DequeueNote.decide(&s, &[pause("aaaaaaaa1", paused)], &c, NOW) {
+                Decision::Skip { reason, .. } => assert!(reason.contains("pause"), "{reason}"),
+                d => panic!("{d:?}"),
+            }
+        }
+        // A pause that dequeued another head does not hide a removal at this one.
+        act(DequeueNote.decide(&s, &[pause("bbbbbbbb2", true)], &c, NOW));
+        act(DequeueNote.decide(&s, &[], &c, NOW));
     }
 
     #[test]
