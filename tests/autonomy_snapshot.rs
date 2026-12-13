@@ -219,3 +219,25 @@ async fn an_announcement_makes_the_web_process_reread_the_row() {
         vec!["Autonomy held · wake-ups paused"]
     );
 }
+
+/// A worker's first publish (a restart, or a new leader) is announced when it differs from
+/// the stored snapshot a web process may have served.
+#[tokio::test]
+async fn a_first_publish_that_differs_from_the_stored_one_is_announced() {
+    let (store, _db) = common::sqlite_store().await;
+    let clock = Arc::new(TestClock::new(T0));
+    let old_worker = AppState::new(store.clone(), clock.clone(), config());
+    seed(&old_worker.store).await;
+    old_worker.autonomy.publish().await.unwrap();
+    pause(&old_worker.store, true).await;
+    clock.advance(Duration::seconds(5));
+    let new_worker = AppState::new(store.clone(), clock.clone(), config());
+    let mut rx = new_worker.bus.subscribe();
+    let snap = new_worker.autonomy.publish().await.unwrap();
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        Event::AutonomyStatusChanged {
+            snapshot_at: snap.computed_at
+        }
+    );
+}

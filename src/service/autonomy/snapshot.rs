@@ -252,7 +252,7 @@ impl AutonomyService {
 
     /// Computes the snapshot and publishes it: in memory, then to the store for processes
     /// that do not compute it. A failed store write is logged; the in-memory snapshot
-    /// stands. When it says something new (not the first), `AutonomyStatusChanged` goes out on the bus, so
+    /// stands. When it says something new, `AutonomyStatusChanged` goes out on the bus, so
     /// open pages re-read what they show of it.
     pub async fn publish(&self) -> StoreResult<Arc<StatusSnapshot>> {
         let _flight = self.hub.flight.lock().await;
@@ -263,13 +263,27 @@ impl AutonomyService {
     async fn publish_locked(&self) -> StoreResult<Arc<StatusSnapshot>> {
         let generation = self.hub.generation.load(Ordering::SeqCst);
         let snap = Arc::new(self.compute_snapshot().await?);
-        let before = self
+        let held = self
             .hub
             .latest
             .lock()
             .expect("snapshot lock")
             .as_ref()
             .map(|h| h.snap.clone());
+        // What was last shown: the snapshot held here, else (this process's first publish)
+        // the stored one, which another process may have served.
+        let before = match held {
+            Some(h) => Some(h),
+            None => match self.store.autonomy_snapshot().await {
+                Ok(row) => row
+                    .and_then(|r| serde_json::from_str::<StatusSnapshot>(&r.payload).ok())
+                    .map(Arc::new),
+                Err(e) => {
+                    eprintln!("axl: autonomy snapshot not read: {e}");
+                    None
+                }
+            },
+        };
         self.keep(&snap, generation);
         let row = AutonomySnapshotRow {
             computed_at: snap.computed_at,
@@ -278,8 +292,7 @@ impl AutonomyService {
         if let Err(e) = self.store.put_autonomy_snapshot(&row).await {
             eprintln!("axl: autonomy snapshot not stored: {e}");
         }
-        // The first publish of this process tells nobody: no page has shown one of its
-        // snapshots yet.
+        // With nothing shown before (no snapshot held or stored), nobody is told.
         if let Some(bus) = &self.events
             && before.is_some_and(|b| !b.same_as(&snap))
         {
