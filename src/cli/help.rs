@@ -293,6 +293,9 @@ pub fn page_name(path: &[&str]) -> String {
     format!("{name}.1")
 }
 
+/// The `.TH` source field of every man page: the program, without its version.
+const MAN_SOURCE: &str = "axl";
+
 /// Writes `axl.1` and one page per visible command and nested command into `dir` (created
 /// when missing). Returns the file names written, `axl.1` first.
 pub fn write_man(cmd: &Command, dir: &Path) -> io::Result<Vec<String>> {
@@ -300,8 +303,10 @@ pub fn write_man(cmd: &Command, dir: &Path) -> io::Result<Vec<String>> {
     let mut cmd = cmd.clone();
     cmd.build();
     let mut written = Vec::new();
-    // The top page: clap_mangen's sections, with COMMANDS from the table.
-    let man = clap_mangen::Man::new(cmd.clone());
+    // The top page: clap_mangen's sections, with COMMANDS from the table. The `.TH` source is
+    // plain `axl` on every page, never clap_mangen's default `<name> <version>`, so a release's
+    // version bump never makes the committed pages stale.
+    let man = clap_mangen::Man::new(cmd.clone()).source(MAN_SOURCE);
     let mut top = Vec::new();
     man.render_title(&mut top)?;
     man.render_name_section(&mut top)?;
@@ -334,7 +339,9 @@ pub fn write_man(cmd: &Command, dir: &Path) -> io::Result<Vec<String>> {
                 .clone()
                 .name(title.clone())
                 .bin_name(format!("axl {}", parts.join(" ")));
-            let man = clap_mangen::Man::new(page_cmd).title(title);
+            let man = clap_mangen::Man::new(page_cmd)
+                .title(title)
+                .source(MAN_SOURCE);
             let mut buf = Vec::new();
             man.render_title(&mut buf)?;
             man.render_name_section(&mut buf)?;

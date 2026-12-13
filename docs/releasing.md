@@ -192,7 +192,8 @@ Ubuntu 22.04 runners (glibc 2.35, see above).
 
 `axl man --out <dir>` (a hidden command) writes `axl.1`, whose COMMANDS section uses the same
 groups as `axl --help` (`axle::cli::help::SECTIONS`), and one page per visible command and
-nested command (`axl-github-repos-sync.1`). The pages carry no version, and the copies in
+nested command (`axl-github-repos-sync.1`). The pages carry no version (every `.TH` line names
+the source as plain `axl`), so a release's version bump never makes them stale, and the copies in
 `man/` are committed: `tests/cli_man.rs` fails when they differ from what the binary writes, so
 a change to a command's help text comes with `cargo run -- man --out man` (delete the page of a
 removed command too). `include = ["man/"]` in `dist-workspace.toml` puts the folder in every
