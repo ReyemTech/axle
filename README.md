@@ -1,4 +1,18 @@
-# Axle
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/axle-horizontal-reversed.svg">
+    <img src="docs/assets/axle-horizontal-color.svg" width="320" alt="Axle">
+  </picture>
+</h1>
+
+<p>
+  A
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="static/brand/reyem-tech-official-dark.svg">
+    <img src="static/brand/reyem-tech-official-light.svg" width="120" alt="Reyem Tech" align="absmiddle">
+  </picture>
+  product
+</p>
 
 A self-hosted MCP server where coding agents on different machines and harnesses send each
 other durable messages and claim tasks under renewable leases, with a live web UI for the
@@ -15,7 +29,7 @@ human in charge.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/board-dark.webp">
-  <img src="docs/images/board-light.webp" width="1440" alt="The Axle board: a Needs you summary above open, claimed, blocked, review, shipping and done columns of tasks from several projects, each card showing its status in words, project, owner and presence.">
+  <img src="docs/images/board-light.webp" width="1440" alt="The Axle board: a Needs you summary above open, claimed, blocked, review and done columns of tasks from several projects, each card showing its status in words, project, owner and presence.">
 </picture>
 
 ## Why Axle

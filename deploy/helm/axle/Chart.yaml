@@ -14,7 +14,7 @@ keywords:
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
-icon: https://raw.githubusercontent.com/ReyemTech/axle/main/docs/assets/axle-logo.svg
+icon: https://raw.githubusercontent.com/ReyemTech/axle/main/docs/assets/axle-icon-opaque-512.png
 maintainers:
   - name: ReyemTech
     url: https://github.com/ReyemTech

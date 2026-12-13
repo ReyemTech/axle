@@ -75,7 +75,8 @@ mark and follows the theme: a navy route on light, a white one on dark, with an 
 accent. On the navy top bar it is always white and orange. The login and error pages add
 "A Reyem Tech product" with the official Reyem Tech logo. These marks are HivePipe and Reyem
 Tech property, used with permission, and not covered by Axle's licence (see
-`static/brand/NOTICE.md`; a fork must replace them).
+`static/brand/NOTICE.md` and, for the README and Helm chart copies, `docs/assets/NOTICE.md`;
+a fork must replace them).
 
 The colours are HivePipe's: a Mist page with Navy text and a Navy top bar in the light theme,
 deep navy surfaces with Mist text in the dark one. Signal Orange appears only in the logo and
@@ -175,7 +176,7 @@ recount Needs you. A change Axle is not told about as an event (rare) shows with
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/board-dark.webp">
-  <img src="images/board-light.webp" width="1440" alt="The board under the top bar: the Board title, a one-line Needs you summary with an Open button, one filter row (Priority, View, Key, New task), then open, claimed, blocked, review, shipping and done columns. Cards show title, status word, project, short id, holder and presence.">
+  <img src="images/board-light.webp" width="1440" alt="The board under the top bar: the Board title, a one-line Needs you summary with an Open button, one filter row (Priority, View, Key, New task), then open, claimed, blocked, review and done columns (a Shipping column joins them when a project has delivery stages). Cards show title, status word, project, short id, holder and presence.">
 </picture>
 
 The board has five columns: **open**, **claimed** (which also holds `planning` tasks),
@@ -369,7 +370,7 @@ high, normal or low; normal is selected). See
 also ticked by default: the task is routed to a free session at once. Untick it to create a
 plain open task that waits to be claimed.
 
-<img src="images/new-task-form.webp" width="1440" alt="The New task form on the board: lead project select, Also involves checkboxes for other projects, title, details and a ticked Plan first checkbox, above the task columns.">
+<img src="images/new-task-form.webp" width="1440" alt="The New task form on the board: lead project select, Also involves checkboxes for other projects, title, details, priority and ticked Plan first and Start now checkboxes, above the task columns.">
 
 ## Metrics
 
@@ -747,7 +748,7 @@ card says "Also unblocks: &lt;title&gt;", since your decision there unblocks bot
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/task-plan-approval-dark.webp">
-  <img src="images/task-plan-approval.webp" width="1440" alt="A task page with a plan awaiting approval: the plan text, one Approve button per path the plan offers, Approve as written and a Request changes note field, then the lease and delivery sections, with Post to the thread, Priority, Take over and Projects panels on the right.">
+  <img src="images/task-plan-approval.webp" width="1440" alt="A task page with a plan awaiting approval: the plan text, one Approve button per path the plan offers, Approve as written and a Request changes note field, then the task's thread, with an Actions panel (Post to the thread, Force release, Cancel task, Priority) on the right.">
 </picture>
 
 Under the title, the header names the status, the project, the priority ("priority: high";

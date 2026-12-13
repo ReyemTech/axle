@@ -74,8 +74,9 @@ The chart (`oci://ghcr.io/reyemtech/charts/axle`) is listed on
 Artifact Hub reads everything from the registry; the release job in `docker.yml` provides it:
 
 - **Static metadata** lives in `deploy/helm/axle/Chart.yaml`: `icon`
-  (`docs/assets/axle-logo.svg` on `main`), `maintainers` and the `artifacthub.io/license`,
-  `category`, `links` and `prerelease` annotations.
+  (`docs/assets/axle-icon-opaque-512.png` on `main`: the Axle icon on a white square, since
+  Artifact Hub's dark theme hides a transparent navy mark), `maintainers` and the
+  `artifacthub.io/license`, `category`, `links` and `prerelease` annotations.
 - **Per-release annotations** are written into the CI checkout's `Chart.yaml` just before
   `helm package`: `artifacthub.io/images` (`ghcr.io/reyemtech/axle:<version>`) and
   `artifacthub.io/changes`, which `.github/scripts/chart_changes.py` builds from that

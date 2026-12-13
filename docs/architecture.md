@@ -92,6 +92,12 @@ used with permission and are not under Axle's licence: see
 and serves them under hashed `/ui/static/brand/…` URLs; the top bar's logo is inline SVG
 (`ui::logo`) so it follows the theme.
 
+The same script vendors the Axle horizontal lockups and icon PNG into `docs/assets/` for the
+README, the docs and the Helm chart, pinned in
+[`docs/assets/vendor.json`](assets/vendor.json) under the same licence terms
+([`docs/assets/NOTICE.md`](assets/NOTICE.md)). The chart's Artifact Hub icon,
+`axle-icon-opaque-512.png`, is the one generated file: the icon PNG flattened onto white.
+
 ### Token usage
 
 The hook (`Stop` and `SessionEnd`) reads the harness's own session logs on the agent machine, turns new lines into usage records and sends them to `POST /v1/usage`. The server stores each record once, with its allocations to the tasks the session held at the time. Costs are derived from the price table when a record is stored and are rewritten only by `axl usage reprice`.

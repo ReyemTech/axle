@@ -1,0 +1,35 @@
+{
+  "source": "https://github.com/HivePipe/branding",
+  "commit": "7a8c39e",
+  "files": {
+    "axle-horizontal-color.svg": {
+      "from": "derivatives/axle/axle-horizontal-color.svg",
+      "sha256": "d62370c8a05bb8f681f53599e8a8043939f17c2f26f36734676c43c3505b2405"
+    },
+    "axle-horizontal-reversed.svg": {
+      "from": "derivatives/axle/axle-horizontal-reversed.svg",
+      "sha256": "fadfc4257d98fee199b707ab01192745792a12dc88fad6ea4531a73cac0275a6"
+    },
+    "axle-horizontal-color-1024.png": {
+      "from": "derivatives/axle/1024/axle-horizontal-color-1024.png",
+      "sha256": "cb22e758de8c29d6b1ebcb3ef2ca0252336802cec530163ed95a5406cf491ac0"
+    },
+    "axle-horizontal-reversed-1024.png": {
+      "from": "derivatives/axle/1024/axle-horizontal-reversed-1024.png",
+      "sha256": "4b98196ac20f2a4885bf0e6e75dff19554fd3549f5077859751c40befd8c774d"
+    },
+    "axle-icon-color-512.png": {
+      "from": "derivatives/axle/512/axle-icon-color-512.png",
+      "sha256": "51aa02913f47aec7c209eb2cd0faa57fefe97e72c0881c9350106e1e0b7c9236"
+    },
+    "axle-logo.svg": {
+      "from": "derivatives/axle/axle-icon-color.svg",
+      "sha256": "bd6ef6dffe4251b029a722b4ffb482491826a97b97b2e0afb47a0813a763ed53"
+    },
+    "axle-icon-opaque-512.png": {
+      "from": "derivatives/axle/512/axle-icon-color-512.png",
+      "generated": "flattened onto #FFFFFF",
+      "sha256": "647ea6896f12f4e49b01b820372f50838ab54b98e3765e8929486c0a3f6eb5c4"
+    }
+  }
+}
