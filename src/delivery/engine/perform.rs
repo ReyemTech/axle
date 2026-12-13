@@ -117,6 +117,7 @@ impl ServicePerformer {
             evidence,
             stack,
             task,
+            requested_at,
         } = &action.kind
         {
             let Some(client) = &self.write else {
@@ -144,7 +145,9 @@ impl ServicePerformer {
                 heads,
                 evidence,
                 stack: *stack,
-                since: t.resumed_from,
+                // What this request's audit wrote is at or after the request (a mark that
+                // says when): an earlier request's at the same heads is not this one's.
+                since: requested_at.or(t.resumed_from),
                 origin: origin.or(Some(t.task.id)),
             };
             return Some(

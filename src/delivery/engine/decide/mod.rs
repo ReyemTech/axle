@@ -258,6 +258,9 @@ pub enum ActionKind {
         stack: bool,
         /// The task the merge was decided for, when the mark names it.
         task: Option<String>,
+        /// When the request opened its mark, when the mark says: the audit's notes and
+        /// events at or after it are this request's.
+        requested_at: Option<time::OffsetDateTime>,
     },
     /// An embedder's action, performed by the `ActionHandler` registered for `kind`.
     Custom {
@@ -577,8 +580,12 @@ impl ActionKind {
                 evidence,
                 stack,
                 task,
+                requested_at,
             } => json!({
                 "task": task,
+                "requested_at": requested_at.and_then(|t| {
+                    t.format(&time::format_description::well_known::Rfc3339).ok()
+                }),
                 "up_to": up_to,
                 "heads": heads
                     .iter()

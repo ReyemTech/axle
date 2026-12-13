@@ -53,6 +53,15 @@ pub const PAUSED: &str = "paused";
 /// is recorded ([`AUDITED`]).
 pub const REQUEST_MARK_RULE: &str = "auto_merge_request";
 pub const AUDITED: &str = "audited";
+/// The request mark's identity, new each time a request opens the mark (a first request, or
+/// a later one at the same head after the earlier was audited: a pause took the PR out of
+/// the queue and a resume asked again). Every key derived from the request carries it, so
+/// the later request's recovery is not read as the earlier one's. Older marks lack it.
+pub const REQUEST_ID: &str = "request";
+/// When the request opened the mark (RFC 3339, Axle's clock, whole microseconds): what its
+/// audit wrote is at or after it, so an earlier request's audit at the same heads is not
+/// read as this one's. Older marks lack it.
+pub const REQUESTED_AT: &str = "requested_at";
 /// The pause mark's `head_sha`: a pause is for the PR, whatever its head, so it is one mark
 /// per PR, written again (its detail replaced) on each pause or resume.
 pub const PAUSE_MARK_HEAD: &str = "any";
@@ -467,10 +476,19 @@ fn audit_owed(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
         .unwrap_or_default();
     let stack = d.get("stack").and_then(|v| v.as_bool()).unwrap_or(false);
     let task = d.get("task").and_then(|v| v.as_str()).map(str::to_string);
+    let requested_at = d.get(REQUESTED_AT).and_then(|v| v.as_str()).and_then(|t| {
+        time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+    });
+    // One audit per request: a later request at the same head has its own identity.
+    let request = d
+        .get(REQUEST_ID)
+        .and_then(|v| v.as_str())
+        .map(|id| format!(":request:{id}"))
+        .unwrap_or_default();
     let n = s.change.number;
     Some(Decision::Act(Action {
         rule: RuleId::AUTO_MERGE,
-        idempotency_key: format!("auto_merge:audit:{}@{head}", pr_label(s)),
+        idempotency_key: format!("auto_merge:audit:{}@{head}{request}", pr_label(s)),
         reason: format!(
             "PR #{n} is {} at the head auto-merge asked for: record the audit",
             if s.change.state == CrState::Merged {
@@ -485,6 +503,7 @@ fn audit_owed(s: &PrSnapshot, marks: &[EngineMark]) -> Option<Decision> {
             evidence,
             stack,
             task,
+            requested_at,
         },
     }))
 }
@@ -1754,10 +1773,37 @@ mod tests {
                 heads: vec![(1, head(1))],
                 evidence: vec!["#1 at 0000000".into()],
                 stack: false,
-                task: None
+                task: None,
+                requested_at: None,
             }
         );
         assert!(a.kind.forge_write() && !a.kind.needs_open_pr());
+        // A mark that names its request: the audit is that request's, keyed by it, so a
+        // later request at the same head (after a pause and a resume) gets its own.
+        let named = |id: &str| {
+            mark(
+                &s0,
+                REQUEST_MARK_RULE,
+                json!({"up_to": 1, "heads": [[1, head(1)]], "evidence": [], "stack": false,
+                       REQUEST_ID: id, REQUESTED_AT: "2026-12-13T10:00:00Z", AUDITED: false}),
+                AT,
+            )
+        };
+        let first = act(decide_with(&merged, &[named("r1")], &am(Mode::On, &merged)));
+        let second = act(decide_with(&merged, &[named("r2")], &am(Mode::On, &merged)));
+        assert_eq!(
+            first.idempotency_key,
+            format!(
+                "auto_merge:audit:github.com/acme/web#1@{}:request:r1",
+                head(1)
+            )
+        );
+        assert_ne!(first.idempotency_key, second.idempotency_key);
+        assert!(matches!(
+            first.kind,
+            ActionKind::RecordAutoMerge { requested_at: Some(t), .. }
+                if t == time::macros::datetime!(2026-12-13 10:00 UTC)
+        ));
         // Recorded already, or no request at all: nothing owed.
         assert!(!matches!(
             decide_with(&merged, &[request(true)], &am(Mode::On, &merged)),

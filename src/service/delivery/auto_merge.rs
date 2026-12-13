@@ -499,7 +499,9 @@ impl DeliveryService {
     /// evidence, and whether its audit is recorded. A failed write is not a failed merge;
     /// at worst a result that arrives between passes goes without its audit.
     async fn mark_request(&self, req: &AutoMergeRequest<'_>, audited: bool) {
-        use crate::delivery::engine::decide::auto_merge::{AUDITED, REQUEST_MARK_RULE};
+        use crate::delivery::engine::decide::auto_merge::{
+            AUDITED, REQUEST_ID, REQUEST_MARK_RULE, REQUESTED_AT,
+        };
         // On the top PR: the request merges the run only once the top lands (a stack's
         // bottom can merge before it), so the top's own merge or enqueue owes the audit.
         let Some((_, head)) = req.heads.iter().find(|(n, _)| *n == req.up_to) else {
@@ -509,12 +511,23 @@ impl DeliveryService {
             number: req.up_to,
             ..req.key.clone()
         };
+        // A mark this request opens gets its own identity and time (kept while it stays
+        // open, below): a later request at the same head, after this one was audited, is
+        // another request, with its own audit.
+        let now = self.clock.now();
+        let opened = now
+            .replace_nanosecond(now.nanosecond() / 1_000 * 1_000)
+            .unwrap_or(now)
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
         let detail = serde_json::json!({
             "up_to": req.up_to,
             "heads": req.heads.iter().map(|(n, h)| serde_json::json!([n, h])).collect::<Vec<_>>(),
             "evidence": req.evidence,
             "stack": req.stack,
             "task": req.origin.map(|t| t.to_string()),
+            REQUEST_ID: Uuid::now_v7().to_string(),
+            REQUESTED_AT: opened,
             AUDITED: audited,
         });
         let mark = EngineMarkWrite {
@@ -638,7 +651,8 @@ impl DeliveryService {
         // A retry writes only what an earlier attempt left out: the note and the event are
         // checked one by one (the comments go with the note). Both match on the requested
         // heads, so an earlier request for the same PR at other heads (enqueued, removed,
-        // pushed, enqueued again) does not count as this one's.
+        // pushed, enqueued again) does not count as this one's, and on `since`, so neither
+        // does an earlier request at the same heads (paused out of the queue, resumed).
         let (noted, evented) = match req.since {
             Some(since) => (
                 self.store.task_thread(task.id).await?.iter().any(|m| {
@@ -648,6 +662,7 @@ impl DeliveryService {
                 }),
                 self.store.task_events(task.id).await?.iter().any(|e| {
                     e.kind == kind
+                        && e.at >= since
                         && e.payload.as_ref().is_some_and(|p| {
                             p["up_to"] == serde_json::json!(req.up_to)
                                 && p["heads"] == serde_json::json!(heads_json)

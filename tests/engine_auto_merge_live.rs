@@ -1879,3 +1879,142 @@ store_matrix!(
         assert_eq!(pause.detail["dequeued_head"], json!(head));
     }
 );
+
+store_matrix!(
+    a_second_request_at_the_same_head_after_a_resume_gets_its_own_audit,
+    |store: Arc<dyn Store>| async move {
+        const SUBJECT: &str = "PR #9 added to the merge queue by auto-merge";
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        f.live(9, &head, "clean");
+        // Every request is accepted and still being processed when first read.
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/9/merge-async",
+            vec![StubResponse::json(
+                202,
+                json!({ "uuid": UUID, "details": { "merge_method": "merge", "expected_head_sha": head } }),
+            )],
+        );
+        f.stub.get(
+            &format!("/repos/acme/web/pulls/9/merge-async/{UUID}"),
+            vec![StubResponse::ok(json!({ "status": "pending" }))],
+        );
+        // GitHub's queue is empty whenever a pause reads it; a dequeue goes through.
+        f.stub.on_body(
+            "POST",
+            "/graphql",
+            "mergeQueueEntry { state",
+            vec![StubResponse::ok(json!({
+                "data": {"repository": {"pullRequest": {"mergeQueueEntry": null}}}
+            }))],
+        );
+        f.stub.on_body(
+            "POST",
+            "/graphql",
+            "dequeuePullRequest",
+            vec![StubResponse::ok(json!({
+                "data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}
+            }))],
+        );
+        let task = f.state.store.get_task(f.tasks[0]).await.unwrap().unwrap();
+        let pr = f.state.store.task_prs(&[task.id]).await.unwrap().remove(0);
+        let key = axle::store::PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 9,
+        };
+        let dequeues = || {
+            f.stub
+                .requests()
+                .iter()
+                .filter(|r| r.body.contains("dequeuePullRequest"))
+                .count()
+        };
+        let queued = || {
+            let mut s = snap(9, "feat-a", "main", &head);
+            s.merge_queue = Some(
+                serde_json::from_value(json!({
+                    "entry": { "state": "queued", "position": 1, "enqueued_at": null }
+                }))
+                .unwrap(),
+            );
+            s
+        };
+        let pause = |paused: bool| {
+            let (task, pr, key) = (&task, &pr, &key);
+            let f = &f;
+            async move {
+                f.state
+                    .delivery
+                    .set_auto_merge_paused(f.state.merger.as_deref(), task, pr, key, paused)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // The first request, a pause racing it, and its audit taking the PR back out.
+        f.pass().await;
+        pause(true).await;
+        f.store_snap(&queued()).await;
+        f.pass().await;
+        let dequeued_at = f.state.clock.now();
+        assert_eq!(dequeues(), 1);
+        assert_eq!(f.notes(f.tasks[0], SUBJECT).await.len(), 1);
+
+        // Resumed: the removal was Axle's own, so a second request goes out at the same head.
+        f.clock.advance(time::Duration::minutes(1));
+        pause(false).await;
+        let mut removed = snap(9, "feat-a", "main", &head);
+        removed.merge_queue = Some(
+            serde_json::from_value(json!({
+                "entry": null,
+                "removed": {
+                    "id": "MQR_1",
+                    "at": dequeued_at.format(&time::format_description::well_known::Rfc3339).unwrap(),
+                    "head_sha": head,
+                }
+            }))
+            .unwrap(),
+        );
+        f.store_snap(&removed).await;
+        f.pass().await;
+        assert_eq!(f.puts().len(), 2, "{:?}", f.rows(9).await);
+
+        // Paused again before GitHub queued it; the observer then reads it queued: the
+        // second request's audit runs (not taken for the first's), and takes it back out.
+        pause(true).await;
+        f.store_snap(&queued()).await;
+        f.pass().await;
+        assert_eq!(f.puts().len(), 2, "no third request");
+        assert_eq!(dequeues(), 2, "{:?}", f.rows(9).await);
+        let notes = f.notes(f.tasks[0], SUBJECT).await;
+        assert_eq!(notes.len(), 2, "{:?}", f.rows(9).await);
+        assert_eq!(
+            f.events(f.tasks[0], TaskEventKind::AutoQueued).await.len(),
+            2
+        );
+        let audits: Vec<String> = f
+            .rows(9)
+            .await
+            .into_iter()
+            .filter_map(|r| r.idempotency_key)
+            .filter(|k| k.starts_with("auto_merge:audit:"))
+            .collect();
+        assert_eq!(audits.len(), 2, "{audits:?}");
+        assert_ne!(audits[0], audits[1]);
+        let request = f
+            .state
+            .store
+            .engine_marks(&key)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.rule == axle::delivery::engine::decide::auto_merge::REQUEST_MARK_RULE)
+            .unwrap();
+        assert_eq!(request.detail["audited"], json!(true));
+    }
+);
