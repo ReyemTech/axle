@@ -1729,6 +1729,17 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn process_metrics_raw(
+        &self,
+        filter: &ProcessMetricsFilter,
+    ) -> StoreResult<ProcessMetrics> {
+        self.timed(
+            "process_metrics_raw",
+            self.inner.process_metrics_raw(filter),
+        )
+        .await
+    }
+
     async fn metrics_counts(
         &self,
         now: OffsetDateTime,

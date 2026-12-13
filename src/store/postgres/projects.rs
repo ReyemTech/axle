@@ -267,6 +267,7 @@ async fn merge_project(
             .execute(&mut *c)
             .await?;
     }
+    super::task_flow::move_task_flow_project(&mut *c, src, dst).await?;
     // A participating project that is now the lead project is not listed twice.
     sqlx::query(
         "DELETE FROM task_projects tp USING tasks t

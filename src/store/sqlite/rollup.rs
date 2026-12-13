@@ -482,10 +482,14 @@ impl SqliteStore {
         since: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> StoreResult<RollupRebuilt> {
-        let RollupDomain::Usage = domain;
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        let out = rebuild_usage(&mut tx, in_scope, since, now).await?;
+        let out = match domain {
+            RollupDomain::Usage => rebuild_usage(&mut tx, in_scope, since, now).await?,
+            RollupDomain::TaskFlow => {
+                super::task_flow::rebuild_task_flow(&mut tx, in_scope, since, now).await?
+            }
+        };
         tx.commit().await?;
         Ok(out)
     }

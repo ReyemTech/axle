@@ -5,8 +5,10 @@ use time::OffsetDateTime;
 
 use crate::domain::{CiState, ProjectId, TaskId};
 
+mod flow;
 mod queries;
-pub(super) use queries::process_metrics_queries;
+pub use flow::*;
+pub(super) use queries::{in_progress_query, process_metrics_queries};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ProcessMetricsFilter {
@@ -82,6 +84,45 @@ pub(super) struct StageAggregate {
     completed_microseconds: Option<i64>,
     in_progress_samples: i64,
     in_progress_microseconds: Option<i64>,
+}
+
+impl StageAggregate {
+    /// One stage's row from its completed count and sum (the rollup plus the raw edges) and
+    /// its in-progress count and sum (the open tasks). A sum over no sample is `None`, as
+    /// SQL's `SUM` over no row.
+    pub(super) fn from_parts(
+        stage: &str,
+        completed: (i64, i64),
+        in_progress: (i64, i64),
+    ) -> StageAggregate {
+        let sum = |(n, micros): (i64, i64)| (n > 0).then_some(micros);
+        StageAggregate {
+            stage: stage.to_string(),
+            completed_samples: completed.0,
+            completed_microseconds: sum(completed),
+            in_progress_samples: in_progress.0,
+            in_progress_microseconds: sum(in_progress),
+        }
+    }
+}
+
+/// Every stage's row from the per-stage `(stage, samples, micros)` sums of the completed
+/// parts (summed here) and of the in-progress samples.
+pub(super) fn stage_aggregates(
+    completed: &[(String, i64, i64)],
+    in_progress: &[(String, i64, i64)],
+) -> Vec<StageAggregate> {
+    let total = |rows: &[(String, i64, i64)], stage: &str| {
+        rows.iter()
+            .filter(|(s, _, _)| s == stage)
+            .fold((0, 0), |(n, m), (_, rn, rm)| (n + rn, m + rm))
+    };
+    STAGES
+        .iter()
+        .map(|(stage, _)| {
+            StageAggregate::from_parts(stage, total(completed, stage), total(in_progress, stage))
+        })
+        .collect()
 }
 
 pub(super) const STAGES: [(&str, &str); 5] = [

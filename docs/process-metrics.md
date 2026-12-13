@@ -17,6 +17,12 @@ when calculating durations. The created-to-done row includes tasks that finish
 without a pull request. Each interval uses the task's first traversal of its
 milestones, so a release and reclaim do not start a new sample.
 
+Completed samples are read from an hourly rollup that Axle keeps up to date as tasks
+change, so the page costs the same however much history the server holds. A reopened
+task's earlier completion leaves the created-to-done row until it is done again.
+`axl stats rebuild --domain task_flow` recomputes the rollup if it ever drifts (see
+[the CLI](cli.md)).
+
 ## Reviews and CI
 
 **Review rounds by pull request** counts newly observed Codex-reviewed heads

@@ -2,7 +2,8 @@
 //! they seed a large dataset (`tests/common/bench.rs`, sized by `AXL_BENCH_SCALE`, default
 //! `0.1` of the full million usage records) and print timings. The usage bench times every
 //! read both raw and through the rollup, and asserts the rollup's targets (usage page under
-//! 300 ms, the API budget under 20 ms) in release builds, and on Postgres in any build:
+//! 300 ms, the API budget under 20 ms, the process metrics under 300 ms) in release builds,
+//! and on Postgres in any build:
 //!
 //! ```sh
 //! AXL_BENCH_SCALE=1 cargo test --release --test bench_stats -- --ignored --nocapture
@@ -261,7 +262,9 @@ bench_matrix!(
     }
 );
 
-// `/ui/metrics`: the process metrics over its default 30 days, every project.
+// `/ui/metrics` and `/v1/metrics`: the process metrics over the page's default 30 days,
+// every project and one project, with the stage durations from the raw rows and through the
+// task-flow rollup. Target: under 300 ms, asserted like the usage page's.
 bench_matrix!(
     process_metrics,
     |store: Arc<dyn Store>, raw: RawDb| async move {
@@ -269,15 +272,46 @@ bench_matrix!(
         seeded(&s, "base", s.base()).await;
         seeded(&s, "tasks", s.tasks()).await;
         s.analyze().await;
+        seeded(&s, "task-flow rollup (full rebuild)", s.task_flow(&*store)).await;
+        s.analyze().await;
         let b = s.backend();
-        let filter = ProcessMetricsFilter {
+        let all = ProcessMetricsFilter {
             project: None,
             since: s.now - Duration::days(30),
             now: s.now,
         };
-        timed(b, "process_metrics 30d", RUNS, || async {
-            store.process_metrics(&filter).await.unwrap().stages.len()
+        let one = ProcessMetricsFilter {
+            project: Some(s.project_id(2).into()),
+            ..all
+        };
+        let st = &store;
+        let read = |f: ProcessMetricsFilter, raw: bool| async move {
+            if raw {
+                st.process_metrics_raw(&f).await.unwrap().stages.len()
+            } else {
+                st.process_metrics(&f).await.unwrap().stages.len()
+            }
+        };
+        for (raw, how) in [(true, "raw"), (false, "rollup")] {
+            timed(b, &format!("process_metrics 30d ({how})"), RUNS, || {
+                read(all, raw)
+            })
+            .await;
+            timed(
+                b,
+                &format!("process_metrics 30d, one project ({how})"),
+                RUNS,
+                || read(one, raw),
+            )
+            .await;
+        }
+        let ms = best_ms(RUNS, || async {
+            read(all, false).await;
         })
         .await;
+        println!("BENCH {b:<8} rollup process_metrics {ms:.1} ms");
+        if !cfg!(debug_assertions) || b == "postgres" {
+            assert!(ms < 300.0, "process_metrics {ms:.1} ms (target 300)");
+        }
     }
 );

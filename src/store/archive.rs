@@ -409,6 +409,19 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "task_flow",
+        decision: Decision::Rebuilt(
+            "each task's flow marks, from tasks, task_events and task_stages; the import \
+             recomputes them",
+        ),
+    },
+    TableSpec {
+        name: "task_flow_rollup",
+        decision: Decision::Rebuilt(
+            "hourly stage-duration sums of task_flow; the import recomputes it",
+        ),
+    },
+    TableSpec {
         name: "rollup_state",
         decision: Decision::Rebuilt("the rollups' reconcile cursor; set by the import's rebuild"),
     },

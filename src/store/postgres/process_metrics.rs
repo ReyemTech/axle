@@ -3,13 +3,15 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::store::process_metrics::{
-    ProcessMetricsQueries, failing_names, process_metrics_queries, stages,
+    ProcessMetricsQueries, StageAggregate, failing_names, in_progress_query,
+    process_metrics_queries, stage_aggregates, stages,
 };
 use crate::store::{
     CiWrite, ProcessClaimActivity, ProcessMetrics, ProcessMetricsFilter, ReviewWrite, StoreResult,
 };
 
 use super::PostgresStore;
+use super::task_flow::completed_stages;
 
 const QUERIES: ProcessMetricsQueries = process_metrics_queries!(
     "WITH params AS (
@@ -18,6 +20,24 @@ const QUERIES: ProcessMetricsQueries = process_metrics_queries!(
     )",
     "CAST(EXTRACT(EPOCH FROM (end_at - start_at)) * 1000000 AS BIGINT)",
     "CROSS JOIN LATERAL jsonb_array_elements_text(o.check_names) AS checks(value)"
+);
+
+/// The in-progress samples, of every project or of `$2`.
+const IN_PROGRESS: &str = in_progress_query!(
+    "WITH params AS (
+            SELECT CAST($1 AS UUID) AS scope_id, CAST($2 AS UUID) AS project,
+                   CAST($3 AS TIMESTAMPTZ) AS since, CAST($4 AS TIMESTAMPTZ) AS snapshot
+        )",
+    "CAST(EXTRACT(EPOCH FROM (end_at - start_at)) * 1000000 AS BIGINT)",
+    ""
+);
+const IN_PROGRESS_PROJECT: &str = in_progress_query!(
+    "WITH params AS (
+            SELECT CAST($1 AS UUID) AS scope_id, CAST($2 AS UUID) AS project,
+                   CAST($3 AS TIMESTAMPTZ) AS since, CAST($4 AS TIMESTAMPTZ) AS snapshot
+        )",
+    "CAST(EXTRACT(EPOCH FROM (end_at - start_at)) * 1000000 AS BIGINT)",
+    "AND t.project_id = p.project"
 );
 
 macro_rules! bind_filter {
@@ -31,15 +51,51 @@ macro_rules! bind_filter {
 }
 
 impl PostgresStore {
+    /// The process metrics, the stage durations read through the task-flow rollup (see
+    /// `process_metrics_from`).
     pub(super) async fn process_metrics(
         &self,
         filter: &ProcessMetricsFilter,
     ) -> StoreResult<ProcessMetrics> {
+        self.process_metrics_from(filter, false).await
+    }
+
+    /// The process metrics with the stage durations from the raw rows: the reference the
+    /// rollup is checked against.
+    pub(super) async fn process_metrics_raw(
+        &self,
+        filter: &ProcessMetricsFilter,
+    ) -> StoreResult<ProcessMetrics> {
+        self.process_metrics_from(filter, true).await
+    }
+
+    /// `raw`: the stage durations from `tasks`, `task_events` and `task_stages` (one query
+    /// over every task). Otherwise the completed samples from the rollup and its raw edges,
+    /// and the in-progress ones from the open tasks.
+    async fn process_metrics_from(
+        &self,
+        filter: &ProcessMetricsFilter,
+        raw: bool,
+    ) -> StoreResult<ProcessMetrics> {
         let scope = self.db.scope_id();
         let mut tx = self.db.snapshot().await?;
-        let stages = bind_filter!(sqlx::query_as(QUERIES.stages), scope, filter)
-            .fetch_all(&mut *tx)
-            .await?;
+        let stages: Vec<StageAggregate> = if raw {
+            bind_filter!(sqlx::query_as(QUERIES.stages), scope, filter)
+                .fetch_all(&mut *tx)
+                .await?
+        } else {
+            let completed = completed_stages(&mut tx, filter).await?;
+            let in_progress = if filter.project.is_some() {
+                IN_PROGRESS_PROJECT
+            } else {
+                IN_PROGRESS
+            };
+            let in_progress: Vec<(String, i64, i64)> =
+                bind_filter!(sqlx::query_as(in_progress), scope, filter)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            stage_aggregates(&completed, &in_progress)
+        };
         let review_rounds = bind_filter!(sqlx::query_as(QUERIES.review_rounds), scope, filter)
             .fetch_all(&mut *tx)
             .await?;

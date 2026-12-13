@@ -278,6 +278,7 @@ async fn merge_project(
     run("UPDATE tasks SET project_id = ?3 WHERE scope_id = ?1 AND project_id = ?2")
         .execute(&mut *c)
         .await?;
+    super::task_flow::move_task_flow_project(&mut *c, in_scope, src, dst).await?;
     run("UPDATE delegations SET project_id = ?3 WHERE scope_id = ?1 AND project_id = ?2")
         .execute(&mut *c)
         .await?;
