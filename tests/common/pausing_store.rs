@@ -1397,6 +1397,16 @@ impl Store for PausingStore {
         self.inner.block_for_autonomy(guard, req).await
     }
 
+    async fn put_autonomy_snapshot(&self, row: &AutonomySnapshotRow) -> StoreResult<bool> {
+        self.before("put_autonomy_snapshot").await;
+        self.inner.put_autonomy_snapshot(row).await
+    }
+
+    async fn autonomy_snapshot(&self) -> StoreResult<Option<AutonomySnapshotRow>> {
+        self.before("autonomy_snapshot").await;
+        self.inner.autonomy_snapshot().await
+    }
+
     async fn session_billing(
         &self,
         sessions: &[SessionId],

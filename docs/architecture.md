@@ -80,6 +80,39 @@ the checksums match the vendored files.
 
 The hook (`Stop` and `SessionEnd`) reads the harness's own session logs on the agent machine, turns new lines into usage records and sends them to `POST /v1/usage`. The server stores each record once, with its allocations to the tasks the session held at the time. Costs are derived from the price table when a record is stored and are rewritten only by `axl usage reprice`.
 
+### Autonomy status snapshot
+
+The board, the top bar's counts and Needs you show autonomy's state (each project's chip, the
+cards' "nudge 2 of 3", the No progress cards of stopped planning tasks) without evaluating
+autonomy per request. `service::autonomy::snapshot` holds one `StatusSnapshot` per scope:
+
+- **Publish (worker side).** The autonomy pass publishes after every run
+  (`AutonomyService::tick`), computing the snapshot afresh with the batched `status_on`
+  rather than from the pass's own per-project results: the pass evaluates only projects
+  with work, one at a time and before its own nudges, while the UI needs every project with
+  autonomy on as it is after them. `AutonomyService::run_publisher`, beside the pass on the
+  leader, also republishes about 1.5 s after an autonomy-relevant event (task status and
+  claims, wakes and turn ends, settings, projects merged or hidden), once per burst.
+  Session presence publishes no event; the next pass covers it.
+- **Store.** Each publish is kept in memory and written to `autonomy_snapshots` (one row per
+  scope, JSON payload and `computed_at`; a publish computed earlier than the stored row never
+  replaces it), so a process that never runs the pass can serve it. A publish that says
+  something new emits `AutonomyStatusChanged`: open pages re-read the board, Home, the top
+  bar and Needs you (the publisher itself ignores it).
+- **Read (web side).** `AutonomyService::current_snapshot`: the in-memory snapshot while it
+  is fresh (at most 60 s old, two pass intervals); else the stored row on the same terms
+  (a process that does not publish re-reads the row every 5 s); else a computation of its
+  own, single flight, which it publishes. A warm request makes no autonomy store call.
+- **Owner actions.** Every signed-in UI `POST` is a possible autonomy change: while it runs,
+  reads compute live, and before its response goes out the snapshot is published again, so
+  the page after a click (pause wake-ups, a setting, the kill switch, releasing a task)
+  never shows the state from before it.
+- **Shown age.** The board's autonomy chip says "as of HH:MM:SS" (server time) when the
+  snapshot it shows is older than 45 s.
+
+The project page's Autonomy section still evaluates its one project live (`status`), as
+it shows more than the snapshot holds (accounts, sessions, not offered tasks).
+
 ### Stats rollups
 
 The usage page, the autonomy gate's API budget and the Metrics page's stage durations and

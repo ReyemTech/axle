@@ -33,6 +33,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::{Duration, Instant};
 
 use crate::domain::ProjectId;
+use crate::events::Event;
 use crate::http::AppState;
 use crate::ui::SessionCtx;
 use crate::ui::needs::{Class, Need, Needs, NeedsCount, NeedsFragment};
@@ -321,7 +322,12 @@ async fn run(state: AppState) {
         let trigger = tokio::select! {
             received = rx.recv() => match received {
                 // Any event: the burst is computed at most once a second anyway, so none
-                // that might touch Needs you is missed.
+                // that might touch Needs you is missed. A snapshot another process published
+                // replaces the one held here first.
+                Ok(Event::AutonomyStatusChanged { snapshot_at }) => {
+                    state.autonomy.seen_published(snapshot_at);
+                    true
+                }
                 Ok(_) => true,
                 Err(RecvError::Lagged(_)) => true,
                 Err(RecvError::Closed) => return,

@@ -14,6 +14,15 @@ pub struct TaskWakes {
     pub last: OffsetDateTime,
 }
 
+/// Autonomy's published status snapshot as stored (`Store::put_autonomy_snapshot`): one per
+/// scope, the JSON the worker computed and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutonomySnapshotRow {
+    pub computed_at: OffsetDateTime,
+    /// `service::autonomy::snapshot::StatusSnapshot` as JSON.
+    pub payload: String,
+}
+
 /// When a task last made progress, and when its autonomy count last re-armed
 /// (`Store::autonomy_marks`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

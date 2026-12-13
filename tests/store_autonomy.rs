@@ -1001,3 +1001,38 @@ store_matrix!(autonomy_open_tasks_many_matches_single, |store: Arc<
         }
     }
 });
+
+// The published status snapshot: one row per scope, round-tripped as stored, and never
+// replaced by a snapshot computed earlier than the stored one.
+store_matrix!(
+    autonomy_snapshot_round_trip,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::AutonomySnapshotRow;
+        assert_eq!(store.autonomy_snapshot().await.unwrap(), None);
+        let first = AutonomySnapshotRow {
+            computed_at: T0,
+            payload: r#"{"a":1}"#.into(),
+        };
+        assert!(store.put_autonomy_snapshot(&first).await.unwrap());
+        assert_eq!(
+            store.autonomy_snapshot().await.unwrap(),
+            Some(first.clone())
+        );
+        let later = AutonomySnapshotRow {
+            computed_at: T0 + Duration::seconds(30),
+            payload: r#"{"a":2}"#.into(),
+        };
+        assert!(store.put_autonomy_snapshot(&later).await.unwrap());
+        assert_eq!(
+            store.autonomy_snapshot().await.unwrap(),
+            Some(later.clone())
+        );
+        // A slower computation that began before `later` finishes last: it is not stored.
+        let older = AutonomySnapshotRow {
+            computed_at: T0 + Duration::seconds(10),
+            payload: r#"{"a":3}"#.into(),
+        };
+        assert!(!store.put_autonomy_snapshot(&older).await.unwrap());
+        assert_eq!(store.autonomy_snapshot().await.unwrap(), Some(later));
+    }
+);

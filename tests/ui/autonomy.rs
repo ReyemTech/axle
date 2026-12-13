@@ -448,6 +448,8 @@ async fn pulse_shows_autonomy_held_only_when_held() {
     assert!(!held(&page));
     app.clock.advance(time::Duration::minutes(1));
     reading(&app, &a, &[(300, 12.0), (10080, 90.0)]).await;
+    // A reading publishes no event: the worker's next pass publishes the snapshot.
+    app.state.autonomy.publish().await.unwrap();
     let page = app.get("/ui/board", Some(&cookie)).await;
     assert!(
         held(&page),
@@ -636,6 +638,8 @@ async fn panel_and_board_chip_refresh_in_place() {
     // Later the week window is at 90%: both fragments say held.
     app.clock.advance(time::Duration::minutes(1));
     reading(&app, &a, &[(300, 12.0), (10080, 90.0)]).await;
+    // A reading publishes no event: the worker's next pass publishes the snapshot.
+    app.state.autonomy.publish().await.unwrap();
     let frag = app.get(&url, Some(&cookie)).await;
     assert_eq!(frag.status, StatusCode::OK, "{}", frag.body);
     assert_eq!(
@@ -972,10 +976,93 @@ async fn shared_task_nudge_chip_follows_its_home_project() {
         let page = app.get(&path, Some(&cookie)).await;
         assert_eq!(select_texts(&page, &chip), vec!["nudge 1 of 3"], "{path}");
     }
-    // A turns autonomy off: no chip, even on B's board where autonomy is on.
+    // A turns autonomy off: no chip, even on B's board where autonomy is on. (Set in the
+    // store here; a save through the UI publishes the snapshot itself.)
     set_mode(&app, &a, "off").await;
+    app.state.autonomy.publish().await.unwrap();
     for path in ["/ui/board".to_string(), format!("/ui/board?project={pb}")] {
         let page = app.get(&path, Some(&cookie)).await;
         assert!(select_texts(&page, &chip).is_empty(), "{path}");
+    }
+}
+
+// ---------------------------------------------------------------- published snapshot
+
+/// The board reads autonomy's published snapshot: a change that publishes nothing (a new
+/// limit reading) shows once the snapshot is stale (two passes missed), and a snapshot
+/// older than 45 seconds says when it was computed.
+#[tokio::test]
+async fn board_chip_reads_the_snapshot_until_it_is_stale() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    reading(&app, &a, &[(300, 12.0), (10080, 30.0)]).await;
+    set_mode(&app, &a, "pickup").await;
+    let project = a.agent.project_id.unwrap();
+    let chip_url = format!("/ui/board/autonomy?project={project}");
+    let chip = app.get(&chip_url, Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&chip, ".autonomy-chip"),
+        vec!["Autonomy: pick up · Claude 5h 12% · week 30%"]
+    );
+    assert!(select_texts(&chip, ".autonomy-as-of").is_empty());
+    // The week window jumps to 90%; nothing publishes, so the snapshot stands.
+    reading(&app, &a, &[(300, 12.0), (10080, 90.0)]).await;
+    app.clock.advance(time::Duration::seconds(50));
+    let chip = app.get(&chip_url, Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&chip, ".autonomy-chip"),
+        vec!["Autonomy: pick up · Claude 5h 12% · week 30%"]
+    );
+    let as_of = select_texts(&chip, ".autonomy-as-of");
+    assert_eq!(as_of.len(), 1, "{}", chip.body);
+    assert!(as_of[0].starts_with("as of "), "{as_of:?}");
+    // Past 60 seconds it is stale: the request computes (and publishes) a new one.
+    app.clock.advance(time::Duration::seconds(11));
+    reading(&app, &a, &[(300, 12.0), (10080, 90.0)]).await;
+    let chip = app.get(&chip_url, Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&chip, ".autonomy-chip"),
+        vec!["Autonomy held · Claude week 90%"]
+    );
+    assert!(select_texts(&chip, ".autonomy-as-of").is_empty());
+}
+
+/// Pausing wake-ups (an owner action) shows on the board chip at once: the action publishes
+/// the snapshot again before it answers, and so does resuming.
+#[tokio::test]
+async fn wake_pause_shows_on_the_chip_at_once() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB, "mbp", "claude-code").await;
+    reading(&app, &a, &[(300, 12.0), (10080, 30.0)]).await;
+    set_mode(&app, &a, "pickup").await;
+    let project = a.agent.project_id.unwrap();
+    let board_url = format!("/ui/board?project={project}");
+    let board = app.get(&board_url, Some(&cookie)).await;
+    assert_eq!(
+        select_texts(&board, ".board-bar .autonomy-chip"),
+        vec!["Autonomy: pick up · Claude 5h 12% · week 30%"]
+    );
+    for (pause, want) in [
+        ("on", "Autonomy held · wake-ups paused"),
+        ("off", "Autonomy: pick up · Claude 5h 12% · week 30%"),
+    ] {
+        let csrf = csrf_of(&board);
+        let (res, _) = super::nav::post_cookies(
+            &app,
+            "/ui/settings/wake-pause",
+            &cookie,
+            &form(&csrf, &[("pause", pause)]),
+            "http://localhost/ui/board",
+        )
+        .await;
+        assert_eq!(res.location.as_deref(), Some("/ui/board"));
+        let board = app.get(&board_url, Some(&cookie)).await;
+        assert_eq!(
+            select_texts(&board, ".board-bar .autonomy-chip"),
+            vec![want],
+            "pause={pause}"
+        );
     }
 }

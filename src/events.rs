@@ -176,6 +176,14 @@ pub enum Event {
     /// lists re-read; never sent to agent sessions. `changed` counts the projects touched
     /// (at least 1); the field name is unique so the untagged payload maps back here.
     ProjectsChanged { changed: u64 },
+    /// Autonomy's published status snapshot (`service::autonomy::snapshot`) says something
+    /// new: open pages re-read what they show of it, and a process that does not publish
+    /// re-reads the stored row. UI only; never sent to agent sessions. The field name is
+    /// unique so the untagged payload maps back here.
+    AutonomyStatusChanged {
+        #[serde(with = "time::serde::rfc3339")]
+        snapshot_at: time::OffsetDateTime,
+    },
     /// Synthetic reconnect signal; this event is never persisted to the outbox.
     Lagged { dropped: u64 },
 }
@@ -263,6 +271,7 @@ impl Event {
             Event::EngineCandidates { .. } => "EngineCandidates",
             Event::WakeSettled { .. } => "WakeSettled",
             Event::ProjectsChanged { .. } => "ProjectsChanged",
+            Event::AutonomyStatusChanged { .. } => "AutonomyStatusChanged",
             Event::Lagged { .. } => "Lagged",
         }
     }
@@ -301,6 +310,7 @@ impl Event {
             | Event::EngineCandidates { .. }
             | Event::WakeSettled { .. }
             | Event::ProjectsChanged { .. }
+            | Event::AutonomyStatusChanged { .. }
             | Event::Lagged { .. } => None,
         }
     }
@@ -782,6 +792,9 @@ mod tests {
                 ended_at: time::macros::datetime!(2026-12-10 12:00 UTC),
             },
             Event::ProjectsChanged { changed: 3 },
+            Event::AutonomyStatusChanged {
+                snapshot_at: time::macros::datetime!(2026-12-10 12:00 UTC),
+            },
         ];
 
         for event in events {

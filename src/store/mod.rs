@@ -1784,6 +1784,12 @@ pub trait Store: Send + Sync {
         guard: &AutonomyBlock,
         req: &TransitionRequest,
     ) -> StoreResult<Option<Transitioned>>;
+    /// Stores the scope's published autonomy status snapshot, replacing the one there unless
+    /// that one was computed later (an older publish that finishes last never wins). Returns
+    /// whether it was stored.
+    async fn put_autonomy_snapshot(&self, row: &AutonomySnapshotRow) -> StoreResult<bool>;
+    /// The scope's published autonomy status snapshot, if one was ever stored.
+    async fn autonomy_snapshot(&self) -> StoreResult<Option<AutonomySnapshotRow>>;
     /// The billing of each session's newest usage record (by `occurred_at`, then id); a
     /// session with no record is left out.
     async fn session_billing(

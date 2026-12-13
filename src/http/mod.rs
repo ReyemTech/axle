@@ -488,6 +488,10 @@ impl AppState {
                             state.wake.clone().run_pruner(term.clone()),
                             state.handoff.clone().run_ticker(term.clone()),
                             state.autonomy.clone().run_ticker(term.clone()),
+                            state
+                                .autonomy
+                                .clone()
+                                .run_publisher(state.bus.clone(), term.clone()),
                             crate::service::stats::run_reconciler(
                                 state.store.clone(),
                                 state.clock.clone(),

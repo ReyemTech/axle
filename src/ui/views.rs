@@ -1067,7 +1067,7 @@ impl OverlapCounts {
         now: OffsetDateTime,
     ) -> StoreResult<Self> {
         let mut me = Self::load(&*state.store, project, now).await?;
-        me.1 = state.autonomy.nudge_counts().await?;
+        me.1 = state.autonomy.current_snapshot().await?.nudge_map();
         Ok(me)
     }
 
@@ -1473,53 +1473,55 @@ struct BoardPage {
     detailed_href: String,
     compact_href: String,
     /// The board bar's autonomy chip and whether it is held.
-    autonomy_chip: Option<(String, bool, String)>,
+    autonomy_chip: Option<AutonomyChip>,
 }
 
 /// The board bar's autonomy chip: the filtered project's ("Autonomy: pick up · Claude 5h 62%
 /// · week 81%", "Autonomy held · Claude week 81%"), or across projects ("Autonomy on in 2
-/// projects · 1 held"); `None` while autonomy is off everywhere it covers. The third part
-/// is where it links: that project's Autonomy section, or the Projects list. Across projects
-/// it is read from the top bar's counts (`pulse`, or the shared snapshot while it is
-/// current), which evaluate every project's autonomy already.
+/// projects · 1 held"); `None` while autonomy is off everywhere it covers. Read from the
+/// published status snapshot (`service::autonomy::snapshot`), so it costs no autonomy store
+/// call while that is current.
+pub(super) struct AutonomyChip {
+    pub text: String,
+    pub held: bool,
+    /// Where it links: that project's Autonomy section, or the Projects list.
+    pub href: String,
+    /// "as of 10:12:04" (server time) when the snapshot is older than `SHOW_AS_OF`.
+    pub as_of: Option<String>,
+}
+
 async fn autonomy_chip(
     state: &AppState,
     project: Option<ProjectId>,
-    pulse: Option<&Pulse>,
-) -> UiResult<Option<(String, bool, String)>> {
-    use crate::service::autonomy::summary::State;
-    if let Some(p) = project {
-        let s = state.autonomy.status(p).await?;
-        return Ok(s.chip().map(|c| {
-            (
-                c,
-                s.state() == State::Held,
-                format!("/ui/projects/{p}#autonomy"),
-            )
-        }));
-    }
-    let fresh;
-    let pulse = match pulse {
-        Some(p) => Some(p),
-        None => {
-            fresh = state.ui.pulse.fresh(state);
-            fresh.as_deref().map(|s| &s.pulse)
-        }
+) -> UiResult<Option<AutonomyChip>> {
+    use crate::service::autonomy::snapshot::SHOW_AS_OF;
+    let snap = state.autonomy.current_snapshot().await?;
+    let now = state.clock.now();
+    let as_of = (snap.age(now) > SHOW_AS_OF).then(|| {
+        let at = snap.computed_at;
+        at.to_offset(state.clock.local_offset(at))
+            .format(time::macros::format_description!(
+                "as of [hour]:[minute]:[second]"
+            ))
+            .unwrap_or_default()
+    });
+    let chip = match project {
+        Some(p) => snap.project(p).map(|c| AutonomyChip {
+            text: c.chip.clone(),
+            held: c.held,
+            href: format!("/ui/projects/{p}#autonomy"),
+            as_of: None,
+        }),
+        None => across_chip(
+            snap.projects.len(),
+            snap.projects.iter().filter(|c| c.held).count(),
+        ),
     };
-    if let Some(p) = pulse {
-        return Ok(across_chip(
-            p.autonomy_on,
-            p.autonomy.iter().filter(|a| a.2).count(),
-        ));
-    }
-    // No current snapshot (no tab open): evaluate autonomy alone, not the whole top bar.
-    let on = state.autonomy.status_on().await?;
-    let held = on.iter().filter(|s| s.state() == State::Held).count();
-    Ok(across_chip(on.len(), held))
+    Ok(chip.map(|c| AutonomyChip { as_of, ..c }))
 }
 
 /// The chip across projects: `on` projects with autonomy on, `held` of them held.
-fn across_chip(on: usize, held: usize) -> Option<(String, bool, String)> {
+fn across_chip(on: usize, held: usize) -> Option<AutonomyChip> {
     if on == 0 {
         return None;
     }
@@ -1531,13 +1533,18 @@ fn across_chip(on: usize, held: usize) -> Option<(String, bool, String)> {
     if held > 0 {
         text.push_str(&format!(" · {held} held"));
     }
-    Some((text, held > 0, "/ui/projects".to_string()))
+    Some(AutonomyChip {
+        text,
+        held: held > 0,
+        href: "/ui/projects".to_string(),
+        as_of: None,
+    })
 }
 
 #[derive(Template)]
 #[template(path = "_autonomy_chip.html")]
 struct AutonomyChipFragment {
-    autonomy_chip: Option<(String, bool, String)>,
+    autonomy_chip: Option<AutonomyChip>,
 }
 
 /// `GET /ui/board/autonomy[?project=<id>]`: the board bar's autonomy chip, re-fetched in
@@ -1548,7 +1555,7 @@ pub async fn board_autonomy(
 ) -> UiResult<Response> {
     let filter = board_filter(&*state.store, &q).await?;
     html(&AutonomyChipFragment {
-        autonomy_chip: autonomy_chip(&state, filter.map(|p| p.id), None).await?,
+        autonomy_chip: autonomy_chip(&state, filter.map(|p| p.id)).await?,
     })
 }
 
@@ -2478,20 +2485,16 @@ pub async fn board(
     // A boosted navigation shows the page without waiting for Needs you: the strip loads
     // itself next (and the top bar it would count for is kept).
     // A full page takes the top bar and the strip from the shared counts.
-    let (shell, strip, chip) = if session.partial {
-        (
-            Shell::content_only(&session, Nav::Board),
-            None,
-            autonomy_chip(&state, filter_id, None).await?,
-        )
+    let (shell, strip) = if session.partial {
+        (Shell::content_only(&session, Nav::Board), None)
     } else {
         let snap = super::transport::snapshot(&state).await?;
         (
             Shell::with_pulse(&session, Nav::Board, snap.pulse.clone()),
             Some(snap.strip.clone()),
-            autonomy_chip(&state, filter_id, Some(&snap.pulse)).await?,
         )
     };
+    let chip = autonomy_chip(&state, filter_id).await?;
     let projects = project_options(&labels, filter_id);
     let recent = recent_projects(&state, &shell, labels.projects.values()).await?;
     let new_task_picker = picker_over(
@@ -2610,9 +2613,6 @@ pub struct Pulse {
     /// Each project with autonomy on: its chip in words ("Autonomy: pick up", "Autonomy
     /// held · quiet hours") and whether it is held (Home's Projects and Stuck read these).
     pub autonomy: Vec<(ProjectId, String, bool)>,
-    /// How many listed projects have autonomy on (`status_on`), for the board's chip across
-    /// projects.
-    pub autonomy_on: usize,
     /// The owner's `ui.theme` (`light`, `dark` or `system`), set on every signed-in page
     /// with the top bar.
     pub theme: &'static str,
@@ -2693,13 +2693,11 @@ pub(super) async fn pulse_with(
         .map(|(a, _)| a.id)
         .collect();
     let blocked = labels.tasks_in(TaskStatus::Blocked).await?.len();
-    let on = state.autonomy.status_on().await?;
-    let autonomy: Vec<(ProjectId, String, bool)> = on
+    let snap = state.autonomy.current_snapshot().await?;
+    let autonomy: Vec<(ProjectId, String, bool)> = snap
+        .projects
         .iter()
-        .filter_map(|s| {
-            let held = s.state() == crate::service::autonomy::summary::State::Held;
-            s.chip().map(|chip| (s.project, chip, held))
-        })
+        .map(|c| (c.project, c.chip.clone(), c.held))
         .collect();
     let projects = scope_projects(labels);
     let activity = labels.store.project_activity().await?;
@@ -2710,7 +2708,6 @@ pub(super) async fn pulse_with(
         wake_paused: state.store.server_settings().await?.wake_paused,
         autonomy_held: autonomy.iter().any(|(_, _, held)| *held),
         autonomy,
-        autonomy_on: on.len(),
         theme: settings::effective_or_defaults(&*state.store, None)
             .await
             .theme(),
@@ -2848,6 +2845,16 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
         // visible to an installation: the top bar's scope controls re-fetch theirs
         // (`/ui/scope/controls`, per viewer: the pulse frame carries only counts), and Home
         // and the projects views re-read.
+        // Autonomy's status snapshot changed: the board's chip and cards (nudge chips) and
+        // Home re-read; the top bar and Needs you follow through the pulse.
+        Event::AutonomyStatusChanged { snapshot_at } => {
+            // Published by another process: read its row, not the snapshot held here.
+            state.autonomy.seen_published(snapshot_at);
+            return Ok(vec![
+                ("board".to_string(), PING.to_string()),
+                ("overview".into(), PING.into()),
+            ]);
+        }
         Event::ProjectsChanged { .. } => {
             return Ok(vec![
                 ("scope".to_string(), PING.to_string()),

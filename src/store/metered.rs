@@ -1841,6 +1841,19 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn put_autonomy_snapshot(&self, row: &AutonomySnapshotRow) -> StoreResult<bool> {
+        self.timed(
+            "put_autonomy_snapshot",
+            self.inner.put_autonomy_snapshot(row),
+        )
+        .await
+    }
+
+    async fn autonomy_snapshot(&self) -> StoreResult<Option<AutonomySnapshotRow>> {
+        self.timed("autonomy_snapshot", self.inner.autonomy_snapshot())
+            .await
+    }
+
     async fn session_billing(
         &self,
         sessions: &[SessionId],
