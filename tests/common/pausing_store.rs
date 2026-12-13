@@ -939,6 +939,18 @@ impl Store for PausingStore {
         self.inner.task_events_page(id, kind, before, limit).await
     }
 
+    async fn task_events_activity_page(
+        &self,
+        project: Option<ProjectId>,
+        before: Option<uuid::Uuid>,
+        limit: u32,
+    ) -> StoreResult<Vec<TaskEventActivity>> {
+        self.before("task_events_activity_page").await;
+        self.inner
+            .task_events_activity_page(project, before, limit)
+            .await
+    }
+
     async fn latest_task_events(
         &self,
         ids: &[TaskId],

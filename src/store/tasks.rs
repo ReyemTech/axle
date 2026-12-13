@@ -23,6 +23,14 @@ pub struct TaskActivity {
     pub last_post_at: Option<OffsetDateTime>,
 }
 
+/// A task event with the task and project labels needed by Activity's cross-project feed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskEventActivity {
+    pub event: TaskEvent,
+    pub task_title: String,
+    pub project_id: ProjectId,
+}
+
 /// Whether `claimant` may claim `task`, whose extra participating projects are
 /// `extra_projects`: the task's harness and host filters (when set) match exactly, and the
 /// claimant's home project is the task's home project or one of the extra ones. A claimant

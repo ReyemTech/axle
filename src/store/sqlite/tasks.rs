@@ -925,6 +925,46 @@ impl SqliteStore {
         .collect()
     }
 
+    pub(super) async fn task_events_activity_page(
+        &self,
+        project: Option<ProjectId>,
+        before: Option<uuid::Uuid>,
+        limit: u32,
+    ) -> StoreResult<Vec<crate::store::TaskEventActivity>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(
+            "SELECT e.id, e.task_id, e.kind, e.actor_agent_id, e.actor_session_id, e.note,
+                    e.payload, e.created_at, t.title AS task_title,
+                    t.project_id AS event_project_id
+               FROM task_events e JOIN tasks t
+                 ON t.scope_id = ?1 AND t.scope_id = e.scope_id AND t.id = e.task_id
+              WHERE e.scope_id = ?1
+                AND (?2 IS NULL OR t.project_id = ?2 OR EXISTS (
+                    SELECT 1 FROM task_projects tp
+                     WHERE tp.scope_id = ?1 AND tp.scope_id = e.scope_id AND tp.task_id = t.id
+                       AND tp.project_id = ?2))
+                AND (?3 IS NULL OR (e.created_at, e.id) < (
+                    SELECT b.created_at, b.id FROM task_events b
+                     WHERE b.scope_id = ?1 AND b.scope_id = e.scope_id AND b.id = ?3))
+              ORDER BY e.created_at DESC, e.id DESC LIMIT ?4",
+        )
+        .bind(in_scope)
+        .bind(project.map(|id| id.to_string()))
+        .bind(before.map(|id| id.to_string()))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(crate::store::TaskEventActivity {
+                    event: event_from(row)?,
+                    task_title: row.try_get("task_title")?,
+                    project_id: uuid_of::<ProjectId>(row.try_get("event_project_id")?)?,
+                })
+            })
+            .collect()
+    }
+
     pub(super) async fn latest_task_events(
         &self,
         ids: &[TaskId],

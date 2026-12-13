@@ -1,7 +1,7 @@
 //! The task page (spec §12): the thread, lease state, paged history, children and evidence,
 //! with the human's actions on the task. Everything peer-written is rendered as escaped text.
 
-use super::components::{Nav, PickerOptions, ProjectPicker, Shell};
+use super::components::{Composer, Nav, PickerOptions, ProjectPicker, Shell};
 use std::collections::HashMap;
 
 use askama::Template;
@@ -393,15 +393,8 @@ async fn usage_line(
     state: &AppState,
     id: TaskId,
     project: ProjectId,
+    subtasks: bool,
 ) -> StoreResult<Option<UsageLine>> {
-    let subtasks = state
-        .store
-        .count_tasks(&TaskFilter {
-            parent: Some(id),
-            ..TaskFilter::default()
-        })
-        .await?
-        > 0;
     let filter = UsageFilter {
         task: Some(TaskScope::Task { id, subtasks }),
         ..UsageFilter::default()
@@ -692,6 +685,10 @@ struct TaskPage {
     /// "What Axle did and why": the delivery engine's newest decision per PR and rule.
     engine: Vec<EngineDecisionRow>,
     shell: Shell,
+    /// The single post box at the foot of the task thread.
+    composer: Composer,
+    /// The high-importance answer shown when the task is blocked on its owner.
+    blocked_composer: Option<Composer>,
     task: TaskView,
     /// Hand off / Cancel handoff beside the owner, and its session's handoff state.
     owner_handoff: Option<super::handoff::OwnerHandoff>,
@@ -1074,6 +1071,13 @@ pub(super) async fn render_task_page_with(
     let extra = store.task_projects(id).await?;
     let (aspect, label) = state_mark(&task);
     let open = !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled);
+    // The usage summary also needs to know whether subtasks exist, so fetch the list once.
+    let kids = store
+        .list_tasks(&TaskFilter {
+            parent: Some(id),
+            ..TaskFilter::default()
+        })
+        .await?;
     let blocked = blocked_view(store, now, &task, owner.as_deref()).await?;
     let owner_handoff = match task.status {
         TaskStatus::Done | TaskStatus::Cancelled => None,
@@ -1114,7 +1118,7 @@ pub(super) async fn render_task_page_with(
         can_mark_done: crate::service::tasks::HUMAN_DONE_FROM.contains(&task.status),
         priority: task.priority.as_str(),
         can_set_priority: open,
-        usage: usage_line(state, id, task.project_id).await?,
+        usage: usage_line(state, id, task.project_id, !kids.is_empty()).await?,
         workspace: store.task_workspace(id).await?.map(|w| WorkspaceView {
             host: w.host,
             path: w.path,
@@ -1179,12 +1183,6 @@ pub(super) async fn render_task_page_with(
         .and_then(|e| e.payload)
         .map(|p| serde_json::from_value::<Evidence>(p).unwrap_or_default());
 
-    let kids = store
-        .list_tasks(&TaskFilter {
-            parent: Some(id),
-            ..TaskFilter::default()
-        })
-        .await?;
     // One query for every subtask's release; newest first, so the first row per task wins.
     let mut releases: HashMap<TaskId, super::signals::LinkChip> = HashMap::new();
     if !kids.is_empty() {
@@ -1408,6 +1406,27 @@ pub(super) async fn render_task_page_with(
         delivery: delivery_panel(state, &task, now, error, notice_of(&q)).await?,
         refresh,
         shell: Shell::load(state, &session, Nav::Board).await?,
+        composer: Composer::new(
+            "task-post-body",
+            format!("/ui/tasks/{}/post", task.id),
+            session.csrf.clone(),
+            "Message",
+            "Post as you",
+        )
+        .with_importance(),
+        blocked_composer: blocked
+            .as_ref()
+            .filter(|b| b.waiting_kind == "human")
+            .map(|_| {
+                Composer::new(
+                    "blocked-reply",
+                    format!("/ui/tasks/{}/post", task.id),
+                    session.csrf.clone(),
+                    "Answer in the thread",
+                    "Send to the agent",
+                )
+                .hidden("importance", "high")
+            }),
         owner_handoff,
         task: view,
         thread,

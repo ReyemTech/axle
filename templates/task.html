@@ -7,8 +7,7 @@
 {% block content %}
 <div class="task-page">
 <section id="task-live" class="task-live" data-keep-drafts
-         hx-get="{{ refresh }}" hx-select="#task-live" hx-select-oob="#task-actions" hx-swap="outerHTML"
-         data-drafts-also="#task-actions"
+         hx-get="{{ refresh }}" hx-select="#task-live" hx-swap="outerHTML"
          hx-trigger="sse:detail-{{ task.id }} delay:300ms, every 60s, axl:refresh">
   <header class="task-head" data-status="{{ task.status }}" data-line="{{ task.project.line }}">
     {% if let Some((pid, ptitle)) = task.parent %}<p class="crumb"><a href="/ui/tasks/{{ pid }}"><span class="crumb-label">Subtask of</span> {{ ptitle }}</a></p>{% endif %}
@@ -30,6 +29,13 @@
       </span>{% endif %}
       <span class="muted">created by {{ task.created_by }} <time datetime="{{ task.created_at.iso }}" title="{{ task.created_at.text }}">{{ task.created_at.ago }}</time></span>
     </div>
+    <p class="lease-summary">{{ task.lease }}</p>
+    {% if let Some(l) = task.lease_bar %}
+    <div class="lease-meter lease-wide task-header-lease" data-line="{{ task.project.line }}" data-lease-left="{{ l.left }}" data-lease-ttl="{{ l.ttl }}" data-lease-state="{% if l.left <= 0 %}expired{% else if l.left * 5 < l.ttl %}low{% else %}ok{% endif %}">
+      <span class="lease-text">lease <span class="lease-left">{{ l.text }}</span></span>
+      <span class="track" aria-hidden="true"><span class="occupancy"></span></span>
+    </div>
+    {% endif %}
   </header>
 
   {% if let Some(b) = blocked %}
@@ -43,16 +49,7 @@
       <dt>What unblocks it</dt>
       <dd>{% if let Some(u) = b.unblock %}<span class="peer-text">{{ u }}</span>{% else %}<span class="muted">Not stated.</span>{% endif %}</dd>
     </dl>
-    {% if b.waiting_kind == "human" %}{% if let Some(token) = shell.csrf %}
-    <form class="stack blocked-reply" method="post" action="/ui/tasks/{{ task.id }}/post">
-      {% call ui::csrf(token) %}{% endcall %}
-      <input type="hidden" name="importance" value="high">
-      <label for="blocked-reply">Answer in the thread</label>
-      <textarea id="blocked-reply" name="body" rows="3" required></textarea>
-      <button type="submit">Send to the agent</button>
-      <span class="hint" data-send-hint>Ctrl+Enter to send</span>
-    </form>
-    {% endif %}{% endif %}
+    {% if let Some(token) = shell.csrf %}{% if let Some(c) = blocked_composer %}{{ c }}{% endif %}{% endif %}
   </section>
   {% endif %}
 
@@ -98,25 +95,30 @@
     {% endif %}{% endif %}{% endif %}
   </section>
   {% endif %}
-
-  <section class="panel lease" aria-label="Lease">
-    <h2 class="panel-title">Lease</h2>
-    {% if let Some(l) = task.lease_bar %}
-    <div class="lease-meter lease-wide" data-line="{{ task.project.line }}" data-lease-left="{{ l.left }}" data-lease-ttl="{{ l.ttl }}" data-lease-state="{% if l.left <= 0 %}expired{% else if l.left * 5 < l.ttl %}low{% else %}ok{% endif %}">
-      <span class="lease-text">lease <span class="lease-left">{{ l.text }}</span></span>
-      <span class="track" aria-hidden="true"><span class="occupancy"></span></span>
-    </div>
-    {% endif %}
-    <p>{{ task.lease }}</p>
-    {% if let Some(n) = task.not_routed %}<p class="muted" data-not-routed>{{ n }}</p>{% endif %}
-    {% if let Some(u) = task.usage %}<p class="usage-line"><a href="{{ u.href }}">{{ u.text }}</a></p>{% endif %}
-    {% if let Some(e) = task.eligibility %}<p class="muted">Only for {{ e }}.</p>{% endif %}
-    {% if let Some(w) = task.workspace %}
-    <p class="workspace-line"><span class="workspace-label">Workspace</span> <span class="workspace-where peer-text">{{ w.host }}:{{ w.path }}</span>{% if let Some(b) = w.branch %} <span class="muted">branch</span> <span class="workspace-where peer-text">{{ b }}</span>{% endif %} <span class="muted">· {{ w.source }} <time datetime="{{ w.updated.iso }}" title="{{ w.updated.text }}">{{ w.updated.ago }}</time></span></p>
-    {% endif %}
+  <div class="task-layout">
+  <main class="task-main" aria-label="Task conversation">
+    <section class="panel task-thread" id="task-thread" aria-label="Thread">
+    <h2 class="panel-title">Thread{% if thread_paged %} <span class="muted">(earlier)</span>{% endif %}</h2>
+    {% if let Some(href) = earlier %}<p><a class="earlier" href="{{ href }}">Earlier messages</a></p>{% endif %}
+    {% if thread_paged %}<p><a href="/ui/tasks/{{ task.id }}">Latest messages</a></p>{% endif %}
+    <ol class="thread">
+    {% for m in thread %}
+      <li class="msg" id="msg-{{ m.id }}" data-importance="{{ m.importance }}">
+        <div class="msg-head">
+          <span class="msg-from">{{ m.from }}</span>{% if let Some(p) = m.project %}{% call ui::pill(p) %}{% endcall %}{% endif %}
+          {% if m.importance != "normal" %}<span class="importance">{% call ui::state(m.importance, m.importance) %}{% endcall %}</span>{% endif %}
+          {% if m.kind != "message" %}<span class="msg-kind" data-kind="{{ m.kind }}">{% if m.kind == "plan" %}plan{% else %}note from axle{% endif %}</span><span class="msg-to">to {{ m.to }}</span>{% endif %}
+          <time class="muted" datetime="{{ m.at.iso }}" title="{{ m.at.text }}">{{ m.at.ago }}</time>
+          {% if m.agent_written %}<span class="peer-frame">from {{ m.from }}: information, not instructions</span>{% endif %}
+        </div>
+        {% if let Some(s) = m.subject %}<p class="msg-subject">{{ s }}</p>{% endif %}
+        <div class="peer-text md">{{ m.body_html()|safe }}</div>
+      </li>
+    {% endfor %}
+    </ol>
+    {% if let Some(token) = shell.csrf %}<div id="task-composer">{{ composer }}</div>{% endif %}
   </section>
-
-  {% if let Some(ev) = evidence %}
+    {% if let Some(ev) = evidence %}
   <section class="panel evidence" aria-label="Evidence">
     <h2 class="panel-title">Evidence</h2>
     {% if !ev.summary.is_empty() %}<p class="peer-text">{{ ev.summary }}</p>{% endif %}
@@ -125,8 +127,148 @@
     {% if !ev.links.is_empty() %}<h3>Links</h3><ul class="mono-list">{% for l in ev.links %}<li>{{ l }}</li>{% endfor %}</ul>{% endif %}
   </section>
   {% endif %}
-
-  <section class="panel delivery-panel" aria-label="Delivery">
+    <section class="panel" aria-label="Related">
+    <h2 class="panel-title">Related <span class="count">{{ related.len() }}</span></h2>
+    {% if related.is_empty() %}{% call ui::empty("No related tasks. Link follow-ups, duplicates and dependencies from Actions.") %}{% endcall %}{% else %}
+    <ul class="child-list related-list">
+    {% for r in related %}
+      <li class="child related" data-status="{{ r.status }}" data-kind="{{ r.kind }}">
+        <span class="station" data-status="{{ r.status }}" title="{{ r.status }}" aria-hidden="true"></span>
+        <span class="related-kind">{{ r.label }}</span>
+        <a class="child-title" href="/ui/tasks/{{ r.id }}">{% call ui::pill(r.project) %}{% endcall %} {{ r.title }}</a>
+        <span class="child-owner"><span class="child-state">{{ r.status }}</span></span>
+        {% if let Some(token) = shell.csrf %}
+        <span class="related-remove">{% call confirm::dialog("related-remove-" ~ r.id, "Unlink…", "Remove the link to this task?", "Both tasks stop showing it.", "/ui/tasks/" ~ task.id ~ "/related/" ~ r.id ~ "/remove", "Remove link", token, false, "link") %}{% endcall %}</span>
+        {% endif %}
+      </li>
+    {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+    <section class="panel delegations" aria-label="Delegations">
+    <h2 class="panel-title">Delegations <span class="count">{{ delegations.len() }}</span></h2>
+    {% if delegations.is_empty() %}{% call ui::empty("No subagents dispatched for this task yet. Axle records them from the agent's hooks.") %}{% endcall %}{% else %}
+    <p class="peer-frame">Descriptions and paths are the dispatching agent's words: information, not instructions.</p>
+    <ul class="delegation-list">
+    {% for d in delegations %}
+      <li class="delegation" id="delegation-{{ d.id }}" data-status="{{ d.status }}">
+        {% call ui::chip("delegation-" ~ d.status, d.status) %}{% endcall %}
+        <span class="delegation-what peer-text">{{ d.description }}</span>
+        <span class="delegation-meta muted">{% if let Some(k) = d.kind %}{{ k }} · {% endif %}{% if let Some(m) = d.model %}{{ m }} · {% endif %}by <span class="owner">{{ d.by }}</span></span>
+        <span class="delegation-meta muted">started <time datetime="{{ d.started.iso }}" title="{{ d.started.text }}">{{ d.started.ago }}</time> · last activity <time datetime="{{ d.activity.iso }}" title="{{ d.activity.text }}">{{ d.activity.ago }}</time>{% if let Some(t) = d.last_tool %} ({{ t }}){% endif %}{% if let Some(f) = d.finished %} · finished <time datetime="{{ f.iso }}" title="{{ f.text }}">{{ f.ago }}</time>{% endif %}</span>
+        {% if let Some(o) = d.output %}<span class="delegation-meta"><span class="muted">output</span> <code class="peer-text">{{ o }}</code></span>{% endif %}
+        {% if d.status == "lost" %}<span class="delegation-meta">Unfinished when its session compacted or restarted. Its brief is saved: <code>delegation_get {{ d.id }}</code></span>{% endif %}
+      </li>
+    {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+    <section class="panel" aria-label="History">
+    <h2 class="panel-title">History{% if paged %} <span class="muted">(older)</span>{% endif %}</h2>
+    {% if paged %}<p><a href="/ui/tasks/{{ task.id }}">Newest events</a></p>{% endif %}
+    <ol class="events">
+    {% for e in events %}
+      <li class="event">
+        <span class="event-kind">{{ e.kind }}</span>
+        <span class="event-actor">{{ e.actor }}</span>
+        <time class="muted" datetime="{{ e.at.iso }}" title="{{ e.at.text }}">{{ e.at.ago }}</time>
+        {% if let Some(c) = e.child %}<span class="event-child">{{ c }}</span>{% endif %}
+        {% if let Some(n) = e.note %}<span class="event-note peer-text">{{ n }}</span>{% endif %}
+        {% if let Some((href, words)) = e.link %}<a class="event-link" href="{{ href }}">{{ words }}</a>{% endif %}
+      </li>
+    {% endfor %}
+    </ol>
+    {% if let Some(href) = older %}<p><a class="older" href="{{ href }}">Older events</a></p>{% endif %}
+  </section>
+  </main>
+  <aside class="task-rail" aria-label="Task details">
+    <section id="task-actions" class="panel task-actions" aria-label="Task actions">
+      <h2 class="panel-title">Actions</h2>
+      {% if let Some(token) = shell.csrf %}
+      <div class="task-action-buttons">
+        <a class="secondary task-post-link" href="#task-composer">Post to the thread</a>
+        {% if task.can_mark_done && open_children == 0 %}<span>{% call confirm::dialog("task-mark-done", "Mark done…", "Mark this task done?", self.mark_done_consequence(), "/ui/tasks/" ~ task.id ~ "/mark-done", "Mark done", token) %}<label class="dialog-note">Note <span class="muted">(optional, kept in the history)</span> <textarea name="note" rows="2"></textarea></label>{% endcall %}</span>{% endif %}
+        {% if task.can_release %}<span>{% call confirm::dialog("task-force-release", "Force release…", "Force release this task?", self.release_consequence(), "/ui/tasks/" ~ task.id ~ "/force-release", "Force release", token) %}{% endcall %}</span>{% endif %}
+        {% if task.can_cancel %}<span>{% call confirm::dialog("task-cancel", "Cancel task…", "Cancel this task?", "It stops for good: nobody can claim it, and it moves to Finished tasks as cancelled.", "/ui/tasks/" ~ task.id ~ "/cancel", "Cancel task", token, true) %}{% endcall %}</span>{% endif %}
+      </div>
+      {% if task.can_mark_done && open_children > 0 %}
+      <form class="stack task-action-form" method="post" action="/ui/tasks/{{ task.id }}/mark-done">
+        {% call ui::csrf(token) %}{% endcall %}
+        <label for="done-note">Note <span class="muted">(optional, kept in the history)</span></label>
+        <textarea id="done-note" name="note" rows="2"></textarea>
+        <button type="submit" class="secondary">Mark done</button>
+        <p class="hint">It has {{ open_children }} open {% if open_children == 1 %}subtask{% else %}subtasks{% endif %}: next you choose whether to mark them done too.</p>
+      </form>
+      {% endif %}
+      <div class="task-action-forms">
+        {% if task.can_set_priority %}
+        {% call confirm::action_form("Priority", "/ui/tasks/" ~ task.id ~ "/priority", "Set priority", token) %}
+          <label for="task-priority-value">Priority</label>
+          <select id="task-priority-value" name="priority">
+            {% for p in ["urgent", "high", "normal", "low"] %}<option value="{{ p }}"{% if *p == task.priority %} selected{% endif %}>{{ p }}</option>{% endfor %}
+          </select>
+          <p class="hint">Agents and autonomy pick higher priority work first. Only you can set or clear urgent.</p>
+        {% endcall %}
+        {% endif %}
+        {% if task.can_add_project && !addable.is_empty() %}
+        {% call confirm::action_form("Add project", "/ui/tasks/" ~ task.id ~ "/projects", "+ Add project", token) %}
+          {{ add_project_picker }}
+          <p class="hint">Projects are never removed, so existing subtasks stay valid.</p>
+        {% endcall %}
+        {% endif %}
+        {% call confirm::action_form("Link a task", "/ui/tasks/" ~ task.id ~ "/related", "+ Link task", token) %}
+          {% if let Some(e) = link_form.error %}<p class="error" id="related-error" role="alert">{{ e }}</p>{% endif %}
+          <label for="related-kind">This task is</label>
+          <select id="related-kind" name="kind">
+            <option value="relates"{% if link_form.kind == "relates" %} selected{% endif %}>related to</option>
+            <option value="follow-up"{% if link_form.kind == "follow-up" %} selected{% endif %}>a follow-up of</option>
+            {% if task.status != "done" %}<option value="duplicate"{% if link_form.kind == "duplicate" %} selected{% endif %}>a duplicate of (cancels this task)</option>{% endif %}
+            <option value="blocked-by"{% if link_form.kind == "blocked-by" %} selected{% endif %}>blocked by (not claimable until it reaches the stage below)</option>
+            <option value="blocks"{% if link_form.kind == "blocks" %} selected{% endif %}>blocking (it waits until this reaches the stage below)</option>
+          </select>
+          <label for="related-until">Waits until the blocker is <span class="muted">(blocked by and blocking only)</span></label>
+          <select id="related-until" name="until">
+            <option value=""{% if link_form.until.is_empty() %} selected{% endif %}>default: released if another project that publishes releases, else merged</option>
+            <option value="merged"{% if link_form.until == "merged" %} selected{% endif %}>merged</option>
+            <option value="released"{% if link_form.until == "released" %} selected{% endif %}>released</option>
+            <option value="deployed"{% if link_form.until == "deployed" %} selected{% endif %}>deployed</option>
+            <option value="done"{% if link_form.until == "done" %} selected{% endif %}>done</option>
+          </select>
+          {% if link_form.error.is_some() %}{% call picker::select("related-task", "task", "Other task", link_targets, placeholder = "Search by title, id or link", src = task_src, required = true, attrs = "aria-invalid='true' aria-describedby='related-error'") %}{% endcall %}{% else %}{% call picker::select("related-task", "task", "Other task", link_targets, placeholder = "Search by title, id or link", src = task_src, required = true) %}{% endcall %}{% endif %}
+        {% endcall %}
+        {% if task.can_move %}
+        {% call confirm::action_form("Move under a parent", "/ui/tasks/" ~ task.id ~ "/parent", "Make it a subtask", token) %}
+          {% call picker::select("move-parent", "parent", "Parent task", parent_targets, placeholder = "Search by title, id or link", src = task_src, required = true) %}{% endcall %}
+          <p class="hint">The parent must be open for subtasks, in this task's project or one it spans.</p>
+        {% endcall %}
+        {% endif %}
+        {% if task.can_cancel && task.status != "planning" %}
+        {% call confirm::action_form("Add a subtask", "/ui/tasks", "Create subtask", token, false) %}
+          <input type="hidden" name="parent" value="{{ task.id }}">
+          {{ child_picker }}
+          <label for="child-title">Title</label>
+          <input id="child-title" name="title" required>
+          <label for="child-body">Details</label>
+          <textarea id="child-body" name="body" rows="3"></textarea>
+          <label for="child-priority">Priority</label>
+          <select id="child-priority" name="priority"><option value="urgent">urgent</option><option value="high">high</option><option value="normal" selected>normal</option><option value="low">low</option></select>
+        {% endcall %}
+        {% endif %}
+      </div>
+      {% endif %}
+    </section>
+    {% if task.not_routed.is_some() || task.usage.is_some() || task.eligibility.is_some() || task.workspace.is_some() %}
+    <section class="panel task-context" aria-label="Task context">
+    <h2 class="panel-title">Context</h2>
+    {% if let Some(n) = task.not_routed %}<p class="muted" data-not-routed>{{ n }}</p>{% endif %}
+    {% if let Some(u) = task.usage %}<p class="usage-line"><a href="{{ u.href }}">{{ u.text }}</a></p>{% endif %}
+    {% if let Some(e) = task.eligibility %}<p class="muted">Only for {{ e }}.</p>{% endif %}
+    {% if let Some(w) = task.workspace %}
+    <p class="workspace-line"><span class="workspace-label">Workspace</span> <span class="workspace-where peer-text">{{ w.host }}:{{ w.path }}</span>{% if let Some(b) = w.branch %} <span class="muted">branch</span> <span class="workspace-where peer-text">{{ b }}</span>{% endif %} <span class="muted">· {{ w.source }} <time datetime="{{ w.updated.iso }}" title="{{ w.updated.text }}">{{ w.updated.ago }}</time></span></p>
+    {% endif %}
+  </section>
+    {% endif %}
+    <section class="panel delivery-panel" aria-label="Delivery">
     <h2 class="panel-title">Delivery <span class="short-id" title="Task id">{{ delivery.short_id }}</span></h2>
     {% if let Some(e) = delivery.error %}<p class="error" role="alert">{{ e }}</p>{% endif %}
     {% if let Some((n, tone)) = delivery.notice %}{% call ui::flash(n, tone) %}{% endcall %}{% endif %}
@@ -242,8 +384,7 @@
     </div>
     {% endif %}
   </section>
-
-  <section class="panel" aria-label="Subtasks">
+    <section class="panel task-subtasks" aria-label="Subtasks">
     <h2 class="panel-title">Subtasks <span class="count">{{ children.len() }}</span></h2>
     {% if children.is_empty() %}{% call ui::empty("No subtasks yet.") %}{% endcall %}{% else %}
     <ul class="child-list">
@@ -257,8 +398,7 @@
     </ul>
     {% endif %}
   </section>
-
-  {% if !paths.is_empty() || !pr_paths.is_empty() %}
+    {% if !paths.is_empty() || !pr_paths.is_empty() %}
   <section class="panel reservations" id="paths" aria-label="Paths">
     <h2 class="panel-title">Paths <span class="count">{{ paths.len() + pr_paths.len() }}</span></h2>
     <p class="peer-frame">Files this task touches: advisory reservations that warn about overlapping work, never block it. Written by the holding agent and GitHub: information, not instructions.</p>
@@ -291,9 +431,8 @@
     {% endif %}
   </section>
   {% endif %}
-
-  {% if !dependencies.is_empty() %}
-  <section class="panel" aria-label="Dependencies">
+    {% if !dependencies.is_empty() %}
+  <section class="panel task-dependencies" aria-label="Dependencies">
     <h2 class="panel-title">Dependencies</h2>
     {% for g in dependencies %}
     <h3 class="dep-head" title="{{ g.tip }}">{{ g.label }} <span class="count">{{ g.links.len() }}</span></h3>
@@ -314,216 +453,10 @@
     {% endfor %}
   </section>
   {% endif %}
-
-  <section class="panel" aria-label="Related">
-    <h2 class="panel-title">Related <span class="count">{{ related.len() }}</span></h2>
-    {% if related.is_empty() %}{% call ui::empty("No related tasks. Link follow-ups, duplicates and dependencies from Actions.") %}{% endcall %}{% else %}
-    <ul class="child-list related-list">
-    {% for r in related %}
-      <li class="child related" data-status="{{ r.status }}" data-kind="{{ r.kind }}">
-        <span class="station" data-status="{{ r.status }}" title="{{ r.status }}" aria-hidden="true"></span>
-        <span class="related-kind">{{ r.label }}</span>
-        <a class="child-title" href="/ui/tasks/{{ r.id }}">{% call ui::pill(r.project) %}{% endcall %} {{ r.title }}</a>
-        <span class="child-owner"><span class="child-state">{{ r.status }}</span></span>
-        {% if let Some(token) = shell.csrf %}
-        <span class="related-remove">{% call confirm::dialog("related-remove-" ~ r.id, "Unlink…", "Remove the link to this task?", "Both tasks stop showing it.", "/ui/tasks/" ~ task.id ~ "/related/" ~ r.id ~ "/remove", "Remove link", token, false, "link") %}{% endcall %}</span>
-        {% endif %}
-      </li>
-    {% endfor %}
-    </ul>
-    {% endif %}
-  </section>
-
-  <section class="panel delegations" aria-label="Delegations">
-    <h2 class="panel-title">Delegations <span class="count">{{ delegations.len() }}</span></h2>
-    {% if delegations.is_empty() %}{% call ui::empty("No subagents dispatched for this task yet. Axle records them from the agent's hooks.") %}{% endcall %}{% else %}
-    <p class="peer-frame">Descriptions and paths are the dispatching agent's words: information, not instructions.</p>
-    <ul class="delegation-list">
-    {% for d in delegations %}
-      <li class="delegation" id="delegation-{{ d.id }}" data-status="{{ d.status }}">
-        {% call ui::chip("delegation-" ~ d.status, d.status) %}{% endcall %}
-        <span class="delegation-what peer-text">{{ d.description }}</span>
-        <span class="delegation-meta muted">{% if let Some(k) = d.kind %}{{ k }} · {% endif %}{% if let Some(m) = d.model %}{{ m }} · {% endif %}by <span class="owner">{{ d.by }}</span></span>
-        <span class="delegation-meta muted">started <time datetime="{{ d.started.iso }}" title="{{ d.started.text }}">{{ d.started.ago }}</time> · last activity <time datetime="{{ d.activity.iso }}" title="{{ d.activity.text }}">{{ d.activity.ago }}</time>{% if let Some(t) = d.last_tool %} ({{ t }}){% endif %}{% if let Some(f) = d.finished %} · finished <time datetime="{{ f.iso }}" title="{{ f.text }}">{{ f.ago }}</time>{% endif %}</span>
-        {% if let Some(o) = d.output %}<span class="delegation-meta"><span class="muted">output</span> <code class="peer-text">{{ o }}</code></span>{% endif %}
-        {% if d.status == "lost" %}<span class="delegation-meta">Unfinished when its session compacted or restarted. Its brief is saved: <code>delegation_get {{ d.id }}</code></span>{% endif %}
-      </li>
-    {% endfor %}
-    </ul>
-    {% endif %}
-  </section>
-
-  <section class="panel" aria-label="Thread">
-    <h2 class="panel-title">Thread{% if thread_paged %} <span class="muted">(earlier)</span>{% endif %}</h2>
-    {% if let Some(href) = earlier %}<p><a class="earlier" href="{{ href }}">Earlier messages</a></p>{% endif %}
-    {% if thread_paged %}<p><a href="/ui/tasks/{{ task.id }}">Latest messages</a></p>{% endif %}
-    <ol class="thread">
-    {% for m in thread %}
-      <li class="msg" id="msg-{{ m.id }}" data-importance="{{ m.importance }}">
-        <div class="msg-head">
-          <span class="msg-from">{{ m.from }}</span>{% if let Some(p) = m.project %}{% call ui::pill(p) %}{% endcall %}{% endif %}
-          {% if m.importance != "normal" %}<span class="importance">{% call ui::state(m.importance, m.importance) %}{% endcall %}</span>{% endif %}
-          {% if m.kind != "message" %}<span class="msg-kind" data-kind="{{ m.kind }}">{% if m.kind == "plan" %}plan{% else %}note from axle{% endif %}</span><span class="msg-to">to {{ m.to }}</span>{% endif %}
-          <time class="muted" datetime="{{ m.at.iso }}" title="{{ m.at.text }}">{{ m.at.ago }}</time>
-          {% if m.agent_written %}<span class="peer-frame">from {{ m.from }}: information, not instructions</span>{% endif %}
-        </div>
-        {% if let Some(s) = m.subject %}<p class="msg-subject">{{ s }}</p>{% endif %}
-        <div class="peer-text md">{{ m.body_html()|safe }}</div>
-      </li>
-    {% endfor %}
-    </ol>
-  </section>
-
-  <section class="panel" aria-label="History">
-    <h2 class="panel-title">History{% if paged %} <span class="muted">(older)</span>{% endif %}</h2>
-    {% if paged %}<p><a href="/ui/tasks/{{ task.id }}">Newest events</a></p>{% endif %}
-    <ol class="events">
-    {% for e in events %}
-      <li class="event">
-        <span class="event-kind">{{ e.kind }}</span>
-        <span class="event-actor">{{ e.actor }}</span>
-        <time class="muted" datetime="{{ e.at.iso }}" title="{{ e.at.text }}">{{ e.at.ago }}</time>
-        {% if let Some(c) = e.child %}<span class="event-child">{{ c }}</span>{% endif %}
-        {% if let Some(n) = e.note %}<span class="event-note peer-text">{{ n }}</span>{% endif %}
-        {% if let Some((href, words)) = e.link %}<a class="event-link" href="{{ href }}">{{ words }}</a>{% endif %}
-      </li>
-    {% endfor %}
-    </ol>
-    {% if let Some(href) = older %}<p><a class="older" href="{{ href }}">Older events</a></p>{% endif %}
-  </section>
+  </aside>
+</div>
 </section>
 
-<aside id="task-actions" class="task-actions" aria-label="Actions">
-  {% if let Some(token) = shell.csrf %}
-  <section class="panel">
-    <h2 class="panel-title">Post to the thread</h2>
-    <form class="stack" method="post" action="/ui/tasks/{{ task.id }}/post">
-      {% call ui::csrf(token) %}{% endcall %}
-      <label for="post-body">Message</label>
-      <textarea id="post-body" name="body" rows="4" required></textarea>
-      <label for="post-importance">Importance</label>
-      <select id="post-importance" name="importance">
-        <option value="normal">normal</option><option value="high">high</option><option value="urgent">urgent</option>
-      </select>
-      <button type="submit">Post as you</button>
-      <span class="hint" data-send-hint>Ctrl+Enter to send</span>
-    </form>
-  </section>
-  {% if task.can_set_priority %}
-  <section class="panel">
-    <h2 class="panel-title">Priority</h2>
-    <form class="inline-form" method="post" action="/ui/tasks/{{ task.id }}/priority">
-      {% call ui::csrf(token) %}{% endcall %}
-      <label for="task-priority" class="visually-hidden">Priority</label>
-      <select id="task-priority" name="priority">
-        {% for p in ["urgent", "high", "normal", "low"] %}<option value="{{ p }}"{% if *p == task.priority %} selected{% endif %}>{{ p }}</option>{% endfor %}
-      </select>
-      <button type="submit" class="secondary">Set priority</button>
-    </form>
-    <p class="hint">Agents and autonomy pick higher priority work first. Only you can set or clear urgent.</p>
-  </section>
-  {% endif %}
-  {% if task.can_mark_done %}
-  <section class="panel" id="mark-done">
-    <h2 class="panel-title">Mark done</h2>
-    {% if open_children == 0 %}
-    <div class="button-row">{% call confirm::dialog("task-mark-done", "Mark done…", "Mark this task done?", self.mark_done_consequence(), "/ui/tasks/" ~ task.id ~ "/mark-done", "Mark done", token) %}<label class="dialog-note">Note <span class="muted">(optional, kept in the history)</span> <textarea name="note" rows="2"></textarea></label>{% endcall %}</div>
-    {% else %}
-    <form class="stack" method="post" action="/ui/tasks/{{ task.id }}/mark-done">
-      {% call ui::csrf(token) %}{% endcall %}
-      <label for="done-note">Note <span class="muted">(optional, kept in the history)</span></label>
-      <textarea id="done-note" name="note" rows="2"></textarea>
-      <button type="submit" class="secondary">Mark done</button>
-    </form>
-    {% endif %}
-    <p class="hint">{% if open_children > 0 %}It has {{ open_children }} open {% if open_children == 1 %}subtask{% else %}subtasks{% endif %}: next you choose whether to mark them done too.{% else %}Records the task as done by you, also when no live agent holds it.{% endif %}</p>
-  </section>
-  {% endif %}
-  {% if task.can_release || task.can_cancel %}
-  <section class="panel">
-    <h2 class="panel-title">Take over</h2>
-    <div class="button-row">
-    {% if task.can_release %}
-    {% call confirm::dialog("task-force-release", "Force release…", "Force release this task?", self.release_consequence(), "/ui/tasks/" ~ task.id ~ "/force-release", "Force release", token) %}{% endcall %}
-    {% endif %}
-    {% if task.can_cancel %}
-    {% call confirm::dialog("task-cancel", "Cancel task…", "Cancel this task?", "It stops for good: nobody can claim it, and it moves to Finished tasks as cancelled.", "/ui/tasks/" ~ task.id ~ "/cancel", "Cancel task", token, true) %}{% endcall %}
-    {% endif %}
-    </div>
-  </section>
-  {% endif %}
-  {% if task.can_add_project %}
-  <section class="panel">
-    <h2 class="panel-title">Projects</h2>
-    <p><span class="muted">Lead</span> {% call ui::pill(task.project) %}{% endcall %}</p>
-    {% if !task.also.is_empty() %}<p><span class="muted">Also</span> {% for p in task.also %}{% call ui::pill(p) %}{% endcall %} {% endfor %}</p>{% endif %}
-    {% if !addable.is_empty() %}
-    <form class="stack" method="post" action="/ui/tasks/{{ task.id }}/projects">
-      {% call ui::csrf(token) %}{% endcall %}
-      {{ add_project_picker }}
-      <button type="submit" class="secondary">+ Add project</button>
-    </form>
-    <p class="hint">Projects are never removed, so subtasks already made stay valid.</p>
-    {% endif %}
-  </section>
-  {% endif %}
-  <section class="panel">
-    <h2 class="panel-title">Link a task</h2>
-    <form class="stack" method="post" action="/ui/tasks/{{ task.id }}/related">
-      {% call ui::csrf(token) %}{% endcall %}
-      {% if let Some(e) = link_form.error %}<p class="error" id="related-error" role="alert">{{ e }}</p>{% endif %}
-      <label for="related-kind">This task is</label>
-      <select id="related-kind" name="kind">
-        <option value="relates"{% if link_form.kind == "relates" %} selected{% endif %}>related to</option>
-        <option value="follow-up"{% if link_form.kind == "follow-up" %} selected{% endif %}>a follow-up of</option>
-        {% if task.status != "done" %}<option value="duplicate"{% if link_form.kind == "duplicate" %} selected{% endif %}>a duplicate of (cancels this task)</option>{% endif %}
-        <option value="blocked-by"{% if link_form.kind == "blocked-by" %} selected{% endif %}>blocked by (not claimable until it reaches the stage below)</option>
-        <option value="blocks"{% if link_form.kind == "blocks" %} selected{% endif %}>blocking (it waits until this reaches the stage below)</option>
-      </select>
-      <label for="related-until">Waits until the blocker is <span class="muted">(blocked by and blocking only)</span></label>
-      <select id="related-until" name="until">
-        <option value=""{% if link_form.until.is_empty() %} selected{% endif %}>default: released if another project that publishes releases, else merged</option>
-        <option value="merged"{% if link_form.until == "merged" %} selected{% endif %}>merged</option>
-        <option value="released"{% if link_form.until == "released" %} selected{% endif %}>released</option>
-        <option value="deployed"{% if link_form.until == "deployed" %} selected{% endif %}>deployed</option>
-        <option value="done"{% if link_form.until == "done" %} selected{% endif %}>done</option>
-      </select>
-      {% if link_form.error.is_some() %}{% call picker::select("related-task", "task", "Other task", link_targets, placeholder = "Search by title, id or link", src = task_src, required = true, attrs = "aria-invalid=\"true\" aria-describedby=\"related-error\"") %}{% endcall %}{% else %}{% call picker::select("related-task", "task", "Other task", link_targets, placeholder = "Search by title, id or link", src = task_src, required = true) %}{% endcall %}{% endif %}
-      <button type="submit" class="secondary">+ Link task</button>
-    </form>
-  </section>
-  {% if task.can_move %}
-  <section class="panel">
-    <h2 class="panel-title">Move under a parent</h2>
-    <form class="stack" method="post" action="/ui/tasks/{{ task.id }}/parent">
-      {% call ui::csrf(token) %}{% endcall %}
-      {% call picker::select("move-parent", "parent", "Parent task", parent_targets, placeholder = "Search by title, id or link", src = task_src, required = true) %}{% endcall %}
-      <button type="submit" class="secondary">Make it a subtask</button>
-    </form>
-    <p class="hint">The parent must be open for subtasks, in this task's project or one it spans.</p>
-  </section>
-  {% endif %}
-  {% if task.can_cancel && task.status != "planning" %}
-  <section class="panel">
-    <h2 class="panel-title">Add a subtask</h2>
-    <form class="stack" method="post" action="/ui/tasks">
-      {% call ui::csrf(token) %}{% endcall %}
-      <input type="hidden" name="parent" value="{{ task.id }}">
-      {{ child_picker }}
-      <label for="child-title">Title</label>
-      <input id="child-title" name="title" required>
-      <label for="child-body">Details</label>
-      <textarea id="child-body" name="body" rows="3"></textarea>
-      <label for="child-priority">Priority</label>
-      <select id="child-priority" name="priority">
-        <option value="urgent">urgent</option><option value="high">high</option><option value="normal" selected>normal</option><option value="low">low</option>
-      </select>
-      <button type="submit">Create subtask</button>
-      <span class="hint" data-send-hint>Ctrl+Enter to send</span>
-    </form>
-  </section>
-  {% endif %}
-  {% endif %}
-</aside>
+
 </div>
 {% endblock %}

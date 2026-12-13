@@ -1225,6 +1225,19 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn task_events_activity_page(
+        &self,
+        project: Option<ProjectId>,
+        before: Option<uuid::Uuid>,
+        limit: u32,
+    ) -> StoreResult<Vec<TaskEventActivity>> {
+        self.timed(
+            "task_events_activity_page",
+            self.inner.task_events_activity_page(project, before, limit),
+        )
+        .await
+    }
+
     async fn latest_task_events(
         &self,
         ids: &[TaskId],

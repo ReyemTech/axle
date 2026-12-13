@@ -727,7 +727,7 @@ async fn store_calls_per_route() {
     budget("setting saved in place", &setting_saved, 4);
     budget("needs", &needs, 21);
     // The task page: the confirm dialogs are markup only; nothing per subtask, link or message.
-    budget("task page", &task, 47);
+    budget("task page", &task, 46);
     // Engine: the top bar and one read per panel (queue, repos, failures, budget).
     budget("engine", &engine, 27);
     budget("heartbeat", &heartbeat, 4);

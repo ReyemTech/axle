@@ -1073,7 +1073,10 @@ mod priority {
             ["priority: high"]
         );
         // The form offers the four values with the current one selected.
-        let action = format!("form[action='/ui/tasks/{}/priority']", task.id);
+        let action = format!(
+            "#task-actions form[action='/ui/tasks/{}/priority']",
+            task.id
+        );
         assert_eq!(
             select_texts(&page, &format!("{action} select[name=priority] option")),
             ["urgent", "high", "normal", "low"]
@@ -1217,7 +1220,10 @@ async fn mark_done_offered_in_every_live_state() {
         let path = format!("/ui/tasks/{}", t.id);
         let page = app.get(&path, Some(&cookie)).await;
         assert_eq!(
-            select_texts(&page, "#mark-done button[data-dialog-open]"),
+            select_texts(
+                &page,
+                "#task-actions button[data-dialog-open=task-mark-done]"
+            ),
             ["Mark done…"],
             "{}",
             t.title
@@ -1225,14 +1231,20 @@ async fn mark_done_offered_in_every_live_state() {
         assert_eq!(
             select_texts(
                 &page,
-                &format!("#mark-done dialog form[action='{path}/mark-done'] button[type=submit]")
+                &format!(
+                    "#task-actions dialog#task-mark-done form[action='{path}/mark-done'] button[type=submit]"
+                )
             ),
             ["Mark done"],
             "{}",
             t.title
         );
         assert_eq!(
-            select_texts(&page, "#mark-done dialog textarea[name=note]").len(),
+            select_texts(
+                &page,
+                "#task-actions dialog#task-mark-done textarea[name=note]"
+            )
+            .len(),
             1
         );
     }
@@ -1241,7 +1253,7 @@ async fn mark_done_offered_in_every_live_state() {
     let page = app
         .get(&format!("/ui/tasks/{}", finished.id), Some(&cookie))
         .await;
-    assert!(select_texts(&page, "#mark-done").is_empty());
+    assert!(select_texts(&page, "#task-actions #task-mark-done").is_empty());
     assert_eq!(
         app.state
             .store
@@ -1275,14 +1287,18 @@ async fn mark_done_records_the_note_in_history() {
     assert_eq!(
         select_texts(
             &page,
-            "#mark-done dialog[data-kind=confirm] .dialog-consequence"
+            "#task-actions dialog#task-mark-done[data-kind=confirm] .dialog-consequence"
         ),
         [
             "It is recorded as done by you, and claude-code@mac loses the claim. Your note goes into its history."
         ]
     );
     assert_eq!(
-        select_texts(&page, "#mark-done dialog form textarea[name=note]").len(),
+        select_texts(
+            &page,
+            "#task-actions dialog#task-mark-done form textarea[name=note]"
+        )
+        .len(),
         1
     );
 
@@ -1315,7 +1331,7 @@ async fn mark_done_records_the_note_in_history() {
         "{}",
         page.body
     );
-    assert!(select_texts(&page, "#mark-done").is_empty());
+    assert!(select_texts(&page, "#task-actions #task-mark-done").is_empty());
 
     // A repeat is refused.
     let r = app
@@ -1357,7 +1373,7 @@ async fn mark_done_asks_about_open_subtasks() {
     let path = format!("/ui/tasks/{}", parent.id);
     let page = app.get(&path, Some(&cookie)).await;
     // It has open subtasks: the server asks on its own page, so no confirm dialog.
-    assert!(select_texts(&page, "#mark-done dialog").is_empty());
+    assert!(select_texts(&page, "#task-actions dialog#task-mark-done").is_empty());
     assert!(page.text().contains("It has 2 open subtasks"));
     let ask = app
         .post_form(

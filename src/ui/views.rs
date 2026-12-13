@@ -1944,12 +1944,25 @@ async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> Sto
     if !stack.is_empty() {
         let health = super::delivery::SourceHealth::of(state).await?;
         let known = super::delivery::merged_lineage(&*state.store, &stack).await?;
-        card.pr = super::delivery::pr_chip(
+        let held_main_red = match crate::store::current_pr(&stack) {
+            Some(pr) => {
+                super::delivery::main_red_hold_active(
+                    &*state.store,
+                    &card.project.key,
+                    pr,
+                    state.clock.now(),
+                )
+                .await?
+            }
+            None => false,
+        };
+        card.pr = super::delivery::pr_chip_with_hold(
             &stack,
             task.delivery_stage,
             state.clock.now(),
             health.problem(task.project_id),
             &known,
+            held_main_red,
         );
     }
     card.ship_chips = super::signals::ShipChips::of(
@@ -2323,12 +2336,25 @@ impl StageBoard {
                 super::signals::ShipChips::of(&*self.store, id, c.delivery_stage, self.now).await?;
             subtasks.apply(id, &mut c.ship_chips);
             if let Some(stack) = stacks.get(&id) {
-                c.pr = super::delivery::pr_chip(
+                let held_main_red = match crate::store::current_pr(stack) {
+                    Some(pr) => {
+                        super::delivery::main_red_hold_active(
+                            &*self.store,
+                            &c.project.key,
+                            pr,
+                            self.now,
+                        )
+                        .await?
+                    }
+                    None => false,
+                };
+                c.pr = super::delivery::pr_chip_with_hold(
                     stack,
                     c.delivery_stage,
                     self.now,
                     self.health.problem(c.project_id),
                     &known,
+                    held_main_red,
                 );
             }
         }
