@@ -778,6 +778,48 @@ impl SqliteStore {
             .collect()
     }
 
+    pub(super) async fn engine_marks_of_rule(
+        &self,
+        rule: &str,
+        keys: &[PrKey],
+    ) -> StoreResult<Vec<EngineMark>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let in_scope = self.db.scope();
+        // Each PR as one `forge host repo number` word, matched against a JSON array.
+        let wanted = serde_json::Value::from(
+            keys.iter()
+                .map(|k| format!("{} {} {} {}", k.forge, k.host, k.repo_path, k.number))
+                .collect::<Vec<_>>(),
+        )
+        .to_string();
+        let rows = sqlx::query(
+            "SELECT forge, host, repo_path, number, head_sha, rule, detail, created_at
+               FROM engine_marks
+              WHERE scope_id = ?1 AND rule = ?2
+                AND (forge || ' ' || host || ' ' || repo_path || ' ' || number)
+                    IN (SELECT value FROM json_each(?3))
+              ORDER BY created_at, id",
+        )
+        .bind(in_scope)
+        .bind(rule)
+        .bind(wanted)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(EngineMark {
+                    key: key_from(r)?,
+                    head_sha: r.try_get("head_sha")?,
+                    rule: r.try_get("rule")?,
+                    detail: json_of(r, "detail")?,
+                    created_at: ts::dec(r.try_get("created_at")?)?,
+                })
+            })
+            .collect()
+    }
+
     pub(super) async fn upsert_shadow_diff(
         &self,
         d: &ShadowDiffWrite<'_>,

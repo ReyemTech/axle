@@ -684,6 +684,9 @@ struct TaskPage {
     delivery: DeliveryPanel,
     /// "What Axle did and why": the delivery engine's newest decision per PR and rule.
     engine: Vec<EngineDecisionRow>,
+    /// "Why this did not auto-merge" and each PR's Pause auto-merge, while auto-merge is
+    /// not off for the project.
+    auto_merge: Option<super::auto_merge::AutoMergePanel>,
     shell: Shell,
     /// The single post box at the foot of the task thread.
     composer: Composer,
@@ -1390,10 +1393,12 @@ pub(super) async fn render_task_page_with(
         format!("/ui/tasks/{id}?{}", cursors.join("&"))
     };
 
-    let engine = state
+    let actions = state
         .store
         .latest_engine_actions_for_task(task.id.as_uuid())
-        .await?
+        .await?;
+    let auto_merge = super::auto_merge::panel(state, &task, &actions).await?;
+    let engine = actions
         .into_iter()
         .map(|a| EngineDecisionRow::of(now, &state.engine_rules, a))
         .collect();
@@ -1406,6 +1411,7 @@ pub(super) async fn render_task_page_with(
     let recent = super::views::recent_projects(state, &shell, labels.projects.values()).await?;
     html(&TaskPage {
         engine,
+        auto_merge,
         delivery: delivery_panel(state, &task, now, error, notice_of(&q)).await?,
         refresh,
         shell,

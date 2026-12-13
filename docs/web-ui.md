@@ -791,6 +791,14 @@ conversation.
   **pending (retrying)** for an action not sent yet, or **not sent (shadow)** for an
   embedder's rule that is recorded only) and when it was last seen. It is left out until the engine has decided anything
   for the task.
+  **Why this did not auto-merge** (only while `delivery.auto_merge` is `shadow` or `on` for the
+  project) has a row per GitHub PR of the task with its newest auto-merge decision, as a
+  labelled chip: **Waits** (the first gate it fails, and for a high-risk change the paths with
+  the globs they matched), **Ready, waiting** (on a PR below it), **Would merge (shadow)**,
+  **Ready**, **Merged by auto-merge** or **Added to the merge queue**, **Merge attempt failed**,
+  or **Not decided yet**. Each row has **Pause auto-merge**: auto-merge then merges neither
+  that PR nor any stacked PR above it, and a queued PR is taken out of its merge queue. The
+  button then reads **Auto-merge paused · Resume**. See [Auto-merge](delivery.md#auto-merge).
 - **Subtasks** (in the right rail): children with their status and progress; a subtask a release reached
   shows `released v0.1.9`, linking to the release.
 - **Paths** (in the right rail, only when the task has some): the files the task touches

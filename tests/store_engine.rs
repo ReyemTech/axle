@@ -1405,3 +1405,67 @@ store_matrix!(latest_observations_keep_hosts_apart, |store: Arc<
     let latest = store.latest_engine_observations().await.unwrap();
     assert_eq!(latest.len(), 2, "{latest:?}");
 });
+
+// The marks of one rule on several PRs, in one read: other rules and other PRs (another
+// repository with the same number too) are left out.
+store_matrix!(
+    engine_marks_of_rule_reads_several_prs_at_once,
+    |store: Arc<dyn Store>| async move {
+        let (a, b, c) = (key(7), key(8), key(9));
+        let other_repo = PrKey {
+            repo_path: "reyemtech/other".into(),
+            ..key(7)
+        };
+        let paused = serde_json::json!({"paused": true});
+        let held = serde_json::json!({"main_red": "m1"});
+        for (k, rule, detail, at) in [
+            (&a, "auto_merge", &paused, T0),
+            (&b, "auto_merge", &paused, T0 + Duration::minutes(1)),
+            (&a, "ci_note", &held, T0),
+            (&c, "auto_merge", &paused, T0),
+            (&other_repo, "auto_merge", &paused, T0),
+        ] {
+            assert!(
+                store
+                    .put_engine_mark(&EngineMarkWrite {
+                        key: k,
+                        head_sha: "any",
+                        rule,
+                        detail,
+                        now: at,
+                    })
+                    .await
+                    .unwrap()
+            );
+        }
+        let marks = store
+            .engine_marks_of_rule("auto_merge", &[a.clone(), b.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            marks
+                .iter()
+                .map(|m| (m.key.clone(), m.rule.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (a.clone(), "auto_merge".to_string()),
+                (b, "auto_merge".to_string())
+            ]
+        );
+        assert!(
+            store
+                .engine_marks_of_rule("auto_merge", &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .engine_marks_of_rule("ci_note", &[a.clone(), other_repo])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+);

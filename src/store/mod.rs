@@ -1974,6 +1974,13 @@ pub trait Store: Send + Sync {
     async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>>;
     /// `engine_marks` of every PR of `keys`, in one read (oldest first per PR).
     async fn engine_marks_of(&self, keys: &[PrKey]) -> StoreResult<Vec<EngineMark>>;
+    /// The marks of rule `rule` on any of `keys`, in one read, oldest first (a page that
+    /// shows several PRs, such as the task page's auto-merge pauses).
+    async fn engine_marks_of_rule(
+        &self,
+        rule: &str,
+        keys: &[PrKey],
+    ) -> StoreResult<Vec<EngineMark>>;
     /// Claims `c.send_key` in one guarded write (see `SendClaim`): a new key, a failed one
     /// whose retry is due (under `max_attempts`), or a `sending` one whose lease ran out is
     /// taken (`attempts` + 1, a fresh lease); anything else reports why not.

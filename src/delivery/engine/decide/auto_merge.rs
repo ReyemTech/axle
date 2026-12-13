@@ -53,6 +53,11 @@ pub const PAUSED: &str = "paused";
 /// is recorded ([`AUDITED`]).
 pub const REQUEST_MARK_RULE: &str = "auto_merge_request";
 pub const AUDITED: &str = "audited";
+/// The pause mark's `head_sha`: a pause is for the PR, whatever its head, so it is one mark
+/// per PR, written again (its detail replaced) on each pause or resume.
+pub const PAUSE_MARK_HEAD: &str = "any";
+/// The most high-risk paths a gate reason names.
+pub const HIGH_SHOWN: usize = 5;
 /// A release PR's head branch starts with this (release-plz).
 pub const RELEASE_BRANCH_PREFIX: &str = "release-plz-";
 
@@ -277,16 +282,27 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
     // 6. Risk.
     let verdict = classify(&am.tiers, &s.change.files, s.change.files_complete);
     if verdict.tier == Tier::High {
+        // Every high path (at most `HIGH_SHOWN`), so the task page can list the globs.
         let why = verdict.reason.unwrap_or_else(|| {
-            verdict
+            let high: Vec<String> = verdict
                 .matched
                 .iter()
-                .find(|m| m.tier == Tier::High)
+                .filter(|m| m.tier == Tier::High)
                 .map(|m| match &m.glob {
                     Some(g) => format!("`{}` matches `{g}`", m.path),
                     None => format!("`{}` matches no glob and the default is high", m.path),
                 })
-                .unwrap_or_default()
+                .collect();
+            let more = high.len().saturating_sub(HIGH_SHOWN);
+            let mut words = high
+                .into_iter()
+                .take(HIGH_SHOWN)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if more > 0 {
+                words.push_str(&format!(", and {more} more"));
+            }
+            words
         });
         return fail(format!("PR #{n} is high risk: {why}"));
     }

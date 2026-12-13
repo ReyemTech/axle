@@ -2001,6 +2001,14 @@ impl Store for SqliteStore {
         SqliteStore::engine_marks(self, key).await
     }
 
+    async fn engine_marks_of_rule(
+        &self,
+        rule: &str,
+        keys: &[super::PrKey],
+    ) -> StoreResult<Vec<super::EngineMark>> {
+        SqliteStore::engine_marks_of_rule(self, rule, keys).await
+    }
+
     async fn claim_engine_send(
         &self,
         c: &super::EngineSendClaim<'_>,

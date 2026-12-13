@@ -319,6 +319,37 @@ impl DeliveryService {
         if let Some(e) = stack_unchecked(client, &repo, req).await {
             return e;
         }
+        // A pause written after the decision (Pause auto-merge on the task page): checked
+        // again just before sending, for every PR of the run.
+        {
+            use crate::delivery::engine::decide::auto_merge::{PAUSE_MARK_RULE, pause_marked};
+            let keys: Vec<PrKey> = req
+                .heads
+                .iter()
+                .map(|(n, _)| PrKey {
+                    number: *n,
+                    ..req.key.clone()
+                })
+                .collect();
+            match self
+                .store
+                .engine_marks_of_rule(PAUSE_MARK_RULE, &keys)
+                .await
+            {
+                Ok(marks) => {
+                    for k in &keys {
+                        let own: Vec<_> = marks.iter().filter(|m| m.key == *k).cloned().collect();
+                        if pause_marked(&own) {
+                            return MergeEffect::Already(format!(
+                                "auto-merge was paused on PR #{} after the decision",
+                                k.number
+                            ));
+                        }
+                    }
+                }
+                Err(e) => return failed(MergeError::Delivery(e.into())),
+            }
+        }
         // An earlier request at this head still unfinished (its answer was pending, or lost):
         // this attempt's failure does not show that one was refused, so it stays open.
         let earlier = self.unfinished_request(req).await.is_some();
@@ -668,6 +699,92 @@ impl DeliveryService {
         self.store.append_task_event(&event).await?;
         self.notifier().changed(task, kind).await;
         Ok(())
+    }
+
+    /// Pauses (or resumes) auto-merge on PR `pr` (`key` its engine key): the pause mark
+    /// (`auto_merge::PAUSE_MARK_RULE`, one per PR, `{"paused": bool}`) the rule reads on its
+    /// next pass, so it neither merges the PR nor any stacked PR above it. Pausing a queued
+    /// PR also takes it out of the merge queue with `client` (the merge credential). A quiet
+    /// note in the task's thread records it. Returns what happened, in words.
+    pub async fn set_auto_merge_paused(
+        &self,
+        client: Option<&GithubClient>,
+        task: &Task,
+        pr: &TaskPr,
+        key: &PrKey,
+        paused: bool,
+    ) -> Result<String, DeliveryError> {
+        use crate::delivery::engine::decide::auto_merge::{
+            PAUSE_MARK_HEAD, PAUSE_MARK_RULE, PAUSED,
+        };
+        let number = key.number;
+        let detail = serde_json::json!({ PAUSED: paused });
+        let mark = EngineMarkWrite {
+            key,
+            head_sha: PAUSE_MARK_HEAD,
+            rule: PAUSE_MARK_RULE,
+            detail: &detail,
+            now: self.clock.now(),
+        };
+        if !self.store.put_engine_mark(&mark).await? {
+            self.store.update_engine_mark(&mark).await?;
+        }
+        let mut done = if paused {
+            format!("Auto-merge paused on PR #{number}")
+        } else {
+            format!("Auto-merge resumed on PR #{number}")
+        };
+        // GitHub's queue now, not the last observation's: a PR enqueued since is taken out
+        // too.
+        let queued = match (paused, client, RepoRef::parse(&pr.repo)) {
+            (true, Some(client), Some(repo)) => {
+                match client.pr_merge_queue_state(&repo, number).await {
+                    Ok(state) => state.is_some(),
+                    Err(_) => true,
+                }
+            }
+            (true, _, _) => pr.merge_queue.is_some(),
+            _ => false,
+        };
+        if queued {
+            let dequeued = match (client, RepoRef::parse(&pr.repo)) {
+                (Some(client), Some(repo)) => {
+                    match client.get_fresh(&repo, &format!("/pulls/{number}")).await {
+                        Ok(Fetched::Fresh { body, .. }) => {
+                            let live: PullRequest = body;
+                            client
+                                .dequeue(&repo, live.node_id.as_deref().unwrap_or_default())
+                                .await
+                                .map_err(|e| e.to_string())
+                        }
+                        Ok(Fetched::NotModified) => Err("GitHub did not answer the read".into()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                (None, _) => Err("no write credential covers this repository".into()),
+                (_, None) => Err(format!("not a GitHub repository: {}", pr.repo)),
+            };
+            match dequeued {
+                Ok(()) => done.push_str(" and taken out of the merge queue"),
+                Err(why) => done.push_str(&format!(
+                    "; it could not be taken out of the merge queue ({}), so take it out on \
+                     GitHub",
+                    defuse(&why)
+                )),
+            }
+        }
+        let body = if paused {
+            format!(
+                "{done}. Axle does not merge it, nor any stacked PR above it, until you resume \
+                 auto-merge on it from the task page."
+            )
+        } else {
+            format!("{done}. Axle merges it again once every auto-merge gate passes.")
+        };
+        let note = self.system_note(task, done.clone(), body, false);
+        let note = self.store.insert_message(&note, None).await?;
+        self.notifier().message_created(&note).await;
+        Ok(done)
     }
 
     /// The quiet note that auto-merge waits on PR `pr`, for `reason` (no wake).

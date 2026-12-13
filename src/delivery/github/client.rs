@@ -837,6 +837,38 @@ impl GithubClient {
             .ok_or(MergeRefused::QueueRefused)
     }
 
+    /// Takes PR `node_id` out of its merge queue with the merge credential (auto-merge's
+    /// Pause). A PR that is not queued (any more) is refused by GitHub, which reads as
+    /// `QueueRefused`.
+    pub async fn dequeue(&self, repo: &RepoRef, node_id: &str) -> Result<(), MergeRefused> {
+        if node_id.is_empty() {
+            return Err(MergeRefused::QueueRefused);
+        }
+        if !self.can_merge(repo).await {
+            return Err(MergeRefused::NoMergeToken);
+        }
+        let body: serde_json::Value = self
+            .graphql(
+                repo,
+                TokenPurpose::Merge,
+                super::api::DEQUEUE_PULL_REQUEST,
+                serde_json::json!({ "id": node_id }),
+            )
+            .await
+            .map_err(|error| match error {
+                GhError::NotFound => MergeRefused::NoAccess,
+                other => MergeRefused::Gh(other),
+            })?;
+        let refused = body
+            .get("errors")
+            .and_then(|e| e.as_array())
+            .is_some_and(|e| !e.is_empty());
+        if refused {
+            return Err(MergeRefused::QueueRefused);
+        }
+        Ok(())
+    }
+
     /// `PUT /repos/{o}/{r}/pulls/{number}/merge-async`. On GHES, whose REST API is served
     /// from `/api/v3` and whose current API docs do not expose the async route, use the
     /// synchronous REST endpoint. A 404/405 from an async request is never treated as proof

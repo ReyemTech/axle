@@ -2301,6 +2301,15 @@ impl Store for PausingStore {
         self.inner.engine_marks(key).await
     }
 
+    async fn engine_marks_of_rule(
+        &self,
+        rule: &str,
+        keys: &[PrKey],
+    ) -> StoreResult<Vec<EngineMark>> {
+        self.before("engine_marks_of_rule").await;
+        self.inner.engine_marks_of_rule(rule, keys).await
+    }
+
     async fn claim_engine_send(&self, c: &EngineSendClaim<'_>) -> StoreResult<SendClaim> {
         self.before("claim_engine_send").await;
         self.inner.claim_engine_send(c).await

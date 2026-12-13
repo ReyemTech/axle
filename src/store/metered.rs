@@ -2803,6 +2803,18 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn engine_marks_of_rule(
+        &self,
+        rule: &str,
+        keys: &[PrKey],
+    ) -> StoreResult<Vec<EngineMark>> {
+        self.timed(
+            "engine_marks_of_rule",
+            self.inner.engine_marks_of_rule(rule, keys),
+        )
+        .await
+    }
+
     async fn claim_engine_send(&self, c: &EngineSendClaim<'_>) -> StoreResult<SendClaim> {
         self.timed("claim_engine_send", self.inner.claim_engine_send(c))
             .await

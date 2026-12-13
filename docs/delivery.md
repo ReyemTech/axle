@@ -953,6 +953,14 @@ history event. A refused merge is recorded on the Engine page with its class (`f
 names the credential). While auto-merge is on, a delivering PR that does not clear a later
 gate gets a quiet note in its task's thread, once per distinct reason.
 
+**Pausing one PR.** The task page's **Why this did not auto-merge** panel shows, per PR, the
+newest auto-merge decision: the first gate it fails (with the high-risk paths and their
+globs), "ready, waiting on #N", "would merge #A, #B" in shadow, or the merge or enqueue it
+made. **Pause auto-merge** on a row writes a pause on that PR, whatever its head: auto-merge
+stops there, so neither it nor any stacked PR above it is merged, and a PR in the merge queue
+is taken out of it (with the merge credential). **Auto-merge paused · Resume** lifts it. Both
+leave a note in the task's thread. `delivery.auto_merge_paused` pauses every project at once.
+
 ### Merging from the task page
 
 With the [`delivery.allow_ui_merge`](web-ui.md#settings) setting on for a project and both
