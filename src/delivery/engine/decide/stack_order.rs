@@ -716,8 +716,14 @@ fn decide_set(
         Some(_) => None,
         None => ask.coordinator.or(set.coordinator.agent()),
     };
+    // Keyed on the lower PR's head too: a push to it after the rebase asks again.
     act(
-        format!("stack_order:{}:{}:onto:{lower}:wake", pr_label(s), ask.task),
+        format!(
+            "stack_order:{}:{}:onto:{lower}@{}:wake",
+            pr_label(s),
+            ask.task,
+            low.change.head_sha
+        ),
         format!(
             "the ordering task {} put PR #{lower} at the bottom: ask PR #{number}'s owner to \
              rebase it onto `{lower_branch}`",
