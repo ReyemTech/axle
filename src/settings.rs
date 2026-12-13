@@ -238,7 +238,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 43] = [
+pub static KEYS: [KeySpec; 44] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -406,6 +406,18 @@ pub static KEYS: [KeySpec; 43] = [
         key: "delivery.retarget_stacked",
         label: "Retarget stacked PRs after merge",
         help: "When a parent PR merges, change an open stacked child to target the parent's base branch if GitHub has not retargeted it already. Requires a write credential: the GitHub App installed on the repository, a stored merge token, or AXL_GITHUB_MERGE_TOKEN.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: true,
+        default: || json!(true),
+    },
+    KeySpec {
+        key: "delivery.register_stacks",
+        label: "Register stacked PRs as GitHub stacks",
+        help: "When an open PR targets another open PR's branch, register the chain down to \
+               the default branch as a GitHub stack (create it, add to it, or unstack a stack \
+               that no longer matches). Requires a write credential with Pull requests: write; \
+               without one the task thread gets the gh stack commands.",
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
@@ -1210,6 +1222,13 @@ impl Effective {
     /// `delivery.retarget_stacked`.
     pub fn retarget_stacked(&self) -> bool {
         self.value("delivery.retarget_stacked")
+            .as_bool()
+            .unwrap_or(true)
+    }
+
+    /// `delivery.register_stacks`.
+    pub fn register_stacks(&self) -> bool {
+        self.value("delivery.register_stacks")
             .as_bool()
             .unwrap_or(true)
     }

@@ -16,7 +16,8 @@ use super::auto_complete::{AutoOutcome, place};
 use super::github::{MAX_REVIEW_ITEMS, quote};
 use super::review_rounds::{CapNote, Requested};
 use super::{DeliveryError, DeliveryService};
-use crate::delivery::github::client::{GhError, GithubClient};
+use crate::delivery::github::client::{GhError, GithubClient, StackError};
+use crate::delivery::github::stacks::RemoteStack;
 use crate::delivery::links::RepoRef;
 use crate::delivery::signal::{DeploySignal, ReleaseSignal, TaskRef};
 use crate::domain::{
@@ -48,7 +49,70 @@ pub enum Effect {
     Moved(String),
     /// The forge refused or could not be reached.
     Forge(GhError),
+    /// It failed with a class of its own (a stack write GitHub refused); `retry` says
+    /// whether trying again later may help.
+    Failed {
+        class: String,
+        message: String,
+        retry: bool,
+    },
 }
+
+/// A stack write the engine makes for `stack_register`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackOp<'a> {
+    /// Register `prs` (bottom to top, at least two, the PR last) as a new stack.
+    Create { prs: &'a [i64] },
+    /// Add `prs` (bottom to top, the PR last) on top of `stack`, whose top is `parent`.
+    Add {
+        stack: i64,
+        parent: i64,
+        prs: &'a [i64],
+    },
+    /// Unstack `stack`, which the PR is in, while it holds exactly `members` (bottom to top),
+    /// the stack the decision read.
+    Unstack { stack: i64, members: &'a [i64] },
+}
+
+/// The branches of a PR as the forge shows them now (`GET /pulls/{n}`).
+#[derive(Debug, serde::Deserialize)]
+struct PullBranches {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    merged_at: Option<String>,
+    head: PullRef,
+    base: PullRef,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PullRef {
+    r#ref: String,
+    repo: Option<PullRepo>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PullRepo {
+    default_branch: String,
+}
+
+/// PR `number`'s branches, read fresh.
+async fn pull_branches(
+    client: &GithubClient,
+    repo: &RepoRef,
+    number: i64,
+) -> Result<PullBranches, GhError> {
+    match client
+        .get_fresh::<PullBranches>(repo, &format!("/pulls/{number}"))
+        .await?
+    {
+        crate::delivery::github::client::Fetched::Fresh { body, .. } => Ok(body),
+        crate::delivery::github::client::Fetched::NotModified => Err(GhError::Unexpected(304)),
+    }
+}
+
+/// The App permission a stack write needs, named in the note on a 403.
+pub const STACK_PERMISSION: &str = "Pull requests: write";
 
 /// One item of review feedback, from the engine's snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -552,6 +616,231 @@ impl DeliveryService {
         }))
     }
 
+    /// Performs `op` for `pr` with the write credential. Right before the write it reads
+    /// the stacks of the PR and of its parent again, and does nothing when the forge already
+    /// shows the effect, or no longer shows what the decision read (the next pass decides
+    /// again). A 403 posts one note naming `STACK_PERMISSION` and fails as `forbidden`.
+    pub async fn engine_stack(
+        &self,
+        client: &GithubClient,
+        task: &Task,
+        pr: &TaskPr,
+        op: StackOp<'_>,
+    ) -> Result<Effect, DeliveryError> {
+        let repo = RepoRef::parse(&pr.repo).ok_or_else(|| {
+            DeliveryError::BadPrUrl(format!("not a GitHub repository: {}", pr.repo))
+        })?;
+        let number = pr.number.unwrap_or_default();
+        let open_stack =
+            |r: Result<Option<RemoteStack>, StackError>| r.map(|found| found.filter(|s| s.open));
+        let child = match open_stack(client.stack_for_pr(&repo, number).await) {
+            Ok(s) => s,
+            Err(e) => return self.stack_failed(task, pr, e).await,
+        };
+        let done = match op {
+            StackOp::Create { prs } => {
+                if let Some(s) = &child {
+                    return Ok(Effect::Already(format!(
+                        "PR #{number} is in stack #{} already",
+                        s.number
+                    )));
+                }
+                let parent = prs.len().checked_sub(2).map(|i| prs[i]).unwrap_or_default();
+                match open_stack(client.stack_for_pr(&repo, parent).await) {
+                    // A changed stack defers the send (the same key tries again), so a change
+                    // the observer never recorded cannot suppress the registration.
+                    Ok(Some(s)) => {
+                        return Ok(Effect::Moved(format!(
+                            "parent PR #{parent} is in stack #{} now; the next pass decides again",
+                            s.number
+                        )));
+                    }
+                    Ok(None) => {}
+                    Err(e) => return self.stack_failed(task, pr, e).await,
+                }
+                client
+                    .create_stack(&repo, prs)
+                    .await
+                    .map(|s| format!("registered PRs {} as stack #{}", hashes(prs), s.number))
+            }
+            StackOp::Add { stack, parent, prs } => {
+                if let Some(s) = &child {
+                    return Ok(if s.number == stack {
+                        Effect::Already(format!("PR #{number} is in stack #{stack} already"))
+                    } else {
+                        Effect::Moved(format!(
+                            "PR #{number} is in stack #{} now; the next pass decides again",
+                            s.number
+                        ))
+                    });
+                }
+                match open_stack(client.stack_for_pr(&repo, parent).await) {
+                    Ok(Some(s)) if s.number == stack && s.members().last() == Some(&parent) => {}
+                    Ok(_) => {
+                        return Ok(Effect::Moved(format!(
+                            "stack #{stack} no longer has PR #{parent} on top; the next pass \
+                             decides again"
+                        )));
+                    }
+                    Err(e) => return self.stack_failed(task, pr, e).await,
+                }
+                client
+                    .add_to_stack(&repo, stack, prs)
+                    .await
+                    .map(|_| format!("added PRs {} to stack #{stack}", hashes(prs)))
+            }
+            StackOp::Unstack {
+                stack,
+                members: observed,
+            } => {
+                let Some(s) = child.as_ref().filter(|s| s.number == stack) else {
+                    return Ok(Effect::Already(format!(
+                        "PR #{number} is no longer in stack #{stack}"
+                    )));
+                };
+                // Only the stack the decision read: one changed since (a PR added, removed or
+                // moved) is left alone, and the next pass decides again.
+                let members = s.members();
+                if members.as_slice() != observed {
+                    return Ok(Effect::Moved(format!(
+                        "stack #{stack} changed since the decision; the next pass decides again"
+                    )));
+                }
+                let below = members
+                    .iter()
+                    .position(|n| *n == number)
+                    .and_then(|i| i.checked_sub(1))
+                    .map(|i| members[i]);
+                // And only while the PR's base still disagrees with that stack: a PR moved
+                // back onto the branch of the member below it (or, at the bottom, onto the
+                // default branch) since the decision is right where the stack has it.
+                let live = match pull_branches(client, &repo, number).await {
+                    Ok(p) => p,
+                    Err(e) => return Ok(Effect::Forge(e)),
+                };
+                // A PR merged or closed since is no longer this rule's to act on.
+                if live.state != "open" || live.merged_at.is_some() {
+                    return Ok(Effect::Already(format!(
+                        "PR #{number} is no longer open: stack #{stack} is left as it is"
+                    )));
+                }
+                let fits = match below {
+                    Some(b) => match pull_branches(client, &repo, b).await {
+                        // A member below that merged stays in its stack, as the rule leaves a
+                        // merged parent: no unstack.
+                        Ok(under) if under.state != "open" || under.merged_at.is_some() => {
+                            return Ok(Effect::Already(format!(
+                                "PR #{b} below PR #{number} is no longer open: stack #{stack} \
+                                 keeps it"
+                            )));
+                        }
+                        Ok(under) => live.base.r#ref == under.head.r#ref,
+                        Err(e) => return Ok(Effect::Forge(e)),
+                    },
+                    None => {
+                        live.base.repo.as_ref().map(|r| r.default_branch.as_str())
+                            == Some(live.base.r#ref.as_str())
+                    }
+                };
+                if fits {
+                    return Ok(Effect::Moved(format!(
+                        "PR #{number} is based where stack #{stack} has it again; the next pass \
+                         decides again"
+                    )));
+                }
+                client
+                    .unstack(&repo, stack)
+                    .await
+                    .map(|_| format!("unstacked stack #{stack}"))
+            }
+        };
+        match done {
+            Ok(what) => Ok(Effect::Done(what)),
+            Err(e) => self.stack_failed(task, pr, e).await,
+        }
+    }
+
+    /// A refused stack write: a 403 posts one note naming the permission it needs.
+    async fn stack_failed(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        e: StackError,
+    ) -> Result<Effect, DeliveryError> {
+        let number = pr.number.unwrap_or_default();
+        if let StackError::Forbidden { credential } = &e {
+            let subject = format!("Axle may not register stacked PR #{number} as a GitHub stack");
+            let body = format!(
+                "GitHub refused the stack change for PR #{number}: {} may not change stacks \
+                 in this repository. Give the GitHub App the **{STACK_PERMISSION}** \
+                 permission (or use a merge token with Pull requests read and write), or turn \
+                 `delivery.register_stacks` off.\n\nPR: {}",
+                defuse(credential),
+                pr.url
+            );
+            self.stack_note(task, subject, body, true).await?;
+        }
+        let retry = !matches!(e, StackError::Invalid | StackError::Unavailable);
+        Ok(Effect::Failed {
+            class: e.class(),
+            message: e.to_string(),
+            retry,
+        })
+    }
+
+    /// The `gh stack` commands the owner runs to register `pr`'s stack (no write credential).
+    pub async fn engine_stack_command(
+        &self,
+        task: &Task,
+        pr: &TaskPr,
+        command: &str,
+        since: Option<OffsetDateTime>,
+    ) -> Result<Effect, DeliveryError> {
+        let number = pr.number.unwrap_or_default();
+        let subject = format!("Register stacked PR #{number} as a GitHub stack");
+        if self.noted_since(task, &subject, since).await? {
+            return Ok(Effect::Already(format!(
+                "\"{subject}\" was posted by an earlier attempt"
+            )));
+        }
+        let body = format!(
+            "Axle has no write credential for this repository, so it did not register PR \
+             #{number}'s stack on GitHub. From the PR's checkout, run:\n\n`{}`\n\nPR: {}",
+            defuse(&command.replace('`', "")),
+            pr.url
+        );
+        self.stack_note(task, subject.clone(), body, false).await?;
+        Ok(Effect::Done(format!("posted \"{subject}\"")))
+    }
+
+    /// A system note without a wake; with `once`, only when the thread has none under
+    /// `subject` yet.
+    async fn stack_note(
+        &self,
+        task: &Task,
+        subject: String,
+        body: String,
+        once: bool,
+    ) -> Result<(), DeliveryError> {
+        if once
+            && self
+                .store
+                .task_thread(task.id)
+                .await?
+                .iter()
+                .any(|m| m.subject.as_deref() == Some(subject.as_str()))
+        {
+            return Ok(());
+        }
+        let note = self.system_note(task, subject, body, false);
+        let note = self.store.insert_message(&note, None).await?;
+        self.notifier().message_created(&note).await;
+        self.notifier()
+            .changed(task, TaskEventKind::CiChanged)
+            .await;
+        Ok(())
+    }
+
     /// Completes `task`, whose open PRs are clean (the poller's clean completion).
     /// `decided` is each open PR's number and the head the clean decision read: the
     /// completion is made only while Axle's PR rows show that same open set at those heads.
@@ -806,6 +1095,13 @@ fn engine_signal_id(task: &Task, stage: DeliveryStage) -> Uuid {
         &NS,
         format!("engine-stage/{}/{}", task.id, stage.as_str()).as_bytes(),
     )
+}
+
+fn hashes(prs: &[i64]) -> String {
+    prs.iter()
+        .map(|n| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]

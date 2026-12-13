@@ -140,6 +140,7 @@ a skip. The details of when each acts are in
 | `release_stage` | a GitHub release or tag contains the merge commit | stage move to Released, with the version |
 | `deploy_stage` | a successful deployment to the required environment contains the merge commit | stage move to Deployed (another environment: a note on the task) |
 | `auto_merge` | with `delivery.auto_merge` set to `shadow` or `on`: a delivering task's PR, and the stacked PRs above it, clear every auto-merge gate | none yet: records "would merge #A, #B" as a skip; merging arrives in a later release |
+| `stack_register` | with `delivery.register_stacks`: the open PR's base is an open PR's branch, in a chain down to the default branch, and GitHub's stacks do not show it right above its parent | create a GitHub stack, add to the parent's, or unstack one that no longer matches (with a write credential), else a note with the `gh stack` commands |
 
 Main-red marks use rule `ci_note` and are scoped to the PR head. Their detail contains
 `main_red`, `branch`, `failing`, and `active`. Stopping a hold preserves that evidence and

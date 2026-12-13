@@ -1194,8 +1194,11 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
         reviewer: &Codex,
         auto_complete: true,
         retarget_stacked: true,
+        register_stacks: true,
         stack: &[],
         parents: &[],
+        siblings: &[],
+        stack_members: &[],
         delivery: &dc,
         extensions: no_extensions(),
         auto_merge: axle::delivery::engine::decide::auto_merge::off(),
@@ -1876,4 +1879,56 @@ store_matrix!(stack_read_failure_carries_the_stored_view, |store: Arc<
         .unwrap();
     f.obs.drain(1, Duration::minutes(10)).await;
     assert_eq!(stored_stack(&store, 1).await.unwrap().read_at, T0);
+});
+
+// A stack view keeps `since`, the first read that showed its membership, while later reads
+// show the same; a changed membership starts it again (`stack_register` keys on it).
+store_matrix!(stack_view_since_follows_membership_changes, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store.clone());
+    f.forge.repos.lock().unwrap().insert(
+        "acme/web".into(),
+        Ok(vec![
+            snap("acme/web", 1, "a1", CrState::Open),
+            snap("acme/web", 2, "b2", CrState::Open),
+        ]),
+    );
+    let list = |members: Vec<i64>| {
+        Some(Ok(StackList {
+            stacks: vec![ForgeStack {
+                number: 9,
+                open: true,
+                members,
+            }],
+            complete: true,
+        }))
+    };
+    *f.forge.stacks.lock().unwrap() = list(vec![1, 2]);
+    enqueue_nudge(&*store, &repo("acme/web"), T0).await.unwrap();
+    f.obs.drain(1, Duration::minutes(10)).await;
+    let two = stored_stack(&store, 2).await.unwrap();
+    assert_eq!((two.read_at, two.since()), (T0, T0));
+    // Read again, unchanged: a new read time, the same `since`.
+    f.clock.advance(Duration::minutes(5));
+    enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+        .await
+        .unwrap();
+    f.obs.drain(1, Duration::minutes(10)).await;
+    let two = stored_stack(&store, 2).await.unwrap();
+    assert_eq!((two.read_at, two.since()), (f.clock_now(), T0));
+    // #2 left the stack: a new membership, a new `since`.
+    f.clock.advance(Duration::minutes(5));
+    *f.forge.stacks.lock().unwrap() = list(vec![1]);
+    enqueue_nudge(&*store, &repo("acme/web"), f.clock_now())
+        .await
+        .unwrap();
+    f.obs.drain(1, Duration::minutes(10)).await;
+    let two = stored_stack(&store, 2).await.unwrap();
+    assert_eq!(two.membership, None);
+    assert_eq!(two.since(), f.clock_now());
+    assert_eq!(
+        stored_stack(&store, 1).await.unwrap().since(),
+        f.clock_now()
+    );
 });

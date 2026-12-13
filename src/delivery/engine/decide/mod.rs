@@ -22,6 +22,7 @@ pub mod main_red;
 pub mod queue_pause;
 pub mod release_stage;
 pub mod review_round;
+pub mod stack_register;
 pub mod stack_retarget;
 pub mod stage_merged;
 
@@ -33,6 +34,7 @@ pub use dequeue_note::DequeueNote;
 pub use findings_note::FindingsNote;
 pub use release_stage::{DeployStage, ReleaseStage};
 pub use review_round::ReviewRound;
+pub use stack_register::StackRegister;
 pub use stack_retarget::StackRetarget;
 pub use stage_merged::StageMerged;
 
@@ -40,6 +42,9 @@ pub use stage_merged::StageMerged;
 pub const REVIEW_REQUEST_TIMEOUT: time::Duration = time::Duration::minutes(30);
 /// How many stacked parents the context follows.
 pub const MAX_PARENTS: usize = 5;
+/// How many stacked parents the context follows for the PR being decided, so
+/// `stack_register` sees a whole chain down to the default branch.
+pub const MAX_STACK_PARENTS: usize = 30;
 /// Failing check names an action carries.
 pub const MAX_FAILING_NAMES: usize = 5;
 
@@ -59,6 +64,7 @@ impl RuleId {
     pub const RELEASE_STAGE: Self = Self("release_stage");
     pub const DEPLOY_STAGE: Self = Self("deploy_stage");
     pub const DEQUEUE_NOTE: Self = Self("dequeue_note");
+    pub const STACK_REGISTER: Self = Self("stack_register");
 
     pub fn as_str(self) -> &'static str {
         self.0
@@ -144,6 +150,20 @@ pub enum ActionKind {
         base: String,
         parent: Option<i64>,
     },
+    /// Register `prs` (bottom to top, each based on the one below) as a new forge stack.
+    CreateStack { prs: Vec<i64> },
+    /// Add `prs` (bottom to top) on top of stack `stack`, whose top is `parent`.
+    AddToStack {
+        stack: i64,
+        parent: i64,
+        prs: Vec<i64>,
+    },
+    /// Unstack forge stack `stack`, which no longer matches the PR's chain. `members` is
+    /// the stack as the decision read it (bottom to top); the write is sent only while the
+    /// stack still holds exactly those members.
+    Unstack { stack: i64, members: Vec<i64> },
+    /// No stack write is sent (no write credential): the owner is told `command`.
+    NoteStackCommand { command: String },
     /// An embedder's action, performed by the `ActionHandler` registered for `kind`.
     Custom {
         kind: String,
@@ -171,6 +191,10 @@ pub const BUILTIN_KINDS: &[&str] = &[
     "hold_ci_main_red",
     "stop_ci_main_red",
     "note_main_fixed",
+    "create_stack",
+    "add_to_stack",
+    "unstack",
+    "note_stack_command",
 ];
 
 /// Whether `kind` is a built-in action-kind word.
@@ -201,6 +225,10 @@ impl ActionKind {
             Self::HoldCiMainRed { .. } => "hold_ci_main_red",
             Self::StopCiMainRed { .. } => "stop_ci_main_red",
             Self::NoteMainFixed { .. } => "note_main_fixed",
+            Self::CreateStack { .. } => "create_stack",
+            Self::AddToStack { .. } => "add_to_stack",
+            Self::Unstack { .. } => "unstack",
+            Self::NoteStackCommand { .. } => "note_stack_command",
         }
     }
 
@@ -208,7 +236,12 @@ impl ActionKind {
     pub fn forge_write(&self) -> bool {
         matches!(
             self,
-            Self::RequestReview { .. } | Self::NoteReviewCap { .. } | Self::RetargetPr { .. }
+            Self::RequestReview { .. }
+                | Self::NoteReviewCap { .. }
+                | Self::RetargetPr { .. }
+                | Self::CreateStack { .. }
+                | Self::AddToStack { .. }
+                | Self::Unstack { .. }
         )
     }
 
@@ -232,6 +265,10 @@ impl ActionKind {
                 | Self::HoldCiMainRed { .. }
                 | Self::StopCiMainRed { .. }
                 | Self::NoteMainFixed { .. }
+                | Self::CreateStack { .. }
+                | Self::AddToStack { .. }
+                | Self::Unstack { .. }
+                | Self::NoteStackCommand { .. }
         )
     }
 
@@ -294,6 +331,12 @@ impl ActionKind {
                 "base": base,
                 "parent": parent,
             }),
+            Self::CreateStack { prs } => json!({ "prs": prs }),
+            Self::AddToStack { stack, parent, prs } => {
+                json!({ "stack": stack, "parent": parent, "prs": prs })
+            }
+            Self::Unstack { stack, members } => json!({ "stack": stack, "members": members }),
+            Self::NoteStackCommand { command } => json!({ "command": command }),
             Self::Custom { payload, .. } => payload.clone(),
         }
     }
@@ -461,11 +504,21 @@ pub struct RuleContext<'a> {
     pub auto_complete: bool,
     /// `delivery.retarget_stacked` for the task's project.
     pub retarget_stacked: bool,
+    /// `delivery.register_stacks` for the task's project.
+    pub register_stacks: bool,
     /// The task's PRs in stack order, this one included.
     pub stack: &'a [StackMember],
     /// Stored snapshots of same-repo PRs whose source branch is this PR's target, then
-    /// theirs, nearest first (at most `MAX_PARENTS`).
+    /// theirs, nearest first (at most `MAX_STACK_PARENTS`).
     pub parents: &'a [PrSnapshot],
+    /// Stored snapshots of the other open same-repo PRs (linked PRs of any task) whose
+    /// target branch is this PR's or one of its parents' (not the default branch): siblings
+    /// on one branch of the chain, which a linear stack cannot hold.
+    pub siblings: &'a [PrSnapshot],
+    /// Stored snapshots of the other members of the forge stack this PR is in (any task),
+    /// when its stack view shows one: what `stack_register` reads to find the PR below it
+    /// after its base changed.
+    pub stack_members: &'a [PrSnapshot],
     pub delivery: &'a DeliveryContext,
     /// Data an embedder hands its own rules (empty for the built-in ones).
     pub extensions: &'a Extensions,
@@ -677,8 +730,11 @@ pub(crate) mod tests {
             reviewer: &Codex,
             auto_complete: true,
             retarget_stacked: true,
+            register_stacks: true,
             stack: &[],
             parents: &[],
+            siblings: &[],
+            stack_members: &[],
             delivery: default_delivery(),
             extensions: no_extensions(),
             auto_merge: auto_merge::off(),

@@ -1055,6 +1055,7 @@ for a task that just left the in-flight set (done, or at its last stage):
 | `release_stage` | a GitHub release (or tag, per the release source) that is not a draft or prerelease and matches the tag pattern contains the merge commit | records Released with that version (a released task that waits for Deployed is recorded in later versions that contain it too) |
 | `deploy_stage` | a successful GitHub deployment to the required environment contains the merge commit (another environment: its exact commit) | records Deployed (another environment: an `environment_deployed` note) |
 | `auto_merge` | `delivery.auto_merge` is `shadow` or `on`: a `delivering` task's PR (no open subtasks) is open at the head Axle shows, reviewed clean by the configured reviewer, green, not held by a red main, low risk under `delivery.auto_merge_tiers`, not a release PR (unless `delivery.auto_merge_release_prs`), and clean on GitHub (or blocked, only by a merge queue); `delivery.auto_merge_paused` or a pause on the PR stops it | **records only, in this release:** on the bottom PR of a stack, "would merge #A, #B" for the bottom and each stacked PR above it that clears its own gates; a PR above the bottom is covered by that decision or waits on the PR below it that does not clear. Nothing is merged or sent; merging arrives in a later release |
+| `stack_register` | `delivery.register_stacks`: the open, non-draft PR targets an open linked PR's branch, in a chain of open PRs down to the default branch, and GitHub does not show it right above that parent in a stack ([stacked pull requests](#stacked-pull-requests)) | registers the chain as a GitHub stack, adds to the parent's stack, or unstacks a stack that no longer matches (with a write credential), or tells the owner the `gh stack` commands |
 
 For `release_stage` and `deploy_stage` the engine reads, per repository and pass, one release
 (or tag) list, one deployment list (and up to 5 deployment statuses) and at most 10 compares,
@@ -1120,6 +1121,30 @@ Axle retargets the child to the parent's base using `AXL_GITHUB_MERGE_TOKEN` whe
 exact `gh pr edit <number> --base <branch>` command. A merge commit preserves the parent's
 commits, so no rebase is needed; after a squash or rebase merge, restack onto the parent's base
 with `gh stack rebase` or `git rebase --onto`.
+
+### GitHub stacks
+
+With [`delivery.register_stacks`](web-ui.md#settings) on (the default), the engine registers a
+chain of open PRs as a GitHub stack, so GitHub shows it as one. A chain is an open, non-draft
+PR whose base is the head branch of an open linked PR, and so on down to the default branch.
+The engine reads which stack each PR is in once per pass and acts only on what it has read:
+
+- **Nothing of the chain is stacked:** it creates a stack, bottom to top.
+- **The parent is the top of a stack:** it adds the PR (and any parents above that top).
+- **The PR is in a stack right above its parent:** nothing to do.
+- **The PR is in a stack, but not right above its parent** (it was retargeted, or sits in
+  another stack): it unstacks that stack first; a later pass adds or creates.
+- **Two or more open PRs on the same branch anywhere in the chain** (siblings) cannot share a
+  linear stack: the PR is skipped until their order is decided.
+- **A draft PR in the chain** is not registered: the PR is skipped until its parents are
+  ready for review.
+
+Right before each write it reads the stacks again and sends nothing if GitHub already shows
+the change. The writes use the write credential, which needs **Pull requests: write**; if
+GitHub refuses (403), the task thread names that permission once. Without a write credential
+the task thread gives the `gh stack init --base <trunk> <branches…> && gh stack submit`
+command instead. A merged parent stays in its stack: after GitHub (or `stack_retarget`) moves
+the child onto the default branch, the engine leaves the stack alone.
 
 ## Released and Deployed from GitHub
 

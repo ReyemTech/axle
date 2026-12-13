@@ -364,6 +364,22 @@ pub struct StackView {
     pub read_at: OffsetDateTime,
     /// `None`: the forge's full list holds no stack with this change request in it.
     pub membership: Option<StackMembership>,
+    /// The first read that showed this `membership`, kept while later reads show the same
+    /// (`None` from before it was recorded: `read_at` stands in). `stack_register` keys its
+    /// actions on it, so an unchanged stack keeps its key and a changed one gets a new one.
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub since: Option<OffsetDateTime>,
+}
+
+impl StackView {
+    /// When this membership was first read.
+    pub fn since(&self) -> OffsetDateTime {
+        self.since.unwrap_or(self.read_at)
+    }
 }
 
 /// A change request's place in a forge-registered stack (a GitHub stack).
@@ -847,6 +863,7 @@ mod tests {
         with.stack = Some(StackView {
             read_at: with.taken_at,
             membership: None,
+            since: None,
         });
         let back: PrSnapshot = serde_json::from_value(with.to_json()).unwrap();
         assert_eq!(back, with);

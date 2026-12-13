@@ -1296,3 +1296,336 @@ store_matrix!(
         }
     }
 );
+
+/// The stack writes against the stub, through the performer: create, the idempotent re-run,
+/// unstack, add, a missing write credential and a 403.
+mod stacks {
+    use super::*;
+    use axle::delivery::github::client::GithubClient;
+    use axle::delivery::github::credentials::{PurposeTokens, SecretToken};
+    use common::github_stub::fixtures::{stack, stack_created, stacks};
+    use common::github_stub::{GithubStub, StubResponse};
+    use serde_json::json;
+
+    fn performer(f: &Fx, stub: &GithubStub, merge: bool) -> ServicePerformer {
+        let client = merge.then(|| {
+            Arc::new(GithubClient::new(
+                stub.url.clone(),
+                Arc::new(PurposeTokens {
+                    read: Some(SecretToken::new("ghp_read".into())),
+                    merge: Some(SecretToken::new("ghp_merge".into())),
+                }),
+                f.store.clone(),
+                f.clock.clone(),
+            ))
+        });
+        ServicePerformer::new(f.delivery.clone(), client, Arc::new(ActionHandlers::new()))
+    }
+
+    fn action(kind: ActionKind) -> Action {
+        Action {
+            rule: RuleId::STACK_REGISTER,
+            idempotency_key: format!("stack_register:{}", kind.word()),
+            reason: "r".into(),
+            kind,
+        }
+    }
+
+    async fn run(p: &ServicePerformer, f: &Fx, kind: ActionKind) -> Performed {
+        let (t, pr) = (f.task().await, f.pr().await);
+        let snap = snapshot();
+        let key = snap.key();
+        let target = PerformTarget {
+            key: &key,
+            head_sha: "aaaaaaaa1",
+            task: &t,
+            pr: &pr,
+            snapshot: &snap,
+            review_max_rounds: 5,
+            resumed_from: None,
+        };
+        p.perform(&action(kind), &target).await
+    }
+
+    fn posts(stub: &GithubStub) -> Vec<(String, String)> {
+        stub.requests()
+            .into_iter()
+            .filter(|r| r.method == "POST")
+            .map(|r| (r.path_and_query, r.body))
+            .collect()
+    }
+
+    store_matrix!(stack_writes_create_rerun_unstack_add, |store: Arc<
+        dyn Store,
+    >| async move {
+        let f = fx(store).await;
+        let stub = GithubStub::start().await;
+        let p = performer(&f, &stub, true);
+        // Create: neither #9 nor its parent #5 is stacked; then #9 is.
+        stub.get(
+            &stacks::for_pr(9),
+            vec![
+                StubResponse::ok(json!([])),
+                StubResponse::ok(json!([stack(40, true, &[(5, false), (9, false)])])),
+            ],
+        );
+        stub.get(&stacks::for_pr(5), vec![StubResponse::ok(json!([]))]);
+        stub.on(
+            "POST",
+            stacks::CREATE,
+            vec![StubResponse::json(201, stack_created(40, &[5, 9]))],
+        );
+        let create = ActionKind::CreateStack { prs: vec![5, 9] };
+        assert_eq!(
+            run(&p, &f, create.clone()).await,
+            Performed::Sent("registered PRs #5, #9 as stack #40".into())
+        );
+        let sent = posts(&stub);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&sent[0].1).unwrap(),
+            json!({ "pull_requests": [5, 9] })
+        );
+        let auth = stub
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "POST")
+            .and_then(|r| r.authorization);
+        assert_eq!(auth.as_deref(), Some("Bearer ghp_merge"));
+        // The re-run reads #9 in stack #40 and sends nothing.
+        assert_eq!(
+            run(&p, &f, create).await,
+            Performed::Skipped("PR #9 is in stack #40 already".into())
+        );
+        assert_eq!(posts(&stub).len(), 1);
+        // Unstack #40, which #9 is in.
+        stub.on(
+            "POST",
+            &stacks::unstack(40),
+            vec![StubResponse::status(204)],
+        );
+        // A stack corrected since the decision (another PR below #9) is left alone.
+        assert_eq!(
+            run(
+                &p,
+                &f,
+                ActionKind::Unstack {
+                    stack: 40,
+                    members: vec![7, 9]
+                }
+            )
+            .await,
+            Performed::Deferred(
+                "stack #40 changed since the decision; the next pass decides again".into()
+            )
+        );
+        // #9 based back on #5's branch since the decision: the stack fits again.
+        let pull = |head: &str, base: &str| {
+            json!({
+                "state": "open",
+                "merged_at": null,
+                "head": { "ref": head },
+                "base": { "ref": base, "repo": { "default_branch": "main" } }
+            })
+        };
+        stub.get(
+            "/repos/acme/web/pulls/9",
+            vec![
+                StubResponse::ok(pull("feat/c", "feat/b")),
+                StubResponse::ok(pull("feat/c", "main")),
+            ],
+        );
+        stub.get(
+            "/repos/acme/web/pulls/5",
+            vec![StubResponse::ok(pull("feat/b", "main"))],
+        );
+        let unstack = ActionKind::Unstack {
+            stack: 40,
+            members: vec![5, 9],
+        };
+        assert_eq!(
+            run(&p, &f, unstack.clone()).await,
+            Performed::Deferred(
+                "PR #9 is based where stack #40 has it again; the next pass decides again".into()
+            )
+        );
+        assert_eq!(posts(&stub).len(), 1, "nothing unstacked");
+        // #9 itself closed in the meantime: nothing unstacked.
+        stub.get(
+            "/repos/acme/web/pulls/9",
+            vec![
+                StubResponse::ok(json!({
+                    "state": "closed",
+                    "merged_at": null,
+                    "head": { "ref": "feat/c" },
+                    "base": { "ref": "main", "repo": { "default_branch": "main" } }
+                })),
+                StubResponse::ok(pull("feat/c", "main")),
+            ],
+        );
+        assert_eq!(
+            run(&p, &f, unstack.clone()).await,
+            Performed::Skipped("PR #9 is no longer open: stack #40 is left as it is".into())
+        );
+        assert_eq!(posts(&stub).len(), 1, "nothing unstacked");
+        // #5 below it merged in the meantime: the stack keeps it, nothing unstacked.
+        stub.get(
+            "/repos/acme/web/pulls/5",
+            vec![
+                StubResponse::ok(json!({
+                    "state": "closed",
+                    "merged_at": "2026-12-09T10:00:00Z",
+                    "head": { "ref": "feat/b" },
+                    "base": { "ref": "main", "repo": { "default_branch": "main" } }
+                })),
+                StubResponse::ok(pull("feat/b", "main")),
+            ],
+        );
+        assert_eq!(
+            run(&p, &f, unstack.clone()).await,
+            Performed::Skipped("PR #5 below PR #9 is no longer open: stack #40 keeps it".into())
+        );
+        assert_eq!(posts(&stub).len(), 1, "nothing unstacked");
+        // Still on main while #5 stays open below it: unstacked.
+        assert_eq!(
+            run(&p, &f, unstack).await,
+            Performed::Sent("unstacked stack #40".into())
+        );
+        // Then add #9 on top of #5's stack #41.
+        stub.get(&stacks::for_pr(9), vec![StubResponse::ok(json!([]))]);
+        stub.get(
+            &stacks::for_pr(5),
+            vec![StubResponse::ok(json!([stack(
+                41,
+                true,
+                &[(3, false), (5, false)]
+            )]))],
+        );
+        stub.on(
+            "POST",
+            &stacks::add(41),
+            vec![StubResponse::ok(stack(
+                41,
+                true,
+                &[(3, false), (5, false), (9, false)],
+            ))],
+        );
+        let add = ActionKind::AddToStack {
+            stack: 41,
+            parent: 5,
+            prs: vec![9],
+        };
+        assert_eq!(
+            run(&p, &f, add.clone()).await,
+            Performed::Sent("added PRs #9 to stack #41".into())
+        );
+        let sent = posts(&stub);
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[2].0, stacks::add(41));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&sent[2].1).unwrap(),
+            json!({ "pull_requests": [9] })
+        );
+        // A stack whose top moved since the decision: nothing is sent, and the send is
+        // deferred (the same key tries again), not recorded as done.
+        stub.get(
+            &stacks::for_pr(5),
+            vec![StubResponse::ok(json!([stack(
+                41,
+                true,
+                &[(3, false), (5, false), (7, false)]
+            )]))],
+        );
+        assert!(matches!(run(&p, &f, add).await, Performed::Deferred(_)));
+        assert_eq!(posts(&stub).len(), 3);
+    });
+
+    store_matrix!(
+        stack_writes_without_credential_and_forbidden,
+        |store: Arc<dyn Store>| async move {
+            let f = fx(store).await;
+            let stub = GithubStub::start().await;
+            // No write credential: the write fails as such, the command note is posted.
+            let none = performer(&f, &stub, false);
+            match run(&none, &f, ActionKind::CreateStack { prs: vec![5, 9] }).await {
+                Performed::Failed { class, .. } => assert_eq!(class, "no_write_credential"),
+                other => panic!("{other:?}"),
+            }
+            let command = "gh stack init --base main feat/b feat && gh stack submit";
+            assert!(matches!(
+                run(
+                    &none,
+                    &f,
+                    ActionKind::NoteStackCommand {
+                        command: command.into()
+                    }
+                )
+                .await,
+                Performed::Sent(_)
+            ));
+            let subject = "Register stacked PR #9 as a GitHub stack";
+            assert_eq!(f.notes(subject).await, 1);
+            let body = f
+                .store
+                .task_thread(f.task)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|m| m.subject.as_deref() == Some(subject))
+                .unwrap()
+                .body;
+            assert!(body.contains(command), "{body}");
+            assert!(stub.requests().is_empty());
+            // A 403: one note naming the permission, failed as forbidden, retried.
+            let p = performer(&f, &stub, true);
+            stub.get(&stacks::for_pr(9), vec![StubResponse::ok(json!([]))]);
+            stub.get(&stacks::for_pr(5), vec![StubResponse::ok(json!([]))]);
+            stub.on(
+                "POST",
+                stacks::CREATE,
+                vec![StubResponse::json(
+                    403,
+                    json!({ "message": "Resource not accessible by integration" }),
+                )],
+            );
+            for _ in 0..2 {
+                match run(&p, &f, ActionKind::CreateStack { prs: vec![5, 9] }).await {
+                    Performed::Failed { class, retry, .. } => {
+                        assert_eq!(class, "forbidden");
+                        assert!(retry);
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            let forbidden = "Axle may not register stacked PR #9 as a GitHub stack";
+            assert_eq!(f.notes(forbidden).await, 1);
+            let body = f
+                .store
+                .task_thread(f.task)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|m| m.subject.as_deref() == Some(forbidden))
+                .unwrap()
+                .body;
+            assert!(body.contains("Pull requests: write"), "{body}");
+            assert!(body.contains("AXL_GITHUB_MERGE_TOKEN"), "{body}");
+            // A 422 is not retried.
+            stub.on(
+                "POST",
+                stacks::CREATE,
+                vec![StubResponse::json(
+                    422,
+                    json!({ "message": "Validation Failed" }),
+                )],
+            );
+            match run(&p, &f, ActionKind::CreateStack { prs: vec![5, 9] }).await {
+                Performed::Failed { class, retry, .. } => {
+                    assert_eq!(class, "stack_invalid");
+                    assert!(!retry);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    );
+}

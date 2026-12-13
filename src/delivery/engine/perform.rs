@@ -16,7 +16,7 @@ use super::registry::{ActionHandlers, ActionTarget, HandlerOutcome};
 use super::restack::{merged_chain, restack_guidance};
 use crate::delivery::github::client::{GhError, GithubClient};
 use crate::domain::{Task, TaskPr};
-use crate::service::delivery::engine_effects::{Effect, Feedback, MainFixed};
+use crate::service::delivery::engine_effects::{Effect, Feedback, MainFixed, StackOp};
 use crate::service::delivery::{DeliveryError, DeliveryService};
 use crate::store::PrKey;
 
@@ -336,6 +336,37 @@ impl ServicePerformer {
                 .await?;
                 effect
             }
+            ActionKind::CreateStack { prs } => {
+                let Some(client) = &self.write else {
+                    return Ok(None);
+                };
+                d.engine_stack(client, task, pr, StackOp::Create { prs })
+                    .await?
+            }
+            ActionKind::AddToStack { stack, parent, prs } => {
+                let Some(client) = &self.write else {
+                    return Ok(None);
+                };
+                let op = StackOp::Add {
+                    stack: *stack,
+                    parent: *parent,
+                    prs,
+                };
+                d.engine_stack(client, task, pr, op).await?
+            }
+            ActionKind::Unstack { stack, members } => {
+                let Some(client) = &self.write else {
+                    return Ok(None);
+                };
+                let op = StackOp::Unstack {
+                    stack: *stack,
+                    members,
+                };
+                d.engine_stack(client, task, pr, op).await?
+            }
+            ActionKind::NoteStackCommand { command } => {
+                d.engine_stack_command(task, pr, command, since).await?
+            }
             ActionKind::Custom { .. } => unreachable!("custom kinds go to their handler"),
         }))
     }
@@ -371,6 +402,15 @@ impl Performer for ServicePerformer {
             Ok(Some(Effect::Done(what))) => Performed::Sent(what),
             Ok(Some(Effect::Already(why))) => Performed::Skipped(why),
             Ok(Some(Effect::Moved(why))) => Performed::Deferred(why),
+            Ok(Some(Effect::Failed {
+                class,
+                message,
+                retry,
+            })) => Performed::Failed {
+                class,
+                message,
+                retry,
+            },
             Ok(Some(Effect::Forge(e))) => Performed::Failed {
                 class: gh_class(&e),
                 retry: !matches!(e, GhError::NotFound),
