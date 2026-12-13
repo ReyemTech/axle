@@ -1459,6 +1459,118 @@ store_matrix!(
 );
 
 store_matrix!(
+    a_lone_retry_that_finds_the_stack_merged_leaves_the_audit_to_the_stack_request,
+    |store: Arc<dyn Store>| async move {
+        let (a, b) = (sha('a'), sha('b'));
+        let f = fx(
+            store,
+            &[
+                (9, "feat-a", "main", a.clone()),
+                (10, "feat-b", "main", b.clone()),
+            ],
+        )
+        .await;
+        f.mode("on").await;
+        // The stack request #9..#10, decided on #9's task, is unfinished on #10's head.
+        let top = axle::store::PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 10,
+        };
+        let detail = json!({"up_to": 10, "heads": [[9, a], [10, b]], "evidence": ["#9 evidence"],
+                        "stack": true, "task": f.tasks[0].to_string(), "audited": false});
+        f.state
+            .store
+            .put_engine_mark(&axle::store::EngineMarkWrite {
+                key: &top,
+                head_sha: &b,
+                rule: "auto_merge_request",
+                detail: &detail,
+                now: T0,
+            })
+            .await
+            .unwrap();
+        // #9 merged first; #10, retargeted onto main at the same head, decides alone, and
+        // GitHub answers its request with one still pending.
+        f.live(9, &a, "clean");
+        let mut bottom = snap(9, "feat-a", "main", &a);
+        bottom.change.state = serde_json::from_value(json!("merged")).unwrap();
+        f.store_snap(&bottom).await;
+        row(&f.state, 9, "feat-a", "main", &a, PrState::Merged).await;
+        f.store_snap(&snap(10, "feat-b", "main", &b)).await;
+        f.live(10, &b, "clean");
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/10/merge-async",
+            vec![StubResponse::json(
+                202,
+                json!({ "uuid": UUID, "details": { "merge_method": "merge", "expected_head_sha": b } }),
+            )],
+        );
+        f.stub.get(
+            &format!("/repos/acme/web/pulls/10/merge-async/{UUID}"),
+            vec![StubResponse::ok(json!({ "status": "pending" }))],
+        );
+        f.pass().await;
+        assert_eq!(
+            f.newest(10).await.error_class.as_deref(),
+            Some("merge_pending")
+        );
+        // GitHub finishes before the observer reads it: the retry reads #10 merged live.
+        let mut merged_live = live(10, &b, "clean");
+        merged_live["state"] = json!("closed");
+        merged_live["merged_at"] = json!("2026-12-13T09:30:00Z");
+        merged_live["merge_commit_sha"] = json!("e".repeat(40));
+        f.stub.get(
+            "/repos/acme/web/pulls/10",
+            vec![StubResponse::ok(merged_live)],
+        );
+        f.clock.advance(time::Duration::minutes(5));
+        f.store_snap(&snap(10, "feat-b", "main", &b)).await;
+        f.pass().await;
+        assert!(
+            f.notes(f.tasks[1], "PR #10 merged by auto-merge")
+                .await
+                .is_empty(),
+            "not recorded as a lone run"
+        );
+        let marks = f.state.store.engine_marks(&top).await.unwrap();
+        let m = marks
+            .iter()
+            .find(|m| m.rule == "auto_merge_request")
+            .unwrap();
+        assert_eq!(
+            m.detail["audited"],
+            json!(false),
+            "the stack request stays open"
+        );
+        // The observer reads the merge: the original run's audit, on #9's task.
+        let mut merged = snap(10, "feat-b", "main", &b);
+        merged.change.state = serde_json::from_value(json!("merged")).unwrap();
+        f.store_snap(&merged).await;
+        row(&f.state, 10, "feat-b", "main", &b, PrState::Merged).await;
+        f.pass().await;
+        let notes = f
+            .notes(f.tasks[0], "PRs #9, #10 merged by auto-merge")
+            .await;
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("#9 evidence"), "{}", notes[0]);
+        assert_eq!(f.comments(9).len(), 1, "the bottom's comment");
+        assert_eq!(
+            f.events(f.tasks[0], TaskEventKind::AutoMerged).await.len(),
+            1
+        );
+        let marks = f.state.store.engine_marks(&top).await.unwrap();
+        let m = marks
+            .iter()
+            .find(|m| m.rule == "auto_merge_request")
+            .unwrap();
+        assert_eq!(m.detail["audited"], json!(true));
+    }
+);
+
+store_matrix!(
     a_recovered_enqueue_after_a_push_gets_its_own_audit,
     |store: Arc<dyn Store>| async move {
         const SUBJECT: &str = "PR #9 added to the merge queue by auto-merge";

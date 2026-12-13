@@ -77,6 +77,13 @@ fn numbers(heads: &[(i64, String)]) -> String {
         .join(", ")
 }
 
+/// Whether the unfinished request mark `d` on `req`'s top and head is another run than
+/// `req`'s: an earlier, larger stack request whose bottom merged first.
+fn other_run(d: &serde_json::Value, req: &AutoMergeRequest<'_>) -> bool {
+    d.get("up_to").and_then(|v| v.as_i64()) == Some(req.up_to)
+        && d.get("heads").and_then(|v| v.as_array()).map(|a| a.len()) != Some(req.heads.len())
+}
+
 /// How a refused or failed merge reads in the engine's records.
 fn failed(e: MergeError) -> MergeEffect {
     let (class, retry) = match &e {
@@ -232,7 +239,12 @@ impl DeliveryService {
         // processed): the top merged at the decided head is this action's merge, recorded now.
         // Only while a request at this head is unfinished: a retry after an attempt that sent
         // nothing (it failed before the request) did not merge it, whoever did.
-        if req.since.is_some() && self.unfinished_request(req).await.is_some() {
+        let unfinished = if req.since.is_some() {
+            self.unfinished_request(req).await
+        } else {
+            None
+        };
+        if let Some(earlier) = unfinished {
             let live: PullRequest = match client
                 .get_fresh(&repo, &format!("/pulls/{}", req.up_to))
                 .await
@@ -245,6 +257,16 @@ impl DeliveryService {
             };
             if live.merged_at.is_some() && live.head.sha == *top_head {
                 let outcome = Outcome::Merged(live.merge_commit_sha.clone());
+                // The unfinished request is an earlier, larger one on this head (a stack
+                // whose bottom merged first, the top now deciding alone): its run, evidence and
+                // task are the audit's. Its mark stays open; the engine's recovery records it
+                // once the observer reads the merge.
+                if other_run(&earlier, req) {
+                    return MergeEffect::Done(format!(
+                        "{}; its audit goes with the original stack request",
+                        outcome.words(req)
+                    ));
+                }
                 return match self
                     .record_auto_merge(client, &repo, task, pr, req, None, &outcome)
                     .await
@@ -400,8 +422,7 @@ impl DeliveryService {
         // The result belongs to an earlier, larger request still unfinished on this head (its
         // run differs): the engine's recovery records it with that run and its task.
         if let Some(d) = self.unfinished_request(req).await
-            && d.get("up_to").and_then(|v| v.as_i64()) == Some(req.up_to)
-            && d.get("heads").and_then(|v| v.as_array()).map(|a| a.len()) != Some(req.heads.len())
+            && other_run(&d, req)
         {
             return MergeEffect::Done(format!(
                 "{}; its audit goes with the original stack request",
