@@ -394,46 +394,53 @@ async fn page_with(
     })
 }
 
-fn label_of(value: &str) -> String {
-    match value {
-        "needs-you" => "Needs you (Overview)".into(),
-        "tasks" => "Tasks (History)".into(),
-        "full" => "Full cards".into(),
-        "compact" => "Compact cards".into(),
-        "both" => "Tokens and cost".into(),
-        "cost" => "Cost only".into(),
-        "tokens" => "Tokens only".into(),
-        "system" => "Follow the system".into(),
-        "single" => "One Shipping column".into(),
-        "stages" => "A column per stage".into(),
-        "resume" => "Resume held tasks".into(),
-        "pickup" => "Resume and pick up".into(),
-        "chain" => "Resume, pick up and chain".into(),
-        "P1" | "P2" | "P3" | "USD" => value.into(),
-        // handoff.driver
-        "herdr" => "herdr".into(),
-        "tmux" => "tmux (unverified)".into(),
-        "none" => "Nothing: I type /clear".into(),
-        // review.local_reviewer
-        "auto" => "Auto: the other vendor first".into(),
-        // review.request_as, delivery.write_credential
-        "app" => "GitHub App".into(),
-        "pat" => "Your own token (PAT)".into(),
-        v => {
-            let mut c = v.chars();
-            c.next()
+/// The words for option `value` of setting `key` (a structured setting's part is
+/// `<key>.<field>`, such as `ui.default_view.layout`). Keyed by both, so one word can mean
+/// different things in two settings (`none` is "nobody posts" in `review.request_as` but
+/// "nothing clears the pane" in `handoff.driver`); an option without its own words is the
+/// value, capitalised.
+pub(crate) fn label_of(key: &str, value: &str) -> String {
+    let words = match (key, value) {
+        ("ui.default_view.page", "needs-you") => "Needs you (Overview)",
+        ("ui.default_view.page", "tasks") => "Tasks (History)",
+        ("ui.default_view.layout", "full") => "Full cards",
+        ("ui.default_view.layout", "compact") => "Compact cards",
+        ("ui.usage_display.show", "both") => "Tokens and cost",
+        ("ui.usage_display.show", "cost") => "Cost only",
+        ("ui.usage_display.show", "tokens") => "Tokens only",
+        ("ui.theme", "system") => "Follow the system",
+        ("ui.board_delivery_layout", "single") => "One Shipping column",
+        ("ui.board_delivery_layout", "stages") => "A column per stage",
+        ("work.autonomy", "resume") => "Resume held tasks",
+        ("work.autonomy", "pickup") => "Resume and pick up",
+        ("work.autonomy", "chain") => "Resume, pick up and chain",
+        ("handoff.driver", "herdr") => "herdr",
+        ("handoff.driver", "tmux") => "tmux (unverified)",
+        ("handoff.driver", "none") => "Nothing: I type /clear",
+        ("review.local_reviewer", "auto") => "Auto: the other vendor first",
+        ("review.request_as" | "delivery.write_credential", "app") => "GitHub App",
+        ("review.request_as" | "delivery.write_credential", "pat") => "Your own token (PAT)",
+        ("review.request_as", "none") => "Nobody: don't request reviews",
+        ("delivery.auto_merge", "shadow") => "Shadow: record what it would merge",
+        ("delivery.auto_merge", "on") => "On: merge when every gate passes",
+        _ => {
+            let mut c = value.chars();
+            return c
+                .next()
                 .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
-                .unwrap_or_default()
+                .unwrap_or_default();
         }
-    }
+    };
+    words.to_string()
 }
 
-fn choices(options: &[&str], selected: Option<&str>) -> Vec<Choice> {
+/// The options of `key` (see `label_of`), `selected` marked.
+fn choices(key: &str, options: &[&str], selected: Option<&str>) -> Vec<Choice> {
     options
         .iter()
         .map(|o| Choice {
             value: (*o).to_string(),
-            label: label_of(o),
+            label: label_of(key, o),
             selected: selected == Some(*o),
         })
         .collect()
@@ -517,7 +524,7 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             (_, Some(n)) => n.to_string(),
             _ => v.to_string(),
         },
-        Kind::Choice(_) => label_of(v.as_str().unwrap_or_default()),
+        Kind::Choice(_) => label_of(e.spec.key, v.as_str().unwrap_or_default()),
         Kind::DefaultView => {
             let project = match str_at(v, "project") {
                 Some("all") | None => "all projects".to_string(),
@@ -525,14 +532,17 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             };
             format!(
                 "{} · {} · {}",
-                label_of(str_at(v, "page").unwrap_or("board")),
-                label_of(str_at(v, "layout").unwrap_or("full")),
+                label_of("ui.default_view.page", str_at(v, "page").unwrap_or("board")),
+                label_of(
+                    "ui.default_view.layout",
+                    str_at(v, "layout").unwrap_or("full")
+                ),
                 project
             )
         }
         Kind::UsageDisplay => format!(
             "{} · {}",
-            label_of(str_at(v, "show").unwrap_or("both")),
+            label_of("ui.usage_display.show", str_at(v, "show").unwrap_or("both")),
             str_at(v, "currency").unwrap_or("USD")
         ),
         Kind::QuietHours => {
@@ -612,7 +622,11 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
             checked: false,
             placeholder: "",
         }],
-        Kind::Choice(options) => vec![select("value", "Value", choices(options, v.as_str()))],
+        Kind::Choice(options) => vec![select(
+            "value",
+            "Value",
+            choices(e.spec.key, options, v.as_str()),
+        )],
         Kind::DefaultView => {
             let current = str_at(v, "project").unwrap_or("all");
             let mut projects = vec![Choice {
@@ -633,17 +647,33 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                 });
             }
             vec![
-                select("page", "Page", choices(PAGES, str_at(v, "page"))),
-                select("layout", "Layout", choices(LAYOUTS, str_at(v, "layout"))),
+                select(
+                    "page",
+                    "Page",
+                    choices("ui.default_view.page", PAGES, str_at(v, "page")),
+                ),
+                select(
+                    "layout",
+                    "Layout",
+                    choices("ui.default_view.layout", LAYOUTS, str_at(v, "layout")),
+                ),
                 select("project", "Project", projects),
             ]
         }
         Kind::UsageDisplay => vec![
-            select("show", "Show", choices(USAGE_SHOW, str_at(v, "show"))),
+            select(
+                "show",
+                "Show",
+                choices("ui.usage_display.show", USAGE_SHOW, str_at(v, "show")),
+            ),
             select(
                 "currency",
                 "Currency",
-                choices(CURRENCIES, str_at(v, "currency")),
+                choices(
+                    "ui.usage_display.currency",
+                    CURRENCIES,
+                    str_at(v, "currency"),
+                ),
             ),
         ],
         Kind::QuietHours => vec![
@@ -1119,4 +1149,48 @@ pub async fn save_section(
         write(&state, scope, key, Write::Set(value)).await?;
     }
     Ok(Redirect::to(&back(scope, &format!("section-{section}"))).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{KEYS, Kind};
+
+    #[test]
+    fn a_word_shared_by_two_settings_is_labelled_for_each() {
+        let request = label_of("review.request_as", "none");
+        assert_eq!(request, "Nobody: don't request reviews");
+        assert!(!request.contains("/clear"), "{request}");
+        assert_eq!(label_of("handoff.driver", "none"), "Nothing: I type /clear");
+        assert_eq!(
+            label_of("delivery.write_credential", "pat"),
+            "Your own token (PAT)"
+        );
+        // No words of its own: the value, capitalised.
+        assert_eq!(label_of("work.autonomy", "off"), "Off");
+        assert_eq!(label_of("review.blocking_severity", "P2"), "P2");
+    }
+
+    /// Every option of every choice setting has words that are its own: not empty, distinct
+    /// within the setting, and naming `/clear` (a pane driver's words) only for
+    /// `handoff.driver`.
+    #[test]
+    fn every_choice_setting_has_its_own_option_labels() {
+        for spec in &KEYS {
+            let Kind::Choice(options) = spec.kind else {
+                continue;
+            };
+            let labels: Vec<String> = options.iter().map(|o| label_of(spec.key, o)).collect();
+            for (o, l) in options.iter().zip(&labels) {
+                assert!(!l.trim().is_empty(), "{} {o}", spec.key);
+                if spec.key != "handoff.driver" {
+                    assert!(!l.contains("/clear"), "{} {o}: {l}", spec.key);
+                }
+            }
+            let mut unique = labels.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), labels.len(), "{}: {labels:?}", spec.key);
+        }
+    }
 }
