@@ -650,7 +650,9 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz));
     if state.config.role == ServerRole::Worker {
-        return probes.with_state(state);
+        return probes
+            .layer(middleware::from_fn(version_headers))
+            .with_state(state);
     }
     let mcp = Router::new()
         .nest_service("/mcp", crate::mcp::service(state.clone()))
