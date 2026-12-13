@@ -8,6 +8,7 @@
 //! - **Finished tasks**: every finished task, newest first, 50 to a page (`after` cursor),
 //!   filtered by title (`q`); `unseen=auto` lists the auto-acked, unseen set the board links
 //!   to, with an "Ack these" form for the rows on the page.
+//! - **Events**: the cross-project task event log, newest first, 50 to a page.
 //!
 //! Every tab follows the project scope (`?project=`, else the remembered one). The old
 //! `/ui/inbox` and `/ui/history` URLs redirect here with their query kept.
@@ -49,6 +50,8 @@ pub const SEARCH_LIMIT: u32 = 50;
 pub const COMPOSE_AGENTS: u32 = 20;
 /// Finished tasks per page.
 pub const FINISHED_PAGE: u32 = 50;
+/// Events per page.
+pub const EVENTS_PAGE: u32 = 50;
 
 #[derive(Deserialize, Default)]
 pub struct ActivityQuery {
@@ -73,6 +76,9 @@ pub struct ActivityQuery {
     /// `auto`: only the auto-acked, unseen finished tasks. Anything else is ignored.
     #[serde(default)]
     pub unseen: Option<String>,
+    /// Events cursor: events older than this event id.
+    #[serde(default)]
+    pub event_before: Option<String>,
 }
 
 /// Where a reply to the open message goes.
@@ -172,6 +178,25 @@ pub struct Finished {
     pub auto_href: String,
 }
 
+/// One row in the cross-project event feed.
+pub struct EventRow {
+    pub id: String,
+    pub task_id: String,
+    pub task_title: String,
+    pub project: ProjectLabel,
+    pub kind: String,
+    pub actor: String,
+    pub at: String,
+    pub ago: String,
+    pub note: Option<String>,
+}
+
+/// The Events tab.
+pub struct Events {
+    pub rows: Vec<EventRow>,
+    pub older: Option<String>,
+}
+
 #[derive(Template)]
 #[template(path = "activity.html")]
 struct ActivityPage {
@@ -185,6 +210,8 @@ struct ActivityPage {
     project_picker: ProjectPicker,
     messages: Option<Messages>,
     finished: Option<Finished>,
+    events: Option<Events>,
+    events_href: String,
 }
 
 fn parse_id(raw: Option<&str>, what: &str) -> UiResult<Option<MessageId>> {
@@ -267,25 +294,38 @@ pub async fn activity(
     let view: &'static str = match q.view.as_deref() {
         Some("all") => "all",
         Some("finished") => "finished",
+        Some("events") => "events",
         _ => "for-you",
     };
 
     let mut labels = Labels::load(&*state.store).await?;
-    let (messages, finished) = if view == "finished" {
-        let f = finished(&state, &mut labels, &q, project_id, &project_param, &search).await?;
-        (None, Some(f))
-    } else {
-        let m = messages(
-            &state,
-            &mut labels,
-            &q,
-            view,
-            project_id,
-            &project_param,
-            &search,
-        )
-        .await?;
-        (Some(m), None)
+    let (messages, finished, events) = match view {
+        "finished" => (
+            None,
+            Some(finished(&state, &mut labels, &q, project_id, &project_param, &search).await?),
+            None,
+        ),
+        "events" => (
+            None,
+            None,
+            Some(events(&state, &mut labels, &q, project_id, &project_param).await?),
+        ),
+        _ => (
+            Some(
+                messages(
+                    &state,
+                    &mut labels,
+                    &q,
+                    view,
+                    project_id,
+                    &project_param,
+                    &search,
+                )
+                .await?,
+            ),
+            None,
+            None,
+        ),
     };
 
     // A full page reads the unread count with the top bar's shared counts (one computation,
@@ -333,6 +373,12 @@ pub async fn activity(
             href: tab("finished"),
             current: view == "finished",
         },
+        Tab {
+            label: "Events",
+            unread: None,
+            href: tab("events"),
+            current: view == "events",
+        },
     ];
 
     html(&ActivityPage {
@@ -351,7 +397,95 @@ pub async fn activity(
         ),
         messages,
         finished,
+        events,
+        events_href: {
+            let mut pairs = vec![("view", "events")];
+            if let Some(p) = project_param.as_deref() {
+                pairs.push(("project", p));
+            }
+            if let Some(cursor) = q
+                .event_before
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                pairs.push(("event_before", cursor));
+            }
+            href(&pairs)
+        },
     })
+}
+
+async fn events(
+    state: &AppState,
+    labels: &mut Labels<'_>,
+    q: &ActivityQuery,
+    project: Option<ProjectId>,
+    project_param: &Option<String>,
+) -> UiResult<Events> {
+    let before = q
+        .event_before
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse()
+                .map_err(|_| UiError::Invalid("Bad event cursor.".into()))
+        })
+        .transpose()?;
+    let mut rows = state
+        .store
+        .task_events_activity_page(project, before, EVENTS_PAGE + 1)
+        .await?;
+    let has_older = rows.len() > EVENTS_PAGE as usize;
+    rows.truncate(EVENTS_PAGE as usize);
+    let older = if has_older {
+        rows.last().map(|last| {
+            let mut pairs = vec![("view", "events")];
+            if let Some(p) = project_param.as_deref() {
+                pairs.push(("project", p));
+            }
+            let cursor = last.event.id.to_string();
+            pairs.push(("event_before", cursor.as_str()));
+            href(&pairs)
+        })
+    } else {
+        None
+    };
+    let now = state.clock.now();
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let at = row
+            .event
+            .at
+            .format(&Rfc3339)
+            .map_err(|e| UiError::Internal(e.to_string()))?;
+        let kind = format!("{:?}", row.event.kind);
+        let kind = kind
+            .chars()
+            .flat_map(|c| {
+                if c.is_uppercase() {
+                    vec![' ', c.to_ascii_lowercase()]
+                } else {
+                    vec![c]
+                }
+            })
+            .collect::<String>()
+            .trim()
+            .to_string();
+        items.push(EventRow {
+            id: row.event.id.to_string(),
+            task_id: row.event.task_id.to_string(),
+            task_title: row.task_title,
+            project: labels.project(row.project_id),
+            kind,
+            actor: labels.actor_label(row.event.actor).await?,
+            at,
+            ago: ago(now, row.event.at),
+            note: row.event.note,
+        });
+    }
+    Ok(Events { rows: items, older })
 }
 
 /// The message tabs: For you, All messages, or search results.
