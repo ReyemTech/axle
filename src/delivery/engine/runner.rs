@@ -102,7 +102,7 @@ impl Engine {
         let performer = Arc::new(
             super::perform::ServicePerformer::new(
                 state.delivery.clone(),
-                Some(writer),
+                Some(writer.clone()),
                 state.action_handlers.clone(),
             )
             .with_tasks(state.tasks.clone()),
@@ -118,7 +118,9 @@ impl Engine {
         .with_rules(state.engine_rules.clone())
         .with_handlers(state.action_handlers.clone())
         .with_live(performer)
-        .with_max_snapshot_age(max_snapshot_age(state.config.engine_reconcile));
+        .with_max_snapshot_age(max_snapshot_age(state.config.engine_reconcile))
+        // Compare reads (the read credential) for `stack_order`'s rebase proof.
+        .with_ancestry(writer);
         let projector = Projector::new(state.delivery.clone(), Arc::new(Codex))
             .with_forge(forge.clone())
             .with_handle(handle.clone())

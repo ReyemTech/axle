@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde_json::json;
 use uuid::Uuid;
 
+use super::ancestry::Ancestry;
 use super::backfill::{BackfillPr, backfill};
 use super::compare::{
     AUTO_COMPLETE_REOPEN, CAP_COMMENT, EngineSide, NO_LEGACY, NoteSeen, OldEvidence, OldSide,
@@ -163,6 +164,9 @@ pub struct RulePass {
     extensions: Arc<Extensions>,
     /// An open PR whose snapshot is older than this is not decided on (`None`: any age).
     max_snapshot_age: Option<time::Duration>,
+    /// Ancestry reads for `stack_order` (`with_ancestry`); `None`: only the stored commits
+    /// prove a rebase.
+    ancestry: Option<Arc<dyn Ancestry>>,
     log: LogSink,
 }
 
@@ -384,6 +388,7 @@ impl RulePass {
             registry: Arc::new(RuleRegistry::builtin()),
             extensions: Arc::new(no_extensions().clone()),
             max_snapshot_age: None,
+            ancestry: None,
             store,
             clock,
             host,
@@ -421,6 +426,14 @@ impl RulePass {
     /// out of date. The engine passes twice its reconcile interval.
     pub fn with_max_snapshot_age(mut self, max: time::Duration) -> Self {
         self.max_snapshot_age = Some(max);
+        self
+    }
+
+    /// Asks `ancestry` whether an upper PR's head contains the chosen lower PR's head when the
+    /// upper's stored commit list was cut (`stack_order`). Each answer is cached as a mark on
+    /// the upper PR's head, so one pair of heads costs one read.
+    pub fn with_ancestry(mut self, ancestry: Arc<dyn Ancestry>) -> Self {
+        self.ancestry = Some(ancestry);
         self
     }
 

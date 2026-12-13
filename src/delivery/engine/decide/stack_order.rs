@@ -30,8 +30,9 @@
 //!    wakes U's task owner (the coordinator when it holds U's task, which is the same agent;
 //!    the coordinator agent when U's task has no owner) with the exact commands
 //!    `git rebase --onto origin/<lower> origin/<parent> <upper>` and
-//!    `git push --force-with-lease`, once per (ordering task, U, L). Once U's stored snapshot
-//!    proves the push (its commits hold L's head, or one of L's own commits), the engine
+//!    `git push --force-with-lease`, once per (ordering task, U, L, L's head: a push to L asks
+//!    again). Once U's head is shown to contain L's head (its stored commits hold it, or, when
+//!    GitHub cut that list, a cached ancestry check, [`SiblingSet::rebased`]), the engine
 //!    retargets U onto L's branch (`RetargetStackOrder`, the same `GithubClient::retarget`
 //!    call `stack_retarget` uses), or, without a write credential, tells the owner the
 //!    `gh pr edit` command. `stack_register` then stacks U above L on its next pass.
@@ -190,6 +191,10 @@ pub struct SiblingSet {
     /// The earlier ordering task of this same set, which the engine closed: the set formed
     /// again and is asked anew.
     pub previous: Option<Uuid>,
+    /// GitHub shows the deciding PR's head contains the chosen lower PR's current head (a
+    /// compare read, cached per pair of heads), checked only when its stored commit list was
+    /// cut, so `pushed` cannot tell.
+    pub rebased: bool,
 }
 
 impl SiblingSet {
@@ -387,6 +392,8 @@ pub fn facts(set: &SiblingSet, recommended: i64) -> String {
 /// Whether `upper`'s stored commits prove it was rebased onto `lower`: they hold `lower`'s
 /// head. A shared older commit proves nothing (two siblings branched from one unmerged commit
 /// both list it), so a push to `lower` after the rebase waits until `upper` is rebased again.
+/// GitHub lists only the last commits (`commits_complete` false beyond them): the rule pass
+/// then asks GitHub for the ancestry ([`SiblingSet::rebased`]).
 pub fn pushed(upper: &PrSnapshot, lower: &PrSnapshot) -> bool {
     let has = |sha: &str| {
         !sha.is_empty()
@@ -679,7 +686,7 @@ fn decide_set(
             ),
         );
     }
-    if pushed(s, low) {
+    if pushed(s, low) || set.rebased {
         let why = format!(
             "PR #{number} is rebased onto PR #{lower} (the order the ordering task {} \
              decided): retarget it onto `{lower_branch}`",
@@ -793,6 +800,7 @@ mod tests {
             coordinator,
             ask,
             previous: None,
+            rebased: false,
         }
     }
 
