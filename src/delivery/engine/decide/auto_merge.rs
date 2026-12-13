@@ -1,0 +1,1027 @@
+//! `auto_merge`: a delivering task's pull request that clears every gate is merged by Axle,
+//! together with the stacked PRs above it that clear theirs (the "cleared prefix").
+//!
+//! **Shadow only in this release.** Whatever `delivery.auto_merge` says (`shadow` or `on`),
+//! the rule records what it would merge ("would merge #7, #8") as a skip and sends nothing;
+//! merging arrives in a later release, which turns the bottom PR's decision into an action.
+//!
+//! **Per-PR gates**, in order; the first that fails is the PR's reason:
+//! 1. `delivery.auto_merge` is not off, `delivery.auto_merge_paused` is off, and the PR
+//!    carries no pause mark ([`PAUSE_MARK_RULE`]).
+//! 2. The task is `delivering` and has no live subtasks.
+//! 3. The PR is open, not a draft, and Axle's PR row shows the head the snapshot read.
+//!    Already in the merge queue: satisfied. Removed from the queue at this head: not again.
+//! 4. Proven review: clean as auto-complete reads it (`auto_complete::unclean`), and a clean
+//!    round of the configured reviewer on the head.
+//! 5. No main-red hold on the head, and main is not red.
+//! 6. Low risk (`risk_tiers::classify` on its changed files).
+//! 7. Not a release PR (`release-plz-*`), unless `delivery.auto_merge_release_prs`.
+//! 8. GitHub's merge state is clean, or blocked (only a merge queue may hold it then; the
+//!    merging release checks that before it merges).
+//!
+//! **The stack.** The bottom PR (its target is the default branch) decides for the stack:
+//! the prefix is the bottom and each stacked child above it, in order, while each clears its
+//! own gates. A child above the bottom is covered by the bottom's decision when every PR
+//! below it clears; otherwise it waits on the first that does not.
+
+use super::auto_complete::unclean;
+use super::main_red::held_on;
+use super::{Decision, RuleContext, RuleId, TaskLink, short};
+use crate::delivery::engine::model::{CrState, MergeState, PrSnapshot};
+use crate::delivery::engine::risk_tiers::{RiskTiers, Tier, classify};
+use crate::domain::TaskStatus;
+use crate::store::EngineMark;
+
+impl RuleId {
+    pub const AUTO_MERGE: Self = Self("auto_merge");
+}
+
+/// The rule a per-PR pause mark is recorded under.
+pub const PAUSE_MARK_RULE: &str = "auto_merge";
+/// The pause mark's detail field: `{"paused": true}` stops auto-merge on the PR (any head),
+/// a later mark with `{"paused": false}` lifts it. The latest mark wins.
+pub const PAUSED: &str = "paused";
+/// A release PR's head branch starts with this (release-plz).
+pub const RELEASE_BRANCH_PREFIX: &str = "release-plz-";
+
+pub struct AutoMerge;
+
+/// `delivery.auto_merge`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Off,
+    Shadow,
+    On,
+}
+
+impl Mode {
+    /// The setting's word; anything unknown is off.
+    pub fn from_word(w: &str) -> Self {
+        match w {
+            "shadow" => Self::Shadow,
+            "on" => Self::On,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shadow => "shadow",
+            Self::On => "on",
+        }
+    }
+}
+
+/// Another PR of the stack, read as the gates read the PR being decided.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub snapshot: PrSnapshot,
+    /// The PR's own engine marks (pause marks, main-red holds, review marks).
+    pub marks: Vec<EngineMark>,
+    /// Its task, when it is linked to an in-flight task of the same project; `None`
+    /// otherwise (auto-merge does not decide across projects).
+    pub task: Option<TaskLink>,
+    /// The head Axle's PR row shows.
+    pub row_head: Option<String>,
+}
+
+/// What `auto_merge` reads besides the common context. The stack seam: `below` and `above`
+/// come from the base chain the engine knows (a PR whose target is another linked PR's head
+/// branch). When registered forge stacks arrive (`PrSnapshot.stack`), they fill the same two
+/// lists, and the rule does not change.
+#[derive(Debug, Clone)]
+pub struct AutoMergeContext {
+    pub mode: Mode,
+    pub tiers: RiskTiers,
+    /// `delivery.auto_merge_release_prs`.
+    pub release_prs: bool,
+    /// `delivery.auto_merge_paused` (owner-wide).
+    pub paused: bool,
+    /// The head Axle's PR row shows for the PR being decided.
+    pub row_head: Option<String>,
+    /// The PRs below the one being decided, the bottom (targeting the default branch) first.
+    /// Empty for a PR that targets the default branch. Read only while the mode is not off.
+    pub below: Vec<Candidate>,
+    /// The PRs stacked above the one being decided, nearest first, one per level (a level
+    /// with two children ends the list). Read only for a bottom PR while the mode is not off.
+    pub above: Vec<Candidate>,
+}
+
+impl AutoMergeContext {
+    /// Auto-merge off: what every context holds unless the engine fills it.
+    pub fn off() -> Self {
+        Self {
+            mode: Mode::Off,
+            tiers: RiskTiers::new::<&str>(&[], &[], Tier::High),
+            release_prs: false,
+            paused: false,
+            row_head: None,
+            below: Vec::new(),
+            above: Vec::new(),
+        }
+    }
+}
+
+/// `AutoMergeContext::off`, shared.
+pub fn off() -> &'static AutoMergeContext {
+    static OFF: std::sync::OnceLock<AutoMergeContext> = std::sync::OnceLock::new();
+    OFF.get_or_init(AutoMergeContext::off)
+}
+
+/// Whether the latest pause mark on the PR pauses it.
+pub fn pause_marked(marks: &[EngineMark]) -> bool {
+    marks
+        .iter()
+        .filter(|m| m.rule == PAUSE_MARK_RULE)
+        .filter_map(|m| {
+            m.detail
+                .get(PAUSED)
+                .and_then(|v| v.as_bool())
+                .map(|p| (m.created_at, p))
+        })
+        .max_by_key(|(at, _)| *at)
+        .is_some_and(|(_, p)| p)
+}
+
+/// One PR's gates passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gate {
+    /// Every gate passes; `note` qualifies it (a blocked merge state).
+    Ready { note: Option<String> },
+    /// It is in the merge queue already.
+    Queued,
+    /// The first gate that fails, in words.
+    Fail(String),
+}
+
+/// One PR as the gates read it.
+pub struct GateInput<'a> {
+    pub s: &'a PrSnapshot,
+    pub marks: &'a [EngineMark],
+    pub task: Option<TaskLink>,
+    pub row_head: Option<&'a str>,
+}
+
+/// The per-PR gates, in order (see the module comment).
+pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
+    let am = ctx.auto_merge;
+    let s = p.s;
+    let n = s.change.number;
+    let head = s.change.head_sha.as_str();
+    let fail = |why: String| Gate::Fail(why);
+    // 1. Switched on, not paused.
+    if am.mode == Mode::Off {
+        return fail("delivery.auto_merge is off".into());
+    }
+    if am.paused {
+        return fail("auto-merge is paused everywhere (delivery.auto_merge_paused)".into());
+    }
+    if pause_marked(p.marks) {
+        return fail(format!("auto-merge is paused on PR #{n}"));
+    }
+    // 2. The task.
+    let Some(task) = p.task else {
+        return fail(format!(
+            "PR #{n} is not linked to an in-flight task of this project"
+        ));
+    };
+    if task.status != TaskStatus::Delivering {
+        return fail(format!(
+            "PR #{n}'s task is {}, not delivering",
+            task.status.as_str()
+        ));
+    }
+    if task.live_children > 0 {
+        return fail(format!(
+            "PR #{n}'s task has {} open subtask(s)",
+            task.live_children
+        ));
+    }
+    // 3. The PR itself.
+    if s.change.state != CrState::Open {
+        return fail(format!("PR #{n} is {}", s.change.state.as_str()));
+    }
+    if s.change.draft {
+        return fail(format!("PR #{n} is a draft"));
+    }
+    match p.row_head {
+        Some(row) if row.eq_ignore_ascii_case(head) => {}
+        Some(row) => {
+            return fail(format!(
+                "PR #{n} moved to {} after it was read at {}",
+                short(row),
+                short(head)
+            ));
+        }
+        None => return fail(format!("Axle's row for PR #{n} shows no head")),
+    }
+    if s.queued().is_some() {
+        return Gate::Queued;
+    }
+    if let Some(r) = s.dequeued()
+        && r.head_sha
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(head))
+    {
+        return fail(format!(
+            "PR #{n} was removed from the merge queue at this head"
+        ));
+    }
+    // 4. Proven review.
+    if let Some(why) = unclean(s, p.marks, ctx) {
+        return fail(why);
+    }
+    let head_lc = head.to_ascii_lowercase();
+    let clean_round =
+        ctx.reviewer.rounds(s).iter().any(|r| {
+            r.clean && !r.sha.is_empty() && head_lc.starts_with(&r.sha.to_ascii_lowercase())
+        });
+    if !clean_round {
+        return fail(format!(
+            "PR #{n} has no clean {} review on head {}",
+            ctx.reviewer.name(),
+            short(head)
+        ));
+    }
+    // 5. Main.
+    if held_on(p.marks, head).is_some() {
+        return fail(format!("PR #{n} is held: main was red when its CI failed"));
+    }
+    if let Some(main) = s.main.as_ref().filter(|m| m.is_red()) {
+        return fail(format!("main (`{}`) is red", main.branch));
+    }
+    // 6. Risk.
+    let verdict = classify(&am.tiers, &s.change.files, s.change.files_complete);
+    if verdict.tier == Tier::High {
+        let why = verdict.reason.unwrap_or_else(|| {
+            verdict
+                .matched
+                .iter()
+                .find(|m| m.tier == Tier::High)
+                .map(|m| match &m.glob {
+                    Some(g) => format!("`{}` matches `{g}`", m.path),
+                    None => format!("`{}` matches no glob and the default is high", m.path),
+                })
+                .unwrap_or_default()
+        });
+        return fail(format!("PR #{n} is high risk: {why}"));
+    }
+    // 7. Release PRs.
+    if s.change.source_branch.starts_with(RELEASE_BRANCH_PREFIX) && !am.release_prs {
+        return fail(format!(
+            "PR #{n} is a release PR (delivery.auto_merge_release_prs is off)"
+        ));
+    }
+    // 8. GitHub's merge state.
+    match s.change.merge_state {
+        MergeState::Clean => Gate::Ready { note: None },
+        MergeState::Blocked => Gate::Ready {
+            note: Some(format!(
+                "GitHub shows PR #{n} blocked; only a merge queue may hold it then"
+            )),
+        },
+        other => fail(format!("PR #{n} is {} on GitHub", other.as_str())),
+    }
+}
+
+/// `#7, #8, #9`.
+fn numbers(prs: &[i64]) -> String {
+    prs.iter()
+        .map(|n| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The default branch the PR's repository merges into, when the snapshot says.
+fn default_branch(s: &PrSnapshot) -> Option<&str> {
+    s.change
+        .default_branch
+        .as_deref()
+        .or(s.main.as_ref().map(|m| m.branch.as_str()))
+}
+
+pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision {
+    let am = ctx.auto_merge;
+    let skip = |reason: String| Decision::skip(RuleId::AUTO_MERGE, reason);
+    let me = GateInput {
+        s,
+        marks,
+        task: ctx.task,
+        row_head: am.row_head.as_deref(),
+    };
+    let own = gate(&me, ctx);
+    // Off: say so without reading the stack.
+    if am.mode == Mode::Off
+        && let Gate::Fail(why) = own
+    {
+        return skip(why);
+    }
+    let n = s.change.number;
+    let Some(default) = default_branch(s) else {
+        return skip(format!(
+            "the default branch of PR #{n}'s repository is unknown"
+        ));
+    };
+    let bottom_targets_default = match am.below.first() {
+        None => s.change.target_branch == default,
+        Some(b) => b.snapshot.change.target_branch == default,
+    };
+    if !bottom_targets_default {
+        return match own {
+            Gate::Fail(why) => skip(why),
+            _ => skip(format!(
+                "PR #{n} is stacked on `{}`, and no linked PR chain below it reaches `{default}`",
+                s.change.target_branch
+            )),
+        };
+    }
+    if am.below.is_empty() {
+        bottom(s, own, ctx)
+    } else {
+        child(s, own, ctx)
+    }
+}
+
+/// The bottom PR: the cleared prefix from it up.
+fn bottom(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
+    let n = s.change.number;
+    let note = match own {
+        Gate::Fail(why) => return Decision::skip(RuleId::AUTO_MERGE, why),
+        Gate::Queued => {
+            return Decision::satisfied(
+                RuleId::AUTO_MERGE,
+                format!("PR #{n} is in the merge queue already"),
+            );
+        }
+        Gate::Ready { note } => note,
+    };
+    let mut prefix = vec![n];
+    let mut stop = None;
+    for c in &ctx.auto_merge.above {
+        let input = GateInput {
+            s: &c.snapshot,
+            marks: &c.marks,
+            task: c.task,
+            row_head: c.row_head.as_deref(),
+        };
+        match gate(&input, ctx) {
+            Gate::Ready { .. } => {
+                prefix.push(c.snapshot.change.number);
+            }
+            Gate::Queued => {
+                stop = Some(format!(
+                    "stops below PR #{}: it is in the merge queue on its own",
+                    c.snapshot.change.number
+                ));
+                break;
+            }
+            Gate::Fail(why) => {
+                stop = Some(format!(
+                    "stops below PR #{}: {why}",
+                    c.snapshot.change.number
+                ));
+                break;
+            }
+        }
+    }
+    let top = *prefix.last().unwrap_or(&n);
+    let mut reason = format!(
+        "{}: would merge {} (up to #{top}); merging arrives in a later release, so nothing is sent",
+        ctx.auto_merge.mode.as_str(),
+        numbers(&prefix)
+    );
+    for extra in [note, stop].into_iter().flatten() {
+        reason.push_str("; ");
+        reason.push_str(&extra);
+    }
+    Decision::skip(RuleId::AUTO_MERGE, reason)
+}
+
+/// A PR above the bottom: covered by the bottom's decision, or waiting on a PR below it.
+fn child(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
+    let n = s.change.number;
+    match own {
+        Gate::Fail(why) => return Decision::skip(RuleId::AUTO_MERGE, why),
+        Gate::Queued => {
+            return Decision::satisfied(
+                RuleId::AUTO_MERGE,
+                format!("PR #{n} is in the merge queue already"),
+            );
+        }
+        Gate::Ready { .. } => {}
+    }
+    let below = &ctx.auto_merge.below;
+    for c in below {
+        let input = GateInput {
+            s: &c.snapshot,
+            marks: &c.marks,
+            task: c.task,
+            row_head: c.row_head.as_deref(),
+        };
+        let m = c.snapshot.change.number;
+        match gate(&input, ctx) {
+            Gate::Ready { .. } => {}
+            Gate::Queued => {
+                return Decision::skip(
+                    RuleId::AUTO_MERGE,
+                    format!("ready, waiting on #{m} (it is in the merge queue on its own)"),
+                );
+            }
+            Gate::Fail(why) => {
+                return Decision::skip(
+                    RuleId::AUTO_MERGE,
+                    format!("ready, waiting on #{m} ({why})"),
+                );
+            }
+        }
+    }
+    let b = below[0].snapshot.change.number;
+    Decision::satisfied(
+        RuleId::AUTO_MERGE,
+        format!("ready: covered by PR #{b}'s decision, which would merge the stack up to here"),
+    )
+}
+
+impl crate::delivery::engine::registry::Rule for AutoMerge {
+    fn id(&self) -> &'static str {
+        RuleId::AUTO_MERGE.as_str()
+    }
+
+    fn label(&self) -> &'static str {
+        "Auto-merge"
+    }
+
+    fn decide(
+        &self,
+        s: &PrSnapshot,
+        marks: &[EngineMark],
+        ctx: &RuleContext,
+        _now: time::OffsetDateTime,
+    ) -> Decision {
+        rule(s, marks, ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::delivery::engine::decide::tests::ctx;
+    use crate::delivery::engine::merge_queue::{
+        MergeQueueView, QueueEntry, QueueRemoval, QueueState,
+    };
+    use crate::delivery::engine::model::{
+        ChangedFile, Check, CheckRollup, CheckState, Checks, MainView,
+    };
+    use crate::delivery::engine::review::tests::{codex, person, review, snapshot};
+    use crate::store::PrKey;
+
+    const AT: time::OffsetDateTime = datetime!(2026-12-09 11:00 UTC);
+
+    fn head(n: i64) -> String {
+        format!("{n:0>9}")
+    }
+
+    /// An open PR `#n` from `source` onto `target`, reviewed clean by Codex on its head,
+    /// changing one low-risk file.
+    fn pr(n: i64, source: &str, target: &str) -> PrSnapshot {
+        let mut s = snapshot(&head(n));
+        s.change.number = n;
+        s.change.source_branch = source.into();
+        s.change.target_branch = target.into();
+        s.change.files = vec![file("docs/a.md")];
+        s.reviews.items.push(review(codex(), &head(n), Some(0), AT));
+        s
+    }
+
+    fn file(path: &str) -> ChangedFile {
+        ChangedFile {
+            path: path.into(),
+            additions: 1,
+            deletions: 0,
+            change: "modified".into(),
+            previous_path: None,
+        }
+    }
+
+    fn link(status: TaskStatus) -> TaskLink {
+        TaskLink {
+            task_id: uuid::Uuid::nil(),
+            status,
+            stage: None,
+            completed_at: None,
+            live_children: 0,
+        }
+    }
+
+    fn cand(s: PrSnapshot) -> Candidate {
+        Candidate {
+            row_head: Some(s.change.head_sha.clone()),
+            snapshot: s,
+            marks: vec![],
+            task: Some(link(TaskStatus::Delivering)),
+        }
+    }
+
+    fn am(mode: Mode, s: &PrSnapshot) -> AutoMergeContext {
+        AutoMergeContext {
+            mode,
+            tiers: RiskTiers::new(&["src/store/**"], &["docs/**"], Tier::High),
+            release_prs: false,
+            paused: false,
+            row_head: Some(s.change.head_sha.clone()),
+            below: vec![],
+            above: vec![],
+        }
+    }
+
+    fn mark(
+        s: &PrSnapshot,
+        rule: &str,
+        detail: serde_json::Value,
+        at: time::OffsetDateTime,
+    ) -> EngineMark {
+        EngineMark {
+            key: PrKey {
+                forge: "github".into(),
+                host: "github.com".into(),
+                repo_path: "acme/web".into(),
+                number: s.change.number,
+            },
+            head_sha: s.change.head_sha.clone(),
+            rule: rule.into(),
+            detail,
+            created_at: at,
+        }
+    }
+
+    /// The decided PR's gate under `am`, with `marks` and `task`.
+    fn gate_of(
+        s: &PrSnapshot,
+        marks: &[EngineMark],
+        task: Option<TaskLink>,
+        am: &AutoMergeContext,
+    ) -> Gate {
+        let c = RuleContext {
+            task,
+            auto_merge: am,
+            ..ctx(TaskStatus::Delivering)
+        };
+        gate(
+            &GateInput {
+                s,
+                marks,
+                task,
+                row_head: am.row_head.as_deref(),
+            },
+            &c,
+        )
+    }
+
+    fn fails(g: Gate, words: &str) {
+        match g {
+            Gate::Fail(why) => assert!(why.contains(words), "{why:?} lacks {words:?}"),
+            other => panic!("expected a failure with {words:?}, got {other:?}"),
+        }
+    }
+
+    fn decide_with(s: &PrSnapshot, marks: &[EngineMark], am: &AutoMergeContext) -> Decision {
+        let c = RuleContext {
+            auto_merge: am,
+            ..ctx(TaskStatus::Delivering)
+        };
+        rule(s, marks, &c)
+    }
+
+    #[test]
+    fn a_clean_low_risk_pr_passes_every_gate() {
+        let s = pr(7, "feat/a", "main");
+        let a = am(Mode::Shadow, &s);
+        let task = Some(link(TaskStatus::Delivering));
+        assert_eq!(gate_of(&s, &[], task, &a), Gate::Ready { note: None });
+        // `on` gates the same way.
+        assert_eq!(
+            gate_of(&s, &[], task, &am(Mode::On, &s)),
+            Gate::Ready { note: None }
+        );
+    }
+
+    #[test]
+    fn gate_one_mode_and_pauses() {
+        let s = pr(7, "feat/a", "main");
+        let task = Some(link(TaskStatus::Delivering));
+        fails(
+            gate_of(&s, &[], task, &am(Mode::Off, &s)),
+            "delivery.auto_merge is off",
+        );
+        let paused = AutoMergeContext {
+            paused: true,
+            ..am(Mode::Shadow, &s)
+        };
+        fails(gate_of(&s, &[], task, &paused), "paused everywhere");
+        let a = am(Mode::Shadow, &s);
+        let on = mark(&s, PAUSE_MARK_RULE, json!({PAUSED: true}), AT);
+        fails(
+            gate_of(&s, std::slice::from_ref(&on), task, &a),
+            "paused on PR #7",
+        );
+        // A later mark lifts it.
+        let off = mark(
+            &s,
+            PAUSE_MARK_RULE,
+            json!({PAUSED: false}),
+            AT + time::Duration::minutes(1),
+        );
+        assert!(matches!(
+            gate_of(&s, &[on, off], task, &a),
+            Gate::Ready { .. }
+        ));
+    }
+
+    #[test]
+    fn gate_two_the_task() {
+        let s = pr(7, "feat/a", "main");
+        let a = am(Mode::Shadow, &s);
+        fails(gate_of(&s, &[], None, &a), "not linked");
+        fails(
+            gate_of(&s, &[], Some(link(TaskStatus::Claimed)), &a),
+            "task is claimed, not delivering",
+        );
+        let parent = TaskLink {
+            live_children: 2,
+            ..link(TaskStatus::Delivering)
+        };
+        fails(gate_of(&s, &[], Some(parent), &a), "2 open subtask(s)");
+    }
+
+    #[test]
+    fn gate_three_the_pr_and_the_queue() {
+        let task = Some(link(TaskStatus::Delivering));
+        let mut merged = pr(7, "feat/a", "main");
+        merged.change.state = CrState::Merged;
+        fails(
+            gate_of(&merged, &[], task, &am(Mode::Shadow, &merged)),
+            "PR #7 is merged",
+        );
+        let mut draft = pr(7, "feat/a", "main");
+        draft.change.draft = true;
+        fails(
+            gate_of(&draft, &[], task, &am(Mode::Shadow, &draft)),
+            "draft",
+        );
+        let s = pr(7, "feat/a", "main");
+        let moved = AutoMergeContext {
+            row_head: Some("fffffff99".into()),
+            ..am(Mode::Shadow, &s)
+        };
+        fails(gate_of(&s, &[], task, &moved), "moved to fffffff");
+        let unknown = AutoMergeContext {
+            row_head: None,
+            ..am(Mode::Shadow, &s)
+        };
+        fails(gate_of(&s, &[], task, &unknown), "shows no head");
+        // Queued already: satisfied; removed at this head: not again.
+        let mut queued = pr(7, "feat/a", "main");
+        queued.merge_queue = Some(MergeQueueView {
+            entry: Some(QueueEntry {
+                state: QueueState::Queued,
+                position: 1,
+                enqueued_at: Some(AT),
+            }),
+            removed: None,
+        });
+        assert_eq!(
+            gate_of(&queued, &[], task, &am(Mode::Shadow, &queued)),
+            Gate::Queued
+        );
+        let mut dequeued = pr(7, "feat/a", "main");
+        dequeued.merge_queue = Some(MergeQueueView {
+            entry: None,
+            removed: Some(QueueRemoval {
+                id: "R1".into(),
+                at: AT,
+                reason: Some("CI_FAILURE".into()),
+                head_sha: Some(head(7)),
+            }),
+        });
+        fails(
+            gate_of(&dequeued, &[], task, &am(Mode::Shadow, &dequeued)),
+            "removed from the merge queue",
+        );
+    }
+
+    #[test]
+    fn gate_four_proven_review() {
+        let task = Some(link(TaskStatus::Delivering));
+        let mut failing = pr(7, "feat/a", "main");
+        failing.checks.rollup = CheckRollup::Failing;
+        fails(
+            gate_of(&failing, &[], task, &am(Mode::Shadow, &failing)),
+            "CI is failing",
+        );
+        // A human's review satisfies auto-complete but is not the configured reviewer's
+        // clean round.
+        let mut human = pr(7, "feat/a", "main");
+        human.reviews.items = vec![review(person("rev", false), &head(7), Some(0), AT)];
+        fails(
+            gate_of(&human, &[], task, &am(Mode::Shadow, &human)),
+            "no clean Codex review",
+        );
+        // A Codex round with findings is not clean.
+        let mut findings = pr(7, "feat/a", "main");
+        findings.reviews.items = vec![review(codex(), &head(7), Some(2), AT)];
+        fails(
+            gate_of(&findings, &[], task, &am(Mode::Shadow, &findings)),
+            "no clean Codex review",
+        );
+    }
+
+    #[test]
+    fn gate_five_main() {
+        let task = Some(link(TaskStatus::Delivering));
+        let s = pr(7, "feat/a", "main");
+        let hold = mark(
+            &s,
+            crate::delivery::engine::decide::main_red::MARK_RULE,
+            crate::delivery::engine::decide::main_red::mark_detail(
+                "main",
+                "m1",
+                &["ci".into()],
+                AT,
+            ),
+            AT,
+        );
+        fails(gate_of(&s, &[hold], task, &am(Mode::Shadow, &s)), "held");
+        let mut red = pr(7, "feat/a", "main");
+        red.main = Some(MainView {
+            branch: "main".into(),
+            sha: "m1".into(),
+            checks: Checks {
+                rollup: CheckRollup::Failing,
+                items: vec![Check {
+                    name: "ci".into(),
+                    source: None,
+                    state: CheckState::Failing,
+                    required: true,
+                    url: None,
+                }],
+                complete: true,
+            },
+            required: vec![],
+        });
+        fails(
+            gate_of(&red, &[], task, &am(Mode::Shadow, &red)),
+            "main (`main`) is red",
+        );
+    }
+
+    #[test]
+    fn gate_six_risk() {
+        let task = Some(link(TaskStatus::Delivering));
+        let mut store = pr(7, "feat/a", "main");
+        store.change.files.push(file("src/store/tasks.rs"));
+        fails(
+            gate_of(&store, &[], task, &am(Mode::Shadow, &store)),
+            "high risk: `src/store/tasks.rs` matches `src/store/**`",
+        );
+        let mut other = pr(7, "feat/a", "main");
+        other.change.files = vec![file("README.md")];
+        fails(
+            gate_of(&other, &[], task, &am(Mode::Shadow, &other)),
+            "default is high",
+        );
+        let mut cut = pr(7, "feat/a", "main");
+        cut.change.files_complete = false;
+        fails(
+            gate_of(&cut, &[], task, &am(Mode::Shadow, &cut)),
+            "incomplete",
+        );
+    }
+
+    #[test]
+    fn gate_seven_release_prs() {
+        let task = Some(link(TaskStatus::Delivering));
+        let s = pr(7, "release-plz-2026-12-09", "main");
+        fails(gate_of(&s, &[], task, &am(Mode::Shadow, &s)), "release PR");
+        let allowed = AutoMergeContext {
+            release_prs: true,
+            ..am(Mode::Shadow, &s)
+        };
+        assert!(matches!(
+            gate_of(&s, &[], task, &allowed),
+            Gate::Ready { .. }
+        ));
+    }
+
+    #[test]
+    fn gate_eight_merge_state() {
+        let task = Some(link(TaskStatus::Delivering));
+        let mut behind = pr(7, "feat/a", "main");
+        behind.change.merge_state = MergeState::Behind;
+        fails(
+            gate_of(&behind, &[], task, &am(Mode::Shadow, &behind)),
+            "behind on GitHub",
+        );
+        let mut blocked = pr(7, "feat/a", "main");
+        blocked.change.merge_state = MergeState::Blocked;
+        match gate_of(&blocked, &[], task, &am(Mode::Shadow, &blocked)) {
+            Gate::Ready { note: Some(n) } => assert!(n.contains("merge queue"), "{n}"),
+            g => panic!("{g:?}"),
+        }
+    }
+
+    /// A stack `#1` (onto main) ← `#2` ← … ← `#n`.
+    fn stack(n: i64) -> Vec<PrSnapshot> {
+        (1..=n)
+            .map(|i| {
+                let target = if i == 1 {
+                    "main".to_string()
+                } else {
+                    format!("feat/{}", i - 1)
+                };
+                pr(i, &format!("feat/{i}"), &target)
+            })
+            .collect()
+    }
+
+    /// The bottom's decision with `above` as its stack.
+    fn bottom_decision(prs: &[PrSnapshot], above: Vec<Candidate>, mode: Mode) -> Decision {
+        let a = AutoMergeContext {
+            above,
+            ..am(mode, &prs[0])
+        };
+        decide_with(&prs[0], &[], &a)
+    }
+
+    fn skip_reason(d: Decision) -> String {
+        match d {
+            Decision::Skip { reason, .. } => reason,
+            d => panic!("expected a skip, got {d:?}"),
+        }
+    }
+
+    #[test]
+    fn prefix_of_one_two_and_three() {
+        let prs = stack(3);
+        let alone = skip_reason(bottom_decision(&prs, vec![], Mode::Shadow));
+        assert!(
+            alone.starts_with("shadow: would merge #1 (up to #1)"),
+            "{alone}"
+        );
+        assert!(alone.contains("nothing is sent"), "{alone}");
+        let two = skip_reason(bottom_decision(
+            &prs[..2],
+            vec![cand(prs[1].clone())],
+            Mode::Shadow,
+        ));
+        assert!(
+            two.starts_with("shadow: would merge #1, #2 (up to #2)"),
+            "{two}"
+        );
+        let three = skip_reason(bottom_decision(
+            &prs,
+            vec![cand(prs[1].clone()), cand(prs[2].clone())],
+            Mode::On,
+        ));
+        // `on` records the same, sending nothing until merging arrives.
+        assert!(
+            three.starts_with("on: would merge #1, #2, #3 (up to #3)"),
+            "{three}"
+        );
+    }
+
+    #[test]
+    fn a_blocked_bottom_merges_nothing() {
+        let mut prs = stack(2);
+        prs[0].checks.rollup = CheckRollup::Failing;
+        let d = bottom_decision(&prs, vec![cand(prs[1].clone())], Mode::Shadow);
+        let r = skip_reason(d);
+        assert!(r.contains("CI is failing on PR #1"), "{r}");
+        assert!(!r.contains("would merge"), "{r}");
+    }
+
+    #[test]
+    fn a_child_blocked_mid_stack_ends_the_prefix() {
+        let mut prs = stack(3);
+        prs[1].change.draft = true;
+        let r = skip_reason(bottom_decision(
+            &prs,
+            vec![cand(prs[1].clone()), cand(prs[2].clone())],
+            Mode::Shadow,
+        ));
+        assert!(r.starts_with("shadow: would merge #1 (up to #1)"), "{r}");
+        assert!(r.contains("stops below PR #2: PR #2 is a draft"), "{r}");
+    }
+
+    #[test]
+    fn a_pause_mark_mid_stack_ends_the_prefix() {
+        let prs = stack(3);
+        let mut paused = cand(prs[2].clone());
+        paused.marks = vec![mark(&prs[2], PAUSE_MARK_RULE, json!({PAUSED: true}), AT)];
+        let r = skip_reason(bottom_decision(
+            &prs,
+            vec![cand(prs[1].clone()), paused],
+            Mode::Shadow,
+        ));
+        assert!(
+            r.starts_with("shadow: would merge #1, #2 (up to #2)"),
+            "{r}"
+        );
+        assert!(r.contains("auto-merge is paused on PR #3"), "{r}");
+    }
+
+    #[test]
+    fn a_high_tier_or_release_child_ends_the_prefix() {
+        let mut prs = stack(3);
+        prs[1].change.files.push(file("migrations/x.sql"));
+        let r = skip_reason(bottom_decision(
+            &prs,
+            vec![cand(prs[1].clone()), cand(prs[2].clone())],
+            Mode::Shadow,
+        ));
+        assert!(r.starts_with("shadow: would merge #1 (up to #1)"), "{r}");
+        assert!(r.contains("PR #2 is high risk"), "{r}");
+        // A release PR at the bottom.
+        let release = pr(1, "release-plz-x", "main");
+        let r = skip_reason(bottom_decision(&[release], vec![], Mode::Shadow));
+        assert!(r.contains("release PR"), "{r}");
+    }
+
+    #[test]
+    fn a_child_waits_on_the_bottom_or_is_covered() {
+        let prs = stack(3);
+        let child_ctx = |below: Vec<Candidate>| AutoMergeContext {
+            below,
+            ..am(Mode::Shadow, &prs[2])
+        };
+        // Every PR below clears: covered by the bottom's decision.
+        let d = decide_with(
+            &prs[2],
+            &[],
+            &child_ctx(vec![cand(prs[0].clone()), cand(prs[1].clone())]),
+        );
+        match d {
+            Decision::Satisfied { reason, .. } => {
+                assert!(reason.contains("covered by PR #1"), "{reason}")
+            }
+            d => panic!("{d:?}"),
+        }
+        // The bottom does not clear: ready, waiting on it with its reason.
+        let mut red = prs[0].clone();
+        red.checks.rollup = CheckRollup::Failing;
+        let r = skip_reason(decide_with(
+            &prs[2],
+            &[],
+            &child_ctx(vec![cand(red), cand(prs[1].clone())]),
+        ));
+        assert!(
+            r.starts_with("ready, waiting on #1 (CI is failing on PR #1"),
+            "{r}"
+        );
+        // The child itself does not clear: its own reason.
+        let mut draft = prs[2].clone();
+        draft.change.draft = true;
+        let r = skip_reason(decide_with(
+            &draft,
+            &[],
+            &child_ctx(vec![cand(prs[0].clone()), cand(prs[1].clone())]),
+        ));
+        assert_eq!(r, "PR #3 is a draft");
+    }
+
+    #[test]
+    fn a_stack_that_does_not_reach_the_default_branch_is_skipped() {
+        let prs = stack(2);
+        // #2 with nothing known below it.
+        let r = skip_reason(decide_with(&prs[1], &[], &am(Mode::Shadow, &prs[1])));
+        assert!(
+            r.contains("no linked PR chain below it reaches `main`"),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn off_says_so_and_a_queued_bottom_is_satisfied() {
+        let s = pr(7, "feat/a", "main");
+        assert_eq!(
+            decide_with(&s, &[], &am(Mode::Off, &s)),
+            Decision::skip(RuleId::AUTO_MERGE, "delivery.auto_merge is off")
+        );
+        let mut queued = s.clone();
+        queued.merge_queue = Some(MergeQueueView {
+            entry: Some(QueueEntry {
+                state: QueueState::AwaitingChecks,
+                position: 2,
+                enqueued_at: None,
+            }),
+            removed: None,
+        });
+        assert!(matches!(
+            decide_with(&queued, &[], &am(Mode::Shadow, &queued)),
+            Decision::Satisfied { .. }
+        ));
+    }
+}

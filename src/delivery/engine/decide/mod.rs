@@ -13,6 +13,7 @@ use crate::domain::{DeliveryStage, DeploySource, ProjectDelivery, ReleaseSource,
 use crate::store::EngineMark;
 
 pub mod auto_complete;
+pub mod auto_merge;
 pub mod ci_note;
 pub mod conflict_note;
 pub mod dequeue_note;
@@ -25,6 +26,7 @@ pub mod stack_retarget;
 pub mod stage_merged;
 
 pub use auto_complete::AutoComplete;
+pub use auto_merge::AutoMerge;
 pub use ci_note::CiNote;
 pub use conflict_note::ConflictNote;
 pub use dequeue_note::DequeueNote;
@@ -467,6 +469,9 @@ pub struct RuleContext<'a> {
     pub delivery: &'a DeliveryContext,
     /// Data an embedder hands its own rules (empty for the built-in ones).
     pub extensions: &'a Extensions,
+    /// What `auto_merge` reads: its settings, and the stack around the PR while it is not
+    /// off (`auto_merge::off()` when the engine does not fill it).
+    pub auto_merge: &'a auto_merge::AutoMergeContext,
 }
 
 /// Embedder data for rules, by name.
@@ -676,6 +681,7 @@ pub(crate) mod tests {
             parents: &[],
             delivery: default_delivery(),
             extensions: no_extensions(),
+            auto_merge: auto_merge::off(),
         }
     }
 

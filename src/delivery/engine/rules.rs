@@ -17,6 +17,7 @@ use super::compare::{
     old_reopen_side, old_side, split_lifecycle, verdict,
 };
 use super::decide::auto_complete::{parent_rank, stack_landing};
+use super::decide::auto_merge::{self, AutoMergeContext, Candidate, Mode};
 use super::decide::marks::{
     CAP_REACHED, PATCH_HASH, REQUESTED_HEAD, REVIEWED_COMMITS, REVIEWED_HEAD,
 };
@@ -40,6 +41,9 @@ use crate::store::{
     BranchSide, DecisionKind, ENGINE_LIST_MAX, EngineAction, EngineActionFilter, EngineMark,
     InFlight, PrKey, ShadowDiffFilter, ShadowDiffWrite, ShadowVerdict, Store, StoreResult,
 };
+
+/// The most stacked PRs above a bottom PR that `auto_merge` reads.
+pub const MAX_STACK_ABOVE: usize = 10;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PassReport {
@@ -514,7 +518,7 @@ impl RulePass {
             Err(e) => (self.log)(format!("engine: rule pass: settled tasks: {e}")),
         }
         for f in &in_flight {
-            match self.one(f, &mut report, act).await {
+            match self.one(f, &in_flight, &mut report, act).await {
                 Ok(()) => {}
                 Err(e) => (self.log)(format!(
                     "engine: rule pass {}#{}: {e}",
@@ -529,7 +533,124 @@ impl RulePass {
         report
     }
 
-    async fn one(&self, f: &InFlight, report: &mut PassReport, act: bool) -> StoreResult<()> {
+    /// One PR of the stack around the PR being decided, read for `auto_merge`'s gates: its
+    /// snapshot, its marks and, when an in-flight task of `project` links it, that task.
+    async fn candidate(
+        &self,
+        snapshot: PrSnapshot,
+        all: &[InFlight],
+        project: crate::domain::ProjectId,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<Candidate> {
+        let key = snapshot.key();
+        let row = all.iter().find(|g| {
+            g.pr.number == Some(snapshot.change.number)
+                && g.pr.repo.eq_ignore_ascii_case(&snapshot.repo.path)
+                && g.task.project_id == project
+        });
+        let mut marks = self.store.engine_marks(&key).await?;
+        let task = match row {
+            Some(g) => {
+                marks.extend(virtual_marks(&key, &g.pr, now));
+                let live_children = self
+                    .store
+                    .children_of(&[g.task.id])
+                    .await?
+                    .iter()
+                    .filter(|c| crate::store::LIVE_STATUSES.contains(&c.status))
+                    .count();
+                Some(TaskLink {
+                    task_id: g.task.id.as_uuid(),
+                    status: g.task.status,
+                    stage: g.task.delivery_stage,
+                    completed_at: None,
+                    live_children,
+                })
+            }
+            None => None,
+        };
+        Ok(Candidate {
+            snapshot,
+            marks,
+            task,
+            row_head: row.and_then(|g| g.pr.head_sha.clone()),
+        })
+    }
+
+    /// `auto_merge`'s context for `f`. Read only while `delivery.auto_merge` is not off, so
+    /// a project without auto-merge costs no extra reads. The stack comes from the base chain
+    /// (`parents`, and the open in-flight PRs whose base is the next head branch up); when
+    /// registered forge stacks arrive (`PrSnapshot.stack`), they replace this walk here.
+    async fn auto_merge_context(
+        &self,
+        f: &InFlight,
+        all: &[InFlight],
+        snap: &PrSnapshot,
+        parents: &[PrSnapshot],
+        settings: &crate::settings::Effective,
+        now: time::OffsetDateTime,
+    ) -> StoreResult<AutoMergeContext> {
+        let project = f.task.project_id;
+        let mut below = Vec::new();
+        for p in parents
+            .iter()
+            .take_while(|p| p.change.state == CrState::Open)
+        {
+            below.push(self.candidate(p.clone(), all, project, now).await?);
+        }
+        below.reverse();
+        let mut above = Vec::new();
+        let default = snap
+            .change
+            .default_branch
+            .as_deref()
+            .or(snap.main.as_ref().map(|m| m.branch.as_str()));
+        // Only the bottom PR (it targets the default branch) walks up its stack.
+        if below.is_empty() && default == Some(snap.change.target_branch.as_str()) {
+            let mut head = snap.change.source_branch.clone();
+            let mut seen: HashSet<i64> = HashSet::from([snap.change.number]);
+            while above.len() < MAX_STACK_ABOVE {
+                let mut kids: Vec<&InFlight> = all
+                    .iter()
+                    .filter(|g| {
+                        g.pr.repo.eq_ignore_ascii_case(&f.pr.repo)
+                            && g.pr.state == crate::domain::PrState::Open
+                            && g.pr.base_ref.as_deref() == Some(head.as_str())
+                    })
+                    .collect();
+                kids.sort_by_key(|g| g.pr.number);
+                kids.dedup_by_key(|g| g.pr.number);
+                // One child per level: a fork ends the prefix walk.
+                let [kid] = kids.as_slice() else { break };
+                let Some(n) = kid.pr.number else { break };
+                if !seen.insert(n) {
+                    break;
+                }
+                let Some(child) = self.snapshot_of(&snap.key(), n).await? else {
+                    break;
+                };
+                head = child.change.source_branch.clone();
+                above.push(self.candidate(child, all, project, now).await?);
+            }
+        }
+        Ok(AutoMergeContext {
+            mode: Mode::from_word(settings.auto_merge()),
+            tiers: settings.auto_merge_tiers(),
+            release_prs: settings.auto_merge_release_prs(),
+            paused: settings.auto_merge_paused(),
+            row_head: f.pr.head_sha.clone(),
+            below,
+            above,
+        })
+    }
+
+    async fn one(
+        &self,
+        f: &InFlight,
+        all: &[InFlight],
+        report: &mut PassReport,
+        act: bool,
+    ) -> StoreResult<()> {
         let (Some(number), Some(repo)) = (f.pr.number, RepoRef::parse(&f.pr.repo)) else {
             return Ok(());
         };
@@ -615,6 +736,15 @@ impl RulePass {
             .filter(|c| crate::store::LIVE_STATUSES.contains(&c.status))
             .count();
         let task_id: Uuid = f.task.id.as_uuid();
+        let mode = Mode::from_word(settings.auto_merge());
+        let auto_merge_ctx = if mode == Mode::Off {
+            None
+        } else {
+            Some(
+                self.auto_merge_context(f, all, &snap, &parents, &settings, now)
+                    .await?,
+            )
+        };
         let ctx = RuleContext {
             task: Some(TaskLink {
                 task_id,
@@ -633,6 +763,7 @@ impl RulePass {
             parents: &parents,
             delivery: &delivery,
             extensions: &self.extensions,
+            auto_merge: auto_merge_ctx.as_ref().unwrap_or(auto_merge::off()),
         };
         let decisions = decide(&self.registry, &snap, &marks, &ctx, now);
         let head = snap.change.head_sha.as_str();

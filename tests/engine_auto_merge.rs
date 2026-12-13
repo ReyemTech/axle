@@ -1,0 +1,308 @@
+//! `auto_merge` through the rule pass, in shadow: two delivering tasks whose PRs stack
+//! (#9 onto `main`, #10 onto #9's branch). The bottom records the prefix it would merge,
+//! the child is covered by it or waits on it, and nothing is sent.
+
+#[macro_use]
+mod common;
+
+use std::sync::Arc;
+
+use axle::clock::TestClock;
+use axle::delivery::engine::log::LogSink;
+use axle::delivery::engine::model::{Access, ChangedFile, Person, PrSnapshot, Review, Verdict};
+use axle::delivery::engine::review::Codex;
+use axle::delivery::engine::rules::RulePass;
+use axle::domain::{DeliveryStage, ProjectId, SessionId, TaskId};
+use axle::service::delivery::DeliveryService;
+use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
+use axle::settings::SettingScope;
+use axle::store::{ActionOutcome, EngineAction, EngineActionFilter, SnapshotWrite, Store};
+use serde_json::json;
+use time::Duration;
+use time::OffsetDateTime;
+use time::macros::datetime;
+
+const T0: OffsetDateTime = datetime!(2026-12-09 9:00 UTC);
+
+/// Project `acme/web` with two delivering tasks: PR #9 (`feat-a` onto `main`, head
+/// `aaaaaaaa1`) and PR #10 (`feat-b` onto `feat-a`, head `bbbbbbbb2`). Returns the project.
+async fn two_stacked(
+    store: &Arc<dyn Store>,
+    raw: &common::RawDb,
+    clock: &Arc<TestClock>,
+) -> (ProjectId, TaskId, TaskId) {
+    let tasks = TaskService::new(
+        store.clone(),
+        clock.clone(),
+        Duration::minutes(15),
+        Duration::hours(2),
+        Duration::seconds(90),
+    );
+    let delivery = DeliveryService::new(store.clone(), clock.clone());
+    let owner = IdentityService::resolve(
+        &**store,
+        &**clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: SessionId::new(),
+            token: common::token(&**store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let p = owner.project.clone().unwrap();
+    delivery
+        .set_stages(&p, vec![DeliveryStage::InPr, DeliveryStage::Merged])
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for n in [9, 10] {
+        let t = tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: p.id,
+                    title: format!("t{n}"),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        tasks.claim(&owner, t.id).await.unwrap();
+        delivery
+            .link_pr(
+                Caller::Human,
+                t.id,
+                &format!("https://github.com/acme/web/pull/{n}"),
+            )
+            .await
+            .unwrap();
+        tasks
+            .complete(&owner, t.id, Completion::default())
+            .await
+            .unwrap();
+        ids.push(t.id);
+    }
+    raw.execute(
+        "UPDATE task_prs SET head_ref = 'feat-a', base_ref = 'main', head_sha = 'aaaaaaaa1' \
+         WHERE number = 9",
+    )
+    .await;
+    raw.execute(
+        "UPDATE task_prs SET head_ref = 'feat-b', base_ref = 'feat-a', head_sha = 'bbbbbbbb2' \
+         WHERE number = 10",
+    )
+    .await;
+    (p.id, ids[0], ids[1])
+}
+
+/// Open PR `number` from `source` onto `target` at `head`: CI passing, one low-risk file,
+/// a clean Codex review on the head.
+fn snapshot(number: i64, source: &str, target: &str, head: &str) -> PrSnapshot {
+    let mut s: PrSnapshot = serde_json::from_value(json!({
+        "repo": {"forge": "github", "host": "github.com", "path": "acme/web"},
+        "change": {
+            "number": number, "state": "open", "draft": false, "title": "t",
+            "author": {"login": "octo", "bot": false},
+            "source_branch": source, "target_branch": target, "default_branch": "main",
+            "head_sha": head, "base_sha": "base", "mergeable": true,
+            "merge_state": "clean", "commits": [], "commits_complete": true, "files": [],
+            "files_complete": true, "patch_hash": null, "merge_commit_sha": null,
+            "merged_at": null, "merge_method": null
+        },
+        "checks": {"rollup": "passing", "complete": true, "items": []},
+        "reviews": {"items": [], "complete": true},
+        "threads": {"items": [], "complete": true},
+        "conversation": {"comments": [], "complete": true},
+        "taken_at": "2026-12-09T09:00:00Z",
+        "observed_with": "env:AXL_GITHUB_TOKEN"
+    }))
+    .unwrap();
+    s.change.files = vec![ChangedFile {
+        path: "docs/guide.md".into(),
+        additions: 1,
+        deletions: 0,
+        change: "modified".into(),
+        previous_path: None,
+    }];
+    s.reviews.items.push(Review {
+        reviewer: Person {
+            login: "chatgpt-codex-connector[bot]".into(),
+            bot: true,
+        },
+        access: Access::None,
+        verdict: Verdict::Commented,
+        head_sha: Some(head.into()),
+        submitted_at: Some(T0),
+        comments: Some(0),
+    });
+    s
+}
+
+async fn store_snapshot(store: &Arc<dyn Store>, s: &PrSnapshot) {
+    let k = s.key();
+    let json = s.to_json();
+    store
+        .upsert_pr_snapshot(&SnapshotWrite {
+            key: &k,
+            head_sha: &s.change.head_sha,
+            base_sha: &s.change.base_sha,
+            state: s.change.state.as_str(),
+            draft: s.change.draft,
+            ci: s.checks.rollup.as_str(),
+            merge_state: s.change.merge_state.as_str(),
+            patch_hash: None,
+            snapshot: &json,
+            credential: &s.observed_with,
+            taken_at: s.taken_at,
+        })
+        .await
+        .unwrap();
+}
+
+fn pass(store: &Arc<dyn Store>, clock: &Arc<TestClock>) -> RulePass {
+    let log: LogSink = Arc::new(|_| {});
+    RulePass::new(
+        store.clone(),
+        clock.clone(),
+        "github.com".into(),
+        None,
+        Arc::new(Codex),
+        log,
+    )
+}
+
+async fn set(
+    store: &Arc<dyn Store>,
+    now: OffsetDateTime,
+    scope: SettingScope,
+    key: &str,
+    v: serde_json::Value,
+) {
+    axle::service::settings::set(&**store, now, scope, key, &v)
+        .await
+        .unwrap();
+}
+
+/// Auto-merge in shadow for the project, with docs low risk.
+async fn shadow_on(store: &Arc<dyn Store>, now: OffsetDateTime, project: ProjectId) {
+    let scope = SettingScope::Project(project);
+    set(store, now, scope, "delivery.auto_merge", json!("shadow")).await;
+    set(
+        store,
+        now,
+        scope,
+        "delivery.auto_merge_tiers",
+        json!({"high": ["src/store/**"], "low": ["docs/**"], "default": "high"}),
+    )
+    .await;
+}
+
+/// The newest `auto_merge` row for PR `number`.
+async fn newest(store: &Arc<dyn Store>, number: i64) -> EngineAction {
+    let rows = store
+        .list_engine_actions(&EngineActionFilter {
+            rule: Some("auto_merge".into()),
+            number: Some(number),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    rows.into_iter()
+        .max_by_key(|r| r.last_seen_at)
+        .expect("an auto_merge row")
+}
+
+async fn stacked_prs(store: &Arc<dyn Store>, bottom_ci: &str) {
+    let mut bottom = snapshot(9, "feat-a", "main", "aaaaaaaa1");
+    bottom.checks.rollup = serde_json::from_value(json!(bottom_ci)).unwrap();
+    store_snapshot(store, &bottom).await;
+    store_snapshot(store, &snapshot(10, "feat-b", "feat-a", "bbbbbbbb2")).await;
+}
+
+store_matrix_raw!(
+    off_by_default_records_why,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        two_stacked(&store, &raw, &clock).await;
+        stacked_prs(&store, "passing").await;
+        pass(&store, &clock).run().await;
+        for n in [9, 10] {
+            let row = newest(&store, n).await;
+            assert_eq!(row.reason, "delivery.auto_merge is off", "#{n}");
+            assert_eq!(row.action_kind, None);
+        }
+    }
+);
+
+store_matrix_raw!(
+    the_bottom_records_the_cleared_prefix_and_sends_nothing,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (project, _, _) = two_stacked(&store, &raw, &clock).await;
+        shadow_on(&store, T0, project).await;
+        stacked_prs(&store, "passing").await;
+        pass(&store, &clock).run().await;
+        let bottom = newest(&store, 9).await;
+        assert!(
+            bottom
+                .reason
+                .starts_with("shadow: would merge #9, #10 (up to #10)"),
+            "{}",
+            bottom.reason
+        );
+        assert_eq!(bottom.action_kind, None, "nothing to send");
+        assert_eq!(bottom.outcome, ActionOutcome::Skipped);
+        let child = newest(&store, 10).await;
+        assert!(
+            child.reason.contains("covered by PR #9's decision"),
+            "{}",
+            child.reason
+        );
+        assert_eq!(child.action_kind, None);
+        // The owner-wide pause stops it everywhere.
+        clock.advance(Duration::minutes(1));
+        set(
+            &store,
+            T0 + Duration::minutes(1),
+            SettingScope::User,
+            "delivery.auto_merge_paused",
+            json!(true),
+        )
+        .await;
+        pass(&store, &clock).run().await;
+        assert!(
+            newest(&store, 9).await.reason.contains("paused everywhere"),
+            "the pause wins"
+        );
+    }
+);
+
+store_matrix_raw!(
+    a_child_waits_on_a_bottom_that_does_not_clear,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (project, _, _) = two_stacked(&store, &raw, &clock).await;
+        shadow_on(&store, T0, project).await;
+        stacked_prs(&store, "failing").await;
+        pass(&store, &clock).run().await;
+        let bottom = newest(&store, 9).await;
+        assert!(
+            bottom.reason.contains("CI is failing on PR #9"),
+            "{}",
+            bottom.reason
+        );
+        let child = newest(&store, 10).await;
+        assert!(
+            child
+                .reason
+                .starts_with("ready, waiting on #9 (CI is failing on PR #9"),
+            "{}",
+            child.reason
+        );
+    }
+);

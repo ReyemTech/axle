@@ -123,7 +123,7 @@ figures and the event bus live in the process.
 
 ## The rules
 
-Ten built-in rules. Each runs on every pass for every in-flight PR and records an action or
+Eleven built-in rules. Each runs on every pass for every in-flight PR and records an action or
 a skip. The details of when each acts are in
 [The delivery engine](delivery.md#the-delivery-engine).
 
@@ -139,6 +139,7 @@ a skip. The details of when each acts are in
 | `stage_merged` | the PR's work landed on the default branch ([how](#guarantees)) and no PR of the stack is open | stage move to Merged |
 | `release_stage` | a GitHub release or tag contains the merge commit | stage move to Released, with the version |
 | `deploy_stage` | a successful deployment to the required environment contains the merge commit | stage move to Deployed (another environment: a note on the task) |
+| `auto_merge` | with `delivery.auto_merge` set to `shadow` or `on`: a delivering task's PR, and the stacked PRs above it, clear every auto-merge gate | none yet: records "would merge #A, #B" as a skip; merging arrives in a later release |
 
 Main-red marks use rule `ci_note` and are scoped to the PR head. Their detail contains
 `main_red`, `branch`, `failing`, and `active`. Stopping a hold preserves that evidence and
