@@ -48,8 +48,9 @@ macro_rules! fragment {
     };
 }
 
-/// The default branch's head commit, its checks and its protection rule's required checks,
-/// read with every PR query so a snapshot's `main` is as old as the PR it describes.
+/// The default branch's head commit and branch protection rule, read with every PR query
+/// so a snapshot's `main` is as old as its PR. Rulesets live on Repository and are selected
+/// alongside this ref by `repository_rulesets!` below.
 macro_rules! main_ref {
     () => {
         concat!(
@@ -58,6 +59,18 @@ macro_rules! main_ref {
             "... on CheckRun { name status conclusion detailsUrl checkSuite { app { slug } } } ",
             "... on StatusContext { context state targetUrl } } } } } } ",
             "branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } } "
+        )
+    };
+}
+
+/// Active branch rulesets are a Repository field, not a Ref field.
+macro_rules! repository_rulesets {
+    () => {
+        concat!(
+            "rulesets(first: 100, includeParents: true, targets: [BRANCH]) { totalCount pageInfo { hasNextPage } ",
+            "nodes { enforcement conditions { refName { include exclude } } ",
+            "rules(first: 100, type: REQUIRED_STATUS_CHECKS) { totalCount pageInfo { hasNextPage } ",
+            "nodes { parameters { ... on RequiredStatusChecksParameters { requiredStatusChecks { context } } } } } } } "
         )
     };
 }
@@ -71,6 +84,7 @@ pub const OPEN_PRS_QUERY: &str = concat!(
     "repository(owner: $owner, name: $name) { defaultBranchRef { name ",
     main_ref!(),
     "} ",
+    repository_rulesets!(),
     "pullRequests(states: OPEN, first: $first, after: $after, ",
     "orderBy: {field: CREATED_AT, direction: DESC}) { ",
     "pageInfo { hasNextPage endCursor } nodes { ...Cr } } } } ",
@@ -84,6 +98,7 @@ pub const ONE_PR_QUERY: &str = concat!(
     "repository(owner: $owner, name: $name) { defaultBranchRef { name ",
     main_ref!(),
     "} ",
+    repository_rulesets!(),
     "pullRequest(number: $n) { ...Cr } } } ",
     fragment!()
 );
@@ -110,6 +125,7 @@ pub const OPEN_PRS_QUEUE_QUERY: &str = concat!(
     "repository(owner: $owner, name: $name) { defaultBranchRef { name ",
     main_ref!(),
     "} ",
+    repository_rulesets!(),
     "pullRequests(states: OPEN, first: $first, after: $after, ",
     "orderBy: {field: CREATED_AT, direction: DESC}) { ",
     "pageInfo { hasNextPage endCursor } nodes { ...Cr ...Mq } } } } ",
@@ -125,6 +141,7 @@ pub const ONE_PR_QUEUE_QUERY: &str = concat!(
     "repository(owner: $owner, name: $name) { defaultBranchRef { name ",
     main_ref!(),
     "} ",
+    repository_rulesets!(),
     "pullRequest(number: $n) { ...Cr ...Mq } } } ",
     fragment!(),
     " ",
@@ -178,6 +195,8 @@ pub(crate) struct OpenData {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OpenRepo {
     pub default_branch_ref: Option<Named>,
+    #[serde(default)]
+    pub rulesets: Option<Conn<GqlRuleset>>,
     pub pull_requests: PrPage,
 }
 
@@ -206,6 +225,8 @@ pub(crate) struct OneData {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OneRepo {
     pub default_branch_ref: Option<Named>,
+    #[serde(default)]
+    pub rulesets: Option<Conn<GqlRuleset>>,
     pub pull_request: Option<GqlPr>,
 }
 
@@ -217,6 +238,41 @@ pub(crate) struct Named {
     pub target: Option<GqlMainCommit>,
     #[serde(default, rename = "branchProtectionRule")]
     pub branch_protection_rule: Option<GqlProtection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlRuleset {
+    pub enforcement: String,
+    pub conditions: GqlRulesetConditions,
+    #[serde(default)]
+    pub rules: Option<Conn<GqlRule>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlRulesetConditions {
+    pub ref_name: Option<GqlRefNameCondition>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlRefNameCondition {
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GqlRule {
+    pub parameters: Option<GqlRuleParameters>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlRuleParameters {
+    #[serde(default)]
+    pub required_status_checks: Vec<GqlRequiredCheck>,
 }
 
 /// The default branch's head commit with its checks.

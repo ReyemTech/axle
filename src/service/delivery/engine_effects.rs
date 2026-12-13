@@ -151,13 +151,31 @@ impl DeliveryService {
         failing: &[String],
     ) -> Result<Effect, DeliveryError> {
         use crate::delivery::engine::decide::main_red;
-        let detail = main_red::mark_detail(branch, main_sha, failing);
+        let now = self.clock.now();
+        let since = self
+            .store
+            .engine_marks(key)
+            .await?
+            .into_iter()
+            .find(|mark| {
+                mark.rule == main_red::MARK_RULE
+                    && mark.head_sha.eq_ignore_ascii_case(head)
+                    && mark
+                        .detail
+                        .get(main_red::MAIN_RED)
+                        .and_then(|v| v.as_str())
+                        .is_some()
+                    && mark.detail.get(main_red::ACTIVE).and_then(|v| v.as_bool()) != Some(false)
+            })
+            .map(|mark| mark.created_at)
+            .unwrap_or(now);
+        let detail = main_red::mark_detail(branch, main_sha, failing, since);
         let mark = crate::store::EngineMarkWrite {
             key,
             head_sha: head,
             rule: main_red::MARK_RULE,
             detail: &detail,
-            now: self.clock.now(),
+            now,
         };
         let short = &main_sha[..main_sha.len().min(7)];
         if self.store.put_engine_mark(&mark).await? {
@@ -173,6 +191,53 @@ impl DeliveryService {
         } else {
             Effect::Already("the head is already held for a red main".into())
         })
+    }
+
+    /// Stop a same-head main-red hold while keeping its original evidence for the UI and
+    /// history. Repeating the write is harmless and leaves the first stop timestamp intact.
+    pub async fn engine_stop_main_red(
+        &self,
+        key: &crate::store::PrKey,
+        head: &str,
+        reason: &str,
+    ) -> Result<Effect, DeliveryError> {
+        use crate::delivery::engine::decide::main_red;
+        let Some(mark) = self.store.engine_marks(key).await?.into_iter().find(|m| {
+            m.rule == main_red::MARK_RULE
+                && m.head_sha.eq_ignore_ascii_case(head)
+                && m.detail
+                    .get(main_red::MAIN_RED)
+                    .and_then(|v| v.as_str())
+                    .is_some()
+        }) else {
+            return Ok(Effect::Already(
+                "main-red hold mark is no longer present".into(),
+            ));
+        };
+        if mark.detail.get(main_red::ACTIVE).and_then(|v| v.as_bool()) == Some(false) {
+            return Ok(Effect::Already("main-red hold is already stopped".into()));
+        }
+        let now = self.clock.now();
+        let reason = if now - mark.created_at >= main_red::MAX_HOLD {
+            main_red::HOLD_EXPIRED
+        } else {
+            reason
+        };
+        let detail = main_red::stopped_detail(mark.detail, reason, now);
+        let write = crate::store::EngineMarkWrite {
+            key,
+            head_sha: head,
+            rule: main_red::MARK_RULE,
+            detail: &detail,
+            now,
+        };
+        if self.store.update_engine_mark(&write).await? {
+            Ok(Effect::Done(format!("main-red hold stopped ({reason})")))
+        } else {
+            Ok(Effect::Already(
+                "main-red hold mark is no longer present".into(),
+            ))
+        }
     }
 
     /// The "main is fixed" note and wake for a PR whose CI failure was held while main was

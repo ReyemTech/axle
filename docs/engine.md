@@ -129,7 +129,7 @@ a skip. The details of when each acts are in
 
 | Rule | Decides | Effect |
 |---|---|---|
-| `ci_note` | CI is failing on the head | note in the task's thread and a wake, once per head; while every failing check also fails on the default branch's head, a hold instead (`hold_ci_main_red`: a mark on the head, no note, no wake), and once main is green, one `note_main_fixed` note and wake per held head |
+| `ci_note` | CI is failing on the head | note in the task's thread and a wake, once per head; while every failing check also fails on the default branch's head, a hold instead (`hold_ci_main_red`: an active mark on the head, no note, no wake), and once main is green, one `note_main_fixed` note and wake per held head; the mark is also stopped when the PR failure set no longer remains held by main |
 | `findings_note` | review threads are unresolved or someone asked for changes | note and a wake, once per set of open feedback |
 | `review_round` | another review round is due (from `review.reviewer_login`, Codex by default), or the cap is reached | `review.request_message` comment on the PR (`@codex review` by default, with Axle's attribution line and `<!-- axl:review-request -->` marker, posted as `review.request_as` says) (no write credential, or Codex left Axle's request unanswered: a note asking the owner's agent to post it, once per head); at `review.max_rounds`, the cap comment |
 | `stack_retarget` | the PR's stacked parent merged | retarget the PR's base (with `delivery.retarget_stacked` and a write credential), else a note with the command |
@@ -139,6 +139,12 @@ a skip. The details of when each acts are in
 | `stage_merged` | the PR's work landed on the default branch ([how](#guarantees)) and no PR of the stack is open | stage move to Merged |
 | `release_stage` | a GitHub release or tag contains the merge commit | stage move to Released, with the version |
 | `deploy_stage` | a successful deployment to the required environment contains the merge commit | stage move to Deployed (another environment: a note on the task) |
+
+Main-red marks use rule `ci_note` and are scoped to the PR head. Their detail contains
+`main_red`, `branch`, `failing`, and `active`. Stopping a hold preserves that evidence and
+sets `active: false`, `stopped_at` (RFC 3339), and `stop_reason` (`main_fixed` or
+`failure_diverged`; the six-hour limit uses `expired`). Older marks without `active` are
+treated as active until the engine records the expiry.
 
 Built-in rules always act. `delivery.engine_rules` only matters for an embedder's rules
 ([Extend it](#extend-it)); an entry for a built-in rule is ignored, and the Engine page says

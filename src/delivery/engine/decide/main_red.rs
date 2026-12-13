@@ -3,7 +3,8 @@
 //! failure is main's, not the PR's: instead of a CI-failing note and wake, the engine holds
 //! it (`HoldCiMainRed`, which leaves a hold mark on the PR's head). Once main's head is
 //! green again, a PR still failing on the held head gets one "main is fixed" nudge
-//! (`NoteMainFixed`) to update its branch and run CI again.
+//! (`NoteMainFixed`) to update its branch and run CI again. An unsettled hold expires after
+//! [`MAX_HOLD`] so it returns to normal CI escalation.
 //!
 //! Everything here is a pure function of the snapshot and the PR's marks. Main's state is
 //! never carried between reads: a snapshot shows main as it was when the PR was read.
@@ -19,10 +20,24 @@ use crate::store::EngineMark;
 /// The mark rule a hold is recorded under (the `ci_note` rule's own word).
 pub const MARK_RULE: &str = "ci_note";
 /// The hold mark's detail: the main head that was red, its branch, and the PR's failing
-/// checks then. `{"main_red": sha, "branch": name, "failing": [..]}`.
+/// checks then. Active details also carry `active: true`; stopped details retain the same
+/// fields plus `active: false`, `stopped_at`, and `stop_reason`.
 pub const MAIN_RED: &str = "main_red";
 pub const BRANCH: &str = "branch";
 pub const FAILING: &str = "failing";
+/// Whether the same-head hold is still active. Missing on historical marks, which remain
+/// active until their normal six-hour expiry.
+pub const ACTIVE: &str = "active";
+/// When the hold first became active and its fixed expiry, both RFC3339 strings.
+pub const SINCE: &str = "since";
+pub const EXPIRES_AT: &str = "expires_at";
+pub const STOPPED_AT: &str = "stopped_at";
+pub const STOP_REASON: &str = "stop_reason";
+pub const MAIN_FIXED: &str = "main_fixed";
+pub const FAILURE_DIVERGED: &str = "failure_diverged";
+pub const HOLD_EXPIRED: &str = "expired";
+/// Return held PR failures to normal CI escalation if main has not settled in this window.
+pub const MAX_HOLD: time::Duration = time::Duration::hours(6);
 
 /// The hold mark on `head`, if any: the main head that was red when it was held.
 pub fn held_on<'a>(marks: &'a [EngineMark], head: &str) -> Option<&'a EngineMark> {
@@ -30,6 +45,16 @@ pub fn held_on<'a>(marks: &'a [EngineMark], head: &str) -> Option<&'a EngineMark
         m.rule == MARK_RULE
             && m.head_sha.eq_ignore_ascii_case(head)
             && m.detail.get(MAIN_RED).and_then(|v| v.as_str()).is_some()
+            && m.detail.get(ACTIVE).and_then(|v| v.as_bool()) != Some(false)
+    })
+}
+
+fn stopped_on<'a>(marks: &'a [EngineMark], head: &str) -> Option<&'a EngineMark> {
+    marks.iter().find(|m| {
+        m.rule == MARK_RULE
+            && m.head_sha.eq_ignore_ascii_case(head)
+            && m.detail.get(MAIN_RED).and_then(|v| v.as_str()).is_some()
+            && m.detail.get(ACTIVE).and_then(|v| v.as_bool()) == Some(false)
     })
 }
 
@@ -95,18 +120,115 @@ fn extend_hold(
 }
 
 /// The hold mark's detail for a hold on main head `main_sha` of `branch`.
-pub fn mark_detail(branch: &str, main_sha: &str, failing: &[String]) -> serde_json::Value {
-    json!({ MAIN_RED: main_sha, BRANCH: branch, FAILING: failing })
+pub fn mark_detail(
+    branch: &str,
+    main_sha: &str,
+    failing: &[String],
+    since: time::OffsetDateTime,
+) -> serde_json::Value {
+    let format = time::format_description::well_known::Rfc3339;
+    let since_text = since.format(&format).unwrap_or_else(|_| since.to_string());
+    let expires = since + MAX_HOLD;
+    let expires_text = expires
+        .format(&format)
+        .unwrap_or_else(|_| expires.to_string());
+    json!({ MAIN_RED: main_sha, BRANCH: branch, FAILING: failing, ACTIVE: true,
+        SINCE: since_text, EXPIRES_AT: expires_text })
+}
+
+/// Detail for a stopped hold, retaining its original hold evidence for the UI and history.
+pub fn stopped_detail(
+    mut detail: serde_json::Value,
+    reason: &str,
+    at: time::OffsetDateTime,
+) -> serde_json::Value {
+    let at = at
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| at.to_string());
+    if let Some(object) = detail.as_object_mut() {
+        object.insert(ACTIVE.into(), json!(false));
+        object.insert(STOPPED_AT.into(), json!(at));
+        object.insert(STOP_REASON.into(), json!(reason));
+    }
+    detail
+}
+
+fn stop_hold(s: &PrSnapshot, held_main: &str, reason: &str) -> Decision {
+    let head = &s.change.head_sha;
+    Decision::Act(Action {
+        rule: RuleId::CI_NOTE,
+        idempotency_key: format!(
+            "ci_note:main_red:{}@{head}:main:{held_main}:stop:{reason}",
+            pr_label(s)
+        ),
+        reason: format!("stopped main-red hold on head {head}: {reason}"),
+        kind: ActionKind::StopCiMainRed {
+            stop_reason: reason.to_string(),
+        },
+    })
+}
+
+/// Time-neutral adapter used by the inline pure-decision tests.
+#[cfg(test)]
+pub fn decide(s: &PrSnapshot, marks: &[EngineMark], parent: Option<i64>) -> Option<Decision> {
+    let now = held_on(marks, &s.change.head_sha)
+        .map(|mark| mark.created_at)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    decide_at(s, marks, parent, now)
 }
 
 /// `ci_note`'s decision when main's state changes it; `None`: the plain CI note rule
 /// decides. Only for a PR whose CI is failing on its head. `parent`: the PR's open stacked
 /// parent (`open_parent`), which the "main is fixed" nudge restacks onto instead of main.
-pub fn decide(s: &PrSnapshot, marks: &[EngineMark], parent: Option<i64>) -> Option<Decision> {
+pub fn decide_at(
+    s: &PrSnapshot,
+    marks: &[EngineMark],
+    parent: Option<i64>,
+    now: time::OffsetDateTime,
+) -> Option<Decision> {
+    let head = &s.change.head_sha;
     if s.checks.rollup != CheckRollup::Failing {
+        let m = held_on(marks, head)?;
+        if matches!(s.checks.rollup, CheckRollup::Pending | CheckRollup::None) {
+            return None;
+        }
+        return Some(stop_hold(
+            s,
+            mark_str(m, MAIN_RED).unwrap_or_default(),
+            FAILURE_DIVERGED,
+        ));
+    }
+    let held = held_on(marks, head);
+    // A hold is a short grace period for a transient main failure, not a permanent way to
+    // suppress CI escalation. Falling through lets the ordinary CI-note effect stop the
+    // expired mark and post its note in the same pass.
+    if held.is_some_and(|mark| now - mark.created_at >= MAX_HOLD) {
         return None;
     }
-    let head = &s.change.head_sha;
+    // A stopped same-head hold never re-enters the initial-hold path. Main-fixed already
+    // sent its one nudge; other stop reasons fall through to the ordinary CI note.
+    if held.is_none()
+        && let Some(mark) = stopped_on(marks, head)
+    {
+        if mark_str(mark, STOP_REASON) == Some(MAIN_FIXED) {
+            let held_names = held_names(mark);
+            let new_pr_failure = s.checks.items.iter().any(|check| {
+                check.state == CheckState::Failing
+                    && !held_names.contains(&check.name.as_str())
+                    && s.main
+                        .as_ref()
+                        .is_some_and(|main| main.settled_ok(&check.name))
+            });
+            if new_pr_failure {
+                return None;
+            }
+            return Some(Decision::satisfied(
+                RuleId::CI_NOTE,
+                "held CI failure was already reported as fixed on main",
+            ));
+        }
+        return None;
+    }
     let main = s.main.as_ref()?;
     let failing: Vec<String> = s
         .checks
@@ -125,7 +247,6 @@ pub fn decide(s: &PrSnapshot, marks: &[EngineMark], parent: Option<i64>) -> Opti
     // shown and carried in the nudge as the first `MAX_FAILING_NAMES`, like the CI note.
     let all_failing = failing.clone();
     let failing: Vec<String> = failing.into_iter().take(MAX_FAILING_NAMES).collect();
-    let held = held_on(marks, head);
     if main.is_red() && all_main {
         let names = failing.join(", ");
         if let Some(m) = held {
@@ -316,7 +437,12 @@ mod tests {
             key: s.key(),
             head_sha: head.into(),
             rule: MARK_RULE.into(),
-            detail: mark_detail("main", main_sha, &["test".into()]),
+            detail: mark_detail(
+                "main",
+                main_sha,
+                &["test".into()],
+                datetime!(2026-12-09 11:00 UTC),
+            ),
             created_at: datetime!(2026-12-09 11:00 UTC),
         }
     }
@@ -406,7 +532,7 @@ mod tests {
         // Main is not fixed while a held check past the first few has not reported there.
         let s = pr(&names, None);
         let mark = EngineMark {
-            detail: mark_detail("main", "mmmmmmmm1", failing),
+            detail: mark_detail("main", "mmmmmmmm1", failing, NOW),
             ..hold_mark(&s, HEAD, "mmmmmmmm1")
         };
         let partial = main_at(
@@ -452,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_short_main_check_list_is_not_green_unless_its_rollup_passes() {
+    fn incomplete_main_check_or_ruleset_evidence_is_not_green_even_if_rollup_passes() {
         let s = pr(&["test"], None);
         let marks = [hold_mark(&s, HEAD, "mmmmmmmm1")];
         let mut cut = main_at(
@@ -465,7 +591,7 @@ mod tests {
         let d = decide(&pr(&["test"], Some(cut.clone())), &marks).unwrap();
         assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
         cut.checks.rollup = CheckRollup::Passing;
-        assert!(cut.is_green());
+        assert!(!cut.is_green());
     }
 
     #[test]
@@ -617,7 +743,7 @@ mod tests {
         );
         // Once grown, the same reads add nothing.
         let grown = [EngineMark {
-            detail: mark_detail("main", "mmmmmmmm1", &["test".into(), "lint".into()]),
+            detail: mark_detail("main", "mmmmmmmm1", &["test".into(), "lint".into()], NOW),
             ..hold_mark(&s, HEAD, "mmmmmmmm1")
         }];
         assert!(matches!(

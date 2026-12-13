@@ -359,23 +359,22 @@ pub struct PrSnapshot {
 pub struct MainView {
     pub branch: String,
     pub sha: String,
-    /// `required` comes from the default branch's protection rule.
+    /// `required` comes from the default branch's protection rule and active rulesets.
     pub checks: Checks,
-    /// Every check name the default branch's protection rule requires, whether or not it
-    /// has reported on this head yet (`checks` only holds the ones that did).
+    /// Every check name the default branch's protection rule and active rulesets require,
+    /// whether or not it has reported on this head yet (`checks` only holds the ones that did).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required: Vec<String>,
 }
 
 impl MainView {
-    /// The checks that count: the required ones when the protection rule names any that
-    /// ran, else every check.
+    /// The required checks when the protection rule or rulesets name any, else every check.
     fn counted(&self) -> impl Iterator<Item = &Check> {
-        let any_required = self.checks.items.iter().any(|c| c.required);
+        let required = &self.required;
         self.checks
             .items
             .iter()
-            .filter(move |c| !any_required || c.required)
+            .filter(move |c| required.is_empty() || required.iter().any(|name| name == &c.name))
     }
 
     /// The names of the counted checks failing on main's head: main is red while any is.
@@ -387,16 +386,17 @@ impl MainView {
     }
 
     pub fn is_red(&self) -> bool {
-        !self.failing().is_empty()
+        self.checks.complete && !self.failing().is_empty()
     }
 
     /// Main's head is green on positive evidence: its combined status settled to success,
     /// or the protection rule requires checks and every one of them reported on this head,
     /// read in full, and finished without failing. A head whose CI has not reported (no
     /// rollup, no checks), or whose required checks have not all reported or still run, is
-    /// not green.
+    /// not green. Incomplete check or ruleset evidence cannot establish a green state even
+    /// when the reported rollup passes.
     pub fn is_green(&self) -> bool {
-        if self.checks.rollup == CheckRollup::Passing {
+        if self.checks.complete && self.checks.rollup == CheckRollup::Passing {
             return true;
         }
         self.checks.complete && !self.required.is_empty() && self.required_settled_ok()

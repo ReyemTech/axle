@@ -129,6 +129,9 @@ pub enum ActionKind {
         main_sha: String,
         failing: Vec<String>,
     },
+    /// Stop the same-head main-red hold because the PR now has a failure main has passed.
+    /// The regular CI-failing rule can notify on the next reconcile.
+    StopCiMainRed { stop_reason: String },
     /// A note in the task's thread and a wake: a held CI failure's `branch` is green again
     /// at `main_sha`; update the branch and run CI again. `parent`: an open stacked parent
     /// whose branch is the PR's `base`, so the PR restacks onto it instead of onto `branch`.
@@ -164,6 +167,7 @@ pub const BUILTIN_KINDS: &[&str] = &[
     "advance_deployed",
     "note_dequeued",
     "hold_ci_main_red",
+    "stop_ci_main_red",
     "note_main_fixed",
 ];
 
@@ -193,6 +197,7 @@ impl ActionKind {
             Self::AdvanceDeployed { .. } => "advance_deployed",
             Self::NoteDequeued { .. } => "note_dequeued",
             Self::HoldCiMainRed { .. } => "hold_ci_main_red",
+            Self::StopCiMainRed { .. } => "stop_ci_main_red",
             Self::NoteMainFixed { .. } => "note_main_fixed",
         }
     }
@@ -223,6 +228,7 @@ impl ActionKind {
                 | Self::NoteConflict { .. }
                 | Self::NoteDequeued { .. }
                 | Self::HoldCiMainRed { .. }
+                | Self::StopCiMainRed { .. }
                 | Self::NoteMainFixed { .. }
         )
     }
@@ -272,6 +278,7 @@ impl ActionKind {
                 main_sha,
                 failing,
             } => json!({ "branch": branch, "main_sha": main_sha, "failing": failing }),
+            Self::StopCiMainRed { stop_reason } => json!({ "stop_reason": stop_reason }),
             Self::NoteMainFixed {
                 branch,
                 main_sha,
@@ -836,6 +843,9 @@ pub(crate) mod tests {
             ActionKind::NoteConflict {
                 base: "main".into(),
                 parent: None,
+            },
+            ActionKind::StopCiMainRed {
+                stop_reason: "failure_diverged".into(),
             },
         ];
         // What acts on a merged PR by design: the merge completes the task and moves stages.
