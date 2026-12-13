@@ -78,7 +78,14 @@ pub const MARK_ASKED_AT: &str = "asked_at";
 /// Set (true) once the engine closed the ordering task (order in place, or the set broke): a
 /// sibling set that forms again later is a new arrangement and is asked again. A task the
 /// coordinator or the human closed by hand leaves no `closed`, so it is not asked again.
+/// Written only after the close succeeded.
 pub const MARK_CLOSED: &str = "closed";
+/// Set (true) just before the engine closes the ordering task: a retry that finds the task
+/// closed already (the flag write after the close was lost) then writes `closed`.
+pub const MARK_CLOSING: &str = "closing";
+/// The start of the note that refuses a changed bottom while the earlier order is partly
+/// carried out; the rule reads it back, so it is posted once per answer.
+pub const LOCKED_NOTE: &str = "The stack order is already being carried out";
 /// The quick replies a question carries at most (the UI's limit); any sibling can still be
 /// named in a post.
 pub const MAX_OPTIONS: usize = 4;

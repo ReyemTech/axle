@@ -5,7 +5,7 @@
 //! Every effect is safe to run again: the ask looks for the ordering mark (and, for a lost
 //! attempt, the subtask by its title) before creating anything, the escalation records
 //! `escalated_at` on the mark, notes are checked against the thread since a lost attempt,
-//! and closing a closed task writes nothing.
+//! and closing a closed task writes nothing but a `closed` flag a lost attempt left out.
 
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -13,8 +13,8 @@ use uuid::Uuid;
 use super::engine_effects::Effect;
 use super::{DeliveryError, DeliveryService};
 use crate::delivery::engine::decide::stack_order::{
-    MARK_ASKED_AT, MARK_CLOSED, MARK_COORDINATOR, MARK_ESCALATED_AT, MARK_HEAD, MARK_TASK,
-    mark_rule, options, title,
+    LOCKED_NOTE, MARK_ASKED_AT, MARK_CLOSED, MARK_CLOSING, MARK_COORDINATOR, MARK_ESCALATED_AT,
+    MARK_HEAD, MARK_TASK, MEMBER_HEAD, mark_rule, options, title,
 };
 use crate::delivery::github::client::GithubClient;
 use crate::delivery::links::RepoRef;
@@ -429,6 +429,42 @@ impl DeliveryService {
         )))
     }
 
+    /// Sets `name` (true) on the set's ordering mark while it names `order_task`; with
+    /// `if_closing`, only on a mark an engine close began (`closing`) and did not finish.
+    async fn order_flag(
+        &self,
+        key: &PrKey,
+        parent: i64,
+        prs: &[i64],
+        order_task: Uuid,
+        name: &str,
+        if_closing: bool,
+    ) -> Result<(), DeliveryError> {
+        let (parent_key, rule, mark) = self.order_mark(key, parent, prs).await?;
+        let Some(m) = mark else {
+            return Ok(());
+        };
+        let d = &m.detail;
+        if d[MARK_TASK].as_str() != Some(order_task.to_string().as_str())
+            || d[name].as_bool() == Some(true)
+            || (if_closing && d[MARK_CLOSING].as_bool() != Some(true))
+        {
+            return Ok(());
+        }
+        let mut detail = d.clone();
+        detail[name] = serde_json::Value::Bool(true);
+        self.store
+            .update_engine_mark(&EngineMarkWrite {
+                key: &parent_key,
+                head_sha: MARK_HEAD,
+                rule: &rule,
+                detail: &detail,
+                now: self.clock.now(),
+            })
+            .await?;
+        Ok(())
+    }
+
     /// Closes the ordering task: done (the order is in place) or cancelled (the set broke).
     pub async fn engine_stack_order_close(
         &self,
@@ -446,6 +482,10 @@ impl DeliveryService {
         match self.store.get_task(id).await? {
             None => return Ok(Effect::Already(format!("task {order_task} is gone"))),
             Some(t) if matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled) => {
+                // An earlier attempt closed it and lost the `closed` write: finish that. A
+                // task closed by hand (no `closing`) stays unflagged, so it is not asked again.
+                self.order_flag(key, parent, prs, order_task, MARK_CLOSED, true)
+                    .await?;
                 return Ok(Effect::Already(format!(
                     "task {order_task} is {} already",
                     t.status.as_str()
@@ -453,24 +493,10 @@ impl DeliveryService {
             }
             Some(_) => {}
         }
-        // Closed by the engine: a set that forms again later is asked anew. Written first, so
-        // a close that fails after it still leaves the round re-askable once the task closes.
-        let (parent_key, rule, mark) = self.order_mark(key, parent, prs).await?;
-        if let Some(m) = mark
-            && m.detail[MARK_TASK].as_str() == Some(order_task.to_string().as_str())
-        {
-            let mut detail = m.detail.clone();
-            detail[MARK_CLOSED] = serde_json::Value::Bool(true);
-            self.store
-                .update_engine_mark(&EngineMarkWrite {
-                    key: &parent_key,
-                    head_sha: MARK_HEAD,
-                    rule: &rule,
-                    detail: &detail,
-                    now: self.clock.now(),
-                })
-                .await?;
-        }
+        // `closing` before the close, `closed` (a set that forms again later is asked anew)
+        // only once it succeeded: a failed close leaves the round open, and is retried.
+        self.order_flag(key, parent, prs, order_task, MARK_CLOSING, false)
+            .await?;
         let closed = if done {
             tasks
                 .mark_done_by_human(
@@ -482,12 +508,16 @@ impl DeliveryService {
         } else {
             tasks.cancel(Caller::Human, id).await
         };
-        Ok(match closed {
-            Ok(_) => Effect::Done(format!(
-                "{} the ordering task {order_task}",
-                if done { "completed" } else { "cancelled" }
-            )),
-            Err(e) => Effect::Moved(format!("the ordering task {order_task}: {e}")),
-        })
+        if let Err(e) = closed {
+            return Ok(Effect::Moved(format!(
+                "the ordering task {order_task}: {e}"
+            )));
+        }
+        self.order_flag(key, parent, prs, order_task, MARK_CLOSED, false)
+            .await?;
+        Ok(Effect::Done(format!(
+            "{} the ordering task {order_task}",
+            if done { "completed" } else { "cancelled" }
+        )))
     }
 }
