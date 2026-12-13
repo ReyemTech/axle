@@ -529,7 +529,7 @@ fn bottom(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
         .map(|(p, n)| (*n, p.change.head_sha.clone()))
         .collect();
     let evidence: Vec<String> = run.iter().map(|(p, _)| evidence(p, ctx)).collect();
-    if prefix.len() > 1 && registered_run(s, &prefix) {
+    if prefix.len() > 1 && registered_run(s, &prefix, ctx) {
         let key = format!(
             "auto_merge:{}:up_to:{top}:{}",
             pr_label(s),
@@ -571,9 +571,13 @@ fn bottom(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
 }
 
 /// Whether the cleared run `prefix` (bottom first, `s` the bottom) is consecutive in one
-/// open GitHub-registered stack, as `s`'s snapshot read it: one request on its top PR then
-/// merges exactly the run.
-fn registered_run(s: &PrSnapshot, prefix: &[i64]) -> bool {
+/// open GitHub-registered stack, as `s`'s snapshot read it, and starts at that stack's
+/// bottom: one request on its top PR then merges exactly the run. GitHub merges every PR
+/// below the top, so a run higher up the stack counts only when each member below it is
+/// known merged (`ctx.stack_members` shows it merged; a merge cannot be undone, so an older
+/// snapshot that shows it is still right). Any other member below, open or unread, would be
+/// merged unchecked.
+fn registered_run(s: &PrSnapshot, prefix: &[i64], ctx: &RuleContext) -> bool {
     let Some(m) = s
         .stack
         .as_ref()
@@ -582,10 +586,15 @@ fn registered_run(s: &PrSnapshot, prefix: &[i64]) -> bool {
     else {
         return false;
     };
-    m.members
-        .iter()
-        .position(|x| *x == s.change.number)
-        .is_some_and(|at| m.members.get(at..at + prefix.len()) == Some(prefix))
+    let Some(at) = m.members.iter().position(|x| *x == s.change.number) else {
+        return false;
+    };
+    m.members.get(at..at + prefix.len()) == Some(prefix)
+        && m.members[..at].iter().all(|below| {
+            ctx.stack_members
+                .iter()
+                .any(|p| p.change.number == *below && p.change.state == CrState::Merged)
+        })
 }
 
 /// What the gates read on PR `s`, for the audit: its head, CI, the reviewer's clean round on
@@ -691,7 +700,7 @@ fn child(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
         .map(|c| c.snapshot.change.number)
         .chain([n])
         .collect();
-    if registered_run(&below[0].snapshot, &run) || ctx.auto_merge.mode != Mode::On {
+    if registered_run(&below[0].snapshot, &run, ctx) || ctx.auto_merge.mode != Mode::On {
         return Decision::satisfied(
             RuleId::AUTO_MERGE,
             format!("ready: covered by PR #{b}'s decision, which merges the stack up to here"),
@@ -1279,6 +1288,65 @@ mod tests {
             ..am(Mode::On, &prs[2])
         };
         match decide_with(&prs[2], &[], &c) {
+            Decision::Satisfied { reason, .. } => {
+                assert!(reason.contains("merges once PR #2 lands"), "{reason}")
+            }
+            d => panic!("{d:?}"),
+        }
+    }
+
+    /// A run that starts above the bottom of its registered stack: a request on its top would
+    /// also merge the members below it, so it is a stack merge only once each of them is
+    /// known merged.
+    #[test]
+    fn a_registered_run_above_an_unmerged_bottom_is_not_merged_as_a_stack() {
+        let mut prs = stack(3);
+        registered(&mut prs);
+        // #2 reads as the bottom (it targets main, nothing linked below it), but GitHub's
+        // stack still holds #1 below it.
+        prs[1].change.target_branch = "main".into();
+        let a = AutoMergeContext {
+            above: vec![cand(prs[2].clone())],
+            ..am(Mode::On, &prs[1])
+        };
+        let decide = |members: &[PrSnapshot]| {
+            let c = RuleContext {
+                auto_merge: &a,
+                stack_members: members,
+                ..ctx(TaskStatus::Delivering)
+            };
+            act(rule(&prs[1], &[], &c))
+        };
+        // #1 unread, or read open: #2 merges alone.
+        for members in [vec![], vec![prs[0].clone(), prs[2].clone()]] {
+            let d = decide(&members);
+            let ActionKind::MergePr { head: h, .. } = &d.kind else {
+                panic!("{:?}", d.kind)
+            };
+            assert_eq!(h, &head(2));
+            assert_eq!(d.reason, "merge PR #2; #3 follows as each one below lands");
+        }
+        // #1 merged: the run #2, #3 is the stack's open bottom.
+        let mut merged = prs[0].clone();
+        merged.change.state = CrState::Merged;
+        let d = decide(&[merged, prs[2].clone()]);
+        let ActionKind::MergeStack { up_to, heads, .. } = &d.kind else {
+            panic!("{:?}", d.kind)
+        };
+        assert_eq!(*up_to, 3);
+        assert_eq!(heads, &vec![(2, head(2)), (3, head(3))]);
+        // A child above that run is not covered by its bottom's decision either.
+        let c = AutoMergeContext {
+            below: vec![cand(prs[1].clone())],
+            ..am(Mode::On, &prs[2])
+        };
+        let open = [prs[0].clone(), prs[1].clone()];
+        let rc = RuleContext {
+            auto_merge: &c,
+            stack_members: &open,
+            ..ctx(TaskStatus::Delivering)
+        };
+        match rule(&prs[2], &[], &rc) {
             Decision::Satisfied { reason, .. } => {
                 assert!(reason.contains("merges once PR #2 lands"), "{reason}")
             }

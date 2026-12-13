@@ -172,7 +172,8 @@ finishing) is taken over, and the performer first checks whether the earlier att
 already landed. A stage move whose follow-up signal failed is finished on the next pass.
 
 **Retries and give-up.** A failed send is retried after 1, 2, 4, … minutes, at most an hour
-apart, and given up after 6 attempts. It stays on the Activity tab as **failed** with its
+apart, and given up after 6 attempts (an auto-merge whose failure can clear without a push
+keeps retrying, an hour apart, while `auto_merge` still decides it). It stays on the Activity tab as **failed** with its
 error class. A later decision about something new (a new head, a new release) has its own key
 and is tried afresh.
 

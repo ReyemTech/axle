@@ -85,7 +85,8 @@ fn failed(e: MergeError) -> MergeEffect {
             ));
         }
         // GitHub's readiness can change back (an `unknown` merge state, a check rerun): tried
-        // again with the executor's backoff, a few times at most.
+        // again with the executor's backoff, for as long as the rule still decides the merge
+        // (`ActionKind::retries_while_decided`).
         MergeError::GithubNotReady(_) => ("not_ready".to_string(), true),
         MergeError::NoMethod => ("no_merge_method".to_string(), false),
         MergeError::Refused(r) => match r {

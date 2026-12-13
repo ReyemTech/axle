@@ -526,6 +526,57 @@ store_matrix!(a_block_without_a_merge_queue_is_refused, |store: Arc<
 });
 
 store_matrix!(
+    a_reversible_failure_is_not_given_up_and_merges_once_it_clears,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        let mut s = snap(9, "feat-a", "main", &head);
+        s.change.merge_state = serde_json::from_value(json!("blocked")).unwrap();
+        f.store_snap(&s).await;
+        f.live(9, &head, "blocked");
+        f.stub.on(
+            "POST",
+            "/graphql",
+            vec![StubResponse::ok(
+                json!({ "data": {"repository": {"mergeQueue": null}} }),
+            )],
+        );
+        // Past the executor's attempt cap, each retry due (the backoff caps at an hour).
+        let attempts = axle::delivery::engine::execute::MAX_SEND_ATTEMPTS + 2;
+        for _ in 0..attempts {
+            f.clock.advance(time::Duration::hours(2));
+            f.store_snap(&s).await;
+            f.pass().await;
+        }
+        let row = f.newest(9).await;
+        assert_eq!(row.outcome, ActionOutcome::Failed, "{row:?}");
+        assert_eq!(row.error_class.as_deref(), Some("not_ready"));
+        assert!(!row.reason.contains("gave up"), "{}", row.reason);
+        assert!(
+            row.reason.contains(&format!("attempt {attempts} failed")),
+            "{}",
+            row.reason
+        );
+        assert!(f.puts().is_empty());
+        // GitHub reads it as ready now: the same head merges, no push needed.
+        f.live(9, &head, "clean");
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/9/merge-async",
+            vec![StubResponse::ok(
+                json!({ "status": "merged", "details": { "sha": "c".repeat(40) } }),
+            )],
+        );
+        f.clock.advance(time::Duration::hours(2));
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        f.pass().await;
+        assert_eq!(f.puts().len(), 1, "{:?}", f.newest(9).await);
+        assert_eq!(f.newest(9).await.outcome, ActionOutcome::Done);
+    }
+);
+
+store_matrix!(
     a_moved_head_is_not_merged,
     |store: Arc<dyn Store>| async move {
         let head = sha('a');

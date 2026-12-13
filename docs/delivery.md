@@ -938,8 +938,11 @@ after reading every head from GitHub again (a moved head sends nothing; the next
 on the new head), with the head pinned in the request, through GitHub's async merge route
 (which adds the PR to the merge queue when the base has one). Never as an admin. Each run of
 heads is requested once; a refusal that can clear without a push (GitHub not reading the PR
-as ready yet, a draft, a request still being processed) is tried again with the engine's
-backoff, and a retry that finds the merge done records it.
+as ready yet, a draft, a request still being processed), or a GitHub that could not be
+reached, is tried again with the engine's backoff (doubling up to an hour) for as long as the
+gates still pass, without a cap on attempts; a retry that finds the merge done records it.
+Any other refusal (forbidden, a merge method or queue GitHub refuses) is not tried again at
+those heads.
 
 **What it records.** A comment on each merged PR (tagged `<!-- axl:auto-merge -->`), a note
 in the task's thread listing the heads, CI, the review rounds relied on, the risk verdict
@@ -1118,7 +1121,8 @@ Every rule records a decision on every run, an action or a skip with its reason,
 `engine_actions` (one row per PR, head, rule, task and decision; a repeat only counts). Each action
 is claimed in a send ledger (`engine_sends`) before it is sent and marked sent, skipped or
 failed after, so a retry or a restart never sends it twice; a failure is retried after 1, 2, 4
-… minutes (at most an hour) and given up after 6 attempts, with its error class (a credential
+… minutes (at most an hour) and given up after 6 attempts (an auto-merge is not given up while
+its gates pass), with its error class (a credential
 error keeps its own name, such as `installation_suspended` or `no_write_credential`) on the
 Engine page. Writes use the repository's write credential (the GitHub App, a stored merge
 token or `AXL_GITHUB_MERGE_TOKEN`). See the decisions on the **Engine** page (`/ui/engine`)

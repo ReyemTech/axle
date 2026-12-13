@@ -366,6 +366,19 @@ impl ActionKind {
         )
     }
 
+    /// Whether a failure that may clear without a push (`retry: true`) is tried again for as
+    /// long as the rule keeps deciding it, instead of being given up after
+    /// `execute::MAX_SEND_ATTEMPTS`: an auto-merge whose PR GitHub does not read as ready yet,
+    /// or whose forge was unreachable, would otherwise never merge at that head again. The
+    /// backoff still grows, up to `execute::MAX_BACKOFF`, and a refusal (`retry: false`) is
+    /// finished for good as before.
+    pub fn retries_while_decided(&self) -> bool {
+        matches!(
+            self,
+            Self::MergePr { .. } | Self::MergeStack { .. } | Self::RecordAutoMerge { .. }
+        )
+    }
+
     /// Whether it is about an open PR: a comment on it, a retarget, or a note in the task's
     /// thread about its review, CI or conflict state. None of these is sent once the PR is
     /// merged or closed (`decide` turns such an action into a skip, and the live executor
