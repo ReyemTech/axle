@@ -1,0 +1,23 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-db 1  "axl-db " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-db \- The database: back it up
+.SH SYNOPSIS
+\fBaxl db\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+The database: back it up
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-db\-backup\fR(1)
+Write a consistent copy of the SQLite database to PATH: from DATABASE_URL when it is set, else downloaded from the current server as the owner (AXL_ADMIN_SECRET, or an approval in the browser). Never overwrites PATH

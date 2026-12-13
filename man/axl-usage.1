@@ -1,0 +1,23 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-usage 1  "axl-usage " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-usage \- Token usage maintenance (needs DATABASE_URL)
+.SH SYNOPSIS
+\fBaxl usage\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Token usage maintenance (needs DATABASE_URL)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-usage\-reprice\fR(1)
+Recompute stored costs with the current price table (built\-in, plus AXL_PRICES_FILE)

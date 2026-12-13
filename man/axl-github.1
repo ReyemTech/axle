@@ -1,0 +1,35 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-github 1  "axl-github " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-github \- Connect the server to GitHub as the owner: create a GitHub App, store a token, see which credential serves each repository
+.SH SYNOPSIS
+\fBaxl github\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Connect the server to GitHub as the owner: create a GitHub App, store a token, see which credential serves each repository
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-github\-app\fR(1)
+The GitHub App Axle reads and writes as
+.TP
+\fBaxl\-github\-status\fR(1)
+Per project repository: which credential reads and which writes, the permissions it lacks, its rate limit, webhook health and the last observe
+.TP
+\fBaxl\-github\-token\fR(1)
+Store a fine\-grained token: opens GitHub's token form pre\-filled with what Axle needs, reads the token hidden (or from stdin), and has the server check it against every project repository and store it sealed
+.TP
+\fBaxl\-github\-repos\fR(1)
+The repositories of the GitHub App's installations, as projects
+.TP
+\fBaxl\-github\-revoke\fR(1)
+Revoke a stored GitHub credential by id (see `axl github status`)

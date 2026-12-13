@@ -1,0 +1,26 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-github-app 1  "axl-github-app " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-github\-app \- The GitHub App Axle reads and writes as
+.SH SYNOPSIS
+\fBaxl github app\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+The GitHub App Axle reads and writes as
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-github\-app\-create\fR(1)
+Register a GitHub App from Axle's manifest: opens GitHub with the permissions, events and webhook URL filled in, stores the App's secrets on the server (or prints them), then opens the App's Install page
+.TP
+\fBaxl\-github\-app\-sync\fR(1)
+Bring the server's GitHub App in line with Axle's manifest: pushes webhook URL and secret drift, then opens the App's Permissions & events page and each installation's page to accept, for what GitHub's API cannot change. Exits 3 while out of sync

@@ -1,0 +1,38 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-token 1  "axl-token " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-token \- Manage agent bearer tokens (needs DATABASE_URL)
+.SH SYNOPSIS
+\fBaxl token\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Manage agent bearer tokens (needs DATABASE_URL)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-token\-create\fR(1)
+Create a token and print it (shown only this once)
+.TP
+\fBaxl\-token\-list\fR(1)
+List tokens: id, label, created, last used, revoked
+.TP
+\fBaxl\-token\-revoke\fR(1)
+Revoke a token by id
+.TP
+\fBaxl\-token\-scopes\fR(1)
+List the scopes a token is granted: id and name
+.TP
+\fBaxl\-token\-grant\fR(1)
+Grant a token a scope (by name or id), so it may act there
+.TP
+\fBaxl\-token\-ungrant\fR(1)
+Take a scope (by name or id) from a token; its last scope is refused

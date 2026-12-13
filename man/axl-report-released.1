@@ -1,0 +1,37 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-report-released 1  "axl-report-released " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-report\-released \- A version was released: `axl report released v1.4.2 \-\-task axl\-4deae8e3`
+.SH SYNOPSIS
+\fBaxl report released\fR \fIVERSION\fR [\fB\-\-sha\fR \fISHA\fR] [\fB\-\-url\fR \fIURL\fR] [\fB\-\-task\fR \fITASKS\fR] [\fB\-\-project\fR \fIPROJECT\fR] [\fB\-\-soft\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+A version was released: `axl report released v1.4.2 \-\-task axl\-4deae8e3`
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-sha\fR \fI<SHA>\fR
+A merge commit the release ships (7 to 40 hex); tasks merged as it move
+.TP
+\fB\-\-url\fR \fI<URL>\fR
+The release page (https)
+.TP
+\fB\-\-task\fR \fI<TASKS>\fR
+A task the release ships (task id or axl\- short id); repeat for more
+.TP
+\fB\-\-project\fR \fI<PROJECT>\fR
+The project key (default: AXL_PROJECT, .axl, or the git origin)
+.TP
+\fB\-\-soft\fR
+Exit 0 on any Axle error, with one stderr line (for scripts)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIVERSION\fR>
+The released version (A\-Z a\-z 0\-9 . _ + / \-, at most 128)

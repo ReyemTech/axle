@@ -1,0 +1,41 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-service 1  "axl-service " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-service \- Run the server in the background: a launchd agent (macOS) or systemd user unit (Linux)
+.SH SYNOPSIS
+\fBaxl service\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Run the server in the background: a launchd agent (macOS) or systemd user unit (Linux)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-service\-install\fR(1)
+Install the service and start it (also at login)
+.TP
+\fBaxl\-service\-uninstall\fR(1)
+Stop and remove the service; the database is kept
+.TP
+\fBaxl\-service\-start\fR(1)
+
+.TP
+\fBaxl\-service\-stop\fR(1)
+
+.TP
+\fBaxl\-service\-restart\fR(1)
+
+.TP
+\fBaxl\-service\-status\fR(1)
+
+.TP
+\fBaxl\-service\-logs\fR(1)
+Print the end of ~/.axl/logs/axl.log

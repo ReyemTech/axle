@@ -1,0 +1,26 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-report 1  "axl-report " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-report \- Tell Axle a version was released or deployed, so the tasks it ships move to Released or Deployed (signed webhook with AXL_DELIVERY_URL and AXL_DELIVERY_SECRET, else this machine\*(Aqs agent token)
+.SH SYNOPSIS
+\fBaxl report\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Tell Axle a version was released or deployed, so the tasks it ships move to Released or Deployed (signed webhook with AXL_DELIVERY_URL and AXL_DELIVERY_SECRET, else this machine\*(Aqs agent token)
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-report\-released\fR(1)
+A version was released: `axl report released v1.4.2 \-\-task axl\-4deae8e3`
+.TP
+\fBaxl\-report\-deployed\fR(1)
+A version (or merge SHA) was deployed: `axl report deployed production v1.4.2`

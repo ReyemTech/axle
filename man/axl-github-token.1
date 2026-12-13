@@ -1,0 +1,37 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-github-token 1  "axl-github-token " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-github\-token \- Store a fine\-grained token: opens GitHub\*(Aqs token form pre\-filled with what Axle needs, reads the token hidden (or from stdin), and has the server check it against every project repository and store it sealed
+.SH SYNOPSIS
+\fBaxl github token\fR [\fB\-\-merge\fR] [\fB\-\-workflows\fR] [\fB\-\-org\fR \fIORG\fR] [\fB\-\-token\-stdin\fR] [\fB\-\-print\fR] [\fB\-\-no\-browser\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Store a fine\-grained token: opens GitHub\*(Aqs token form pre\-filled with what Axle needs, reads the token hidden (or from stdin), and has the server check it against every project repository and store it sealed
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-merge\fR
+The write token (merges, review requests, retargets) instead of the read token
+.TP
+\fB\-\-workflows\fR
+With \-\-merge: also ask for Workflows: write (PRs that change workflow files)
+.TP
+\fB\-\-org\fR \fI<ORG>\fR
+The organization that owns the repositories (the form\*(Aqs resource owner)
+.TP
+\fB\-\-token\-stdin\fR
+Read the token from stdin instead of a hidden prompt (for scripts)
+.TP
+\fB\-\-print\fR
+Check the token, then print it as an env line instead of storing it
+.TP
+\fB\-\-no\-browser\fR
+Print the URLs instead of opening a browser
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

@@ -1,0 +1,37 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-login 1  "axl-login " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-login \- Connect this machine to an Axle server: with a one\-time code, or by approving in the browser
+.SH SYNOPSIS
+\fBaxl login\fR [\fIURL\fR] [\fB\-\-code\fR \fICODE\fR] [\fB\-\-no\-browser\fR] [\fB\-\-force\fR] [\fB\-\-host\fR \fINAME\fR] [\fB\-\-yes\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Connect this machine to an Axle server: with a one\-time code, or by approving in the browser
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-code\fR \fI<CODE>\fR
+One\-time code from the web UI (XXXXX\-XXXXX)
+.TP
+\fB\-\-no\-browser\fR
+Print the approval URL instead of opening a browser
+.TP
+\fB\-\-force\fR
+Switch to a different server than the one this machine is connected to
+.TP
+\fB\-\-host\fR \fI<NAME>\fR
+Name this machine (the host part of its agents\*(Aq labels) instead of asking
+.TP
+\fB\-\-yes\fR
+Ask nothing: take the suggested machine name
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+[\fIURL\fR]
+Server URL (default: AXL_SERVER_URL, then ~/.axl/config.toml, then localhost)

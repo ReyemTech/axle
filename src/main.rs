@@ -8,7 +8,7 @@ use axle::domain::TokenId;
 use axle::http::AppState;
 use axle::service::auth::AuthService;
 use axle::store::{Store, open_store};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use time::format_description::well_known::Rfc3339;
 
 #[derive(Parser)]
@@ -242,6 +242,13 @@ enum Command {
     },
     /// Run database migrations (needs DATABASE_URL)
     Migrate,
+    /// Write the man pages (`axl.1` and one per command) into a folder; the release runs it
+    #[command(hide = true)]
+    Man {
+        /// The folder to write them into (created when missing)
+        #[arg(long, value_name = "DIR")]
+        out: std::path::PathBuf,
+    },
     /// The database: back it up
     Db {
         #[command(subcommand)]
@@ -526,12 +533,12 @@ enum GithubCommand {
         #[arg(long)]
         no_browser: bool,
     },
-    /// Revoke a stored GitHub credential by id (see `axl github status`)
-    /// The repositories of the GitHub App's installations, as projects.
+    /// The repositories of the GitHub App's installations, as projects
     Repos {
         #[command(subcommand)]
         command: GithubReposCommand,
     },
+    /// Revoke a stored GitHub credential by id (see `axl github status`)
     Revoke {
         id: uuid::Uuid,
         /// Print the owner-approval URL instead of opening a browser
@@ -678,7 +685,12 @@ async fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("statusline") {
         std::process::exit(statusline());
     }
-    let cli = Cli::parse();
+    // The top-level help lists the commands in sections (`axle::cli::help`).
+    let matches = axle::cli::help::grouped(Cli::command()).get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => e.exit(),
+    };
     if let Some(name) = &cli.server
         && let Ok(home) = home_dir()
         && let Some(e) = axle::cli::server::check_selected_server(&home, name)
@@ -801,6 +813,7 @@ async fn main() -> ExitCode {
         Command::Logout { revoke } => logout(revoke).await,
         Command::Service { command } => service(command),
         Command::Migrate => migrate().await,
+        Command::Man { out } => man(&out),
         Command::Db { command } => db(command).await,
         Command::Token { command } => token(command).await,
         Command::Github { command } => github(command).await,
@@ -2147,9 +2160,71 @@ async fn scope_named(
     .into())
 }
 
+/// `axl man --out DIR`: writes the man pages and lists them.
+fn man(out: &std::path::Path) -> CliResult {
+    let cmd = axle::cli::help::grouped(Cli::command());
+    let written = axle::cli::help::write_man(&cmd, out).map_err(|e| e.to_string())?;
+    println!("wrote {} man pages to {}", written.len(), out.display());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_visible_command_sits_in_exactly_one_help_section() {
+        use axle::cli::help::{SECTIONS, visible_commands};
+        let cmd = Cli::command();
+        let listed: Vec<&str> = SECTIONS
+            .iter()
+            .flat_map(|s| s.commands.iter().copied())
+            .collect();
+        for name in visible_commands(&cmd) {
+            let n = listed.iter().filter(|c| **c == name).count();
+            assert_eq!(n, 1, "`{name}` is in {n} sections");
+        }
+        // The table names no command axl does not have.
+        for name in &listed {
+            assert!(
+                cmd.find_subcommand(name).is_some(),
+                "unknown command `{name}`"
+            );
+        }
+    }
+
+    #[test]
+    fn the_top_level_help_is_grouped() {
+        let mut cmd = axle::cli::help::grouped(Cli::command());
+        let help = cmd.render_help().to_string();
+        let at = |s: &str| {
+            help.find(s)
+                .unwrap_or_else(|| panic!("{s} missing:\n{help}"))
+        };
+        assert!(at("Usage:") < at("Get started:"));
+        assert!(at("Get started:") < at("Projects & work:"));
+        assert!(at("Projects & work:") < at("GitHub & delivery:"));
+        assert!(at("GitHub & delivery:") < at("Run a server:"));
+        assert!(at("Run a server:") < at("Agent plumbing (used by harnesses):"));
+        assert!(at("Agent plumbing (used by harnesses):") < at("Options:"));
+        // clap's own command list is gone; each command shows its own `about`.
+        assert!(!help.contains("Commands:"), "{help}");
+        let install = Cli::command()
+            .find_subcommand("install")
+            .unwrap()
+            .get_about()
+            .unwrap()
+            .to_string();
+        assert!(help.contains(install.lines().next().unwrap()), "{help}");
+        assert!(help.contains(
+            "  bridge, hook, watch, guard, statusline, codex, copilot, opencode, gemini"
+        ));
+        assert!(!help.contains("  man "), "the man command stays hidden");
+        assert!(help.contains("--server <NAME>"));
+        // Per-command help is clap's, unchanged.
+        let mut github = cmd.find_subcommand_mut("github").unwrap().clone();
+        assert!(github.render_help().to_string().contains("Commands:"));
+    }
 
     fn login_url(argv: &[&str]) -> Option<String> {
         match Cli::try_parse_from(argv).unwrap().command {

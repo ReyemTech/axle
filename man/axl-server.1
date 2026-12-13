@@ -1,0 +1,29 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-server 1  "axl-server " 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-server \- The servers this machine can talk to: list, add, switch
+.SH SYNOPSIS
+\fBaxl server\fR <\fIcommand\fR>
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+The servers this machine can talk to: list, add, switch
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-server\-list\fR(1)
+List the configured servers; `*` marks the one this command would use
+.TP
+\fBaxl\-server\-add\fR(1)
+Add a named server (connect it with `axl \-\-server <name> login`)
+.TP
+\fBaxl\-server\-use\fR(1)
+Make a server the current one, for later commands, bridges and hooks
