@@ -15,8 +15,8 @@ use super::{
     Claimant, CompleteRequest, Completed, DeliveryHook, EditRequest, InFlight, InboxFilter,
     InsertParentRequest, LinkOutcome, LinkPrRequest, LinkedTransition, MessageReceipt, MoveRequest,
     Moved, NewEnrollment, NewToken, OutboxCursor, OutboxRow, ParentInserted, PollOutcome,
-    PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectsAdded, Recipient,
-    RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert, Reservation,
+    PrSnapshot, Priced, Pricer, PriorityOutcome, PriorityRequest, ProjectActivity, ProjectsAdded,
+    Recipient, RelateRequest, Related, RepriceRow, RequestAdmission, RequestInsert, Reservation,
     ReviewMarkWrite, ReviewWrite, SignalInsert, StageMove, StageMoved, StagesApplied, Store,
     StoreResult, StoredUsage, TaskFilter, TaskInsert, TransitionRequest, Transitioned, UnblockRule,
     UsageBatch, UsageFilter, UsageGroup, UsageRow, UsageWritten, WorkspaceWrite,
@@ -332,6 +332,10 @@ impl Store for PostgresStore {
 
     async fn list_projects(&self) -> StoreResult<Vec<Project>> {
         PostgresStore::list_projects(self).await
+    }
+
+    async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>> {
+        PostgresStore::project_activity(self).await
     }
 
     async fn local_project(

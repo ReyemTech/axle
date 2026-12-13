@@ -6,8 +6,8 @@ use time::OffsetDateTime;
 
 use crate::domain::{Adoption, Project, ProjectDelivery, ProjectId, ProjectSource, TokenId};
 use crate::store::{
-    FORGE_SYNC_CHUNK, ForgeRepoSeen, ForgeRepoSync, ForgeRepoSyncOutcome, StoreError, StoreResult,
-    is_local_key,
+    FORGE_SYNC_CHUNK, ForgeRepoSeen, ForgeRepoSync, ForgeRepoSyncOutcome, ProjectActivity,
+    StoreError, StoreResult, is_local_key,
 };
 
 use super::SqliteStore;
@@ -627,6 +627,43 @@ impl SqliteStore {
         .iter()
         .map(project_from)
         .collect()
+    }
+
+    pub(super) async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>> {
+        let in_scope = self.db.scope();
+        let rows = sqlx::query(
+            "WITH activity(project_id, at) AS (
+                 SELECT project_id, MAX(created_at, updated_at) FROM tasks WHERE scope_id = ?1
+                 UNION ALL
+                 SELECT project_id, created_at FROM messages
+                   WHERE scope_id = ?1 AND project_id IS NOT NULL
+                 UNION ALL
+                 SELECT project_id, checked_at FROM task_prs
+                   WHERE scope_id = ?1 AND checked_at IS NOT NULL
+             )
+             SELECT p.id, p.display_name, p.key, MAX(a.at) AS latest_at FROM projects p
+             LEFT JOIN activity a ON a.project_id = p.id
+             WHERE p.scope_id = ?1 AND p.merged_into IS NULL
+             GROUP BY p.id, p.display_name, p.key
+             ORDER BY latest_at DESC, p.display_name, p.key",
+        )
+        .bind(in_scope)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let latest_at = row
+                    .try_get::<Option<String>, _>("latest_at")?
+                    .map(|value| ts::dec(&value))
+                    .transpose()?;
+                Ok(ProjectActivity {
+                    project_id: uuid_of(row.try_get("id")?)?,
+                    project_name: row.try_get("display_name")?,
+                    project_key: row.try_get("key")?,
+                    latest_at,
+                })
+            })
+            .collect()
     }
 
     pub(super) async fn local_project(

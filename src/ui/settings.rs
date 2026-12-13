@@ -9,7 +9,7 @@
 //! next request, publish `SettingsChanged`, and are recorded in the append-only settings
 //! log. Also `GET /ui`, which lands where `ui.default_view` says.
 
-use super::components::{Nav, ProjectPicker, Shell};
+use super::components::{Nav, Shell};
 use std::collections::HashMap;
 
 use askama::Template;
@@ -193,8 +193,6 @@ pub struct Section {
 #[template(path = "settings.html")]
 struct SettingsPage {
     shell: Shell,
-    /// Which scope the page edits: your defaults or one project.
-    scope_picker: ProjectPicker,
     /// The scope the forms write: `user` or the project id.
     scope: String,
     /// The project of a project scope, `(id, name)`.
@@ -335,13 +333,6 @@ async fn page_with(
     let q = SettingsQuery { scope: None, q };
     let (scope, project) = scope_of(state, raw.as_deref()).await?;
     let ctx = RowContext::load(state, scope).await?;
-    let current = project.as_ref().map(|p| p.id);
-    let scope_picker = ctx.all.iter().fold(
-        ProjectPicker::new("settings-scope", "scope", "Editing")
-            .with_all("Your defaults")
-            .autosubmit(),
-        |picker, p| picker.option(p.id, Some(&p.key), &p.display_name, current == Some(p.id)),
-    );
     let needle = q.q.as_deref().unwrap_or_default().trim().to_lowercase();
     let mut sections: Vec<Section> = SECTIONS
         .iter()
@@ -394,7 +385,6 @@ async fn page_with(
     html(&SettingsPage {
         shell: Shell::load(state, session, Nav::Settings).await?,
         moved_anchor: super::github_credentials::ANCHOR,
-        scope_picker,
         scope: scope.db_key(),
         project: project.map(|p| (p.id.to_string(), p.display_name)),
         scope_line,

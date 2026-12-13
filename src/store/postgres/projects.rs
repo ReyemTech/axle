@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use crate::domain::{Adoption, Project, ProjectDelivery, ProjectId, ProjectSource, TokenId};
 use crate::store::{
-    FORGE_SYNC_CHUNK, ForgeRepoSeen, ForgeRepoSync, ForgeRepoSyncOutcome, StoreError, StoreResult,
-    is_local_key,
+    FORGE_SYNC_CHUNK, ForgeRepoSeen, ForgeRepoSync, ForgeRepoSyncOutcome, ProjectActivity,
+    StoreError, StoreResult, is_local_key,
 };
 
 use super::PostgresStore;
@@ -557,6 +557,38 @@ impl PostgresStore {
         .iter()
         .map(project_from)
         .collect()
+    }
+
+    pub(super) async fn project_activity(&self) -> StoreResult<Vec<ProjectActivity>> {
+        let rows = sqlx::query(
+            "WITH activity(project_id, at) AS (
+                 SELECT project_id, GREATEST(created_at, updated_at) FROM tasks
+                   WHERE scope_id = axl_current_scope()
+                 UNION ALL
+                 SELECT project_id, created_at FROM messages
+                   WHERE scope_id = axl_current_scope() AND project_id IS NOT NULL
+                 UNION ALL
+                 SELECT project_id, checked_at FROM task_prs
+                   WHERE scope_id = axl_current_scope() AND checked_at IS NOT NULL
+             )
+             SELECT p.id, p.display_name, p.key, MAX(a.at) AS latest_at FROM projects p
+             LEFT JOIN activity a ON a.project_id = p.id
+             WHERE p.scope_id = axl_current_scope() AND p.merged_into IS NULL
+             GROUP BY p.id, p.display_name, p.key
+             ORDER BY latest_at DESC NULLS LAST, p.display_name, p.key",
+        )
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(ProjectActivity {
+                    project_id: row.try_get::<Uuid, _>("id")?.into(),
+                    project_name: row.try_get("display_name")?,
+                    project_key: row.try_get("key")?,
+                    latest_at: row.try_get("latest_at")?,
+                })
+            })
+            .collect()
     }
 
     pub(super) async fn local_project(

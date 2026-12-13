@@ -10,7 +10,8 @@ use axum::response::Response;
 use serde::Deserialize;
 
 use super::{
-    Cell, Column, Composer, ConfirmDialog, DataTable, Nav, PickerOptions, ProjectPicker, Shell,
+    Cell, Column, Composer, ConfirmDialog, DataTable, Nav, PickerOptions, ProjectPicker,
+    ProjectScope, ScopeChoice, Shell,
 };
 use crate::http::AppState;
 use crate::ui::SessionCtx;
@@ -42,6 +43,7 @@ struct Gallery {
     chips: Vec<(&'static str, &'static str)>,
     picker: ProjectPicker,
     picker_required: ProjectPicker,
+    scope_navigation: ProjectScope,
     pick_one: PickerOptions,
     pick_many: PickerOptions,
     pick_search: PickerOptions,
@@ -95,6 +97,28 @@ pub async fn gallery(
         picker = picker.option(p.name, Some(p.key), p.name, i == 1);
         picker_required = picker_required.option(p.name, Some(p.key), p.name, false);
     }
+    let scope_ids: Vec<_> = projects
+        .iter()
+        .map(|_| crate::domain::ProjectId::new())
+        .collect();
+    let scope_navigation = ProjectScope::new(
+        &token,
+        Some(scope_ids[1]),
+        vec![
+            ScopeChoice {
+                id: scope_ids[0],
+                name: projects[0].name.into(),
+            },
+            ScopeChoice {
+                id: scope_ids[1],
+                name: projects[1].name.into(),
+            },
+        ],
+        projects
+            .iter()
+            .zip(&scope_ids)
+            .map(|(p, id)| (*id, Some(p.key.to_string()), p.name.to_string())),
+    );
     html(&Gallery {
         shell: Shell::load(&state, &session, Nav::None).await?,
         states: vec![
@@ -131,6 +155,7 @@ pub async fn gallery(
         },
         picker,
         picker_required,
+        scope_navigation,
         pick_one: PickerOptions::new()
             .option("", "All agents", false)
             .option("a1", "claude-code@mbp", true)

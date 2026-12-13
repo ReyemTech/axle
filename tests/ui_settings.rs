@@ -209,17 +209,18 @@ async fn the_page_lists_every_key_with_its_source() {
         vec!["Settings"]
     );
     assert_eq!(page.texts("li.setting").len(), 39);
-    // The scope is the shared project picker: your defaults (value "") or one project.
-    let scopes = page.texts("select#settings-scope[name=scope] option");
-    assert_eq!(scopes, vec!["Your defaults", "acme/platform-infra"]);
-    // It switches the scope on change; the Show button is the no-script fallback.
+    // Scope navigation lives in the top bar, shared with every page.
+    let scopes = page.texts(".scope-full select#scope-picker[name=project] option");
+    assert_eq!(scopes, vec!["All projects", "acme/platform-infra"]);
+    // The full selector uses a Set button as its no-script fallback.
     assert_eq!(
-        page.texts("select#settings-scope[data-autosubmit]").len(),
+        page.texts(".scope-full select#scope-picker[data-autosubmit]")
+            .len(),
         1
     );
     assert_eq!(
-        page.texts("select#settings-scope option[selected]"),
-        vec!["Your defaults"]
+        page.texts(".scope-full select#scope-picker option[selected]"),
+        vec!["All projects"]
     );
     assert_eq!(
         page.texts(&format!("{} .setting-source", row("ui.board_column_cap"))),
@@ -293,8 +294,12 @@ async fn the_page_lists_every_key_with_its_source() {
     let tab = app.get(&format!("/ui/settings?scope={project}")).await;
     assert_eq!(tab.status, StatusCode::OK);
     assert_eq!(
-        tab.texts("select#settings-scope option[selected]"),
-        vec!["acme/platform-infra"]
+        tab.texts(".settings-editing"),
+        vec!["Editing: acme/platform-infra · change scope in the top bar"]
+    );
+    assert_eq!(
+        tab.texts(".scope-full select#scope-picker option[selected]"),
+        vec!["All projects"]
     );
     assert_eq!(
         tab.texts(&format!("{} .setting-source", row("ui.board_column_cap"))),

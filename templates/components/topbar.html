@@ -8,11 +8,7 @@
 <header class="topbar" data-component="topbar">
   <a class="brand" href="/ui/"><span class="brand-mark" aria-hidden="true"></span>axle</a>
   {% if let Some(token) = shell.csrf %}{% if let Some(p) = shell.pulse %}
-  <form class="scope" method="post" action="/ui/scope" hx-boost="false" data-component="scope">
-    {% call ui::csrf(token) %}{% endcall %}
-    {{ self.picker() }}
-    <button type="submit" class="secondary scope-set">Set scope</button>
-  </form>
+  {{ self.project_scope() }}
   {% endif %}{% endif %}
   <nav class="tabs" aria-label="Sections" preload="mousedown" data-component="nav">
     {% for item in self.primary() %}<a href="{{ item.href }}" data-nav-item{% if self.current(item) %} aria-current="page"{% endif %}>{{ item.label }}{% if item.nav == Nav::Needs %}{% if let Some(p) = shell.pulse %} {% call pulse::tab_count(p, false) %}{% endcall %}{% endif %}{% endif %}</a>

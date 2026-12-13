@@ -317,14 +317,14 @@ async fn settings_follow_the_bar_scope_unless_the_url_names_one() {
     let both = format!("{cookie}; {}", super::nav::scope_pair(&cookies));
     let scoped = app.get("/ui/settings", Some(&both)).await;
     assert_eq!(
-        select_texts(&scoped, "select#settings-scope option[selected]"),
-        ["acme/platform-infra"]
+        select_texts(&scoped, ".settings-editing"),
+        ["Editing: acme/platform-infra · change scope in the top bar"]
     );
     for explicit in ["/ui/settings?scope=user", "/ui/settings?scope="] {
         let defaults = app.get(explicit, Some(&both)).await;
         assert_eq!(
-            select_texts(&defaults, "select#settings-scope option[selected]"),
-            ["Your defaults"],
+            select_texts(&defaults, ".settings-editing"),
+            ["Editing: Your defaults · change scope in the top bar"],
             "{explicit}"
         );
     }

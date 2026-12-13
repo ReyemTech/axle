@@ -111,8 +111,8 @@ async fn the_gallery_renders_every_component_and_keeps_the_rules() {
     let page = gallery(&app).await;
     let doc = page.html();
     for group in [
-        "pill", "state", "chip", "adopt", "picker", "table", "list", "card", "dialog", "form",
-        "settings", "states", "flash", "composer",
+        "pill", "state", "chip", "adopt", "picker", "scope", "table", "list", "card", "dialog",
+        "form", "settings", "states", "flash", "composer",
     ] {
         assert!(
             doc.select(&sel(&format!("[data-gallery={group}]")))
@@ -123,6 +123,17 @@ async fn the_gallery_renders_every_component_and_keeps_the_rules() {
     }
     assert_glyphs_have_words(&doc, "gallery");
     assert_controls_labelled(&doc, "gallery");
+    assert_eq!(
+        select_texts(&page, "#gallery-scope .scope-switches button"),
+        ["All", "web-app", "billing-api"]
+    );
+    assert_eq!(
+        page.attrs(
+            "#gallery-scope .scope-switches button[aria-pressed=true]",
+            "data-current"
+        ),
+        [""]
+    );
     assert_post_forms_have_csrf(&doc, "gallery");
     // The page is a shell page like any other: one top bar, its counts, one h1.
     assert_eq!(doc.select(&sel("header.topbar")).count(), 1);

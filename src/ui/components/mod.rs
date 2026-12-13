@@ -21,6 +21,7 @@ mod dialog;
 pub mod gallery;
 mod picker;
 mod project_picker;
+mod project_scope;
 mod shell;
 mod table;
 
@@ -28,5 +29,6 @@ pub use composer::Composer;
 pub use dialog::{ConfirmDialog, NO_CHOICES};
 pub use picker::{PickerGroup, PickerItem, PickerOptions};
 pub use project_picker::{PickerOption, ProjectPicker};
+pub use project_scope::{ProjectScope, ScopeChoice};
 pub use shell::{GO_KEYS, GoKey, NAV_ITEMS, Nav, NavGroup, NavItem, Shell, TopBar, go_keys};
 pub use table::{Cell, Column, DataTable};

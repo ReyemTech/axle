@@ -34,6 +34,11 @@
   <form class="stack gallery-narrow" method="get" action="/ui/components">{{ picker_required }}</form>
 </section>
 
+<section class="gallery-group" id="gallery-scope" data-gallery="scope">
+  {% call layout::section_head("g-scope", "Project scope navigation", "ProjectScope: All, recent projects and the full selector") %}{% endcall %}
+  {{ scope_navigation }}
+</section>
+
 <section class="gallery-group" id="gallery-search-picker" data-gallery="search-picker">
   {% call layout::section_head("g-search-picker", "Searchable picker", "picker::select: single, multiple with groups, server search") %}{% endcall %}
   <form class="stack gallery-narrow" method="get" action="/ui/components">
