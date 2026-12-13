@@ -208,7 +208,7 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts("nav.tabs a[aria-current=page]"),
         vec!["Settings"]
     );
-    assert_eq!(page.texts("li.setting").len(), 39);
+    assert_eq!(page.texts("li.setting").len(), 43);
     // Scope navigation lives in the top bar, shared with every page.
     let scopes = page.texts(".scope-full select#scope-picker[name=project] option");
     assert_eq!(scopes, vec!["All projects", "acme/platform-infra"]);
@@ -288,8 +288,9 @@ async fn the_page_lists_every_key_with_its_source() {
         )),
         vec!["6 hours"]
     );
-    // `work.max_parallel_builds` is still later; the autonomy and handoff keys act now.
-    assert_eq!(page.texts(".setting-later").len(), 1);
+    // `work.max_parallel_builds` and the four auto-merge keys are still later; the autonomy
+    // and handoff keys act now.
+    assert_eq!(page.texts(".setting-later").len(), 5);
 
     let tab = app.get(&format!("/ui/settings?scope={project}")).await;
     assert_eq!(tab.status, StatusCode::OK);
@@ -928,5 +929,65 @@ async fn engine_rules_save_from_rule_owner_pairs() {
     assert_eq!(
         page.texts(&format!("{} .setting-value", row("delivery.engine_rules"))),
         vec!["ci_note=engine, findings_note=shadow"]
+    );
+}
+
+#[tokio::test]
+async fn auto_merge_tiers_save_from_json() {
+    let app = app().await;
+    let key = "delivery.auto_merge_tiers";
+    let page = app.get("/ui/settings").await;
+    assert_eq!(
+        page.texts(&format!("{} .setting-value", row(key))),
+        vec!["11 high-risk globs · 0 low-risk globs · other paths high"]
+    );
+    assert_eq!(
+        page.texts(&format!("{} .setting-later", row(key))),
+        vec!["Stored now; takes effect in a later release."]
+    );
+    let saved = app
+        .post(
+            "/ui/settings/set",
+            &[
+                ("scope", "user"),
+                ("key", key),
+                (
+                    "value",
+                    r#"{"high": ["src/store/"], "low": ["docs/**"], "default": "low"}"#,
+                ),
+            ],
+            true,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.body);
+    for bad in [
+        "not json",
+        r#"{"high": ["src/[a"], "low": [], "default": "low"}"#,
+        r#"{"high": [], "low": [], "default": "medium"}"#,
+    ] {
+        let page = app
+            .post(
+                "/ui/settings/set",
+                &[("scope", "user"), ("key", key), ("value", bad)],
+                true,
+            )
+            .await;
+        assert_eq!(page.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    let page = app.get("/ui/settings").await;
+    assert_eq!(
+        page.texts(&format!("{} .setting-value", row(key))),
+        vec!["1 high-risk glob · 1 low-risk glob · other paths low"]
+    );
+    // The pause is set in your defaults only.
+    let agent = app.agent(INFRA).await;
+    let project = agent.agent.project_id.unwrap();
+    let tab = app.get(&format!("/ui/settings?scope={project}")).await;
+    assert_eq!(
+        tab.texts(&format!(
+            "{} .setting-source",
+            row("delivery.auto_merge_paused")
+        )),
+        vec!["Set in your defaults only"]
     );
 }

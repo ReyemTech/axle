@@ -554,6 +554,18 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
                 pairs
             }
         }
+        Kind::RiskTiers => {
+            let globs = |name: &str| {
+                let n = v.get(name).and_then(Value::as_array).map_or(0, Vec::len);
+                format!("{n} {name}-risk glob{}", if n == 1 { "" } else { "s" })
+            };
+            format!(
+                "{} · {} · other paths {}",
+                globs("high"),
+                globs("low"),
+                str_at(v, "default").unwrap_or("high")
+            )
+        }
     }
 }
 
@@ -688,6 +700,17 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
             checked: false,
             placeholder: "ci_note=engine, findings_note=engine",
         }],
+        Kind::RiskTiers => vec![Field {
+            name: "value",
+            label: "Tiers (JSON)",
+            control: "textarea",
+            options: vec![],
+            value: serde_json::to_string_pretty(v).unwrap_or_default(),
+            min: 0,
+            max: 0,
+            checked: false,
+            placeholder: r#"{"high": ["src/store/**"], "low": ["docs/**"], "default": "high"}"#,
+        }],
     }
 }
 
@@ -811,9 +834,12 @@ fn form_field<'a>(form: &'a HashMap<String, String>, key: &str, name: &str) -> O
 /// The first field `kind`'s controls send: whether a form carries a value for the key.
 fn first_field(kind: Kind) -> &'static str {
     match kind {
-        Kind::Bool | Kind::Int { .. } | Kind::Choice(_) | Kind::Text { .. } | Kind::Login => {
-            "value"
-        }
+        Kind::Bool
+        | Kind::Int { .. }
+        | Kind::Choice(_)
+        | Kind::Text { .. }
+        | Kind::Login
+        | Kind::RiskTiers => "value",
         Kind::DefaultView => "page",
         Kind::UsageDisplay => "show",
         Kind::QuietHours => "ranges",
@@ -882,6 +908,9 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
             }
             Value::Object(rules)
         }
+        Kind::RiskTiers => serde_json::from_str(get("value")).map_err(|e| {
+            UiError::Invalid(format!("Not saved: the tiers are not valid JSON ({e})."))
+        })?,
     })
 }
 

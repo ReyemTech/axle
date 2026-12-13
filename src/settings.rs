@@ -118,6 +118,9 @@ pub enum Kind {
     },
     /// A GitHub account login (`octo`, `chatgpt-codex-connector[bot]`).
     Login,
+    /// `{"high": [globs], "low": [globs], "default": "high" | "low"}`: which changed paths
+    /// make a pull request high or low risk for auto-merge.
+    RiskTiers,
 }
 
 /// One registered key.
@@ -171,6 +174,7 @@ impl KeySpec {
             Kind::EngineRules => engine_rules(v),
             Kind::Text { max } => text(v, max),
             Kind::Login => login(v),
+            Kind::RiskTiers => risk_tiers(v),
         }
     }
 }
@@ -198,6 +202,27 @@ pub const MAX_REVIEW_REQUEST_MESSAGE: usize = 500;
 /// The help of `review.request_as` past its first sentence, also the row's tooltip.
 pub const REVIEW_REQUEST_AS_TIP: &str = "Some review bots, Codex among them, ignore requests \
      posted by an app or bot account. Posting with your own token makes them answer.";
+/// `delivery.auto_merge`: `shadow` records what auto-merge would do without merging.
+pub const AUTO_MERGE_MODES: &[&str] = &["off", "shadow", "on"];
+/// The tiers `delivery.auto_merge_tiers` names.
+pub const RISK_TIERS: &[&str] = &["high", "low"];
+/// The most globs one `delivery.auto_merge_tiers` list may hold.
+pub const MAX_TIER_GLOBS: usize = 200;
+/// The `high` globs of `delivery.auto_merge_tiers` when nothing sets it: schema, store,
+/// credentials, auth, CI, dependencies, release and deployment.
+pub const DEFAULT_HIGH_RISK_GLOBS: &[&str] = &[
+    "migrations/**",
+    "src/store/**",
+    "src/delivery/github/credentials.rs",
+    "src/auth*/**",
+    ".github/**",
+    "Cargo.toml",
+    "Cargo.lock",
+    "deny.toml",
+    "release-plz.toml",
+    "deploy/**",
+    "Dockerfile*",
+];
 /// `delivery.write_credential`.
 pub const WRITE_CREDENTIALS: &[&str] = &["app", "pat"];
 pub const IMPORTANCES: &[&str] = &["normal", "high", "urgent"];
@@ -213,7 +238,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 39] = [
+pub static KEYS: [KeySpec; 43] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -409,6 +434,52 @@ pub static KEYS: [KeySpec; 39] = [
         per_project: true,
         enforced: true,
         default: || json!({}),
+    },
+    KeySpec {
+        key: "delivery.auto_merge",
+        label: "Auto-merge",
+        help: "Whether Axle merges a pull request by itself once every gate passes (the task is \
+               delivering with no open subtasks, the configured reviewer approved, CI is green \
+               on the head, main is not red, the change is low risk and it is not a release \
+               pull request): off, shadow (record what it would merge) or on. Coming in a \
+               later release; off by default.",
+        kind: Kind::Choice(AUTO_MERGE_MODES),
+        per_project: true,
+        enforced: false,
+        default: || json!("off"),
+    },
+    KeySpec {
+        key: "delivery.auto_merge_tiers",
+        label: "Auto-merge risk tiers",
+        help: "Which changed paths make a pull request high or low risk; auto-merge only \
+               merges low-risk ones. A path matching a high glob is high even when a low glob \
+               matches too, a path matching neither takes the default, and a renamed file \
+               counts with both its old and new path. Enter JSON: {\"high\": [globs], \"low\": \
+               [globs], \"default\": \"high\" or \"low\"}, at most 200 globs per list.",
+        kind: Kind::RiskTiers,
+        per_project: true,
+        enforced: false,
+        default: || json!({"high": DEFAULT_HIGH_RISK_GLOBS, "low": [], "default": "high"}),
+    },
+    KeySpec {
+        key: "delivery.auto_merge_release_prs",
+        label: "Auto-merge release PRs",
+        help: "Let auto-merge merge release pull requests (release-plz and the like) too. Off \
+               by default: a release goes out when you merge it.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: false,
+        default: || json!(false),
+    },
+    KeySpec {
+        key: "delivery.auto_merge_paused",
+        label: "Pause auto-merge",
+        help: "Stop auto-merge in every project at once, whatever each project sets; it records \
+               what it would merge instead.",
+        kind: Kind::Bool,
+        per_project: false,
+        enforced: false,
+        default: || json!(false),
     },
     KeySpec {
         key: "work.auto_start_peer_requests",
@@ -801,6 +872,40 @@ fn engine_rules(v: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+/// `delivery.auto_merge_tiers`: both lists of globs normalised as task paths are
+/// (`store::reservations`), duplicates dropped, order kept.
+fn risk_tiers(v: &Value) -> Result<Value, String> {
+    let o = object(v, &["high", "low", "default"])?;
+    let mut lists = Map::new();
+    for name in ["high", "low"] {
+        let globs = o[name]
+            .as_array()
+            .ok_or_else(|| format!("{name} must be a list of globs"))?;
+        if globs.len() > MAX_TIER_GLOBS {
+            return Err(format!(
+                "{name} may hold at most {MAX_TIER_GLOBS} globs (got {})",
+                globs.len()
+            ));
+        }
+        let mut out: Vec<String> = Vec::with_capacity(globs.len());
+        for g in globs {
+            let g = g
+                .as_str()
+                .ok_or_else(|| format!("{name} must hold only glob strings, not {g}"))?;
+            let normal = crate::store::normalize_paths(&[g.to_string()])
+                .map_err(|e| format!("{name} has a bad glob: {e}"))?
+                .remove(0);
+            if !out.contains(&normal) {
+                out.push(normal);
+            }
+        }
+        lists.insert(name.to_string(), json!(out));
+    }
+    let default = field(o, "default", RISK_TIERS)?;
+    lists.insert("default".to_string(), default);
+    Ok(Value::Object(lists))
+}
+
 fn text(v: &Value, max: usize) -> Result<Value, String> {
     let s = v.as_str().map(str::trim).unwrap_or_default();
     if s.is_empty() {
@@ -1132,6 +1237,37 @@ impl Effective {
             .unwrap_or_default()
     }
 
+    /// `delivery.auto_merge`: `off`, `shadow` or `on`.
+    pub fn auto_merge(&self) -> &'static str {
+        let v = self.value("delivery.auto_merge");
+        AUTO_MERGE_MODES
+            .iter()
+            .copied()
+            .find(|m| v.as_str() == Some(*m))
+            .unwrap_or("off")
+    }
+
+    /// `delivery.auto_merge_tiers`, compiled for `delivery::engine::risk_tiers::classify`.
+    pub fn auto_merge_tiers(&self) -> crate::delivery::engine::risk_tiers::RiskTiers {
+        crate::delivery::engine::risk_tiers::RiskTiers::from_setting(
+            &self.value("delivery.auto_merge_tiers"),
+        )
+    }
+
+    /// `delivery.auto_merge_release_prs`.
+    pub fn auto_merge_release_prs(&self) -> bool {
+        self.value("delivery.auto_merge_release_prs")
+            .as_bool()
+            .unwrap_or(false)
+    }
+
+    /// `delivery.auto_merge_paused`: set in the owner's defaults only.
+    pub fn auto_merge_paused(&self) -> bool {
+        self.value("delivery.auto_merge_paused")
+            .as_bool()
+            .unwrap_or(false)
+    }
+
     /// `work.stall_minutes`.
     pub fn stall_minutes(&self) -> i64 {
         self.value("work.stall_minutes").as_i64().unwrap_or(30)
@@ -1409,6 +1545,144 @@ mod tests {
                 .unwrap()
                 .help
                 .contains(REVIEW_REQUEST_AS_TIP)
+        );
+    }
+
+    #[test]
+    fn auto_merge_settings() {
+        let d = Effective::defaults();
+        assert_eq!(d.auto_merge(), "off");
+        assert!(!d.auto_merge_release_prs());
+        assert!(!d.auto_merge_paused());
+        let project = SettingScope::Project(ProjectId::new());
+        // The mode: off, shadow or on.
+        for ok in AUTO_MERGE_MODES {
+            assert!(
+                check(project, "delivery.auto_merge", &json!(ok)).is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in [json!("auto"), json!(true), json!(""), json!(null)] {
+            assert!(
+                check(project, "delivery.auto_merge", &bad).is_err(),
+                "{bad}"
+            );
+        }
+        // Release PRs per project; the pause in the owner's defaults only.
+        assert!(check(project, "delivery.auto_merge_release_prs", &json!(true)).is_ok());
+        assert!(check(project, "delivery.auto_merge_release_prs", &json!("yes")).is_err());
+        assert!(
+            check(
+                SettingScope::User,
+                "delivery.auto_merge_paused",
+                &json!(true)
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            check(project, "delivery.auto_merge_paused", &json!(true)).unwrap_err(),
+            SettingError::UserOnly("delivery.auto_merge_paused")
+        );
+        for key in [
+            "delivery.auto_merge",
+            "delivery.auto_merge_tiers",
+            "delivery.auto_merge_release_prs",
+            "delivery.auto_merge_paused",
+        ] {
+            assert!(!spec(key).unwrap().enforced, "{key} takes effect later");
+        }
+        // A project row for the pause is ignored; the owner's counts everywhere.
+        let user = [
+            row("delivery.auto_merge_paused", json!(true)),
+            row("delivery.auto_merge", json!("shadow")),
+        ];
+        let rows = [
+            row("delivery.auto_merge_paused", json!(false)),
+            row("delivery.auto_merge", json!("on")),
+            row("delivery.auto_merge_release_prs", json!(true)),
+        ];
+        let e = Effective::resolve(&user, Some(&rows));
+        assert!(e.auto_merge_paused());
+        assert_eq!(e.auto_merge(), "on");
+        assert!(e.auto_merge_release_prs());
+        assert_eq!(Effective::resolve(&user, None).auto_merge(), "shadow");
+    }
+
+    #[test]
+    fn auto_merge_tiers_setting() {
+        let project = SettingScope::Project(ProjectId::new());
+        let key = "delivery.auto_merge_tiers";
+        let d = spec(key).unwrap().default_value();
+        assert_eq!(d["default"], json!("high"));
+        assert_eq!(d["low"], json!([]));
+        assert!(
+            d["high"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("src/store/**"))
+        );
+        // Good: normalised (`./`, a trailing `/`), duplicates dropped, order kept.
+        let (_, v) = check(
+            project,
+            key,
+            &json!({"high": ["./src/store/", "Cargo.toml", "src/store/**"],
+                    "low": ["docs/**", "*.md"], "default": "low"}),
+        )
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({"high": ["src/store/**", "Cargo.toml"], "low": ["docs/**", "*.md"],
+                   "default": "low"})
+        );
+        assert!(
+            check(
+                SettingScope::User,
+                key,
+                &json!({"high": [], "low": [], "default": "high"})
+            )
+            .is_ok()
+        );
+        // Bad shapes, each with its reason.
+        let why = |v: Value| match check(project, key, &v) {
+            Err(SettingError::Invalid { why, .. }) => why,
+            other => panic!("{v} was not refused: {other:?}"),
+        };
+        assert!(why(json!("src/**")).contains("must be an object"));
+        assert!(why(json!({"high": [], "low": []})).contains("missing the field \"default\""));
+        assert!(
+            why(json!({"high": [], "low": [], "default": "high", "medium": []}))
+                .contains("unknown field \"medium\"")
+        );
+        assert!(
+            why(json!({"high": "src/**", "low": [], "default": "high"}))
+                .contains("high must be a list")
+        );
+        assert!(
+            why(json!({"high": [], "low": [3], "default": "high"}))
+                .contains("low must hold only glob strings")
+        );
+        assert!(
+            why(json!({"high": [], "low": [], "default": "medium"}))
+                .contains("default must be one of high, low")
+        );
+        // A bad glob: unbalanced, absolute, `..`, empty.
+        for bad in ["src/[ab", "/etc/**", "../x", "", "src/a b"] {
+            let w = why(json!({"high": [bad], "low": [], "default": "high"}));
+            assert!(w.starts_with("high has a bad glob"), "{bad}: {w}");
+        }
+        // At most 200 globs per list.
+        let many: Vec<String> = (0..=MAX_TIER_GLOBS).map(|i| format!("d{i}/**")).collect();
+        assert!(
+            why(json!({"high": [], "low": many, "default": "low"})).contains("at most 200 globs")
+        );
+        let enough = &many[..MAX_TIER_GLOBS];
+        assert!(
+            check(
+                project,
+                key,
+                &json!({"high": enough, "low": [], "default": "low"})
+            )
+            .is_ok()
         );
     }
 
