@@ -65,6 +65,20 @@ fn plain(s: &str) -> String {
     defuse(&s.replace('`', ""))
 }
 
+/// `s` as one shell word: as it is when it holds only characters a shell leaves alone,
+/// else in single quotes. A branch name can hold `;`, `$`, `(`, `&`, `|` or quotes, and the
+/// commands in these notes are meant to be copied into a shell.
+fn sh(s: &str) -> String {
+    let safe = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/@+=,:%-".contains(c));
+    if safe {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
 /// The question in words.
 fn question(prs: &[i64], branch: &str, recommended: Option<i64>) -> String {
     let rec = recommended.map_or(String::new(), |n| format!(" Recommended: #{n}."));
@@ -334,10 +348,15 @@ impl DeliveryService {
         let body = format!(
             "The ordering task {} put PR #{} at the bottom of the stack on `{parent_b}`, so PR \
              #{number} goes on top of it. From the PR's checkout, run:\n\n\
-             `git fetch origin && git rebase --onto origin/{lower_b} origin/{parent_b} \
-             {upper_b}`\n\n`git push --force-with-lease`\n\nOnce the push shows on GitHub, Axle \
-             retargets PR #{number} onto `{lower_b}` and stacks it.\n\nPR: {}",
-            r.order_task, r.lower, pr.url
+             `git fetch origin && git rebase --onto {} {} {}`\n\n`git push --force-with-lease`\n\n\
+             Once the push shows on GitHub, Axle retargets PR #{number} onto `{lower_b}` and \
+             stacks it.\n\nPR: {}",
+            r.order_task,
+            r.lower,
+            sh(&format!("origin/{lower_b}")),
+            sh(&format!("origin/{parent_b}")),
+            sh(&upper_b),
+            pr.url
         );
         let effect = self
             .engine_note(
@@ -395,7 +414,8 @@ impl DeliveryService {
                 format!(
                     "PR #{number} was rebased onto PR #{lower}, the bottom its ordering task \
                      chose. Axle has no write credential for this repository; retarget it \
-                     with `gh pr edit {number} --base {b}`.\n\nPR: {}",
+                     with `gh pr edit {number} --base {}`.\n\nPR: {}",
+                    sh(&b),
                     pr.url
                 ),
             ),
@@ -439,7 +459,7 @@ impl DeliveryService {
         let undo = l
             .moved
             .iter()
-            .map(|n| format!("`gh pr edit {n} --base {parent_b}`"))
+            .map(|n| format!("`gh pr edit {n} --base {}`", sh(&parent_b)))
             .collect::<Vec<_>>()
             .join(", ");
         let body = format!(
@@ -447,10 +467,12 @@ impl DeliveryService {
              answer \"#{chosen} at the bottom\" is not applied (it would make the branches \
              depend on each other in a loop). Axle keeps PR #{lower} at the bottom.\n\nTo put \
              PR #{chosen} at the bottom instead, move them back first: {undo}, and rebase each \
-             back with `git rebase --onto origin/{parent_b} origin/{lower_b} <branch>` and \
+             back with `git rebase --onto {onto} {from} <branch>` and \
              `git push --force-with-lease`. Then post \"#{chosen} at the bottom\" again.",
             lower = l.lower,
             chosen = l.chosen,
+            onto = sh(&format!("origin/{parent_b}")),
+            from = sh(&format!("origin/{lower_b}")),
         );
         let to = l
             .coordinator
@@ -620,5 +642,18 @@ impl DeliveryService {
             "{} the ordering task {order_task}",
             if done { "completed" } else { "cancelled" }
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sh;
+
+    #[test]
+    fn branch_names_are_one_shell_word() {
+        assert_eq!(sh("origin/feat/a-1.2"), "origin/feat/a-1.2");
+        assert_eq!(sh("feat;rm -rf ~"), "'feat;rm -rf ~'");
+        assert_eq!(sh("x$(id)"), "'x$(id)'");
+        assert_eq!(sh("it's"), r"'it'\''s'");
     }
 }
