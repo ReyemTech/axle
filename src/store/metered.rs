@@ -2798,6 +2798,11 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn merge_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<()> {
+        self.timed("merge_engine_mark", self.inner.merge_engine_mark(m))
+            .await
+    }
+
     async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>> {
         self.timed("engine_marks", self.inner.engine_marks(key))
             .await

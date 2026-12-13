@@ -628,7 +628,15 @@ async fn pausing_a_lower_pr_takes_the_queued_top_of_its_stack_out() {
     let marks = app.state.store.engine_marks(&key(&app, 13)).await.unwrap();
     assert_eq!(marks.len(), 1);
     assert_eq!(marks[0].rule, PAUSE_MARK_RULE);
-    assert_eq!(marks[0].detail[PAUSED], json!(false));
+    // Only the dequeue's fields: no `paused` member, so it is not paused.
+    assert!(
+        marks[0].detail.get(PAUSED).is_none(),
+        "{:?}",
+        marks[0].detail
+    );
+    assert!(!axle::delivery::engine::decide::auto_merge::pause_marked(
+        &marks
+    ));
     assert_eq!(marks[0].detail["dequeued_head"], json!("cc3"));
     assert!(marks[0].detail["dequeued_at"].is_string());
     let page = app

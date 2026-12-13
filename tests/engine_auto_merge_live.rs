@@ -1881,6 +1881,91 @@ store_matrix!(
 );
 
 store_matrix!(
+    a_resume_while_a_dequeue_is_recorded_stays_resumed,
+    |store: Arc<dyn Store>| async move {
+        use common::pausing_store::PausingStore;
+        let head = sha('a');
+        let held = PausingStore::new(store);
+        let f = fx(held.clone(), &lone(&head)).await;
+        f.mode("on").await;
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        f.live(9, &head, "clean");
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/9/merge-async",
+            vec![StubResponse::json(
+                202,
+                json!({ "uuid": UUID, "details": { "merge_method": "merge", "expected_head_sha": head } }),
+            )],
+        );
+        f.stub.get(
+            &format!("/repos/acme/web/pulls/9/merge-async/{UUID}"),
+            vec![StubResponse::ok(json!({ "status": "pending" }))],
+        );
+        f.pass().await;
+        f.stub.on_body(
+            "POST",
+            "/graphql",
+            "mergeQueueEntry { state",
+            vec![StubResponse::ok(json!({
+                "data": {"repository": {"pullRequest": {"mergeQueueEntry": null}}}
+            }))],
+        );
+        f.stub.on_body(
+            "POST",
+            "/graphql",
+            "dequeuePullRequest",
+            vec![StubResponse::ok(json!({
+                "data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}
+            }))],
+        );
+        let task = f.state.store.get_task(f.tasks[0]).await.unwrap().unwrap();
+        let pr = f.state.store.task_prs(&[task.id]).await.unwrap().remove(0);
+        let key = axle::store::PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 9,
+        };
+        // A pause racing the request; GitHub then queues the PR.
+        f.state
+            .delivery
+            .set_auto_merge_paused(f.state.merger.as_deref(), &task, &pr, &key, true)
+            .await
+            .unwrap();
+        let mut queued = snap(9, "feat-a", "main", &head);
+        queued.merge_queue = Some(
+            serde_json::from_value(json!({
+                "entry": { "state": "queued", "position": 1, "enqueued_at": null }
+            }))
+            .unwrap(),
+        );
+        f.store_snap(&queued).await;
+        // The audit takes the PR back out; its record of that dequeue is held while the
+        // owner resumes auto-merge on the PR.
+        let mut hold = held.pause_at("merge_engine_mark");
+        let resume = async {
+            hold.reached().await;
+            f.state
+                .delivery
+                .set_auto_merge_paused(f.state.merger.as_deref(), &task, &pr, &key, false)
+                .await
+                .unwrap();
+            hold.resume();
+        };
+        tokio::join!(f.pass(), resume);
+        // The dequeue is recorded, and the resume is not undone by a stale `paused: true`.
+        let marks = f.state.store.engine_marks(&key).await.unwrap();
+        let pause = marks
+            .iter()
+            .find(|m| m.rule == axle::delivery::engine::decide::auto_merge::PAUSE_MARK_RULE)
+            .unwrap();
+        assert_eq!(pause.detail["paused"], json!(false), "{:?}", pause.detail);
+        assert_eq!(pause.detail["dequeued_head"], json!(head));
+    }
+);
+
+store_matrix!(
     a_second_request_at_the_same_head_after_a_resume_gets_its_own_audit,
     |store: Arc<dyn Store>| async move {
         const SUBJECT: &str = "PR #9 added to the merge queue by auto-merge";

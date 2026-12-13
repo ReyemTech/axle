@@ -76,22 +76,37 @@ pub const DEQUEUED_AT: &str = "dequeued_at";
 /// for the removal to be that dequeue.
 pub const DEQUEUE_MATCH_SLACK: time::Duration = time::Duration::minutes(2);
 
+fn rfc3339(v: Option<&serde_json::Value>) -> Option<time::OffsetDateTime> {
+    v.and_then(|v| v.as_str()).and_then(|t| {
+        time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+    })
+}
+
 /// When the PR was resumed after a pause that took it out of the merge queue at `head`: that
 /// removal was Axle's own, so it does not hold the PR back, and the merge gets a fresh key.
+/// A mark without `paused` (a stack's top, never paused itself, taken out when a PR below
+/// it was paused) is not paused.
 pub fn resumed_after_own_dequeue(marks: &[EngineMark], head: &str) -> Option<String> {
     let m = marks
         .iter()
         .filter(|m| m.rule == PAUSE_MARK_RULE)
         .max_by_key(|m| m.created_at)?;
     let d = &m.detail;
-    (d.get(PAUSED).and_then(|v| v.as_bool()) == Some(false)
+    (d.get(PAUSED).and_then(|v| v.as_bool()) != Some(true)
         && d.get(DEQUEUED_HEAD)
             .and_then(|v| v.as_str())
             .is_some_and(|h| h.eq_ignore_ascii_case(head)))
     .then(|| {
-        // A PR never paused itself (a stack's top, taken out when a PR below it was paused)
-        // has no resume time: its dequeue's time tells one dequeue from the next.
-        d.get(PAUSED_AT)
+        // The later of the resume and the dequeue keys it: a new dequeue (the top taken out
+        // again when a PR below it was paused, after its own earlier pause and resume) is a
+        // new run, and so is a new resume. A PR never paused itself has only the dequeue's.
+        [d.get(PAUSED_AT), d.get(DEQUEUED_AT)]
+            .into_iter()
+            .flatten()
+            .filter_map(|v| Some((rfc3339(Some(v))?, v)))
+            .max_by_key(|(t, _)| *t)
+            .map(|(_, v)| v)
+            .or(d.get(PAUSED_AT))
             .or(d.get(DEQUEUED_AT))
             .and_then(|v| v.as_str())
             .unwrap_or("resumed")
@@ -141,19 +156,19 @@ pub fn removal_is_own_dequeue(
         .get(DEQUEUED_HEAD)
         .and_then(|v| v.as_str())
         .is_some_and(|h| h.eq_ignore_ascii_case(head));
-    let sent = d.get(DEQUEUED_AT).and_then(|v| v.as_str()).and_then(|t| {
-        time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
-    });
-    // Resumed since: Axle's dequeue came before the resume, while a removal of the PR
-    // re-enqueued after it (however soon) comes after.
-    let resumed_at = (d.get(PAUSED).and_then(|v| v.as_bool()) == Some(false))
-        .then(|| d.get(PAUSED_AT).and_then(|v| v.as_str()))
+    let Some(sent) = rfc3339(d.get(DEQUEUED_AT)) else {
+        return false;
+    };
+    // Resumed since the dequeue: Axle's dequeue came before the resume, while a removal of
+    // the PR re-enqueued after it (however soon) comes after. A resume older than the dequeue
+    // (the top paused and resumed earlier, then taken out again when a PR below it was
+    // paused) says nothing about this removal.
+    let resumed_at = (d.get(PAUSED).and_then(|v| v.as_bool()) != Some(true))
+        .then(|| rfc3339(d.get(PAUSED_AT)))
         .flatten()
-        .and_then(|t| {
-            time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
-        });
+        .filter(|r| *r >= sent);
     at_head
-        && sent.is_some_and(|sent| (removed.at - sent).abs() <= DEQUEUE_MATCH_SLACK)
+        && (removed.at - sent).abs() <= DEQUEUE_MATCH_SLACK
         && resumed_at.is_none_or(|r| removed.at <= r)
 }
 
@@ -1867,6 +1882,29 @@ mod tests {
             "{}",
             resumed.idempotency_key
         );
+        // Paused and resumed on the top earlier, then taken out again when a PR below it
+        // was paused: the new dequeue keys it, not the older resume (whose stack send is
+        // done already).
+        let again = with(top_mark(json!({
+            PAUSED: false,
+            PAUSED_AT: "2026-12-13T10:00:00Z",
+            DEQUEUED_HEAD: head(2),
+            DEQUEUED_AT: "2026-12-13T11:00:00Z",
+        })));
+        assert!(
+            again
+                .idempotency_key
+                .ends_with(":resumed:#2=2026-12-13T11:00:00Z"),
+            "{}",
+            again.idempotency_key
+        );
+        // A top's mark that holds only the dequeue (no `paused`: written field by field,
+        // never paused itself) is not paused, and re-arms the stack the same way.
+        let bare = with(top_mark(json!({
+            DEQUEUED_HEAD: head(2),
+            DEQUEUED_AT: "2026-12-09T10:59:50Z",
+        })));
+        assert_eq!(bare.idempotency_key, first.idempotency_key);
     }
 
     #[test]
@@ -1936,6 +1974,29 @@ mod tests {
                 &am(Mode::On, &s),
             ),
             "removed from the merge queue",
+        );
+        // Paused and resumed earlier, then taken out again by Axle (the PR below it paused):
+        // the removal near that newer dequeue is Axle's, whatever the older resume says.
+        let redequeued = mark(
+            &s,
+            PAUSE_MARK_RULE,
+            json!({
+                PAUSED: false,
+                PAUSED_AT: "2026-12-09T10:30:00Z",
+                DEQUEUED_HEAD: head(1),
+                DEQUEUED_AT: "2026-12-09T10:59:50Z",
+            }),
+            AT,
+        );
+        let a = act(decide_with(
+            &s,
+            std::slice::from_ref(&redequeued),
+            &am(Mode::On, &s),
+        ));
+        assert!(
+            a.idempotency_key.ends_with(":resumed:2026-12-09T10:59:50Z"),
+            "{}",
+            a.idempotency_key
         );
         // Re-enqueued after the resume, then removed by GitHub at the same head (a
         // merge-group CI failure): that removal is not Axle's, so it holds the PR.

@@ -764,35 +764,16 @@ impl DeliveryService {
             PAUSE_MARK_HEAD, PAUSE_MARK_RULE, PAUSED,
         };
         let number = key.number;
-        use crate::delivery::engine::decide::auto_merge::{DEQUEUED_AT, DEQUEUED_HEAD, PAUSED_AT};
+        use crate::delivery::engine::decide::auto_merge::PAUSED_AT;
         let at = self
             .clock
             .now()
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default();
-        // A resume keeps the head its pause took out of the queue, so the rule re-arms it.
-        let earlier = self
-            .store
-            .engine_marks(key)
-            .await?
-            .into_iter()
-            .rfind(|m| m.rule == PAUSE_MARK_RULE)
-            .map(|m| {
-                (
-                    m.detail.get(DEQUEUED_HEAD).cloned(),
-                    m.detail.get(DEQUEUED_AT).cloned(),
-                )
-            });
-        let (earlier, earlier_at) = earlier.unwrap_or_default();
-        // A pause, repeated or not, keeps the dequeue recorded so far too: a second Pause (from
-        // another open page) must not drop it, or the resume could not tell Axle's own
-        // removal from GitHub's, nor re-arm the PR. A new dequeue replaces it below.
-        let detail = serde_json::json!({
-            PAUSED: paused,
-            PAUSED_AT: at,
-            DEQUEUED_HEAD: earlier,
-            DEQUEUED_AT: earlier_at,
-        });
+        // Only the pause's own fields: the dequeue recorded so far stays (a resume re-arms
+        // that head, and a second Pause from another open page must not drop it), and so does
+        // one recorded meanwhile by a racing pause or request. A new dequeue replaces it below.
+        let detail = serde_json::json!({ PAUSED: paused, PAUSED_AT: at });
         let mark = EngineMarkWrite {
             key,
             head_sha: PAUSE_MARK_HEAD,
@@ -800,9 +781,7 @@ impl DeliveryService {
             detail: &detail,
             now: self.clock.now(),
         };
-        if !self.store.put_engine_mark(&mark).await? {
-            self.store.update_engine_mark(&mark).await?;
-        }
+        self.store.merge_engine_mark(&mark).await?;
         let mut done = if paused {
             format!("Auto-merge paused on PR #{number}")
         } else {
@@ -949,28 +928,18 @@ impl DeliveryService {
     /// Records Axle's own dequeue of PR `key` at `head` on its pause mark: Resume re-arms
     /// this head (the gate does not hold the removal against the PR, and the merge gets a
     /// fresh key), and the dequeue note is not sent for it. Only the dequeue's fields
-    /// change: whether the PR is paused (a resume that arrived meanwhile, or a stack's top
-    /// that was never paused itself) stays as the latest mark says.
+    /// change, in one guarded write: whether the PR is paused (a pause or resume that
+    /// arrives meanwhile, or a stack's top never paused itself, whose mark then has no
+    /// `paused`) stays as the mark says at the write.
     async fn record_own_dequeue(&self, key: &PrKey, head: &str) -> Result<(), DeliveryError> {
         use crate::delivery::engine::decide::auto_merge::{
-            DEQUEUED_AT, DEQUEUED_HEAD, PAUSE_MARK_HEAD, PAUSE_MARK_RULE, PAUSED,
+            DEQUEUED_AT, DEQUEUED_HEAD, PAUSE_MARK_HEAD, PAUSE_MARK_RULE,
         };
         let now = self.clock.now();
         let at = now
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default();
-        let mut detail = self
-            .store
-            .engine_marks(key)
-            .await?
-            .into_iter()
-            .rfind(|m| m.rule == PAUSE_MARK_RULE)
-            .map(|m| m.detail)
-            .filter(|d| d.is_object())
-            // A PR never paused itself (a stack's top): no pause or resume time.
-            .unwrap_or_else(|| serde_json::json!({ PAUSED: false }));
-        detail[DEQUEUED_HEAD] = serde_json::json!(head);
-        detail[DEQUEUED_AT] = serde_json::json!(at);
+        let detail = serde_json::json!({ DEQUEUED_HEAD: head, DEQUEUED_AT: at });
         let mark = EngineMarkWrite {
             key,
             head_sha: PAUSE_MARK_HEAD,
@@ -978,9 +947,7 @@ impl DeliveryService {
             detail: &detail,
             now,
         };
-        if !self.store.put_engine_mark(&mark).await? {
-            self.store.update_engine_mark(&mark).await?;
-        }
+        self.store.merge_engine_mark(&mark).await?;
         Ok(())
     }
 

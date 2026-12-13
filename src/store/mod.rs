@@ -1970,6 +1970,11 @@ pub trait Store: Send + Sync {
     /// Replaces the detail of the (PR, head, rule) mark, keeping its `created_at`; `false`
     /// when there is no such mark or it already holds that detail.
     async fn update_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool>;
+    /// Sets the top-level members of `m.detail` (an object; null members are ignored) on the
+    /// (PR, head, rule) mark in one guarded write, keeping its other members and its
+    /// `created_at`; stores the members as a new mark when there is none. A change made
+    /// meanwhile to another member is kept, never replaced by a stale copy.
+    async fn merge_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<()>;
     /// Every mark of the PR, oldest first.
     async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>>;
     /// `engine_marks` of every PR of `keys`, in one read (oldest first per PR).

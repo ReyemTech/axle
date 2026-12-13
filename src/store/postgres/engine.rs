@@ -698,6 +698,36 @@ impl PostgresStore {
             .collect()
     }
 
+    pub(super) async fn merge_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<()> {
+        let patch = crate::store::engine_mark_patch(m.detail);
+        let mut tx = begin(&self.db).await?;
+        // One statement: the members set are merged into the row as it is at the write
+        // (`||` keeps every member the patch does not name; a non-object detail is
+        // replaced), so a change to another member made meanwhile stays.
+        sqlx::query(
+            "INSERT INTO engine_marks
+                 (id, forge, host, repo_path, number, head_sha, rule, detail, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (scope_id, forge, host, repo_path, number, head_sha, rule) DO UPDATE
+                 SET detail = CASE WHEN jsonb_typeof(engine_marks.detail) = 'object'
+                                   THEN engine_marks.detail || excluded.detail
+                                   ELSE excluded.detail END",
+        )
+        .bind(Uuid::now_v7())
+        .bind(&m.key.forge)
+        .bind(&m.key.host)
+        .bind(&m.key.repo_path)
+        .bind(m.key.number)
+        .bind(m.head_sha)
+        .bind(m.rule)
+        .bind(&patch)
+        .bind(m.now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub(super) async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>> {
         let rows = sqlx::query(
             "SELECT forge, host, repo_path, number, head_sha, rule, detail, created_at

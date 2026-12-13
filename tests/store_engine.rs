@@ -787,6 +787,68 @@ store_matrix!(
     }
 );
 
+store_matrix!(engine_marks_merge_only_the_members_set, |store: Arc<
+    dyn Store,
+>| async move {
+    let k = key(7);
+    let mark = |detail, at| EngineMarkWrite {
+        key: &k,
+        head_sha: "any",
+        rule: "auto_merge",
+        detail,
+        now: at,
+    };
+    // No mark yet: the members become the mark (null members are left out).
+    let dequeue = serde_json::json!({"dequeued_head": "aaa", "dequeued_at": "t1", "x": null});
+    store.merge_engine_mark(&mark(&dequeue, T0)).await.unwrap();
+    let marks = store.engine_marks(&k).await.unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(
+        marks[0].detail,
+        serde_json::json!({"dequeued_head": "aaa", "dequeued_at": "t1"})
+    );
+    // A resume written in between (the whole detail, as a reader saw it, then changed):
+    // a later merge of the dequeue's members keeps its `paused: false`, not a stale copy.
+    let resumed = serde_json::json!({"paused": false, "at": "t2", "dequeued_head": "aaa", "dequeued_at": "t1"});
+    assert!(store.update_engine_mark(&mark(&resumed, T0)).await.unwrap());
+    let later = T0 + Duration::minutes(5);
+    let again = serde_json::json!({"dequeued_head": "bbb", "dequeued_at": "t3"});
+    store.merge_engine_mark(&mark(&again, later)).await.unwrap();
+    // And a pause's members keep the dequeue just recorded.
+    let pause = serde_json::json!({"paused": true, "at": "t4"});
+    store.merge_engine_mark(&mark(&pause, later)).await.unwrap();
+    let marks = store.engine_marks(&k).await.unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(
+        marks[0].detail,
+        serde_json::json!({"paused": true, "at": "t4", "dequeued_head": "bbb", "dequeued_at": "t3"})
+    );
+    assert_eq!(marks[0].created_at, T0, "the mark keeps its creation time");
+    // A non-object detail is replaced by the members.
+    let k9 = key(9);
+    let scalar = serde_json::json!("old");
+    store
+        .put_engine_mark(&EngineMarkWrite {
+            key: &k9,
+            ..mark(&scalar, T0)
+        })
+        .await
+        .unwrap();
+    store
+        .merge_engine_mark(&EngineMarkWrite {
+            key: &k9,
+            ..mark(&pause, T0)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.engine_marks(&k9).await.unwrap()[0].detail,
+        serde_json::json!({"paused": true, "at": "t4"})
+    );
+    // Another PR's marks are untouched.
+    assert!(store.engine_marks(&key(8)).await.unwrap().is_empty());
+});
+
 store_matrix!(engine_marks_update_their_detail_in_place, |store: Arc<
     dyn Store,
 >| async move {

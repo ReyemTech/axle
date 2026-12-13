@@ -2296,6 +2296,11 @@ impl Store for PausingStore {
         self.inner.update_engine_mark(m).await
     }
 
+    async fn merge_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<()> {
+        self.before("merge_engine_mark").await;
+        self.inner.merge_engine_mark(m).await
+    }
+
     async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>> {
         self.before("engine_marks").await;
         self.inner.engine_marks(key).await

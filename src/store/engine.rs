@@ -399,6 +399,22 @@ pub struct EngineMarkWrite<'a> {
     pub now: OffsetDateTime,
 }
 
+/// The members `Store::merge_engine_mark` sets: `detail`'s non-null top-level members (none
+/// when it is not an object), the same for both backends.
+pub fn engine_mark_patch(detail: &serde_json::Value) -> serde_json::Value {
+    serde_json::Value::Object(
+        detail
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineMark {
     pub key: PrKey,

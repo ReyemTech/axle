@@ -708,6 +708,37 @@ impl SqliteStore {
         Ok(n == 1)
     }
 
+    pub(super) async fn merge_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<()> {
+        let in_scope = self.db.scope();
+        let patch = crate::store::engine_mark_patch(m.detail).to_string();
+        let mut tx = self.db.write().await?;
+        // One statement: the members set are merged into the row as it is at the write
+        // (`json_patch` keeps every member the patch does not name; a non-object detail is
+        // replaced), so a change to another member made meanwhile stays.
+        sqlx::query(
+            "INSERT INTO engine_marks
+                 (scope_id, id, forge, host, repo_path, number, head_sha, rule, detail,
+                  created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (scope_id, forge, host, repo_path, number, head_sha, rule) DO UPDATE
+                 SET detail = json_patch(engine_marks.detail, excluded.detail)",
+        )
+        .bind(in_scope)
+        .bind(Uuid::now_v7().to_string())
+        .bind(&m.key.forge)
+        .bind(&m.key.host)
+        .bind(&m.key.repo_path)
+        .bind(m.key.number)
+        .bind(m.head_sha)
+        .bind(m.rule)
+        .bind(&patch)
+        .bind(ts::enc(m.now))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub(super) async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>> {
         let in_scope = self.db.scope();
         let rows = sqlx::query(

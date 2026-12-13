@@ -1997,6 +1997,10 @@ impl Store for SqliteStore {
         SqliteStore::update_engine_mark(self, m).await
     }
 
+    async fn merge_engine_mark(&self, m: &super::EngineMarkWrite<'_>) -> StoreResult<()> {
+        SqliteStore::merge_engine_mark(self, m).await
+    }
+
     async fn engine_marks(&self, key: &super::PrKey) -> StoreResult<Vec<super::EngineMark>> {
         SqliteStore::engine_marks(self, key).await
     }
