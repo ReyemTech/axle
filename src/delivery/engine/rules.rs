@@ -939,9 +939,10 @@ impl RulePass {
     }
 
     /// The open round of sibling set `prs` on parent PR `parent` (in `key`'s repository), when
-    /// the live chain no longer reaches it: the parent PR merged or closed, or every sibling
-    /// did. `None` while the set stands, without a mark, once the engine closed it, or once
-    /// its task is finished.
+    /// the live chain no longer reaches it: the parent PR merged or closed, every sibling
+    /// did, or fewer than two siblings are still in it (open on the parent's branch, or on
+    /// another such sibling's) and no live sibling's pass reaches it. `None` while the set
+    /// stands, without a mark, once the engine closed it, or once its task is finished.
     async fn order_orphan(
         &self,
         key: &PrKey,
@@ -1010,7 +1011,48 @@ impl RulePass {
                         .join(", ")
                 )
             }
-            _ => return Ok(None),
+            // The parent is open: the round still stands while two or more siblings are in
+            // it, open and on the parent's branch, or on the branch of another sibling that
+            // is (an order being carried out, as `decide_set` reads "inside" the set). One
+            // closed and another retargeted elsewhere by hand leaves a broken round, and the
+            // open parent does not keep it alive. While a live (open, non-draft) sibling is
+            // still in it, that sibling's pass reaches the round through its chain and
+            // `decide_set` closes it; only a round no such pass reaches is closed here. A
+            // sibling not read yet counts as a live one in it.
+            Some(p) => {
+                let base = &p.change.source_branch;
+                let on_base: Vec<&str> = members
+                    .iter()
+                    .filter_map(|(_, s)| s.as_ref())
+                    .filter(|s| s.change.state == CrState::Open && s.change.target_branch == *base)
+                    .map(|s| s.change.source_branch.as_str())
+                    .collect();
+                let inside = |s: &PrSnapshot| {
+                    s.change.state == CrState::Open
+                        && (s.change.target_branch == *base
+                            || on_base.contains(&s.change.target_branch.as_str()))
+                };
+                let staying = members
+                    .iter()
+                    .filter(|(_, s)| s.as_ref().is_none_or(inside))
+                    .count();
+                let reached = members
+                    .iter()
+                    .any(|(_, s)| s.as_ref().is_none_or(|s| inside(s) && !s.change.draft));
+                if staying >= 2 || reached {
+                    return Ok(None);
+                }
+                format!(
+                    "fewer than two of siblings {} are still on `{}`, the branch of open \
+                     parent PR #{parent}",
+                    prs.iter()
+                        .map(|n| format!("#{n}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    base.replace('`', "")
+                )
+            }
+            None => return Ok(None),
         };
         // Carried out: the thread names the lower PR and every other sibling targets its
         // branch (GitHub leaves those; it retargets only PRs on the parent's branch).

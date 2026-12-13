@@ -61,6 +61,12 @@ pub struct OrderLocked<'a> {
     pub coordinator: Option<Uuid>,
 }
 
+/// Whether a post in `task`'s thread reaches `agent`: it owns or created the task.
+fn reaches(task: &Task, agent: Uuid) -> bool {
+    let agent = crate::domain::AgentId::from(agent);
+    task.owner_agent_id == Some(agent) || task.created_by.ids().0 == Some(agent)
+}
+
 fn plain(s: &str) -> String {
     defuse(&s.replace('`', ""))
 }
@@ -330,7 +336,10 @@ impl DeliveryService {
     }
 
     /// The rebase nudge for upper PR `pr` (`stack_order`): a note in its task with the exact
-    /// commands, and a wake of its owner (and of `r.agent`, the coordinator, when given).
+    /// commands, and a wake of its owner (and of `r.agent`, the coordinator, when given). A
+    /// coordinator that neither owns nor created the task also gets the commands addressed
+    /// to it, in the ordering task's thread, since a post in the upper task's thread does
+    /// not reach it.
     pub async fn engine_stack_order_wake(
         &self,
         task: &Task,
@@ -361,15 +370,49 @@ impl DeliveryService {
         let effect = self
             .engine_note(
                 task,
-                subject,
-                body,
+                subject.clone(),
+                body.clone(),
                 true,
                 WakeTrigger::Restack,
                 crate::domain::TaskEventKind::CiChanged,
                 since,
             )
             .await?;
-        if matches!(effect, Effect::Done(_))
+        // A post in the task's thread reaches only its owner and creator: a coordinator that
+        // is neither (an unowned task the human or another agent created) gets the commands
+        // addressed to it, in the ordering task's thread (the upper task's shows them once
+        // already). Also after a lost attempt posted the note but not this: the subject is
+        // the idempotency key, read back from that thread.
+        let mut sent = false;
+        if let Some(agent) = r.agent
+            && !reaches(task, agent)
+            && let Some(order) = self.store.get_task(TaskId::from(r.order_task)).await?
+            && !self.noted_since(&order, &subject, since).await?
+        {
+            let m = Message {
+                id: MessageId::new(),
+                project_id: Some(order.project_id),
+                from: Actor::Human,
+                to: Address::Agent(agent.into()),
+                subject: Some(subject),
+                body: format!(
+                    "PR #{number}'s task {} (\"{}\") has no owner, so you, the \
+                     coordinator, are asked to carry this out.\n\n{body}",
+                    task.id,
+                    plain(&task.title)
+                ),
+                importance: Importance::High,
+                task_id: Some(order.id),
+                reply_to: None,
+                created_at: self.clock.now(),
+                kind: MessageKind::System,
+                options: Vec::new(),
+            };
+            let m = self.store.insert_message(&m, None).await?;
+            self.notifier().message_created(&m).await;
+            sent = true;
+        }
+        if (sent || matches!(effect, Effect::Done(_)))
             && let Some(agent) = r.agent
         {
             self.order_wake(agent).await;

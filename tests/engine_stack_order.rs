@@ -1220,3 +1220,75 @@ store_matrix!(
         assert_eq!(f.done("note_stack_order_locked").await.len(), 1);
     }
 );
+
+// The upper PR's task has no owner and the human created it: a post in its thread reaches
+// nobody, so the coordinator (holding the parent PR's task) gets the rebase commands
+// addressed to it, in its own inbox, once.
+store_matrix!(
+    an_unowned_upper_sends_the_commands_to_the_coordinator,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let tp = f.task_pr(5, Some(&f.owner)).await;
+        let t6 = f.task_pr(6, None).await;
+        let t7 = f.task_pr(7, None).await;
+        f.set(tp, t6, t7).await;
+        f.run(true).await;
+        let order = f.order(tp).await;
+        f.reply(order.id, Actor::Human, "#6 at the bottom").await;
+        for _ in 0..3 {
+            f.run(true).await;
+        }
+        let inbox = f
+            .store
+            .inbox(
+                axle::store::Recipient::Agent {
+                    agent: f.owner.agent.id,
+                    session: f.owner.session.id,
+                },
+                &axle::store::InboxFilter::default(),
+                f.clock.now(),
+            )
+            .await
+            .unwrap();
+        let rebase: Vec<_> = inbox
+            .iter()
+            .filter(|i| {
+                i.message.body.contains(
+                    "git fetch origin && git rebase --onto origin/feat/6 origin/feat/5 feat/7",
+                )
+            })
+            .collect();
+        assert_eq!(rebase.len(), 1, "{inbox:?}");
+        let m = &rebase[0].message;
+        assert_eq!(m.to, Address::Agent(f.owner.agent.id));
+        assert_eq!(m.task_id, Some(order.id));
+        assert!(m.body.contains(&t7.to_string()), "{}", m.body);
+        assert!(m.body.contains("git push --force-with-lease"), "{}", m.body);
+        assert_eq!(f.done("wake_stack_order").await.len(), 1);
+    }
+);
+
+// #7 closes and #6 is retargeted onto `main` by hand while the parent PR stays open: no
+// sibling is on the parent's branch any more, so no live chain reaches the round. The
+// pointer marks find it, and the open parent does not keep it alive: it is cancelled once.
+store_matrix!(
+    a_broken_set_under_an_open_parent_cancels_the_round,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let tp = f.task_pr(5, Some(&f.owner)).await;
+        let t6 = f.task_pr(6, Some(&f.owner)).await;
+        let t7 = f.task_pr(7, Some(&f.owner)).await;
+        f.set(tp, t6, t7).await;
+        f.run(true).await;
+        let order = f.order(tp).await;
+        f.observed(&snap(7, "feat/5", json!({"change": {"state": "closed"}})))
+            .await;
+        f.observed(&snap(6, "main", json!({}))).await;
+        f.run(true).await;
+        assert_eq!(f.status(order.id).await, TaskStatus::Cancelled);
+        assert_eq!(f.status(tp).await, TaskStatus::Claimed);
+        f.run(true).await;
+        assert_eq!(f.done("close_stack_order").await.len(), 1);
+        assert_eq!(f.all_orders().await.len(), 1, "not asked again");
+    }
+);

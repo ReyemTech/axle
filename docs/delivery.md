@@ -1172,7 +1172,9 @@ goes at the bottom, once per set:
 4. **The rebase:** each other PR's task owner (the coordinator when that task has none) is
    told to run `git fetch origin && git rebase --onto origin/<lower> origin/<parent> <upper>`
    and `git push --force-with-lease`, once per decision and lower-PR head: a push to the
-   lower PR before the upper one shows the rebase asks again.
+   lower PR before the upper one shows the rebase asks again. When the coordinator is an
+   agent that neither owns nor created that task, it gets the commands addressed to it in
+   the ordering task's thread, naming the upper PR's task.
 5. **The retarget:** once that PR's head contains the lower PR's head, the engine moves its
    base to the lower PR's branch (the write credential; without one, the owner gets the
    `gh pr edit <n> --base <branch>` command). The proof is the PR's commit list; GitHub lists
@@ -1185,7 +1187,10 @@ goes at the bottom, once per set:
    retargets the siblings onto its base, so the engine finds the round through a mark each
    sibling carries, from any pass of the parent or a sibling, merged or closed ones included:
    it completes the task if every other PR already targets the lower branch, else cancels
-   it. A set that forms again after the engine closed
+   it. The same happens while the parent stays open once fewer than two siblings are still
+   on its branch (or on such a sibling's branch, as the order says) and no open sibling's
+   pass leads back to the round, for example one sibling closed and the other retargeted
+   by hand. A set that forms again after the engine closed
    its ordering task is asked anew; one you closed yourself is not asked again. A PR that
    joins (or a sibling that leaves) while a round is open (its task not done or cancelled) waits for that round to close, so
    two ordering tasks never pick competing bottoms; the changed set is asked next.
