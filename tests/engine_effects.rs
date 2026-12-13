@@ -29,9 +29,21 @@ struct Fx {
     clock: Arc<TestClock>,
     delivery: Arc<DeliveryService>,
     task: TaskId,
+    /// The task's open subtask, made before it was claimed (`fx_parent`).
+    child: Option<TaskId>,
 }
 
 async fn fx(store: Arc<dyn Store>) -> Fx {
+    fx_with(store, false).await
+}
+
+/// `fx` with an open subtask under the task, made before the task was claimed and its PR
+/// linked (a subtask asked for under a running task with a PR goes beside it instead).
+async fn fx_parent(store: Arc<dyn Store>) -> Fx {
+    fx_with(store, true).await
+}
+
+async fn fx_with(store: Arc<dyn Store>, with_child: bool) -> Fx {
     let clock = Arc::new(TestClock::new(T0));
     let tasks = TaskService::new(
         store.clone(),
@@ -78,6 +90,23 @@ async fn fx(store: Arc<dyn Store>) -> Fx {
         )
         .await
         .unwrap();
+    let child = if with_child {
+        let c = tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: p.id,
+                    parent_id: Some(t.id),
+                    title: "child".into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        Some(c.id)
+    } else {
+        None
+    };
     tasks.claim(&owner, t.id).await.unwrap();
     delivery.link_pr(Caller::Human, t.id, URL).await.unwrap();
     store
@@ -104,6 +133,7 @@ async fn fx(store: Arc<dyn Store>) -> Fx {
         clock,
         delivery,
         task: t.id,
+        child,
     }
 }
 
@@ -699,6 +729,67 @@ store_matrix!(
         store_snapshot(&f, &clean_at("bbbbbbbb2")).await;
         pass.run().await;
         assert_eq!(f.task().await.status, TaskStatus::Delivering);
+    }
+);
+
+/// The engine's `auto_complete` decisions recorded so far.
+async fn auto_complete_rows(f: &Fx) -> Vec<axle::store::EngineAction> {
+    f.store
+        .list_engine_actions(&axle::store::EngineActionFilter {
+            rule: Some("auto_complete".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+}
+
+store_matrix!(
+    engine_clean_pr_does_not_complete_a_parent_with_a_live_subtask,
+    |store: Arc<dyn Store>| async move {
+        // axl-212087ef: a clean PR linked to a parent whose subtask is still open.
+        let f = fx_parent(store).await;
+        let pass = live_pass(&f);
+        store_snapshot(&f, &clean_at("aaaaaaaa1")).await;
+        pass.run().await;
+        assert_eq!(f.task().await.status, TaskStatus::Claimed);
+        let rows = auto_complete_rows(&f).await;
+        assert!(
+            rows.iter()
+                .any(|r| r.reason.contains("1 subtask(s) not done or cancelled")),
+            "{rows:?}"
+        );
+        // The PR is still tracked on the parent.
+        assert_eq!(f.pr().await.number, Some(9));
+        // The last subtask closing runs the parent rule: the claimed parent goes to review
+        // (`children_complete`) for its owner, the normal flow; auto-complete never acted.
+        let tasks = TaskService::new(
+            f.store.clone(),
+            f.clock.clone(),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        );
+        tasks.cancel(Caller::Human, f.child.unwrap()).await.unwrap();
+        f.clock.advance(Duration::minutes(2));
+        pass.run().await;
+        assert_eq!(f.task().await.status, TaskStatus::Review);
+    }
+);
+
+store_matrix!(
+    engine_merged_pr_does_not_complete_a_parent_with_a_live_subtask,
+    |store: Arc<dyn Store>| async move {
+        let f = fx_parent(store).await;
+        store_snapshot(&f, &merged_released()).await;
+        live_pass(&f).run().await;
+        let t = f.task().await;
+        assert_eq!(t.status, TaskStatus::Claimed);
+        let rows = auto_complete_rows(&f).await;
+        assert!(
+            rows.iter()
+                .any(|r| r.reason.contains("1 subtask(s) not done or cancelled")),
+            "{rows:?}"
+        );
     }
 );
 

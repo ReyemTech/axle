@@ -606,6 +606,14 @@ impl RulePass {
             &self.log,
         )
         .await;
+        // A parent with live children is not auto-completed: one read of its children.
+        let live_children = self
+            .store
+            .children_of(&[f.task.id])
+            .await?
+            .iter()
+            .filter(|c| crate::store::LIVE_STATUSES.contains(&c.status))
+            .count();
         let task_id: Uuid = f.task.id.as_uuid();
         let ctx = RuleContext {
             task: Some(TaskLink {
@@ -613,6 +621,7 @@ impl RulePass {
                 status: f.task.status,
                 stage,
                 completed_at,
+                live_children,
             }),
             review_max_rounds: max,
             review_timeout: REVIEW_REQUEST_TIMEOUT,

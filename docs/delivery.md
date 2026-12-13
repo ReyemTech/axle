@@ -778,6 +778,14 @@ the engine finishes work its agent left `claimed`:
   findings on PR #12", a `reopened` event, and the usual review wake. Threads already open
   when the task was completed never send it back, and a merge never does.
 
+**Parents with live subtasks are skipped.** A task with any subtask that is not `done` or
+`cancelled` (a `delivering` subtask counts as live) is completed by neither a clean PR nor a
+merged one; the decision says "the task has N subtask(s) not done or cancelled". It stays
+`claimed` (or `blocked`) and its PRs stay on its stack. When its last subtask closes, the
+usual parent rule applies: a `claimed` parent goes to `review` for its owner, a parent Axle
+created finishes on its own, and a `blocked` parent whose PR merged is completed by the
+merged-PR rule on the next pass.
+
 `blocked`, `planning`, `review`, `requested` and `open` tasks are never completed by a clean
 PR. Every move is a guarded write, so reading the same state twice does nothing the second
 time. Whether review threads are resolved comes from the engine's GraphQL read of the
@@ -1038,7 +1046,7 @@ for a task that just left the in-flight set (done, or at its last stage):
 | `stack_retarget` | the PR's stacked parent merged (a chain of merged parents is followed to the first branch still open) | retargets the PR (with `delivery.retarget_stacked` and a write credential), or tells the owner the `gh pr edit` command, with restack guidance from the chain's merge methods |
 | `conflict_note` | the PR conflicts with its base while the task is `claimed` or `delivering` (once per head) | notes it and wakes the owner; a PR on an open stacked parent is told to restack |
 | `dequeue_note` | the open PR was removed from its merge queue while the task is `claimed` or `delivering`, at its current head, within the last 24 hours (once per removal) | notes it with GitHub's reason and wakes the owner (`dequeued`) to fix it and enqueue again |
-| `auto_complete` | `delivery.auto_complete`: every open PR of a `claimed` task is clean; or the stack merged into the default branch while the task is `claimed` or `blocked`; or new unresolved threads appear on a `delivering` task before Merged | completes the task, or sends it back to `claimed` |
+| `auto_complete` | `delivery.auto_complete`: (never for a parent with a subtask not `done` or `cancelled`) every open PR of a `claimed` task is clean; or the stack merged into the default branch while the task is `claimed` or `blocked`; or new unresolved threads appear on a `delivering` task before Merged | completes the task, or sends it back to `claimed` |
 | `stage_merged` | the PR merged into the default branch (or through merged stacked parents) and no PR of the stack is open | records Merged |
 | `release_stage` | a GitHub release (or tag, per the release source) that is not a draft or prerelease and matches the tag pattern contains the merge commit | records Released with that version (a released task that waits for Deployed is recorded in later versions that contain it too) |
 | `deploy_stage` | a successful GitHub deployment to the required environment contains the merge commit (another environment: its exact commit) | records Deployed (another environment: an `environment_deployed` note) |
