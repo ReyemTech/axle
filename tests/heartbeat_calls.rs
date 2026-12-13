@@ -442,3 +442,41 @@ store_matrix!(
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 );
+
+// The time-only write of a repeated busy report still clears a wake reservation made after
+// the beat read the row, as a full busy report does.
+store_matrix!(
+    turn_time_clears_a_reservation,
+    |store: Arc<dyn Store>| async move {
+        let pg = Bridge::new(store, true).await;
+        let id = pg.me.session.id;
+        pg.beat(lean(idle_beat())).await;
+        pg.clock.advance(Duration::seconds(30));
+        let now = pg.clock.now();
+        let reserved = pg
+            .state
+            .store
+            .reserve_session(&axle::store::Reservation {
+                session: id,
+                task: None,
+                now,
+                until: now + Duration::minutes(2),
+                live_since: now - Duration::seconds(90),
+                idle_before: now,
+                new_job: false,
+                allow_unsanctioned: false,
+            })
+            .await
+            .unwrap();
+        assert!(reserved);
+        assert!(pg.session().await.wake_until.is_some());
+        pg.state
+            .wake
+            .on_turn_time(id, TurnState::Busy, now)
+            .await
+            .unwrap();
+        let s = pg.session().await;
+        assert_eq!(s.turn_state, TurnState::Busy);
+        assert_eq!(s.wake_until, None);
+    }
+);

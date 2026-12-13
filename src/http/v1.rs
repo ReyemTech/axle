@@ -887,13 +887,9 @@ async fn heartbeat(
         BeatReport::Time => {
             // The same state with a newer report time: write the time alone (the store's
             // ordering guard needs it to refuse an older, delayed report), no routing.
-            if let (Some(at), Some(_)) = (reported_at, req.turn_state) {
-                match state
-                    .store
-                    .report_turn_at(id, req.turn_state, None, Some(at), state.clock.now())
-                    .await
-                {
-                    Ok(_) => state.throttle.report_time_written(id, at),
+            if let (Some(at), Some(turn)) = (reported_at, req.turn_state) {
+                match state.wake.on_turn_time(id, turn, at).await {
+                    Ok(()) => state.throttle.report_time_written(id, at),
                     Err(e) => eprintln!("axl: recording a heartbeat's turn time failed: {e}"),
                 }
             }

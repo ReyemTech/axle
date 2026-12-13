@@ -2062,6 +2062,27 @@ impl WakeService {
         Ok(())
     }
 
+    /// A heartbeat's repeated turn `state` with a newer report time `reported_at` (Postgres
+    /// mode, see `http::v1`): writes it without the routing a fresh report triggers. A busy
+    /// report that cleared a reservation made meanwhile still marks that wake delivered.
+    pub async fn on_turn_time(
+        &self,
+        session: SessionId,
+        state: TurnState,
+        reported_at: OffsetDateTime,
+    ) -> StoreResult<()> {
+        let now = self.clock.now();
+        let cleared = self
+            .store
+            .report_turn_at(session, Some(state), None, Some(reported_at), now)
+            .await?;
+        if let Some(s) = cleared {
+            self.follow_up(s, None, WakeOutcome::Delivered, None, now)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Routes `task`, open and sanctioned, never to whoever [`Self::exclusion`] names: the
     /// queue's, a given-back task's and an approved request's routing.
     pub async fn route_queued(
