@@ -583,9 +583,10 @@ pub fn stack_advice(candidates: &[StackCandidate<'_>]) -> Option<String> {
          with another; otherwise run `gh stack init --base main <branches…> && gh stack \
          submit` yourself. After theirs merges, run `gh stack rebase --upstack` on your \
          branch and push only your branch with `git push --force-with-lease` (or \
-         `git rebase --onto origin/main origin/{branch}` before a fetch prunes \
+         `git rebase --onto origin/main {}` before a fetch prunes \
          `origin/{branch}`).",
-        what(&base)
+        what(&base),
+        crate::delivery::engine::restack::shell_word(&format!("origin/{branch}"))
     );
     if base.open_pr.is_none() {
         s.push_str(&format!(

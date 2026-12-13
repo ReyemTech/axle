@@ -193,12 +193,17 @@ impl DeliveryService {
                 .and_then(|payload| payload["old_parent_tip"].as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| parent.head_sha.unwrap_or_else(|| "<old-parent-tip>".into()));
+            let onto = defuse(&format!(
+                "{} {}",
+                crate::delivery::engine::restack::shell_word(&format!("origin/{parent_ref}")),
+                crate::delivery::engine::restack::shell_word(&parent_tip)
+            ));
             (
                 format!("PR #{number} conflicts with parent PR #{parent_number}"),
                 format!(
                     "Your PR #{number} ({} of {}) conflicts with its parent `{parent_ref}` \
                      (#{parent_number}). It is stacked: restack, do not rebase onto main. \
-                     Run {command}, or `git rebase --onto origin/{parent_ref} {parent_tip}`, \
+                     Run {command}, or `git rebase --onto {onto}`, \
                      then `git push --force-with-lease`. Your parent PR is still \
                      open; never rebase this branch onto `main` until it merges. CI does not run \
                      checks on a conflicting PR, and Axle does not auto-complete it.",

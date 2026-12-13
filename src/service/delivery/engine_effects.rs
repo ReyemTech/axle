@@ -329,6 +329,9 @@ impl DeliveryService {
         let update = match fixed.parent {
             Some(p) => {
                 let base = defuse(&fixed.base.replace('`', ""));
+                let onto = defuse(&crate::delivery::engine::restack::shell_word(&format!(
+                    "origin/{base}"
+                )));
                 let command = defuse(&crate::delivery::engine::restack::restack_command(
                     &pr.url,
                     &pr.head_ref.as_deref().into_iter().collect::<Vec<_>>(),
@@ -336,7 +339,7 @@ impl DeliveryService {
                 format!(
                     "This PR is stacked on open parent PR #{p} (`{base}`): do not rebase it onto \
                      {branch} while the parent is open. Once the parent carries the fix, restack \
-                     with {command}, or `git rebase --onto origin/{base} <old-parent-tip>`, then \
+                     with {command}, or `git rebase --onto {onto} <old-parent-tip>`, then \
                      `git push --force-with-lease`, so CI runs again."
                 )
             }
@@ -432,6 +435,9 @@ impl DeliveryService {
     ) -> Result<Effect, DeliveryError> {
         let number = pr.number.unwrap_or_default();
         let base = defuse(&base.replace('`', ""));
+        let onto = defuse(&crate::delivery::engine::restack::shell_word(&format!(
+            "origin/{base}"
+        )));
         let short = &head[..head.len().min(7)];
         let command = defuse(&crate::delivery::engine::restack::restack_command(
             &pr.url,
@@ -444,7 +450,7 @@ impl DeliveryService {
                     "Your PR #{number} ({} of {}) conflicts with its parent `{base}` (#{p}). It \
                      is stacked: restack, do not rebase onto main. Run \
                      {command}, or \
-                     `git rebase --onto origin/{base} <old-parent-tip>`, then \
+                     `git rebase --onto {onto} <old-parent-tip>`, then \
                      `git push --force-with-lease`. Your parent PR is still open; never rebase this branch \
                      onto `main` until it merges. CI does not run checks on a conflicting PR, \
                      and Axle does not auto-complete it.",

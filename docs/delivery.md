@@ -1126,7 +1126,10 @@ branch based on its open parent. The checkout pulls the stack Axle registered on
 local tracking. Every restack command starts at the notified agent's own branch and pushes
 only the branches it names: `--upstack` rebases from the checked-out branch to the top, so
 the parent below is never rewritten, and the note never uses `gh stack push`, which pushes
-every branch in the stack, the parent's included. If a parent is force-pushed, Axle compares
+every branch in the stack, the parent's included. A branch above the notified one that `--upstack`
+also moved in that clone is left unpushed: it belongs to its own task, whose owner gets a
+restack note once the pushed branch moves. Branch names in these commands are shell-quoted
+when they hold characters a shell would interpret. If a parent is force-pushed, Axle compares
 the old and new heads; a rewrite sends one restack note and wake to the top task in the stack
 for that new head. That note checks out the parent's immediate child, not the parent, and
 pushes the branches from that child up to the top task's.

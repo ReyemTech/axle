@@ -218,6 +218,11 @@ impl DeliveryService {
             child, &branches,
         ));
         let child = defuse(&child.replace('`', ""));
+        let onto = defuse(&format!(
+            "{} {}",
+            crate::delivery::engine::restack::shell_word(&format!("origin/{parent_ref}")),
+            crate::delivery::engine::restack::shell_word(&cap_chars(old_parent_tip, 64))
+        ));
         let old_tip = cap_chars(old_parent_tip, 64);
         let new_tip = cap_chars(new_parent_tip, 64);
         let chain_label = chain
@@ -284,8 +289,7 @@ impl DeliveryService {
                      from `{old_tip}` to `{new_tip}`. \
                      Restack the open child PRs onto the new parent tip, starting at the \
                      immediate child `{child}` so `{parent_ref}` itself is never rebased or \
-                     pushed: run {command}, or run `git rebase --onto origin/{parent_ref} \
-                     {old_tip}` on `{child}`, push it with `git push --force-with-lease`, \
+                     pushed: run {command}, or run `git rebase --onto {onto}` on `{child}`, push it with `git push --force-with-lease`, \
                      and restack each higher child onto its own parent the same way, bottom \
                      up. Keep the stack based on its parent branch."
                 ),

@@ -160,21 +160,46 @@ pub(crate) fn markers(
         .collect()
 }
 
+/// `word` as one shell word for a copy-pasted command: left as is when it holds only
+/// characters a shell never interprets (or is a `<placeholder>`), otherwise single-quoted.
+/// Branch names come from other tasks' PRs, and Git allows `;`, `$` and `(` in them.
+/// Backticks are dropped first, since the result sits inside a Markdown code span.
+pub fn shell_word(word: &str) -> String {
+    let word = word.replace('`', "");
+    let placeholder = word.len() > 2
+        && word.starts_with('<')
+        && word.ends_with('>')
+        && !word[1..word.len() - 1].contains(['<', '>']);
+    let safe = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/-+@:%,=".contains(c));
+    if safe || placeholder {
+        word
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
 /// The `gh stack` restack command for a notified agent: check out `checkout` (its own PR
 /// URL or branch), rebase from that branch to the top (`--upstack` starts at the checked-out
 /// branch, so the parent below it is never rewritten), and push only `branches` with
 /// `--force-with-lease` (never `gh stack push`, which pushes every branch in the stack,
-/// the parent's included). Backticks are stripped; callers defuse the result.
+/// the parent's included). `--upstack` may also rebase branches above the last of
+/// `branches` in that clone; the command says to leave those unpushed, since their owners
+/// get their own restack note once the pushed branch moves. Every argument is one shell
+/// word ([`shell_word`]); callers defuse the result.
 pub fn restack_command(checkout: &str, branches: &[&str]) -> String {
-    let clean = |s: &str| s.replace('`', "");
     let branches = if branches.is_empty() {
         vec!["<your-branch>".to_string()]
     } else {
-        branches.iter().map(|b| clean(b)).collect()
+        branches.iter().map(|b| shell_word(b)).collect()
     };
     format!(
-        "`gh stack checkout {} && gh stack rebase --upstack && git push --force-with-lease origin {}`",
-        clean(checkout),
+        "`gh stack checkout {} && gh stack rebase --upstack && git push --force-with-lease origin {}` \
+         (push only the branches named here: a branch above them that the rebase also moved \
+         in this clone belongs to its own task, whose owner restacks it)",
+        shell_word(checkout),
         branches.join(" ")
     )
 }
@@ -230,8 +255,9 @@ pub fn restack_guidance(
         "Restack "
     };
     format!(
-        "{lead}onto `origin/{base}` with {gh}, or `git rebase --onto origin/{base} {}`.",
-        immediate.change.head_sha
+        "{lead}onto `origin/{base}` with {gh}, or `git rebase --onto {} {}`.",
+        shell_word(&format!("origin/{base}")),
+        shell_word(&immediate.change.head_sha)
     )
 }
 
@@ -293,5 +319,26 @@ mod tests {
             )
             .starts_with("Restack onto `origin/main`")
         );
+    }
+
+    #[test]
+    fn restack_commands_quote_branch_names_and_push_only_named_branches() {
+        assert_eq!(shell_word("feat/axl-1-x"), "feat/axl-1-x");
+        assert_eq!(
+            shell_word("https://github.com/o/r/pull/9"),
+            "https://github.com/o/r/pull/9"
+        );
+        assert_eq!(shell_word("<your-branch>"), "<your-branch>");
+        assert_eq!(shell_word("feat/$(touch x);y"), "'feat/$(touch x);y'");
+        assert_eq!(shell_word("it's"), r"'it'\''s'");
+        let c = restack_command("feat/a;rm", &["feat/a;rm", "feat/b"]);
+        assert!(
+            c.starts_with(
+                "`gh stack checkout 'feat/a;rm' && gh stack rebase --upstack && \
+                 git push --force-with-lease origin 'feat/a;rm' feat/b`"
+            ),
+            "{c}"
+        );
+        assert!(!c.contains("gh stack push"), "{c}");
     }
 }
