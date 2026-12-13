@@ -12,7 +12,8 @@
 //! 4. The PR is in an open stack but not right above its parent (it was retargeted, or is in
 //!    another stack): **unstack** that stack first; a later pass then adds or creates.
 //! 5. Siblings (two or more open PRs on the parent's branch) cannot share a linear stack:
-//!    skipped until a coordinator orders them (phase 3).
+//!    skipped until a coordinator orders them (`stack_order`, whose ordering task the skip
+//!    names once it is asked).
 //!
 //! With `delivery.register_stacks` off it skips. Without a write credential it tells the
 //! owner the `gh stack` commands instead. A PR whose parent merged and that GitHub (or
@@ -48,7 +49,8 @@ fn observed(s: &PrSnapshot) -> i64 {
         .map_or(0, |v| (v.since().unix_timestamp_nanos() / 1_000_000) as i64)
 }
 
-/// The skip for siblings on `branch`: `member` and the other open PRs targeting it.
+/// The skip for siblings on `branch`: `member` and the other open PRs targeting it, naming
+/// the ordering task `stack_order` asked for that set, when there is one.
 fn siblings_on(ctx: &RuleContext, branch: &str, member: i64) -> Option<String> {
     let mut on: Vec<i64> = ctx
         .siblings
@@ -62,8 +64,16 @@ fn siblings_on(ctx: &RuleContext, branch: &str, member: i64) -> Option<String> {
     on.push(member);
     on.sort_unstable();
     on.dedup();
+    let task = ctx
+        .stack_order
+        .sets
+        .iter()
+        .filter(|x| x.branch() == branch && x.numbers() == on)
+        .find_map(|x| x.ask.as_ref())
+        .map(|a| format!(" (ordering task {})", a.task))
+        .unwrap_or_default();
     Some(format!(
-        "siblings {} on {branch}: waiting for the order (phase 3)",
+        "siblings {} on {branch}: waiting for the order{task}",
         hashes(&on)
     ))
 }
@@ -550,7 +560,7 @@ pub(crate) mod tests {
         assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
         assert_eq!(
             d.reason(),
-            "siblings #8, #9 on feat/b: waiting for the order (phase 3)"
+            "siblings #8, #9 on feat/b: waiting for the order"
         );
     }
 
@@ -788,7 +798,7 @@ pub(crate) mod tests {
         assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
         assert_eq!(
             d.reason(),
-            "siblings #2, #4 on feat/a: waiting for the order (phase 3)"
+            "siblings #2, #4 on feat/a: waiting for the order"
         );
     }
 

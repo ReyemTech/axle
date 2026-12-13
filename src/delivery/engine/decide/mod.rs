@@ -22,6 +22,7 @@ pub mod main_red;
 pub mod queue_pause;
 pub mod release_stage;
 pub mod review_round;
+pub mod stack_order;
 pub mod stack_register;
 pub mod stack_retarget;
 pub mod stage_merged;
@@ -34,6 +35,7 @@ pub use dequeue_note::DequeueNote;
 pub use findings_note::FindingsNote;
 pub use release_stage::{DeployStage, ReleaseStage};
 pub use review_round::ReviewRound;
+pub use stack_order::StackOrder;
 pub use stack_register::StackRegister;
 pub use stack_retarget::StackRetarget;
 pub use stage_merged::StageMerged;
@@ -65,6 +67,7 @@ impl RuleId {
     pub const DEPLOY_STAGE: Self = Self("deploy_stage");
     pub const DEQUEUE_NOTE: Self = Self("dequeue_note");
     pub const STACK_REGISTER: Self = Self("stack_register");
+    pub const STACK_ORDER: Self = Self("stack_order");
 
     pub fn as_str(self) -> &'static str {
         self.0
@@ -164,6 +167,72 @@ pub enum ActionKind {
     Unstack { stack: i64, members: Vec<i64> },
     /// No stack write is sent (no write credential): the owner is told `command`.
     NoteStackCommand { command: String },
+    /// Ask `coordinator` (an agent; `None`: the human) which of the sibling PRs `prs` (on
+    /// parent PR `parent`'s branch `branch`) goes at the bottom: an ordering subtask of
+    /// `parent_task` holding `body` (the facts), the question with one quick reply per
+    /// sibling, and the ordering mark on the parent PR (`stack_order`).
+    AskStackOrder {
+        parent: i64,
+        prs: Vec<i64>,
+        branch: String,
+        parent_task: Uuid,
+        coordinator: Option<Uuid>,
+        recommended: i64,
+        body: String,
+    },
+    /// A note in the upper PR's task and a wake: rebase `upper_branch` from `parent_branch`
+    /// onto `lower_branch` (PR `lower`, the bottom the ordering task `order_task` chose) and
+    /// force-push. `fallback`: the coordinator (agent, woken; or the human) who carries it
+    /// out when the task has no owner; it also gets the commands addressed to it in the
+    /// ordering task's thread when a post in the upper task's thread does not reach it.
+    WakeStackOrder {
+        lower: i64,
+        lower_branch: String,
+        parent_branch: String,
+        upper_branch: String,
+        order_task: Uuid,
+        fallback: Option<stack_order::Coordinator>,
+    },
+    /// Retarget the PR onto `base`, the branch of PR `lower` it was rebased onto (the order
+    /// a coordinator chose; its parent did not merge).
+    RetargetStackOrder { lower: i64, base: String },
+    /// No retarget is sent (no write credential): the owner is told the `gh pr edit` command.
+    /// `order_task` and `fallback` as for `WakeStackOrder`: with no owner, the coordinator
+    /// gets the command addressed to it in the ordering task's thread.
+    NoteStackOrderRetarget {
+        lower: i64,
+        base: String,
+        order_task: Uuid,
+        fallback: Option<stack_order::Coordinator>,
+    },
+    /// A newer answer in the ordering task `order_task` names `chosen` at the bottom while the
+    /// earlier order, with `lower` at the bottom, is partly carried out (`moved` already
+    /// target `lower_branch`): it is refused, and the coordinator (`coordinator`; `None`: the
+    /// human) is told how to undo the moves first (back onto `parent_branch`).
+    NoteStackOrderLocked {
+        order_task: Uuid,
+        chosen: i64,
+        lower: i64,
+        lower_branch: String,
+        parent_branch: String,
+        moved: Vec<i64>,
+        coordinator: Option<Uuid>,
+    },
+    /// The unanswered ordering question of `order_task` goes to the human (Needs you).
+    EscalateStackOrder {
+        order_task: Uuid,
+        parent: i64,
+        prs: Vec<i64>,
+    },
+    /// Close the ordering task `order_task`: done (the order is in place) or cancelled (the
+    /// sibling set broke). A task change, not about an open PR: it is sent from a merged or
+    /// closed parent's or sibling's pass too.
+    CloseStackOrder {
+        order_task: Uuid,
+        parent: i64,
+        prs: Vec<i64>,
+        done: bool,
+    },
     /// An embedder's action, performed by the `ActionHandler` registered for `kind`.
     Custom {
         kind: String,
@@ -195,6 +264,13 @@ pub const BUILTIN_KINDS: &[&str] = &[
     "add_to_stack",
     "unstack",
     "note_stack_command",
+    "ask_stack_order",
+    "wake_stack_order",
+    "retarget_stack_order",
+    "note_stack_order_retarget",
+    "note_stack_order_locked",
+    "escalate_stack_order",
+    "close_stack_order",
 ];
 
 /// Whether `kind` is a built-in action-kind word.
@@ -229,6 +305,13 @@ impl ActionKind {
             Self::AddToStack { .. } => "add_to_stack",
             Self::Unstack { .. } => "unstack",
             Self::NoteStackCommand { .. } => "note_stack_command",
+            Self::AskStackOrder { .. } => "ask_stack_order",
+            Self::WakeStackOrder { .. } => "wake_stack_order",
+            Self::RetargetStackOrder { .. } => "retarget_stack_order",
+            Self::NoteStackOrderRetarget { .. } => "note_stack_order_retarget",
+            Self::NoteStackOrderLocked { .. } => "note_stack_order_locked",
+            Self::EscalateStackOrder { .. } => "escalate_stack_order",
+            Self::CloseStackOrder { .. } => "close_stack_order",
         }
     }
 
@@ -242,6 +325,7 @@ impl ActionKind {
                 | Self::CreateStack { .. }
                 | Self::AddToStack { .. }
                 | Self::Unstack { .. }
+                | Self::RetargetStackOrder { .. }
         )
     }
 
@@ -269,6 +353,12 @@ impl ActionKind {
                 | Self::AddToStack { .. }
                 | Self::Unstack { .. }
                 | Self::NoteStackCommand { .. }
+                | Self::AskStackOrder { .. }
+                | Self::WakeStackOrder { .. }
+                | Self::RetargetStackOrder { .. }
+                | Self::NoteStackOrderRetarget { .. }
+                | Self::NoteStackOrderLocked { .. }
+                | Self::EscalateStackOrder { .. }
         )
     }
 
@@ -337,6 +427,83 @@ impl ActionKind {
             }
             Self::Unstack { stack, members } => json!({ "stack": stack, "members": members }),
             Self::NoteStackCommand { command } => json!({ "command": command }),
+            // The body is the ordering task's own text, not repeated in the ledger.
+            Self::AskStackOrder {
+                parent,
+                prs,
+                branch,
+                parent_task,
+                coordinator,
+                recommended,
+                ..
+            } => json!({
+                "parent": parent,
+                "prs": prs,
+                "branch": branch,
+                "parent_task": parent_task,
+                "coordinator": coordinator,
+                "recommended": recommended,
+            }),
+            Self::WakeStackOrder {
+                lower,
+                lower_branch,
+                parent_branch,
+                upper_branch,
+                order_task,
+                fallback,
+            } => json!({
+                "lower": lower,
+                "lower_branch": lower_branch,
+                "parent_branch": parent_branch,
+                "upper_branch": upper_branch,
+                "order_task": order_task,
+                "fallback": fallback.map(stack_order::Coordinator::detail),
+            }),
+            Self::RetargetStackOrder { lower, base } => json!({ "lower": lower, "base": base }),
+            Self::NoteStackOrderRetarget {
+                lower,
+                base,
+                order_task,
+                fallback,
+            } => json!({
+                "lower": lower,
+                "base": base,
+                "order_task": order_task,
+                "fallback": fallback.map(stack_order::Coordinator::detail),
+            }),
+            Self::NoteStackOrderLocked {
+                order_task,
+                chosen,
+                lower,
+                lower_branch,
+                parent_branch,
+                moved,
+                coordinator,
+            } => json!({
+                "order_task": order_task,
+                "chosen": chosen,
+                "lower": lower,
+                "lower_branch": lower_branch,
+                "parent_branch": parent_branch,
+                "moved": moved,
+                "coordinator": coordinator,
+            }),
+            Self::EscalateStackOrder {
+                order_task,
+                parent,
+                prs,
+            } => json!({ "order_task": order_task, "parent": parent, "prs": prs }),
+            Self::CloseStackOrder {
+                order_task,
+                parent,
+                prs,
+                done,
+            } => json!({
+                "order_task": order_task,
+                "parent": parent,
+                "prs": prs,
+                "done": done,
+            }),
             Self::Custom { payload, .. } => payload.clone(),
         }
     }
@@ -525,6 +692,9 @@ pub struct RuleContext<'a> {
     /// What `auto_merge` reads: its settings, and the stack around the PR while it is not
     /// off (`auto_merge::off()` when the engine does not fill it).
     pub auto_merge: &'a auto_merge::AutoMergeContext,
+    /// What `stack_order` reads: the sibling sets the PR is in (`stack_order::none()` when
+    /// the engine does not fill it).
+    pub stack_order: &'a stack_order::StackOrderContext,
 }
 
 /// Embedder data for rules, by name.
@@ -738,6 +908,7 @@ pub(crate) mod tests {
             delivery: default_delivery(),
             extensions: no_extensions(),
             auto_merge: auto_merge::off(),
+            stack_order: stack_order::none(),
         }
     }
 

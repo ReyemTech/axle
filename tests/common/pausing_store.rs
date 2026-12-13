@@ -65,7 +65,8 @@ impl PausingStore {
     }
 
     /// Makes the next call to `method` fail with a store error, before it reaches the inner
-    /// store. Only `record_version`, `metrics_counts`, `insert_signal` and `advance_stage` check it.
+    /// store. Only selected methods check it (`record_version`, `metrics_counts`, `insert_signal`,
+    /// `advance_stage`, `transition_task`, …: those that call `maybe_fail`).
     pub fn fail_once(&self, method: &'static str) {
         *self.failing.lock().unwrap() = Some(method);
     }
@@ -1029,6 +1030,7 @@ impl Store for PausingStore {
 
     async fn transition_task(&self, req: &TransitionRequest) -> StoreResult<Option<Transitioned>> {
         self.before("transition_task").await;
+        self.maybe_fail("transition_task")?;
         self.inner.transition_task(req).await
     }
 

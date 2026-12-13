@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde_json::json;
 use uuid::Uuid;
 
+use super::ancestry::Ancestry;
 use super::backfill::{BackfillPr, backfill};
 use super::compare::{
     AUTO_COMPLETE_REOPEN, CAP_COMMENT, EngineSide, NO_LEGACY, NoteSeen, OldEvidence, OldSide,
@@ -20,6 +21,9 @@ use super::decide::auto_complete::{parent_rank, stack_landing};
 use super::decide::auto_merge::{self, AutoMergeContext, Candidate, Mode};
 use super::decide::marks::{
     CAP_REACHED, PATCH_HASH, REQUESTED_HEAD, REVIEWED_COMMITS, REVIEWED_HEAD,
+};
+use super::decide::stack_order::{
+    self, Coordinator, OrderAsk, SetMember, SiblingSet, StackOrderContext, ThreadPost,
 };
 use super::decide::{
     DeliveryContext, Extensions, MAX_PARENTS, MAX_STACK_PARENTS, REVIEW_REQUEST_TIMEOUT,
@@ -160,6 +164,9 @@ pub struct RulePass {
     extensions: Arc<Extensions>,
     /// An open PR whose snapshot is older than this is not decided on (`None`: any age).
     max_snapshot_age: Option<time::Duration>,
+    /// Ancestry reads for `stack_order` (`with_ancestry`); `None`: only the stored commits
+    /// prove a rebase.
+    ancestry: Option<Arc<dyn Ancestry>>,
     log: LogSink,
 }
 
@@ -381,6 +388,7 @@ impl RulePass {
             registry: Arc::new(RuleRegistry::builtin()),
             extensions: Arc::new(no_extensions().clone()),
             max_snapshot_age: None,
+            ancestry: None,
             store,
             clock,
             host,
@@ -418,6 +426,14 @@ impl RulePass {
     /// out of date. The engine passes twice its reconcile interval.
     pub fn with_max_snapshot_age(mut self, max: time::Duration) -> Self {
         self.max_snapshot_age = Some(max);
+        self
+    }
+
+    /// Asks `ancestry` whether an upper PR's head contains the chosen lower PR's head when the
+    /// upper's stored commit list was cut (`stack_order`). Each answer is cached as a mark on
+    /// the upper PR's head, so one pair of heads costs one read.
+    pub fn with_ancestry(mut self, ancestry: Arc<dyn Ancestry>) -> Self {
+        self.ancestry = Some(ancestry);
         self
     }
 
@@ -605,6 +621,543 @@ impl RulePass {
             }
         }
         Ok(out)
+    }
+
+    /// The task linked to PR `number` (head branch `source`) in `repo`, if any.
+    async fn linked_task(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        source: &str,
+    ) -> StoreResult<Option<crate::domain::Task>> {
+        let rows = self
+            .store
+            .prs_by_branch(&repo.to_string(), source, BranchSide::Head)
+            .await?;
+        let mut found = None;
+        for pr in rows.iter().filter(|p| p.number == Some(number)) {
+            if let Some(t) = self.store.get_task(pr.task_id).await? {
+                let live = !matches!(
+                    t.status,
+                    crate::domain::TaskStatus::Done | crate::domain::TaskStatus::Cancelled
+                );
+                if live {
+                    return Ok(Some(t));
+                }
+                found.get_or_insert(t);
+            }
+        }
+        Ok(found)
+    }
+
+    /// What `stack_order` reads for `snap`: the sibling set on its own target branch (it and
+    /// `siblings` targeting it, below an open parent), and every set an ordering mark on its
+    /// parent or grandparent records with it in it (a lower PR left alone on the parent's
+    /// branch, or an upper PR already moved onto the lower one). Each set carries its
+    /// members' snapshots and tasks, the coordinator, and the ordering task with its thread.
+    /// Empty while `delivery.register_stacks` is off.
+    async fn stack_order(
+        &self,
+        repo: &RepoRef,
+        snap: &PrSnapshot,
+        parents: &[PrSnapshot],
+        siblings: &[PrSnapshot],
+        settings: &crate::settings::Effective,
+    ) -> StoreResult<StackOrderContext> {
+        let mut out = StackOrderContext {
+            sets: Vec::new(),
+            orphans: Vec::new(),
+            escalate_after: time::Duration::hours(settings.escalate_after_hours()),
+        };
+        if !settings.register_stacks() {
+            return Ok(out);
+        }
+        let key = snap.key();
+        let number = snap.change.number;
+        // Rounds the live chain no longer reaches, found through this PR's own marks: as the
+        // parent (the ordering mark), or as a sibling (the pointer the ask left). Read on
+        // every pass, the PR's open or not: once the parent merges or closes, GitHub retargets
+        // the siblings, and nothing else leads back to the round.
+        for m in self.store.engine_marks(&key).await? {
+            if m.head_sha != stack_order::MARK_HEAD && m.head_sha != stack_order::MEMBER_HEAD {
+                continue;
+            }
+            let Some((_, p, prs)) = stack_order::parse_mark_rule(&m.rule) else {
+                continue;
+            };
+            let mine = if m.head_sha == stack_order::MARK_HEAD {
+                p == number
+            } else {
+                prs.contains(&number)
+            };
+            if !mine {
+                continue;
+            }
+            if let Some(o) = self.order_orphan(&key, p, prs).await?
+                && !out.orphans.iter().any(|x| x.task == o.task)
+            {
+                out.orphans.push(o);
+            }
+        }
+        if snap.change.state != CrState::Open {
+            return Ok(out);
+        }
+        // (parent snapshot, sorted numbers)
+        let mut wanted: Vec<(PrSnapshot, Vec<i64>)> = Vec::new();
+        for parent in parents.iter().take(2) {
+            let pkey = parent.key();
+            for m in self.store.engine_marks(&pkey).await? {
+                if m.head_sha != stack_order::MARK_HEAD {
+                    continue;
+                }
+                let Some((_, p, prs)) = stack_order::parse_mark_rule(&m.rule) else {
+                    continue;
+                };
+                if p == parent.change.number && prs.contains(&number) {
+                    wanted.push((parent.clone(), prs));
+                }
+            }
+        }
+        if let Some(parent) = parents
+            .first()
+            .filter(|p| p.change.state == CrState::Open)
+            .filter(|p| p.change.source_branch == snap.change.target_branch)
+        {
+            let mut prs: Vec<i64> = siblings
+                .iter()
+                .filter(|x| x.change.target_branch == snap.change.target_branch)
+                .map(|x| x.change.number)
+                .collect();
+            if !prs.is_empty() {
+                prs.push(number);
+                prs.sort_unstable();
+                prs.dedup();
+                // A round still open on this parent for a different set that shares a PR
+                // (a sibling joined or left mid-round): finish it first, so two ordering
+                // tasks never pick competing bottoms. The set is asked again once it closes.
+                let mut busy = false;
+                for m in self.store.engine_marks(&parent.key()).await? {
+                    if m.head_sha != stack_order::MARK_HEAD
+                        || m.detail[stack_order::MARK_CLOSED].as_bool() == Some(true)
+                    {
+                        continue;
+                    }
+                    if let Some((_, p, w)) = stack_order::parse_mark_rule(&m.rule)
+                        && p == parent.change.number
+                        && w != prs
+                        && w.iter().any(|n| prs.contains(n))
+                    {
+                        // Only while its task is still live: one closed by hand ends the round.
+                        let live = match m.detail[stack_order::MARK_TASK]
+                            .as_str()
+                            .and_then(|t| Uuid::parse_str(t).ok())
+                        {
+                            Some(t) => self
+                                .store
+                                .get_task(crate::domain::TaskId::from(t))
+                                .await?
+                                .is_some_and(|t| {
+                                    !matches!(
+                                        t.status,
+                                        crate::domain::TaskStatus::Done
+                                            | crate::domain::TaskStatus::Cancelled
+                                    )
+                                }),
+                            None => false,
+                        };
+                        if live {
+                            busy = true;
+                            break;
+                        }
+                    }
+                }
+                if !busy
+                    && !wanted
+                        .iter()
+                        .any(|(p, w)| p.change.number == parent.change.number && *w == prs)
+                {
+                    wanted.push((parent.clone(), prs));
+                }
+            }
+        }
+        for (parent, prs) in wanted {
+            let parent_task = self
+                .linked_task(repo, parent.change.number, &parent.change.source_branch)
+                .await?;
+            let mut members = Vec::new();
+            let mut tasks = Vec::new();
+            for n in &prs {
+                let snapshot = if *n == number {
+                    Some(snap.clone())
+                } else {
+                    self.snapshot_of(&key, *n).await?
+                };
+                let task = match &snapshot {
+                    Some(s) => self.linked_task(repo, *n, &s.change.source_branch).await?,
+                    None => None,
+                };
+                // Another PR's snapshot is read as stored: one the drain did not refresh
+                // holds an old head, which proves no rebase.
+                let stale = *n != number
+                    && snapshot.as_ref().is_some_and(|s| {
+                        self.max_snapshot_age
+                            .and_then(|max| stale_by(s, max, self.clock.now()))
+                            .is_some()
+                    });
+                members.push(SetMember {
+                    number: *n,
+                    snapshot,
+                    stale,
+                    task: task.as_ref().map(|t| t.id.as_uuid()),
+                    owner: task
+                        .as_ref()
+                        .and_then(|t| t.owner_agent_id)
+                        .map(|a| a.as_uuid()),
+                });
+                tasks.push(task);
+            }
+            // The coordinator: the live agent holding the parent PR's task; else the owner of
+            // the parent task every sibling's task shares; else the human.
+            let held = |t: &crate::domain::Task| {
+                (t.owner_session_id.is_some()
+                    && !matches!(
+                        t.status,
+                        crate::domain::TaskStatus::Done | crate::domain::TaskStatus::Cancelled
+                    ))
+                .then_some(t.owner_agent_id)
+                .flatten()
+            };
+            let mut coordinator = parent_task.as_ref().and_then(held);
+            if coordinator.is_none() {
+                let shared: Option<crate::domain::TaskId> = match tasks.first() {
+                    Some(Some(first)) => first.parent_id.filter(|p| {
+                        tasks
+                            .iter()
+                            .all(|t| t.as_ref().is_some_and(|t| t.parent_id == Some(*p)))
+                    }),
+                    _ => None,
+                };
+                if let Some(p) = shared
+                    && let Some(t) = self.store.get_task(p).await?
+                {
+                    coordinator = held(&t).or(t.owner_agent_id);
+                }
+            }
+            let coordinator =
+                coordinator.map_or(Coordinator::Human, |a| Coordinator::Agent(a.as_uuid()));
+            let rule = stack_order::mark_rule(&key.repo_path, parent.change.number, &prs);
+            let mark = self
+                .store
+                .engine_marks(&parent.key())
+                .await?
+                .into_iter()
+                .find(|m| m.rule == rule && m.head_sha == stack_order::MARK_HEAD);
+            // A mark whose task the engine closed: the set formed again, a new round.
+            let mut previous = None;
+            let mark = match mark {
+                Some(m) if m.detail[stack_order::MARK_CLOSED].as_bool() == Some(true) => {
+                    previous = m.detail[stack_order::MARK_TASK]
+                        .as_str()
+                        .and_then(|t| Uuid::parse_str(t).ok());
+                    None
+                }
+                other => other,
+            };
+            let ask = match mark {
+                None => None,
+                Some(m) => {
+                    let task = m.detail[stack_order::MARK_TASK]
+                        .as_str()
+                        .and_then(|t| Uuid::parse_str(t).ok());
+                    match task {
+                        None => None,
+                        Some(task) => {
+                            let id = crate::domain::TaskId::from(task);
+                            let row = self.store.get_task(id).await?;
+                            let status = row.as_ref().map(|t| t.status);
+                            let thread = self.order_thread(row.as_ref(), id).await?;
+                            Some(OrderAsk {
+                                task,
+                                status,
+                                asked_at: m.detail[stack_order::MARK_ASKED_AT]
+                                    .as_str()
+                                    .and_then(|a| {
+                                        time::OffsetDateTime::parse(
+                                            a,
+                                            &time::format_description::well_known::Rfc3339,
+                                        )
+                                        .ok()
+                                    })
+                                    .unwrap_or(m.created_at),
+                                coordinator: m.detail[stack_order::MARK_COORDINATOR]
+                                    .as_str()
+                                    .and_then(|a| Uuid::parse_str(a).ok()),
+                                escalated: !m.detail[stack_order::MARK_ESCALATED_AT].is_null(),
+                                closing: m.detail[stack_order::MARK_CLOSING].as_bool()
+                                    == Some(true),
+                                thread,
+                            })
+                        }
+                    }
+                }
+            };
+            let rebased = self.rebased(&key, snap, &members, ask.as_ref()).await?;
+            out.sets.push(SiblingSet {
+                parent,
+                parent_task: parent_task.map(|t| t.id.as_uuid()),
+                members,
+                coordinator,
+                ask,
+                previous,
+                rebased,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The ordering task's thread, oldest first. The task's opening message is the facts body
+    /// the engine wrote (its recommendation names a PR "at the bottom"): never an answer.
+    async fn order_thread(
+        &self,
+        row: Option<&crate::domain::Task>,
+        id: crate::domain::TaskId,
+    ) -> StoreResult<Vec<ThreadPost>> {
+        let title = row.map(|t| t.title.clone());
+        Ok(self
+            .store
+            .task_thread(id)
+            .await?
+            .into_iter()
+            .enumerate()
+            .map(|(i, m)| ThreadPost {
+                engine: m.kind == MessageKind::System
+                    || (i == 0 && title.is_some() && m.subject == title),
+                body: m.body,
+                at: m.created_at,
+            })
+            .collect())
+    }
+
+    /// The open round of sibling set `prs` on parent PR `parent` (in `key`'s repository), when
+    /// the live chain no longer reaches it: the parent PR merged or closed, every sibling
+    /// did, or fewer than two siblings are still in it (open on the parent's branch, or on
+    /// another such sibling's) and no live sibling's pass reaches it. `None` while the set
+    /// stands, without a mark, once the engine closed it, or once its task is finished.
+    async fn order_orphan(
+        &self,
+        key: &PrKey,
+        parent: i64,
+        prs: Vec<i64>,
+    ) -> StoreResult<Option<stack_order::Orphan>> {
+        let pkey = PrKey {
+            number: parent,
+            ..key.clone()
+        };
+        let rule = stack_order::mark_rule(&key.repo_path, parent, &prs);
+        let Some(m) = self
+            .store
+            .engine_marks(&pkey)
+            .await?
+            .into_iter()
+            .find(|m| m.rule == rule && m.head_sha == stack_order::MARK_HEAD)
+        else {
+            return Ok(None);
+        };
+        if m.detail[stack_order::MARK_CLOSED].as_bool() == Some(true) {
+            return Ok(None);
+        }
+        let Some(task) = m.detail[stack_order::MARK_TASK]
+            .as_str()
+            .and_then(|t| Uuid::parse_str(t).ok())
+        else {
+            return Ok(None);
+        };
+        let id = crate::domain::TaskId::from(task);
+        let row = self.store.get_task(id).await?;
+        match row.as_ref().map(|t| t.status) {
+            None => return Ok(None),
+            // Closed by the engine, its `closed` flag lost: the close runs again to write it.
+            Some(st @ (crate::domain::TaskStatus::Done | crate::domain::TaskStatus::Cancelled)) => {
+                if m.detail[stack_order::MARK_CLOSING].as_bool() != Some(true) {
+                    return Ok(None);
+                }
+                return Ok(Some(stack_order::Orphan {
+                    task,
+                    parent,
+                    prs,
+                    done: st == crate::domain::TaskStatus::Done,
+                    why: format!("the ordering task {task} is {}", st.as_str()),
+                }));
+            }
+            Some(_) => {}
+        }
+        let mut members = Vec::new();
+        for n in &prs {
+            members.push((*n, self.snapshot_of(key, *n).await?));
+        }
+        let why = match self.snapshot_of(key, parent).await? {
+            Some(p) if p.change.state != CrState::Open => {
+                format!("parent PR #{parent} is {}", p.change.state.as_str())
+            }
+            _ if members
+                .iter()
+                .all(|(_, s)| s.as_ref().is_some_and(|s| s.change.state != CrState::Open)) =>
+            {
+                format!(
+                    "siblings {} all merged or closed",
+                    prs.iter()
+                        .map(|n| format!("#{n}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+            // The parent is open: the round still stands while two or more siblings are in
+            // it, open and on the parent's branch, or on the branch of another sibling that
+            // is (an order being carried out, as `decide_set` reads "inside" the set). One
+            // closed and another retargeted elsewhere by hand leaves a broken round, and the
+            // open parent does not keep it alive. While a live (open, non-draft) sibling is
+            // still in it, that sibling's pass reaches the round through its chain and
+            // `decide_set` closes it; only a round no such pass reaches is closed here. A
+            // sibling not read yet counts as a live one in it.
+            Some(p) => {
+                let base = &p.change.source_branch;
+                let on_base: Vec<&str> = members
+                    .iter()
+                    .filter_map(|(_, s)| s.as_ref())
+                    .filter(|s| s.change.state == CrState::Open && s.change.target_branch == *base)
+                    .map(|s| s.change.source_branch.as_str())
+                    .collect();
+                let inside = |s: &PrSnapshot| {
+                    s.change.state == CrState::Open
+                        && (s.change.target_branch == *base
+                            || on_base.contains(&s.change.target_branch.as_str()))
+                };
+                let staying = members
+                    .iter()
+                    .filter(|(_, s)| s.as_ref().is_none_or(inside))
+                    .count();
+                let reached = members
+                    .iter()
+                    .any(|(_, s)| s.as_ref().is_none_or(|s| inside(s) && !s.change.draft));
+                if staying >= 2 || reached {
+                    return Ok(None);
+                }
+                format!(
+                    "fewer than two of siblings {} are still on `{}`, the branch of open \
+                     parent PR #{parent}",
+                    prs.iter()
+                        .map(|n| format!("#{n}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    base.replace('`', "")
+                )
+            }
+            None => return Ok(None),
+        };
+        // Carried out: the thread names the lower PR and every other sibling targets its
+        // branch (GitHub leaves those; it retargets only PRs on the parent's branch).
+        let thread = self.order_thread(row.as_ref(), id).await?;
+        let set: Vec<SetMember> = members
+            .iter()
+            .map(|(n, s)| SetMember {
+                number: *n,
+                snapshot: s.clone(),
+                task: None,
+                owner: None,
+                stale: false,
+            })
+            .collect();
+        let lower = stack_order::effective_lower(&thread, &set).and_then(|l| {
+            members
+                .iter()
+                .find(|(n, _)| *n == l)
+                .and_then(|(_, s)| s.clone())
+        });
+        let done = lower.is_some_and(|low| {
+            members
+                .iter()
+                .filter(|(n, _)| *n != low.change.number)
+                .all(|(_, s)| {
+                    s.as_ref()
+                        .is_some_and(|s| s.change.target_branch == low.change.source_branch)
+                })
+        });
+        Ok(Some(stack_order::Orphan {
+            task,
+            parent,
+            prs,
+            done,
+            why,
+        }))
+    }
+
+    /// Whether `snap`, an upper PR of an answered round, is shown to contain the chosen lower
+    /// PR's current head by an ancestry read: only when its stored commits were cut (a full
+    /// list answers by itself, `stack_order::pushed`) and it does not target the lower yet.
+    /// A definite answer is cached as a mark on the upper's head (rule
+    /// `stack_order_contains:{lower head}`), so each pair of heads is read once.
+    async fn rebased(
+        &self,
+        key: &PrKey,
+        snap: &PrSnapshot,
+        members: &[SetMember],
+        ask: Option<&OrderAsk>,
+    ) -> StoreResult<bool> {
+        let Some(ask) = ask.filter(|a| {
+            a.status.is_some_and(|s| {
+                !matches!(
+                    s,
+                    crate::domain::TaskStatus::Done | crate::domain::TaskStatus::Cancelled
+                )
+            })
+        }) else {
+            return Ok(false);
+        };
+        let Some(lower) = stack_order::effective_lower(&ask.thread, members) else {
+            return Ok(false);
+        };
+        let Some(low) = members
+            .iter()
+            .find(|m| m.number == lower)
+            .and_then(|m| m.snapshot.as_ref())
+        else {
+            return Ok(false);
+        };
+        if lower == snap.change.number
+            || snap.change.commits_complete
+            || snap.change.target_branch == low.change.source_branch
+            || low.change.head_sha.is_empty()
+            || stack_order::pushed(snap, low)
+        {
+            return Ok(false);
+        }
+        let rule = format!("{}{}", stack_order::CONTAINS_PREFIX, low.change.head_sha);
+        let head = snap.change.head_sha.as_str();
+        if let Some(m) = self
+            .store
+            .engine_marks(key)
+            .await?
+            .into_iter()
+            .find(|m| m.rule == rule && m.head_sha == head)
+        {
+            return Ok(m.detail["contains"].as_bool() == Some(true));
+        }
+        let (Some(ancestry), Some(repo)) = (&self.ancestry, RepoRef::parse(&snap.repo.path)) else {
+            return Ok(false);
+        };
+        let Some(contains) = ancestry.contains(&repo, &low.change.head_sha, head).await else {
+            return Ok(false);
+        };
+        self.store
+            .put_engine_mark(&crate::store::EngineMarkWrite {
+                key,
+                head_sha: head,
+                rule: &rule,
+                detail: &json!({ "contains": contains }),
+                now: self.clock.now(),
+            })
+            .await?;
+        Ok(contains)
     }
 
     /// The system notes in `task`'s thread, as the comparator and the backfill read them.
@@ -885,6 +1438,9 @@ impl RulePass {
             .await?;
         let siblings = self.siblings(&repo, &snap, &parents).await?;
         let stack_members = self.stack_members(&snap).await?;
+        let stack_order = self
+            .stack_order(&repo, &snap, &parents, &siblings, &settings)
+            .await?;
         let delivery = DeliveryContext::of(&f.delivery);
         let credential = self.write_key(&repo).await;
         let mut marks = self.store.engine_marks(&key).await?;
@@ -939,6 +1495,7 @@ impl RulePass {
             delivery: &delivery,
             extensions: &self.extensions,
             auto_merge: auto_merge_ctx.as_ref().unwrap_or(auto_merge::off()),
+            stack_order: &stack_order,
         };
         let decisions = decide(&self.registry, &snap, &marks, &ctx, now);
         let head = snap.change.head_sha.as_str();

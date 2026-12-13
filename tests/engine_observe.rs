@@ -1202,6 +1202,7 @@ store_matrix!(deployments_failure_keeps_the_release_facts, |store: Arc<
         delivery: &dc,
         extensions: no_extensions(),
         auto_merge: axle::delivery::engine::decide::auto_merge::off(),
+        stack_order: axle::delivery::engine::decide::stack_order::none(),
     };
     assert!(
         matches!(release_rule(&s, &ctx), Decision::Act(_)),

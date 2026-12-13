@@ -1056,6 +1056,7 @@ for a task that just left the in-flight set (done, or at its last stage):
 | `deploy_stage` | a successful GitHub deployment to the required environment contains the merge commit (another environment: its exact commit) | records Deployed (another environment: an `environment_deployed` note) |
 | `auto_merge` | `delivery.auto_merge` is `shadow` or `on`: a `delivering` task's PR (no open subtasks) is open at the head Axle shows, reviewed clean by the configured reviewer, green, not held by a red main, low risk under `delivery.auto_merge_tiers`, not a release PR (unless `delivery.auto_merge_release_prs`), and clean on GitHub (or blocked, only by a merge queue); `delivery.auto_merge_paused` or a pause on the PR stops it | **records only, in this release:** on the bottom PR of a stack, "would merge #A, #B" for the bottom and each stacked PR above it that clears its own gates; a PR above the bottom is covered by that decision or waits on the PR below it that does not clear. Nothing is merged or sent; merging arrives in a later release |
 | `stack_register` | `delivery.register_stacks`: the open, non-draft PR targets an open linked PR's branch, in a chain of open PRs down to the default branch, and GitHub does not show it right above that parent in a stack ([stacked pull requests](#stacked-pull-requests)) | registers the chain as a GitHub stack, adds to the parent's stack, or unstacks a stack that no longer matches (with a write credential), or tells the owner the `gh stack` commands |
+| `stack_order` | `delivery.register_stacks`: two or more open PRs target the same open parent PR's branch, which a linear stack cannot hold | creates an "Order stack" task related to the parent PR's task and asks the coordinator (the agent holding the parent PR's task, else the owner of the siblings' shared parent task, else you, in Needs you) which PR goes at the bottom with one quick reply per PR ("#N at the bottom"; posting that text in the task's thread works too); then tells each other PR's owner the `git rebase --onto` and `git push --force-with-lease` commands, retargets the PR onto the bottom PR's branch once the push shows (or tells the owner `gh pr edit <n> --base <branch>` without a write credential), asks you after `needs_you.escalate_after_hours` without an answer, and completes the task once the order is stacked (without a write credential, once every other PR targets the bottom PR's branch: registering the stack is then `stack_register`'s own note) (cancels it once the set breaks, including when the parent PR merges or closes; refuses a changed bottom once part of the order is carried out) |
 
 For `release_stage` and `deploy_stage` the engine reads, per repository and pass, one release
 (or tag) list, one deployment list (and up to 5 deployment statuses) and at most 10 compares,
@@ -1135,7 +1136,8 @@ The engine reads which stack each PR is in once per pass and acts only on what i
 - **The PR is in a stack, but not right above its parent** (it was retargeted, or sits in
   another stack): it unstacks that stack first; a later pass adds or creates.
 - **Two or more open PRs on the same branch anywhere in the chain** (siblings) cannot share a
-  linear stack: the PR is skipped until their order is decided.
+  linear stack: the PR is skipped until their order is decided
+  ([sibling order](#sibling-order)).
 - **A draft PR in the chain** is not registered: the PR is skipped until its parents are
   ready for review.
 
@@ -1145,6 +1147,66 @@ GitHub refuses (403), the task thread names that permission once. Without a writ
 the task thread gives the `gh stack init --base <trunk> <branches…> && gh stack submit`
 command instead. A merged parent stays in its stack: after GitHub (or `stack_retarget`) moves
 the child onto the default branch, the engine leaves the stack alone.
+
+#### Sibling order
+
+When two or more open PRs target the same parent PR's branch, the `stack_order` rule asks who
+goes at the bottom, once per set:
+
+1. **Who decides (the coordinator):** the agent holding the parent PR's task; else the owner
+   of the parent task the siblings share; else you.
+2. **The question:** a task "Order stack: #6 and #7 on feat/5", related to the parent PR's
+   task (not its subtask, so finishing it never moves that task to review), open only to the
+   coordinator's host and harness. Its body lists each PR's changed files
+   and their overlap, CI and review state, and a recommendation (the clean one at the bottom,
+   else the lowest number). Its thread carries one quick reply per sibling ("#6 at the
+   bottom"; the first four as buttons). Without an agent coordinator it shows in Needs you.
+3. **The answer:** the newest post in that thread naming exactly one sibling as
+   `#N at the bottom`: a quick-reply click, or the coordinator posting it with `task_post`.
+   The engine's own posts (the facts and the recommendation) never count. Once part of the
+   order is carried out (a PR already targets the lower PR's branch), a newer answer naming
+   another bottom is refused: reversing in place would make the branches depend on each other
+   in a loop. The coordinator gets a note "PR #N stays at the bottom" with the
+   `gh pr edit <n> --base <parent>` and `git rebase --onto` commands that move the PRs back;
+   after that, posting the new answer again applies it.
+4. **The rebase:** each other PR's task owner (the coordinator when that task has none) is
+   told to run `git fetch origin && git rebase --onto origin/<lower> origin/<parent> <upper>`
+   and `git push --force-with-lease`, once per decision and lower-PR head: a push to the
+   lower PR before the upper one shows the rebase asks again. When that task has no owner
+   and the coordinator is the human, or an agent that did not create it, the coordinator
+   gets the commands addressed to it in the ordering task's thread (the human in Needs
+   you), naming the upper PR's task.
+5. **The retarget:** once that PR's head contains the lower PR's head, the engine moves its
+   base to the lower PR's branch (the write credential; without one, the owner gets the
+   `gh pr edit <n> --base <branch>` command, and with no owner the coordinator gets it the
+   same way as the rebase commands, once). The proof is the PR's commit list; GitHub lists
+   only its last 30, so for a longer PR the engine asks GitHub's compare API once per pair of
+   heads. A shared older commit is no proof. The chain is then linear and the next pass
+   registers the stack.
+6. **Done:** the ordering task completes itself once every other PR targets the lower branch (with
+   one, once GitHub shows it in a stack right above the lower PR; without a write
+   credential it does not wait for the stack: registering it is then `stack_register`'s
+   own `gh stack` note, outside the ordering round). It is cancelled if the
+   parent or a sibling merges or closes first. When the parent PR merges or closes, GitHub
+   retargets the siblings onto its base, so the engine finds the round through a mark each
+   sibling carries, from any pass of the parent or a sibling, merged or closed ones included:
+   it completes the task if every other PR already targets the lower branch, else cancels
+   it. The same happens while the parent stays open once fewer than two siblings are still
+   on its branch (or on such a sibling's branch, as the order says) and no open sibling's
+   pass leads back to the round, for example one sibling closed and the other retargeted
+   by hand. A set that forms again after the engine closed
+   its ordering task is asked anew; one you closed yourself is not asked again. A PR that
+   joins (or a sibling that leaves) while a round is open (its task not done or cancelled) waits for that round to close, so
+   two ordering tasks never pick competing bottoms; the changed set is asked next. Since
+   the newcomer still shares the parent's branch with the lower PR, the stack cannot be
+   registered yet, so the open round completes as soon as its upper PRs target the lower
+   branch, without waiting for GitHub to show the stack.
+7. **No answer** within [`needs_you.escalate_after_hours`](configuration.md) of an agent being
+   asked: the question goes to you too, once.
+
+Three siblings take two rounds: once the two upper PRs sit on the bottom one's branch, they
+are siblings there and a new question follows. `delivery.register_stacks` off turns the rule
+off.
 
 ## Released and Deployed from GitHub
 

@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::decide::DequeueNote;
 use super::decide::{
     Action, AutoComplete, AutoMerge, CiNote, ConflictNote, Decision, DeployStage, FindingsNote,
-    ReleaseStage, ReviewRound, RuleContext, StackRegister, StackRetarget, StageMerged,
+    ReleaseStage, ReviewRound, RuleContext, StackOrder, StackRegister, StackRetarget, StageMerged,
     builtin_kind,
 };
 use super::model::PrSnapshot;
@@ -60,7 +60,7 @@ impl RuleRegistry {
     /// The built-in rules, in the order `decide` runs them.
     pub fn builtin() -> Self {
         let mut r = Self::new();
-        let rules: [Arc<dyn Rule>; 12] = [
+        let rules: [Arc<dyn Rule>; 13] = [
             Arc::new(CiNote),
             Arc::new(FindingsNote),
             Arc::new(ReviewRound),
@@ -73,6 +73,7 @@ impl RuleRegistry {
             Arc::new(DequeueNote),
             Arc::new(AutoMerge),
             Arc::new(StackRegister),
+            Arc::new(StackOrder),
         ];
         for rule in rules {
             r.register(rule).expect("built-in rule ids are unique");
@@ -274,6 +275,7 @@ mod tests {
                 "dequeue_note",
                 "auto_merge",
                 "stack_register",
+                "stack_order",
             ]
         );
     }

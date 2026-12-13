@@ -1151,7 +1151,7 @@ store_matrix!(pass_finds_siblings_throughout_the_chain, |store: Arc<
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(
         rows[0].reason,
-        "siblings #2, #4 on feat/a: waiting for the order (phase 3)"
+        "siblings #2, #4 on feat/a: waiting for the order"
     );
 });
 
