@@ -256,6 +256,12 @@ impl StoreCache {
         lock(&self.limits).clear();
     }
 
+    /// A ticket for identity rows a read is about to fetch, keys not known yet (a list):
+    /// a clear while it runs drops what it stores, as for a miss.
+    pub fn identity_ticket(&self) -> Ticket {
+        Ticket(lock(&self.identity).generation)
+    }
+
     /// The cached identity row for `key`, or the ticket to store it with.
     pub fn identity(&self, key: &IdentityKey) -> Result<IdentityRow, Ticket> {
         let now = self.clock.now();

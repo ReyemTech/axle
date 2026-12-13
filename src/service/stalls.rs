@@ -80,6 +80,18 @@ pub async fn stalls_among(
             .collect()
     };
 
+    // The delegations' tasks not among `claimed`, in one read.
+    let missing: Vec<TaskId> = open
+        .iter()
+        .filter_map(|d| d.task_id)
+        .filter(|t| !tasks.contains_key(t))
+        .collect();
+    if !missing.is_empty() {
+        let found = store.get_tasks(&missing).await?;
+        for t in missing {
+            tasks.insert(t, found.iter().find(|f| f.id == t).cloned());
+        }
+    }
     for d in open {
         let task = match d.task_id {
             Some(t) => match tasks.get(&t) {

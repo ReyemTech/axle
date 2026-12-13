@@ -990,6 +990,17 @@ impl Store for SqliteStore {
         SqliteStore::task_links(self, task).await
     }
 
+    async fn get_tasks(&self, ids: &[TaskId]) -> StoreResult<Vec<Task>> {
+        SqliteStore::get_tasks(self, ids).await
+    }
+
+    async fn task_stages_of(
+        &self,
+        ids: &[TaskId],
+    ) -> StoreResult<Vec<crate::domain::TaskStageRow>> {
+        SqliteStore::task_stages_of(self, ids).await
+    }
+
     async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>> {
         SqliteStore::get_task(self, id).await
     }

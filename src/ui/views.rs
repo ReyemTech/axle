@@ -2391,6 +2391,13 @@ impl StageBoard {
                 super::delivery::main_red_key(&c.project.key, crate::store::current_pr(stack)?)
             })
             .collect();
+        // Every card's ship chips in at most two reads (not two per card).
+        let shipping: Vec<(TaskId, Option<crate::domain::DeliveryStage>)> = cards
+            .iter()
+            .filter_map(|c| Some((c.id.parse::<TaskId>().ok()?, c.delivery_stage)))
+            .collect();
+        let mut ships =
+            super::signals::ShipChips::of_many(&*self.store, &shipping, self.now).await?;
         let marks = if mark_keys.is_empty() {
             Vec::new()
         } else {
@@ -2400,8 +2407,7 @@ impl StageBoard {
             let Ok(id) = c.id.parse::<TaskId>() else {
                 continue;
             };
-            c.ship_chips =
-                super::signals::ShipChips::of(&*self.store, id, c.delivery_stage, self.now).await?;
+            c.ship_chips = ships.remove(&id).unwrap_or_default();
             subtasks.apply(id, &mut c.ship_chips);
             if let Some(stack) = stacks.get(&id) {
                 let held_main_red = crate::store::current_pr(stack)
@@ -2437,6 +2443,8 @@ pub async fn board(
     q.project = super::nav::scoped_project(&state, &session, q.project.take()).await?;
     let filter = board_filter(&*state.store, &q).await?;
     let mut labels = Labels::load(&*state.store).await?;
+    // Every card names its owner: every live agent in one read, not one per card.
+    labels.prefetch_agents().await?;
     let filter_id = filter.as_ref().map(|p| p.id);
     let scope = Scope {
         project: filter_id,

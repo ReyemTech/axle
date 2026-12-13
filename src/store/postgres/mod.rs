@@ -1006,6 +1006,17 @@ impl Store for PostgresStore {
         PostgresStore::task_links(self, task).await
     }
 
+    async fn get_tasks(&self, ids: &[TaskId]) -> StoreResult<Vec<Task>> {
+        PostgresStore::get_tasks(self, ids).await
+    }
+
+    async fn task_stages_of(
+        &self,
+        ids: &[TaskId],
+    ) -> StoreResult<Vec<crate::domain::TaskStageRow>> {
+        PostgresStore::task_stages_of(self, ids).await
+    }
+
     async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>> {
         PostgresStore::get_task(self, id).await
     }

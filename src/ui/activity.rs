@@ -299,6 +299,8 @@ pub async fn activity(
     };
 
     let mut labels = Labels::load(&*state.store).await?;
+    // Messages and tasks name their agents: every live agent in one read, not one each.
+    labels.prefetch_agents().await?;
     let (messages, finished, events) = match view {
         "finished" => (
             None,

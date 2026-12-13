@@ -649,6 +649,27 @@ impl SqliteStore {
         Ok(stacks(rows))
     }
 
+    pub(super) async fn task_stages_of(&self, ids: &[TaskId]) -> StoreResult<Vec<TaskStageRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+        let mut rows = sqlx::query(
+            "SELECT task_id, stage, reached_at, implied, signal_id, detail
+               FROM task_stages
+              WHERE scope_id = ?1 AND task_id IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(self.db.scope())
+        .bind(serde_json::to_string(&ids).expect("strings serialize"))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(stage_row_from)
+        .collect::<StoreResult<Vec<_>>>()?;
+        rows.sort_by_key(|r| (r.task_id, r.stage));
+        Ok(rows)
+    }
+
     pub(super) async fn task_stages(&self, task: TaskId) -> StoreResult<Vec<TaskStageRow>> {
         let in_scope = self.db.scope();
         let mut rows = sqlx::query(

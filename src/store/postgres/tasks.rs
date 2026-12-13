@@ -640,6 +640,24 @@ impl PostgresStore {
         Ok(Moved::Moved(task))
     }
 
+    pub(super) async fn get_tasks(&self, ids: &[TaskId]) -> StoreResult<Vec<Task>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<uuid::Uuid> = ids.iter().map(|i| i.as_uuid()).collect();
+        sqlx::query(concat!(
+            "SELECT ",
+            task_cols!(),
+            " FROM tasks WHERE id = ANY($1)"
+        ))
+        .bind(ids)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(task_from)
+        .collect()
+    }
+
     pub(super) async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>> {
         sqlx::query(concat!(
             "SELECT ",

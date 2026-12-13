@@ -759,6 +759,25 @@ impl SqliteStore {
         Ok(Moved::Moved(task))
     }
 
+    pub(super) async fn get_tasks(&self, ids: &[TaskId]) -> StoreResult<Vec<Task>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+        sqlx::query(concat!(
+            "SELECT ",
+            task_cols!(),
+            " FROM tasks WHERE scope_id = ?1 AND id IN (SELECT value FROM json_each(?2))"
+        ))
+        .bind(self.db.scope())
+        .bind(serde_json::to_string(&ids).expect("strings serialize"))
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(task_from)
+        .collect()
+    }
+
     pub(super) async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>> {
         let in_scope = self.db.scope();
         sqlx::query(concat!(

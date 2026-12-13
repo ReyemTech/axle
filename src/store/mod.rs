@@ -1046,6 +1046,10 @@ pub trait Store: Send + Sync {
     async fn set_task_priority(&self, req: &PriorityRequest) -> StoreResult<PriorityOutcome>;
     /// Every link of `task`, whichever way it points, oldest first.
     async fn task_links(&self, task: TaskId) -> StoreResult<Vec<TaskLink>>;
+    /// `get_task` of every id of `ids` that has a task, in one read.
+    async fn get_tasks(&self, ids: &[TaskId]) -> StoreResult<Vec<Task>>;
+    /// `task_stages` of every task of `ids`, in one read.
+    async fn task_stages_of(&self, ids: &[TaskId]) -> StoreResult<Vec<TaskStageRow>>;
     async fn get_task(&self, id: TaskId) -> StoreResult<Option<Task>>;
 
     // ---- settings: the owner's defaults and per-project overrides ----
