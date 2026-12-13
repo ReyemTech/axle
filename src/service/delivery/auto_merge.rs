@@ -201,6 +201,9 @@ impl DeliveryService {
                 };
             }
         }
+        // An earlier request at this head still unfinished (its answer was pending, or lost):
+        // this attempt's failure does not show that one was refused, so it stays open.
+        let earlier = self.unfinished_request(req).await.is_some();
         // The request, recorded before it is sent: should its result arrive only through a
         // later observation (GitHub finished it between passes), the rule finds the PR
         // merged or queued at this head with the audit not recorded, and records it.
@@ -217,9 +220,12 @@ impl DeliveryService {
             Ok(done) => done,
             Err(e) => {
                 // Refused before GitHub could have taken it: nothing is owed, so a later
-                // merge by someone else at this head is not read as auto-merge's. Only a
-                // forge error while sending leaves it open (the request may have landed).
-                if !matches!(e, MergeError::Refused(MergeRefused::Gh(_))) {
+                // merge by someone else at this head is not read as auto-merge's. A forge
+                // error while sending leaves it open (the request may have landed), and so
+                // does any failure while an earlier request is unfinished: a failed read
+                // sends nothing, and a refusal of this request (the PR already queued by the
+                // earlier one, say) does not refuse that one, which may still complete.
+                if !earlier && !matches!(e, MergeError::Refused(MergeRefused::Gh(_))) {
                     self.mark_request(req, true).await;
                 }
                 return failed(e);
