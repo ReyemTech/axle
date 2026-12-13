@@ -148,7 +148,8 @@ clean-review and resolved-thread checks before auto-complete.
 
 **Auto-merge** (used by auto-merge, coming in a later release; off by default). These keys
 are stored and shown on the Settings page now, marked as taking effect later; nothing merges
-on its own yet. Auto-merge will merge a pull request only when every gate passes: its task is
+on its own yet. With `shadow` or `on`, the `auto_merge` engine rule already records what it
+would merge (see [the delivery engine](delivery.md#the-delivery-engine)). Auto-merge will merge a pull request only when every gate passes: its task is
 delivering with no open subtasks, the configured reviewer approved, CI is green on the head,
 main is not red, the change is low risk and it is not a release pull request.
 

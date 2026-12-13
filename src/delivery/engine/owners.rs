@@ -9,7 +9,7 @@
 use crate::settings::Effective;
 
 /// The built-in rules.
-pub const BUILTIN_RULES: [&str; 10] = [
+pub const BUILTIN_RULES: [&str; 11] = [
     "ci_note",
     "findings_note",
     "review_round",
@@ -20,6 +20,7 @@ pub const BUILTIN_RULES: [&str; 10] = [
     "release_stage",
     "deploy_stage",
     "dequeue_note",
+    "auto_merge",
 ];
 
 /// Whether `rule` is built in.
