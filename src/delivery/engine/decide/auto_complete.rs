@@ -11,6 +11,9 @@
 //! - **Reopen:** a `delivering` task before Merged whose open PR has unresolved threads,
 //!   still on the diff, opened after its completion → back to `claimed`.
 //!
+//! A parent with live subtasks (any child not `done` or `cancelled`) is skipped by both
+//! completing branches: its PR stays on its stack, and it completes once its children have.
+//!
 //! A task already `done` or `delivering` whose condition holds is `Satisfied`; one whose
 //! condition fails skips with that reason, so an old completion the engine would not have
 //! made shows as old-only.
@@ -479,6 +482,15 @@ fn clean_stack(
     Ok(prs)
 }
 
+/// The skip for a parent whose children are not all `done` or `cancelled`: it is completed
+/// after them, never by auto-complete while any is live.
+fn live_children(n: usize) -> String {
+    format!(
+        "the task has {n} subtask(s) not done or cancelled; a parent is not auto-completed \
+         while its subtasks are live"
+    )
+}
+
 pub fn rule(
     s: &PrSnapshot,
     marks: &[EngineMark],
@@ -520,6 +532,9 @@ pub fn rule(
             }
             let sha = s.change.merge_commit_sha.clone();
             match task.status {
+                TaskStatus::Claimed | TaskStatus::Blocked if task.live_children > 0 => {
+                    skip(live_children(task.live_children))
+                }
                 TaskStatus::Claimed | TaskStatus::Blocked => Decision::Act(Action {
                     rule: id,
                     idempotency_key: format!(
@@ -560,6 +575,9 @@ pub fn rule(
                 TaskStatus::Claimed => {
                     if let Some(t) = top {
                         return skip(format!("the task completes from its top open PR #{t}"));
+                    }
+                    if task.live_children > 0 {
+                        return skip(live_children(task.live_children));
                     }
                     match clean_stack(s, marks, ctx) {
                         Err(why) => skip(format!("not clean: {why}")),
@@ -1209,6 +1227,49 @@ mod tests {
             rule(&s, &[], &ctx(TaskStatus::Claimed), NOW).reason(),
             "merged into `release`, not the default branch"
         );
+    }
+
+    /// `ctx(status)` for a parent with `n` live subtasks.
+    fn parent(status: TaskStatus, n: usize) -> RuleContext<'static> {
+        let mut c = ctx(status);
+        c.task = c.task.map(|t| TaskLink {
+            live_children: n,
+            ..t
+        });
+        c
+    }
+
+    #[test]
+    fn a_parent_with_live_subtasks_is_not_completed_from_a_clean_pr() {
+        // axl-212087ef: a clean PR on a parent whose subtask is still live leaves it claimed.
+        let d = rule(&clean(), &[], &parent(TaskStatus::Claimed, 1), NOW);
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        assert!(d.reason().contains("1 subtask(s) not done or cancelled"));
+        // Once every subtask is done or cancelled, the clean PR completes it.
+        let a = act(rule(&clean(), &[], &parent(TaskStatus::Claimed, 0), NOW));
+        assert!(matches!(a.kind, ActionKind::CompleteClean { .. }));
+    }
+
+    #[test]
+    fn a_parent_with_live_subtasks_is_not_completed_from_a_merged_pr() {
+        let mut s = snapshot("aaaaaaaa1");
+        s.change.state = CrState::Merged;
+        s.change.merge_commit_sha = Some("mmmmmmmm1".into());
+        for status in [TaskStatus::Claimed, TaskStatus::Blocked] {
+            let d = rule(&s, &[], &parent(status, 2), NOW);
+            assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+            assert!(d.reason().contains("2 subtask(s) not done or cancelled"));
+            let a = act(rule(&s, &[], &parent(status, 0), NOW));
+            assert!(matches!(
+                a.kind,
+                ActionKind::CompleteMerged { number: 7, .. }
+            ));
+        }
+        // An already delivering parent (it follows its delivering children) stays satisfied.
+        assert!(matches!(
+            rule(&s, &[], &parent(TaskStatus::Delivering, 1), NOW),
+            Decision::Satisfied { .. }
+        ));
     }
 
     #[test]

@@ -376,6 +376,10 @@ pub struct TaskLink {
     pub stage: Option<DeliveryStage>,
     /// When the task was last completed into `delivering`.
     pub completed_at: Option<OffsetDateTime>,
+    /// How many of the task's direct children are live (not `done` or `cancelled`, the
+    /// store's `LIVE_STATUSES`, as the parent rule counts open children): auto-complete
+    /// leaves a parent with live children alone.
+    pub live_children: usize,
 }
 
 /// One PR of the task's stack, in stack order, with its stored snapshot and its own marks
@@ -660,6 +664,7 @@ pub(crate) mod tests {
                 status,
                 stage: None,
                 completed_at: None,
+                live_children: 0,
             }),
             review_max_rounds: 3,
             review_timeout: REVIEW_REQUEST_TIMEOUT,
@@ -913,6 +918,7 @@ pub(crate) mod tests {
                     status: TaskStatus::Claimed,
                     stage: None,
                     completed_at: None,
+                    live_children: 0,
                 }),
                 ..ctx(TaskStatus::Claimed)
             };
