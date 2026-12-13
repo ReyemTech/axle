@@ -606,7 +606,7 @@ pub async fn seed_all(raw: &RawDb) {
 }
 
 /// The derived rollup rows of `seed`'s usage record (its "no task" allocation's cell), a
-/// task's flow facts and cell, a CI failure episode, and the rollup state. The archive never exports them, so only a purge needs them.
+/// task's flow facts and cell, a CI failure episode, the rollup state and autonomy's status snapshot. The archive never exports them, so only a purge needs them.
 pub async fn seed_rollups(raw: &RawDb) {
     let stmts = [
         format!(
@@ -642,6 +642,10 @@ pub async fn seed_rollups(raw: &RawDb) {
              {}, {})",
             ts(6),
             ts(7)
+        ),
+        format!(
+            "INSERT INTO autonomy_snapshots (computed_at, payload) VALUES ({}, '{{}}')",
+            ts(8)
         ),
     ];
     for s in stmts {

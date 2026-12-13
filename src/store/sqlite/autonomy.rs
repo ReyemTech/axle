@@ -341,3 +341,48 @@ async fn marks_in(
         rearm_at: at("rearm_at")?,
     })
 }
+
+impl SqliteStore {
+    pub(super) async fn put_autonomy_snapshot(
+        &self,
+        row: &crate::store::AutonomySnapshotRow,
+    ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        // The guard is the rule: a snapshot computed earlier than the stored one never
+        // replaces it. Fixed-width UTC text compares in time order.
+        let stored = sqlx::query(
+            "INSERT INTO autonomy_snapshots (scope_id, computed_at, payload)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (scope_id) DO UPDATE SET
+                 computed_at = excluded.computed_at, payload = excluded.payload
+             WHERE excluded.computed_at >= autonomy_snapshots.computed_at",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(row.computed_at))
+        .bind(&row.payload)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        tx.commit().await?;
+        Ok(stored)
+    }
+
+    pub(super) async fn autonomy_snapshot(
+        &self,
+    ) -> StoreResult<Option<crate::store::AutonomySnapshotRow>> {
+        let row =
+            sqlx::query("SELECT computed_at, payload FROM autonomy_snapshots WHERE scope_id = ?1")
+                .bind(self.db.scope())
+                .fetch_optional(&mut *self.db.read().await?)
+                .await?;
+        row.map(|r| {
+            Ok(crate::store::AutonomySnapshotRow {
+                computed_at: ts::dec(r.try_get("computed_at")?)?,
+                payload: r.try_get("payload")?,
+            })
+        })
+        .transpose()
+    }
+}

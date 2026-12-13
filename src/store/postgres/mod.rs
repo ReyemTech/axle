@@ -1781,6 +1781,17 @@ impl Store for PostgresStore {
         PostgresStore::block_for_autonomy(self, guard, req).await
     }
 
+    async fn put_autonomy_snapshot(
+        &self,
+        row: &crate::store::AutonomySnapshotRow,
+    ) -> StoreResult<bool> {
+        PostgresStore::put_autonomy_snapshot(self, row).await
+    }
+
+    async fn autonomy_snapshot(&self) -> StoreResult<Option<crate::store::AutonomySnapshotRow>> {
+        PostgresStore::autonomy_snapshot(self).await
+    }
+
     async fn session_billing(
         &self,
         sessions: &[SessionId],

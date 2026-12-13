@@ -16,6 +16,7 @@
 
 pub mod limits;
 pub mod rules;
+pub mod snapshot;
 pub mod summary;
 pub mod text;
 mod world;
@@ -186,6 +187,8 @@ pub struct AutonomyService {
     metrics: Arc<crate::metrics::Metrics>,
     /// The kill switch's `SettingsChanged` goes out on it.
     events: Option<crate::events::EventBus>,
+    /// The published status snapshot this process serves (`snapshot`).
+    hub: snapshot::SnapshotHub,
 }
 
 impl AutonomyService {
@@ -200,6 +203,7 @@ impl AutonomyService {
             swept: std::sync::Mutex::new(None),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             events: None,
+            hub: snapshot::SnapshotHub::default(),
         }
     }
 
@@ -228,7 +232,8 @@ impl AutonomyService {
     }
 
     /// Runs `tick` every [`rules::AUTONOMY_TICK`] until `shutdown` fires; a failed pass is
-    /// logged and the next one runs as usual.
+    /// logged and the next one runs as usual. Each pass publishes the status snapshot, so
+    /// while this runs the process serves its own (`snapshot`).
     pub fn spawn_ticker(self: Arc<Self>, shutdown: Shutdown) -> tokio::task::JoinHandle<()> {
         tokio::spawn(self.run_ticker(shutdown))
     }
@@ -239,6 +244,7 @@ impl AutonomyService {
         );
         let mut every = tokio::time::interval(period);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        self.set_publishing(true);
         loop {
             tokio::select! {
                 _ = every.tick() => {
@@ -249,13 +255,17 @@ impl AutonomyService {
                 () = shutdown.wait() => break,
             }
         }
+        self.set_publishing(false);
     }
 
     /// One autonomy pass: the daily sweep of old limit readings, then, for every project
     /// whose `work.autonomy` resumes and whose project gates (wake-ups paused, quiet hours)
     /// do not hold, the resume pass. A pass already running makes this one return at once.
     /// A pass that runs replaces `axl_autonomy_held_tasks` with its holds and adds its
-    /// report to `axl_autonomy_actions_total`.
+    /// report to `axl_autonomy_actions_total`, then publishes the status snapshot
+    /// (`snapshot`): computed afresh with the batched `status_on` after the pass, so it
+    /// covers every project with autonomy on (the pass evaluates only those with work, one
+    /// at a time) and shows the pass's own nudges and blocks.
     pub async fn tick(&self) -> StoreResult<TickReport> {
         let Ok(_pass) = self.pass.try_lock() else {
             return Ok(TickReport::default());
@@ -273,6 +283,9 @@ impl AutonomyService {
             (crate::metrics::AutonomyAction::Routed, report.routed),
         ] {
             self.metrics.autonomy_actions(action, n);
+        }
+        if let Err(e) = self.publish().await {
+            eprintln!("axl: autonomy snapshot failed: {e}");
         }
         Ok(report)
     }
@@ -827,6 +840,11 @@ impl AutonomyService {
     /// (`world`), so the reads do not grow with the number of projects.
     pub async fn status_on(&self) -> StoreResult<Vec<ProjectStatus>> {
         let all = settings::all_effective(&*self.store).await?;
+        self.status_on_with(&all).await
+    }
+
+    /// `status_on` under the settings `all`.
+    async fn status_on_with(&self, all: &AllEffective) -> StoreResult<Vec<ProjectStatus>> {
         // `list_projects` orders by key. Autonomy skips hidden and no-longer-visible
         // projects, so they show no status; with no project on, nothing more is read.
         let on: Vec<ProjectId> = self
@@ -841,7 +859,7 @@ impl AutonomyService {
             return Ok(Vec::new());
         }
         let paused = self.store.server_settings().await?.wake_paused;
-        let world = self.world(all, paused, None).await?;
+        let world = self.world(all.clone(), paused, None).await?;
         self.statuses(&world, &on).await
     }
 
@@ -887,7 +905,6 @@ impl AutonomyService {
     /// the last backoff has passed. Unlike a claimed task they are not blocked (no plan to
     /// block yet), so this is how the UI finds them.
     pub async fn stopped_planning(&self) -> StoreResult<Vec<Nudging>> {
-        let now = self.clock.now();
         let all = settings::all_effective(&*self.store).await?;
         let resuming = self.resuming(&all).await?;
         if resuming.is_empty() {
@@ -903,6 +920,16 @@ impl AutonomyService {
                 }
             }
         }
+        self.stopped_of(planning).await
+    }
+
+    /// Of `planning` (each nudging planning task with its home project's idle minutes and
+    /// nudge threshold), those autonomy stopped nudging, at a real intervention point.
+    async fn stopped_of(&self, planning: Vec<(Nudging, u32, u32)>) -> StoreResult<Vec<Nudging>> {
+        if planning.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = self.clock.now();
         let owners: Vec<SessionId> = planning
             .iter()
             .filter_map(|(n, _, _)| n.task.owner_session_id)

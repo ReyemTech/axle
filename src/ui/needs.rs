@@ -2224,20 +2224,21 @@ async fn planning_stops(
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
     let mut cards = Vec::new();
-    for n in state.autonomy.stopped_planning().await? {
-        let t = n.task;
-        let agent = match t.owner_agent_id {
+    // From the published status snapshot: no autonomy store call while it is current.
+    let snap = state.autonomy.current_snapshot().await?;
+    for n in &snap.stopped_planning {
+        let agent = match n.owner_agent {
             Some(a) => Some(labels.agent_label(a).await?),
             None => None,
         };
-        let at = n.next_at.unwrap_or(t.updated_at);
+        let at = n.next_at.unwrap_or(n.updated_at);
         cards.push(NeedCard {
             need: Need::NoProgress,
             class: Need::NoProgress.class(),
             aspect: "planning",
-            title: t.title.clone(),
-            href: format!("/ui/tasks/{}", t.id),
-            project: Some(labels.project(t.project_id)),
+            title: n.title.clone(),
+            href: format!("/ui/tasks/{}", n.task),
+            project: Some(labels.project(n.project)),
             agent,
             task_title: None,
             preview: Some(format!(
@@ -2255,22 +2256,22 @@ async fn planning_stops(
             importance: "high",
             options: Vec::new(),
             reply: None,
-            reply_task: Some(t.id.to_string()),
+            reply_task: Some(n.task.to_string()),
             request_head: None,
             request_version: None,
             pr_url: None,
-            autonomy_project: Some(t.project_id.to_string()),
+            autonomy_project: Some(n.project.to_string()),
             stall: None,
             handoff_id: None,
-            key: format!("no-progress:{}", t.id),
+            key: format!("no-progress:{}", n.task),
             fingerprint: fingerprint(&[
                 &n.nudge.to_string(),
                 &at.format(&Rfc3339).unwrap_or_default(),
             ]),
-            about: Some(t.id),
+            about: Some(n.task),
             also_unblocks: Vec::new(),
-            subject: Some(t.id),
-            priority: Some(t.priority),
+            subject: Some(n.task),
+            priority: Some(n.priority),
         });
     }
     Ok(cards)

@@ -429,6 +429,13 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "autonomy_snapshots",
+        decision: Decision::Rebuilt(
+            "autonomy's published status; the target's autonomy worker publishes it again \
+             on its next pass",
+        ),
+    },
+    TableSpec {
         name: "rollup_state",
         decision: Decision::Rebuilt("the rollups' reconcile cursor; set by the import's rebuild"),
     },

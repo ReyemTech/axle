@@ -917,3 +917,72 @@ async fn autonomy_calls_do_not_grow_with_projects() {
         );
     }
 }
+
+/// What `/ui/counters`, `/ui/board`, `/ui/needs` and `/ui/board/autonomy` cost on the
+/// autonomy seed (`autonomy_costs`' shape, 10 projects) with autonomy `on` or off
+/// everywhere, once autonomy's status snapshot is published (the worker's pass did).
+async fn warm_costs(on: bool) -> (Vec<(&'static str, Cost)>, Cost) {
+    let (board, _db) = seed_n(3).await;
+    let state = &board.state;
+    for i in 3..10 {
+        state
+            .store
+            .upsert_project(&format!("github.com/acme/bare{i}"), "bare", T0)
+            .await
+            .unwrap();
+    }
+    if on {
+        for p in state.store.list_projects().await.unwrap() {
+            axle::service::settings::set(
+                &*state.store,
+                T0,
+                axle::settings::SettingScope::Project(p.id),
+                "work.autonomy",
+                &json!("chain"),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    // The cost of one cold computation (what a request without a snapshot pays once).
+    let cold = measure(state, async {
+        state.autonomy.publish().await.unwrap();
+    })
+    .await;
+    for path in ["/ui/board", "/ui/needs", "/ui/counters"] {
+        board.ui(path).await;
+    }
+    let routes = vec![
+        ("/ui/counters", board.ui("/ui/counters").await),
+        ("/ui/board", board.ui("/ui/board").await),
+        ("/ui/needs", board.ui("/ui/needs").await),
+        ("/ui/board/autonomy", board.ui("/ui/board/autonomy").await),
+    ];
+    (routes, cold)
+}
+
+/// With autonomy's snapshot published, a warm request makes no autonomy store call: every
+/// route costs, method by method, what it costs with autonomy off everywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn warm_requests_make_no_autonomy_calls() {
+    let (on, cold) = warm_costs(true).await;
+    let (off, _) = warm_costs(false).await;
+    println!(
+        "cold snapshot computation: {} calls: {:?}",
+        cold.calls, cold.by_method
+    );
+    for ((route, a), (_, b)) in on.iter().zip(&off) {
+        println!(
+            "{route}: {} calls with autonomy on (warm), {} with it off; on: {:?}",
+            a.calls, b.calls, a.by_method
+        );
+    }
+    for ((route, a), (_, b)) in on.iter().zip(&off) {
+        let extra: Vec<_> = a
+            .by_method
+            .iter()
+            .filter(|(m, n)| b.by_method.get(*m).copied().unwrap_or(0) < **n)
+            .collect();
+        assert!(extra.is_empty(), "{route}: autonomy calls: {extra:?}");
+    }
+}

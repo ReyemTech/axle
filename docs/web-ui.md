@@ -327,7 +327,7 @@ Click **Key** for the legend.
 | high priority | Picked before normal work; sorted above it in each column, after cards that need you. |
 | low priority | Picked after normal work. Normal priority shows no chip. |
 | nudge 2 of 3 | Autonomy woke the idle agent holding this task twice; after the third without progress it hands the task to you as **No progress**. |
-| Autonomy: pick up / Autonomy held | The board bar's autonomy chip: the mode and the harness limits (filtered to one project), or how many projects have it on and how many are held. Held names what stops it. Links to Projects. |
+| Autonomy: pick up / Autonomy held | The board bar's autonomy chip: the mode and the harness limits (filtered to one project), or how many projects have it on and how many are held. Held names what stops it. Links to Projects. Axle computes it in the background (every 30 seconds and shortly after a change); when what it shows is more than 45 seconds old it adds a muted "as of 10:12:04". |
 | Ready to merge, needs your merge · reason, PR open · agent working, merged · waiting for release, released · waiting for deploy, deployed, shipping | The Shipping column's tags: what a card waits on (see above). |
 | lease | Bar length is the time left on the claim; amber when under a fifth remains. |
 | subtasks | One stop per subtask, in order; hover a stop for its title. |
