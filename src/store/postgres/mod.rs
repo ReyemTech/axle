@@ -1742,6 +1742,37 @@ impl Store for PostgresStore {
         PostgresStore::autonomy_open_tasks(self, project, now, limit).await
     }
 
+    async fn autonomy_marks_many(
+        &self,
+        pairs: &[(TaskId, AgentId)],
+    ) -> StoreResult<Vec<(TaskId, crate::store::AutonomyMarks)>> {
+        PostgresStore::autonomy_marks_many(self, pairs).await
+    }
+
+    async fn autonomy_wake_counts(
+        &self,
+        tasks: &[(TaskId, OffsetDateTime)],
+        triggers: Option<&[crate::domain::WakeTrigger]>,
+    ) -> StoreResult<Vec<crate::store::TaskWakes>> {
+        PostgresStore::autonomy_wake_counts(self, tasks, triggers).await
+    }
+
+    async fn autonomy_reopened_at(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, OffsetDateTime)>> {
+        PostgresStore::autonomy_reopened_at(self, tasks).await
+    }
+
+    async fn autonomy_open_tasks_many(
+        &self,
+        projects: &[ProjectId],
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<(ProjectId, Task)>> {
+        PostgresStore::autonomy_open_tasks_many(self, projects, now, limit).await
+    }
+
     async fn block_for_autonomy(
         &self,
         guard: &crate::store::AutonomyBlock,

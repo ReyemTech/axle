@@ -995,3 +995,44 @@ async fn an_unscoped_page_keeps_counting_all_projects_after_a_scope_is_remembere
         "{own}"
     );
 }
+
+#[tokio::test]
+async fn concurrent_misses_share_one_computation_of_the_counts() {
+    let (app, pausing) = app_pausing().await;
+    let cookie = app.login().await;
+    // No tab open, so nothing is current: every request misses. Hold the first computation
+    // (its unread count, read once per computation) while two more requests arrive.
+    let before = pausing.calls("unread_count");
+    let mut paused = pausing.pause_at("unread_count");
+    let get = || {
+        let router = app.router.clone();
+        let cookie = cookie.clone();
+        tokio::spawn(async move {
+            router
+                .oneshot(
+                    Request::get("/ui/pulse")
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        })
+    };
+    let first = get();
+    paused.reached().await;
+    let others = [get(), get()];
+    // Let them reach the computation in flight.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    paused.resume();
+    assert_eq!(first.await.unwrap(), StatusCode::OK);
+    for other in others {
+        assert_eq!(other.await.unwrap(), StatusCode::OK);
+    }
+    assert_eq!(pausing.calls("unread_count") - before, 1, "one computation");
+    // A miss after it finished computes again (a finished computation is not reused
+    // without a tab open).
+    assert_eq!(get().await.unwrap(), StatusCode::OK);
+    assert_eq!(pausing.calls("unread_count") - before, 2);
+}

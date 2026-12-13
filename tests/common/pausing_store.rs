@@ -1351,6 +1351,43 @@ impl Store for PausingStore {
         self.inner.autonomy_open_tasks(project, now, limit).await
     }
 
+    async fn autonomy_marks_many(
+        &self,
+        pairs: &[(TaskId, AgentId)],
+    ) -> StoreResult<Vec<(TaskId, AutonomyMarks)>> {
+        self.before("autonomy_marks_many").await;
+        self.inner.autonomy_marks_many(pairs).await
+    }
+
+    async fn autonomy_wake_counts(
+        &self,
+        tasks: &[(TaskId, OffsetDateTime)],
+        triggers: Option<&[WakeTrigger]>,
+    ) -> StoreResult<Vec<TaskWakes>> {
+        self.before("autonomy_wake_counts").await;
+        self.inner.autonomy_wake_counts(tasks, triggers).await
+    }
+
+    async fn autonomy_reopened_at(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, OffsetDateTime)>> {
+        self.before("autonomy_reopened_at").await;
+        self.inner.autonomy_reopened_at(tasks).await
+    }
+
+    async fn autonomy_open_tasks_many(
+        &self,
+        projects: &[ProjectId],
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<(ProjectId, Task)>> {
+        self.before("autonomy_open_tasks_many").await;
+        self.inner
+            .autonomy_open_tasks_many(projects, now, limit)
+            .await
+    }
+
     async fn block_for_autonomy(
         &self,
         guard: &AutonomyBlock,

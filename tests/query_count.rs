@@ -817,3 +817,103 @@ async fn board_calls_do_not_grow_with_items() {
         .collect();
     assert!(grew.is_empty(), "calls that grow with the items: {grew:?}");
 }
+
+/// One measurement of autonomy's routes on a board with `projects` projects that all have
+/// autonomy on (`chain`): three with agents, sessions, every task shape and a resume nudge
+/// out on a claimed and a planning task, the rest bare. Returns `status_on`, `/ui/counters`
+/// (computed: no tab open), `/ui/board`, `/ui/needs` and `/ui/board/autonomy`.
+async fn autonomy_costs(projects: usize) -> Vec<(&'static str, Cost)> {
+    let (board, _db) = seed_n(3).await;
+    let state = &board.state;
+    for i in 3..projects {
+        state
+            .store
+            .upsert_project(&format!("github.com/acme/bare{i}"), "bare", T0)
+            .await
+            .unwrap();
+    }
+    for p in state.store.list_projects().await.unwrap() {
+        axle::service::settings::set(
+            &*state.store,
+            T0,
+            axle::settings::SettingScope::Project(p.id),
+            "work.autonomy",
+            &json!("chain"),
+        )
+        .await
+        .unwrap();
+    }
+    // A resume nudge on each seeded project's claimed and planning tasks.
+    for status in [TaskStatus::Claimed, TaskStatus::Planning] {
+        for t in state
+            .store
+            .list_tasks(&axle::store::TaskFilter {
+                status: Some(status),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        {
+            state
+                .store
+                .insert_wake_attempt(&axle::domain::WakeAttempt {
+                    id: uuid::Uuid::now_v7(),
+                    kind: axle::domain::WakeKind::Wake,
+                    trigger: axle::domain::WakeTrigger::AutonomyResume,
+                    task_id: Some(t.id),
+                    session_id: t.owner_session_id,
+                    from_agent_id: None,
+                    runner_id: None,
+                    run_id: None,
+                    outcome: axle::domain::WakeOutcome::Sent,
+                    detail: None,
+                    pr_url: None,
+                    at: T0,
+                })
+                .await
+                .unwrap();
+        }
+    }
+    // Warm what is cached in process, as in a running server.
+    for path in ["/ui/board", "/ui/needs", "/ui/counters"] {
+        board.ui(path).await;
+    }
+    let status = measure(state, async {
+        let on = state.autonomy.status_on().await.unwrap();
+        assert_eq!(on.len(), projects);
+    })
+    .await;
+    vec![
+        ("status_on", status),
+        ("/ui/counters", board.ui("/ui/counters").await),
+        ("/ui/board", board.ui("/ui/board").await),
+        ("/ui/needs", board.ui("/ui/needs").await),
+        ("/ui/board/autonomy", board.ui("/ui/board/autonomy").await),
+    ]
+}
+
+/// Autonomy's evaluation reads every project's data in batches: `status_on`, the counters,
+/// the board and Needs you cost the same store calls at 10 and at 100 projects with autonomy
+/// on (they were several reads per project, about 15 per project for the counters).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn autonomy_calls_do_not_grow_with_projects() {
+    let small = autonomy_costs(10).await;
+    let large = autonomy_costs(100).await;
+    for ((route, a), (_, b)) in small.iter().zip(&large) {
+        println!(
+            "{route}: {} calls at 10 projects, {} at 100 ({:.0} ms); 100: {:?}",
+            a.calls, b.calls, b.millis, b.by_method
+        );
+    }
+    for ((route, a), (_, b)) in small.iter().zip(&large) {
+        let grew: Vec<_> = b
+            .by_method
+            .iter()
+            .filter(|(m, n)| a.by_method.get(*m).copied().unwrap_or(0) < **n)
+            .collect();
+        assert!(
+            grew.is_empty(),
+            "{route}: calls that grow with projects: {grew:?}"
+        );
+    }
+}

@@ -5,6 +5,15 @@ use time::OffsetDateTime;
 
 use crate::domain::{AgentId, SessionId, TaskId};
 
+/// One task's `sent` wakes as `Store::autonomy_wake_counts` counts them: how many, and when
+/// the newest went out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskWakes {
+    pub task: TaskId,
+    pub sent: u32,
+    pub last: OffsetDateTime,
+}
+
 /// When a task last made progress, and when its autonomy count last re-armed
 /// (`Store::autonomy_marks`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

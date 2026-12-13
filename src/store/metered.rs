@@ -1785,6 +1785,50 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn autonomy_marks_many(
+        &self,
+        pairs: &[(TaskId, AgentId)],
+    ) -> StoreResult<Vec<(TaskId, AutonomyMarks)>> {
+        self.timed("autonomy_marks_many", self.inner.autonomy_marks_many(pairs))
+            .await
+    }
+
+    async fn autonomy_wake_counts(
+        &self,
+        tasks: &[(TaskId, OffsetDateTime)],
+        triggers: Option<&[WakeTrigger]>,
+    ) -> StoreResult<Vec<TaskWakes>> {
+        self.timed(
+            "autonomy_wake_counts",
+            self.inner.autonomy_wake_counts(tasks, triggers),
+        )
+        .await
+    }
+
+    async fn autonomy_reopened_at(
+        &self,
+        tasks: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, OffsetDateTime)>> {
+        self.timed(
+            "autonomy_reopened_at",
+            self.inner.autonomy_reopened_at(tasks),
+        )
+        .await
+    }
+
+    async fn autonomy_open_tasks_many(
+        &self,
+        projects: &[ProjectId],
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> StoreResult<Vec<(ProjectId, Task)>> {
+        self.timed(
+            "autonomy_open_tasks_many",
+            self.inner.autonomy_open_tasks_many(projects, now, limit),
+        )
+        .await
+    }
+
     async fn block_for_autonomy(
         &self,
         guard: &AutonomyBlock,
