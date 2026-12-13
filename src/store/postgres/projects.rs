@@ -107,8 +107,8 @@ async fn sync_forge_repo(
                 .await?
         }
     };
-    let was: Option<bool> = sqlx::query_scalar(
-        "SELECT visible FROM project_forge_repos
+    let was: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT visible, archived_upstream FROM project_forge_repos
           WHERE forge = $1 AND host = $2 AND account_external_id = $3 AND repo_id = $4
           FOR UPDATE",
     )
@@ -159,8 +159,13 @@ async fn sync_forge_repo(
     match (created, inserted, was) {
         (true, _, _) => out.created += 1,
         (false, true, _) => out.linked += 1,
-        (false, false, Some(false)) => out.back += 1,
-        (false, false, _) => out.refreshed += 1,
+        (false, false, Some((false, _))) => out.back += 1,
+        (false, false, was) => {
+            out.refreshed += 1;
+            if was.is_some_and(|(_, archived)| archived != repo.archived) {
+                out.archived_changed += 1;
+            }
+        }
     }
     Ok(())
 }

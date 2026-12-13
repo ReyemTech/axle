@@ -88,6 +88,9 @@ pub struct ForgeRepoSyncOutcome {
     /// the forge): the key was recorded as an alias of the project its link names, so a
     /// checkout of the renamed repository resolves there. Also counted above.
     pub renamed: u64,
+    /// A refreshed link whose repository was archived or unarchived on the forge since the
+    /// last listing (`archived_upstream` flipped). Also counted in `refreshed`.
+    pub archived_changed: u64,
 }
 
 /// Whether `key` names a local project (`local/<host>/<folder>`), which a forge listing

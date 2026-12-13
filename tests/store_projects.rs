@@ -584,3 +584,37 @@ store_matrix_raw!(
         );
     }
 );
+
+// Archiving or unarchiving a repository on the forge is a refresh that flips
+// `archived_upstream`: counted in `refreshed` and in `archived_changed`; a plain refresh
+// counts no flip.
+store_matrix!(
+    an_archive_flip_is_counted,
+    |store: Arc<dyn Store>| async move {
+        let web = repo("web", 1);
+        sync(&*store, std::slice::from_ref(&web), true, T0).await;
+        let same = sync(&*store, std::slice::from_ref(&web), true, T1).await;
+        assert_eq!(
+            same,
+            ForgeRepoSyncOutcome {
+                refreshed: 1,
+                ..Default::default()
+            }
+        );
+        let archived = ForgeRepoSeen {
+            archived: true,
+            ..web.clone()
+        };
+        let flipped = sync(&*store, std::slice::from_ref(&archived), true, T2).await;
+        assert_eq!(
+            flipped,
+            ForgeRepoSyncOutcome {
+                refreshed: 1,
+                archived_changed: 1,
+                ..Default::default()
+            }
+        );
+        let back = sync(&*store, &[web], true, T2 + time::Duration::hours(1)).await;
+        assert_eq!(back.archived_changed, 1, "unarchiving flips it back");
+    }
+);

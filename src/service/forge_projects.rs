@@ -54,11 +54,11 @@ pub struct ForgeProjectService {
     events: Option<EventBus>,
 }
 
-/// How many projects a listing changed for the UI: created, newly linked, gone or back.
-/// A refreshed link (or a rename, which is also counted as refreshed or back) changes no
-/// list.
+/// How many projects a listing changed for the UI: created, newly linked, gone or back,
+/// or archived or unarchived on the forge (the Projects page's Archived filter). Any other
+/// refreshed link (or a rename, which is also counted as refreshed or back) changes no list.
 pub fn projects_changed(o: &ForgeRepoSyncOutcome) -> u64 {
-    o.created + o.linked + o.gone + o.back
+    o.created + o.linked + o.gone + o.back + o.archived_changed
 }
 
 /// The project key of repository `full_name` on `host`, as the bridge normalises a remote
