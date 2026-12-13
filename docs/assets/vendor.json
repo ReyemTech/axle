@@ -22,6 +22,10 @@
       "from": "derivatives/axle/512/axle-icon-color-512.png",
       "sha256": "51aa02913f47aec7c209eb2cd0faa57fefe97e72c0881c9350106e1e0b7c9236"
     },
+    "axle-logo.svg": {
+      "from": "derivatives/axle/axle-icon-color.svg",
+      "sha256": "bd6ef6dffe4251b029a722b4ffb482491826a97b97b2e0afb47a0813a763ed53"
+    },
     "axle-icon-opaque-512.png": {
       "from": "derivatives/axle/512/axle-icon-color-512.png",
       "generated": "flattened onto #FFFFFF",

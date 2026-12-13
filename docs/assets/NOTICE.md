@@ -16,6 +16,10 @@ product, and a fork must remove or replace them unless HivePipe grants written p
 - The one exception is `axle-icon-opaque-512.png`, the Helm chart icon: the same script
   flattens `axle-icon-color-512.png` onto a white square, unchanged otherwise, because
   Artifact Hub's dark theme hides the navy route on a transparent background.
+- `axle-logo.svg` is a byte-for-byte copy of the branding repo's
+  `derivatives/axle/axle-icon-color.svg`, kept at the path older published chart versions use
+  as their Artifact Hub icon so they show the current mark. Do not reference it from new
+  files.
 - How to use them: the branding repo's `BRAND-GUIDE.md` (clear space, minimum sizes, the
   "A [Reyem Tech logo] product" endorsement, misuse). The Reyem Tech logo itself is in
   [`static/brand/`](../../static/brand/NOTICE.md).

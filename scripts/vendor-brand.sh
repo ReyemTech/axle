@@ -54,6 +54,10 @@ docs_files=(
   "axle-horizontal-color-1024.png derivatives/axle/1024/axle-horizontal-color-1024.png"
   "axle-horizontal-reversed-1024.png derivatives/axle/1024/axle-horizontal-reversed-1024.png"
   "axle-icon-color-512.png derivatives/axle/512/axle-icon-color-512.png"
+  # Kept for chart versions already published, whose Chart.yaml icon is this path on main:
+  # the new Axle icon under the old name, so Artifact Hub shows it instead of a 404. Nothing
+  # current references it; the chart uses axle-icon-opaque-512.png.
+  "axle-logo.svg derivatives/axle/axle-icon-color.svg"
 )
 # Artifact Hub shows the chart icon on light and dark pages, so it needs an opaque background:
 # `generated name` and the vendored docs/assets file it is flattened from.
