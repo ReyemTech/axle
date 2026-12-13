@@ -165,6 +165,7 @@ jobs:
             org.opencontainers.image.url=https://github.com/ReyemTech/axle
             org.opencontainers.image.documentation=https://github.com/ReyemTech/axle/tree/main/docs
             org.opencontainers.image.licenses=Elastic-2.0
+            org.opencontainers.image.vendor=Reyem Tech
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
           # GHCR reads the description and repo link of a multi-arch image from the index.
           annotations: |
