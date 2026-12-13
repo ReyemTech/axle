@@ -246,6 +246,9 @@ pub struct SetMember {
     pub task: Option<Uuid>,
     /// The agent holding that task, if any.
     pub owner: Option<Uuid>,
+    /// Its snapshot is open and older than the pass allows (the drain did not refresh it):
+    /// its head may be out of date, so it proves no rebase.
+    pub stale: bool,
 }
 
 /// Who orders a sibling set.
@@ -800,6 +803,12 @@ fn decide_set(
             ),
         );
     }
+    if (pushed(s, low) || set.rebased) && set.member(lower).is_some_and(|m| m.stale) {
+        return skip(format!(
+            "PR #{lower}'s snapshot is out of date: waiting for a fresh read of its head before \
+             retargeting PR #{number} onto `{lower_branch}`"
+        ));
+    }
     if pushed(s, low) || set.rebased {
         let why = format!(
             "PR #{number} is rebased onto PR #{lower} (the order the ordering task {} \
@@ -908,6 +917,7 @@ mod tests {
                         snapshot: Some(s),
                         task: Some(Uuid::from_u128(*n as u128)),
                         owner: Some(OWNER),
+                        stale: false,
                     }
                 })
                 .collect(),
@@ -1446,5 +1456,21 @@ mod tests {
         assert!(d.reason().starts_with("PR #8 is at the bottom"), "{d:?}");
         let d = decide_with(&member(&c, 9), &c, true);
         assert!(matches!(d, Decision::Satisfied { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn a_stale_lower_snapshot_proves_no_rebase() {
+        let ask = asked(Some(COORD), &[(false, "#8 at the bottom")]);
+        let mut s = set(&[8, 9], Coordinator::Agent(COORD), Some(ask));
+        s.members[0].stale = true;
+        let c = with(s);
+        let mut upper = member(&c, 9);
+        upper.change.commits.push(Commit {
+            sha: member(&c, 8).change.head_sha,
+            authors: vec![],
+        });
+        let d = decide_with(&upper, &c, true);
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        assert!(d.reason().contains("out of date"), "{d:?}");
     }
 }

@@ -796,9 +796,18 @@ impl RulePass {
                     Some(s) => self.linked_task(repo, *n, &s.change.source_branch).await?,
                     None => None,
                 };
+                // Another PR's snapshot is read as stored: one the drain did not refresh
+                // holds an old head, which proves no rebase.
+                let stale = *n != number
+                    && snapshot.as_ref().is_some_and(|s| {
+                        self.max_snapshot_age
+                            .and_then(|max| stale_by(s, max, self.clock.now()))
+                            .is_some()
+                    });
                 members.push(SetMember {
                     number: *n,
                     snapshot,
+                    stale,
                     task: task.as_ref().map(|t| t.id.as_uuid()),
                     owner: task
                         .as_ref()
@@ -1002,6 +1011,7 @@ impl RulePass {
                 snapshot: s.clone(),
                 task: None,
                 owner: None,
+                stale: false,
             })
             .collect();
         let lower = stack_order::effective_lower(&thread, &set).and_then(|l| {
