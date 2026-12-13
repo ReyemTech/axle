@@ -41,3 +41,13 @@
   </form>
 </dialog>
 {%- endmacro %}
+
+{#- An action form stays visible beside the task state; the caller supplies its labelled fields. -#}
+{% macro action_form(c_title, c_action, c_verb, c_token, c_secondary = true) -%}
+<form method="post" action="{{ c_action }}" class="stack task-action-form">
+  {% call ui::csrf(c_token) %}{% endcall %}
+  <h3>{{ c_title }}</h3>
+  {{ caller() }}
+  <button type="submit"{% if c_secondary %} class="secondary"{% endif %}>{{ c_verb }}</button>
+</form>
+{%- endmacro %}

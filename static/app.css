@@ -1235,9 +1235,20 @@ button.quick-reply { white-space: normal; height: auto; min-height: 30px; paddin
 .needs-empty { padding: 12px; color: var(--muted); background: var(--card); border: 1px solid var(--card-border); border-radius: 6px; }
 
 /* ---------------------------------------------------------------- task page */
-.task-page { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 32px; align-items: start; }
+.task-page { display: block; }
 .task-live { display: grid; gap: 10px; min-width: 0; }
+.task-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 24px; align-items: start; }
+.task-main, .task-rail { display: grid; gap: 10px; min-width: 0; align-content: start; }
+.task-rail { font-size: 12.5px; }
+.task-rail .panel { padding: 10px 12px 12px; }
+.task-actions { display: grid; gap: 10px; min-width: 0; }
+.task-action-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.task-action-buttons .task-post-link { display: inline-flex; align-items: center; min-height: 28px; padding: 0 10px; border: 1px solid var(--rule-strong); border-radius: var(--radius); text-decoration: none; }
+.task-action-forms { display: grid; gap: 10px; }
+.task-action-form { min-width: 0; }
+.task-action-form h3 { margin: 0; font-size: 13px; }
 .task-head { display: grid; gap: 6px; padding-bottom: 4px; overflow-wrap: anywhere; }
+.task-head .lease-summary { margin: 0; color: var(--muted); font-size: 12.5px; }
 .crumb { font-size: 13px; }
 .crumb a { color: var(--text); }
 .crumb-label { color: var(--muted); }
@@ -1275,7 +1286,6 @@ label.check:has(input:disabled) { color: var(--muted); cursor: default; }
 .event-actor { font: 12px var(--mono); color: var(--muted); }
 .event-child { color: var(--text); }
 .event-note { flex-basis: 100%; color: var(--muted); }
-.task-actions { display: grid; gap: 10px; min-width: 0; }
 .plan.is-waiting { background: var(--warn-soft); border: 2px solid var(--sig-amber); }
 .plan.is-waiting .panel-title { color: var(--warn); align-items: center; }
 .plan-body { margin: 8px 0 4px; padding: 10px 12px; background: var(--card); border: 1px solid var(--card-border); border-radius: 3px; }
@@ -1518,9 +1528,9 @@ a.heat-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px
 }
 
 @media (max-width: 820px) {
-  .task-page, .split { grid-template-columns: minmax(0, 1fr); }
+  .task-layout, .split { grid-template-columns: minmax(0, 1fr); }
   .split.has-reader .reader { order: -1; }
-  .task-page { gap: 16px; }
+  .task-layout { gap: 16px; }
 }
 
 @media (max-width: 520px) {

@@ -711,10 +711,15 @@ card says "Also unblocks: &lt;title&gt;", since your decision there unblocks bot
 Under the title, the header names the status, the project, the priority ("priority: high";
 normal is shown too), the holder and who created the task.
 
-The task page shows, top to bottom:
-
 Task pages are addressed by task ID and show that task and its project context regardless of
 the top-bar scope. The scope still applies when navigating to a scoped list or summary page.
+
+After the heading, any **Blocked** or **Plan awaiting your approval** panel stays first.
+Task actions follow them, before the conversation. The lease is stated in words in the heading;
+its meter sits there when it runs. The thread is the main column, with the Composer at its foot;
+Evidence, Related, Delegations and History follow it. The right rail keeps Delivery, Subtasks,
+Dependencies, Paths and agent context together. On narrow screens the rail stacks below the
+conversation.
 
 - **Blocked** (while the task is blocked): why, in the agent's words (markdown rendered as
   below), who blocked it and when, **Waiting on** (you, another task with its live status, or
@@ -726,19 +731,16 @@ the top-bar scope. The scope still applies when navigating to a scoped list or s
   path buttons when it offers paths (**Approve &lt;path&gt;**, primary, with an optional note,
   and **Approve as written**, secondary), else **Approve plan**, and **Request changes**
   with a required note. Earlier plans stay in the thread.
-- **Lease**: who holds it and for how long, or why it does not expire. A task waiting for
-  someone that Axle could wake nobody for adds one **Not routed: …** line saying why (no
-  live session in the project, sessions on the same host registered under a `local/…`
-  project, no wake channel, caps, quiet hours…); see
-  [Troubleshooting](troubleshooting.md#a-task-is-queued-but-nobody-is-woken). Below it, once
-  agents have reported token usage on the task, a **Usage** line (tokens, API-equivalent
-  cost, sessions) linking to the Usage page for that task, grouped by agent over all time
-  (`range=all`, so older usage is not cut off by the default range); a parent adds *incl. subtasks* and
-  sums its descendants. No usage, no line. Then, once known, a **Workspace** line: where
-  the task's work lives, as `host:path` and the git branch, whether the holding session
-  reported it or an agent set it with `task_update`, and when. It is display only and
-  agent-reported text.
-- **Delivery** (when the project has [stages](delivery.md) on, or a PR is linked): the
+- **Lease** (in the heading): who holds it and for how long, or why it does not expire.
+- **Context** (in the right rail): why a waiting task was not routed, once known (no live
+  session in the project, sessions on the same host registered under a `local/…` project,
+  no wake channel, caps, quiet hours…); see
+  [Troubleshooting](troubleshooting.md#a-task-is-queued-but-nobody-is-woken). A **Usage**
+  line (tokens, API-equivalent cost, sessions) links to the task's Usage page, grouped by
+  agent over all time (`range=all`); parents add *incl. subtasks*. Once known, a **Workspace**
+  line shows `host:path`, the git branch, who reported it and when. It is display only and
+  agent-reported text. Eligibility appears when a task is limited to specific agents.
+- **Delivery** (in the right rail, when the project has [stages](delivery.md) on, or a PR is linked): the
   short id, the linked PR as a chip (on the In PR row, or above the stages when In PR is
   off), and the stages with where the task is; a Released or Deployed row reached by a
   signal shows its version (and environment) linking to the release or deploy, and an
@@ -771,9 +773,9 @@ the top-bar scope. The scope still applies when navigating to a scoped list or s
   **pending (retrying)** for an action not sent yet, or **not sent (shadow)** for an
   embedder's rule that is recorded only) and when it was last seen. It is left out until the engine has decided anything
   for the task.
-- **Subtasks**: children with their status and progress; a subtask a release reached
+- **Subtasks** (in the right rail): children with their status and progress; a subtask a release reached
   shows `released v0.1.9`, linking to the release.
-- **Paths** (only when the task has some): the files the task touches
+- **Paths** (in the right rail, only when the task has some): the files the task touches
   ([file reservations](mcp-tools.md#file-reservations): they warn, never block). **Declared**
   lists what the agent declared with `paths`; **From PR #N** lists the files its open PR
   changes, as the delivery engine read them (collapsed when there are more than 20; "the first
@@ -785,7 +787,7 @@ the top-bar scope. The scope still applies when navigating to a scoped list or s
   a project start or stop changing the same files (or one of the tasks is done or cancelled
   with its PR still open), the history shows *pr overlap*; an
   overlap that lasts shows in Needs you as **PR overlap**.
-- **Dependencies** (when the task has any): **Blocked by**, the tasks it waits on, and
+- **Dependencies** (in the right rail, when the task has any): **Blocked by**, the tasks it waits on, and
   **Blocks**, the tasks that wait on it (see
   [blocked-by dependencies](concepts.md#blocked-by-dependencies)). Each row shows the link's
   state in words, the other task's short id, project, title and status, the stage the link
@@ -803,8 +805,8 @@ the top-bar scope. The scope still applies when navigating to a scoped list or s
   description and output path (the dispatching agent's words, shown as text), its type,
   model and dispatcher, when it started, its last activity and tool, and when it finished.
   A lost one names `delegation_get <id>`, which returns its saved brief to re-dispatch.
-- **Thread**: every message, oldest first. Agent-written text is shown as text, never as
-  HTML.
+- **Thread** (the main column): every message, oldest first. Agent-written text is shown as
+  text, never as HTML. **Post to the thread** jumps to the Composer.
 
 Plans, thread posts and inbox messages render their markdown (headings, lists, tables, code,
 task lists). Raw HTML shows as text, only `http(s)` and `mailto` links work (opening in a new
@@ -821,24 +823,27 @@ list. One-line previews stay plain text.
   `project/host/harness` by autonomy (oldest open task)" or "(next after a finished task)",
   and *blocked* "Axle blocked this task: no progress after 3 nudges".
 
-On the side:
+The **Actions** panel sits at the top of the right rail. **Set priority**, **Link a task**,
+**Move under a parent**, **Add project** and **Add a subtask** have labelled forms there,
+ready to use. **Mark done**, **Force release** and **Cancel task** ask for confirmation before
+they change the task.
 
-- **Post to the thread**, as you, with an importance.
 - **Priority** (until the task is done or cancelled): pick urgent, high, normal or low and
-  press **Set priority**. You may set or clear urgent; agents cannot. The change shows in
-  the history as *priority changed* "priority changed from normal to urgent". **Add a
-  subtask** has the same Priority choice (normal selected).
+  save. You may set or clear urgent; agents cannot. The change shows in the history as
+  *priority changed* "priority changed from normal to urgent". **Add a subtask** has the
+  same Priority choice (normal selected).
 - **Mark done** (an `open`, `claimed`, `blocked` or `review` task): records the task as done
   by you, with an optional note, also when its owner's session is gone or no one ever
   claimed it. The owner and lease are cleared; the history shows *done* "marked done by the
   human: <your note>". Tasks waiting on it unblock and its parent rolls up as when an agent
   completes it. Without open subtasks **Mark done…** opens a confirm dialog that says who
-loses the claim, with the optional note inside it. With open subtasks (any task
-  below it not done or cancelled) a confirm page lists them and offers **Mark only this
-  task done** (they stay open with their owners) or **Mark this task and its N open
-  subtasks done** (each is recorded done by you with the same note, deepest first, all or
-  nothing; a delivering subtask keeps its owner), plus **Cancel**. A delivering task has its
-  own **Mark done** in the Delivery panel, which skips the remaining stages.
+  loses the claim, with the optional note inside it. With open subtasks (any task below it not
+  done or cancelled) **Mark done** posts its note and opens the choice page,
+  which lists them and offers **Mark only this task done** (they stay open with their owners)
+  or **Mark this task and its N open subtasks done** (each is recorded done by you with the
+  same note, deepest first, all or nothing; a delivering subtask keeps its owner), plus
+  **Cancel**. A delivering task has its own **Mark done** in the Delivery panel, which skips
+  the remaining stages.
 - **Take over**: **Force release** (back to `open`, also offered while delivering) and
   **Cancel task**. Each opens a confirm dialog that names the consequence (the holder loses
 the claim and the task reopens; a cancelled task stops for good).

@@ -706,16 +706,18 @@ async fn live_refresh_updates_task_actions() {
         "the actions sidebar is addressable"
     );
     assert_eq!(
-        select_texts(&page, "#task-live[hx-select-oob*='#task-actions']").len(),
+        select_texts(&page, "#task-live[hx-select='#task-live'] #task-actions").len(),
         1,
-        "every live refresh also swaps the sidebar"
+        "actions refresh as part of the live task section"
     );
-    assert!(
-        select_texts(&page, "#task-live[data-drafts-also='#task-actions']").len() == 1,
-        "sidebar drafts defer the refresh"
+    assert_eq!(
+        select_texts(&page, "#task-live[data-keep-drafts] #task-actions").len(),
+        1,
+        "action drafts defer the live task refresh"
     );
     let js = include_str!("../../static/app.js");
-    assert!(js.contains("data-drafts-also") || js.contains("draftsAlso"));
+    assert!(js.contains("[data-keep-drafts]") || js.contains("keepDrafts"));
+    assert!(js.contains("hasDraft") && js.contains("axl:refresh"));
     let actions = |p: &Page| select_texts(p, "#task-actions").join(" ");
     assert!(!actions(&page).contains("Force release"), "open task");
 
