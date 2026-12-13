@@ -395,7 +395,7 @@ enum StatsCommand {
     /// Recompute a rollup from the raw rows: every hour that received rows since --since, or
     /// all of it. Safe while the server runs (writers wait for it)
     Rebuild {
-        /// The rollup to rebuild (default: every one). Known: usage, task_flow
+        /// The rollup to rebuild (default: every one). Known: usage, task_flow, ci_episodes
         #[arg(long)]
         domain: Option<String>,
         /// Only the hours holding rows received at or after this time: YYYY-MM-DD (UTC) or

@@ -728,6 +728,13 @@ impl SqliteStore {
             time::OffsetDateTime::now_utc(),
         )
         .await?;
+        super::ci_episodes::rebuild_ci_episodes(
+            &mut tx,
+            in_scope,
+            None,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await?;
         verify_counts(&before, &written, &counts(&mut tx, in_scope).await?)?;
         let Some(mut report) = report else {
             tx.commit().await.map_err(StoreError::from)?;

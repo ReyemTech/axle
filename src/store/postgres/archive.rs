@@ -761,6 +761,9 @@ impl PostgresStore {
         super::rollup::rebuild_usage(&mut tx, None, time::OffsetDateTime::now_utc()).await?;
         super::rollup::lock_rollup(&mut tx, crate::store::rollup::RollupDomain::TaskFlow).await?;
         super::task_flow::rebuild_task_flow(&mut tx, None, time::OffsetDateTime::now_utc()).await?;
+        super::rollup::lock_rollup(&mut tx, crate::store::rollup::RollupDomain::CiEpisodes).await?;
+        super::ci_episodes::rebuild_ci_episodes(&mut tx, None, time::OffsetDateTime::now_utc())
+            .await?;
         verify_counts(&before, &written, &counts(&mut tx).await?)?;
         let Some(mut report) = report else {
             tx.commit().await.map_err(StoreError::from)?;

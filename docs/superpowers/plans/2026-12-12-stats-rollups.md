@@ -38,7 +38,7 @@ subtask's short id in the branch name.
 | P0 | Quick wins and the benchmark baseline | axl-1f294e98 | #331 | — | merged |
 | P1 | Rollup framework and `usage_rollup` | axl-dd98ba47 | #337 | P0 | in review |
 | P2 | `task_flow` rollup for `/ui/metrics` | axl-534b9b47 | — | P1 | built |
-| P3 | Observation indexes for the remaining scans | axl-5b04c02e | — | P0 | planned |
+| P3 | Observation indexes for the remaining scans | axl-5b04c02e | — | P0 | built |
 | P4 | Delivery rollup (relates to axl-2970c7ec) | axl-13b7af98 | — | P1 | planned |
 | — | Day buckets for wide ranges | axl-6fd3d696 | — | P1 | follow-up |
 
@@ -131,9 +131,25 @@ can land in any order after P0.
 **Paths:** a migration in both directories, the backend files whose queries change, and
 `tests/bench_stats.rs`.
 
-- [ ] Bench the reads that still scan: task lists by window, the wake log and event reads.
-- [ ] For each, an index (or a narrower query) with an EXPLAIN and a before/after bench line.
-- [ ] Remove the catch-all filters in the touched queries.
+- [x] Bench the reads that still scan: `process_reads` in `tests/bench_stats.rs` times each
+      process-metrics read on its own (review rounds, CI causes, flakes, refused wakes,
+      claim activity) over 30 days, with observations and wake attempts seeded
+      (`Seeder::process`). `(scope_id, kind, observed_at)` on `process_observations` already
+      existed (`process_observations_window`), so no index was added for it.
+- [x] For each, an index (or a narrower query) with an EXPLAIN and a before/after bench line:
+  - claim activity: `task_events (scope_id, task_id, created_at)`. On SQLite the Activity
+    Events index `task_events_scope_created_id` had displaced the per-task key in its event
+    join (`SEARCH e USING INDEX task_events_scope_created_id (scope_id=?)`), a scan of the
+    scope's events per claimed task: minutes at full scale.
+  - flakes: above 100 ms on both backends (two window passes over every CI observation of
+    the window's heads), so every project's moved to fact rows, `ci_episodes`
+    (`RollupDomain::CiEpisodes`), kept by `observe_ci`, rebuilt by the reconcile and
+    imports, with an equivalence test against the raw query (`tests/store_ci_episodes.rs`)
+    and a bench assert. A one-project report keeps the raw query (under 100 ms): a head's
+    observations can belong to several projects' tasks.
+  - review rounds, CI causes and refused wakes stay on their indexes (under 20 ms).
+- [x] Remove the catch-all filters in the touched queries (the episode read is
+      every-project only).
 
 ## P4: delivery rollup (axl-13b7af98, relates to axl-2970c7ec)
 

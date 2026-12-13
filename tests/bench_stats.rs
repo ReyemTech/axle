@@ -315,3 +315,188 @@ bench_matrix!(
         }
     }
 );
+
+/// The best time, in ms, of each `process_metrics` read on its own over 30 days: every
+/// project (`project = None`) or one. Runs each statement on the raw pool with the store's
+/// own SQL (`PROCESS_METRICS_QUERIES`) and binds.
+async fn process_read_ms(
+    s: &Seeder,
+    label: &str,
+    sql: &'static str,
+    project: Option<uuid::Uuid>,
+) -> f64 {
+    let b = s.backend();
+    let since = s.now - Duration::days(30);
+    let enc = |t: time::OffsetDateTime| {
+        t.format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]Z"
+        ))
+        .unwrap()
+    };
+    let label = format!(
+        "{label} 30d{}",
+        if project.is_some() {
+            ", one project"
+        } else {
+            ""
+        }
+    );
+    let raw = &s.raw;
+    let scope = if raw.is_sqlite() {
+        raw.text("SELECT id FROM scopes WHERE name = 'default'")
+            .await
+    } else {
+        raw.text("SELECT axl_current_scope()::text").await
+    };
+    let run = || async {
+        match raw {
+            RawDb::Sqlite(pool) => sqlx::query(sql)
+                .bind(scope.clone())
+                .bind(project.map(|p| p.to_string()))
+                .bind(enc(since))
+                .bind(enc(s.now))
+                .fetch_all(pool)
+                .await
+                .expect("process read")
+                .len(),
+            #[cfg(feature = "pg-tests")]
+            RawDb::Postgres(pool) => sqlx::query(sql)
+                .bind(uuid::Uuid::parse_str(&scope).unwrap())
+                .bind(project)
+                .bind(since)
+                .bind(s.now)
+                .fetch_all(pool)
+                .await
+                .expect("process read")
+                .len(),
+        }
+    };
+    timed(b, &label, RUNS, run).await;
+    best_ms(RUNS, || async {
+        run().await;
+    })
+    .await
+}
+
+/// The best time, in ms, of the every-project flakes read over the CI episodes
+/// (`CI_EPISODE_FLAKES`), over 30 days.
+async fn episode_flakes_ms(s: &Seeder) -> f64 {
+    let b = s.backend();
+    let since = s.now - Duration::days(30);
+    let enc = |t: time::OffsetDateTime| {
+        t.format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]Z"
+        ))
+        .unwrap()
+    };
+    let raw = &s.raw;
+    let scope = if raw.is_sqlite() {
+        raw.text("SELECT id FROM scopes WHERE name = 'default'")
+            .await
+    } else {
+        String::new()
+    };
+    let run = || async {
+        match raw {
+            RawDb::Sqlite(pool) => sqlx::query(axle::store::sqlite::CI_EPISODE_FLAKES)
+                .bind(scope.clone())
+                .bind(enc(since))
+                .bind(enc(s.now))
+                .fetch_all(pool)
+                .await
+                .expect("episode flakes")
+                .len(),
+            #[cfg(feature = "pg-tests")]
+            RawDb::Postgres(pool) => sqlx::query(axle::store::postgres::CI_EPISODE_FLAKES)
+                .bind(since)
+                .bind(s.now)
+                .fetch_all(pool)
+                .await
+                .expect("episode flakes")
+                .len(),
+        }
+    };
+    timed(b, "flakes from ci_episodes 30d", RUNS, run).await;
+    best_ms(RUNS, || async {
+        run().await;
+    })
+    .await
+}
+
+// The process metrics' reads besides the stage spans, each on its own, over the page's
+// default 30 days: review rounds and CI causes (`json_each` / `jsonb_array_elements_text`
+// over the failing checks), refused wakes, claim activity, and the flakes: every project's
+// from the CI episodes (the raw LAG/LEAD query per PR head timed as the reference), one
+// project's from the raw query. Target: each
+// under 100 ms, and the whole process_metrics under 300 ms with the observations seeded,
+// asserted like the other targets.
+bench_matrix!(
+    process_reads,
+    |store: Arc<dyn Store>, raw: RawDb| async move {
+        let s = seeder(&store, raw).await;
+        seeded(&s, "base", s.base()).await;
+        seeded(&s, "tasks", s.tasks()).await;
+        seeded(&s, "observations and wakes", s.process()).await;
+        s.analyze().await;
+        seeded(&s, "task-flow rollup (full rebuild)", s.task_flow(&*store)).await;
+        seeded(&s, "CI episodes (full rebuild)", s.ci_episodes(&*store)).await;
+        s.analyze().await;
+        let b = s.backend();
+        let q = if s.raw.is_sqlite() {
+            &axle::store::sqlite::PROCESS_METRICS_QUERIES
+        } else {
+            &axle::store::postgres::PROCESS_METRICS_QUERIES
+        };
+        let one = Some(s.project_id(2));
+        // Every project's flakes come from the episodes, so the raw query over every
+        // project is the reference only: timed, not held to the target. A one-project report
+        // reads the raw query (held to it).
+        process_read_ms(&s, "flakes (raw reference)", q.flakes, None).await;
+        let mut slowest = (0.0f64, String::new());
+        let ms = process_read_ms(&s, "flakes (raw)", q.flakes, one).await;
+        if ms > slowest.0 {
+            slowest = (ms, "flakes, one project".to_string());
+        }
+        for (label, sql) in [
+            ("review_rounds", q.review_rounds),
+            ("ci_causes", q.ci_causes),
+            ("refused_wakes", q.refused_wakes),
+            ("claim_activity", q.claim_activity),
+        ] {
+            for project in [None, one] {
+                let ms = process_read_ms(&s, label, sql, project).await;
+                if ms > slowest.0 {
+                    slowest = (ms, label.to_string());
+                }
+            }
+        }
+        let ms = episode_flakes_ms(&s).await;
+        if ms > slowest.0 {
+            slowest = (ms, "flakes from ci_episodes".to_string());
+        }
+        let all = ProcessMetricsFilter {
+            project: None,
+            since: s.now - Duration::days(30),
+            now: s.now,
+        };
+        timed(
+            b,
+            "process_metrics 30d, with observations",
+            RUNS,
+            || async { store.process_metrics(&all).await.unwrap().ci_causes.len() },
+        )
+        .await;
+        let page = best_ms(RUNS, || async {
+            store.process_metrics(&all).await.unwrap();
+        })
+        .await;
+        let (ms, read) = slowest;
+        println!(
+            "BENCH {b:<8} slowest process read {read} {ms:.1} ms, process_metrics {page:.1} ms"
+        );
+        if !cfg!(debug_assertions) || b == "postgres" {
+            assert!(ms < 100.0, "{read} {ms:.1} ms (target 100)");
+            assert!(page < 300.0, "process_metrics {page:.1} ms (target 300)");
+        }
+    }
+);

@@ -422,6 +422,13 @@ pub const TABLES: &[TableSpec] = &[
         ),
     },
     TableSpec {
+        name: "ci_episodes",
+        decision: Decision::Rebuilt(
+            "each PR head's CI failure episodes, from process_observations; the import \
+             recomputes them",
+        ),
+    },
+    TableSpec {
         name: "rollup_state",
         decision: Decision::Rebuilt("the rollups' reconcile cursor; set by the import's rebuild"),
     },
