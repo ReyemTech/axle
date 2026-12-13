@@ -771,14 +771,20 @@ impl RulePass {
                         None => None,
                         Some(task) => {
                             let id = crate::domain::TaskId::from(task);
-                            let status = self.store.get_task(id).await?.map(|t| t.status);
+                            let row = self.store.get_task(id).await?;
+                            let status = row.as_ref().map(|t| t.status);
+                            let title = row.map(|t| t.title);
+                            // The task's opening message is the facts body the engine wrote
+                            // (its recommendation names a PR "at the bottom"): never an answer.
                             let thread = self
                                 .store
                                 .task_thread(id)
                                 .await?
                                 .into_iter()
-                                .map(|m| ThreadPost {
-                                    engine: m.kind == MessageKind::System,
+                                .enumerate()
+                                .map(|(i, m)| ThreadPost {
+                                    engine: m.kind == MessageKind::System
+                                        || (i == 0 && title.is_some() && m.subject == title),
                                     body: m.body,
                                     at: m.created_at,
                                 })

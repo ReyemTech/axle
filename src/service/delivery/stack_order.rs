@@ -151,37 +151,68 @@ impl DeliveryService {
             });
         };
         let subject = title(ask.prs, ask.branch);
-        // A lost attempt's subtask: under the parent task, or beside it (a parent put above
-        // a running task takes its later subtasks).
-        let mut under = vec![parent.id];
-        under.extend(parent.parent_id);
-        let existing = self.store.children_of(&under).await?.into_iter().find(|t| {
-            t.title == subject
-                && matches!(t.created_by, Actor::Human)
-                && !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
-        });
+        // A lost attempt's subtask, under the parent task.
+        let existing = self
+            .store
+            .children_of(&[parent.id])
+            .await?
+            .into_iter()
+            .find(|t| {
+                t.title == subject
+                    && matches!(t.created_by, Actor::Human)
+                    && !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
+            });
         let order = match existing {
             Some(t) => t,
             None => {
+                // Routed to the coordinator agent alone: eligible only for its host and
+                // harness (an agent is one per project, host and harness), so neither
+                // autonomy pickup nor another agent's claim takes it.
+                let eligibility = match ask.coordinator {
+                    Some(a) => match self.store.get_agent(a.into()).await? {
+                        Some(agent) => crate::domain::Eligibility {
+                            harness: Some(agent.harness),
+                            host: Some(agent.host),
+                        },
+                        None => crate::domain::Eligibility::default(),
+                    },
+                    None => crate::domain::Eligibility::default(),
+                };
+                // Created top-level and then moved under the parent task: a child created
+                // under a running task that has work of its own (the parent PR's task always
+                // has its PR) would put a new parent above that task instead.
                 let created = tasks
                     .create(
                         Caller::Human,
                         NewTask {
                             project_id: parent.project_id,
-                            parent_id: Some(parent.id),
                             title: subject.clone(),
                             body: defuse(ask.body),
                             requires_plan: Some(false),
+                            eligibility,
                             ..NewTask::default()
                         },
                     )
                     .await;
-                match created {
+                let created = match created {
                     Ok(t) => t,
                     Err(e) => {
                         return Ok(Effect::Failed {
                             class: "task".into(),
                             message: e.to_string(),
+                            retry: true,
+                        });
+                    }
+                };
+                match tasks.move_under(Caller::Human, created.id, parent.id).await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        // Not left behind as a stray top-level task; the next attempt
+                        // creates it again.
+                        let _ = tasks.cancel(Caller::Human, created.id).await;
+                        return Ok(Effect::Failed {
+                            class: "task".into(),
+                            message: format!("moving the ordering task under its parent: {e}"),
                             retry: true,
                         });
                     }
