@@ -479,3 +479,102 @@ store_matrix!(
         assert_eq!(live, want);
     }
 );
+
+// The prepared overlap rule (`PreparedReservations`, every glob compiled once) answers as
+// `overlaps_with` does, over literal paths, `dir/**`, wildcard segments, braces and escaped
+// file names, across two projects and stacked PRs of one task.
+store_matrix!(prepared_overlaps_match_overlaps_with, |store| async move {
+    use axle::store::{PreparedReservations, overlaps_with, paths_of};
+    let env = Env::new(store);
+    let a = env.session("mac").await;
+    let base = env.task(&a, "base").await;
+    let other_project = ProjectId::new();
+    let task = |n: u128, project: ProjectId| Task {
+        id: uuid::Uuid::from_u128(n).into(),
+        project_id: project,
+        ..base.clone()
+    };
+    let p = base.project_id;
+    let entry = |t: &Task, source, pr: Option<i64>, paths: &[&str]| LiveReservation {
+        task: t.clone(),
+        source,
+        paths: paths.iter().map(|s| s.to_string()).collect(),
+        pr,
+    };
+    let (t1, t2, t3, t4, t5) = (
+        task(1, p),
+        task(2, p),
+        task(3, p),
+        task(4, other_project),
+        task(5, p),
+    );
+    let live = vec![
+        entry(
+            &t1,
+            ReservationSource::Declared,
+            None,
+            &["src/store/**", "tests/*_ui.rs"],
+        ),
+        entry(
+            &t1,
+            ReservationSource::Pr,
+            Some(10),
+            &["src/store/mod.rs", "docs/a.md"],
+        ),
+        entry(
+            &t2,
+            ReservationSource::Pr,
+            Some(11),
+            &["src/store/sqlite/mod.rs"],
+        ),
+        entry(
+            &t2,
+            ReservationSource::Pr,
+            Some(12),
+            &["tests/x_ui.rs", "README[[]1].md"],
+        ),
+        entry(
+            &t3,
+            ReservationSource::Declared,
+            None,
+            &["{docs,web}/*.md", "README?1].md"],
+        ),
+        entry(&t4, ReservationSource::Pr, Some(13), &["src/store/mod.rs"]),
+        entry(
+            &t5,
+            ReservationSource::Declared,
+            None,
+            &["src/ui/[ab]*.rs", "bad/[x"],
+        ),
+        entry(
+            &t5,
+            ReservationSource::Pr,
+            Some(14),
+            &["src/ui/alpha.rs", "other/z.rs"],
+        ),
+    ];
+    let prepared = PreparedReservations::new(&live);
+    let counts = prepared.overlap_counts();
+    for r in &live {
+        let mine = paths_of(r.task.id, &live);
+        let want = overlaps_with(r.task.id, r.task.project_id, &mine, &live).len();
+        assert_eq!(counts.get(&r.task.id), Some(&want), "{}", r.task.id);
+    }
+    assert_eq!(counts.len(), 5);
+    let mut pairs = 0;
+    for (i, r) in live.iter().enumerate() {
+        for (j, theirs) in live.iter().enumerate() {
+            let want = overlaps_with(
+                r.task.id,
+                r.task.project_id,
+                &r.paths,
+                std::slice::from_ref(theirs),
+            )
+            .pop();
+            let got = prepared.overlap_between(i, j);
+            pairs += usize::from(got.is_some());
+            assert_eq!(got, want, "{i} x {j}");
+        }
+    }
+    assert!(pairs > 4, "the fixture overlaps: {pairs}");
+});

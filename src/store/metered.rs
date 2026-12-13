@@ -40,7 +40,10 @@ impl MeteredStore {
     /// `axl_db_pool_acquire_seconds`.
     pub fn new(inner: Arc<dyn Store>, metrics: Arc<Metrics>) -> Self {
         let observer = metrics.clone();
-        inner.observe_pool_acquire(Arc::new(move |waited| observer.pool_acquire(waited)));
+        inner.observe_pool_acquire(Arc::new(move |waited| {
+            observer.pool_acquire(waited);
+            let _ = REQUEST_TALLY.try_with(|t| t.acquired(waited));
+        }));
         Self {
             inner,
             metrics,
@@ -131,7 +134,7 @@ impl MeteredStore {
         let out = call.await;
         let took = started.elapsed();
         self.metrics.store_query(method, took);
-        let _ = REQUEST_TALLY.try_with(|t| t.record(took));
+        let _ = REQUEST_TALLY.try_with(|t| t.record(method, took));
         out
     }
 }
@@ -153,22 +156,50 @@ tokio::task_local! {
     static REQUEST_TALLY: Arc<StoreTally>;
 }
 
-/// The store calls one request made, for its `Server-Timing` header: how many reached the
-/// database and their summed time (calls run side by side add up, so it can exceed the
-/// request's wall time). Only calls made on the request's own task count; work it spawns
-/// does not.
+/// The store calls one request made, for its `Server-Timing` header and the slow request
+/// log (`http::timing`): how many reached the database and their summed time (calls run side
+/// by side add up, so it can exceed the request's wall time), by method, and the pool
+/// checkouts they made with their summed wait. Only calls made on the request's own task
+/// count; work it spawns does not.
 #[derive(Debug, Default)]
 pub struct StoreTally {
     calls: std::sync::atomic::AtomicU64,
     nanos: std::sync::atomic::AtomicU64,
+    acquires: std::sync::atomic::AtomicU64,
+    acquire_nanos: std::sync::atomic::AtomicU64,
+    by_method: std::sync::Mutex<std::collections::HashMap<&'static str, (u64, u64)>>,
+}
+
+/// One store method's share of a request (`StoreTally::top`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodTally {
+    pub method: &'static str,
+    pub calls: u64,
+    pub elapsed: std::time::Duration,
+}
+
+fn nanos_of(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl StoreTally {
-    fn record(&self, took: std::time::Duration) {
+    fn record(&self, method: &'static str, took: std::time::Duration) {
         use std::sync::atomic::Ordering::Relaxed;
         self.calls.fetch_add(1, Relaxed);
-        let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        let nanos = nanos_of(took);
         self.nanos.fetch_add(nanos, Relaxed);
+        if let Ok(mut m) = self.by_method.lock() {
+            let slot = m.entry(method).or_default();
+            slot.0 += 1;
+            slot.1 = slot.1.saturating_add(nanos);
+        }
+    }
+
+    /// A pool checkout made for one of the request's calls, and how long it waited.
+    fn acquired(&self, waited: std::time::Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.acquires.fetch_add(1, Relaxed);
+        self.acquire_nanos.fetch_add(nanos_of(waited), Relaxed);
     }
 
     /// Runs `fut` with `tally` counting its store calls.
@@ -184,6 +215,44 @@ impl StoreTally {
     /// Their summed time.
     pub fn elapsed(&self) -> std::time::Duration {
         std::time::Duration::from_nanos(self.nanos.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The pool checkouts counted so far. On Postgres each is one transaction: its `BEGIN`
+    /// batch and its `ROLLBACK` or `COMMIT` are a round trip each on top of its statements.
+    pub fn acquires(&self) -> u64 {
+        self.acquires.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Their summed wait for a free connection.
+    pub fn acquire_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(
+            self.acquire_nanos
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// The `n` methods that took the most summed time, most first (ties: more calls first,
+    /// then by name).
+    pub fn top(&self, n: usize) -> Vec<MethodTally> {
+        let Ok(m) = self.by_method.lock() else {
+            return Vec::new();
+        };
+        let mut out: Vec<MethodTally> = m
+            .iter()
+            .map(|(method, (calls, nanos))| MethodTally {
+                method,
+                calls: *calls,
+                elapsed: std::time::Duration::from_nanos(*nanos),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.elapsed
+                .cmp(&a.elapsed)
+                .then(b.calls.cmp(&a.calls))
+                .then(a.method.cmp(b.method))
+        });
+        out.truncate(n);
+        out
     }
 }
 
@@ -3047,5 +3116,43 @@ impl Store for MeteredStore {
             self.inner.prune_webhook_log(before, batch),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration as StdDuration;
+
+    use super::*;
+
+    /// A request's tally keeps each method's calls and time, and its pool checkouts; `top`
+    /// ranks by time, then calls, then name.
+    #[test]
+    fn tally_ranks_methods_and_counts_checkouts() {
+        let t = StoreTally::default();
+        t.record("list_tasks", StdDuration::from_millis(3));
+        t.record("task_events", StdDuration::from_millis(5));
+        t.record("task_events", StdDuration::from_millis(5));
+        t.record("get_task", StdDuration::from_millis(3));
+        t.record("list_tasks", StdDuration::ZERO);
+        t.acquired(StdDuration::from_millis(2));
+        t.acquired(StdDuration::from_millis(1));
+        assert_eq!(t.calls(), 5);
+        assert_eq!(t.elapsed(), StdDuration::from_millis(16));
+        assert_eq!(t.acquires(), 2);
+        assert_eq!(t.acquire_wait(), StdDuration::from_millis(3));
+        let top: Vec<(&str, u64, u128)> = t
+            .top(3)
+            .iter()
+            .map(|m| (m.method, m.calls, m.elapsed.as_millis()))
+            .collect();
+        assert_eq!(
+            top,
+            vec![
+                ("task_events", 2, 10),
+                ("list_tasks", 2, 3),
+                ("get_task", 1, 3)
+            ]
+        );
     }
 }

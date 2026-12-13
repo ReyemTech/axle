@@ -1478,7 +1478,7 @@ async fn overlap_needs(
     now: OffsetDateTime,
 ) -> StoreResult<Vec<NeedCard>> {
     use crate::domain::{TaskEvent, TaskEventKind};
-    use crate::store::{ReservationSource, overlaps_with};
+    use crate::store::{PreparedReservations, ReservationSource};
     let prs: Vec<_> = state
         .store
         .live_reservations(None, now)
@@ -1488,22 +1488,20 @@ async fn overlap_needs(
         .collect();
     // One pair per two PRs (`live_reservations` gives one entry per PR, so each PR of a
     // stack pairs on its own, as `pr_overlap` events do), both directions once: from the
-    // task with the lower id.
+    // task with the lower id. Every PR's files are compiled once, not once per pair.
+    let prepared = PreparedReservations::new(&prs);
     let mut pairs = Vec::new();
-    for r in &prs {
+    for (i, r) in prs.iter().enumerate() {
         if escalate_after(all.get(Some(r.task.project_id)), Need::PrOverlap).is_none() {
             continue;
         }
-        for theirs in &prs {
-            for o in overlaps_with(
-                r.task.id,
-                r.task.project_id,
-                &r.paths,
-                std::slice::from_ref(theirs),
-            ) {
-                if r.task.id < o.task.id && labels.wants(r.task.id) && labels.wants(o.task.id) {
-                    pairs.push((r.task.clone(), r.pr, o));
-                }
+        for j in 0..prs.len() {
+            if let Some(o) = prepared.overlap_between(i, j)
+                && r.task.id < o.task.id
+                && labels.wants(r.task.id)
+                && labels.wants(o.task.id)
+            {
+                pairs.push((r.task.clone(), r.pr, o));
             }
         }
     }
@@ -1537,21 +1535,39 @@ async fn overlap_needs(
             }
         })
     };
+    // The paired tasks' events of the kinds `flips` reads, one read per kind for every
+    // task, not each task's whole history once per pair; each task's in `task_events` order.
+    let mut paired: Vec<TaskId> = pairs
+        .iter()
+        .flat_map(|(a, _, o)| [a.id, o.task.id])
+        .collect();
+    paired.sort();
+    paired.dedup();
+    let mut history: std::collections::HashMap<TaskId, Vec<TaskEvent>> =
+        std::collections::HashMap::new();
+    if !paired.is_empty() {
+        for kind in [
+            TaskEventKind::PrOverlap,
+            TaskEventKind::PrPaths,
+            TaskEventKind::PrLinked,
+            TaskEventKind::PrRelinked,
+            TaskEventKind::PrUnlinked,
+        ] {
+            for e in state.store.task_events_of_kind(&paired, kind).await? {
+                history.entry(e.task_id).or_default().push(e);
+            }
+        }
+        for events in history.values_mut() {
+            events.sort_by_key(|x| (x.at, x.id));
+        }
+    }
+    let events_of = |t: TaskId| history.get(&t).cloned().unwrap_or_default();
     let mut long = Vec::new();
     for (a, number, o) in pairs {
-        let mut all_flips: Vec<(OffsetDateTime, bool)> = flips(
-            state.store.task_events(a.id).await?,
-            o.task.id,
-            number,
-            o.pr,
-        )
-        .chain(flips(
-            state.store.task_events(o.task.id).await?,
-            a.id,
-            o.pr,
-            number,
-        ))
-        .collect();
+        let mut all_flips: Vec<(OffsetDateTime, bool)> =
+            flips(events_of(a.id), o.task.id, number, o.pr)
+                .chain(flips(events_of(o.task.id), a.id, o.pr, number))
+                .collect();
         all_flips.sort_by_key(|(at, _)| *at);
         // No start recorded for this pair (an overlap from before Axle tracked them): no card.
         if !all_flips.iter().any(|(_, start)| *start) {
@@ -1575,6 +1591,14 @@ async fn overlap_needs(
         }
     }
     long.sort_by_key(|(a, _, _, since)| (*since, a.id));
+    // Both tasks' PRs of every card, in one read.
+    let card_tasks: Vec<TaskId> = long
+        .iter()
+        .flat_map(|(a, _, o, _)| [a.id, o.task.id])
+        .collect();
+    if !card_tasks.is_empty() {
+        labels.task_prs(&card_tasks).await?;
+    }
     let mut cards = Vec::with_capacity(long.len());
     for (a, number, o, since) in long {
         let pr =
@@ -1589,8 +1613,8 @@ async fn overlap_needs(
         if o.mine.len() > OVERLAP_FILES {
             files.push(format!("and {} more", o.mine.len() - OVERLAP_FILES));
         }
-        let mine_pr = state.store.task_pr(a.id).await?;
-        let theirs_pr = state.store.task_pr(o.task.id).await?;
+        let mine_pr = crate::store::current_pr(&labels.task_prs(&[a.id]).await?).cloned();
+        let theirs_pr = crate::store::current_pr(&labels.task_prs(&[o.task.id]).await?).cloned();
         let overlap_fp = fingerprint(&[
             &number.unwrap_or_default().to_string(),
             mine_pr

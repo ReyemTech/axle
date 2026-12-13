@@ -363,6 +363,9 @@ pub struct ServerConfig {
     /// Days the event outbox is kept (`AXL_OUTBOX_RETENTION_DAYS`, default 30). 0 disables
     /// pruning.
     pub outbox_retention_days: u32,
+    /// A web UI request that takes at least this long logs one `slow ui request` line with
+    /// its profile (`AXL_SLOW_REQUEST_MS`, default 1000; 0 turns the line off).
+    pub slow_request_ms: u32,
     /// Mark the UI session cookie `Secure` (`AXL_COOKIE_SECURE`, default false). Set it
     /// whenever the UI is reached over https, e.g. behind a TLS ingress.
     pub cookie_secure: bool,
@@ -590,6 +593,7 @@ impl ServerConfig {
             wake_max_depth: positive(&get, "AXL_WAKE_MAX_DEPTH", 2)?,
             wake_log_retention_days: non_negative(&get, "AXL_WAKE_LOG_RETENTION_DAYS", 30)?,
             outbox_retention_days: non_negative(&get, "AXL_OUTBOX_RETENTION_DAYS", 30)?,
+            slow_request_ms: non_negative(&get, "AXL_SLOW_REQUEST_MS", 1000)?,
             cookie_secure: boolean(&get, "AXL_COOKIE_SECURE", false)?,
             public_url,
             trusted_proxy_header,
@@ -806,6 +810,7 @@ mod tests {
         assert_eq!(c.done_auto_ack_days, None);
         assert_eq!(c.wake_log_retention_days, 30);
         assert_eq!(c.outbox_retention_days, 30);
+        assert_eq!(c.slow_request_ms, 1000);
         assert_eq!(c.db_pool_size, None);
         assert_eq!(c.sqlite_busy_timeout_secs, 5);
         assert!(!c.cookie_secure);

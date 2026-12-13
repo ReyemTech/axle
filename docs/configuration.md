@@ -27,6 +27,7 @@ variables.
 | `AXL_WAKE_MAX_DEPTH` | `2` | Longest chain of work requests: a request raised while working on a request counts one deeper. A request past the limit, or one that would loop back to a project already in its chain, is refused. A positive whole number. |
 | `AXL_WAKE_LOG_RETENTION_DAYS` | `30` | Days of wake log (every wake and headless attempt, which the wake caps count) the server keeps. Once an hour, and at start, it deletes older rows in batches. The session caps look back an hour and the daily caps a day, so any value keeps them exact. Two checks look further and then see only this far: a session that failed a wake for a task is not woken for it again, and autonomy counts its resume prompts since the task's last progress. `0` keeps the log forever. A whole number, 0 or more. |
 | `AXL_OUTBOX_RETENTION_DAYS` | `30` | Days of event outbox rows to keep. Once an hour, and at start, the server deletes older rows in batches. `0` keeps the outbox forever. A whole number, 0 or more. |
+| `AXL_SLOW_REQUEST_MS` | `1000` | A web UI request (`/ui…`) that takes at least this many milliseconds writes one `axl: slow ui request` line to the server's log with its profile (see [Slow UI requests](#slow-ui-requests)). `0` turns the line off. A whole number, 0 or more. |
 | `AXL_PRICES_FILE` | unset | A TOML file of API prices merged over the built-in table (see [Prices](#prices)). A file that cannot be read or parsed stops the server at start. Blank means unset. |
 | `AXL_GITHUB_TOKEN` | unset | A read-only, fine-grained GitHub token for the [GitHub delivery source](delivery.md#github) ([permissions](delivery.md#the-token)). Unset or blank: the source is off unless a GitHub App or a stored token provides a credential ([GitHub credentials](delivery.md#github-credentials)), and projects with delivery stages show "GitHub token missing". Per repository it is the last choice: a GitHub App installation that covers the repository, then a stored read token, come first. It is never logged or returned; the Tokens page shows its last 4 characters only. A new token needs a restart. |
 | `AXL_GITHUB_MERGE_TOKEN` | unset | A second fine-grained token, with Contents and Pull requests read and write ([permissions](delivery.md#the-merge-token)), used for **Merge PR**, for posting review requests (`review.request_message`, and the token `review.request_as = pat` posts with) and the review-cap note on PRs ([review rounds](delivery.md#review-rounds-and-findings)), and, when `delivery.retarget_stacked` is on, retargeting stacked child PRs after their parent merges, and, when `delivery.register_stacks` is on, registering stacked PRs as GitHub stacks ([stacked pull requests](delivery.md#stacked-pull-requests)). Needs `AXL_GITHUB_TOKEN` too. Unset or blank: no UI merges, no review requests (agents are asked to post them) and the engine gives a manual retarget command, unless a GitHub App or a stored merge token writes instead. Per repository it is the last choice after those two ([GitHub credentials](delivery.md#github-credentials)). Never logged or returned; the Tokens page shows its last 4 characters only. A new token needs a restart. |
@@ -353,6 +354,26 @@ sum by (reason) (axl_autonomy_held_tasks) > 0
 # GitHub budget running low
 axl_github_rate_limit_remaining < 500
 ```
+
+### Slow UI requests
+
+A web UI request slower than `AXL_SLOW_REQUEST_MS` (default one second) logs one line, so
+`kubectl logs` or `journalctl` show where a slow page spends its time without a metrics
+stack:
+
+```text
+axl: slow ui request GET /ui/board status=200 total=8312ms store=7904ms calls=812 acquires=812 acquire_wait=3ms outside_store=408ms top=task_events:732/6890ms,list_tasks:13/95ms
+```
+
+- `store`, `calls`: the store calls the request made on its own task and their summed time
+  (the `store` entry of `Server-Timing`).
+- `acquires`, `acquire_wait`: database pool checkouts and their summed wait for a free
+  connection. On PostgreSQL each checkout is one transaction, so a call costs its
+  statements plus two round trips (`BEGIN` with the scope, then `ROLLBACK` or `COMMIT`).
+  A high `acquire_wait` means the pool is exhausted (`AXL_DB_POOL_SIZE`).
+- `outside_store`: the rest of the time, spent rendering, on other network calls or waiting
+  for the runtime.
+- `top`: the store methods that took longest, as `method:calls/summed time`.
 
 ## Bridge and hooks (`axl bridge`, `axl hook`)
 
