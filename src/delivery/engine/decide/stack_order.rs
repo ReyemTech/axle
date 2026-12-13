@@ -532,7 +532,11 @@ fn decide_set(
     }
     let close = |done: bool, reason: String| {
         act(
-            format!("{set_key}:{}", if done { "done" } else { "cancel" }),
+            format!(
+                "{set_key}:{}:{}",
+                ask.task,
+                if done { "done" } else { "cancel" }
+            ),
             reason,
             ActionKind::CloseStackOrder {
                 order_task: ask.task,
@@ -575,7 +579,7 @@ fn decide_set(
             && now - ask.asked_at >= ctx.stack_order.escalate_after
         {
             return act(
-                format!("{set_key}:escalate"),
+                format!("{set_key}:{}:escalate", ask.task),
                 format!(
                     "no answer in the ordering task {} since {}: ask the human",
                     ask.task, ask.asked_at
@@ -638,8 +642,9 @@ fn decide_set(
             ask.task
         );
         let key = format!(
-            "stack_order:{}:retarget:{lower}->{lower_branch}",
-            pr_label(s)
+            "stack_order:{}:{}:retarget:{lower}->{lower_branch}",
+            pr_label(s),
+            ask.task
         );
         return if ctx.can_write {
             act(
@@ -917,7 +922,7 @@ mod tests {
         );
         assert_eq!(
             a.idempotency_key,
-            "stack_order:github.com/acme/web#5:8,9:escalate"
+            format!("stack_order:github.com/acme/web#5:8,9:{ORDER}:escalate")
         );
         // Once: escalated already.
         late.escalated = true;
@@ -982,7 +987,7 @@ mod tests {
         assert!(a.kind.forge_write());
         assert_eq!(
             a.idempotency_key,
-            "stack_order:github.com/acme/web#9:retarget:8->feat/8"
+            format!("stack_order:github.com/acme/web#9:{ORDER}:retarget:8->feat/8")
         );
         // Without a write credential: the command note, under its own key.
         let n = acted(decide_with(&upper, &c, false));

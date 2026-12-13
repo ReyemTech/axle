@@ -816,4 +816,10 @@ store_matrix!(a_set_that_forms_again_is_asked_again, |store: Arc<
     assert_eq!(f.done("ask_stack_order").await.len(), 2);
     // Not stalled at once: the new round is timed from its own question.
     assert!(f.done("escalate_stack_order").await.is_empty());
+    // The new round closes on its own key: #7 closes again, the second task is cancelled.
+    f.observed(&snap(7, "feat/5", json!({"change": {"state": "closed"}})))
+        .await;
+    f.run(true).await;
+    assert_eq!(f.status(second.id).await, TaskStatus::Cancelled);
+    assert_eq!(f.done("close_stack_order").await.len(), 2);
 });
