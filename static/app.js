@@ -656,6 +656,66 @@
     if (e.target === document.body) markCurrentTab();
   });
 
+  // The live stream's first event carries the session's CSRF token: `reload` when the stream
+  // had to start a fresh session (the server restarted, or the session expired), `session`
+  // otherwise (another tab may have renewed the shared cookie already). When it is not this
+  // page's token, the page catches up. With something typed on the page (a reply, a plan
+  // note, a token being pasted), the page keeps it: the new token replaces the old one in the
+  // meta tag and in every form, and a toast says so. Otherwise the page reloads, once per 30
+  // seconds at most, so a browser that drops the cookie cannot loop.
+  var DRAFT_FIELDS = "textarea, input:not([type]), input[type=text], input[type=password], " +
+    "input[type=url], input[type=email], input[type=number], input[type=tel], " +
+    "input[type=date], input[type=time], input[type=datetime-local]";
+  // Any control changed from what the page was served with: typed or cleared text, a ticked
+  // or unticked box, another option picked.
+  function pageHasDraft() {
+    var changed = function (f) { return !f.disabled && f.value !== f.defaultValue; };
+    var toggled = function (f) { return !f.disabled && f.checked !== f.defaultChecked; };
+    var picked = function (s) {
+      return !s.disabled && Array.prototype.some.call(s.options, function (o) {
+        return o.selected !== o.defaultSelected;
+      });
+    };
+    var all = function (sel, test) {
+      return Array.prototype.some.call(document.querySelectorAll(sel), test);
+    };
+    return all(DRAFT_FIELDS, changed) ||
+      all("input[type=checkbox], input[type=radio]", toggled) ||
+      all("select", picked);
+  }
+  function adoptToken(token) {
+    var meta = document.querySelector('meta[name="csrf-token"]');
+    if (meta) meta.setAttribute("content", token);
+    document.querySelectorAll('input[name="csrf"]').forEach(function (input) {
+      input.value = token;
+    });
+  }
+  function reloadOnRenewedSession(e) {
+    var token = e && typeof e.data === "string" ? e.data.trim() : "";
+    if (!token || token === csrfToken()) return;
+    if (pageHasDraft()) {
+      adoptToken(token);
+      document.body.dispatchEvent(new CustomEvent("toast", {
+        detail: { text: "Session refreshed; your draft is kept.", tone: "warn" }
+      }));
+      return;
+    }
+    var now = Date.now();
+    var last = 0;
+    try {
+      last = Number(sessionStorage.getItem("axl-session-reload") || 0);
+      sessionStorage.setItem("axl-session-reload", String(now));
+    } catch (_) {}
+    if (now - last > 30000) location.reload();
+    else adoptToken(token);
+  }
+  document.addEventListener("htmx:sseOpen", function (e) {
+    var source = e.detail && e.detail.source;
+    if (!source) return;
+    source.addEventListener("reload", reloadOnRenewedSession);
+    source.addEventListener("session", reloadOnRenewedSession);
+  });
+
   // A pushed region (the Needs you strip) waits while something is being written in it,
   // like a re-fetch does; it catches up once the draft is gone.
   document.addEventListener("htmx:sseBeforeMessage", function (e) {
