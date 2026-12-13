@@ -306,6 +306,8 @@ async fn search(state: &AppState, session: &SessionCtx, raw: &str) -> UiResult<P
     }
     projects.extend(
         all.iter()
+            // Hidden and no-longer-visible projects stay out, unless one is the scope.
+            .filter(|p| p.listed() || scope == Some(p.id))
             .filter(|p| {
                 q.is_empty()
                     || p.display_name.to_lowercase().contains(&q)

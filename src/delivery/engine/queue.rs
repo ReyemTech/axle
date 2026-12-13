@@ -1,7 +1,7 @@
 //! The engine's work queue triggers: which repos to read, the retry policy for a failed item,
 //! and the reconcile and nudge enqueues.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
 
 use time::OffsetDateTime;
@@ -9,6 +9,7 @@ use time::OffsetDateTime;
 use super::forge::ObserveError;
 use super::model::{ForgeKind, ForgeRepo};
 use crate::delivery::links::RepoRef;
+use crate::domain::ProjectId;
 use crate::store::{EngineWork, NewEngineWork, PrKey, REPO_WORK, Store, StoreResult, WorkReason};
 
 /// How long a worker holds a claimed item.
@@ -61,16 +62,34 @@ pub fn work_target(work: &EngineWork) -> Option<(ForgeRepo, Option<i64>)> {
 }
 
 /// The repos to read: projects with enabled stages, `github_enabled` and a repo that parses
-/// (the old poller's filter), deduped.
+/// (the old poller's filter), deduped. A project whose repository no GitHub App
+/// installation can see any more (every link gone, `Project::no_longer_visible`) is skipped;
+/// the projects are read only when some delivery qualifies.
 pub async fn qualifying_repos(store: &dyn Store, host: &str) -> StoreResult<Vec<ForgeRepo>> {
-    let mut paths = BTreeSet::new();
+    let mut candidates = Vec::new();
     for d in store.list_project_delivery().await? {
         if d.stages.is_empty() || !d.github_enabled {
             continue;
         }
         if let Some(repo) = d.repo.as_deref().and_then(RepoRef::parse) {
-            paths.insert(repo.to_string());
+            candidates.push((d.project_id, repo.to_string()));
         }
+    }
+    let mut paths = BTreeSet::new();
+    if !candidates.is_empty() {
+        let gone: HashSet<ProjectId> = store
+            .list_projects()
+            .await?
+            .into_iter()
+            .filter(|p| p.no_longer_visible())
+            .map(|p| p.id)
+            .collect();
+        paths.extend(
+            candidates
+                .into_iter()
+                .filter(|(project, _)| !gone.contains(project))
+                .map(|(_, path)| path),
+        );
     }
     Ok(paths
         .into_iter()

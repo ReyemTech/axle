@@ -406,7 +406,8 @@ async fn sync_repos(State(state): State<AppState>, Json(req): Json<ReposSyncRequ
         Ok(None) => return service_error(ForgeCredentialError::NoApp),
         Err(e) => return service_error(e.into()),
     }
-    let svc = ForgeProjectService::new(state.store.clone(), state.clock.clone(), resolver);
+    let svc = ForgeProjectService::new(state.store.clone(), state.clock.clone(), resolver)
+        .with_events(state.bus.clone());
     let installation = req
         .installation
         .map(|i| i.trim().to_string())

@@ -1625,7 +1625,8 @@ fn priority_links(scope: Scope) -> Vec<PriorityLink> {
         .collect()
 }
 
-/// Every project as a `<select>` option, by name (`selected`: the chosen one).
+/// Every listed project as a `<select>` option, by name (`selected`: the chosen one, kept
+/// even when it is hidden or no longer visible, so the picker still shows what is chosen).
 pub(super) fn project_options(
     labels: &Labels<'_>,
     selected: Option<ProjectId>,
@@ -1633,6 +1634,7 @@ pub(super) fn project_options(
     let mut projects: Vec<ProjectOption> = labels
         .projects
         .values()
+        .filter(|p| p.listed() || selected == Some(p.id))
         .map(|p| ProjectOption {
             id: p.id.to_string(),
             name: p.display_name.clone(),
@@ -2527,6 +2529,9 @@ pub struct ScopeProject {
     pub id: ProjectId,
     pub key: String,
     pub name: String,
+    /// Not hidden and not a repository no installation can see (`Project::listed`): the
+    /// picker and the quick switches offer only these, plus the current scope.
+    pub listed: bool,
 }
 
 /// Every project in `labels`, by name then key.
@@ -2538,6 +2543,7 @@ pub(super) fn scope_projects(labels: &Labels<'_>) -> Vec<ScopeProject> {
             id: p.id,
             key: p.key.clone(),
             name: p.display_name.clone(),
+            listed: p.listed(),
         })
         .collect();
     all.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
@@ -2555,6 +2561,7 @@ fn quick_scope_projects(
         .collect();
     let mut active: Vec<_> = projects
         .iter()
+        .filter(|p| p.listed)
         .filter_map(|p| times.get(&p.id).map(|at| (p, at)))
         .collect();
     active.sort_by(|(a, at), (b, bt)| {
@@ -2739,6 +2746,15 @@ async fn task_frames(state: &AppState, event: &Event) -> UiResult<Frames> {
         }
         // Tasks, messages and agents changed project: every view re-reads.
         Event::ProjectMerged { .. } => return Ok(refresh_frames()),
+        // Projects were imported, hidden or shown, or stopped (or started again) being
+        // visible to an installation: Home and the projects views re-read (the top bar's
+        // pulse recomputes on any event).
+        Event::ProjectsChanged { .. } => {
+            return Ok(vec![
+                ("overview".to_string(), PING.to_string()),
+                ("projects".into(), PING.into()),
+            ]);
+        }
         // The banner, the projects page's health line and the cards' stalled chips.
         Event::DeliveryHealthChanged { .. } => {
             return Ok(vec![

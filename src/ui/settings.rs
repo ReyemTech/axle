@@ -608,11 +608,16 @@ fn fields(e: &EffectiveSetting, all: &[Project]) -> Vec<Field> {
                 label: "All projects".into(),
                 selected: current == "all",
             }];
-            projects.extend(all.iter().map(|p| Choice {
-                value: p.key.clone(),
-                label: p.display_name.clone(),
-                selected: p.key == current,
-            }));
+            // Hidden and no-longer-visible projects stay out, unless one is chosen.
+            projects.extend(
+                all.iter()
+                    .filter(|p| p.listed() || p.key == current)
+                    .map(|p| Choice {
+                        value: p.key.clone(),
+                        label: p.display_name.clone(),
+                        selected: p.key == current,
+                    }),
+            );
             if current != "all" && !all.iter().any(|p| p.key == current) {
                 projects.push(Choice {
                     value: current.to_string(),

@@ -91,6 +91,19 @@ pub struct Project {
     pub app_visible: Option<bool>,
 }
 
+impl Project {
+    /// Every App installation that listed the project's repository has stopped listing it.
+    pub fn no_longer_visible(&self) -> bool {
+        self.app_visible == Some(false)
+    }
+
+    /// Whether pickers and the default lists offer the project: it is not hidden, and it is
+    /// not a repository no installation can see any more.
+    pub fn listed(&self) -> bool {
+        self.hidden_at.is_none() && !self.no_longer_visible()
+    }
+}
+
 /// Where a project came from (computed, never stored): a GitHub App installation listed its
 /// repository, it is a folder without a git remote, or an agent's checkout named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +124,23 @@ impl ProjectSource {
             (Some(account), _) => Self::GithubApp { account },
             (None, Some(_)) => Self::Local,
             (None, None) => Self::AgentCheckout,
+        }
+    }
+
+    /// The source as one word: `github_app`, `local` or `agent_checkout`.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::GithubApp { .. } => "github_app",
+            Self::Local => "local",
+            Self::AgentCheckout => "agent_checkout",
+        }
+    }
+
+    /// The installation's account login of a `GithubApp` project.
+    pub fn account(&self) -> Option<&str> {
+        match self {
+            Self::GithubApp { account } => Some(account),
+            Self::Local | Self::AgentCheckout => None,
         }
     }
 }

@@ -459,13 +459,15 @@ impl ForgeCredentialService {
     /// Syncs installations, then their repositories' projects
     /// (`ForgeProjectService::reconcile_all`), every `ACCOUNTS_REFRESH` until `shutdown`
     /// (startup syncs once). Runs on the leader only. A failure is logged and the next round
-    /// tries again. Does nothing while no App is configured.
-    pub async fn run_refresh(self: Arc<Self>, shutdown: Shutdown) {
+    /// tries again. Does nothing while no App is configured. Listings that change projects
+    /// publish `ProjectsChanged` on `events`.
+    pub async fn run_refresh(self: Arc<Self>, shutdown: Shutdown, events: crate::events::EventBus) {
         let projects = crate::service::forge_projects::ForgeProjectService::new(
             self.store.clone(),
             self.clock.clone(),
             self.resolver.clone(),
-        );
+        )
+        .with_events(events);
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(ACCOUNTS_REFRESH) => {}

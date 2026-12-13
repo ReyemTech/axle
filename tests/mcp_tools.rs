@@ -2274,6 +2274,104 @@ store_matrix!(
     }
 );
 
+// `project_list` leaves out hidden projects and repositories no installation can see any
+// more, unless `include_hidden`; each row names its source. A request to a hidden project
+// still files, with a note saying it is hidden.
+store_matrix!(project_list_hides_hidden_and_gone_projects, |store: Arc<
+    dyn Store,
+>| async move {
+    let server = start(store).await;
+    let agent = server.agent("mac", "claude-code").await;
+    ok(&agent, "whoami", json!({})).await;
+    let hidden = server.project(OTHER).await;
+    let now = server.clock.now();
+    server
+        .store
+        .set_project_hidden(hidden.id, true, now)
+        .await
+        .unwrap();
+    let listing = |names: &[(&str, i64)]| {
+        names
+            .iter()
+            .map(|(name, id)| axle::store::ForgeRepoSeen {
+                key: format!("github.com/reyemtech/{name}"),
+                display_name: (*name).to_string(),
+                repo_id: *id,
+                full_name: format!("reyemtech/{name}"),
+                archived: false,
+            })
+            .collect::<Vec<_>>()
+    };
+    for (repos, at) in [
+        (listing(&[("app", 1), ("gone", 2)]), now),
+        (listing(&[("app", 1)]), now + time::Duration::minutes(1)),
+    ] {
+        server
+            .store
+            .sync_forge_repos(axle::store::ForgeRepoSync {
+                forge: "github",
+                host: "github.com",
+                account_external_id: "7",
+                repos: &repos,
+                complete: true,
+                run_started: at,
+                now: at,
+            })
+            .await
+            .unwrap();
+    }
+    let keys = |v: &Value| -> Vec<String> {
+        v["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["key"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let shown = ok(&agent, "project_list", json!({})).await;
+    assert_eq!(keys(&shown), ["github.com/reyemtech/app", PROJECT]);
+    assert_eq!(shown["projects"][0]["source"], "github_app");
+    assert_eq!(shown["projects"][0]["source_account"], "7");
+    assert_eq!(shown["projects"][1]["source"], "agent_checkout");
+    assert!(shown["projects"][1].get("hidden").is_none());
+    let all = ok(&agent, "project_list", json!({"include_hidden": true})).await;
+    assert_eq!(
+        keys(&all),
+        [
+            "github.com/reyemtech/app",
+            PROJECT,
+            "github.com/reyemtech/gone",
+            OTHER
+        ]
+    );
+    assert_eq!(all["projects"][2]["no_longer_visible"], true);
+    assert_eq!(all["projects"][2]["hidden"], false);
+    assert_eq!(all["projects"][3]["hidden"], true);
+
+    let t = ok(
+        &agent,
+        "task_request",
+        json!({"project": OTHER, "title": "Add a flag", "body": "please"}),
+    )
+    .await;
+    assert_eq!(t["project"], OTHER);
+    assert!(
+        t["project_note"]
+            .as_str()
+            .unwrap()
+            .contains("is hidden by the human"),
+        "{t}"
+    );
+    let plain = ok(
+        &agent,
+        "task_request",
+        json!({"project": PROJECT, "title": "Other", "body": "x"}),
+    )
+    .await;
+    assert!(plain.get("project_note").is_none());
+    agent.cancel().await.unwrap();
+});
+
 store_matrix!(task_request_routed_in_auto_start, |store: Arc<
     dyn Store,
 >| async move {

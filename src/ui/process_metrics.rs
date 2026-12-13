@@ -59,17 +59,20 @@ pub(super) async fn metrics_page(
         .flake_rate
         .map(|rate| format!("{:.1}%", rate * 100.0));
 
-    let project_picker = projects.iter().fold(
-        ProjectPicker::new("metrics-project", "project", "Project").with_all("All projects"),
-        |picker, p| {
-            picker.option(
-                p.id,
-                Some(&p.key),
-                &p.display_name,
-                report.project_id == Some(p.id),
-            )
-        },
-    );
+    let project_picker = projects
+        .iter()
+        .filter(|p| p.listed() || report.project_id == Some(p.id))
+        .fold(
+            ProjectPicker::new("metrics-project", "project", "Project").with_all("All projects"),
+            |picker, p| {
+                picker.option(
+                    p.id,
+                    Some(&p.key),
+                    &p.display_name,
+                    report.project_id == Some(p.id),
+                )
+            },
+        );
     html(&MetricsPage {
         shell: Shell::load(&state, &session, Nav::Metrics).await?,
         report,

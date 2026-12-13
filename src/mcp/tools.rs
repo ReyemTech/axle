@@ -66,6 +66,9 @@ pub struct ProjectListParams {
     pub limit: Option<u32>,
     /// Page cursor: the `next` value of the previous page.
     pub after: Option<String>,
+    /// Also list projects the human hid and projects whose repository no GitHub App
+    /// installation can see any more (default false).
+    pub include_hidden: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -562,8 +565,11 @@ impl AxleMcp {
 
     #[tool(
         description = described!(
-            "Projects with display names, live agent counts and open task counts, by key \
-             (byte order); paged (`limit`, `after` = the previous page's `next`)."
+            "Projects with display names, source (`github_app`, `local` or \
+             `agent_checkout`), live agent counts and open task counts, by key (byte order); \
+             paged (`limit`, `after` = the previous page's `next`). Hidden projects and \
+             repositories no GitHub App installation can see any more are left out unless \
+             `include_hidden`."
         ),
         annotations(
             read_only_hint = true,
@@ -1113,10 +1119,12 @@ impl AxleMcp {
         // the database collation, which may disagree (e.g. Postgres en_US).
         let mut projects: Vec<Project> = self.state.store.list_projects().await?;
         projects.sort_by(|a, b| a.key.cmp(&b.key));
+        let include_hidden = p.include_hidden.unwrap_or(false);
         projects.retain(|proj| {
-            p.after
-                .as_deref()
-                .is_none_or(|after| proj.key.as_str() > after)
+            (include_hidden || proj.listed())
+                && p.after
+                    .as_deref()
+                    .is_none_or(|after| proj.key.as_str() > after)
         });
         let next = more(&mut projects, limit).map(|last| last.key.clone());
         let mut out = vec![];
@@ -1140,12 +1148,21 @@ impl AxleMcp {
                 })
                 .await?
                 .len();
-            out.push(json!({
+            let mut row = json!({
                 "key": proj.key,
                 "display_name": proj.display_name,
+                "source": proj.source.word(),
                 "live_agents": live.len(),
                 "open_tasks": open,
-            }));
+            });
+            if let Some(account) = proj.source.account() {
+                row["source_account"] = json!(account);
+            }
+            if include_hidden {
+                row["hidden"] = json!(proj.hidden_at.is_some());
+                row["no_longer_visible"] = json!(proj.no_longer_visible());
+            }
+            out.push(row);
         }
         Ok(json!({ "projects": out, "next": next }))
     }
@@ -1461,7 +1478,8 @@ impl AxleMcp {
     }
 
     async fn task_request_impl(&self, me: &Resolved, p: TaskRequestParams) -> ToolResult {
-        let project_id = self.project(&p.project).await?.id;
+        let target = self.project(&p.project).await?;
+        let project_id = target.id;
         let parent_id = p
             .parent
             .as_deref()
@@ -1495,6 +1513,10 @@ impl AxleMcp {
             TaskStatus::Requested | TaskStatus::Open
         ) {
             summary["request_state"] = json!(outcome.state);
+        }
+        // A hidden project still takes requests; say so, since `project_list` leaves it out.
+        if let Some(note) = hidden_note(&target) {
+            summary["project_note"] = json!(note);
         }
         Ok(summary)
     }
@@ -2359,6 +2381,21 @@ fn overlap_note(overlaps: &[Overlap]) -> String {
              to the same hot files. Reservations warn, they never block."
         ),
     }
+}
+
+/// The `project_note` of a request to a project the default lists leave out: hidden by the
+/// human, or a repository no GitHub App installation can see any more.
+fn hidden_note(project: &Project) -> Option<String> {
+    let why = match (project.hidden_at.is_some(), project.no_longer_visible()) {
+        (true, _) => "is hidden by the human",
+        (false, true) => "is a repository no GitHub App installation can see any more",
+        (false, false) => return None,
+    };
+    Some(format!(
+        "{} {why}; the request was filed anyway (project_list leaves such projects out \
+         unless include_hidden).",
+        project.key
+    ))
 }
 
 fn actor(me: &Resolved) -> crate::domain::Actor {

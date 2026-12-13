@@ -289,11 +289,23 @@ impl AutonomyService {
         let all = settings::all_effective(&*self.store).await?;
         let paused = self.store.server_settings().await?.wake_paused;
         let mut report = TickReport::default();
-        for p in self.store.list_projects().await? {
+        // Hidden and no-longer-visible projects are skipped, and so is every project with
+        // nothing to resume or pick up, so hundreds of imported repositories cost the pass
+        // three task reads, not a status evaluation each.
+        let resuming: Vec<_> = self
+            .store
+            .list_projects()
+            .await?
+            .into_iter()
+            .filter(|p| p.listed() && Mode::parse(all.get(Some(p.id)).autonomy().mode).resumes())
+            .collect();
+        let active = if resuming.is_empty() {
+            HashSet::new()
+        } else {
+            self.active_projects().await?
+        };
+        for p in resuming.into_iter().filter(|p| active.contains(&p.id)) {
             let eff = all.get(Some(p.id));
-            if !Mode::parse(eff.autonomy().mode).resumes() {
-                continue;
-            }
             if paused {
                 let n = self.resume_tasks(p.id).await?.len();
                 count_held(held, &Hold::WakePaused, n);
@@ -315,6 +327,25 @@ impl AutonomyService {
             }
         }
         Ok(report)
+    }
+
+    /// The projects holding a task autonomy could act on: an `open` one to pick up, or a
+    /// `claimed` or `planning` one to resume. A project with none has nothing for a pass.
+    async fn active_projects(&self) -> StoreResult<HashSet<ProjectId>> {
+        let mut out = HashSet::new();
+        for status in [TaskStatus::Open, TaskStatus::Claimed, TaskStatus::Planning] {
+            out.extend(
+                self.store
+                    .list_tasks(&TaskFilter {
+                        status: Some(status),
+                        ..TaskFilter::default()
+                    })
+                    .await?
+                    .into_iter()
+                    .map(|t| t.project_id),
+            );
+        }
+        Ok(out)
     }
 
     /// The tasks the resume pass of `project` reads: its own (not shared) `claimed` and
@@ -872,7 +903,8 @@ impl AutonomyService {
         let paused = self.store.server_settings().await?.wake_paused;
         let mut out = Vec::new();
         for p in self.store.list_projects().await? {
-            if Mode::parse(all.get(Some(p.id)).autonomy().mode) == Mode::Off {
+            // Autonomy skips hidden and no-longer-visible projects, so they show no status.
+            if !p.listed() || Mode::parse(all.get(Some(p.id)).autonomy().mode) == Mode::Off {
                 continue;
             }
             out.push(self.status_with(p.id, &all, paused).await?);
@@ -888,7 +920,7 @@ impl AutonomyService {
         let mut out = HashMap::new();
         for p in self.store.list_projects().await? {
             let a = all.get(Some(p.id)).autonomy();
-            if !Mode::parse(a.mode).resumes() {
+            if !p.listed() || !Mode::parse(a.mode).resumes() {
                 continue;
             }
             for n in self.nudging(p.id, a.idle_minutes, a.max_nudges).await? {
@@ -907,7 +939,7 @@ impl AutonomyService {
         let mut out = Vec::new();
         for p in self.store.list_projects().await? {
             let a = all.get(Some(p.id)).autonomy();
-            if !Mode::parse(a.mode).resumes() {
+            if !p.listed() || !Mode::parse(a.mode).resumes() {
                 continue;
             }
             for n in self.nudging(p.id, a.idle_minutes, a.max_nudges).await? {

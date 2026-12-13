@@ -77,7 +77,7 @@ UI and MCP. 4 lands before 5 (both change `src/ui/` project lists).
   empty, complete listing.
 - [x] Hooks: the `installation` and `installation_repositories` webhooks re-list; startup;
   a leader-only periodic reconcile (#273), replacing the hourly refresh on every replica.
-- [ ] A projects-changed event for the UI: deferred to phase 4 (pages re-read projects on load).
+- [x] A projects-changed event for the UI: built in phase 4 (`ProjectsChanged`).
 - [x] Tests on a stub GitHub: pagination, the cap, all-repositories installations, removal.
 
 ## Phase 3: CLI and admin API (axl-4baade84)
@@ -88,11 +88,14 @@ UI and MCP. 4 lands before 5 (both change `src/ui/` project lists).
 
 ## Phase 4: pickers, MCP, engine, autonomy (axl-baccbc78)
 
-- [ ] Pickers leave out hidden and no-longer-visible projects.
-- [ ] MCP `project_list` gains `source` and `include_hidden`; `docs/mcp-tools.md`.
-- [ ] `task_request` to a hidden project works, with a note in the reply.
-- [ ] The engine skips projects whose repository no installation can see.
-- [ ] Autonomy loops skip hidden and no-longer-visible projects.
+- [x] Pickers leave out hidden and no-longer-visible projects (the current choice stays).
+- [x] MCP `project_list` gains `source` and `include_hidden`; `docs/mcp-tools.md`.
+- [x] `task_request` to a hidden project works, with a `project_note` in the reply.
+- [x] The engine skips projects whose repository no installation can see.
+- [x] Autonomy loops skip hidden and no-longer-visible projects; the tick also skips
+  projects with no open, claimed or planning task (three task reads per pass).
+- [x] `ProjectsChanged` event, published after a listing that changed projects and by
+  `forge_projects::set_project_hidden` (phase 5's Hide / Unhide calls it).
 
 ## Phase 5: Projects UI (axl-141c1b5b)
 

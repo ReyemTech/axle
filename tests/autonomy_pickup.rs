@@ -270,6 +270,33 @@ store_matrix!(pickup_routes_oldest_eligible_first, |store: Arc<
     assert_eq!(env.routes(newer.id, WakeTrigger::AutonomyPickup).await, 0);
 });
 
+// Autonomy skips a hidden project: its sitting task is not offered until it is shown again.
+store_matrix!(
+    pickup_skips_hidden_projects,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        let t = env.open(&author, "loose").await;
+        env.to(T0);
+        let s = env.session("worker").await;
+        env.idle(&s, 20).await;
+        env.set(&s, "work.autonomy", json!("pickup")).await;
+        let project = s.agent.project_id.unwrap();
+        env.store
+            .set_project_hidden(project, true, env.now())
+            .await
+            .unwrap();
+        assert_eq!(env.tick().await.routed, 0);
+        assert!(env.autonomy.status_on().await.unwrap().is_empty());
+        env.store
+            .set_project_hidden(project, false, env.now())
+            .await
+            .unwrap();
+        assert_eq!(env.tick().await.routed, 1);
+        assert_eq!(env.reserved_task(&s).await, Some(t.id));
+    }
+);
+
 store_matrix!(pickup_mode_needed, |store: Arc<dyn Store>| async move {
     let env = Env::new(store);
     let author = env.session("author").await;

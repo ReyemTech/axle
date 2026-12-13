@@ -10,6 +10,7 @@ use axle::clock::TestClock;
 use axle::delivery::github::credentials::PurposeTokens;
 use axle::delivery::github::resolver::{Binding, CredentialResolver, FORGE};
 use axle::domain::ProjectSource;
+use axle::events::{Event, EventBus};
 use axle::service::forge_projects::{ForgeProjectService, repo_key};
 use axle::store::{AccountBinding, AccountStatus, ForgeAccountWrite, RepoSelection, Store};
 use common::app_key::test_app;
@@ -26,6 +27,7 @@ struct Fx {
     stub: GithubStub,
     clock: Arc<TestClock>,
     svc: ForgeProjectService,
+    bus: EventBus,
     host: String,
     _file: common::TempDb,
 }
@@ -50,7 +52,9 @@ async fn fx() -> Fx {
         .with_binding(Binding::Auto),
     );
     let host = resolver.host().to_string();
-    let svc = ForgeProjectService::new(store.clone(), clock.clone(), resolver);
+    let bus = EventBus::new(store.clone(), clock.clone());
+    let svc =
+        ForgeProjectService::new(store.clone(), clock.clone(), resolver).with_events(bus.clone());
     stub.on(
         "POST",
         "/app/installations/7/access_tokens",
@@ -64,6 +68,7 @@ async fn fx() -> Fx {
         stub,
         clock,
         svc,
+        bus,
         host,
         _file: file,
     }
@@ -316,4 +321,57 @@ async fn a_rate_limited_token_request_hides_nothing() {
         )],
     );
     assert_eq!(f.reconcile().await.gone, 1);
+}
+
+// A listing that creates, links, loses or brings back projects publishes `ProjectsChanged`
+// (the UI re-reads its pickers); one that only refreshes links publishes nothing.
+#[tokio::test]
+async fn a_listing_that_changes_projects_publishes_projects_changed() {
+    let f = fx().await;
+    f.bind(RepoSelection::All, AccountStatus::Active).await;
+    let mut rx = f.bus.subscribe();
+    f.page(
+        1,
+        vec![
+            StubResponse::ok(repos(&[(1, "acme/web"), (2, "acme/api")])),
+            StubResponse::ok(repos(&[(1, "acme/web"), (2, "acme/api")])),
+            StubResponse::ok(repos(&[(1, "acme/web")])),
+        ],
+    );
+    f.reconcile().await;
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        Event::ProjectsChanged { changed: 2 }
+    );
+    f.reconcile().await;
+    assert!(rx.try_recv().is_err(), "a refresh changes no list");
+    f.reconcile().await;
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        Event::ProjectsChanged { changed: 1 }
+    );
+
+    // Hiding goes through the service function, which publishes too.
+    let web = f
+        .store
+        .get_project_by_key(&repo_key(&f.host, "acme/web"))
+        .await
+        .unwrap()
+        .unwrap();
+    axle::service::forge_projects::set_project_hidden(&*f.store, &f.bus, web.id, true, T0)
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        Event::ProjectsChanged { changed: 1 }
+    );
+    assert!(
+        f.store
+            .get_project(web.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .hidden_at
+            .is_some()
+    );
 }

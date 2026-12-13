@@ -18,6 +18,7 @@ use std::sync::Arc;
 use crate::clock::Clock;
 use crate::delivery::github::credentials::CredentialError;
 use crate::delivery::github::resolver::{CredentialResolver, FORGE};
+use crate::events::{Event, EventBus};
 use crate::service::forge_credentials::ForgeCredentialError;
 use crate::store::{
     AccountStatus, ForgeAccount, ForgeRepoSeen, ForgeRepoSync, ForgeRepoSyncOutcome, Store,
@@ -49,6 +50,15 @@ pub struct ForgeProjectService {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
     resolver: Arc<CredentialResolver>,
+    /// Where `ProjectsChanged` goes after a listing changed projects (`with_events`).
+    events: Option<EventBus>,
+}
+
+/// How many projects a listing changed for the UI: created, newly linked, gone or back.
+/// A refreshed link (or a rename, which is also counted as refreshed or back) changes no
+/// list.
+pub fn projects_changed(o: &ForgeRepoSyncOutcome) -> u64 {
+    o.created + o.linked + o.gone + o.back
 }
 
 /// The project key of repository `full_name` on `host`, as the bridge normalises a remote
@@ -67,7 +77,14 @@ impl ForgeProjectService {
             store,
             clock,
             resolver,
+            events: None,
         }
+    }
+
+    /// Publishes `ProjectsChanged` on `bus` after each listing that changed projects.
+    pub fn with_events(mut self, bus: EventBus) -> Self {
+        self.events = Some(bus);
+        self
     }
 
     /// Lists `account`'s repositories and records them (see the module docs).
@@ -221,7 +238,7 @@ impl ForgeProjectService {
         complete: bool,
         run_started: time::OffsetDateTime,
     ) -> Result<ForgeRepoSyncOutcome, ForgeCredentialError> {
-        Ok(self
+        let outcome = self
             .store
             .sync_forge_repos(ForgeRepoSync {
                 forge: FORGE,
@@ -232,6 +249,28 @@ impl ForgeProjectService {
                 run_started,
                 now: self.clock.now(),
             })
-            .await?)
+            .await?;
+        let changed = projects_changed(&outcome);
+        if changed > 0
+            && let Some(bus) = &self.events
+        {
+            bus.emit(Event::ProjectsChanged { changed }).await;
+        }
+        Ok(outcome)
     }
+}
+
+/// Hides project `id` from the default lists, or shows it again (`Store::set_project_hidden`),
+/// then publishes `ProjectsChanged` so open pages re-read their pickers. The UI's Hide and
+/// Unhide go through here.
+pub async fn set_project_hidden(
+    store: &dyn Store,
+    bus: &EventBus,
+    id: crate::domain::ProjectId,
+    hidden: bool,
+    now: time::OffsetDateTime,
+) -> crate::store::StoreResult<()> {
+    store.set_project_hidden(id, hidden, now).await?;
+    bus.emit(Event::ProjectsChanged { changed: 1 }).await;
+    Ok(())
 }

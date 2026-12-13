@@ -2150,6 +2150,7 @@ impl Watcher {
             | Event::EngineNudge { .. }
             | Event::EngineCandidates { .. }
             | Event::WakeSettled { .. }
+            | Event::ProjectsChanged { .. }
             | Event::Lagged { .. } => Ok(false),
             // This session's project was merged: its agent and project may have new ids.
             // Re-resolve them, and pass the event on so the client re-reads its inbox.
