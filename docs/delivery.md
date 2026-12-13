@@ -1176,7 +1176,7 @@ goes at the bottom, once per set:
    parent or a sibling merges or closes first (when every sibling is gone, by the parent PR's
    own pass). A set that forms again after the engine closed
    its ordering task is asked anew; one you closed yourself is not asked again. A PR that
-   joins (or a sibling that leaves) while a round is open waits for that round to close, so
+   joins (or a sibling that leaves) while a round is open (its task not done or cancelled) waits for that round to close, so
    two ordering tasks never pick competing bottoms; the changed set is asked next.
 7. **No answer** within [`needs_you.escalate_after_hours`](configuration.md) of an agent being
    asked: the question goes to you too, once.

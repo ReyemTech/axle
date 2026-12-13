@@ -706,8 +706,28 @@ impl RulePass {
                         && w != prs
                         && w.iter().any(|n| prs.contains(n))
                     {
-                        busy = true;
-                        break;
+                        // Only while its task is still live: one closed by hand ends the round.
+                        let live = match m.detail[stack_order::MARK_TASK]
+                            .as_str()
+                            .and_then(|t| Uuid::parse_str(t).ok())
+                        {
+                            Some(t) => self
+                                .store
+                                .get_task(crate::domain::TaskId::from(t))
+                                .await?
+                                .is_some_and(|t| {
+                                    !matches!(
+                                        t.status,
+                                        crate::domain::TaskStatus::Done
+                                            | crate::domain::TaskStatus::Cancelled
+                                    )
+                                }),
+                            None => false,
+                        };
+                        if live {
+                            busy = true;
+                            break;
+                        }
                     }
                 }
                 if !busy
