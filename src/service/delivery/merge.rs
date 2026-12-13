@@ -26,6 +26,16 @@ use crate::domain::{
 use crate::service::settings;
 use crate::store::PendingPrMerge;
 
+/// Who asks `merge_pr` for a merge.
+#[derive(Debug, Clone, Copy)]
+pub enum MergeCaller<'a> {
+    /// **Merge PR**: the PR row must be ready (`not_ready` with the project's blocking
+    /// severity), and its head is the one merged.
+    Ui { pr: &'a TaskPr, cutoff: Severity },
+    /// Auto-merge: the rule judged `head` (its gates are the readiness check).
+    Engine { head: &'a str },
+}
+
 /// Why a PR is not ready to merge from the UI, one sentence each (empty: ready). A queue
 /// protected branch may read `blocked`; async merge lets GitHub decide whether to enqueue or
 /// merge directly, while CI and requested changes still gate the request. `findings` may
@@ -532,12 +542,40 @@ impl DeliveryService {
         number: i64,
         cutoff: Severity,
     ) -> Result<(String, MergeMethod, AsyncMergeResult), MergeError> {
-        let findings = self.store.review_findings(pr.task_id).await?;
-        let why = not_ready(pr, &findings, cutoff);
-        if !why.is_empty() {
-            return Err(MergeError::NotReady(why));
-        }
-        let head = pr.head_sha.clone().ok_or(MergeError::Stale)?;
+        self.merge_pr(merger, repo, number, MergeCaller::Ui { pr, cutoff })
+            .await
+    }
+
+    /// Requests the merge of PR `number` at the head the caller judged, for **Merge PR** or
+    /// for auto-merge. GitHub's view is read again first, and nothing is sent unless the PR is
+    /// open, not a draft and still at that head (`Stale` otherwise); the request pins the
+    /// head (`sha`, or the queue's `expectedHeadOid`), so a push in between is refused, and
+    /// tries the repository's merge methods in order (`MergeMethod::candidates`), enqueueing
+    /// where GitHub says the base requires its merge queue. Never an admin merge.
+    ///
+    /// A PR GitHub reads as `blocked`: the UI lets GitHub's async route decide (GHES checks
+    /// for a queue first); the engine merges it only when its base has a merge queue, the one
+    /// block a merge may go through. On a stacked PR (a GitHub stack), the request merges
+    /// every member up to and including `number`.
+    pub async fn merge_pr(
+        &self,
+        merger: &GithubClient,
+        repo: &RepoRef,
+        number: i64,
+        caller: MergeCaller<'_>,
+    ) -> Result<(String, MergeMethod, AsyncMergeResult), MergeError> {
+        let head = match caller {
+            MergeCaller::Ui { pr, cutoff } => {
+                let findings = self.store.review_findings(pr.task_id).await?;
+                let why = not_ready(pr, &findings, cutoff);
+                if !why.is_empty() {
+                    return Err(MergeError::NotReady(why));
+                }
+                pr.head_sha.clone().ok_or(MergeError::Stale)?
+            }
+            MergeCaller::Engine { head } => head.to_string(),
+        };
+        let engine = matches!(caller, MergeCaller::Engine { .. });
 
         // GitHub's view now, not the last poll's.
         let live: PullRequest = match merger
@@ -561,19 +599,23 @@ impl DeliveryService {
         }
         match live.mergeable_state.as_deref() {
             Some("clean") => {}
-            Some("blocked") if !merger.is_github_enterprise_server() => {}
+            Some("blocked") if !engine && !merger.is_github_enterprise_server() => {}
             Some("blocked") => {
                 if merger
                     .has_merge_queue(repo, &live.base.ref_)
                     .await
                     .map_err(MergeError::Read)?
                 {
-                    let queued = self.enqueue_for_ui(merger, repo, &head, &live).await?;
-                    return Ok((head, MergeMethod::Merge, queued));
+                    if merger.is_github_enterprise_server() {
+                        let queued = self.enqueue_for_ui(merger, repo, &head, &live).await?;
+                        return Ok((head, MergeMethod::Merge, queued));
+                    }
+                    // github.com: the async route's `merge_action: default` enqueues it.
+                } else {
+                    return Err(MergeError::GithubNotReady(
+                        "branch rules block the merge".into(),
+                    ));
                 }
-                return Err(MergeError::GithubNotReady(
-                    "branch rules block the merge".into(),
-                ));
             }
             other => {
                 return Err(MergeError::GithubNotReady(format!(

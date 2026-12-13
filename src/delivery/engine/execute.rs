@@ -416,7 +416,13 @@ impl Executor {
                 task_id: d.task_id,
                 send_key: &key,
                 lease: SEND_LEASE,
-                max_attempts: MAX_SEND_ATTEMPTS,
+                // A kind that keeps retrying while it is decided (an auto-merge waiting on
+                // GitHub's readiness) is never given up; its backoff caps at `MAX_BACKOFF`.
+                max_attempts: if a.kind.retries_while_decided() {
+                    i64::MAX
+                } else {
+                    MAX_SEND_ATTEMPTS
+                },
                 now,
             })
             .await?;

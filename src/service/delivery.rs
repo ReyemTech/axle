@@ -4,6 +4,7 @@
 //! validates input, checks who may do what, explains a refusal, and publishes the changes.
 
 pub mod auto_complete;
+pub mod auto_merge;
 pub mod conflict;
 pub mod engine_effects;
 pub mod github;

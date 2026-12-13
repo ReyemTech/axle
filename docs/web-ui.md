@@ -1345,10 +1345,10 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `delivery.register_stacks` | on, off; default on | Let the delivery engine register a chain of open stacked PRs (each based on the one below, down to the default branch) as a GitHub stack: create it, add to it, or unstack one that no longer matches. Needs a write credential with Pull requests: write; without one the task gets the `gh stack` commands. See [GitHub stacks](delivery.md#github-stacks). |
 | `delivery.engine_rules` | rule=owner pairs; default none | Whether the delivery engine acts for an embedder's own rule: **engine** (it acts) or **shadow** (it records what it would do; the default). Built-in rules always run on the engine and an entry for one is ignored; **poller**, a word from before the old GitHub poller was removed, reads as shadow. Enter pairs such as `acme.ping=engine`; rule ids are on the Engine page. |
 | `delivery.write_credential` | app, pat; default app | Which GitHub credential writes and merges in the project's repository. **app** uses the GitHub App where it is installed, else a token; **pat** always uses a token (a stored merge token or `AXL_GITHUB_MERGE_TOKEN`), for branch rules that let only named people merge. When projects share a repository, **pat** in any of them wins. See [GitHub credentials](delivery.md#github-credentials). |
-| `delivery.auto_merge` | Off, Shadow: record what it would merge, On: merge when every gate passes; default off | Used by auto-merge (coming in a later release; off by default): merge a PR by itself once every gate passes, or (shadow) record what it would merge. See [configuration](configuration.md#settings-in-the-database). |
-| `delivery.auto_merge_tiers` | JSON `{"high": [globs], "low": [globs], "default": "high" or "low"}` | Used by auto-merge (coming in a later release): which changed paths make a PR high or low risk; a high glob wins over a low one, other paths take the default, at most 200 globs per list. Edited as JSON in a text box. |
-| `delivery.auto_merge_release_prs` | off, on | Used by auto-merge (coming in a later release): let it merge release PRs too. |
-| `delivery.auto_merge_paused` | off, on | Used by auto-merge (coming in a later release): stop it in every project at once. Your defaults only. |
+| `delivery.auto_merge` | Off, Shadow: record what it would merge, On: merge when every gate passes; default off | Auto-merge: merge a PR by itself once every gate passes (on), or record what it would merge (shadow). See [Auto-merge](delivery.md#auto-merge). |
+| `delivery.auto_merge_tiers` | JSON `{"high": [globs], "low": [globs], "default": "high" or "low"}` | Auto-merge: which changed paths make a PR high or low risk; a high glob wins over a low one, other paths take the default, at most 200 globs per list. Edited as JSON in a text box. |
+| `delivery.auto_merge_release_prs` | off, on | Auto-merge: let it merge release PRs too. |
+| `delivery.auto_merge_paused` | off, on | Auto-merge: stop it in every project at once. Your defaults only. |
 | `work.auto_start_peer_requests` | off, on | Peers' work requests start without your approval and are routed at once. The **Wake-ups** section of a project's page shows it and links here. |
 | `work.quiet_hours` | none; ranges like `22:00-07:00` (at most 8), plus "still wake agents for your own mail" | No wake-ups inside the ranges, in the server's local time (see [configuration](configuration.md#settings-in-the-database)). Work that would have been routed waits in the queue and is placed when the hours end. With "your own mail" on, your posts, messages, replies, plan decisions, **Start now** and approved requests still wake agents. |
 | `work.wake_on_new_task` | on, off | A new open task that nobody is routed to wakes every live session that may claim it (busy ones when their turn ends), except the creator's; the first claim wins. Off: agents find it by pull. See [new tasks](concepts.md#new-tasks). |
@@ -1373,7 +1373,7 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 
 The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
 `delivery.retarget_stacked`, `delivery.register_stacks`, `delivery.write_credential`,
-`delivery.engine_rules`,
+`delivery.engine_rules`, the `delivery.auto_merge*` keys,
 `work.auto_start_peer_requests`,
 `work.quiet_hours`, `work.require_plan_default`, `work.wake_on_new_task`, `work.stall_minutes`, the `work.autonomy*`
 keys, `done.auto_ack_days`, `needs_you.min_importance`, `needs_you.escalate_after_hours`,

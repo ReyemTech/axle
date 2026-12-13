@@ -453,11 +453,11 @@ pub static KEYS: [KeySpec; 44] = [
         help: "Whether Axle merges a pull request by itself once every gate passes (the task is \
                delivering with no open subtasks, the configured reviewer approved, CI is green \
                on the head, main is not red, the change is low risk and it is not a release \
-               pull request): off, shadow (record what it would merge) or on. Coming in a \
-               later release; off by default.",
+               pull request): off (the default), shadow (record what it would merge, merging \
+               nothing) or on. Turn on shadow first and read the Engine page's decisions.",
         kind: Kind::Choice(AUTO_MERGE_MODES),
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!("off"),
     },
     KeySpec {
@@ -470,7 +470,7 @@ pub static KEYS: [KeySpec; 44] = [
                [globs], \"default\": \"high\" or \"low\"}, at most 200 globs per list.",
         kind: Kind::RiskTiers,
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!({"high": DEFAULT_HIGH_RISK_GLOBS, "low": [], "default": "high"}),
     },
     KeySpec {
@@ -480,17 +480,17 @@ pub static KEYS: [KeySpec; 44] = [
                by default: a release goes out when you merge it.",
         kind: Kind::Bool,
         per_project: true,
-        enforced: false,
+        enforced: true,
         default: || json!(false),
     },
     KeySpec {
         key: "delivery.auto_merge_paused",
         label: "Pause auto-merge",
-        help: "Stop auto-merge in every project at once, whatever each project sets; it records \
-               what it would merge instead.",
+        help: "Stop auto-merge in every project at once, whatever each project sets: it merges \
+               nothing, and each decision records that it is paused.",
         kind: Kind::Bool,
         per_project: false,
-        enforced: false,
+        enforced: true,
         default: || json!(false),
     },
     KeySpec {
@@ -1608,7 +1608,7 @@ mod tests {
             "delivery.auto_merge_release_prs",
             "delivery.auto_merge_paused",
         ] {
-            assert!(!spec(key).unwrap().enforced, "{key} takes effect later");
+            assert!(spec(key).unwrap().enforced, "{key} is acted on");
         }
         // A project row for the pause is ignored; the owner's counts everywhere.
         let user = [
