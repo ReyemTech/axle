@@ -313,6 +313,12 @@ impl AutonomyService {
         if row.computed_at < after || self.clock.now() - row.computed_at > SNAPSHOT_STALE {
             return Ok(None);
         }
+        // An owner action that started or ended while the row was read: it may predate it.
+        if self.hub.changing.load(Ordering::SeqCst) > 0
+            || self.hub.generation.load(Ordering::SeqCst) != generation
+        {
+            return Ok(None);
+        }
         let snap: StatusSnapshot = match serde_json::from_str(&row.payload) {
             Ok(s) => s,
             // Written by another version: compute instead.
@@ -335,6 +341,10 @@ impl AutonomyService {
             return Ok(snap);
         }
         let _flight = self.hub.flight.lock().await;
+        // An owner action began meanwhile: read live, as above.
+        if self.hub.changing.load(Ordering::SeqCst) > 0 {
+            return Ok(Arc::new(self.compute_snapshot().await?));
+        }
         // Published while this read waited.
         if let Some(snap) = self.served() {
             return Ok(snap);
