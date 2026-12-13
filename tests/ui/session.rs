@@ -486,10 +486,24 @@ async fn live_stream_on_an_unknown_session_tells_the_page_to_reload() {
         .find_map(|l| l.strip_prefix("event:"))
         .map(str::trim);
     assert_eq!(first_event, Some("reload"), "{first}");
+    // Its data is the new session's CSRF token, which a page holding a draft adopts instead
+    // of reloading.
+    let fresh = cookie_pair(&cookies[0]);
+    let token = first
+        .lines()
+        .find_map(|l| l.strip_prefix("data:"))
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let page = app
+        .send(get_host("/ui/", "127.0.0.1:7420", Some(&fresh)))
+        .await;
+    assert_eq!(token, csrf_of(&page), "{first}");
 
     // The reloaded page carries the new cookie: its stream starts no session and sends no
-    // reload, so the page does not loop.
-    let fresh = cookie_pair(&cookies[0]);
+    // reload, so the page does not loop. It still opens with the session's token
+    // (`session`), which this page already holds; a second tab still holding the old token
+    // catches up from it.
     let res = app
         .router
         .clone()
@@ -507,6 +521,12 @@ async fn live_stream_on_an_unknown_session_tells_the_page_to_reload() {
         .into_body()
         .into_data_stream()
         .map(|c| String::from_utf8(c.unwrap().to_vec()).unwrap());
+    let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("a first event")
+        .expect("a chunk");
+    assert!(first.contains("event: session"), "{first}");
+    assert!(first.contains(&format!("data: {token}")), "{first}");
     assert!(
         wait_for_event(&mut stream, "reload", Duration::from_millis(500))
             .await
@@ -530,4 +550,32 @@ fn app_js_reloads_when_the_live_stream_says_the_session_was_renewed() {
         js.contains("axl-session-reload"),
         "guards against a reload loop"
     );
+    // A page with a draft keeps it: no reload, the event's token replaces the old one in the
+    // meta tag and in every form, and a toast says so.
+    assert!(
+        js.contains("source.addEventListener(\"session\", reloadOnRenewedSession)"),
+        "a tab whose cookie another tab renewed catches up too"
+    );
+    assert!(
+        js.contains("token === csrfToken()"),
+        "a matching token changes nothing"
+    );
+    assert!(js.contains("input[type=password]") && js.contains("input[type=url]"));
+    // A ticked box, another option or a cleared field is a draft too.
+    assert!(js.contains("f.checked !== f.defaultChecked"));
+    assert!(js.contains("o.selected !== o.defaultSelected"));
+    assert!(js.contains("f.value !== f.defaultValue"));
+    let branch = &js[js.find("function reloadOnRenewedSession").unwrap()..];
+    let branch = &branch[..branch.find("location.reload()").unwrap()];
+    assert!(branch.contains("pageHasDraft()"), "{branch}");
+    assert!(branch.contains("adoptToken(token)"), "{branch}");
+    assert!(branch.contains("your draft is kept"), "{branch}");
+    assert!(
+        branch.contains("return;"),
+        "the draft branch returns before reloading"
+    );
+    let adopt = &js[js.find("function adoptToken").unwrap()..];
+    let adopt = &adopt[..adopt.find("function reloadOnRenewedSession").unwrap()];
+    assert!(adopt.contains(r#"meta[name="csrf-token"]"#), "{adopt}");
+    assert!(adopt.contains(r#"input[name="csrf"]"#), "{adopt}");
 }

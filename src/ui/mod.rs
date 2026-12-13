@@ -784,10 +784,18 @@ async fn live(
     // Counted while the stream lives: dropped when it ends or the page goes away.
     let counted = state.metrics.sse_subscriber(crate::metrics::SseStream::Ui);
     let init = (rx, pulse_rx, recheck, state, session.id, counted);
-    // A stream that started a fresh session (a restart, an expiry) first tells its page to
-    // reload, so the page's CSRF token is the new session's (static/app.js).
-    let reload: Option<views::Frames> =
-        renewed.map(|_| vec![("reload".to_string(), "session renewed".to_string())]);
+    // The stream's first event carries the session's CSRF token, so a page holding another
+    // one catches up (static/app.js reloads it, or a page with a draft adopts the token):
+    // `reload` when this stream started a fresh session (a restart, an expiry), else
+    // `session`, for a tab that reconnects with a cookie another tab already renewed. The
+    // stream is same-origin and bound to the session's own cookie, so the token goes to that
+    // session's pages only.
+    let word = if renewed.is_some() {
+        "reload"
+    } else {
+        "session"
+    };
+    let reload: Option<views::Frames> = Some(vec![(word.to_string(), session.csrf.clone())]);
     let first: Vec<views::Frames> = reload
         .into_iter()
         .chain(latest.map(|p| (*p).clone()))

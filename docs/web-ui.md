@@ -22,7 +22,10 @@ again. (With a sign-in, you go to the login page instead.)
 
 A tab left open across a restart or an expired session heals by itself. Its live connection
 reconnects, gets a fresh session and asks the page to reload, so the page picks up the new
-session's token before you click anything (at most once per 30 seconds). If a click still
+session's token before you click anything (at most once per 30 seconds); other tabs open on
+the same server catch up the same way. A page where you have typed something (a reply, a plan
+note) is not reloaded: it takes the new token in place, keeps what you typed, and says
+**Session refreshed; your draft is kept.** If a click still
 carries an old token (no script, or the reload has not happened yet), it is refused and does
 nothing and answers "Missing or invalid CSRF token.". A button then reloads the page, which
 shows **Your session was refreshed, please try again.**; after a refused form, the next page
