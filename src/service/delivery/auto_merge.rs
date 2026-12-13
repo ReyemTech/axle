@@ -739,16 +739,15 @@ impl DeliveryService {
                 )
             });
         let (earlier, earlier_at) = earlier.unwrap_or_default();
-        let detail = if paused {
-            serde_json::json!({ PAUSED: true, PAUSED_AT: at })
-        } else {
-            serde_json::json!({
-                PAUSED: false,
-                PAUSED_AT: at,
-                DEQUEUED_HEAD: earlier,
-                DEQUEUED_AT: earlier_at,
-            })
-        };
+        // A pause, repeated or not, keeps the dequeue recorded so far too: a second Pause (from
+        // another open page) must not drop it, or the resume could not tell Axle's own
+        // removal from GitHub's, nor re-arm the PR. A new dequeue replaces it below.
+        let detail = serde_json::json!({
+            PAUSED: paused,
+            PAUSED_AT: at,
+            DEQUEUED_HEAD: earlier,
+            DEQUEUED_AT: earlier_at,
+        });
         let mark = EngineMarkWrite {
             key,
             head_sha: PAUSE_MARK_HEAD,
@@ -794,6 +793,39 @@ impl DeliveryService {
                 )),
             }
         }
+        // A PR above it in its GitHub stack queued (a stack merge requested on that PR merges
+        // this one too): taken out as well, read live, and recorded on that PR so the gate
+        // does not hold its removal against it and a resume re-arms the stack.
+        if paused && let (Some(client), Some(repo)) = (client, RepoRef::parse(&pr.repo)) {
+            for above in self.stacked_above(key).await {
+                match client.pr_merge_queue_state_live(&repo, above).await {
+                    Ok(None) => {}
+                    Ok(Some(_)) => match self.take_out_of_queue(client, &repo, above).await {
+                        Ok(live_head) => {
+                            done.push_str(&format!(
+                                "; PR #{above} above it, queued with it, taken out of the merge \
+                                 queue"
+                            ));
+                            let top = PrKey {
+                                number: above,
+                                ..key.clone()
+                            };
+                            self.record_own_dequeue(&top, &live_head).await?;
+                        }
+                        Err(why) => done.push_str(&format!(
+                            "; PR #{above} above it is queued and could not be taken out of the \
+                             merge queue ({}), so take it out on GitHub",
+                            defuse(&why)
+                        )),
+                    },
+                    Err(e) => done.push_str(&format!(
+                        "; whether PR #{above} above it is in the merge queue could not be read \
+                         ({}), so check on GitHub",
+                        defuse(&e.to_string())
+                    )),
+                }
+            }
+        }
         let body = if paused {
             format!(
                 "{done}. Axle does not merge it, nor any stacked PR above it, until you resume \
@@ -806,6 +838,47 @@ impl DeliveryService {
         let note = self.store.insert_message(&note, None).await?;
         self.notifier().message_created(&note).await;
         Ok(done)
+    }
+
+    /// The open PRs above PR `key` in its GitHub stack, nearest first, as its engine snapshot
+    /// read the stack (ones whose own snapshot shows them merged or closed left out).
+    async fn stacked_above(&self, key: &PrKey) -> Vec<i64> {
+        use crate::delivery::engine::model::{CrState, PrSnapshot};
+        let read = |k: PrKey| async move {
+            self.store
+                .pr_snapshot(&k)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| PrSnapshot::from_stored(&s).ok())
+        };
+        let Some(snap) = read(key.clone()).await else {
+            return Vec::new();
+        };
+        let Some(m) = snap
+            .stack
+            .as_ref()
+            .and_then(|v| v.membership.as_ref())
+            .filter(|m| m.open)
+        else {
+            return Vec::new();
+        };
+        let Some(at) = m.members.iter().position(|n| *n == key.number) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for n in m.members[at + 1..].iter().copied() {
+            let closed = read(PrKey {
+                number: n,
+                ..key.clone()
+            })
+            .await
+            .is_some_and(|s| s.change.state != CrState::Open);
+            if !closed {
+                out.push(n);
+            }
+        }
+        out
     }
 
     /// Takes PR `number` out of its merge queue with `client` (the merge credential), read

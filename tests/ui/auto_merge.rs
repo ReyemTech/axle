@@ -557,3 +557,193 @@ async fn a_send_that_finished_without_merging_shows_as_failed() {
         ["Merge attempt failed"]
     );
 }
+
+/// PR `n`'s engine snapshot (open, at `aa1`), in GitHub stack #42 with `members`.
+async fn store_stacked_snapshot(app: &App, n: i64, members: &[i64]) {
+    use axle::delivery::engine::model::{PrSnapshot, StackMembership, StackView};
+    let k = key(app, n);
+    let mut s: PrSnapshot = serde_json::from_value(json!({
+        "repo": {"forge": "github", "host": k.host, "path": REPO},
+        "change": {
+            "number": n, "state": "open", "draft": false, "title": "t",
+            "author": {"login": "octo", "bot": false},
+            "source_branch": format!("feat/{n}"), "target_branch": "main",
+            "default_branch": "main", "head_sha": "aa1", "base_sha": "base",
+            "mergeable": true, "merge_state": "clean", "commits": [],
+            "commits_complete": true, "files": [], "files_complete": true, "patch_hash": null,
+            "merge_commit_sha": null, "merged_at": null, "merge_method": null
+        },
+        "checks": {"rollup": "passing", "complete": true, "items": []},
+        "reviews": {"items": [], "complete": true},
+        "threads": {"items": [], "complete": true},
+        "conversation": {"comments": [], "complete": true},
+        "taken_at": "2026-12-13T09:00:00Z",
+        "observed_with": "env:AXL_GITHUB_TOKEN"
+    }))
+    .unwrap();
+    s.stack = Some(StackView {
+        read_at: app.clock.now(),
+        since: None,
+        membership: Some(StackMembership {
+            number: 42,
+            position: members.iter().position(|m| *m == n).unwrap() + 1,
+            size: members.len(),
+            open: true,
+            members: members.to_vec(),
+        }),
+    });
+    let json = s.to_json();
+    app.state
+        .store
+        .upsert_pr_snapshot(&axle::store::SnapshotWrite {
+            key: &k,
+            head_sha: "aa1",
+            base_sha: "base",
+            state: "open",
+            draft: false,
+            ci: "passing",
+            merge_state: "clean",
+            patch_hash: None,
+            snapshot: &json,
+            credential: "env:AXL_GITHUB_TOKEN",
+            taken_at: app.clock.now(),
+        })
+        .await
+        .unwrap();
+}
+
+/// The stack #12 ← #13 was queued through its top: pausing #12 (not queued itself) takes
+/// #13 out of the queue too, since its queued merge would merge #12, and records that
+/// dequeue on #13 so its removal is Axle's own and a resume re-arms the stack.
+#[tokio::test]
+async fn pausing_a_lower_pr_takes_the_queued_top_of_its_stack_out() {
+    let stub = GithubStub::start().await;
+    let (app, cookie, task) = fx(&stub, Some("on"), &[13]).await;
+    store_stacked_snapshot(&app, 12, &[12, 13]).await;
+    store_stacked_snapshot(&app, 13, &[12, 13]).await;
+    stub.get(
+        &format!("/repos/{REPO}/pulls/13"),
+        vec![StubResponse::ok(json!({
+            "number": 13, "state": "open", "title": "Change",
+            "html_url": format!("https://github.com/{REPO}/pull/13"),
+            "merged_at": null, "merge_commit_sha": null,
+            "head": { "ref": "feat/13", "sha": "cc3" },
+            "base": { "ref": "feat/12", "repo": { "default_branch": "main" } },
+            "mergeable": true, "mergeable_state": "clean", "draft": false,
+            "node_id": "PR_kwDO13",
+        }))],
+    );
+    // GitHub's queue, read live: #12 is not in it, #13 is.
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "\"number\":12",
+        vec![StubResponse::ok(json!({
+            "data": {"repository": {"pullRequest": {"mergeQueueEntry": null}}}
+        }))],
+    );
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "\"number\":13",
+        vec![StubResponse::ok(json!({
+            "data": {"repository": {"pullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}}
+        }))],
+    );
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "dequeuePullRequest",
+        vec![StubResponse::ok(json!({
+            "data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_13"}}}
+        }))],
+    );
+    let done = press(&app, &cookie, &task, true).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(paused(&app).await);
+    let dequeues: Vec<serde_json::Value> = stub
+        .requests()
+        .into_iter()
+        .filter(|r| r.body.contains("dequeuePullRequest"))
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    assert_eq!(dequeues.len(), 1, "only the queued top");
+    assert_eq!(dequeues[0]["variables"], json!({ "id": "PR_kwDO13" }));
+    // Recorded on #13, which was never paused itself.
+    let marks = app.state.store.engine_marks(&key(&app, 13)).await.unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].rule, PAUSE_MARK_RULE);
+    assert_eq!(marks[0].detail[PAUSED], json!(false));
+    assert_eq!(marks[0].detail["dequeued_head"], json!("cc3"));
+    assert!(marks[0].detail["dequeued_at"].is_string());
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert!(
+        page.text()
+            .contains("PR #13 above it, queued with it, taken out of the merge queue"),
+        "{}",
+        page.body
+    );
+}
+
+/// A second Pause (from another open page) keeps the dequeue the first one recorded, so
+/// Resume still recognises Axle's own removal and re-arms the PR.
+#[tokio::test]
+async fn a_repeated_pause_keeps_the_recorded_dequeue() {
+    let stub = GithubStub::start().await;
+    let (app, cookie, task) = fx(&stub, Some("on"), &[]).await;
+    stub.get(
+        &format!("/repos/{REPO}/pulls/12"),
+        vec![StubResponse::ok(json!({
+            "number": 12, "state": "open", "title": "Change",
+            "html_url": format!("https://github.com/{REPO}/pull/12"),
+            "merged_at": null, "merge_commit_sha": null,
+            "head": { "ref": "feat/12", "sha": "aa1" },
+            "base": { "ref": "main", "repo": { "default_branch": "main" } },
+            "mergeable": true, "mergeable_state": "clean", "draft": false,
+            "node_id": "PR_kwDO12",
+        }))],
+    );
+    // Queued at the first Pause, out of the queue at the second.
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "mergeQueueEntry { state",
+        vec![
+            StubResponse::ok(json!({
+                "data": {"repository": {"pullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}}
+            })),
+            StubResponse::ok(json!({
+                "data": {"repository": {"pullRequest": {"mergeQueueEntry": null}}}
+            })),
+        ],
+    );
+    stub.on_body(
+        "POST",
+        "/graphql",
+        "dequeuePullRequest",
+        vec![StubResponse::ok(json!({
+            "data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}
+        }))],
+    );
+    press(&app, &cookie, &task, true).await;
+    let first = app.state.store.engine_marks(&key(&app, 12)).await.unwrap();
+    let dequeued_at = first[0].detail["dequeued_at"].clone();
+    assert!(dequeued_at.is_string());
+    press(&app, &cookie, &task, true).await;
+    let marks = app.state.store.engine_marks(&key(&app, 12)).await.unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].detail[PAUSED], json!(true));
+    assert_eq!(marks[0].detail["dequeued_head"], json!("aa1"));
+    assert_eq!(marks[0].detail["dequeued_at"], dequeued_at);
+    press(&app, &cookie, &task, false).await;
+    let marks = app.state.store.engine_marks(&key(&app, 12)).await.unwrap();
+    assert_eq!(marks[0].detail[PAUSED], json!(false));
+    assert_eq!(marks[0].detail["dequeued_head"], json!("aa1"));
+    assert_eq!(marks[0].detail["dequeued_at"], dequeued_at);
+    assert!(
+        axle::delivery::engine::decide::auto_merge::resumed_after_own_dequeue(&marks, "aa1")
+            .is_some()
+    );
+}

@@ -80,11 +80,35 @@ pub fn resumed_after_own_dequeue(marks: &[EngineMark], head: &str) -> Option<Str
             .and_then(|v| v.as_str())
             .is_some_and(|h| h.eq_ignore_ascii_case(head)))
     .then(|| {
+        // A PR never paused itself (a stack's top, taken out when a PR below it was paused)
+        // has no resume time: its dequeue's time tells one dequeue from the next.
         d.get(PAUSED_AT)
+            .or(d.get(DEQUEUED_AT))
             .and_then(|v| v.as_str())
             .unwrap_or("resumed")
             .to_string()
     })
+}
+
+/// The suffix that re-arms a merge after Axle's own dequeue: one entry per PR of the run
+/// (`(number, its marks, its head)`, the deciding PR first) whose latest pause mark records
+/// a dequeue of its head and is not paused. The dequeue may be recorded on any PR of the
+/// run (a pause on the top of a stack queued through it, or the top taken out when a PR
+/// below it was paused), and the run's key must change with each.
+fn resume_suffix<'a>(run: impl IntoIterator<Item = (i64, &'a [EngineMark], &'a str)>) -> String {
+    let parts: Vec<String> = run
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, (n, marks, head))| {
+            resumed_after_own_dequeue(marks, head)
+                .map(|at| if i == 0 { at } else { format!("#{n}={at}") })
+        })
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(":resumed:{}", parts.join(","))
+    }
 }
 
 /// Whether `removed` (a merge-queue removal at `head`) is Axle's own pause dequeue: the PR's
@@ -524,18 +548,14 @@ pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision
         };
     }
     if am.below.is_empty() {
-        // A resume after Axle's own dequeue re-arms the head with a fresh key.
-        let resumed = resumed_after_own_dequeue(marks, &s.change.head_sha)
-            .map(|at| format!(":resumed:{at}"))
-            .unwrap_or_default();
-        bottom(s, own, ctx, &resumed)
+        bottom(s, marks, own, ctx)
     } else {
         child(s, own, ctx)
     }
 }
 
 /// The bottom PR: the cleared prefix from it up.
-fn bottom(s: &PrSnapshot, own: Gate, ctx: &RuleContext, resumed: &str) -> Decision {
+fn bottom(s: &PrSnapshot, marks: &[EngineMark], own: Gate, ctx: &RuleContext) -> Decision {
     let n = s.change.number;
     let note = match own {
         Gate::Fail(why) => return Decision::skip(RuleId::AUTO_MERGE, why),
@@ -633,6 +653,18 @@ fn bottom(s: &PrSnapshot, own: Gate, ctx: &RuleContext, resumed: &str) -> Decisi
         .collect();
     let evidence: Vec<String> = run.iter().map(|(p, _)| evidence(p, ctx)).collect();
     if prefix.len() > 1 && registered_run(s, &prefix, ctx) {
+        // A resume after Axle's own dequeue of any PR of the run re-arms it with a fresh key.
+        let resumed = resume_suffix(
+            std::iter::once((n, marks, s.change.head_sha.as_str())).chain(
+                ctx.auto_merge.above.iter().take(prefix.len() - 1).map(|c| {
+                    (
+                        c.snapshot.change.number,
+                        &c.marks[..],
+                        c.snapshot.change.head_sha.as_str(),
+                    )
+                }),
+            ),
+        );
         let key = format!(
             "auto_merge:{}:up_to:{top}:{}{resumed}",
             pr_label(s),
@@ -662,6 +694,8 @@ fn bottom(s: &PrSnapshot, own: Gate, ctx: &RuleContext, resumed: &str) -> Decisi
         String::new()
     };
     let head = s.change.head_sha.clone();
+    // A resume after Axle's own dequeue re-arms the head with a fresh key.
+    let resumed = resume_suffix([(n, marks, head.as_str())]);
     Decision::Act(Action {
         rule: RuleId::AUTO_MERGE,
         idempotency_key: format!("auto_merge:{}@{head}{resumed}", pr_label(s)),
@@ -1738,6 +1772,55 @@ mod tests {
             act(decide_with(&s0, &[request(false)], &am(Mode::On, &s0))).kind,
             ActionKind::MergePr { .. }
         ));
+    }
+
+    /// The dequeue recorded on the stack's top (paused itself, or taken out when the PR
+    /// below it was paused) re-arms the bottom's stack merge: its key changes with it.
+    #[test]
+    fn a_dequeue_recorded_on_the_top_re_arms_the_stack_key() {
+        let mut prs = stack(2);
+        registered(&mut prs);
+        let plain = act(bottom_decision(&prs, vec![cand(prs[1].clone())], Mode::On));
+        // The top, never paused itself, taken out of the queue at its head.
+        let top_mark = |detail: serde_json::Value| mark(&prs[1], PAUSE_MARK_RULE, detail, AT);
+        let taken = top_mark(json!({
+            PAUSED: false,
+            DEQUEUED_HEAD: head(2),
+            DEQUEUED_AT: "2026-12-09T10:59:50Z",
+        }));
+        let with = |m: EngineMark| {
+            let mut c = cand(prs[1].clone());
+            c.marks = vec![m];
+            act(bottom_decision(&prs, vec![c], Mode::On))
+        };
+        let first = with(taken);
+        assert!(
+            matches!(first.kind, ActionKind::MergeStack { .. }),
+            "{:?}",
+            first.kind
+        );
+        assert_ne!(first.idempotency_key, plain.idempotency_key);
+        assert!(
+            first
+                .idempotency_key
+                .ends_with(":resumed:#2=2026-12-09T10:59:50Z"),
+            "{}",
+            first.idempotency_key
+        );
+        // Paused on the top itself and resumed: the resume time keys it.
+        let resumed = with(top_mark(json!({
+            PAUSED: false,
+            PAUSED_AT: "2026-12-13T10:00:00Z",
+            DEQUEUED_HEAD: head(2),
+            DEQUEUED_AT: "2026-12-09T10:59:50Z",
+        })));
+        assert!(
+            resumed
+                .idempotency_key
+                .ends_with(":resumed:#2=2026-12-13T10:00:00Z"),
+            "{}",
+            resumed.idempotency_key
+        );
     }
 
     #[test]

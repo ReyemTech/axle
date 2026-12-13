@@ -797,7 +797,8 @@ conversation.
   the globs they matched), **Ready, waiting** (on a PR below it), **Would merge (shadow)**,
   **Ready**, **Merged by auto-merge** or **Added to the merge queue**, **Merge attempt failed**,
   or **Not decided yet**. Each row has **Pause auto-merge**: auto-merge then merges neither
-  that PR nor any stacked PR above it, and a queued PR is taken out of its merge queue. The
+  that PR nor any stacked PR above it, and a queued PR (or a queued PR above it in its GitHub
+  stack) is taken out of its merge queue. The
   button then reads **Auto-merge paused · Resume**. See [Auto-merge](delivery.md#auto-merge).
 - **Subtasks** (in the right rail): children with their status and progress; a subtask a release reached
   shows `released v0.1.9`, linking to the release.
