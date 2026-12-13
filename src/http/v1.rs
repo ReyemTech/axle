@@ -924,6 +924,8 @@ async fn heartbeat(
                 }
             }
             if let Err(e) = state.handoff.on_turn(id, req.turn_state).await {
+                // Not recorded as written: the next beat runs the handoff step again.
+                written = false;
                 eprintln!("axl: handoff after a heartbeat failed: {e}");
             }
             if let (Some(f), true) = (fingerprint, written) {
