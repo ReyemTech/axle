@@ -84,6 +84,8 @@ pub struct Candidate {
     pub task: Option<TaskLink>,
     /// The head Axle's PR row shows.
     pub row_head: Option<String>,
+    /// Why its snapshot is too old to decide on (the pass's `max_snapshot_age`), if it is.
+    pub stale: Option<String>,
 }
 
 /// What `auto_merge` reads besides the common context. The stack seam: `below` and `above`
@@ -106,6 +108,9 @@ pub struct AutoMergeContext {
     /// The PRs stacked above the one being decided, nearest first, one per level (a level
     /// with two children ends the list). Read only for a bottom PR while the mode is not off.
     pub above: Vec<Candidate>,
+    /// For a PR above the bottom: why the bottom's upward walk (`rules::stack_walk`) does
+    /// not reach it, so the bottom's decision does not cover it; `None` when it does.
+    pub not_walked: Option<String>,
 }
 
 impl AutoMergeContext {
@@ -119,6 +124,7 @@ impl AutoMergeContext {
             row_head: None,
             below: Vec::new(),
             above: Vec::new(),
+            not_walked: None,
         }
     }
 }
@@ -161,6 +167,8 @@ pub struct GateInput<'a> {
     pub marks: &'a [EngineMark],
     pub task: Option<TaskLink>,
     pub row_head: Option<&'a str>,
+    /// Why the snapshot is too old to decide on, if it is.
+    pub stale: Option<&'a str>,
 }
 
 /// The per-PR gates, in order (see the module comment).
@@ -179,6 +187,9 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
     }
     if pause_marked(p.marks) {
         return fail(format!("auto-merge is paused on PR #{n}"));
+    }
+    if let Some(why) = p.stale {
+        return fail(why.to_string());
     }
     // 2. The task.
     let Some(task) = p.task else {
@@ -309,6 +320,7 @@ pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision
         marks,
         task: ctx.task,
         row_head: am.row_head.as_deref(),
+        stale: None,
     };
     let own = gate(&me, ctx);
     // Off: say so without reading the stack.
@@ -364,6 +376,7 @@ fn bottom(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
             marks: &c.marks,
             task: c.task,
             row_head: c.row_head.as_deref(),
+            stale: c.stale.as_deref(),
         };
         match gate(&input, ctx) {
             Gate::Ready { .. } => {
@@ -418,6 +431,7 @@ fn child(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
             marks: &c.marks,
             task: c.task,
             row_head: c.row_head.as_deref(),
+            stale: c.stale.as_deref(),
         };
         let m = c.snapshot.change.number;
         match gate(&input, ctx) {
@@ -437,6 +451,12 @@ fn child(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
         }
     }
     let b = below[0].snapshot.change.number;
+    if let Some(why) = &ctx.auto_merge.not_walked {
+        return Decision::skip(
+            RuleId::AUTO_MERGE,
+            format!("ready, but not in PR #{b}'s merge run: {why}"),
+        );
+    }
     Decision::satisfied(
         RuleId::AUTO_MERGE,
         format!("ready: covered by PR #{b}'s decision, which would merge the stack up to here"),
@@ -523,6 +543,7 @@ mod tests {
             snapshot: s,
             marks: vec![],
             task: Some(link(TaskStatus::Delivering)),
+            stale: None,
         }
     }
 
@@ -535,6 +556,7 @@ mod tests {
             row_head: Some(s.change.head_sha.clone()),
             below: vec![],
             above: vec![],
+            not_walked: None,
         }
     }
 
@@ -576,6 +598,7 @@ mod tests {
                 marks,
                 task,
                 row_head: am.row_head.as_deref(),
+                stale: None,
             },
             &c,
         )
@@ -1023,5 +1046,40 @@ mod tests {
             decide_with(&queued, &[], &am(Mode::Shadow, &queued)),
             Decision::Satisfied { .. }
         ));
+    }
+
+    #[test]
+    fn a_stale_child_ends_the_prefix() {
+        let prs = stack(3);
+        let mut old = cand(prs[1].clone());
+        old.stale = Some("PR #2's snapshot is 45m old, older than the 30m the pass allows".into());
+        let r = skip_reason(bottom_decision(
+            &prs,
+            vec![old, cand(prs[2].clone())],
+            Mode::Shadow,
+        ));
+        assert!(r.starts_with("shadow: would merge #1 (up to #1)"), "{r}");
+        assert!(
+            r.contains("stops below PR #2: PR #2's snapshot is 45m old"),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn a_child_off_the_bottoms_walk_is_not_covered() {
+        let prs = stack(2);
+        let a = AutoMergeContext {
+            below: vec![cand(prs[0].clone())],
+            not_walked: Some(
+                "the stack walk from #1 ends at #1: sibling PRs #2, #5 both target `feat/1`".into(),
+            ),
+            ..am(Mode::Shadow, &prs[1])
+        };
+        let r = skip_reason(decide_with(&prs[1], &[], &a));
+        assert_eq!(
+            r,
+            "ready, but not in PR #1's merge run: the stack walk from #1 ends at #1: sibling \
+             PRs #2, #5 both target `feat/1`"
+        );
     }
 }

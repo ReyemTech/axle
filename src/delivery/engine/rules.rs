@@ -45,6 +45,87 @@ use crate::store::{
 /// The most stacked PRs above a bottom PR that `auto_merge` reads.
 pub const MAX_STACK_ABOVE: usize = 10;
 
+/// The PRs `auto_merge`'s upward walk visits from a bottom PR, nearest first, and why it
+/// stopped before running out of PRs (`None`: the stack simply ends).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackWalk {
+    pub prs: Vec<i64>,
+    pub end: Option<String>,
+}
+
+/// The upward walk from PR `start` (head branch `branch`) over the open in-flight rows of
+/// `repo`: one PR per level, whose base is the branch below. Two PRs on one branch (a
+/// fork), a cycle, or `MAX_STACK_ABOVE` PRs end it. The bottom PR loads its prefix from
+/// this walk, and a PR above it is covered by the bottom's decision only when it is on it.
+pub fn stack_walk(all: &[InFlight], repo: &str, branch: &str, start: i64) -> StackWalk {
+    let mut prs = Vec::new();
+    let mut head = branch.to_string();
+    let mut seen: HashSet<i64> = HashSet::from([start]);
+    loop {
+        let mut kids: Vec<(i64, Option<&str>)> = all
+            .iter()
+            .filter(|g| {
+                g.pr.repo.eq_ignore_ascii_case(repo)
+                    && g.pr.state == crate::domain::PrState::Open
+                    && g.pr.base_ref.as_deref() == Some(head.as_str())
+            })
+            .filter_map(|g| g.pr.number.map(|n| (n, g.pr.head_ref.as_deref())))
+            .collect();
+        kids.sort_by_key(|(n, _)| *n);
+        kids.dedup_by_key(|(n, _)| *n);
+        let end = match kids.as_slice() {
+            [] => None,
+            [(n, _)] if !seen.insert(*n) => Some(format!("a cycle at #{n}")),
+            [(n, Some(next))] => {
+                if prs.len() == MAX_STACK_ABOVE {
+                    Some(format!(
+                        "it reads at most {MAX_STACK_ABOVE} PRs above the bottom"
+                    ))
+                } else {
+                    prs.push(*n);
+                    head = (*next).to_string();
+                    continue;
+                }
+            }
+            [(n, None)] => {
+                prs.push(*n);
+                None
+            }
+            many => Some(format!(
+                "sibling PRs {} both target `{head}`",
+                many.iter()
+                    .map(|(n, _)| format!("#{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        };
+        return StackWalk { prs, end };
+    }
+}
+
+/// Why the bottom's walk does not reach the PR at the end of `wanted` (the PRs from just
+/// above `bottom` up to it), or `None` when it does.
+pub fn walk_misses(walk: &StackWalk, wanted: &[i64], bottom: i64) -> Option<String> {
+    for (i, n) in wanted.iter().enumerate() {
+        match walk.prs.get(i) {
+            Some(m) if m == n => continue,
+            Some(m) => {
+                return Some(format!(
+                    "the stack walk from #{bottom} goes to #{m}, not #{n}"
+                ));
+            }
+            None => {
+                let at = walk.prs.last().copied().unwrap_or(bottom);
+                let why = walk.end.as_deref().unwrap_or("no linked PR continues it");
+                return Some(format!(
+                    "the stack walk from #{bottom} ends at #{at}: {why}"
+                ));
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PassReport {
     /// PRs decided on.
@@ -569,11 +650,23 @@ impl RulePass {
             }
             None => None,
         };
+        let stale = self
+            .max_snapshot_age
+            .and_then(|max| stale_by(&snapshot, max, now).map(|age| (max, age)))
+            .map(|(max, age)| {
+                format!(
+                    "PR #{}'s snapshot is {}m old, older than the {}m the pass allows",
+                    snapshot.change.number,
+                    age.whole_minutes(),
+                    max.whole_minutes()
+                )
+            });
         Ok(Candidate {
             snapshot,
             marks,
             task,
             row_head: row.and_then(|g| g.pr.head_sha.clone()),
+            stale,
         })
     }
 
@@ -600,38 +693,43 @@ impl RulePass {
         }
         below.reverse();
         let mut above = Vec::new();
+        let mut not_walked = None;
         let default = snap
             .change
             .default_branch
             .as_deref()
             .or(snap.main.as_ref().map(|m| m.branch.as_str()));
-        // Only the bottom PR (it targets the default branch) walks up its stack.
-        if below.is_empty() && default == Some(snap.change.target_branch.as_str()) {
-            let mut head = snap.change.source_branch.clone();
-            let mut seen: HashSet<i64> = HashSet::from([snap.change.number]);
-            while above.len() < MAX_STACK_ABOVE {
-                let mut kids: Vec<&InFlight> = all
-                    .iter()
-                    .filter(|g| {
-                        g.pr.repo.eq_ignore_ascii_case(&f.pr.repo)
-                            && g.pr.state == crate::domain::PrState::Open
-                            && g.pr.base_ref.as_deref() == Some(head.as_str())
-                    })
-                    .collect();
-                kids.sort_by_key(|g| g.pr.number);
-                kids.dedup_by_key(|g| g.pr.number);
-                // One child per level: a fork ends the prefix walk.
-                let [kid] = kids.as_slice() else { break };
-                let Some(n) = kid.pr.number else { break };
-                if !seen.insert(n) {
-                    break;
+        if below.is_empty() {
+            // The bottom PR (it targets the default branch) walks up its stack.
+            if default == Some(snap.change.target_branch.as_str()) {
+                let walk = stack_walk(
+                    all,
+                    &f.pr.repo,
+                    &snap.change.source_branch,
+                    snap.change.number,
+                );
+                for n in walk.prs {
+                    let Some(child) = self.snapshot_of(&snap.key(), n).await? else {
+                        break;
+                    };
+                    above.push(self.candidate(child, all, project, now).await?);
                 }
-                let Some(child) = self.snapshot_of(&snap.key(), n).await? else {
-                    break;
-                };
-                head = child.change.source_branch.clone();
-                above.push(self.candidate(child, all, project, now).await?);
             }
+        } else {
+            // A PR above the bottom is covered only when the bottom's own walk reaches it.
+            let bottom = &below[0].snapshot;
+            let walk = stack_walk(
+                all,
+                &f.pr.repo,
+                &bottom.change.source_branch,
+                bottom.change.number,
+            );
+            let wanted: Vec<i64> = below[1..]
+                .iter()
+                .map(|c| c.snapshot.change.number)
+                .chain([snap.change.number])
+                .collect();
+            not_walked = walk_misses(&walk, &wanted, bottom.change.number);
         }
         Ok(AutoMergeContext {
             mode: Mode::from_word(settings.auto_merge()),
@@ -641,6 +739,7 @@ impl RulePass {
             row_head: f.pr.head_sha.clone(),
             below,
             above,
+            not_walked,
         })
     }
 

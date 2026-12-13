@@ -32,6 +32,18 @@ async fn two_stacked(
     raw: &common::RawDb,
     clock: &Arc<TestClock>,
 ) -> (ProjectId, TaskId, TaskId) {
+    let (p, ids) = stacked(store, raw, clock, &[9, 10]).await;
+    (p, ids[0], ids[1])
+}
+
+/// `two_stacked` with delivering tasks for every PR in `numbers` (9 and 10 are set up as
+/// there; a further PR's row is the caller's to set).
+async fn stacked(
+    store: &Arc<dyn Store>,
+    raw: &common::RawDb,
+    clock: &Arc<TestClock>,
+    numbers: &[i64],
+) -> (ProjectId, Vec<TaskId>) {
     let tasks = TaskService::new(
         store.clone(),
         clock.clone(),
@@ -60,7 +72,7 @@ async fn two_stacked(
         .await
         .unwrap();
     let mut ids = Vec::new();
-    for n in [9, 10] {
+    for &n in numbers {
         let t = tasks
             .create(
                 Caller::Human,
@@ -97,7 +109,7 @@ async fn two_stacked(
          WHERE number = 10",
     )
     .await;
-    (p.id, ids[0], ids[1])
+    (p.id, ids)
 }
 
 /// Open PR `number` from `source` onto `target` at `head`: CI passing, one low-risk file,
@@ -303,6 +315,69 @@ store_matrix_raw!(
                 .starts_with("ready, waiting on #9 (CI is failing on PR #9"),
             "{}",
             child.reason
+        );
+    }
+);
+
+store_matrix_raw!(
+    a_child_beside_a_sibling_is_not_covered,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        // #10 and #11 both target #9's branch: the bottom's walk ends at the fork, so
+        // neither is covered by #9's decision.
+        let clock = Arc::new(TestClock::new(T0));
+        let (project, _) = stacked(&store, &raw, &clock, &[9, 10, 11]).await;
+        raw.execute(
+            "UPDATE task_prs SET head_ref = 'feat-c', base_ref = 'feat-a', \
+             head_sha = 'cccccccc3' WHERE number = 11",
+        )
+        .await;
+        shadow_on(&store, T0, project).await;
+        stacked_prs(&store, "passing").await;
+        store_snapshot(&store, &snapshot(11, "feat-c", "feat-a", "cccccccc3")).await;
+        pass(&store, &clock).run().await;
+        let bottom = newest(&store, 9).await;
+        assert!(
+            bottom
+                .reason
+                .starts_with("shadow: would merge #9 (up to #9)"),
+            "{}",
+            bottom.reason
+        );
+        for n in [10, 11] {
+            let child = newest(&store, n).await;
+            assert!(
+                child.reason.starts_with(
+                    "ready, but not in PR #9's merge run: the stack walk from #9 ends at #9: \
+                     sibling PRs #10, #11 both target `feat-a`"
+                ),
+                "#{n}: {}",
+                child.reason
+            );
+        }
+    }
+);
+
+store_matrix_raw!(
+    a_stale_child_ends_the_bottoms_prefix,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (project, _, _) = two_stacked(&store, &raw, &clock).await;
+        shadow_on(&store, T0, project).await;
+        // #10's snapshot is from T0; an hour later only #9's is fresh.
+        stacked_prs(&store, "passing").await;
+        clock.advance(Duration::hours(1));
+        let mut bottom = snapshot(9, "feat-a", "main", "aaaaaaaa1");
+        bottom.taken_at = T0 + Duration::hours(1);
+        store_snapshot(&store, &bottom).await;
+        pass(&store, &clock)
+            .with_max_snapshot_age(Duration::minutes(30))
+            .run()
+            .await;
+        let r = newest(&store, 9).await.reason;
+        assert!(r.starts_with("shadow: would merge #9 (up to #9)"), "{r}");
+        assert!(
+            r.contains("stops below PR #10: PR #10's snapshot is 60m old, older than the 30m"),
+            "{r}"
         );
     }
 );
