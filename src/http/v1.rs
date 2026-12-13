@@ -991,7 +991,9 @@ fn beat_fingerprint(req: &HeartbeatRequest, channel: Option<WakeChannel>) -> u64
 
 /// Whether writing this beat's turn report would leave session row `s` as it is: the same
 /// turn state and wake channel (or none reported), and no wake reservation a busy report
-/// would clear (and mark delivered).
+/// would clear (and mark delivered). A reservation is only ever made on an idle row, so one
+/// made after this read of a busy row means the row went idle meanwhile: the next busy beat
+/// then differs from it and is written in full (as is the hook's own busy report).
 fn beat_repeats_row(
     s: &crate::domain::Session,
     turn: Option<TurnState>,
