@@ -1,7 +1,8 @@
 //! GitHub plumbing shared by the delivery engine's GitHub adapter (`delivery::engine::github`)
 //! and the UI merge: credentials (`credentials::GithubCredentials`, App installations,
 //! stored tokens), the write client (`client::GithubClient`: review requests, retargets,
-//! merges), the REST types and the review-text rules (`findings`).
+//! merges, stacks), the REST types, the stacks API shapes (`stacks`) and the review-text
+//! rules (`findings`).
 
 pub mod api;
 pub mod app;
@@ -11,6 +12,7 @@ pub mod credentials;
 pub mod findings;
 pub mod permissions;
 pub mod resolver;
+pub mod stacks;
 pub mod verify;
 
 use std::time::Duration;

@@ -349,6 +349,62 @@ pub struct PrSnapshot {
     /// the PR (`None`: not read). See `MainView`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main: Option<MainView>,
+    /// The forge stack the change request belongs to, as last read (`None`: not read, or the
+    /// forge has no stacks). See `StackView`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<StackView>,
+}
+
+/// What the forge's stack list said about one change request when it was read. Kept in the
+/// snapshot JSON; a PR item (which does not read stacks) carries the stored one, so
+/// `read_at` says how old it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackView {
+    #[serde(with = "time::serde::rfc3339")]
+    pub read_at: OffsetDateTime,
+    /// `None`: the forge's full list holds no stack with this change request in it.
+    pub membership: Option<StackMembership>,
+}
+
+/// A change request's place in a forge-registered stack (a GitHub stack).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackMembership {
+    /// The stack's number, which the forge's write calls address.
+    pub number: i64,
+    /// 1 for the bottom change request (the one targeting the trunk), `size` for the top.
+    pub position: usize,
+    pub size: usize,
+    /// The stack is still open (`false` once all of it merged or it was closed).
+    pub open: bool,
+    /// Every member, bottom to top, merged ones included.
+    pub members: Vec<i64>,
+}
+
+impl StackMembership {
+    /// Of the forge's stacks (`(number, open, members bottom to top)`), the one holding
+    /// `number`: an open one before a closed one, else the first in the given order.
+    pub fn find<'a>(
+        stacks: impl IntoIterator<Item = (i64, bool, &'a [i64])>,
+        number: i64,
+    ) -> Option<Self> {
+        let mut found: Option<Self> = None;
+        for (stack, open, members) in stacks {
+            let Some(at) = members.iter().position(|m| *m == number) else {
+                continue;
+            };
+            if found.as_ref().is_some_and(|f| f.open || !open) {
+                continue;
+            }
+            found = Some(Self {
+                number: stack,
+                position: at + 1,
+                size: members.len(),
+                open,
+                members: members.to_vec(),
+            });
+        }
+        found
+    }
 }
 
 /// The default branch's head commit and its checks, as one forge read saw them together
@@ -727,6 +783,7 @@ mod tests {
             extra_errors: Default::default(),
             merge_queue: None,
             main: None,
+            stack: None,
         }
     }
 
@@ -755,6 +812,44 @@ mod tests {
             taken_at: s.taken_at,
         };
         assert_eq!(PrSnapshot::from_stored(&stored).unwrap(), s);
+    }
+
+    #[test]
+    fn stack_membership_from_the_forge_list() {
+        let open: &[i64] = &[339, 343, 345];
+        let closed: &[i64] = &[300, 343];
+        // A closed stack listed first still loses to the open one holding the PR.
+        let m = StackMembership::find([(340, false, closed), (347, true, open)], 343).unwrap();
+        assert_eq!(
+            m,
+            StackMembership {
+                number: 347,
+                position: 2,
+                size: 3,
+                open: true,
+                members: vec![339, 343, 345],
+            }
+        );
+        let bottom = StackMembership::find([(347, true, open)], 339).unwrap();
+        assert_eq!((bottom.position, bottom.size), (1, 3));
+        let merged = StackMembership::find([(340, false, closed)], 300).unwrap();
+        assert!(!merged.open);
+        assert_eq!(StackMembership::find([(347, true, open)], 1), None);
+    }
+
+    #[test]
+    fn snapshot_without_stack_field_reads_as_unread() {
+        let mut v = snapshot().to_json();
+        v.as_object_mut().unwrap().remove("stack");
+        let s: PrSnapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(s.stack, None);
+        let mut with = snapshot();
+        with.stack = Some(StackView {
+            read_at: with.taken_at,
+            membership: None,
+        });
+        let back: PrSnapshot = serde_json::from_value(with.to_json()).unwrap();
+        assert_eq!(back, with);
     }
 
     /// Every variant: serde's word is `as_str()`.

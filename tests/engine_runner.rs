@@ -205,7 +205,9 @@ async fn engine_tick_observes_projects_and_decides() {
             || (r.method == "GET"
                 && (r.path_and_query.contains("/pulls/7/files")
                     || r.path_and_query == "/repos/acme/web/pulls/7"
-                    || r.path_and_query.contains("/pulls?state=all")));
+                    || r.path_and_query.contains("/pulls?state=all")
+                    // The repository pass's one stack list read.
+                    || r.path_and_query == "/repos/acme/web/stacks?per_page=100&page=1"));
         assert!(ok, "unexpected request {} {}", r.method, r.path_and_query);
     }
     // The projector wrote the PR row from the snapshot.

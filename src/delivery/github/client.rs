@@ -20,6 +20,7 @@ use super::api::{
 use super::credentials::{
     CredentialError, CredentialSource, GithubCredentials, Resolved, TokenPurpose,
 };
+use super::stacks::{self, RemoteStack, Unstacked};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
 pub use crate::domain::MergeMethod;
@@ -159,6 +160,61 @@ pub enum MergeRefused {
     NoAccess,
     #[error("{0}")]
     Gh(GhError),
+}
+
+/// Why a stacks API request failed, in our own words (GitHub's message is not passed on).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StackError {
+    /// `404`: stacked pull requests are not enabled for the repository, the stack or PR is
+    /// gone, or the credential cannot see the repository.
+    #[error("GitHub (404): stacked pull requests are not available here, or no access")]
+    Unavailable,
+    /// `422` (or `400`): GitHub did not accept the change, e.g. the PRs do not form a
+    /// base-to-head chain, one is in another stack, or is merged or closed.
+    #[error("GitHub refused the stack change (422): it did not accept the request")]
+    Invalid,
+    /// `403` that is not a rate limit: the credential may not change stacks here.
+    #[error("GitHub refused the stack change (403): {credential} may not change stacks here")]
+    Forbidden { credential: String },
+    #[error("{0}")]
+    Gh(GhError),
+}
+
+impl StackError {
+    /// The stable class word (`stacks_unavailable`, `stack_invalid`, `forbidden`, or the
+    /// forge error's own class).
+    pub fn class(&self) -> String {
+        match self {
+            Self::Unavailable => "stacks_unavailable".into(),
+            Self::Invalid => "stack_invalid".into(),
+            Self::Forbidden { .. } => "forbidden".into(),
+            Self::Gh(e) => crate::delivery::engine::perform::gh_class(e),
+        }
+    }
+}
+
+/// A failed stacks answer in our words: `404` unavailable, `400`/`422` invalid, a `403` or
+/// `429` rate limit as one, any other `403` forbidden (naming the credential), the rest as
+/// `classify` reads them.
+fn stack_refusal(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &[u8],
+    source: &CredentialSource,
+    now: OffsetDateTime,
+) -> StackError {
+    match status.as_u16() {
+        404 => StackError::Unavailable,
+        400 | 422 => StackError::Invalid,
+        403 | 429 => match rate_limit(status.as_u16(), headers, body, now) {
+            Some(limit) => StackError::Gh(limit),
+            None if status == StatusCode::FORBIDDEN => StackError::Forbidden {
+                credential: source.short(),
+            },
+            None => StackError::Gh(GhError::Secondary),
+        },
+        _ => StackError::Gh(classify(status, headers, now)),
+    }
 }
 
 /// A credential failure in our words: an unreachable provider stays `Credentials`, a named
@@ -373,6 +429,156 @@ impl GithubClient {
             return Ok(());
         }
         Err(classify(resp.status(), resp.headers(), self.clock.now()))
+    }
+
+    /// The stack holding PR `number` (`GET /stacks?pull_request=N`) with the read
+    /// credential; `None` when it is in none.
+    pub async fn stack_for_pr(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+    ) -> Result<Option<RemoteStack>, StackError> {
+        if number <= 0 {
+            return Err(StackError::Gh(GhError::NotFound));
+        }
+        let path = stacks::for_pr_path(&repo.owner, &repo.name, number);
+        let (_, bytes) = self
+            .stack_send(repo, reqwest::Method::GET, &path, None, TokenPurpose::Read)
+            .await?;
+        let found: Vec<RemoteStack> =
+            serde_json::from_slice(&bytes).map_err(|_| StackError::Gh(GhError::Decode))?;
+        Ok(found.into_iter().find(|s| s.members().contains(&number)))
+    }
+
+    /// Register `prs` (bottom to top, each based on the one below) as a new stack
+    /// (`POST /stacks`) with the write credential. Returns the stack GitHub made.
+    pub async fn create_stack(
+        &self,
+        repo: &RepoRef,
+        prs: &[i64],
+    ) -> Result<RemoteStack, StackError> {
+        if prs.is_empty() || prs.iter().any(|n| *n <= 0) {
+            return Err(StackError::Invalid);
+        }
+        let path = stacks::create_path(&repo.owner, &repo.name);
+        let body = serde_json::to_value(stacks::StackPulls { pull_requests: prs })
+            .map_err(|_| StackError::Invalid)?;
+        let (_, bytes) = self
+            .stack_send(
+                repo,
+                reqwest::Method::POST,
+                &path,
+                Some(body),
+                TokenPurpose::Merge,
+            )
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|_| StackError::Gh(GhError::Decode))
+    }
+
+    /// Append `prs` (only the new ones, from just above the current top upward) to stack
+    /// `stack` (`POST /stacks/{stack}/add`) with the write credential. Returns the stack.
+    pub async fn add_to_stack(
+        &self,
+        repo: &RepoRef,
+        stack: i64,
+        prs: &[i64],
+    ) -> Result<RemoteStack, StackError> {
+        if stack <= 0 || prs.is_empty() || prs.iter().any(|n| *n <= 0) {
+            return Err(StackError::Invalid);
+        }
+        let path = stacks::add_path(&repo.owner, &repo.name, stack);
+        let body = serde_json::to_value(stacks::StackPulls { pull_requests: prs })
+            .map_err(|_| StackError::Invalid)?;
+        let (_, bytes) = self
+            .stack_send(
+                repo,
+                reqwest::Method::POST,
+                &path,
+                Some(body),
+                TokenPurpose::Merge,
+            )
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|_| StackError::Gh(GhError::Decode))
+    }
+
+    /// Remove stack `stack` (`POST /stacks/{stack}/unstack`) with the write credential.
+    /// GitHub keeps merged or queued PRs stacked (`Unstacked::Remaining`).
+    pub async fn unstack(&self, repo: &RepoRef, stack: i64) -> Result<Unstacked, StackError> {
+        if stack <= 0 {
+            return Err(StackError::Invalid);
+        }
+        let path = stacks::unstack_path(&repo.owner, &repo.name, stack);
+        let (status, bytes) = self
+            .stack_send(
+                repo,
+                reqwest::Method::POST,
+                &path,
+                None,
+                TokenPurpose::Merge,
+            )
+            .await?;
+        if status == StatusCode::NO_CONTENT || bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Unstacked::Dissolved);
+        }
+        serde_json::from_slice(&bytes)
+            .map(Unstacked::Remaining)
+            .map_err(|_| StackError::Gh(GhError::Decode))
+    }
+
+    /// One stacks API request with the credential `purpose` resolves: the status and body of
+    /// a 2xx answer, else the error in our words (`stack_refusal`). `body` is JSON data; the
+    /// path is built from a checked repo and numbers only.
+    async fn stack_send(
+        &self,
+        repo: &RepoRef,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+        purpose: TokenPurpose,
+    ) -> Result<(StatusCode, Vec<u8>), StackError> {
+        if !plain_segment(&repo.owner) || !plain_segment(&repo.name) {
+            return Err(StackError::Gh(GhError::NotFound));
+        }
+        let Resolved { token, source } = self
+            .creds
+            .resolve(repo, purpose)
+            .await
+            .map_err(|e| StackError::Gh(cred_err(e)))?
+            .ok_or(StackError::Gh(GhError::NoToken))?;
+        let mut req = self
+            .http
+            .request(method, format!("{}{path}", self.api_url))
+            .header(ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header(USER_AGENT, "axle")
+            .header(AUTHORIZATION, format!("Bearer {}", token.expose()));
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        drop(token);
+        let resp = req
+            .send()
+            .await
+            .map_err(|_| StackError::Gh(GhError::Unreachable))?;
+        self.count(crate::metrics::GithubResult::Sent);
+        self.read_rate(resp.headers());
+        let status = resp.status();
+        self.reject(&source, status).await;
+        let headers = resp.headers().clone();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|_| StackError::Gh(GhError::Unreachable))?;
+        if status.is_success() {
+            return Ok((status, bytes.to_vec()));
+        }
+        Err(stack_refusal(
+            status,
+            &headers,
+            &bytes,
+            &source,
+            self.clock.now(),
+        ))
     }
 
     /// Comment on a PR's conversation (`POST /repos/{o}/{r}/issues/{n}/comments`) with the

@@ -360,6 +360,64 @@ pub mod fixtures {
         })
     }
 
+    /// One stack as the stacks API returns it (`GET /stacks`, `POST /stacks`, `.../add`, a
+    /// `200` from `.../unstack`), in the shape github.com sent: `members` bottom to top, each
+    /// `(number, merged)`; a merged member is `closed` with `merged_at`.
+    pub fn stack(number: i64, open: bool, members: &[(i64, bool)]) -> Value {
+        json!({
+            "id": 5_000_000 + number,
+            "number": number,
+            "node_id": format!("PRS_{number}"),
+            "url": format!("https://api.github.com/repos/acme/web/stacks/{number}"),
+            "base": { "ref": "main" },
+            "open": open,
+            "created_at": "2026-12-12T21:19:08Z",
+            "pull_requests": members.iter().map(|(n, merged)| json!({
+                "number": n,
+                "state": if *merged { "closed" } else { "open" },
+                "draft": false,
+                "merged_at": if *merged { json!("2026-12-13T02:34:11Z") } else { Value::Null },
+                "head": { "ref": format!("feat/pr-{n}"), "sha": format!("{n:040}") },
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// What `POST /stacks` answered on github.com (confirmed live): the stack with each member
+    /// as a full PR object (`url`, `id`, `head`/`base` with `repo`), no `state` or `merged_at`.
+    pub fn stack_created(number: i64, members: &[i64]) -> Value {
+        let repo = json!({ "id": 1, "name": "web", "full_name": "acme/web" });
+        json!({
+            "id": 5_000_000 + number,
+            "number": number,
+            "base": { "ref": "main" },
+            "open": true,
+            "pull_requests": members.iter().map(|n| json!({
+                "url": format!("https://api.github.com/repos/acme/web/pulls/{n}"),
+                "id": 9_000_000 + n,
+                "number": n,
+                "head": { "ref": format!("feat/pr-{n}"), "sha": format!("{n:040}"), "repo": repo },
+                "base": { "ref": "main", "sha": "b".repeat(40), "repo": repo },
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The stacks API's paths for `acme/web` (`GET` list page, `GET` by PR, and the writes).
+    pub mod stacks {
+        pub fn list(page: u32) -> String {
+            format!("/repos/acme/web/stacks?per_page=100&page={page}")
+        }
+        pub fn for_pr(n: i64) -> String {
+            format!("/repos/acme/web/stacks?pull_request={n}")
+        }
+        pub const CREATE: &str = "/repos/acme/web/stacks";
+        pub fn add(stack: i64) -> String {
+            format!("/repos/acme/web/stacks/{stack}/add")
+        }
+        pub fn unstack(stack: i64) -> String {
+            format!("/repos/acme/web/stacks/{stack}/unstack")
+        }
+    }
+
     /// `GET /deployments/{id}/statuses?per_page=1` (the latest status first).
     pub fn deployment_status(state: &str) -> Value {
         json!([{

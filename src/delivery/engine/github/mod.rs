@@ -25,6 +25,7 @@ use crate::store::MAX_PR_FILES;
 mod map;
 mod query;
 pub mod releases;
+pub mod stacks;
 pub mod transport;
 pub mod webhook;
 
@@ -626,6 +627,13 @@ impl Forge for GithubForge {
         base: &str,
     ) -> Result<Option<Vec<super::model::LandedVia>>, ObserveError> {
         self.read_merged_from(repo, branch, base).await
+    }
+
+    async fn stacks(
+        &self,
+        repo: &ForgeRepo,
+    ) -> Result<Option<super::forge::StackList>, ObserveError> {
+        self.read_stacks(repo).await
     }
 }
 

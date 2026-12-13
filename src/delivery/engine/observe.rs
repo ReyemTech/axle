@@ -13,9 +13,14 @@ use time::format_description::well_known::Rfc3339;
 use super::compare::SETTLED_FOLLOW;
 use super::decide::auto_complete::{Landed, landing_commit, needs_landing_check, parent_chain};
 use super::extend::{EXTENSION_TIMEOUT, ObserverExtensions, apply};
-use super::forge::{Forge, KnownHead, KnownHeads, ListedFiles, ObserveError, ReleaseList};
+use super::forge::{
+    Forge, KnownHead, KnownHeads, ListedFiles, ObserveError, ReleaseList, StackList,
+};
 use super::log::LogSink;
-use super::model::{CrState, DeliveryView, DeployState, LandedVia, LandingView, PrSnapshot};
+use super::model::{
+    CrState, DeliveryView, DeployState, LandedVia, LandingView, PrSnapshot, StackMembership,
+    StackView,
+};
 use super::queue::{WORK_LEASE, retry_at, work_target};
 use crate::clock::Clock;
 use crate::delivery::links::RepoRef;
@@ -142,6 +147,39 @@ pub(crate) fn carry_landing(snaps: &mut [PrSnapshot], stored: &[StoredSnapshot])
     }
 }
 
+/// Sets the stack view of each of `snaps` from the repository's stack list read at `now`:
+/// its membership, or none when the list is complete. A PR an incomplete list does not name
+/// gets no view here (`carry_stack` may keep the stored one).
+pub(crate) fn apply_stacks(snaps: &mut [PrSnapshot], list: &StackList, now: OffsetDateTime) {
+    for s in snaps.iter_mut() {
+        let membership = StackMembership::find(
+            list.stacks
+                .iter()
+                .map(|x| (x.number, x.open, x.members.as_slice())),
+            s.change.number,
+        );
+        if membership.is_some() || list.complete {
+            s.stack = Some(StackView {
+                read_at: now,
+                membership,
+            });
+        }
+    }
+}
+
+/// Keeps the stack view a stored snapshot of the same PR holds on each of `snaps` that has
+/// none (a PR item reads no stack list; a repository pass whose list read failed or was cut
+/// short). Its `read_at` says how old it is.
+pub(crate) fn carry_stack(snaps: &mut [PrSnapshot], stored: &[StoredSnapshot]) {
+    for s in snaps.iter_mut().filter(|s| s.stack.is_none()) {
+        s.stack = stored
+            .iter()
+            .find(|r| r.key.number == s.change.number)
+            .and_then(|r| r.snapshot.get("stack"))
+            .and_then(|v| serde_json::from_value::<StackView>(v.clone()).ok());
+    }
+}
+
 /// Of the PRs that merged a branch into the default branch, the one that took a PR merged
 /// at `merged_at` there: the first merged at or after it, else the latest (which then shows
 /// only that the branch was merged before).
@@ -202,6 +240,23 @@ impl Observer {
                 repo.path,
                 e.class()
             )),
+        }
+    }
+
+    /// The repository's stack list, once per repository pass. A failed read is logged and
+    /// never holds back the snapshots (they carry their stored stack view instead).
+    async fn read_stacks(&self, repo: &super::model::ForgeRepo) -> Option<StackList> {
+        match self.forge.stacks(repo).await {
+            Ok(list) => list,
+            Err(e) => {
+                (self.log)(format!(
+                    "engine: stacks {}/{}: {}: {e}",
+                    repo.host,
+                    repo.path,
+                    e.class()
+                ));
+                None
+            }
         }
     }
 
@@ -361,6 +416,7 @@ impl Observer {
                     snaps.push(s);
                 }
                 carry_landing(&mut snaps, &stored);
+                carry_stack(&mut snaps, &stored);
             }
             None => {
                 let known: KnownHeads =
@@ -373,6 +429,7 @@ impl Observer {
                 report.read += obs.snapshots.len();
                 if let Some(e) = obs.stopped {
                     let mut finished = obs.snapshots;
+                    carry_stack(&mut finished, &stored);
                     self.extend(&mut finished).await;
                     for s in &finished {
                         if self.store_and_project(s, &stored).await? {
@@ -392,6 +449,14 @@ impl Observer {
                 }
                 let open: HashSet<i64> = obs.snapshots.iter().map(|s| s.change.number).collect();
                 snaps = obs.snapshots;
+                // One stack list read per repository pass covers its open PRs and the
+                // linked ones read below (the list holds merged stacks too).
+                let stacks = self.read_stacks(&repo).await;
+                let stacks_at = self.clock.now();
+                if let Some(list) = &stacks {
+                    apply_stacks(&mut snaps, list, stacks_at);
+                }
+                carry_stack(&mut snaps, &stored);
                 self.extend(&mut snaps).await;
                 for s in &snaps {
                     if self.upsert(s).await? {
@@ -454,6 +519,10 @@ impl Observer {
                             Ok(Some(mut s)) => {
                                 report.read += 1;
                                 carry_landing(std::slice::from_mut(&mut s), &stored);
+                                if let Some(list) = &stacks {
+                                    apply_stacks(std::slice::from_mut(&mut s), list, stacks_at);
+                                }
+                                carry_stack(std::slice::from_mut(&mut s), &stored);
                                 self.extend(std::slice::from_mut(&mut s)).await;
                                 if self.upsert(&s).await? {
                                     report.written += 1;
