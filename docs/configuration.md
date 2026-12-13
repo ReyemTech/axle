@@ -146,6 +146,35 @@ outbound review requests and agent prompts that would ask someone to post them. 
 does not change local review, review severity, observation of reviews already made, or the
 clean-review and resolved-thread checks before auto-complete.
 
+**Auto-merge** (used by auto-merge, coming in a later release; off by default). These keys
+are stored and shown on the Settings page now, marked as taking effect later; nothing merges
+on its own yet. Auto-merge will merge a pull request only when every gate passes: its task is
+delivering with no open subtasks, the configured reviewer approved, CI is green on the head,
+main is not red, the change is low risk and it is not a release pull request.
+
+| Key | Scope | Values | Default | What it does |
+|---|---|---|---|---|
+| `delivery.auto_merge` | per project | `off`, `shadow`, `on` | `off` | `shadow` records what auto-merge would merge without merging; `on` merges. |
+| `delivery.auto_merge_tiers` | per project | JSON `{"high": [globs], "low": [globs], "default": "high" \| "low"}` | see below | Which changed paths make a pull request high or low risk; only low-risk ones are merged. |
+| `delivery.auto_merge_release_prs` | per project | on / off | off | Let auto-merge merge release pull requests too. |
+| `delivery.auto_merge_paused` | your defaults only | on / off | off | Stops auto-merge in every project at once, whatever each project sets. |
+
+`delivery.auto_merge_tiers` rules: a path matching a `high` glob is high even when a `low`
+glob matches it too; a path matching neither takes `default`; a renamed file is checked with
+both its new and its old path; and a pull request is high risk when any of its paths is, when
+its changed-file list is incomplete, or when it lists no files. Globs follow task paths: they
+are relative to the repository root, `*` does not cross `/`, `**` matches any depth, and a
+glob without wildcards also covers what is beneath it. Each list holds at most 200 globs. The
+default:
+
+```json
+{"high": ["migrations/**", "src/store/**", "src/delivery/github/credentials.rs", "src/auth*/**",
+          ".github/**", "Cargo.toml", "Cargo.lock", "deny.toml", "release-plz.toml",
+          "deploy/**", "Dockerfile*"],
+ "low": [],
+ "default": "high"}
+```
+
 **New tasks wake agents.** `work.wake_on_new_task` (per project, on by default) makes a new
 open task that nobody is routed to wake every live session that may claim it, except its
 creator's; busy sessions get it when their turn ends, and the first claim wins (see
