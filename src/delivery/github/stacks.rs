@@ -5,12 +5,14 @@
 //!
 //! Evidence (see `docs/superpowers/specs/2026-12-13-engine-stacks-design.md`):
 //! - The two reads (`?pull_request=N`, `?per_page=&page=`) and the response shape were
-//!   checked live against github.com.
-//! - The writes follow the `gh stack` extension's client (github/gh-stack,
-//!   `internal/github/github.go` at `80b6d6e`): `POST /stacks` and `POST /stacks/{n}/add`
-//!   with `{"pull_requests": [..]}`, bottom to top; `POST /stacks/{n}/unstack` with no body,
+//!   checked live against github.com, and so was the create (`POST /stacks` with
+//!   `{"pull_requests": [..]}`, bottom to top), whose answer lists full PR objects (`url`,
+//!   `id`, `head`, `base`, ...) instead of the list's short form; `RemoteStackPr` reads both.
+//! - The add and the unstack follow the `gh stack` extension's client (github/gh-stack,
+//!   `internal/github/github.go` at `80b6d6e`): `POST /stacks/{n}/add` with
+//!   `{"pull_requests": [..]}`, bottom to top; `POST /stacks/{n}/unstack` with no body,
 //!   answering `204` when the stack is gone and `200` with the remaining stack when merged or
-//!   queued PRs stay in it. They were never sent to a real repository from Axle.
+//!   queued PRs stay in it. Axle has never sent them to a real repository.
 
 use serde::{Deserialize, Serialize};
 

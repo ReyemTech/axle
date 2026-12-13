@@ -382,6 +382,25 @@ pub mod fixtures {
         })
     }
 
+    /// What `POST /stacks` answered on github.com (confirmed live): the stack with each member
+    /// as a full PR object (`url`, `id`, `head`/`base` with `repo`), no `state` or `merged_at`.
+    pub fn stack_created(number: i64, members: &[i64]) -> Value {
+        let repo = json!({ "id": 1, "name": "web", "full_name": "acme/web" });
+        json!({
+            "id": 5_000_000 + number,
+            "number": number,
+            "base": { "ref": "main" },
+            "open": true,
+            "pull_requests": members.iter().map(|n| json!({
+                "url": format!("https://api.github.com/repos/acme/web/pulls/{n}"),
+                "id": 9_000_000 + n,
+                "number": n,
+                "head": { "ref": format!("feat/pr-{n}"), "sha": format!("{n:040}"), "repo": repo },
+                "base": { "ref": "main", "sha": "b".repeat(40), "repo": repo },
+            })).collect::<Vec<_>>(),
+        })
+    }
+
     /// The stacks API's paths for `acme/web` (`GET` list page, `GET` by PR, and the writes).
     pub mod stacks {
         pub fn list(page: u32) -> String {

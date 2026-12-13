@@ -38,7 +38,7 @@ below), pushing or rebasing branches, forges other than GitHub.
 | `GET /repos/{o}/{r}/stacks?pull_request=N` | `[]` or `[stack]` | **Confirmed live** on github.com (`ReyemTech/axle`, 2026-12-13): `[]` for a PR in no stack. |
 | `GET /repos/{o}/{r}/stacks?per_page=&page=` | array of stacks, highest number first, open and closed alike; `Link` header with `rel="next"` | **Confirmed live**: 7 pages of 5 on `ReyemTech/axle`. `state=open` is ignored (closed stacks still returned). |
 | stack object | `{"id","number","node_id","url","base":{"ref"},"open","created_at","pull_requests":[{"number","state","draft","merged_at","head":{"ref","sha"}}]}`, PRs bottom to top | **Confirmed live**. A merged PR is `state: "closed"` with `merged_at`; a fully merged stack is `open: false`. |
-| `POST /repos/{o}/{r}/stacks` | body `{"pull_requests":[n1,n2,…]}` bottom to top; answers the stack | **Inferred** from gh-stack's `CreateStack` (`internal/github/github.go` at `80b6d6e`, 2026-11-16): "must be ordered from bottom to top (at least two) and must form a valid base-to-head chain". |
+| `POST /repos/{o}/{r}/stacks` | body `{"pull_requests":[n1,n2,…]}` bottom to top; answers the stack, whose `pull_requests` entries are **full PR objects** (`url`, `id`, `number`, `head {ref, sha, repo}`, `base {ref, sha, repo}`, …) rather than the list's short form | **Confirmed live** by the coordinator on `ReyemTech/axle` (2026-12-13, its own PRs #352, #353 → stack #354, `base.ref: main`, `open: true`). Also gh-stack's `CreateStack` (`internal/github/github.go` at `80b6d6e`, 2026-11-16): "at least two … must form a valid base-to-head chain". `RemoteStack` reads both forms (it needs only `number` per PR). |
 | `POST /repos/{o}/{r}/stacks/{number}/add` | body `{"pull_requests":[…]}`, only the new PRs, from the current top upward; answers the stack | **Inferred** from gh-stack's `AddToStack`. |
 | `POST /repos/{o}/{r}/stacks/{number}/unstack` | no body; `204` when the stack is gone, `200` with the remaining stack when merged or queued PRs stay in it | **Inferred** from gh-stack's `Unstack` ("GitHub decides which pull requests can be unstacked. Merged or queued PRs remain"). |
 | `GET /repos/{o}/{r}/stacks/{number}` | one stack | Inferred (gh-stack `GetStack`); not used. |
@@ -51,7 +51,8 @@ chain, a PR already stacked, merged or closed); `403` a credential without the p
 Which App permission the writes need is **unconfirmed**; `Pull requests: write` is the likely
 one, and phase 2 must verify it on a test repository before it is turned on anywhere.
 
-**No POST was sent to a real repository.** Every request shape lives in one module,
+**Axle's own code sent no POST to a real repository**; the one live create above was made by
+hand. Every request shape lives in one module,
 `src/delivery/github/stacks.rs` (paths, the `StackPulls` body, the `RemoteStack` response),
 so a correction is one edit.
 

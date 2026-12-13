@@ -17,7 +17,7 @@ use axle::delivery::github::client::{GhError, GithubClient, StackError};
 use axle::delivery::github::credentials::{PurposeTokens, SecretToken};
 use axle::delivery::github::stacks::Unstacked;
 use axle::delivery::links::RepoRef;
-use common::github_stub::fixtures::{stack, stacks};
+use common::github_stub::fixtures::{stack, stack_created, stacks};
 use common::github_stub::{GithubStub, StubResponse};
 use serde_json::json;
 use time::OffsetDateTime;
@@ -108,10 +108,7 @@ async fn create_stack_posts_bottom_to_top_with_the_write_credential() {
     stub.on(
         "POST",
         stacks::CREATE,
-        vec![StubResponse::json(
-            201,
-            stack(12, true, &[(5, false), (6, false)]),
-        )],
+        vec![StubResponse::json(201, stack_created(12, &[5, 6]))],
     );
     let (c, _db) = client(&stub, Some("ghp_read"), Some("ghp_merge")).await;
     let s = c.create_stack(&repo(), &[5, 6]).await.unwrap();
