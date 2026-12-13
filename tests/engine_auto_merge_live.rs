@@ -1782,3 +1782,100 @@ store_matrix!(
         assert_eq!(pause.detail["dequeued_head"], json!(head));
     }
 );
+
+store_matrix!(
+    a_failed_dequeue_after_a_racing_pause_is_tried_again,
+    |store: Arc<dyn Store>| async move {
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.mode("on").await;
+        f.store_snap(&snap(9, "feat-a", "main", &head)).await;
+        f.live(9, &head, "clean");
+        f.stub.on(
+            "PUT",
+            "/repos/acme/web/pulls/9/merge-async",
+            vec![StubResponse::json(
+                202,
+                json!({ "uuid": UUID, "details": { "merge_method": "merge", "expected_head_sha": head } }),
+            )],
+        );
+        f.stub.get(
+            &format!("/repos/acme/web/pulls/9/merge-async/{UUID}"),
+            vec![StubResponse::ok(json!({ "status": "pending" }))],
+        );
+        f.pass().await;
+        f.stub.on_body(
+            "POST",
+            "/graphql",
+            "mergeQueueEntry { state",
+            vec![StubResponse::ok(json!({
+                "data": {"repository": {"pullRequest": {"mergeQueueEntry": null}}}
+            }))],
+        );
+        // The first dequeue fails; the next one goes through.
+        f.stub.on_body(
+            "POST",
+            "/graphql",
+            "dequeuePullRequest",
+            vec![
+                StubResponse::status(502),
+                StubResponse::ok(json!({
+                    "data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}
+                })),
+            ],
+        );
+        let task = f.state.store.get_task(f.tasks[0]).await.unwrap().unwrap();
+        let pr = f.state.store.task_prs(&[task.id]).await.unwrap().remove(0);
+        let key = axle::store::PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 9,
+        };
+        f.state
+            .delivery
+            .set_auto_merge_paused(f.state.merger.as_deref(), &task, &pr, &key, true)
+            .await
+            .unwrap();
+        let dequeues = || {
+            f.stub
+                .requests()
+                .iter()
+                .filter(|r| r.body.contains("dequeuePullRequest"))
+                .count()
+        };
+        let mut queued = snap(9, "feat-a", "main", &head);
+        queued.merge_queue = Some(
+            serde_json::from_value(json!({
+                "entry": { "state": "queued", "position": 1, "enqueued_at": null }
+            }))
+            .unwrap(),
+        );
+        f.store_snap(&queued).await;
+        f.pass().await;
+        assert_eq!(dequeues(), 1);
+        let row = f.newest(9).await;
+        assert_eq!(
+            row.error_class.as_deref(),
+            Some("dequeue_failed"),
+            "{row:?}"
+        );
+        // Still queued on the next due pass: the dequeue is tried again, the audit not
+        // written twice.
+        f.clock.advance(time::Duration::minutes(5));
+        f.store_snap(&queued).await;
+        f.pass().await;
+        assert_eq!(dequeues(), 2, "{:?}", f.newest(9).await);
+        assert_eq!(f.puts().len(), 1, "no second merge request");
+        assert_eq!(
+            f.events(f.tasks[0], TaskEventKind::AutoQueued).await.len(),
+            1
+        );
+        let marks = f.state.store.engine_marks(&key).await.unwrap();
+        let pause = marks
+            .iter()
+            .find(|m| m.rule == axle::delivery::engine::decide::auto_merge::PAUSE_MARK_RULE)
+            .unwrap();
+        assert_eq!(pause.detail["dequeued_head"], json!(head));
+    }
+);

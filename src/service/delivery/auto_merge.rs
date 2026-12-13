@@ -434,12 +434,21 @@ impl DeliveryService {
                 };
             }
         };
-        // Queued, and paused since the last check before sending: taken back out.
+        // Queued, and paused since the last check before sending: taken back out. If that
+        // fails, the request stays open (its mark not audited): the rule then owes its audit
+        // while the PR reads queued, and that audit tries the dequeue again.
+        let mut dequeue_failed = None;
         let extra = match outcome {
-            Outcome::Queued { .. } => self
-                .dequeue_if_paused_since(client, &repo, req)
-                .await
-                .unwrap_or_default(),
+            Outcome::Queued { .. } => {
+                match self.dequeue_if_paused_since(client, &repo, req).await {
+                    Some(Ok(words)) => words,
+                    Some(Err(why)) => {
+                        dequeue_failed = Some(why.clone());
+                        why
+                    }
+                    None => String::new(),
+                }
+            }
             Outcome::Merged(_) => String::new(),
         };
         let words = format!("{}{extra}", outcome.words(req));
@@ -452,6 +461,23 @@ impl DeliveryService {
                 "{}; its audit goes with the original stack request",
                 words
             ));
+        }
+        if let Some(why) = dequeue_failed {
+            // The audit says what happened (it was queued); the mark stays open.
+            let recorded = self
+                .record_auto_merge(client, &repo, task, pr, req, Some(method), &outcome)
+                .await;
+            return MergeEffect::Failed {
+                class: "dequeue_failed".into(),
+                message: match recorded {
+                    Ok(()) => format!("{}{why}", outcome.words(req)),
+                    Err(e) => format!(
+                        "{}{why} (its audit could not be recorded: {e})",
+                        outcome.words(req)
+                    ),
+                },
+                retry: true,
+            };
         }
         match self
             .record_auto_merge(client, &repo, task, pr, req, Some(method), &outcome)
@@ -542,7 +568,9 @@ impl DeliveryService {
 
     /// The audit of a request whose result arrived through a later observation: the PR
     /// (`snapshot`) is merged, or queued, at the requested head. Recorded once, then the
-    /// request mark says so.
+    /// request mark says so. `Ok(Err(why))`: a PR of the run is paused and the queued
+    /// request could not be taken back out; the mark stays open, so a later pass that still
+    /// reads the PR queued tries the dequeue again.
     pub async fn engine_auto_merge_audit(
         &self,
         client: &GithubClient,
@@ -550,7 +578,7 @@ impl DeliveryService {
         pr: &TaskPr,
         snapshot: &crate::delivery::engine::model::PrSnapshot,
         req: &AutoMergeRequest<'_>,
-    ) -> Result<String, DeliveryError> {
+    ) -> Result<Result<String, String>, DeliveryError> {
         use crate::delivery::engine::model::CrState;
         let repo = RepoRef::parse(&pr.repo).ok_or_else(|| {
             DeliveryError::BadPrUrl(format!("not a GitHub repository: {}", pr.repo))
@@ -569,16 +597,18 @@ impl DeliveryService {
         let req = AutoMergeRequest { since, ..*req };
         self.record_auto_merge(client, &repo, task, pr, &req, None, &outcome)
             .await?;
-        self.mark_request(&req, true).await;
         // A request GitHub took before a pause, queued only after the pause read the queue.
         let extra = match outcome {
-            Outcome::Queued { .. } => self
-                .dequeue_if_paused_since(client, &repo, &req)
-                .await
-                .unwrap_or_default(),
+            Outcome::Queued { .. } => match self.dequeue_if_paused_since(client, &repo, &req).await
+            {
+                Some(Err(why)) => return Ok(Err(format!("{}{why}", outcome.words(&req)))),
+                Some(Ok(words)) => words,
+                None => String::new(),
+            },
             Outcome::Merged(_) => String::new(),
         };
-        Ok(format!("{}{extra}", outcome.words(&req)))
+        self.mark_request(&req, true).await;
+        Ok(Ok(format!("{}{extra}", outcome.words(&req))))
     }
 
     /// The audit of a merge, enqueue or accepted request: comments, the note, the event.
@@ -797,7 +827,18 @@ impl DeliveryService {
         // this one too): taken out as well, read live, and recorded on that PR so the gate
         // does not hold its removal against it and a resume re-arms the stack.
         if paused && let (Some(client), Some(repo)) = (client, RepoRef::parse(&pr.repo)) {
-            for above in self.stacked_above(key).await {
+            let above_it = match Self::stacked_above(client, &repo, number).await {
+                Ok(prs) => prs,
+                Err(why) => {
+                    done.push_str(&format!(
+                        "; its GitHub stack could not be read ({}), so check on GitHub that no PR \
+                         above it is in the merge queue",
+                        defuse(&why)
+                    ));
+                    Vec::new()
+                }
+            };
+            for above in above_it {
                 match client.pr_merge_queue_state_live(&repo, above).await {
                     Ok(None) => {}
                     Ok(Some(_)) => match self.take_out_of_queue(client, &repo, above).await {
@@ -840,45 +881,31 @@ impl DeliveryService {
         Ok(done)
     }
 
-    /// The open PRs above PR `key` in its GitHub stack, nearest first, as its engine snapshot
-    /// read the stack (ones whose own snapshot shows them merged or closed left out).
-    async fn stacked_above(&self, key: &PrKey) -> Vec<i64> {
-        use crate::delivery::engine::model::{CrState, PrSnapshot};
-        let read = |k: PrKey| async move {
-            self.store
-                .pr_snapshot(&k)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|s| PrSnapshot::from_stored(&s).ok())
+    /// The open PRs above PR `number` in its GitHub stack, nearest first, read live from
+    /// GitHub (a snapshot may be older than the stack); empty when it is in no open stack or
+    /// stacks are not available for the repository. `Err`: the stack could not be read.
+    async fn stacked_above(
+        client: &GithubClient,
+        repo: &RepoRef,
+        number: i64,
+    ) -> Result<Vec<i64>, String> {
+        use crate::delivery::github::client::StackError;
+        let stack = match client.stack_for_pr(repo, number).await {
+            Ok(found) => found,
+            Err(StackError::Unavailable) => None,
+            Err(e) => return Err(e.to_string()),
         };
-        let Some(snap) = read(key.clone()).await else {
-            return Vec::new();
+        let Some(stack) = stack.filter(|s| s.open) else {
+            return Ok(Vec::new());
         };
-        let Some(m) = snap
-            .stack
-            .as_ref()
-            .and_then(|v| v.membership.as_ref())
-            .filter(|m| m.open)
-        else {
-            return Vec::new();
+        let Some(at) = stack.pull_requests.iter().position(|p| p.number == number) else {
+            return Ok(Vec::new());
         };
-        let Some(at) = m.members.iter().position(|n| *n == key.number) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for n in m.members[at + 1..].iter().copied() {
-            let closed = read(PrKey {
-                number: n,
-                ..key.clone()
-            })
-            .await
-            .is_some_and(|s| s.change.state != CrState::Open);
-            if !closed {
-                out.push(n);
-            }
-        }
-        out
+        Ok(stack.pull_requests[at + 1..]
+            .iter()
+            .filter(|p| p.merged_at.is_none() && p.state != "closed")
+            .map(|p| p.number)
+            .collect())
     }
 
     /// Takes PR `number` out of its merge queue with `client` (the merge credential), read
@@ -945,19 +972,20 @@ impl DeliveryService {
     /// A pause that raced an auto-merge request (written after the request's last pause
     /// check, read GitHub's queue before the enqueue landed): once the request's result says
     /// queued, a PR of the run paused now is taken back out of the queue. Returns the words
-    /// to add to the result, if any PR of the run is paused.
+    /// to add to the result, if any PR of the run is paused: `Err` when it may still be
+    /// queued (the dequeue failed, or the pause could not be read), to be tried again.
     async fn dequeue_if_paused_since(
         &self,
         client: &GithubClient,
         repo: &RepoRef,
         req: &AutoMergeRequest<'_>,
-    ) -> Option<String> {
+    ) -> Option<Result<String, String>> {
         let paused = match self.paused_in_run(req).await {
             Ok(p) => p?,
             Err(e) => {
-                return Some(format!(
+                return Some(Err(format!(
                     "; whether auto-merge was paused meanwhile could not be read ({e})"
-                ));
+                )));
             }
         };
         let top = PrKey {
@@ -968,18 +996,18 @@ impl DeliveryService {
             match self.take_out_of_queue(client, repo, req.up_to).await {
                 Ok(head) => {
                     let _ = self.record_own_dequeue(&top, &head).await;
-                    format!(
+                    Ok(format!(
                         "; auto-merge was paused on PR #{paused} meanwhile, so PR #{} was taken back \
                      out of the merge queue",
                         req.up_to
-                    )
+                    ))
                 }
-                Err(why) => format!(
+                Err(why) => Err(format!(
                     "; auto-merge was paused on PR #{paused} meanwhile, but PR #{} could not be \
-                 taken out of the merge queue ({}), so take it out on GitHub",
+                 taken out of the merge queue yet ({}); Axle tries again, or take it out on GitHub",
                     req.up_to,
                     defuse(&why)
-                ),
+                )),
             },
         )
     }

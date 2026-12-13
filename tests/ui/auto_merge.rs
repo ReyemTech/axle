@@ -558,60 +558,6 @@ async fn a_send_that_finished_without_merging_shows_as_failed() {
     );
 }
 
-/// PR `n`'s engine snapshot (open, at `aa1`), in GitHub stack #42 with `members`.
-async fn store_stacked_snapshot(app: &App, n: i64, members: &[i64]) {
-    use axle::delivery::engine::model::{PrSnapshot, StackMembership, StackView};
-    let k = key(app, n);
-    let mut s: PrSnapshot = serde_json::from_value(json!({
-        "repo": {"forge": "github", "host": k.host, "path": REPO},
-        "change": {
-            "number": n, "state": "open", "draft": false, "title": "t",
-            "author": {"login": "octo", "bot": false},
-            "source_branch": format!("feat/{n}"), "target_branch": "main",
-            "default_branch": "main", "head_sha": "aa1", "base_sha": "base",
-            "mergeable": true, "merge_state": "clean", "commits": [],
-            "commits_complete": true, "files": [], "files_complete": true, "patch_hash": null,
-            "merge_commit_sha": null, "merged_at": null, "merge_method": null
-        },
-        "checks": {"rollup": "passing", "complete": true, "items": []},
-        "reviews": {"items": [], "complete": true},
-        "threads": {"items": [], "complete": true},
-        "conversation": {"comments": [], "complete": true},
-        "taken_at": "2026-12-13T09:00:00Z",
-        "observed_with": "env:AXL_GITHUB_TOKEN"
-    }))
-    .unwrap();
-    s.stack = Some(StackView {
-        read_at: app.clock.now(),
-        since: None,
-        membership: Some(StackMembership {
-            number: 42,
-            position: members.iter().position(|m| *m == n).unwrap() + 1,
-            size: members.len(),
-            open: true,
-            members: members.to_vec(),
-        }),
-    });
-    let json = s.to_json();
-    app.state
-        .store
-        .upsert_pr_snapshot(&axle::store::SnapshotWrite {
-            key: &k,
-            head_sha: "aa1",
-            base_sha: "base",
-            state: "open",
-            draft: false,
-            ci: "passing",
-            merge_state: "clean",
-            patch_hash: None,
-            snapshot: &json,
-            credential: "env:AXL_GITHUB_TOKEN",
-            taken_at: app.clock.now(),
-        })
-        .await
-        .unwrap();
-}
-
 /// The stack #12 ← #13 was queued through its top: pausing #12 (not queued itself) takes
 /// #13 out of the queue too, since its queued merge would merge #12, and records that
 /// dequeue on #13 so its removal is Axle's own and a resume re-arms the stack.
@@ -619,8 +565,17 @@ async fn store_stacked_snapshot(app: &App, n: i64, members: &[i64]) {
 async fn pausing_a_lower_pr_takes_the_queued_top_of_its_stack_out() {
     let stub = GithubStub::start().await;
     let (app, cookie, task) = fx(&stub, Some("on"), &[13]).await;
-    store_stacked_snapshot(&app, 12, &[12, 13]).await;
-    store_stacked_snapshot(&app, 13, &[12, 13]).await;
+    // The engine's snapshot has not seen the stack yet: GitHub's, read live, holds #13.
+    stub.get(
+        &format!("/repos/{REPO}/stacks?pull_request=12"),
+        vec![StubResponse::ok(json!([{
+            "id": 42, "number": 42, "open": true,
+            "pull_requests": [
+                {"number": 12, "state": "open", "merged_at": null},
+                {"number": 13, "state": "open", "merged_at": null},
+            ],
+        }]))],
+    );
     stub.get(
         &format!("/repos/{REPO}/pulls/13"),
         vec![StubResponse::ok(json!({

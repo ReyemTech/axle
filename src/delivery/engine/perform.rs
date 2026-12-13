@@ -159,7 +159,14 @@ impl ServicePerformer {
                     )
                     .await
                 {
-                    Ok(what) => Performed::Sent(what),
+                    Ok(Ok(what)) => Performed::Sent(what),
+                    // A paused PR still queued (its dequeue failed): tried again while the
+                    // rule still owes the audit (the PR is queued at the requested head).
+                    Ok(Err(why)) => Performed::Failed {
+                        class: "dequeue_failed".into(),
+                        message: why,
+                        retry: true,
+                    },
                     Err(e) => Performed::Failed {
                         class: "store".into(),
                         message: e.to_string(),
