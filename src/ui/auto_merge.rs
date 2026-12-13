@@ -75,13 +75,20 @@ fn row_of(a: Option<&EngineAction>) -> (&'static str, &'static str, String) {
         // A merge, or the audit of one whose result arrived through an observation.
         (DecisionKind::Action, Some("merge_pr" | "merge_stack" | "record_auto_merge")) => {
             let words = done_words(&a.reason).to_string();
-            let done = a.outcome == ActionOutcome::Done
-                || (a.outcome == ActionOutcome::Skipped && a.reason.starts_with("already done ("));
+            // A send that finished without merging ("failed for good: …", "gave up …") is a
+            // failure, whatever its outcome word.
+            let failed_send = ["failed", "gave up", "attempt "]
+                .iter()
+                .any(|w| words.starts_with(w));
+            let done = !failed_send
+                && (a.outcome == ActionOutcome::Done
+                    || (a.outcome == ActionOutcome::Skipped
+                        && a.reason.starts_with("already done (")));
             if done && words.contains("merge queue") {
                 ("queued", "Added to the merge queue", words)
             } else if done {
                 ("merged", "Merged by auto-merge", words)
-            } else if a.outcome == ActionOutcome::Failed {
+            } else if a.outcome == ActionOutcome::Failed || failed_send {
                 ("failed", "Merge attempt failed", a.reason.clone())
             } else {
                 ("ready", "Merging", a.reason.clone())

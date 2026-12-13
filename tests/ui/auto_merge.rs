@@ -464,3 +464,33 @@ async fn the_panel_costs_two_reads_whatever_the_number_of_prs() {
         "the PRs and one batched read of their marks: {extra_cost:?}"
     );
 }
+
+#[tokio::test]
+async fn a_send_that_finished_without_merging_shows_as_failed() {
+    let stub = GithubStub::start().await;
+    let (app, cookie, task) = fx(&stub, Some("on"), &[]).await;
+    decide(
+        &app,
+        &task,
+        12,
+        DecisionKind::Action,
+        Some("merge_pr"),
+        "already done (failed for good: GitHub refused the merge)",
+        ActionOutcome::Skipped,
+        json!({}),
+    )
+    .await;
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(
+        page.attrs("#auto-merge-12", "data-state"),
+        ["failed"],
+        "{}",
+        page.body
+    );
+    assert_eq!(
+        select_texts(&page, "#auto-merge-12 [data-chip=auto-merge-failed]"),
+        ["Merge attempt failed"]
+    );
+}

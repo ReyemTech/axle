@@ -56,6 +56,31 @@ pub const AUDITED: &str = "audited";
 /// The pause mark's `head_sha`: a pause is for the PR, whatever its head, so it is one mark
 /// per PR, written again (its detail replaced) on each pause or resume.
 pub const PAUSE_MARK_HEAD: &str = "any";
+/// The pause mark's time (RFC 3339), new on each pause and resume.
+pub const PAUSED_AT: &str = "at";
+/// The head a pause took out of the merge queue (Axle's own dequeue).
+pub const DEQUEUED_HEAD: &str = "dequeued_head";
+
+/// When the PR was resumed after a pause that took it out of the merge queue at `head`: that
+/// removal was Axle's own, so it does not hold the PR back, and the merge gets a fresh key.
+pub fn resumed_after_own_dequeue(marks: &[EngineMark], head: &str) -> Option<String> {
+    let m = marks
+        .iter()
+        .filter(|m| m.rule == PAUSE_MARK_RULE)
+        .max_by_key(|m| m.created_at)?;
+    let d = &m.detail;
+    (d.get(PAUSED).and_then(|v| v.as_bool()) == Some(false)
+        && d.get(DEQUEUED_HEAD)
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| h.eq_ignore_ascii_case(head)))
+    .then(|| {
+        d.get(PAUSED_AT)
+            .and_then(|v| v.as_str())
+            .unwrap_or("resumed")
+            .to_string()
+    })
+}
+
 /// The most high-risk paths a gate reason names.
 pub const HIGH_SHOWN: usize = 5;
 /// A release PR's head branch starts with this (release-plz).
@@ -251,6 +276,7 @@ pub fn gate(p: &GateInput, ctx: &RuleContext) -> Gate {
         && r.head_sha
             .as_deref()
             .is_some_and(|h| h.eq_ignore_ascii_case(head))
+        && resumed_after_own_dequeue(p.marks, head).is_none()
     {
         return fail(format!(
             "PR #{n} was removed from the merge queue at this head"
@@ -454,14 +480,18 @@ pub fn rule(s: &PrSnapshot, marks: &[EngineMark], ctx: &RuleContext) -> Decision
         };
     }
     if am.below.is_empty() {
-        bottom(s, own, ctx)
+        // A resume after Axle's own dequeue re-arms the head with a fresh key.
+        let resumed = resumed_after_own_dequeue(marks, &s.change.head_sha)
+            .map(|at| format!(":resumed:{at}"))
+            .unwrap_or_default();
+        bottom(s, own, ctx, &resumed)
     } else {
         child(s, own, ctx)
     }
 }
 
 /// The bottom PR: the cleared prefix from it up.
-fn bottom(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
+fn bottom(s: &PrSnapshot, own: Gate, ctx: &RuleContext, resumed: &str) -> Decision {
     let n = s.change.number;
     let note = match own {
         Gate::Fail(why) => return Decision::skip(RuleId::AUTO_MERGE, why),
@@ -560,7 +590,7 @@ fn bottom(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
     let evidence: Vec<String> = run.iter().map(|(p, _)| evidence(p, ctx)).collect();
     if prefix.len() > 1 && registered_run(s, &prefix, ctx) {
         let key = format!(
-            "auto_merge:{}:up_to:{top}:{}",
+            "auto_merge:{}:up_to:{top}:{}{resumed}",
             pr_label(s),
             fingerprint(heads.iter().map(|(_, h)| h.as_str()))
         );
@@ -590,7 +620,7 @@ fn bottom(s: &PrSnapshot, own: Gate, ctx: &RuleContext) -> Decision {
     let head = s.change.head_sha.clone();
     Decision::Act(Action {
         rule: RuleId::AUTO_MERGE,
-        idempotency_key: format!("auto_merge:{}@{head}", pr_label(s)),
+        idempotency_key: format!("auto_merge:{}@{head}{resumed}", pr_label(s)),
         reason: extras(format!("merge PR #{n}{follows}")),
         kind: ActionKind::MergePr {
             head,
@@ -1664,5 +1694,48 @@ mod tests {
             act(decide_with(&s0, &[request(false)], &am(Mode::On, &s0))).kind,
             ActionKind::MergePr { .. }
         ));
+    }
+
+    #[test]
+    fn a_resume_after_axles_own_dequeue_re_arms_the_head() {
+        let mut s = pr(1, "feat/1", "main");
+        s.merge_queue = Some(MergeQueueView {
+            entry: None,
+            removed: Some(QueueRemoval {
+                id: "R1".into(),
+                at: AT,
+                reason: None,
+                head_sha: Some(head(1)),
+            }),
+        });
+        // A removal that was not Axle's: held.
+        fails(
+            gate_of(
+                &s,
+                &[],
+                Some(link(TaskStatus::Delivering)),
+                &am(Mode::On, &s),
+            ),
+            "removed from the merge queue",
+        );
+        // Axle's pause took it out at this head, then Resume: re-armed, under a fresh key.
+        let resumed = mark(
+            &s,
+            PAUSE_MARK_RULE,
+            json!({PAUSED: false, PAUSED_AT: "2026-12-13T10:00:00Z", DEQUEUED_HEAD: head(1)}),
+            AT,
+        );
+        let a = act(decide_with(
+            &s,
+            std::slice::from_ref(&resumed),
+            &am(Mode::On, &s),
+        ));
+        assert_eq!(
+            a.idempotency_key,
+            format!(
+                "auto_merge:github.com/acme/web#1@{}:resumed:2026-12-13T10:00:00Z",
+                head(1)
+            )
+        );
     }
 }

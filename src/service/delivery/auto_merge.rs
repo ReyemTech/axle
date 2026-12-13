@@ -36,6 +36,9 @@ pub const AUTO_MERGE_MARKER: &str = "<!-- axl:auto-merge -->";
 pub enum MergeEffect {
     /// Merged, enqueued or requested (what, in words).
     Done(String),
+    /// Not now, and not finished: tried again when the rule next decides it (a pause written
+    /// after the decision; Resume lets the same heads go through).
+    Deferred(String),
     /// Nothing sent: it is merged or queued already, or a head moved (the next pass decides
     /// again on the new head).
     Already(String),
@@ -340,7 +343,7 @@ impl DeliveryService {
                     for k in &keys {
                         let own: Vec<_> = marks.iter().filter(|m| m.key == *k).cloned().collect();
                         if pause_marked(&own) {
-                            return MergeEffect::Already(format!(
+                            return MergeEffect::Deferred(format!(
                                 "auto-merge was paused on PR #{} after the decision",
                                 k.number
                             ));
@@ -718,7 +721,25 @@ impl DeliveryService {
             PAUSE_MARK_HEAD, PAUSE_MARK_RULE, PAUSED,
         };
         let number = key.number;
-        let detail = serde_json::json!({ PAUSED: paused });
+        use crate::delivery::engine::decide::auto_merge::{DEQUEUED_HEAD, PAUSED_AT};
+        let at = self
+            .clock
+            .now()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        // A resume keeps the head its pause took out of the queue, so the rule re-arms it.
+        let earlier = self
+            .store
+            .engine_marks(key)
+            .await?
+            .into_iter()
+            .rfind(|m| m.rule == PAUSE_MARK_RULE)
+            .and_then(|m| m.detail.get(DEQUEUED_HEAD).cloned());
+        let detail = if paused {
+            serde_json::json!({ PAUSED: true, PAUSED_AT: at })
+        } else {
+            serde_json::json!({ PAUSED: false, PAUSED_AT: at, DEQUEUED_HEAD: earlier })
+        };
         let mark = EngineMarkWrite {
             key,
             head_sha: PAUSE_MARK_HEAD,
@@ -765,7 +786,25 @@ impl DeliveryService {
                 (_, None) => Err(format!("not a GitHub repository: {}", pr.repo)),
             };
             match dequeued {
-                Ok(()) => done.push_str(" and taken out of the merge queue"),
+                Ok(()) => {
+                    done.push_str(" and taken out of the merge queue");
+                    // Our own dequeue: Resume re-arms this head (the gate does not hold it
+                    // against the PR, and the merge gets a fresh key).
+                    let detail = serde_json::json!({
+                        PAUSED: true,
+                        PAUSED_AT: at,
+                        DEQUEUED_HEAD: pr.head_sha.clone(),
+                    });
+                    self.store
+                        .update_engine_mark(&EngineMarkWrite {
+                            key,
+                            head_sha: PAUSE_MARK_HEAD,
+                            rule: PAUSE_MARK_RULE,
+                            detail: &detail,
+                            now: self.clock.now(),
+                        })
+                        .await?;
+                }
                 Err(why) => done.push_str(&format!(
                     "; it could not be taken out of the merge queue ({}), so take it out on \
                      GitHub",

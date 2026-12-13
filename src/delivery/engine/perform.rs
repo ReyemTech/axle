@@ -210,6 +210,7 @@ impl ServicePerformer {
             {
                 MergeEffect::Done(what) => Performed::Sent(what),
                 MergeEffect::Already(why) => Performed::Skipped(why),
+                MergeEffect::Deferred(why) => Performed::Deferred(why),
                 MergeEffect::Failed {
                     class,
                     message,

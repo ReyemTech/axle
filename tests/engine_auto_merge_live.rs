@@ -1642,3 +1642,48 @@ store_matrix!(
         assert_eq!(events[1]["heads"], json!([b]));
     }
 );
+
+store_matrix!(
+    a_pause_written_after_the_decision_defers_the_merge,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::delivery::auto_merge::{AutoMergeRequest, MergeEffect};
+        let head = sha('a');
+        let f = fx(store, &lone(&head)).await;
+        f.live(9, &head, "clean");
+        let task = f.state.store.get_task(f.tasks[0]).await.unwrap().unwrap();
+        let pr = f.state.store.task_prs(&[task.id]).await.unwrap().remove(0);
+        let key = axle::store::PrKey {
+            forge: "github".into(),
+            host: "github.com".into(),
+            repo_path: "acme/web".into(),
+            number: 9,
+        };
+        // Paused between the decision and its send.
+        f.state
+            .delivery
+            .set_auto_merge_paused(f.state.merger.as_deref(), &task, &pr, &key, true)
+            .await
+            .unwrap();
+        let heads = vec![(9, head.clone())];
+        let req = AutoMergeRequest {
+            key: &key,
+            up_to: 9,
+            heads: &heads,
+            evidence: &[],
+            stack: false,
+            since: None,
+            origin: Some(task.id),
+        };
+        let client = f.state.merger.clone().unwrap();
+        let e = f
+            .state
+            .delivery
+            .engine_auto_merge(&client, &task, &pr, &req)
+            .await;
+        assert!(
+            matches!(e, MergeEffect::Deferred(ref why) if why.contains("paused")),
+            "{e:?}"
+        );
+        assert!(f.puts().is_empty(), "nothing sent while paused");
+    }
+);
