@@ -75,7 +75,8 @@ mark and follows the theme: a navy route on light, a white one on dark, with an 
 accent. On the navy top bar it is always white and orange. The login and error pages add
 "A Reyem Tech product" with the official Reyem Tech logo. These marks are HivePipe and Reyem
 Tech property, used with permission, and not covered by Axle's licence (see
-`static/brand/NOTICE.md`; a fork must replace them).
+`static/brand/NOTICE.md` and, for the README and Helm chart copies, `docs/assets/NOTICE.md`;
+a fork must replace them).
 
 The colours are HivePipe's: a Mist page with Navy text and a Navy top bar in the light theme,
 deep navy surfaces with Mist text in the dark one. Signal Orange appears only in the logo and

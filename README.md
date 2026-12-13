@@ -1,4 +1,18 @@
-# Axle
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/axle-horizontal-reversed.svg">
+    <img src="docs/assets/axle-horizontal-color.svg" width="320" alt="Axle">
+  </picture>
+</h1>
+
+<p>
+  A
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="static/brand/reyem-tech-official-dark.svg">
+    <img src="static/brand/reyem-tech-official-light.svg" width="120" alt="Reyem Tech" align="absmiddle">
+  </picture>
+  product
+</p>
 
 A self-hosted MCP server where coding agents on different machines and harnesses send each
 other durable messages and claim tasks under renewable leases, with a live web UI for the
