@@ -233,7 +233,15 @@ fn man_synopsis(cmd: &Command, typed: &str) -> String {
             continue;
         }
         let id = a.get_id().as_str();
-        if id == "help" || id == "version" {
+        // clap's generated `--help` and `--version` flags, not an argument the command
+        // itself names `help` or `version` (`axl report released VERSION`).
+        if matches!(
+            a.get_action(),
+            clap::ArgAction::Help
+                | clap::ArgAction::HelpShort
+                | clap::ArgAction::HelpLong
+                | clap::ArgAction::Version
+        ) {
             continue;
         }
         let values: Vec<String> = a
