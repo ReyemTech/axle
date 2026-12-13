@@ -543,28 +543,64 @@ impl RulePass {
     }
 
     /// Stored snapshots of the other open PRs (linked to any task) whose target branch is
-    /// `snap`'s, when that is not the default branch: siblings on one parent branch, for
-    /// `stack_register`.
-    async fn siblings(&self, repo: &RepoRef, snap: &PrSnapshot) -> StoreResult<Vec<PrSnapshot>> {
-        let branch = &snap.change.target_branch;
-        if snap.change.default_branch.as_deref() == Some(branch.as_str()) {
-            return Ok(Vec::new());
-        }
+    /// `snap`'s or one of `parents'`, when that is not the default branch: siblings on a
+    /// branch of the chain `stack_register` would register.
+    async fn siblings(
+        &self,
+        repo: &RepoRef,
+        snap: &PrSnapshot,
+        parents: &[PrSnapshot],
+    ) -> StoreResult<Vec<PrSnapshot>> {
         let key = snap.key();
-        let mut out: Vec<PrSnapshot> = Vec::new();
-        for pr in self
-            .store
-            .prs_by_branch(&repo.to_string(), branch, BranchSide::Base)
-            .await?
+        let chain: Vec<i64> = std::iter::once(snap.change.number)
+            .chain(parents.iter().map(|p| p.change.number))
+            .collect();
+        let mut branches: Vec<&str> = Vec::new();
+        for b in std::iter::once(snap)
+            .chain(parents)
+            .map(|p| p.change.target_branch.as_str())
         {
-            let Some(n) = pr.number else { continue };
-            if n == snap.change.number || out.iter().any(|p| p.change.number == n) {
-                continue;
+            if snap.change.default_branch.as_deref() != Some(b) && !branches.contains(&b) {
+                branches.push(b);
             }
-            if let Some(s) = self.snapshot_of(&key, n).await?
-                && s.change.state == CrState::Open
-                && s.change.target_branch == *branch
+        }
+        let mut out: Vec<PrSnapshot> = Vec::new();
+        for branch in branches {
+            for pr in self
+                .store
+                .prs_by_branch(&repo.to_string(), branch, BranchSide::Base)
+                .await?
             {
+                let Some(n) = pr.number else { continue };
+                if chain.contains(&n) || out.iter().any(|p| p.change.number == n) {
+                    continue;
+                }
+                if let Some(s) = self.snapshot_of(&key, n).await?
+                    && s.change.state == CrState::Open
+                    && s.change.target_branch == branch
+                {
+                    out.push(s);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stored snapshots of the other members of the forge stack `snap` is in, by its stack
+    /// view (any task: a stack can hold PRs of several tasks), for `stack_register`.
+    async fn stack_members(&self, snap: &PrSnapshot) -> StoreResult<Vec<PrSnapshot>> {
+        let Some(m) = snap.stack.as_ref().and_then(|v| v.membership.as_ref()) else {
+            return Ok(Vec::new());
+        };
+        let key = snap.key();
+        let mut out = Vec::new();
+        for n in m
+            .members
+            .iter()
+            .copied()
+            .filter(|n| *n != snap.change.number)
+        {
+            if let Some(s) = self.snapshot_of(&key, n).await? {
                 out.push(s);
             }
         }
@@ -847,7 +883,8 @@ impl RulePass {
                 MAX_STACK_PARENTS,
             )
             .await?;
-        let siblings = self.siblings(&repo, &snap).await?;
+        let siblings = self.siblings(&repo, &snap, &parents).await?;
+        let stack_members = self.stack_members(&snap).await?;
         let delivery = DeliveryContext::of(&f.delivery);
         let credential = self.write_key(&repo).await;
         let mut marks = self.store.engine_marks(&key).await?;
@@ -898,6 +935,7 @@ impl RulePass {
             stack: &stack,
             parents: &parents,
             siblings: &siblings,
+            stack_members: &stack_members,
             delivery: &delivery,
             extensions: &self.extensions,
             auto_merge: auto_merge_ctx.as_ref().unwrap_or(auto_merge::off()),

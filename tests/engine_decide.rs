@@ -1038,3 +1038,166 @@ store_matrix!(
         assert_eq!((r.prs, r.stale), (1, 0));
     }
 );
+
+// ---------------------------------------------------------------- stack_register's context
+
+/// Links PR `number` (`source` into `target`) to `task`, records its branches, and stores
+/// its engine snapshot with a read stack view: in `stack` (`(number, members)`) or in none.
+async fn stacked_pr(
+    store: &Arc<dyn Store>,
+    delivery: &DeliveryService,
+    task: TaskId,
+    number: i64,
+    source: &str,
+    target: &str,
+    stack: Option<(i64, &[i64])>,
+) {
+    // `linked_with` already linked PR #9 to its task.
+    if number != 9 {
+        delivery
+            .link_pr(
+                Caller::Human,
+                task,
+                &format!("https://github.com/acme/web/pull/{number}"),
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/web".into(),
+                number,
+                state: axle::domain::PrState::Open,
+                title: String::new(),
+                head_ref: source.into(),
+                head_sha: format!("{number:0>9}"),
+                base_ref: target.into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+            },
+            T0,
+        )
+        .await
+        .unwrap();
+    let mut s = snapshot("passing");
+    s.change.number = number;
+    s.change.source_branch = source.into();
+    s.change.target_branch = target.into();
+    s.change.head_sha = format!("{number:0>9}");
+    s.checks.items.clear();
+    s.stack = Some(axle::delivery::engine::model::StackView {
+        read_at: s.taken_at,
+        since: None,
+        membership: stack.map(
+            |(n, members)| axle::delivery::engine::model::StackMembership {
+                number: n,
+                position: members.iter().position(|m| *m == number).unwrap() + 1,
+                size: members.len(),
+                open: true,
+                members: members.to_vec(),
+            },
+        ),
+    });
+    store_snapshot(store, &s).await;
+}
+
+/// A second task in the same project (its PRs are another task's).
+async fn other_task(tasks: &TaskService, owner: &Resolved) -> TaskId {
+    tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: owner.project.as_ref().unwrap().id,
+                title: "other".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+/// `stack_register`'s engine actions on PR `number`.
+async fn register_rows(store: &Arc<dyn Store>, number: i64) -> Vec<axle::store::EngineAction> {
+    store
+        .list_engine_actions(&EngineActionFilter {
+            rule: Some("stack_register".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.key.number == number)
+        .collect()
+}
+
+// A→main, B→A, D→A (another task's PRs), C→B (PR #9): the pass hands the rule B's sibling D,
+// so C does not register [A, B, C].
+store_matrix!(pass_finds_siblings_throughout_the_chain, |store: Arc<
+    dyn Store,
+>| async move {
+    let clock = Arc::new(TestClock::new(T0));
+    let (task, owner, tasks, delivery) = linked_with(&store, &clock).await;
+    let other = other_task(&tasks, &owner).await;
+    stacked_pr(&store, &delivery, other, 1, "feat/a", "main", None).await;
+    stacked_pr(&store, &delivery, other, 2, "feat/b", "feat/a", None).await;
+    stacked_pr(&store, &delivery, other, 4, "feat/d", "feat/a", None).await;
+    stacked_pr(&store, &delivery, task, 9, "feat/c", "feat/b", None).await;
+    pass(&store, &clock).run().await;
+    let rows = register_rows(&store, 9).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].reason,
+        "siblings #2, #4 on feat/a: waiting for the order (phase 3)"
+    );
+});
+
+// The child (PR #9) moved onto main while its former parent (#5, another task's PR) stays
+// open below it in stack #40: the pass finds #5 from the stack's members and unstacks (here,
+// without a write credential, as the command note).
+store_matrix!(
+    pass_resolves_the_former_parent_across_tasks,
+    |store: Arc<dyn Store>| async move {
+        let clock = Arc::new(TestClock::new(T0));
+        let (task, owner, tasks, delivery) = linked_with(&store, &clock).await;
+        let other = other_task(&tasks, &owner).await;
+        stacked_pr(
+            &store,
+            &delivery,
+            other,
+            5,
+            "feat/b",
+            "main",
+            Some((40, &[5, 9])),
+        )
+        .await;
+        stacked_pr(
+            &store,
+            &delivery,
+            task,
+            9,
+            "feat/c",
+            "main",
+            Some((40, &[5, 9])),
+        )
+        .await;
+        pass(&store, &clock).run().await;
+        let rows = register_rows(&store, 9).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        // No write credential in the pass: the unstack is the `gh stack` command note.
+        assert_eq!(
+            rows[0].action_kind.as_deref(),
+            Some("note_stack_command"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[0]
+                .reason
+                .starts_with("PR #9 now targets `main`, not the branch of PR #5 below it"),
+            "{rows:?}"
+        );
+    }
+);

@@ -158,8 +158,10 @@ pub enum ActionKind {
         parent: i64,
         prs: Vec<i64>,
     },
-    /// Unstack forge stack `stack`, which no longer matches the PR's chain.
-    Unstack { stack: i64 },
+    /// Unstack forge stack `stack`, which no longer matches the PR's chain. `members` is
+    /// the stack as the decision read it (bottom to top); the write is sent only while the
+    /// stack still holds exactly those members.
+    Unstack { stack: i64, members: Vec<i64> },
     /// No stack write is sent (no write credential): the owner is told `command`.
     NoteStackCommand { command: String },
     /// An embedder's action, performed by the `ActionHandler` registered for `kind`.
@@ -333,7 +335,7 @@ impl ActionKind {
             Self::AddToStack { stack, parent, prs } => {
                 json!({ "stack": stack, "parent": parent, "prs": prs })
             }
-            Self::Unstack { stack } => json!({ "stack": stack }),
+            Self::Unstack { stack, members } => json!({ "stack": stack, "members": members }),
             Self::NoteStackCommand { command } => json!({ "command": command }),
             Self::Custom { payload, .. } => payload.clone(),
         }
@@ -509,9 +511,14 @@ pub struct RuleContext<'a> {
     /// Stored snapshots of same-repo PRs whose source branch is this PR's target, then
     /// theirs, nearest first (at most `MAX_STACK_PARENTS`).
     pub parents: &'a [PrSnapshot],
-    /// Stored snapshots of the other open same-repo PRs whose target branch is this PR's
-    /// (linked PRs of any task): siblings on one parent, which a linear stack cannot hold.
+    /// Stored snapshots of the other open same-repo PRs (linked PRs of any task) whose
+    /// target branch is this PR's or one of its parents' (not the default branch): siblings
+    /// on one branch of the chain, which a linear stack cannot hold.
     pub siblings: &'a [PrSnapshot],
+    /// Stored snapshots of the other members of the forge stack this PR is in (any task),
+    /// when its stack view shows one: what `stack_register` reads to find the PR below it
+    /// after its base changed.
+    pub stack_members: &'a [PrSnapshot],
     pub delivery: &'a DeliveryContext,
     /// Data an embedder hands its own rules (empty for the built-in ones).
     pub extensions: &'a Extensions,
@@ -727,6 +734,7 @@ pub(crate) mod tests {
             stack: &[],
             parents: &[],
             siblings: &[],
+            stack_members: &[],
             delivery: default_delivery(),
             extensions: no_extensions(),
             auto_merge: auto_merge::off(),

@@ -37,6 +37,37 @@ fn list(prs: &[i64]) -> String {
         .join(",")
 }
 
+/// What a key carries of the stack state a decision was based on: when the membership the
+/// PR's stack view shows was first read (`StackView::since`, ms). While the stack stays as
+/// it is, every pass keeps the key (one note, one send, its retry policy); once it changes
+/// (registered, then dissolved), the new state has a new key, so a chain can be registered,
+/// added or unstacked again.
+fn observed(s: &PrSnapshot) -> i64 {
+    s.stack
+        .as_ref()
+        .map_or(0, |v| (v.since().unix_timestamp_nanos() / 1_000_000) as i64)
+}
+
+/// The skip for siblings on `branch`: `member` and the other open PRs targeting it.
+fn siblings_on(ctx: &RuleContext, branch: &str, member: i64) -> Option<String> {
+    let mut on: Vec<i64> = ctx
+        .siblings
+        .iter()
+        .filter(|p| p.change.target_branch == branch && p.change.number != member)
+        .map(|p| p.change.number)
+        .collect();
+    if on.is_empty() {
+        return None;
+    }
+    on.push(member);
+    on.sort_unstable();
+    on.dedup();
+    Some(format!(
+        "siblings {} on {branch}: waiting for the order (phase 3)",
+        hashes(&on)
+    ))
+}
+
 fn hashes(prs: &[i64]) -> String {
     prs.iter()
         .map(|n| format!("#{n}"))
@@ -81,19 +112,8 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
         return no_open_parent(s, ctx);
     };
     // Siblings: other open PRs on the parent's branch.
-    if !ctx.siblings.is_empty() {
-        let mut on: Vec<i64> = ctx
-            .siblings
-            .iter()
-            .map(|p| p.change.number)
-            .chain([number])
-            .collect();
-        on.sort_unstable();
-        on.dedup();
-        return skip(format!(
-            "siblings {} on {target}: waiting for the order (phase 3)",
-            hashes(&on)
-        ));
+    if let Some(reason) = siblings_on(ctx, target, number) {
+        return skip(reason);
     }
     // The chain of open parents down to the default branch, bottom first.
     let Some(default) = s.change.default_branch.as_deref() else {
@@ -118,6 +138,20 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
             "the chain below parent PR #{} does not reach `{default}` through open linked PRs",
             parent.change.number
         ));
+    }
+    // A draft parent is not registered either.
+    if let Some(p) = chain.iter().find(|p| p.change.draft) {
+        return skip(format!("parent PR #{} is a draft", p.change.number));
+    }
+    // Siblings on any branch of the chain below: a linear stack cannot hold them either.
+    for c in &chain {
+        let b = c.change.target_branch.as_str();
+        if b == default {
+            continue;
+        }
+        if let Some(reason) = siblings_on(ctx, b, c.change.number) {
+            return skip(reason);
+        }
     }
     chain.reverse();
     if let Some(p) = chain.iter().find(|p| p.stack.is_none()) {
@@ -146,7 +180,11 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
              first",
             m.number
         );
-        let key = format!("stack_register:{label}:unstack:{}", m.number);
+        let key = format!(
+            "stack_register:{label}:unstack:{}:{}",
+            m.number,
+            observed(s)
+        );
         let mut branches: Vec<&str> = chain
             .iter()
             .map(|c| c.change.source_branch.as_str())
@@ -156,7 +194,10 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
             ctx,
             key,
             why,
-            ActionKind::Unstack { stack: m.number },
+            ActionKind::Unstack {
+                stack: m.number,
+                members: m.members.clone(),
+            },
             stack_command(default, &branches, Some(m.number)),
         );
     }
@@ -170,7 +211,11 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
     branches.push(s.change.source_branch.as_str());
     let command = stack_command(default, &branches, None);
     let Some(k) = chain.iter().rposition(|c| open_membership(c).is_some()) else {
-        let key = format!("stack_register:{label}:create:{}", list(&prs));
+        let key = format!(
+            "stack_register:{label}:create:{}:{}",
+            list(&prs),
+            observed(s)
+        );
         return act(
             ctx,
             key,
@@ -209,7 +254,12 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
         ));
     }
     let new: Vec<i64> = prs[k + 1..].to_vec();
-    let key = format!("stack_register:{label}:add:{}:{}", m.number, list(&new));
+    let key = format!(
+        "stack_register:{label}:add:{}:{}:{}",
+        m.number,
+        list(&new),
+        observed(chain[k])
+    );
     act(
         ctx,
         key,
@@ -229,12 +279,15 @@ pub fn rule(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
 
 /// The write itself with a write credential, else the command note under the same key.
 fn act(ctx: &RuleContext, key: String, why: String, kind: ActionKind, command: String) -> Decision {
-    let (kind, reason) = if ctx.can_write {
-        (kind, why)
+    // The note has a key of its own: a note sent without a credential never stands for the
+    // write, which a credential added later still sends.
+    let (kind, reason, key) = if ctx.can_write {
+        (kind, why, key)
     } else {
         (
             ActionKind::NoteStackCommand { command },
             format!("{why}; no write credential: tell the owner the gh stack commands"),
+            format!("{key}:note"),
         )
     };
     Decision::Act(Action {
@@ -255,18 +308,29 @@ fn no_open_parent(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
         && m.position > 1
     {
         let below = m.members[m.position - 2];
+        // The PR below, from the stack's own members (any task), then the task's PRs and
+        // the parents.
         let known = ctx
-            .stack
+            .stack_members
             .iter()
-            .filter(|x| x.repo.eq_ignore_ascii_case(&s.repo.path))
-            .filter_map(|x| x.snapshot.as_ref())
+            .chain(
+                ctx.stack
+                    .iter()
+                    .filter(|x| x.repo.eq_ignore_ascii_case(&s.repo.path))
+                    .filter_map(|x| x.snapshot.as_ref()),
+            )
             .chain(ctx.parents)
             .find(|p| p.change.number == below);
         if let Some(b) = known
             && b.change.state == CrState::Open
             && b.change.source_branch != target
         {
-            let key = format!("stack_register:{}:unstack:{}", pr_label(s), m.number);
+            let key = format!(
+                "stack_register:{}:unstack:{}:{}",
+                pr_label(s),
+                m.number,
+                observed(s)
+            );
             let why = format!(
                 "PR #{number} now targets `{target}`, not the branch of PR #{below} below it in \
                  stack #{}: unstack it",
@@ -277,7 +341,10 @@ fn no_open_parent(s: &PrSnapshot, ctx: &RuleContext) -> Decision {
                 ctx,
                 key,
                 why,
-                ActionKind::Unstack { stack: m.number },
+                ActionKind::Unstack {
+                    stack: m.number,
+                    members: m.members.clone(),
+                },
                 command,
             );
         }
@@ -332,6 +399,7 @@ pub(crate) mod tests {
         s.change.default_branch = Some("main".into());
         s.stack = Some(StackView {
             read_at: s.taken_at,
+            since: None,
             membership: stack.map(|(n, members)| StackMembership {
                 number: n,
                 position: members.iter().position(|m| *m == number).unwrap() + 1,
@@ -366,9 +434,10 @@ pub(crate) mod tests {
         ];
         let a = acted(rule(&pr(8, "feat/c", "feat/b", None), &on(&parents)));
         assert_eq!(a.kind, ActionKind::CreateStack { prs: vec![3, 5, 8] });
+        let at = observed(&pr(8, "feat/c", "feat/b", None));
         assert_eq!(
             a.idempotency_key,
-            "stack_register:github.com/acme/web#8:create:3,5,8"
+            format!("stack_register:github.com/acme/web#8:create:3,5,8:{at}")
         );
         assert!(a.kind.forge_write() && a.kind.needs_open_pr());
     }
@@ -388,9 +457,10 @@ pub(crate) mod tests {
                 prs: vec![8]
             }
         );
+        let at = observed(&parents[0]);
         assert_eq!(
             a.idempotency_key,
-            "stack_register:github.com/acme/web#8:add:40:8"
+            format!("stack_register:github.com/acme/web#8:add:40:8:{at}")
         );
         // A stack whose top is lower in the chain: the unstacked parents go on with the PR.
         let parents = [
@@ -432,10 +502,17 @@ pub(crate) mod tests {
             &pr(8, "feat/c", "feat/b", Some((41, &[2, 8]))),
             &on(&parents),
         ));
-        assert_eq!(a.kind, ActionKind::Unstack { stack: 41 });
+        assert_eq!(
+            a.kind,
+            ActionKind::Unstack {
+                stack: 41,
+                members: vec![2, 8]
+            }
+        );
+        let at = observed(&pr(8, "feat/c", "feat/b", Some((41, &[2, 8]))));
         assert_eq!(
             a.idempotency_key,
-            "stack_register:github.com/acme/web#8:unstack:41"
+            format!("stack_register:github.com/acme/web#8:unstack:41:{at}")
         );
         // Its base changed to main while the PR below it in the stack stays open.
         let below = pr(5, "feat/b", "main", Some((40, &[5, 8])));
@@ -451,7 +528,13 @@ pub(crate) mod tests {
             ..ctx(TaskStatus::Claimed)
         };
         let a = acted(rule(&pr(8, "feat/c", "main", Some((40, &[5, 8]))), &c));
-        assert_eq!(a.kind, ActionKind::Unstack { stack: 40 });
+        assert_eq!(
+            a.kind,
+            ActionKind::Unstack {
+                stack: 40,
+                members: vec![5, 8]
+            }
+        );
     }
 
     #[test]
@@ -537,10 +620,16 @@ pub(crate) mod tests {
                 command: "gh stack init --base main feat/b feat/c && gh stack submit".into()
             }
         );
-        assert_eq!(
-            a.idempotency_key,
-            "stack_register:github.com/acme/web#8:create:5,8"
+        assert!(
+            a.idempotency_key
+                .starts_with("stack_register:github.com/acme/web#8:create:5,8:")
+                && a.idempotency_key.ends_with(":note"),
+            "{}",
+            a.idempotency_key
         );
+        // With a credential added later, the write has another key than the note.
+        let write = acted(rule(&pr(8, "feat/c", "feat/b", None), &on(&parents)));
+        assert_eq!(format!("{}:note", write.idempotency_key), a.idempotency_key);
         assert!(a.reason.contains("no write credential"), "{}", a.reason);
         assert!(!a.kind.forge_write());
     }
@@ -626,6 +715,109 @@ pub(crate) mod tests {
                 prs: (1..=8).collect()
             }
         );
+    }
+
+    /// Later reads of an unchanged stack keep the key (one note, one send); a registered
+    /// chain that was later dissolved (the membership changed, a new `since`) gets a new one,
+    /// so it is created again.
+    #[test]
+    fn keys_follow_the_observed_stack_state() {
+        let parents = [pr(5, "feat/b", "main", None)];
+        let child = pr(8, "feat/c", "feat/b", None);
+        let first = acted(rule(&child, &on(&parents))).idempotency_key;
+        // The same state read again an hour later: the same key.
+        let reread = |s: &PrSnapshot| {
+            let mut s = s.clone();
+            let v = s.stack.as_mut().unwrap();
+            v.since = Some(v.read_at);
+            v.read_at += time::Duration::hours(1);
+            s
+        };
+        let changed = |s: &PrSnapshot| {
+            let mut s = s.clone();
+            let v = s.stack.as_mut().unwrap();
+            v.read_at += time::Duration::hours(2);
+            v.since = Some(v.read_at);
+            s
+        };
+        assert_eq!(
+            first,
+            acted(rule(&reread(&child), &on(&parents))).idempotency_key
+        );
+        // In no stack again after it was in one (a new `since`): a new key, created again.
+        let again = acted(rule(&changed(&child), &on(&parents)));
+        assert_eq!(again.kind, ActionKind::CreateStack { prs: vec![5, 8] });
+        assert_ne!(again.idempotency_key, first);
+        // The same for an unstack and an add: the stack state they read is in the key.
+        let moved = pr(8, "feat/c", "feat/b", Some((41, &[2, 8])));
+        let key = |c: &PrSnapshot, p: &[PrSnapshot]| acted(rule(c, &on(p))).idempotency_key;
+        assert_eq!(key(&moved, &parents), key(&reread(&moved), &parents));
+        assert_ne!(key(&moved, &parents), key(&changed(&moved), &parents));
+        let stacked = [pr(5, "feat/b", "main", Some((40, &[5])))];
+        let stacked_later = [changed(&stacked[0])];
+        assert_eq!(key(&child, &stacked), key(&child, &[reread(&stacked[0])]));
+        assert_ne!(key(&child, &stacked), key(&child, &stacked_later));
+    }
+
+    #[test]
+    fn a_draft_parent_is_not_registered() {
+        let mut draft = pr(5, "feat/b", "main", None);
+        draft.change.draft = true;
+        let parents = [draft];
+        assert_eq!(
+            rule(&pr(8, "feat/c", "feat/b", None), &on(&parents)).reason(),
+            "parent PR #5 is a draft"
+        );
+    }
+
+    /// A→main, B→A, D→A, C→B: deciding C sees B's sibling D, so it does not register
+    /// [A, B, C] either.
+    #[test]
+    fn siblings_anywhere_in_the_chain_wait_for_the_order() {
+        let parents = [
+            pr(2, "feat/b", "feat/a", None),
+            pr(1, "feat/a", "main", None),
+        ];
+        let siblings = [pr(4, "feat/d", "feat/a", None)];
+        let c = RuleContext {
+            parents: &parents,
+            siblings: &siblings,
+            ..ctx(TaskStatus::Claimed)
+        };
+        let d = rule(&pr(3, "feat/c", "feat/b", None), &c);
+        assert!(matches!(d, Decision::Skip { .. }), "{d:?}");
+        assert_eq!(
+            d.reason(),
+            "siblings #2, #4 on feat/a: waiting for the order (phase 3)"
+        );
+    }
+
+    /// A child whose open parent belongs to another task: its base changed to the default
+    /// branch, and the PR below it is found from the stack's members, not the task's PRs.
+    #[test]
+    fn a_former_parent_of_another_task_is_found_from_the_stack() {
+        let below = pr(5, "feat/b", "main", Some((40, &[5, 8])));
+        let members = [below];
+        let c = RuleContext {
+            stack_members: &members,
+            ..ctx(TaskStatus::Claimed)
+        };
+        let a = acted(rule(&pr(8, "feat/c", "main", Some((40, &[5, 8]))), &c));
+        assert_eq!(
+            a.kind,
+            ActionKind::Unstack {
+                stack: 40,
+                members: vec![5, 8]
+            }
+        );
+        // Without the stack's members the former parent is unknown: left alone.
+        assert!(matches!(
+            rule(
+                &pr(8, "feat/c", "main", Some((40, &[5, 8]))),
+                &ctx(TaskStatus::Claimed)
+            ),
+            Decision::Skip { .. }
+        ));
     }
 
     #[test]

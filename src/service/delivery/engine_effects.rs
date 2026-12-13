@@ -69,8 +69,46 @@ pub enum StackOp<'a> {
         parent: i64,
         prs: &'a [i64],
     },
-    /// Unstack `stack`, which the PR is in.
-    Unstack { stack: i64 },
+    /// Unstack `stack`, which the PR is in, while it holds exactly `members` (bottom to top),
+    /// the stack the decision read.
+    Unstack { stack: i64, members: &'a [i64] },
+}
+
+/// The branches of a PR as the forge shows them now (`GET /pulls/{n}`).
+#[derive(Debug, serde::Deserialize)]
+struct PullBranches {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    merged_at: Option<String>,
+    head: PullRef,
+    base: PullRef,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PullRef {
+    r#ref: String,
+    repo: Option<PullRepo>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PullRepo {
+    default_branch: String,
+}
+
+/// PR `number`'s branches, read fresh.
+async fn pull_branches(
+    client: &GithubClient,
+    repo: &RepoRef,
+    number: i64,
+) -> Result<PullBranches, GhError> {
+    match client
+        .get_fresh::<PullBranches>(repo, &format!("/pulls/{number}"))
+        .await?
+    {
+        crate::delivery::github::client::Fetched::Fresh { body, .. } => Ok(body),
+        crate::delivery::github::client::Fetched::NotModified => Err(GhError::Unexpected(304)),
+    }
 }
 
 /// The App permission a stack write needs, named in the note on a 403.
@@ -609,8 +647,10 @@ impl DeliveryService {
                 }
                 let parent = prs.len().checked_sub(2).map(|i| prs[i]).unwrap_or_default();
                 match open_stack(client.stack_for_pr(&repo, parent).await) {
+                    // A changed stack defers the send (the same key tries again), so a change
+                    // the observer never recorded cannot suppress the registration.
                     Ok(Some(s)) => {
-                        return Ok(Effect::Already(format!(
+                        return Ok(Effect::Moved(format!(
                             "parent PR #{parent} is in stack #{} now; the next pass decides again",
                             s.number
                         )));
@@ -625,19 +665,19 @@ impl DeliveryService {
             }
             StackOp::Add { stack, parent, prs } => {
                 if let Some(s) = &child {
-                    return Ok(Effect::Already(if s.number == stack {
-                        format!("PR #{number} is in stack #{stack} already")
+                    return Ok(if s.number == stack {
+                        Effect::Already(format!("PR #{number} is in stack #{stack} already"))
                     } else {
-                        format!(
+                        Effect::Moved(format!(
                             "PR #{number} is in stack #{} now; the next pass decides again",
                             s.number
-                        )
-                    }));
+                        ))
+                    });
                 }
                 match open_stack(client.stack_for_pr(&repo, parent).await) {
                     Ok(Some(s)) if s.number == stack && s.members().last() == Some(&parent) => {}
                     Ok(_) => {
-                        return Ok(Effect::Already(format!(
+                        return Ok(Effect::Moved(format!(
                             "stack #{stack} no longer has PR #{parent} on top; the next pass \
                              decides again"
                         )));
@@ -649,10 +689,63 @@ impl DeliveryService {
                     .await
                     .map(|_| format!("added PRs {} to stack #{stack}", hashes(prs)))
             }
-            StackOp::Unstack { stack } => {
-                if child.as_ref().is_none_or(|s| s.number != stack) {
+            StackOp::Unstack {
+                stack,
+                members: observed,
+            } => {
+                let Some(s) = child.as_ref().filter(|s| s.number == stack) else {
                     return Ok(Effect::Already(format!(
                         "PR #{number} is no longer in stack #{stack}"
+                    )));
+                };
+                // Only the stack the decision read: one changed since (a PR added, removed or
+                // moved) is left alone, and the next pass decides again.
+                let members = s.members();
+                if members.as_slice() != observed {
+                    return Ok(Effect::Moved(format!(
+                        "stack #{stack} changed since the decision; the next pass decides again"
+                    )));
+                }
+                let below = members
+                    .iter()
+                    .position(|n| *n == number)
+                    .and_then(|i| i.checked_sub(1))
+                    .map(|i| members[i]);
+                // And only while the PR's base still disagrees with that stack: a PR moved
+                // back onto the branch of the member below it (or, at the bottom, onto the
+                // default branch) since the decision is right where the stack has it.
+                let live = match pull_branches(client, &repo, number).await {
+                    Ok(p) => p,
+                    Err(e) => return Ok(Effect::Forge(e)),
+                };
+                // A PR merged or closed since is no longer this rule's to act on.
+                if live.state != "open" || live.merged_at.is_some() {
+                    return Ok(Effect::Already(format!(
+                        "PR #{number} is no longer open: stack #{stack} is left as it is"
+                    )));
+                }
+                let fits = match below {
+                    Some(b) => match pull_branches(client, &repo, b).await {
+                        // A member below that merged stays in its stack, as the rule leaves a
+                        // merged parent: no unstack.
+                        Ok(under) if under.state != "open" || under.merged_at.is_some() => {
+                            return Ok(Effect::Already(format!(
+                                "PR #{b} below PR #{number} is no longer open: stack #{stack} \
+                                 keeps it"
+                            )));
+                        }
+                        Ok(under) => live.base.r#ref == under.head.r#ref,
+                        Err(e) => return Ok(Effect::Forge(e)),
+                    },
+                    None => {
+                        live.base.repo.as_ref().map(|r| r.default_branch.as_str())
+                            == Some(live.base.r#ref.as_str())
+                    }
+                };
+                if fits {
+                    return Ok(Effect::Moved(format!(
+                        "PR #{number} is based where stack #{stack} has it again; the next pass \
+                         decides again"
                     )));
                 }
                 client

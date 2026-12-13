@@ -162,7 +162,28 @@ pub(crate) fn apply_stacks(snaps: &mut [PrSnapshot], list: &StackList, now: Offs
             s.stack = Some(StackView {
                 read_at: now,
                 membership,
+                since: Some(now),
             });
+        }
+    }
+}
+
+/// Carries the stored view's `since` onto each of `snaps` whose new stack view shows the
+/// same membership as the stored snapshot's: the membership has not changed since then.
+pub(crate) fn keep_stack_since(snaps: &mut [PrSnapshot], stored: &[StoredSnapshot]) {
+    for s in snaps.iter_mut() {
+        let Some(view) = s.stack.as_mut() else {
+            continue;
+        };
+        let old = stored
+            .iter()
+            .find(|r| r.key.number == s.change.number)
+            .and_then(|r| r.snapshot.get("stack"))
+            .and_then(|v| serde_json::from_value::<StackView>(v.clone()).ok());
+        if let Some(old) = old
+            && old.membership == view.membership
+        {
+            view.since = Some(old.since());
         }
     }
 }
@@ -455,6 +476,7 @@ impl Observer {
                 let stacks_at = self.clock.now();
                 if let Some(list) = &stacks {
                     apply_stacks(&mut snaps, list, stacks_at);
+                    keep_stack_since(&mut snaps, &stored);
                 }
                 carry_stack(&mut snaps, &stored);
                 self.extend(&mut snaps).await;
@@ -521,6 +543,7 @@ impl Observer {
                                 carry_landing(std::slice::from_mut(&mut s), &stored);
                                 if let Some(list) = &stacks {
                                     apply_stacks(std::slice::from_mut(&mut s), list, stacks_at);
+                                    keep_stack_since(std::slice::from_mut(&mut s), &stored);
                                 }
                                 carry_stack(std::slice::from_mut(&mut s), &stored);
                                 self.extend(std::slice::from_mut(&mut s)).await;

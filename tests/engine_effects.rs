@@ -1404,8 +1404,91 @@ mod stacks {
             &stacks::unstack(40),
             vec![StubResponse::status(204)],
         );
+        // A stack corrected since the decision (another PR below #9) is left alone.
         assert_eq!(
-            run(&p, &f, ActionKind::Unstack { stack: 40 }).await,
+            run(
+                &p,
+                &f,
+                ActionKind::Unstack {
+                    stack: 40,
+                    members: vec![7, 9]
+                }
+            )
+            .await,
+            Performed::Deferred(
+                "stack #40 changed since the decision; the next pass decides again".into()
+            )
+        );
+        // #9 based back on #5's branch since the decision: the stack fits again.
+        let pull = |head: &str, base: &str| {
+            json!({
+                "state": "open",
+                "merged_at": null,
+                "head": { "ref": head },
+                "base": { "ref": base, "repo": { "default_branch": "main" } }
+            })
+        };
+        stub.get(
+            "/repos/acme/web/pulls/9",
+            vec![
+                StubResponse::ok(pull("feat/c", "feat/b")),
+                StubResponse::ok(pull("feat/c", "main")),
+            ],
+        );
+        stub.get(
+            "/repos/acme/web/pulls/5",
+            vec![StubResponse::ok(pull("feat/b", "main"))],
+        );
+        let unstack = ActionKind::Unstack {
+            stack: 40,
+            members: vec![5, 9],
+        };
+        assert_eq!(
+            run(&p, &f, unstack.clone()).await,
+            Performed::Deferred(
+                "PR #9 is based where stack #40 has it again; the next pass decides again".into()
+            )
+        );
+        assert_eq!(posts(&stub).len(), 1, "nothing unstacked");
+        // #9 itself closed in the meantime: nothing unstacked.
+        stub.get(
+            "/repos/acme/web/pulls/9",
+            vec![
+                StubResponse::ok(json!({
+                    "state": "closed",
+                    "merged_at": null,
+                    "head": { "ref": "feat/c" },
+                    "base": { "ref": "main", "repo": { "default_branch": "main" } }
+                })),
+                StubResponse::ok(pull("feat/c", "main")),
+            ],
+        );
+        assert_eq!(
+            run(&p, &f, unstack.clone()).await,
+            Performed::Skipped("PR #9 is no longer open: stack #40 is left as it is".into())
+        );
+        assert_eq!(posts(&stub).len(), 1, "nothing unstacked");
+        // #5 below it merged in the meantime: the stack keeps it, nothing unstacked.
+        stub.get(
+            "/repos/acme/web/pulls/5",
+            vec![
+                StubResponse::ok(json!({
+                    "state": "closed",
+                    "merged_at": "2026-12-09T10:00:00Z",
+                    "head": { "ref": "feat/b" },
+                    "base": { "ref": "main", "repo": { "default_branch": "main" } }
+                })),
+                StubResponse::ok(pull("feat/b", "main")),
+            ],
+        );
+        assert_eq!(
+            run(&p, &f, unstack.clone()).await,
+            Performed::Skipped("PR #5 below PR #9 is no longer open: stack #40 keeps it".into())
+        );
+        assert_eq!(posts(&stub).len(), 1, "nothing unstacked");
+        // Still on main while #5 stays open below it: unstacked.
+        assert_eq!(
+            run(&p, &f, unstack).await,
             Performed::Sent("unstacked stack #40".into())
         );
         // Then add #9 on top of #5's stack #41.
@@ -1443,7 +1526,8 @@ mod stacks {
             serde_json::from_str::<serde_json::Value>(&sent[2].1).unwrap(),
             json!({ "pull_requests": [9] })
         );
-        // A stack whose top moved since the decision: nothing is sent.
+        // A stack whose top moved since the decision: nothing is sent, and the send is
+        // deferred (the same key tries again), not recorded as done.
         stub.get(
             &stacks::for_pr(5),
             vec![StubResponse::ok(json!([stack(
@@ -1452,7 +1536,7 @@ mod stacks {
                 &[(3, false), (5, false), (7, false)]
             )]))],
         );
-        assert!(matches!(run(&p, &f, add).await, Performed::Skipped(_)));
+        assert!(matches!(run(&p, &f, add).await, Performed::Deferred(_)));
         assert_eq!(posts(&stub).len(), 3);
     });
 

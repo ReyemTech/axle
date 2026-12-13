@@ -13,7 +13,8 @@ use uuid::Uuid;
 use super::decide::DequeueNote;
 use super::decide::{
     Action, AutoComplete, AutoMerge, CiNote, ConflictNote, Decision, DeployStage, FindingsNote,
-    ReleaseStage, ReviewRound, RuleContext, StackRegister, StackRetarget, StageMerged, builtin_kind,
+    ReleaseStage, ReviewRound, RuleContext, StackRegister, StackRetarget, StageMerged,
+    builtin_kind,
 };
 use super::model::PrSnapshot;
 use crate::store::{EngineMark, PrKey};

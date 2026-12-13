@@ -1134,8 +1134,10 @@ The engine reads which stack each PR is in once per pass and acts only on what i
 - **The PR is in a stack right above its parent:** nothing to do.
 - **The PR is in a stack, but not right above its parent** (it was retargeted, or sits in
   another stack): it unstacks that stack first; a later pass adds or creates.
-- **Two or more open PRs on the same parent branch** (siblings) cannot share a linear stack:
-  the PR is skipped until their order is decided.
+- **Two or more open PRs on the same branch anywhere in the chain** (siblings) cannot share a
+  linear stack: the PR is skipped until their order is decided.
+- **A draft PR in the chain** is not registered: the PR is skipped until its parents are
+  ready for review.
 
 Right before each write it reads the stacks again and sends nothing if GitHub already shows
 the change. The writes use the write credential, which needs **Pull requests: write**; if

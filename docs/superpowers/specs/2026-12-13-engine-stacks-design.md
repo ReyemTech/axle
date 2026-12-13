@@ -111,9 +111,17 @@ read within one reconcile interval.
 | F | a sibling (two open PRs on one head) | phase 3; until then, skip with the reason |
 | G | the chain is 1 PR | nothing (GitHub needs two) |
 
-Idempotency keys: `stack_register:{repo}#{bottom}:create:{members}`,
-`…:add:{S}:{members}`, `…:unstack:{S}:{members}`, so a changed chain is a new action and a
-replay of a lost send finds the forge already matching (case C, `satisfied_replaying`).
+Idempotency keys: `stack_register:{repo}#{pr}:create:{members}:{since}`,
+`…:add:{S}:{members}:{since}`, `…:unstack:{S}:{since}`, where `{since}` (ms) is when the
+membership the decision read was first observed (`StackView::since`, kept by the observer
+while later reads show the same membership; the PR's view, for an add the stack's top
+parent's). An unchanged stack keeps its key, so a note is posted once and a refused write is
+not retried past its policy; a changed chain is a new action; a replay of a lost send finds
+the forge already matching (case C, `satisfied_replaying`); and a stack dissolved later (a new
+membership, a new `since`) can be registered again. An unstack is sent only while the fresh
+read shows the stack exactly as the decision read it, the PR is still open, the member below
+it has not merged, and the PR's base still disagrees with the stack; a changed stack defers
+the send (the same key tries again) instead of finishing it.
 Errors: `stacks_unavailable` turns the rule off for the repository until the next restart (one
 log line); `stack_invalid` is recorded and not retried for the same key; `forbidden` names
 the credential on the engine page like the retarget's permission errors.

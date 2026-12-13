@@ -354,12 +354,15 @@ impl ServicePerformer {
                 };
                 d.engine_stack(client, task, pr, op).await?
             }
-            ActionKind::Unstack { stack } => {
+            ActionKind::Unstack { stack, members } => {
                 let Some(client) = &self.write else {
                     return Ok(None);
                 };
-                d.engine_stack(client, task, pr, StackOp::Unstack { stack: *stack })
-                    .await?
+                let op = StackOp::Unstack {
+                    stack: *stack,
+                    members,
+                };
+                d.engine_stack(client, task, pr, op).await?
             }
             ActionKind::NoteStackCommand { command } => {
                 d.engine_stack_command(task, pr, command, since).await?
