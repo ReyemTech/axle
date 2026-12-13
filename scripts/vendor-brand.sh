@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Copy the Axle brand assets from a checkout of the HivePipe branding repo into static/brand/,
-# or check the vendored files against their pinned SHA-256 offline.
+# Copy the Axle brand assets from a checkout of the HivePipe branding repo into static/brand/
+# (served by the web UI) and docs/assets/ (README, docs and the Helm chart icon), or check the
+# vendored files against their pinned SHA-256 offline.
 #
 #   scripts/vendor-brand.sh [path/to/branding]   # or set BRAND_REPO
 #   scripts/vendor-brand.sh --check
 #
 # The marks are HivePipe / Reyem Tech property, used with permission and not covered by this
-# repo's licence (static/brand/NOTICE.md). Copy them byte for byte: never edit, redraw or
-# re-export them here.
+# repo's licence (static/brand/NOTICE.md, docs/assets/NOTICE.md). Copy them byte for byte:
+# never edit, redraw or re-export them here. The one generated file, the Helm chart icon, is
+# the vendored Axle icon PNG flattened onto a white square (needs python3 with Pillow).
 set -euo pipefail
 
 usage() {
@@ -30,12 +32,10 @@ if [[ $check == false ]]; then
 fi
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-dest=static/brand
-manifest=$dest/vendor.json
 
 # `vendored name` and its path in the branding repo. Axle reuses the HivePipe symbol's
 # platform icons for now (BRAND-GUIDE.md "Axle symbol derivatives").
-files=(
+brand_files=(
   "axle-icon-color.svg derivatives/axle/axle-icon-color.svg"
   "axle-icon-reversed.svg derivatives/axle/axle-icon-reversed.svg"
   "favicon.svg assets/app-icons/favicons/favicon.svg"
@@ -48,15 +48,28 @@ files=(
   "reyem-tech-official-light.svg assets/source/reference/reyem-tech-official-light.svg"
   "reyem-tech-official-dark.svg assets/source/reference/reyem-tech-official-dark.svg"
 )
+docs_files=(
+  "axle-horizontal-color.svg derivatives/axle/axle-horizontal-color.svg"
+  "axle-horizontal-reversed.svg derivatives/axle/axle-horizontal-reversed.svg"
+  "axle-horizontal-color-1024.png derivatives/axle/1024/axle-horizontal-color-1024.png"
+  "axle-horizontal-reversed-1024.png derivatives/axle/1024/axle-horizontal-reversed-1024.png"
+  "axle-icon-color-512.png derivatives/axle/512/axle-icon-color-512.png"
+)
+# Artifact Hub shows the chart icon on light and dark pages, so it needs an opaque background:
+# `generated name` and the vendored docs/assets file it is flattened from.
+docs_generated=(
+  "axle-icon-opaque-512.png axle-icon-color-512.png"
+)
 
 sha256() {
   shasum -a 256 < "$1" | cut -d ' ' -f 1
 }
 
-if [[ $check == true ]]; then
-  status=0
-  for entry in "${files[@]}"; do
-    name=${entry%% *}
+# check_set DEST NAME...
+check_set() {
+  local dest=$1 manifest=$1/vendor.json status=0 name expected actual
+  shift
+  for name in "$@"; do
     expected=$(jq -er --arg name "$name" '.files[$name].sha256 | strings' "$manifest")
     actual=$(sha256 "$dest/$name")
     if [[ $actual != "$expected" ]]; then
@@ -64,6 +77,20 @@ if [[ $check == true ]]; then
       status=1
     fi
   done
+  return "$status"
+}
+
+names() {
+  local entry
+  for entry in "$@"; do printf '%s\n' "${entry%% *}"; done
+}
+
+if [[ $check == true ]]; then
+  status=0
+  mapfile -t brand_names < <(names "${brand_files[@]}")
+  mapfile -t docs_names < <(names "${docs_files[@]}" "${docs_generated[@]}")
+  check_set static/brand "${brand_names[@]}" || status=1
+  check_set docs/assets "${docs_names[@]}" || status=1
   exit "$status"
 fi
 
@@ -73,31 +100,72 @@ if [[ -n $(git -C "$repo" status --porcelain) ]]; then
   exit 1
 fi
 
-# Stage every copy before replacing files in the working tree.
-mkdir -p "$dest"
-stage=$(mktemp -d "$dest/.vendor.XXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
-json=$(jq -n --arg commit "$commit" \
-  '{source: "https://github.com/HivePipe/branding", commit: $commit, files: {}}')
-for entry in "${files[@]}"; do
+stages=()
+trap 'rm -rf -- "${stages[@]}"' EXIT
+
+# stage_set DEST ENTRY... — copy every file of a set into a staging directory next to DEST and
+# write its manifest there; prints the staging directory.
+stage_set() {
+  local dest=$1 stage json entry name from
+  shift
+  mkdir -p "$dest"
+  stage=$(mktemp -d "$dest/.vendor.XXXXXX")
+  json=$(jq -n --arg commit "$commit" \
+    '{source: "https://github.com/HivePipe/branding", commit: $commit, files: {}}')
+  for entry in "$@"; do
+    name=${entry%% *}
+    from=${entry#* }
+    if [[ ! -s $repo/$from ]]; then
+      printf '%s: missing or empty in %s\n' "$from" "$repo" >&2
+      return 1
+    fi
+    cp -- "$repo/$from" "$stage/$name"
+    json=$(jq --arg name "$name" --arg from "$from" --arg sha256 "$(sha256 "$stage/$name")" \
+      '.files[$name] = {from: $from, sha256: $sha256}' <<< "$json")
+  done
+  printf '%s\n' "$json" > "$stage/vendor.json"
+  printf '%s\n' "$stage"
+}
+
+brand_stage=$(stage_set static/brand "${brand_files[@]}")
+stages+=("$brand_stage")
+docs_stage=$(stage_set docs/assets "${docs_files[@]}")
+stages+=("$docs_stage")
+
+for entry in "${docs_generated[@]}"; do
   name=${entry%% *}
   from=${entry#* }
-  if [[ ! -s $repo/$from ]]; then
-    printf '%s: missing or empty in %s\n' "$from" "$repo" >&2
-    exit 1
-  fi
-  cp -- "$repo/$from" "$stage/$name"
-  json=$(jq --arg name "$name" --arg from "$from" --arg sha256 "$(sha256 "$stage/$name")" \
-    '.files[$name] = {from: $from, sha256: $sha256}' <<< "$json")
+  python3 -I - "$docs_stage/$from" "$docs_stage/$name" <<'PY'
+import sys
+from PIL import Image
+src = Image.open(sys.argv[1]).convert("RGBA")
+square = Image.new("RGBA", src.size, (255, 255, 255, 255))
+square.alpha_composite(src)
+square.convert("RGB").save(sys.argv[2], optimize=True)
+PY
+  json=$(jq --arg name "$name" --arg from "$(jq -r --arg f "$from" '.files[$f].from' "$docs_stage/vendor.json")" \
+    --arg sha256 "$(sha256 "$docs_stage/$name")" \
+    '.files[$name] = {from: $from, generated: "flattened onto #FFFFFF", sha256: $sha256}' \
+    "$docs_stage/vendor.json")
+  printf '%s\n' "$json" > "$docs_stage/vendor.json"
 done
-cp -- "$repo/ASSET-LICENSE.md" "$stage/ASSET-LICENSE.md"
-printf '%s\n' "$json" > "$stage/vendor.json"
 
-for entry in "${files[@]}"; do
-  name=${entry%% *}
-  mv -- "$stage/$name" "$dest/$name"
-done
-mv -- "$stage/vendor.json" "$manifest"
-printf 'Vendored %d files from %s@%s. Update the commit and ASSET-LICENSE text in %s/NOTICE.md if they changed:\n' \
-  "${#files[@]}" "$repo" "$commit" "$dest"
-cat -- "$stage/ASSET-LICENSE.md"
+cp -- "$repo/ASSET-LICENSE.md" "$brand_stage/ASSET-LICENSE.md"
+
+# move_set STAGE DEST NAME... — replace the working tree files only after every set staged.
+move_set() {
+  local stage=$1 dest=$2 name
+  shift 2
+  for name in "$@"; do
+    mv -- "$stage/$name" "$dest/$name"
+  done
+  mv -- "$stage/vendor.json" "$dest/vendor.json"
+}
+mapfile -t brand_names < <(names "${brand_files[@]}")
+mapfile -t docs_names < <(names "${docs_files[@]}" "${docs_generated[@]}")
+move_set "$brand_stage" static/brand "${brand_names[@]}"
+move_set "$docs_stage" docs/assets "${docs_names[@]}"
+
+printf 'Vendored %d files from %s@%s. Update the commit and ASSET-LICENSE text in static/brand/NOTICE.md and docs/assets/NOTICE.md if they changed:\n' \
+  "$((${#brand_names[@]} + ${#docs_names[@]}))" "$repo" "$commit"
+cat -- "$brand_stage/ASSET-LICENSE.md"
