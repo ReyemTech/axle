@@ -669,11 +669,39 @@ impl RulePass {
             orphans: Vec::new(),
             escalate_after: time::Duration::hours(settings.escalate_after_hours()),
         };
-        if !settings.register_stacks() || snap.change.state != CrState::Open {
+        if !settings.register_stacks() {
             return Ok(out);
         }
         let key = snap.key();
         let number = snap.change.number;
+        // Rounds the live chain no longer reaches, found through this PR's own marks: as the
+        // parent (the ordering mark), or as a sibling (the pointer the ask left). Read on
+        // every pass, the PR's open or not: once the parent merges or closes, GitHub retargets
+        // the siblings, and nothing else leads back to the round.
+        for m in self.store.engine_marks(&key).await? {
+            if m.head_sha != stack_order::MARK_HEAD && m.head_sha != stack_order::MEMBER_HEAD {
+                continue;
+            }
+            let Some((_, p, prs)) = stack_order::parse_mark_rule(&m.rule) else {
+                continue;
+            };
+            let mine = if m.head_sha == stack_order::MARK_HEAD {
+                p == number
+            } else {
+                prs.contains(&number)
+            };
+            if !mine {
+                continue;
+            }
+            if let Some(o) = self.order_orphan(&key, p, prs).await?
+                && !out.orphans.iter().any(|x| x.task == o.task)
+            {
+                out.orphans.push(o);
+            }
+        }
+        if snap.change.state != CrState::Open {
+            return Ok(out);
+        }
         // (parent snapshot, sorted numbers)
         let mut wanted: Vec<(PrSnapshot, Vec<i64>)> = Vec::new();
         for parent in parents.iter().take(2) {
@@ -838,22 +866,7 @@ impl RulePass {
                             let id = crate::domain::TaskId::from(task);
                             let row = self.store.get_task(id).await?;
                             let status = row.as_ref().map(|t| t.status);
-                            let title = row.map(|t| t.title);
-                            // The task's opening message is the facts body the engine wrote
-                            // (its recommendation names a PR "at the bottom"): never an answer.
-                            let thread = self
-                                .store
-                                .task_thread(id)
-                                .await?
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, m)| ThreadPost {
-                                    engine: m.kind == MessageKind::System
-                                        || (i == 0 && title.is_some() && m.subject == title),
-                                    body: m.body,
-                                    at: m.created_at,
-                                })
-                                .collect();
+                            let thread = self.order_thread(row.as_ref(), id).await?;
                             Some(OrderAsk {
                                 task,
                                 status,
@@ -877,6 +890,7 @@ impl RulePass {
                     }
                 }
             };
+            let rebased = self.rebased(&key, snap, &members, ask.as_ref()).await?;
             out.sets.push(SiblingSet {
                 parent,
                 parent_task: parent_task.map(|t| t.id.as_uuid()),
@@ -884,55 +898,203 @@ impl RulePass {
                 coordinator,
                 ask,
                 previous,
+                rebased,
             });
         }
-        // This PR as a parent: its open ordering tasks whose siblings all merged or closed.
-        for m in self.store.engine_marks(&key).await? {
-            if m.head_sha != stack_order::MARK_HEAD
-                || m.detail[stack_order::MARK_CLOSED].as_bool() == Some(true)
-            {
-                continue;
-            }
-            let Some((_, p, prs)) = stack_order::parse_mark_rule(&m.rule) else {
-                continue;
-            };
-            if p != number {
-                continue;
-            }
-            let Some(task) = m.detail[stack_order::MARK_TASK]
-                .as_str()
-                .and_then(|t| Uuid::parse_str(t).ok())
-            else {
-                continue;
-            };
-            let mut gone = true;
-            for n in &prs {
-                match self.snapshot_of(&key, *n).await? {
-                    Some(x) if x.change.state != CrState::Open => {}
-                    _ => {
-                        gone = false;
-                        break;
-                    }
-                }
-            }
-            if !gone {
-                continue;
-            }
-            let open = self
-                .store
-                .get_task(crate::domain::TaskId::from(task))
-                .await?
-                .is_some_and(|t| {
-                    !matches!(
-                        t.status,
-                        crate::domain::TaskStatus::Done | crate::domain::TaskStatus::Cancelled
-                    )
-                });
-            if open {
-                out.orphans.push(stack_order::Orphan { task, prs });
-            }
-        }
         Ok(out)
+    }
+
+    /// The ordering task's thread, oldest first. The task's opening message is the facts body
+    /// the engine wrote (its recommendation names a PR "at the bottom"): never an answer.
+    async fn order_thread(
+        &self,
+        row: Option<&crate::domain::Task>,
+        id: crate::domain::TaskId,
+    ) -> StoreResult<Vec<ThreadPost>> {
+        let title = row.map(|t| t.title.clone());
+        Ok(self
+            .store
+            .task_thread(id)
+            .await?
+            .into_iter()
+            .enumerate()
+            .map(|(i, m)| ThreadPost {
+                engine: m.kind == MessageKind::System
+                    || (i == 0 && title.is_some() && m.subject == title),
+                body: m.body,
+                at: m.created_at,
+            })
+            .collect())
+    }
+
+    /// The open round of sibling set `prs` on parent PR `parent` (in `key`'s repository), when
+    /// the live chain no longer reaches it: the parent PR merged or closed, or every sibling
+    /// did. `None` while the set stands, without a mark, once the engine closed it, or once
+    /// its task is finished.
+    async fn order_orphan(
+        &self,
+        key: &PrKey,
+        parent: i64,
+        prs: Vec<i64>,
+    ) -> StoreResult<Option<stack_order::Orphan>> {
+        let pkey = PrKey {
+            number: parent,
+            ..key.clone()
+        };
+        let rule = stack_order::mark_rule(&key.repo_path, parent, &prs);
+        let Some(m) = self
+            .store
+            .engine_marks(&pkey)
+            .await?
+            .into_iter()
+            .find(|m| m.rule == rule && m.head_sha == stack_order::MARK_HEAD)
+        else {
+            return Ok(None);
+        };
+        if m.detail[stack_order::MARK_CLOSED].as_bool() == Some(true) {
+            return Ok(None);
+        }
+        let Some(task) = m.detail[stack_order::MARK_TASK]
+            .as_str()
+            .and_then(|t| Uuid::parse_str(t).ok())
+        else {
+            return Ok(None);
+        };
+        let id = crate::domain::TaskId::from(task);
+        let row = self.store.get_task(id).await?;
+        if !row.as_ref().is_some_and(|t| {
+            !matches!(
+                t.status,
+                crate::domain::TaskStatus::Done | crate::domain::TaskStatus::Cancelled
+            )
+        }) {
+            return Ok(None);
+        }
+        let mut members = Vec::new();
+        for n in &prs {
+            members.push((*n, self.snapshot_of(key, *n).await?));
+        }
+        let why = match self.snapshot_of(key, parent).await? {
+            Some(p) if p.change.state != CrState::Open => {
+                format!("parent PR #{parent} is {}", p.change.state.as_str())
+            }
+            _ if members
+                .iter()
+                .all(|(_, s)| s.as_ref().is_some_and(|s| s.change.state != CrState::Open)) =>
+            {
+                format!(
+                    "siblings {} all merged or closed",
+                    prs.iter()
+                        .map(|n| format!("#{n}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+            _ => return Ok(None),
+        };
+        // Carried out: the thread names the lower PR and every other sibling targets its
+        // branch (GitHub leaves those; it retargets only PRs on the parent's branch).
+        let thread = self.order_thread(row.as_ref(), id).await?;
+        let set: Vec<SetMember> = members
+            .iter()
+            .map(|(n, s)| SetMember {
+                number: *n,
+                snapshot: s.clone(),
+                task: None,
+                owner: None,
+            })
+            .collect();
+        let lower = stack_order::effective_lower(&thread, &set).and_then(|l| {
+            members
+                .iter()
+                .find(|(n, _)| *n == l)
+                .and_then(|(_, s)| s.clone())
+        });
+        let done = lower.is_some_and(|low| {
+            members
+                .iter()
+                .filter(|(n, _)| *n != low.change.number)
+                .all(|(_, s)| {
+                    s.as_ref()
+                        .is_some_and(|s| s.change.target_branch == low.change.source_branch)
+                })
+        });
+        Ok(Some(stack_order::Orphan {
+            task,
+            parent,
+            prs,
+            done,
+            why,
+        }))
+    }
+
+    /// Whether `snap`, an upper PR of an answered round, is shown to contain the chosen lower
+    /// PR's current head by an ancestry read: only when its stored commits were cut (a full
+    /// list answers by itself, `stack_order::pushed`) and it does not target the lower yet.
+    /// A definite answer is cached as a mark on the upper's head (rule
+    /// `stack_order_contains:{lower head}`), so each pair of heads is read once.
+    async fn rebased(
+        &self,
+        key: &PrKey,
+        snap: &PrSnapshot,
+        members: &[SetMember],
+        ask: Option<&OrderAsk>,
+    ) -> StoreResult<bool> {
+        let Some(ask) = ask.filter(|a| {
+            a.status.is_some_and(|s| {
+                !matches!(
+                    s,
+                    crate::domain::TaskStatus::Done | crate::domain::TaskStatus::Cancelled
+                )
+            })
+        }) else {
+            return Ok(false);
+        };
+        let Some(lower) = stack_order::effective_lower(&ask.thread, members) else {
+            return Ok(false);
+        };
+        let Some(low) = members
+            .iter()
+            .find(|m| m.number == lower)
+            .and_then(|m| m.snapshot.as_ref())
+        else {
+            return Ok(false);
+        };
+        if lower == snap.change.number
+            || snap.change.commits_complete
+            || snap.change.target_branch == low.change.source_branch
+            || low.change.head_sha.is_empty()
+            || stack_order::pushed(snap, low)
+        {
+            return Ok(false);
+        }
+        let rule = format!("{}{}", stack_order::CONTAINS_PREFIX, low.change.head_sha);
+        let head = snap.change.head_sha.as_str();
+        if let Some(m) = self
+            .store
+            .engine_marks(key)
+            .await?
+            .into_iter()
+            .find(|m| m.rule == rule && m.head_sha == head)
+        {
+            return Ok(m.detail["contains"].as_bool() == Some(true));
+        }
+        let (Some(ancestry), Some(repo)) = (&self.ancestry, RepoRef::parse(&snap.repo.path)) else {
+            return Ok(false);
+        };
+        let Some(contains) = ancestry.contains(&repo, &low.change.head_sha, head).await else {
+            return Ok(false);
+        };
+        self.store
+            .put_engine_mark(&crate::store::EngineMarkWrite {
+                key,
+                head_sha: head,
+                rule: &rule,
+                detail: &json!({ "contains": contains }),
+                now: self.clock.now(),
+            })
+            .await?;
+        Ok(contains)
     }
 
     /// The system notes in `task`'s thread, as the comparator and the backfill read them.

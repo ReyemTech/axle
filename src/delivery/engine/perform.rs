@@ -17,7 +17,7 @@ use super::restack::{merged_chain, restack_guidance};
 use crate::delivery::github::client::{GhError, GithubClient};
 use crate::domain::{Task, TaskPr};
 use crate::service::delivery::engine_effects::{Effect, Feedback, MainFixed, StackOp};
-use crate::service::delivery::stack_order::{OrderAsk, OrderClose, OrderRebase};
+use crate::service::delivery::stack_order::{OrderAsk, OrderClose, OrderLocked, OrderRebase};
 use crate::service::delivery::{DeliveryError, DeliveryService};
 use crate::service::tasks::TaskService;
 use crate::store::PrKey;
@@ -440,6 +440,26 @@ impl ServicePerformer {
             ActionKind::NoteStackOrderRetarget { lower, base } => {
                 d.engine_stack_order_retarget(None, task, pr, *lower, base)
                     .await?
+            }
+            ActionKind::NoteStackOrderLocked {
+                order_task,
+                chosen,
+                lower,
+                lower_branch,
+                parent_branch,
+                moved,
+                coordinator,
+            } => {
+                let l = OrderLocked {
+                    order_task: *order_task,
+                    chosen: *chosen,
+                    lower: *lower,
+                    lower_branch,
+                    parent_branch,
+                    moved,
+                    coordinator: *coordinator,
+                };
+                d.engine_stack_order_locked(l, since).await?
             }
             ActionKind::EscalateStackOrder {
                 order_task,

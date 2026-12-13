@@ -49,6 +49,18 @@ pub struct OrderRebase<'a> {
     pub agent: Option<Uuid>,
 }
 
+/// A changed bottom refused while the earlier order is partly carried out.
+#[derive(Debug, Clone, Copy)]
+pub struct OrderLocked<'a> {
+    pub order_task: Uuid,
+    pub chosen: i64,
+    pub lower: i64,
+    pub lower_branch: &'a str,
+    pub parent_branch: &'a str,
+    pub moved: &'a [i64],
+    pub coordinator: Option<Uuid>,
+}
+
 fn plain(s: &str) -> String {
     defuse(&s.replace('`', ""))
 }
@@ -269,6 +281,25 @@ impl DeliveryService {
             detail: &detail,
             now: self.clock.now(),
         };
+        // A pointer on each sibling first: once the parent merges or closes, GitHub retargets
+        // the siblings and their chain no longer reaches the parent's mark, but their passes
+        // still find the round through this (written once; a later round reuses it).
+        let pointer = serde_json::json!({ "parent": ask.parent });
+        for n in ask.prs {
+            let member = PrKey {
+                number: *n,
+                ..key.clone()
+            };
+            self.store
+                .put_engine_mark(&EngineMarkWrite {
+                    key: &member,
+                    head_sha: MEMBER_HEAD,
+                    rule: &rule,
+                    detail: &pointer,
+                    now: self.clock.now(),
+                })
+                .await?;
+        }
         if replaces {
             self.store.update_engine_mark(&write).await?;
         } else {
@@ -374,6 +405,76 @@ impl DeliveryService {
             Some(_) => format!("retargeted PR #{number} onto `{base}`"),
             None => format!("told the owner to retarget PR #{number} onto `{base}`"),
         }))
+    }
+
+    /// Tells the coordinator (agent, woken; or the human) in the ordering task's thread that
+    /// a newer answer naming `l.chosen` at the bottom is refused: the earlier order is partly
+    /// carried out, and reversing it in place would make the branches depend on each other
+    /// in a loop. The note says how to undo the moves first. Once per answer (the rule reads
+    /// the note back); a lost attempt's note is found by its subject.
+    pub async fn engine_stack_order_locked(
+        &self,
+        l: OrderLocked<'_>,
+        since: Option<OffsetDateTime>,
+    ) -> Result<Effect, DeliveryError> {
+        let Some(order) = self.store.get_task(TaskId::from(l.order_task)).await? else {
+            return Ok(Effect::Already(format!(
+                "the ordering task {} is gone",
+                l.order_task
+            )));
+        };
+        let subject = format!("PR #{} stays at the bottom", l.lower);
+        if self.noted_since(&order, &subject, since).await? {
+            return Ok(Effect::Already(format!(
+                "\"{subject}\" was posted by an earlier attempt"
+            )));
+        }
+        let (lower_b, parent_b) = (plain(l.lower_branch), plain(l.parent_branch));
+        let moved = l
+            .moved
+            .iter()
+            .map(|n| format!("#{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let undo = l
+            .moved
+            .iter()
+            .map(|n| format!("`gh pr edit {n} --base {parent_b}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let body = format!(
+            "{LOCKED_NOTE}: {moved} already target `{lower_b}`, above PR #{lower}, so the newer \
+             answer \"#{chosen} at the bottom\" is not applied (it would make the branches \
+             depend on each other in a loop). Axle keeps PR #{lower} at the bottom.\n\nTo put \
+             PR #{chosen} at the bottom instead, move them back first: {undo}, and rebase each \
+             back with `git rebase --onto origin/{parent_b} origin/{lower_b} <branch>` and \
+             `git push --force-with-lease`. Then post \"#{chosen} at the bottom\" again.",
+            lower = l.lower,
+            chosen = l.chosen,
+        );
+        let to = l
+            .coordinator
+            .map_or(Address::Human, |a| Address::Agent(a.into()));
+        let m = Message {
+            id: MessageId::new(),
+            project_id: Some(order.project_id),
+            from: Actor::Human,
+            to,
+            subject: Some(subject.clone()),
+            body,
+            importance: Importance::High,
+            task_id: Some(order.id),
+            reply_to: None,
+            created_at: self.clock.now(),
+            kind: MessageKind::System,
+            options: Vec::new(),
+        };
+        let m = self.store.insert_message(&m, None).await?;
+        self.notifier().message_created(&m).await;
+        if let Some(agent) = l.coordinator {
+            self.order_wake(agent).await;
+        }
+        Ok(Effect::Done(format!("posted \"{subject}\"")))
     }
 
     /// Escalates the unanswered ordering question to the human (a Needs you card with the

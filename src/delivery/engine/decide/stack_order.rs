@@ -25,6 +25,10 @@
 //!    the engine's own (`MessageKind::System`) and names exactly one sibling as "#N at the
 //!    bottom" (any case, any whitespace) is the decision: a quick-reply click, or the
 //!    coordinator agent posting it with `task_post`. A number outside the set is ignored.
+//!    Once part of the order is carried out (an upper PR targets the lower PR's branch), a
+//!    newer answer naming another bottom is refused: reversing in place would make the
+//!    branches depend on each other in a loop. The coordinator is told once
+//!    ([`LOCKED_NOTE`]) how to move the PRs back first, and the earlier order goes on.
 //!
 //! 3. **Execute.** For each upper PR U (every sibling but the chosen lower L), U's own pass
 //!    wakes U's task owner (the coordinator when it holds U's task, which is the same agent;
@@ -41,6 +45,11 @@
 //!    and, with one upper, GitHub shows it in an open stack right above L. (With three or
 //!    more siblings the uppers then share L's branch: a new sibling set, and a new round.)
 //!    A set that breaks before that (the parent or a sibling merged or closed) cancels it.
+//!    When the parent PR merges or closes, GitHub retargets the siblings, so their chain no
+//!    longer reaches its mark: the ask also leaves a pointer mark ([`MEMBER_HEAD`]) on each
+//!    sibling, and any pass of the parent or a sibling, open or closed, finds the round
+//!    through it ([`Orphan`]) and closes it: done when every upper targets the chosen lower's
+//!    branch, else cancelled.
 //!
 //! 5. **Stall.** No answer `needs_you.escalate_after_hours` after the ask while the
 //!    coordinator is an agent: the question is posted again to the human with the same quick
@@ -67,6 +76,12 @@ pub const MARK_PREFIX: &str = "stack_order:";
 /// The head an ordering mark is stored under: it is about the parent PR's branch, not one of
 /// its commits.
 pub const MARK_HEAD: &str = "stack_order";
+/// The head of the pointer mark the ask leaves on each sibling, under the same rule as the
+/// ordering mark: it finds the round once the sibling's chain no longer reaches the parent.
+pub const MEMBER_HEAD: &str = "stack_order_member";
+/// The rule prefix of a cached ancestry check on an upper PR's head: rule
+/// `stack_order_contains:{lower head}`, detail `{"contains": bool}`.
+pub const CONTAINS_PREFIX: &str = "stack_order_contains:";
 /// The ordering task's id (a UUID string).
 pub const MARK_TASK: &str = "task";
 /// The coordinator agent the question was addressed to (a UUID string, or null: the human).
@@ -152,19 +167,28 @@ fn hashes(prs: &[i64]) -> String {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StackOrderContext {
     pub sets: Vec<SiblingSet>,
-    /// Filled on the parent PR's own pass: open ordering tasks of sets on its branch whose
-    /// siblings all merged or closed. No sibling's pass reaches them any more (closed PRs
-    /// are not decided), so the parent cancels them.
+    /// Open ordering tasks the live chain no longer reaches, found through the PR's own
+    /// marks (as the parent, or the pointer it holds as a sibling) on any pass, open or
+    /// closed: the parent PR merged or closed (GitHub then retargets the siblings), or every
+    /// sibling did.
     pub orphans: Vec<Orphan>,
     /// `needs_you.escalate_after_hours`.
     pub escalate_after: time::Duration,
 }
 
-/// An open ordering task whose sibling set is gone: every sibling merged or closed.
+/// An open ordering task whose sibling set is gone: the parent PR, or every sibling, merged
+/// or closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Orphan {
     pub task: Uuid,
+    /// The parent PR the ordering mark is on.
+    pub parent: i64,
     pub prs: Vec<i64>,
+    /// The order was carried out: the thread names a lower PR and every other sibling
+    /// targets its branch. The task is then completed, else cancelled.
+    pub done: bool,
+    /// Why the set is gone, in words.
+    pub why: String,
 }
 
 /// No sibling sets.
@@ -297,10 +321,47 @@ pub fn bottom_of(text: &str, prs: &[i64]) -> Option<i64> {
 /// The decision in the ordering task's thread: the newest post that is not the engine's own
 /// and names exactly one sibling as "#N at the bottom".
 pub fn answer(thread: &[ThreadPost], prs: &[i64]) -> Option<i64> {
+    answer_post(thread, prs).map(|(n, _)| n)
+}
+
+/// `answer` with the time of the post that gave it.
+fn answer_post(thread: &[ThreadPost], prs: &[i64]) -> Option<(i64, OffsetDateTime)> {
     let mut posts: Vec<&ThreadPost> = thread.iter().filter(|p| !p.engine).collect();
     // The thread is in posting order; a stable sort by time keeps that order for ties.
     posts.sort_by_key(|p| p.at);
-    posts.iter().rev().find_map(|p| bottom_of(&p.body, prs))
+    posts
+        .iter()
+        .rev()
+        .find_map(|p| bottom_of(&p.body, prs).map(|n| (n, p.at)))
+}
+
+/// The sibling another sibling already targets: the bottom of an order being carried out
+/// (a retarget happened). `None` while every sibling still targets the parent's branch.
+pub fn bottom_in_place(members: &[SetMember]) -> Option<i64> {
+    members
+        .iter()
+        .find(|b| {
+            let Some(bs) = &b.snapshot else {
+                return false;
+            };
+            members.iter().any(|m| {
+                m.number != b.number
+                    && m.snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.change.target_branch == bs.change.source_branch)
+            })
+        })
+        .map(|b| b.number)
+}
+
+/// The bottom in effect: the answer in the thread, except while an earlier order with
+/// another bottom is partly carried out: that order stands (a changed bottom is refused,
+/// [`LOCKED_NOTE`]), since reversing it in place would make the branches depend on each
+/// other in a loop.
+pub fn effective_lower(thread: &[ThreadPost], members: &[SetMember]) -> Option<i64> {
+    let prs: Vec<i64> = members.iter().map(|m| m.number).collect();
+    let chosen = answer(thread, &prs)?;
+    Some(bottom_in_place(members).unwrap_or(chosen))
 }
 
 /// Green CI and no open review findings.
@@ -432,38 +493,40 @@ fn placed(set: &SiblingSet, lower: &PrSnapshot) -> bool {
 
 pub fn rule(s: &PrSnapshot, ctx: &RuleContext, now: OffsetDateTime) -> Decision {
     let skip = |reason: String| Decision::skip(RuleId::STACK_ORDER, reason);
-    if let Some(reason) = open_skip(s, ctx) {
-        return skip(reason);
-    }
     if !ctx.register_stacks {
         return skip("delivery.register_stacks is off".into());
     }
-    let number = s.change.number;
-    // The parent PR's pass: an ordering task whose siblings all merged or closed is moot
-    // (a draft parent too).
+    // A round the live chain no longer reaches (the parent or every sibling merged or
+    // closed): closed from any pass that finds it, this PR's open or not (a draft too).
     if let Some(o) = ctx.stack_order.orphans.first() {
         let set_key = format!(
-            "stack_order:{}/{}#{number}:{}",
+            "stack_order:{}/{}#{}:{}",
             s.repo.host,
             s.repo.path,
+            o.parent,
             list(&o.prs)
         );
+        let (word, verb) = if o.done {
+            ("done", "complete")
+        } else {
+            ("cancel", "cancel")
+        };
         return Decision::Act(Action {
             rule: RuleId::STACK_ORDER,
-            idempotency_key: format!("{set_key}:{}:cancel", o.task),
-            reason: format!(
-                "siblings {} all merged or closed: cancel the ordering task {}",
-                hashes(&o.prs),
-                o.task
-            ),
+            idempotency_key: format!("{set_key}:{}:{word}", o.task),
+            reason: format!("{}: {verb} the ordering task {}", o.why, o.task),
             kind: ActionKind::CloseStackOrder {
                 order_task: o.task,
-                parent: number,
+                parent: o.parent,
                 prs: o.prs.clone(),
-                done: false,
+                done: o.done,
             },
         });
     }
+    if let Some(reason) = open_skip(s, ctx) {
+        return skip(reason);
+    }
+    let number = s.change.number;
     if s.change.draft {
         return skip("PR is a draft".into());
     }
@@ -624,7 +687,7 @@ fn decide_set(
             );
         }
     }
-    let Some(lower) = answer(&ask.thread, &prs) else {
+    let Some((chosen, chosen_at)) = answer_post(&ask.thread, &prs) else {
         if ask.coordinator.is_some()
             && !ask.escalated
             && now - ask.asked_at >= ctx.stack_order.escalate_after
@@ -647,6 +710,57 @@ fn decide_set(
             hashes(&prs),
             ask.task
         ));
+    };
+    // A newer answer naming another bottom while the earlier order is partly carried out:
+    // refused (once, with how to undo the moves), and the earlier order goes on.
+    let lower = match bottom_in_place(&set.members) {
+        Some(b) if b != chosen => {
+            let noted = ask
+                .thread
+                .iter()
+                .any(|t| t.engine && t.at >= chosen_at && t.body.starts_with(LOCKED_NOTE));
+            if !noted {
+                let low = set
+                    .member(b)
+                    .and_then(|m| m.snapshot.as_ref())
+                    .expect("every member was read above");
+                let lower_branch = low.change.source_branch.clone();
+                let moved: Vec<i64> = set
+                    .members
+                    .iter()
+                    .filter(|m| {
+                        m.snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.change.target_branch == lower_branch)
+                    })
+                    .map(|m| m.number)
+                    .collect();
+                return act(
+                    format!(
+                        "{set_key}:{}:locked:{chosen}@{}",
+                        ask.task,
+                        chosen_at.unix_timestamp_nanos()
+                    ),
+                    format!(
+                        "the ordering task {} now names #{chosen} at the bottom, but {} already \
+                         target `{lower_branch}` above PR #{b}: keep #{b}, tell the coordinator",
+                        ask.task,
+                        hashes(&moved)
+                    ),
+                    ActionKind::NoteStackOrderLocked {
+                        order_task: ask.task,
+                        chosen,
+                        lower: b,
+                        lower_branch,
+                        parent_branch: branch.to_string(),
+                        moved,
+                        coordinator: ask.coordinator.or(set.coordinator.agent()),
+                    },
+                );
+            }
+            b
+        }
+        _ => chosen,
     };
     let low = set
         .member(lower)
@@ -1200,5 +1314,137 @@ mod tests {
         let b = acted(decide_with(&member(&again, 6), &again, true));
         assert_ne!(a.idempotency_key, b.idempotency_key);
         assert!(b.idempotency_key.ends_with(&format!(":ask:after:{ORDER}")));
+    }
+
+    #[test]
+    fn a_push_to_the_lower_keys_a_new_rebase_request() {
+        let ask = asked(Some(COORD), &[(false, "#8 at the bottom")]);
+        let s = set(&[8, 9], Coordinator::Agent(COORD), Some(ask));
+        let c = with(s.clone());
+        let a = acted(decide_with(&member(&c, 9), &c, true));
+        assert!(matches!(a.kind, ActionKind::WakeStackOrder { .. }), "{a:?}");
+        let mut moved = s;
+        moved.members[0].snapshot.as_mut().unwrap().change.head_sha = "head8b".into();
+        let c2 = with(moved);
+        let b = acted(decide_with(&member(&c2, 9), &c2, true));
+        assert!(matches!(b.kind, ActionKind::WakeStackOrder { .. }), "{b:?}");
+        assert_ne!(a.idempotency_key, b.idempotency_key);
+        assert!(
+            b.idempotency_key.contains("onto:8@head8b"),
+            "{}",
+            b.idempotency_key
+        );
+    }
+
+    #[test]
+    fn an_ancestry_proof_retargets_a_cut_commit_list() {
+        let ask = asked(Some(COORD), &[(false, "#8 at the bottom")]);
+        let mut s = set(&[8, 9], Coordinator::Agent(COORD), Some(ask));
+        s.members[1]
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .change
+            .commits_complete = false;
+        let c = with(s.clone());
+        assert!(matches!(
+            acted(decide_with(&member(&c, 9), &c, true)).kind,
+            ActionKind::WakeStackOrder { .. }
+        ));
+        s.rebased = true;
+        let c = with(s);
+        assert_eq!(
+            acted(decide_with(&member(&c, 9), &c, true)).kind,
+            ActionKind::RetargetStackOrder {
+                lower: 8,
+                base: "feat/8".into()
+            }
+        );
+    }
+
+    #[test]
+    fn an_orphan_closes_from_a_closed_pr_too() {
+        let mut closed = pr(5, "feat/b", "main", None);
+        closed.change.state = CrState::Merged;
+        let c = StackOrderContext {
+            sets: Vec::new(),
+            orphans: vec![Orphan {
+                task: ORDER,
+                parent: 5,
+                prs: vec![8, 9],
+                done: true,
+                why: "parent PR #5 is merged".into(),
+            }],
+            escalate_after: time::Duration::hours(6),
+        };
+        let rc = RuleContext {
+            stack_order: &c,
+            ..ctx(TaskStatus::Claimed)
+        };
+        let a = acted(rule(&closed, &rc, NOW));
+        assert_eq!(
+            a.kind,
+            ActionKind::CloseStackOrder {
+                order_task: ORDER,
+                parent: 5,
+                prs: vec![8, 9],
+                done: true
+            }
+        );
+        assert_eq!(
+            a.idempotency_key,
+            format!("stack_order:github.com/acme/web#5:8,9:{ORDER}:done")
+        );
+        assert!(
+            a.reason.starts_with("parent PR #5 is merged"),
+            "{}",
+            a.reason
+        );
+        // A task change, not about an open PR: `decide` keeps it on a merged PR.
+        assert!(!a.kind.needs_open_pr());
+    }
+
+    #[test]
+    fn a_changed_bottom_after_a_retarget_is_refused_once() {
+        let mut ask = asked(
+            Some(COORD),
+            &[(false, "#8 at the bottom"), (false, "#9 at the bottom")],
+        );
+        let mut s = set(&[8, 9], Coordinator::Agent(COORD), Some(ask.clone()));
+        // Nothing moved yet: the newer answer stands.
+        let c = with(s.clone());
+        assert!(matches!(
+            acted(decide_with(&member(&c, 8), &c, true)).kind,
+            ActionKind::WakeStackOrder { lower: 9, .. }
+        ));
+        // #9 already targets #8's branch: #8 stays, the coordinator is told.
+        s.members[1].snapshot = Some(pr(9, "feat/9", "feat/8", None));
+        let c = with(s.clone());
+        let a = acted(decide_with(&member(&c, 8), &c, true));
+        assert_eq!(
+            a.kind,
+            ActionKind::NoteStackOrderLocked {
+                order_task: ORDER,
+                chosen: 9,
+                lower: 8,
+                lower_branch: "feat/8".into(),
+                parent_branch: "feat/b".into(),
+                moved: vec![9],
+                coordinator: Some(COORD),
+            }
+        );
+        assert!(!a.kind.forge_write());
+        // Noted: the earlier order goes on (#8 at the bottom waits for #9's stack).
+        ask.thread.push(ThreadPost {
+            engine: true,
+            body: format!("{LOCKED_NOTE}: ..."),
+            at: NOW,
+        });
+        s.ask = Some(ask);
+        let c = with(s);
+        let d = decide_with(&member(&c, 8), &c, true);
+        assert!(d.reason().starts_with("PR #8 is at the bottom"), "{d:?}");
+        let d = decide_with(&member(&c, 9), &c, true);
+        assert!(matches!(d, Decision::Satisfied { .. }), "{d:?}");
     }
 }

@@ -196,6 +196,19 @@ pub enum ActionKind {
     RetargetStackOrder { lower: i64, base: String },
     /// No retarget is sent (no write credential): the owner is told the `gh pr edit` command.
     NoteStackOrderRetarget { lower: i64, base: String },
+    /// A newer answer in the ordering task `order_task` names `chosen` at the bottom while the
+    /// earlier order, with `lower` at the bottom, is partly carried out (`moved` already
+    /// target `lower_branch`): it is refused, and the coordinator (`coordinator`; `None`: the
+    /// human) is told how to undo the moves first (back onto `parent_branch`).
+    NoteStackOrderLocked {
+        order_task: Uuid,
+        chosen: i64,
+        lower: i64,
+        lower_branch: String,
+        parent_branch: String,
+        moved: Vec<i64>,
+        coordinator: Option<Uuid>,
+    },
     /// The unanswered ordering question of `order_task` goes to the human (Needs you).
     EscalateStackOrder {
         order_task: Uuid,
@@ -203,7 +216,8 @@ pub enum ActionKind {
         prs: Vec<i64>,
     },
     /// Close the ordering task `order_task`: done (the order is in place) or cancelled (the
-    /// sibling set broke).
+    /// sibling set broke). A task change, not about an open PR: it is sent from a merged or
+    /// closed parent's or sibling's pass too.
     CloseStackOrder {
         order_task: Uuid,
         parent: i64,
@@ -245,6 +259,7 @@ pub const BUILTIN_KINDS: &[&str] = &[
     "wake_stack_order",
     "retarget_stack_order",
     "note_stack_order_retarget",
+    "note_stack_order_locked",
     "escalate_stack_order",
     "close_stack_order",
 ];
@@ -285,6 +300,7 @@ impl ActionKind {
             Self::WakeStackOrder { .. } => "wake_stack_order",
             Self::RetargetStackOrder { .. } => "retarget_stack_order",
             Self::NoteStackOrderRetarget { .. } => "note_stack_order_retarget",
+            Self::NoteStackOrderLocked { .. } => "note_stack_order_locked",
             Self::EscalateStackOrder { .. } => "escalate_stack_order",
             Self::CloseStackOrder { .. } => "close_stack_order",
         }
@@ -332,8 +348,8 @@ impl ActionKind {
                 | Self::WakeStackOrder { .. }
                 | Self::RetargetStackOrder { .. }
                 | Self::NoteStackOrderRetarget { .. }
+                | Self::NoteStackOrderLocked { .. }
                 | Self::EscalateStackOrder { .. }
-                | Self::CloseStackOrder { .. }
         )
     }
 
@@ -438,6 +454,23 @@ impl ActionKind {
             | Self::NoteStackOrderRetarget { lower, base } => {
                 json!({ "lower": lower, "base": base })
             }
+            Self::NoteStackOrderLocked {
+                order_task,
+                chosen,
+                lower,
+                lower_branch,
+                parent_branch,
+                moved,
+                coordinator,
+            } => json!({
+                "order_task": order_task,
+                "chosen": chosen,
+                "lower": lower,
+                "lower_branch": lower_branch,
+                "parent_branch": parent_branch,
+                "moved": moved,
+                "coordinator": coordinator,
+            }),
             Self::EscalateStackOrder {
                 order_task,
                 parent,

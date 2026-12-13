@@ -222,13 +222,13 @@ impl Fx {
         let performer = Arc::new(
             ServicePerformer::new(
                 self.delivery.clone(),
-                writer,
+                writer.clone(),
                 Arc::new(ActionHandlers::new()),
             )
             .with_tasks(self.tasks.clone()),
         );
         let log: LogSink = Arc::new(|_| {});
-        RulePass::new(
+        let pass = RulePass::new(
             self.store.clone(),
             self.clock.clone(),
             "github.com".into(),
@@ -236,7 +236,11 @@ impl Fx {
             Arc::new(Codex),
             log,
         )
-        .with_live(performer)
+        .with_live(performer);
+        match writer {
+            Some(w) => pass.with_ancestry(w),
+            None => pass,
+        }
     }
 
     /// Runs a pass a minute later.
@@ -345,6 +349,15 @@ impl Fx {
 
     async fn status(&self, task: TaskId) -> TaskStatus {
         self.store.get_task(task).await.unwrap().unwrap().status
+    }
+
+    /// The compare reads sent to the stub.
+    fn compares(&self) -> usize {
+        self.stub
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "GET" && r.path_and_query.contains("/compare/"))
+            .count()
     }
 
     fn patches(&self) -> Vec<(String, String)> {
@@ -907,5 +920,303 @@ store_matrix!(
                     && t.status == TaskStatus::Open),
             "{all:?}"
         );
+    }
+);
+
+// The parent PR merges while the round is open: GitHub retargets #6 and #7 onto `main`, so
+// their chain no longer reaches the parent's mark. The parent PR's task was cancelled
+// (so the parent PR is no longer passed): only the siblings' pointer marks lead back to the
+// round, which is cancelled from their passes.
+store_matrix!(
+    a_merged_parent_cancels_the_round_from_the_siblings,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let tp = f.task_pr(5, None).await;
+        let t6 = f.task_pr(6, Some(&f.owner)).await;
+        let t7 = f.task_pr(7, Some(&f.owner)).await;
+        f.set(tp, t6, t7).await;
+        f.run(true).await;
+        let order = f.order(tp).await.id;
+        f.tasks.cancel(Caller::Human, tp).await.unwrap();
+        f.observed(&snap(5, "main", json!({"change": {"state": "merged"}})))
+            .await;
+        f.observed(&snap(6, "main", json!({}))).await;
+        f.observed(&snap(7, "main", json!({}))).await;
+        f.run(true).await;
+        assert_eq!(f.status(order).await, TaskStatus::Cancelled);
+        assert_eq!(f.status(t6).await, TaskStatus::Claimed);
+        assert_eq!(f.status(t7).await, TaskStatus::Claimed);
+        f.run(true).await;
+        assert_eq!(f.done("close_stack_order").await.len(), 1);
+        assert_eq!(f.all_orders().await.len(), 1, "not asked again");
+    }
+);
+
+// The parent PR and both siblings close: no PR of the round is open, so no pass reaches it
+// through the live chain. The closed parent's own pass (its task is still in flight) and the
+// closed siblings' passes find it through their marks and cancel it once.
+store_matrix!(
+    a_closed_parent_and_siblings_cancel_the_round,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let tp = f.task_pr(5, Some(&f.owner)).await;
+        let t6 = f.task_pr(6, Some(&f.owner)).await;
+        let t7 = f.task_pr(7, Some(&f.owner)).await;
+        f.set(tp, t6, t7).await;
+        f.run(true).await;
+        let order = f.order(tp).await;
+        for (n, target) in [(5, "main"), (6, "feat/5"), (7, "feat/5")] {
+            f.observed(&snap(n, target, json!({"change": {"state": "closed"}})))
+                .await;
+        }
+        f.run(true).await;
+        assert_eq!(f.status(order.id).await, TaskStatus::Cancelled);
+        f.run(true).await;
+        assert_eq!(f.done("close_stack_order").await.len(), 1);
+    }
+);
+
+// The order was carried out (#7 targets #6's branch) but not stacked yet when the parent
+// merges: GitHub moves #6 onto `main` and leaves #7 on `feat/6`. The round is completed, not
+// cancelled.
+store_matrix!(
+    a_carried_out_order_completes_when_the_parent_merges,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let tp = f.task_pr(5, Some(&f.owner)).await;
+        let t6 = f.task_pr(6, Some(&f.owner)).await;
+        let t7 = f.task_pr(7, Some(&f.owner)).await;
+        f.set(tp, t6, t7).await;
+        f.run(true).await;
+        let order = f.order(tp).await;
+        f.reply(order.id, Actor::Human, "#6 at the bottom").await;
+        f.run(true).await;
+        let on6 = json!({"change": {"commits": [
+            {"sha": "head6", "authors": []}, {"sha": "head7", "authors": []}
+        ]}});
+        f.observed(&snap(7, "feat/6", on6)).await;
+        f.run(true).await;
+        assert_eq!(
+            f.status(order.id).await,
+            TaskStatus::Open,
+            "not stacked yet"
+        );
+        f.observed(&snap(5, "main", json!({"change": {"state": "merged"}})))
+            .await;
+        f.observed(&snap(6, "main", json!({}))).await;
+        f.run(true).await;
+        assert_eq!(f.status(order.id).await, TaskStatus::Done);
+    }
+);
+
+// An upper PR with more commits than GitHub lists: its stored commits never show the lower
+// PR's head, so the engine asks GitHub's compare API whether its head contains it, once per
+// pair of heads, and retargets it on "ahead".
+store_matrix!(
+    a_cut_commit_list_is_proven_by_a_compare_read,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let tp = f.task_pr(5, Some(&f.owner)).await;
+        let t6 = f.task_pr(6, Some(&f.owner)).await;
+        let t7 = f.task_pr(7, Some(&f.owner)).await;
+        f.observed(&snap(5, "main", json!({}))).await;
+        f.observed(&snap(6, "feat/5", json!({"change": {"head_sha": "aa66"}})))
+            .await;
+        f.observed(&snap(7, "feat/5", json!({}))).await;
+        let _ = (tp, t6);
+        f.stub.on(
+            "PATCH",
+            "/repos/acme/web/pulls/7",
+            vec![StubResponse::ok(json!({}))],
+        );
+        f.stub.on(
+            "GET",
+            "/repos/acme/web/compare/aa66...bb77",
+            vec![StubResponse::ok(common::github_stub::fixtures::compare(
+                "ahead",
+                &["bb77"],
+                31,
+            ))],
+        );
+        f.run(true).await;
+        let order = f.all_orders().await.remove(0);
+        f.reply(order.id, Actor::Human, "#6 at the bottom").await;
+        f.run(true).await;
+        assert_eq!(f.notes(t7, "Rebase PR #7 onto PR #6").await.len(), 1);
+        // Pushed: 31 commits, the last 30 listed, #6's head not among them.
+        let commits: Vec<_> = (0..30)
+            .map(|i| json!({"sha": format!("c{i:02}"), "authors": []}))
+            .collect();
+        let pushed = json!({"change": {
+            "head_sha": "bb77", "commits": commits, "commits_complete": false
+        }});
+        f.observed(&snap(7, "feat/5", pushed.clone())).await;
+        f.run(true).await;
+        let patches = f.patches();
+        assert_eq!(patches.len(), 1, "{patches:?}");
+        assert!(
+            patches[0].1.contains("\"base\":\"feat/6\""),
+            "{}",
+            patches[0].1
+        );
+        assert_eq!(f.compares(), 1);
+        f.run(true).await;
+        assert_eq!(f.compares(), 1, "cached per pair of heads");
+    }
+);
+
+// Closing the ordering task fails once: the round stays open (no `closed` flag), so no
+// second ordering task starts, and the close is retried until the task is cancelled.
+store_matrix!(
+    a_failed_close_is_retried_without_a_second_round,
+    |store: Arc<dyn Store>| async move {
+        use common::pausing_store::PausingStore;
+        let ps = PausingStore::new(store);
+        let f = fx(ps.clone()).await;
+        let tp = f.task_pr(5, Some(&f.owner)).await;
+        let t6 = f.task_pr(6, Some(&f.owner)).await;
+        let t7 = f.task_pr(7, Some(&f.owner)).await;
+        f.set(tp, t6, t7).await;
+        f.run(true).await;
+        let first = f.order(tp).await;
+        f.observed(&snap(7, "feat/5", json!({"change": {"state": "closed"}})))
+            .await;
+        ps.fail_once("transition_task");
+        f.run(true).await;
+        assert_eq!(
+            f.status(first.id).await,
+            TaskStatus::Open,
+            "the close failed"
+        );
+        // #7 reopens before the retry: still the first round.
+        f.observed(&snap(7, "feat/5", json!({}))).await;
+        for _ in 0..3 {
+            f.run(true).await;
+        }
+        let all = f.all_orders().await;
+        assert_eq!(
+            all.len(),
+            1,
+            "no second round while the first is open: {all:?}"
+        );
+        assert_eq!(f.done("ask_stack_order").await.len(), 1, "not asked again");
+        assert_eq!(f.questions(first.id).await.len(), 1);
+        let marks = f.store.engine_marks(&key(5)).await.unwrap();
+        assert!(
+            marks
+                .iter()
+                .all(|m| m.detail["closed"].as_bool() != Some(true)),
+            "{marks:?}"
+        );
+        // #7 closes again: this time the close goes through, and only then is it flagged.
+        f.observed(&snap(7, "feat/5", json!({"change": {"state": "closed"}})))
+            .await;
+        for _ in 0..3 {
+            f.clock.advance(Duration::minutes(10));
+            f.run(true).await;
+        }
+        assert_eq!(f.status(first.id).await, TaskStatus::Cancelled);
+        let marks = f.store.engine_marks(&key(5)).await.unwrap();
+        assert!(
+            marks
+                .iter()
+                .any(|m| m.detail["closed"].as_bool() == Some(true)),
+            "{marks:?}"
+        );
+    }
+);
+
+// The lower PR moves after the upper's owner was asked to rebase: the owner is asked again,
+// for the new head.
+store_matrix!(
+    a_push_to_the_lower_asks_for_the_rebase_again,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let tp = f.task_pr(5, Some(&f.owner)).await;
+        let t6 = f.task_pr(6, Some(&f.owner)).await;
+        let t7 = f.task_pr(7, Some(&f.owner)).await;
+        f.set(tp, t6, t7).await;
+        f.run(true).await;
+        let order = f.order(tp).await;
+        f.reply(order.id, Actor::Human, "#6 at the bottom").await;
+        f.run(true).await;
+        assert_eq!(f.notes(t7, "Rebase PR #7 onto PR #6").await.len(), 1);
+        // #7 rebased onto head6, then #6 moved on: not proven any more.
+        f.observed(&snap(
+            7,
+            "feat/5",
+            json!({"change": {"head_sha": "head7b", "commits": [
+                {"sha": "head6", "authors": []}, {"sha": "head7b", "authors": []}
+            ]}}),
+        ))
+        .await;
+        f.observed(&snap(
+            6,
+            "feat/5",
+            json!({"change": {"head_sha": "head6b", "commits": [
+                {"sha": "head6", "authors": []}, {"sha": "head6b", "authors": []}
+            ]}}),
+        ))
+        .await;
+        f.run(true).await;
+        f.run(true).await;
+        assert_eq!(f.notes(t7, "Rebase PR #7 onto PR #6").await.len(), 2);
+        assert!(f.patches().is_empty(), "not retargeted on the old head");
+        assert_eq!(f.done("wake_stack_order").await.len(), 2);
+    }
+);
+
+// #6 was chosen and #7 already moved onto `feat/6`; a newer reply names #7 at the bottom.
+// Reversing in place would leave #6 on `feat/7` and #7 on `feat/6`, a loop: the change is
+// refused once with how to undo the move, #6 is never asked to rebase onto #7, and the
+// earlier order completes.
+store_matrix!(
+    a_changed_bottom_after_a_retarget_is_refused,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let tp = f.task_pr(5, Some(&f.owner)).await;
+        let t6 = f.task_pr(6, Some(&f.owner)).await;
+        let t7 = f.task_pr(7, Some(&f.owner)).await;
+        f.set(tp, t6, t7).await;
+        f.run(true).await;
+        let order = f.order(tp).await;
+        f.reply(order.id, Actor::Human, "#6 at the bottom").await;
+        f.run(true).await;
+        let on6 = json!({"change": {"commits": [
+            {"sha": "head6", "authors": []}, {"sha": "head7", "authors": []}
+        ]}});
+        f.observed(&snap(7, "feat/6", on6.clone())).await;
+        f.run(true).await;
+        f.reply(order.id, Actor::Human, "#7 at the bottom").await;
+        for _ in 0..3 {
+            f.run(true).await;
+        }
+        let refused = f.notes(order.id, "PR #6 stays at the bottom").await;
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].starts_with("The stack order is already being carried out"),
+            "{}",
+            refused[0]
+        );
+        assert!(
+            refused[0].contains("gh pr edit 7 --base feat/5"),
+            "{}",
+            refused[0]
+        );
+        let stray = f.notes(t6, "Rebase PR #6").await;
+        assert!(stray.is_empty(), "{stray:?}");
+        assert!(f.patches().is_empty(), "nothing retargeted onto feat/7");
+        // The earlier order goes on: stacked right above #6, the round is done.
+        let mut stacked = on6;
+        merge(
+            &mut stacked,
+            json!({"stack": {"read_at": "2026-12-09T09:00:00Z", "membership": {
+                "number": 40, "position": 3, "size": 3, "open": true, "members": [5, 6, 7]
+            }}}),
+        );
+        f.observed(&snap(7, "feat/6", stacked)).await;
+        f.run(true).await;
+        assert_eq!(f.status(order.id).await, TaskStatus::Done);
+        assert_eq!(f.done("note_stack_order_locked").await.len(), 1);
     }
 );
