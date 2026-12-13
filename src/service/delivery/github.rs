@@ -275,7 +275,8 @@ impl DeliveryService {
                     "The stack {chain_label} has a rewritten parent. PR #{parent_number} \
                      (`{parent_ref}`) moved \
                      from `{old_tip}` to `{new_tip}`. \
-                     Restack the open child PRs onto the new parent tip with `gh stack rebase`, or \
+                     Restack the open child PRs onto the new parent tip with \
+                     `gh stack checkout {parent_number} && gh stack rebase`, or \
                      `git rebase --onto origin/{parent_ref} {old_tip}`, then push with \
                      `git push --force-with-lease`. Keep the stack based on its parent branch."
                 ),

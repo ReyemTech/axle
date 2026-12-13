@@ -194,8 +194,8 @@ impl DeliveryService {
                 format!(
                     "Your PR #{number} ({} of {}) conflicts with its parent `{parent_ref}` \
                      (#{parent_number}). It is stacked: restack, do not rebase onto main. \
-                     Run `gh stack rebase`, or `git rebase --onto origin/{parent_ref} \
-                     {parent_tip}`, then `git push --force-with-lease`. Your parent PR is still \
+                     Run `gh stack checkout {number} && gh stack rebase`, or \
+                     `git rebase --onto origin/{parent_ref} {parent_tip}`, then `git push --force-with-lease`. Your parent PR is still \
                      open; never rebase this branch onto `main` until it merges. CI does not run \
                      checks on a conflicting PR, and Axle does not auto-complete it.",
                     current_pr_position(self, task.id, number).await?,

@@ -441,7 +441,7 @@ impl Projector {
         if landing != target {
             return Ok(());
         }
-        let guidance = restack::restack_guidance(&chain, target);
+        let guidance = restack::restack_guidance(&chain, target, number);
         self.delivery
             .notify_retarget(
                 &child.task,

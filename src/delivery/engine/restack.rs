@@ -163,10 +163,11 @@ pub fn merged_chain<'a>(all: &'a [PrSnapshot], parent: &'a PrSnapshot) -> Vec<&'
 /// rebase when every parent was merged with a merge commit; otherwise restack onto `base`
 /// from the immediate parent's head (named as squash- or rebase-merged when the forge said
 /// so for one of them).
-pub fn restack_guidance(chain: &[&PrSnapshot], base: &str) -> String {
+pub fn restack_guidance(chain: &[&PrSnapshot], base: &str, child: i64) -> String {
     let base = base.replace('`', "");
+    let gh = format!("`gh stack checkout {child} && gh stack rebase`");
     let Some(immediate) = chain.first() else {
-        return format!("Restack onto `origin/{base}` with `gh stack rebase`.");
+        return format!("Restack onto `origin/{base}` with {gh}.");
     };
     let methods: Vec<Option<MergeMethod>> = chain
         .iter()
@@ -187,7 +188,7 @@ pub fn restack_guidance(chain: &[&PrSnapshot], base: &str) -> String {
         "Restack "
     };
     format!(
-        "{lead}onto `origin/{base}` with `gh stack rebase`, or `git rebase --onto origin/{base} {}`.",
+        "{lead}onto `origin/{base}` with {gh}, or `git rebase --onto origin/{base} {}`.",
         immediate.change.head_sha
     )
 }
@@ -215,16 +216,20 @@ mod tests {
         let all = vec![a.clone(), b.clone()];
         let chain = merged_chain(&all, &all[0]);
         assert_eq!(chain.len(), 2);
-        assert!(restack_guidance(&chain, "main").contains("no rebase is needed"));
+        assert!(restack_guidance(&chain, "main", 9).contains("no rebase is needed"));
         let c = merged(2, "b", "main", Some(MergeMethod::Linear));
         let all = vec![a.clone(), c];
         let chain = merged_chain(&all, &all[0]);
-        let g = restack_guidance(&chain, "main");
+        let g = restack_guidance(&chain, "main", 9);
         assert!(g.starts_with("At least one parent"), "{g}");
         assert!(g.contains("git rebase --onto origin/main head1`"), "{g}");
+        assert!(
+            g.contains("`gh stack checkout 9 && gh stack rebase`"),
+            "{g}"
+        );
         let d = merged(2, "b", "main", None);
         let all = vec![a, d];
         let chain = merged_chain(&all, &all[0]);
-        assert!(restack_guidance(&chain, "main").starts_with("Restack onto `origin/main`"));
+        assert!(restack_guidance(&chain, "main", 9).starts_with("Restack onto `origin/main`"));
     }
 }

@@ -577,11 +577,10 @@ pub fn stack_advice(candidates: &[StackCandidate<'_>]) -> Option<String> {
         None => format!("{}, no PR yet", c.short_id),
     };
     let mut s = format!(
-        "Stack on it rather than wait: start your branch from `{branch}` ({}) with `gh stack` \
-         or `git switch -c <your-branch> origin/{branch}`, open your PR with base `{branch}`, \
-         and after theirs merges run `gh stack rebase` (or \
-         `git rebase --onto origin/main origin/{branch}` before a fetch prunes \
-         `origin/{branch}`).",
+        "Stack on it rather than wait: start your branch from `{branch}` ({}) and open your \
+         PR with base `{branch}`; Axle registers the GitHub stack. After theirs merges, run \
+         `gh stack rebase` (or `git rebase --onto origin/main origin/{branch}` before a fetch \
+         prunes `origin/{branch}`).",
         what(&base)
     );
     if base.open_pr.is_none() {
@@ -1064,10 +1063,8 @@ mod tests {
             s.contains("start your branch from `feat/one` (axl-1, PR #7)"),
             "{s}"
         );
-        assert!(
-            s.contains("git switch -c <your-branch> origin/feat/one"),
-            "{s}"
-        );
+        assert!(s.contains("Axle registers the GitHub stack"), "{s}");
+        assert!(!s.contains("git switch"), "{s}");
         assert!(s.contains("base `feat/one`"), "{s}");
         assert!(s.contains("gh stack rebase"), "{s}");
         assert!(
