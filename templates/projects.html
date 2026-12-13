@@ -25,7 +25,7 @@
 {% if total == 0 %}
 {% call ui::empty("No projects yet. One appears when an agent first connects from a folder.", "/ui/connect", "Connect a machine") %}{% endcall %}
 {% else %}
-<nav class="segmented project-filters" id="project-filters" aria-label="Show projects">{% for f in filters %}<a href="{{ f.href }}" data-filter="{{ f.value }}"{% if f.current %} aria-current="page"{% endif %}>{{ f.label }} <span class="num">{{ f.count }}</span></a>{% endfor %}</nav>
+<nav class="segmented project-filters" id="project-filters" aria-label="Show projects" data-search-links="projects-q">{% for f in filters %}<a href="{{ f.href }}" data-filter="{{ f.value }}"{% if f.current %} aria-current="page"{% endif %}>{{ f.label }} <span class="num">{{ f.count }}</span></a>{% endfor %}</nav>
 <form class="list-search" method="get" action="/ui/projects" role="search" hx-boost="false">
   {% if show != Show::Active %}<input type="hidden" name="show" value="{{ show.value() }}">{% endif %}
   <label for="projects-q">Search projects</label>
