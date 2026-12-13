@@ -7,6 +7,41 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.2.3](https://github.com/ReyemTech/axle/compare/v0.2.2...v0.2.3) - 2026-12-13
+
+### Added
+
+- *(ui)* pause auto-merge per PR and show why a PR did not auto-merge
+- auto-merge merges cleared PRs and stack prefixes
+
+### Fixed
+
+- drain a full outbox batch at once while LISTEN is connected
+- keep committed man pages independent of the crate version
+- a dequeue record and a pause change only their own fields, and a newer dequeue outranks an older resume
+- a second auto-merge request at the same head gets its own audit
+- a pause reads the stack live, and a failed dequeue after a racing pause is tried again
+- a pause takes the queued top of its stack out too, and a resume re-arms the whole run
+- a recorded dequeue keeps the pause state, and a removal after a resume is not Axle's own
+- a pause catches a racing enqueue, records the dequeued live head, and the gate matches its own removal by time
+- a pause reads the merge queue live and only its own removal skips the dequeue note
+- an auto-merge pause's own dequeue does not wake the owner
+- *(ui)* a pause defers a merge, Resume re-arms a PR Axle dequeued, failed sends show as failed
+- a lone retry that finds a stack request merged leaves its audit to that request
+- auto-merge waits on unmerged stack PRs below and on a changed stack, and attributes only its own requests
+- merge a registered stack run only from its bottom, and keep retrying reversible auto-merge failures
+- keep an unfinished auto-merge request when a retry fails before sending
+- recovered auto-merge audits match their requested heads
+- keep an unfinished stack request when its top decides alone
+- attribute only the decided head's merge request and keep the audit on its task
+- record the auto-merge audit when the observer sees the merge first
+
+### Other
+
+- Merge pull request #376 from ReyemTech/perf/axl-a5220608-fewer-polls
+- fewer idle Postgres polls from the relay and the wake and handoff tickers
+- *(ui)* read PR overlap history in batches and compile reservation globs once
+
 ## [0.2.2](https://github.com/ReyemTech/axle/compare/v0.2.1...v0.2.2) - 2026-12-13
 
 ### Added
