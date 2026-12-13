@@ -797,6 +797,31 @@ impl PostgresStore {
             .collect()
     }
 
+    pub(super) async fn prs_by_heads(
+        &self,
+        heads: &[(String, String)],
+    ) -> StoreResult<Vec<TaskPr>> {
+        if heads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (repos, branches): (Vec<&str>, Vec<&str>) =
+            heads.iter().map(|(r, b)| (r.as_str(), b.as_str())).unzip();
+        sqlx::query(concat!(
+            "SELECT ",
+            pr_cols!(),
+            " FROM task_prs WHERE (repo, head_ref) IN (
+                SELECT * FROM UNNEST($1::text[], $2::text[]))
+              ORDER BY linked_at, url"
+        ))
+        .bind(repos)
+        .bind(branches)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?
+        .iter()
+        .map(pr_from)
+        .collect()
+    }
+
     pub(super) async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
         let done = sqlx::query(

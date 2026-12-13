@@ -786,6 +786,9 @@ pub trait Store: Send + Sync {
         branch: &str,
         side: BranchSide,
     ) -> StoreResult<Vec<TaskPr>>;
+    /// `prs_by_branch(repo, branch, Head)` for every `(repo, branch)` of `heads`, in one
+    /// read (each row once).
+    async fn prs_by_heads(&self, heads: &[(String, String)]) -> StoreResult<Vec<TaskPr>>;
     /// Clears the PR `url`'s cross-task stack parent. Whether the row changed.
     async fn clear_pr_stack_parent(&self, url: &str) -> StoreResult<bool>;
     /// The one-wake rule for a parent force-push: a guarded write of `restack_sha =
@@ -1097,6 +1100,14 @@ pub trait Store: Send + Sync {
     async fn last_wakes_sent(&self, sessions: &[SessionId]) -> StoreResult<Vec<WakeAttempt>>;
     /// How many wake-log rows match `q`.
     async fn count_wake_attempts(&self, q: &AttemptQuery) -> StoreResult<u32>;
+    /// For each of `sessions` with rows `count_wake_attempts(q)` would count (its
+    /// `session` set to that session; `q.session` is ignored), the newest row's time: one
+    /// read for many sessions.
+    async fn last_wake_attempts(
+        &self,
+        q: &AttemptQuery,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, OffsetDateTime)>>;
     /// Deletes this scope's wake-log rows created before `before`, at most `batch` per
     /// statement (each its own short write), until none is left; returns how many it deleted.
     async fn prune_wake_attempts(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64>;
@@ -1957,6 +1968,8 @@ pub trait Store: Send + Sync {
     async fn update_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool>;
     /// Every mark of the PR, oldest first.
     async fn engine_marks(&self, key: &PrKey) -> StoreResult<Vec<EngineMark>>;
+    /// `engine_marks` of every PR of `keys`, in one read (oldest first per PR).
+    async fn engine_marks_of(&self, keys: &[PrKey]) -> StoreResult<Vec<EngineMark>>;
     /// Claims `c.send_key` in one guarded write (see `SendClaim`): a new key, a failed one
     /// whose retry is due (under `max_attempts`), or a `sending` one whose lease ran out is
     /// taken (`attempts` + 1, a fresh lease); anything else reports why not.

@@ -893,6 +893,18 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn last_wake_attempts(
+        &self,
+        q: &AttemptQuery,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, OffsetDateTime)>> {
+        self.timed(
+            "last_wake_attempts",
+            self.inner.last_wake_attempts(q, sessions),
+        )
+        .await
+    }
+
     async fn prune_wake_attempts(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
         self.timed(
             "prune_wake_attempts",
@@ -2225,6 +2237,16 @@ impl Store for MeteredStore {
             self.inner.list_review_receipts(repo, number, head_sha),
         )
         .await
+    }
+
+    async fn prs_by_heads(&self, heads: &[(String, String)]) -> StoreResult<Vec<TaskPr>> {
+        self.timed("prs_by_heads", self.inner.prs_by_heads(heads))
+            .await
+    }
+
+    async fn engine_marks_of(&self, keys: &[PrKey]) -> StoreResult<Vec<EngineMark>> {
+        self.timed("engine_marks_of", self.inner.engine_marks_of(keys))
+            .await
     }
 
     async fn prs_by_branch(

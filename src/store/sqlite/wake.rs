@@ -335,6 +335,38 @@ impl SqliteStore {
         to_u32(n)
     }
 
+    pub(super) async fn last_wake_attempts(
+        &self,
+        q: &AttemptQuery,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, OffsetDateTime)>> {
+        if sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let in_scope = self.db.scope();
+        let mut f = AttemptFilter::new(&AttemptQuery {
+            session: None,
+            ..q.clone()
+        });
+        let ids: Vec<String> = sessions.iter().map(|s| s.to_string()).collect();
+        let list = f.param(serde_json::to_string(&ids).expect("strings serialize"));
+        let sql = format!(
+            "SELECT session_id, MAX(created_at) FROM wake_attempts WHERE scope_id = ?1{} \
+             AND session_id IN (SELECT value FROM json_each({list})) GROUP BY session_id",
+            f.sql
+        );
+        let mut query = sqlx::query_as::<_, (String, String)>(AssertSqlSafe(sql)).bind(in_scope);
+        for arg in f.args {
+            query = query.bind(arg);
+        }
+        query
+            .fetch_all(&mut *self.db.read().await?)
+            .await?
+            .iter()
+            .map(|(s, at)| Ok((uuid_of(s)?, ts::dec(at)?)))
+            .collect()
+    }
+
     pub(super) async fn wake_attempts(
         &self,
         q: &AttemptQuery,

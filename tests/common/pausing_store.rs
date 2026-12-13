@@ -669,6 +669,15 @@ impl Store for PausingStore {
         self.inner.count_wake_attempts(q).await
     }
 
+    async fn last_wake_attempts(
+        &self,
+        q: &AttemptQuery,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, OffsetDateTime)>> {
+        self.before("last_wake_attempts").await;
+        self.inner.last_wake_attempts(q, sessions).await
+    }
+
     async fn prune_wake_attempts(&self, before: OffsetDateTime, batch: u32) -> StoreResult<u64> {
         self.before("prune_wake_attempts").await;
         self.inner.prune_wake_attempts(before, batch).await
@@ -1798,6 +1807,16 @@ impl Store for PausingStore {
         self.inner
             .list_review_receipts(repo, number, head_sha)
             .await
+    }
+
+    async fn prs_by_heads(&self, heads: &[(String, String)]) -> StoreResult<Vec<TaskPr>> {
+        self.before("prs_by_heads").await;
+        self.inner.prs_by_heads(heads).await
+    }
+
+    async fn engine_marks_of(&self, keys: &[PrKey]) -> StoreResult<Vec<EngineMark>> {
+        self.before("engine_marks_of").await;
+        self.inner.engine_marks_of(keys).await
     }
 
     async fn prs_by_branch(

@@ -297,6 +297,34 @@ impl PostgresStore {
         to_u32(n)
     }
 
+    pub(super) async fn last_wake_attempts(
+        &self,
+        q: &AttemptQuery,
+        sessions: &[SessionId],
+    ) -> StoreResult<Vec<(SessionId, OffsetDateTime)>> {
+        if sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut b =
+            QueryBuilder::<Postgres>::new("SELECT session_id, MAX(created_at) FROM wake_attempts");
+        push_attempt_filter(
+            &mut b,
+            &AttemptQuery {
+                session: None,
+                ..q.clone()
+            },
+        );
+        let ids: Vec<uuid::Uuid> = sessions.iter().map(|s| s.as_uuid()).collect();
+        b.push(" AND session_id = ANY(")
+            .push_bind(ids)
+            .push(") GROUP BY session_id");
+        let rows: Vec<(uuid::Uuid, OffsetDateTime)> = b
+            .build_query_as()
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
+        Ok(rows.into_iter().map(|(s, at)| (s.into(), at)).collect())
+    }
+
     pub(super) async fn wake_attempts(
         &self,
         q: &AttemptQuery,

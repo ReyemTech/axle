@@ -425,6 +425,25 @@ impl<'a> Labels<'a> {
         Ok(self.agents[&id].as_ref())
     }
 
+    /// An agent's `(harness, host)`, empty when it is gone.
+    pub(super) async fn agent_parts(&mut self, id: AgentId) -> StoreResult<(String, String)> {
+        Ok(self
+            .agent(id)
+            .await?
+            .map(|a| (a.harness.clone(), a.host.clone()))
+            .unwrap_or_default())
+    }
+
+    /// Every live agent read in one call into the cache, so a render that labels many
+    /// agents (Needs you's cards) does not read them one by one. A merged agent's id is not
+    /// among them and is still read on its own (to its survivor).
+    pub(super) async fn prefetch_agents(&mut self) -> StoreResult<()> {
+        for a in self.store.list_agents(u32::MAX).await? {
+            self.agents.entry(a.id).or_insert(Some(a));
+        }
+        Ok(())
+    }
+
     /// `harness@host`, like `claude-code@mac`.
     pub(super) async fn agent_label(&mut self, id: AgentId) -> StoreResult<String> {
         Ok(match self.agent(id).await? {
@@ -2363,6 +2382,20 @@ impl StageBoard {
             stacks.entry(p.task_id).or_default().push(p);
         }
         let subtasks = super::signals::SubtaskVersions::of(&*self.store, &ids).await?;
+        // The engine marks of every card's current PR that may hold on a red main, in one
+        // read (not one per card).
+        let mark_keys: Vec<crate::store::PrKey> = cards
+            .iter()
+            .filter_map(|c| {
+                let stack = stacks.get(&c.id.parse::<TaskId>().ok()?)?;
+                super::delivery::main_red_key(&c.project.key, crate::store::current_pr(stack)?)
+            })
+            .collect();
+        let marks = if mark_keys.is_empty() {
+            Vec::new()
+        } else {
+            self.store.engine_marks_of(&mark_keys).await?
+        };
         for c in cards {
             let Ok(id) = c.id.parse::<TaskId>() else {
                 continue;
@@ -2371,18 +2404,16 @@ impl StageBoard {
                 super::signals::ShipChips::of(&*self.store, id, c.delivery_stage, self.now).await?;
             subtasks.apply(id, &mut c.ship_chips);
             if let Some(stack) = stacks.get(&id) {
-                let held_main_red = match crate::store::current_pr(stack) {
-                    Some(pr) => {
-                        super::delivery::main_red_hold_active(
-                            &*self.store,
-                            &c.project.key,
-                            pr,
-                            self.now,
-                        )
-                        .await?
-                    }
-                    None => false,
-                };
+                let held_main_red = crate::store::current_pr(stack)
+                    .and_then(|pr| {
+                        super::delivery::main_red_key(&c.project.key, pr)
+                            .zip(pr.head_sha.as_deref())
+                    })
+                    .is_some_and(|(key, head)| {
+                        let own: Vec<crate::store::EngineMark> =
+                            marks.iter().filter(|m| m.key == key).cloned().collect();
+                        super::delivery::main_red_hold_in(&own, head, self.now)
+                    });
                 c.pr = super::delivery::pr_chip_with_hold(
                     stack,
                     c.delivery_stage,
