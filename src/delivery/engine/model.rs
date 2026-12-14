@@ -343,10 +343,14 @@ impl Threads {
     /// Whether unresolved thread `t` re-raises a settled finding: a resolved thread its
     /// first comment's author opened earlier, with the same finding title (the first line
     /// with text, badge and markup left out; any case), sits on the same path and line, and
-    /// neither thread is outdated. GitHub marks a thread outdated once the lines under it
-    /// change, so the lines are unchanged since the resolved thread was opened. Another
-    /// finding on the same line, or the same one worded differently, is not re-raised and
-    /// blocks as usual. A re-raised thread is still shown, but it does not block on its own.
+    /// neither thread is outdated, and the resolved thread was answered (its latest comment
+    /// is a reply by someone else) before `t` was opened. GitHub marks a thread outdated
+    /// once the lines under it change, so the lines are unchanged since the resolved thread
+    /// was opened; GitHub gives no resolution time, so the earlier answer is what shows the
+    /// finding was settled before it was raised again. Another finding on the same line,
+    /// the same one worded differently, or two raised before either was answered are not
+    /// re-raised and block as usual. A re-raised thread is still shown, but it does not
+    /// block on its own.
     pub fn re_raised(&self, t: &Thread) -> bool {
         if t.resolved || t.outdated {
             return false;
@@ -367,7 +371,16 @@ impl Threads {
                 && o.path.as_ref() == Some(path)
                 && o.line == Some(line)
                 && o.first.as_ref().is_some_and(|c| {
-                    c.created_at < first.created_at
+                    let answered = o.last.as_ref().is_some_and(|r| {
+                        r.created_at < first.created_at
+                            && r.author.as_ref().is_some_and(|a| {
+                                c.author
+                                    .as_ref()
+                                    .is_some_and(|f| !a.login.eq_ignore_ascii_case(&f.login))
+                            })
+                    });
+                    answered
+                        && c.created_at < first.created_at
                         && crate::delivery::github::findings::finding_title(&c.body)
                             .eq_ignore_ascii_case(&title)
                         && c.author
@@ -1157,7 +1170,15 @@ mod tests {
             }),
             number: None,
             repliers: Vec::new(),
-            last: None,
+            // A resolved thread was answered a minute after it was opened.
+            last: resolved.then(|| Comment {
+                id: format!("r{minute}"),
+                author: Some(person("mario", false)),
+                body: "not an issue".into(),
+                created_at: datetime!(2026-12-09 10:01 UTC)
+                    + time::Duration::minutes(minute.into()),
+                url: None,
+            }),
         }
     }
 
@@ -1187,6 +1208,16 @@ mod tests {
             c.body = "**Another problem**".into();
         }
         assert!(!threads(vec![settled.clone(), reworded.clone()]).re_raised(&reworded));
+        // Not answered before the new finding (both raised before either was settled), or
+        // not answered at all: not re-raised.
+        let mut late_answer = settled.clone();
+        if let Some(r) = late_answer.last.as_mut() {
+            r.created_at = datetime!(2026-12-09 10:30 UTC);
+        }
+        assert!(!threads(vec![late_answer, again.clone()]).re_raised(&again));
+        let mut unanswered = settled.clone();
+        unanswered.last = None;
+        assert!(!threads(vec![unanswered, again.clone()]).re_raised(&again));
         let later = thread("codex[bot]", 9, 10, true, false);
         assert!(!threads(vec![later, again.clone()]).re_raised(&again));
         // An outdated unresolved thread still counts as blocking.

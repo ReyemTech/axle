@@ -1633,14 +1633,20 @@ mod tests {
         }
     }
 
-    /// axl-ebedff7f: a finding raised again on a resolved thread's unchanged line (same
-    /// path, line and author, neither outdated) is re-raised: it does not block completion
+    /// axl-ebedff7f: a finding raised again on a resolved, answered thread's unchanged line
+    /// (same path, line, title and author, neither outdated) is re-raised: it does not block completion
     /// or reopen a delivering task, and a new finding next to it still blocks.
     #[test]
     fn a_re_raised_thread_does_not_block() {
         let mut s = clean();
         let mut settled = open_thread("t1", 12, datetime!(2026-12-09 10:00 UTC));
         settled.resolved = true;
+        settled.last = Some(comment(
+            "r1",
+            person("octo", false),
+            "not an issue",
+            datetime!(2026-12-09 10:05 UTC),
+        ));
         s.threads.items.extend([
             settled,
             open_thread("t2", 12, datetime!(2026-12-09 10:20 UTC)),

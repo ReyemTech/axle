@@ -258,7 +258,14 @@ mod tests {
         if let Some(c) = again.first.as_mut() {
             c.created_at = datetime!(2026-12-09 11:00 UTC);
         }
-        s.threads.items = vec![thread("t1", "rev", true, false), again];
+        let mut settled = thread("t1", "rev", true, false);
+        settled.last = Some(comment(
+            "r1",
+            person("octo", false),
+            "not an issue",
+            datetime!(2026-12-09 10:05 UTC),
+        ));
+        s.threads.items = vec![settled, again];
         let found = items(&s);
         assert_eq!(found.len(), 1);
         assert!(found[0].re_raised);

@@ -966,8 +966,12 @@ effect while requests are off; its saved value is retained for when requests are
   (at or above `review.blocking_severity`; P0 always blocks) and **Not blocking**.
 - **Re-raised.** An unresolved review thread is re-raised when a resolved thread its first
   comment's author opened earlier, with the same finding title (its first line, badge and
-  markup left out), sits on the same file and line, and neither thread is outdated: GitHub marks a thread outdated once the lines under it change, so the lines are
-  unchanged since that finding was settled. A re-raised thread does not block on its own:
+  markup left out), sits on the same file and line, neither thread is outdated, and the
+  resolved thread was answered (its latest comment is a reply by someone else) before the
+  new one was opened: GitHub marks a thread outdated once the lines under it change, so the lines are
+  unchanged since that finding was raised. GitHub gives no time a thread was resolved,
+  so the earlier reply is what shows the finding was settled first: two matching threads
+  opened before either was answered both block. A re-raised thread does not block on its own:
   auto-complete and auto-merge count it as settled, and it does not send a delivering task
   back to `claimed`. It is still listed, marked "re-raised": in the findings note to the
   agent, in the "not clean" reason ("1 unresolved review thread(s) (and 1 re-raised)"), and
